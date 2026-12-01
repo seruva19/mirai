@@ -3464,6 +3464,38 @@ Require rights attestation ([`registration.py`](mirai/core/dataset/registration.
 
 ## `[memory]` — MemoryConfig
 
+### `activation_checkpointing_policy`
+
+- **Type:** str
+- **Default:** `"none"`
+- **Allowed / range:** `none`, `tape_sac`
+
+The experimental eager TapeSAC policy profiles dispatcher producers on the first
+forward in each input shape, dtype, and device bucket and reuses a bounded plan
+for later forwards. Saved tensors whose producer is opaque, mutable, or not
+replay-safe remain saved. It requires `training.gradient_checkpointing = "off"`,
+`training.compile = false`, resident weights and trainable parameters, no MoE
+token chunking or in-backward expert updates, and no activation offload or
+compression. Saved-tensor hooks may not be nested. A changed graph within an
+existing bucket fails explicitly.
+
+### `tape_sac_budget_gib`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** finite and nonnegative; positive for `tape_sac` and within the signed 64-bit byte range
+
+The planner bounds its modeled mandatory input/saved storage, selected retained
+storage, and the largest individual replay closure. Tensor views count their
+full backing storage. The first profiling forward is not subject to this plan,
+and the estimate does not include unrelated model allocations, operator
+workspaces, or concurrently live backward tensors. It is not a full-step VRAM
+limit. Plans and their configured budget are checkpointed; incompatible
+checkpoints fail. GPU peak and gradient behavior can be checked with the
+`tape_sac_gpu` residency contract on an exclusively leased CUDA device.
+Enabling or disabling TapeSAC when resuming an existing training checkpoint is
+a policy mismatch and is rejected before loading model state.
+
 MoE / quantization memory features. Each is capability-gated per family in
 [`runtime/trainer.py`](mirai/core/training/runtime/trainer.py) and rejected (not silently ignored) for families that do not
 implement it.

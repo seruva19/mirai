@@ -121,6 +121,11 @@ class Trainer:
         self.compile_enabled = runtime_setup.compile_enabled
         self.compile_warning = runtime_setup.compile_warning
         self._compilation_session = runtime_setup.compilation_session
+        self._tape_sac_controller = None
+        if str(config.memory.activation_checkpointing_policy).strip().lower() == "tape_sac":
+            from mirai.core.training.residency.selective_checkpoint import make_tape_sac_policy
+
+            self._tape_sac_controller = make_tape_sac_policy(config.memory.tape_sac_budget_gib)
         self._place_objective_trainables()
         self._activation_offload_session = prepare_activation_offload(
             pipeline=self.pipeline,
@@ -229,13 +234,16 @@ class Trainer:
 
     def _predict_once(self, inputs: Any) -> Any:
         try:
-            with self._activation_saved_tensor_context():
-                return self._forward_fn(
+            with self._activation_saved_tensor_context(inputs) as tape:
+                result = self._forward_fn(
                     noisy_latents=inputs.noisy_latents,
                     timesteps=inputs.timestep,
                     text_embeds=inputs.text_embeds,
                     **inputs.extra_forward_kwargs,
                 )
+                if tape is not None:
+                    tape.set_output(result)
+                return result
         except Exception as exc:
             if self.compile_enabled:
                 warning = (
@@ -246,7 +254,7 @@ class Trainer:
                 self.compile_enabled = False
                 self.compile_warning = warning
                 self._forward_fn = self.pipeline.forward
-                with self._activation_saved_tensor_context():
+                with self._activation_saved_tensor_context(inputs):
                     return self._forward_fn(
                         noisy_latents=inputs.noisy_latents,
                         timesteps=inputs.timestep,
@@ -462,13 +470,19 @@ class Trainer:
         }
         if self.training_policies.active_names:
             state["training_policies"] = self.training_policies.state_dict()
+        if self._tape_sac_controller is not None:
+            state["tape_sac"] = self._tape_sac_controller.state_dict()
         objective_state = self.objective.state_dict()
         if objective_state:
             state["objective"] = objective_state
         return state
 
-    def _activation_saved_tensor_context(self):
+    def _activation_saved_tensor_context(self, inputs: Any):
         training = self.config.training
+        if self._tape_sac_controller is not None and torch is not None and torch.is_grad_enabled():
+            values = (inputs.noisy_latents, inputs.timestep, inputs.text_embeds,
+                      inputs.extra_forward_kwargs)
+            return self._tape_sac_controller.context(values, self.pipeline)
         if bool(training.activation_compression):
             return activation_compression_context(
                 enabled=True,
@@ -485,7 +499,18 @@ class Trainer:
     def load_state_dict(self, state: dict[str, Any]) -> None:
         if not isinstance(state, dict):
             raise ValueError("Checkpoint trainer_state must be a mapping.")
+        tape_state = state.get("tape_sac")
+        staged_tape = None
+        if self._tape_sac_controller is not None:
+            if not isinstance(tape_state, dict):
+                raise ValueError("Checkpoint trainer_state has no TapeSAC policy state.")
+            staged_tape = type(self._tape_sac_controller)(self._tape_sac_controller.budget_bytes)
+            staged_tape.load_state_dict(tape_state)
+        elif tape_state is not None:
+            raise ValueError("Checkpoint requires the TapeSAC activation policy.")
         self.pipeline.load_state_dict(state.get("pipeline", {}))
+        if staged_tape is not None:
+            self._tape_sac_controller = staged_tape
         timestep_sampler_state = state.get("timestep_sampler")
         if isinstance(timestep_sampler_state, dict):
             self.timestep_sampler.load_state_dict(timestep_sampler_state)

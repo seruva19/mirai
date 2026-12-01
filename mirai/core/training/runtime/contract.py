@@ -344,6 +344,26 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         in ALLOWED_CHECKPOINTING_MODES,
         "training.gradient_checkpointing must be one of: off, standard, selective, aggressive.",
     )
+    tape_policy = str(config.memory.activation_checkpointing_policy).strip().lower()
+    tape_budget = float(config.memory.tape_sac_budget_gib)
+    _check(tape_policy in {"none", "tape_sac"},
+           "memory.activation_checkpointing_policy must be none or tape_sac.")
+    _check(math.isfinite(tape_budget) and 0 <= tape_budget <= ((1 << 63) - 1) / 1024**3,
+           "memory.tape_sac_budget_gib must be finite, nonnegative, and within the supported byte range.")
+    if tape_policy == "tape_sac":
+        _check(tape_budget > 0, "TapeSAC requires memory.tape_sac_budget_gib > 0.")
+        _check(normalize_checkpointing_mode(config.training.gradient_checkpointing) == "off",
+               "TapeSAC requires training.gradient_checkpointing='off'.")
+        _check(not config.training.compile and not config.training.activation_cpu_offload
+               and not config.training.activation_compression,
+               "TapeSAC cannot share saved-tensor hooks with compile, activation offload, or compression.")
+        _check(int(config.training.moe_token_chunk_size) == 0
+               and not config.optimizer.in_backward_expert_step,
+               "TapeSAC cannot use token-chunk recomputation or in-backward expert updates.")
+        _check(int(config.training.blocks_to_swap) == 0
+               and str(config.memory.weight_residency_strategy).strip().lower() == "disabled"
+               and not config.memory.trainable_parameter_offload,
+               "TapeSAC requires resident model weights and trainable parameters.")
     _check(int(config.training.blocks_to_swap) >= 0, "training.blocks_to_swap must be >= 0.")
     _check(int(config.inference.blocks_to_swap) >= 0, "inference.blocks_to_swap must be >= 0.")
     _check(

@@ -170,6 +170,8 @@ configuration and compatibility rules are documented in
 - **Selective activation residency** — Operator-selective checkpointing,
   bounded pinned CPU offload, layer-aware defer/prefetch, and saved-view replay
   ([PyTorch DevLog](https://docs.pytorch.org/devlogs/distributed/2026-06-23-cpu-offloading/)).
+- **TapeSAC activation checkpointing** — Experimental eager producer-tape
+  rematerialization with per-shape plans ([paper](https://arxiv.org/abs/2611.04897)).
 - **Low-rank activation compression** — Opt-in approximate compression of
   eligible saved activations.
 - **Asynchronous checkpoint serialization** — Single-flight immutable

@@ -37,3 +37,10 @@ def make_selective_checkpoint_context_fn():
         return CheckpointPolicy.PREFER_RECOMPUTE
 
     return partial(create_selective_checkpoint_contexts, policy_fn)
+
+
+def make_tape_sac_policy(budget_gib: float):
+    """Construct the eager tape policy only when it is explicitly enabled."""
+    from mirai.core.training.residency.tape_sac import make_tape_sac_controller
+
+    return make_tape_sac_controller(budget_gib)

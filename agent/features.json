@@ -6312,6 +6312,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "tape_sac_pareto_checkpointing",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/tape_sac.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "TapeSACController"
+      ],
+      "config_keys": [
+        "memory.activation_checkpointing_policy"
+      ],
+      "disabled_config": {
+        "memory.activation_checkpointing_policy": "none"
+      },
+      "contract_paths": [
+        "mirai/core/training/residency/contracts/tape_sac.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/residency/selective_checkpoint.py",
+      "readme_claim": "TapeSAC activation checkpointing",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.04897",
+      "promotion_evidence": ""
+    },
+    {
       "name": "timestep_expert_choice_capacity",
       "kind": "routing_topology",
       "owner": "mirai/core/moe/routing/timestep_capacity.py",

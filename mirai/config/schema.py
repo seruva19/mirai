@@ -644,6 +644,8 @@ class ComplianceConfig:
 @dataclass
 class MemoryConfig:
     hardware_policy: str = "disabled"
+    activation_checkpointing_policy: str = "none"
+    tape_sac_budget_gib: float = 0.0
     frozen_weight_quantization: str = "none"
     nvfp4_scale_rule: str = "standard"
     frozen_weight_quantization_strategy: str = "disabled"
@@ -1471,6 +1473,8 @@ class TrainingConfig:
         memory_table = _expect_table("memory", payload.get("memory", {}))
         memory_allowed = {
             "hardware_policy",
+            "activation_checkpointing_policy",
+            "tape_sac_budget_gib",
             "frozen_weight_quantization",
             "nvfp4_scale_rule",
             "frozen_weight_quantization_strategy",
@@ -3453,6 +3457,8 @@ class TrainingConfig:
         ).strip().lower()
         memory_cfg = MemoryConfig(
             hardware_policy=str(memory_table.get("hardware_policy", "disabled")),
+            activation_checkpointing_policy=str(memory_table.get("activation_checkpointing_policy", "none")).strip().lower(),
+            tape_sac_budget_gib=float(memory_table.get("tape_sac_budget_gib", 0.0)),
             frozen_weight_quantization=_fwq_raw,
             nvfp4_scale_rule=_nvfp4_scale_rule,
             frozen_weight_quantization_strategy=_fwq_strategy,
