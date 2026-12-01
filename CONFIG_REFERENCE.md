@@ -1240,6 +1240,77 @@ observations. Runtime rejects mismatches and
 rows with no block below the configured density. The path must be empty unless
 `sparse_attention_selector="west"`. Dynamic adapter gates are unsupported.
 
+### `bsa_execution_planner`
+
+- **Type:** str
+- **Default:** `"off"`
+- **Allowed:** `"off"`, `"wavealign"`, `"tessera"`
+
+Optional experimental scheduling for `ab_sparse`, `hva`, and `spade` with or
+without a modular selector. `wavealign` groups each sample and head's rows using
+a centered SVD of their selected K/V token IDs, then orders each bounded wave by
+selected-key count. It retains the original order when the estimated within-wave
+overlap does not improve or all rows have identical access. Query rows and their
+selected-key lists move together; K/V IDs, external masks, sampling weights and
+output positions do not change. The reference uses CPU planning and the eager
+executor; it does not provide WaveAlign's GPU kernel or promise cache benefits.
+It also keeps the original order when the plan exceeds 8192 rows or 1,048,576
+query or key indices; groups above 512 rows are left in their original order.
+
+`tessera` separates logical connectivity from physical tile and task metadata.
+The current executor supports only whole logical rows and one tile per task;
+unsupported subdivisions and grouped tasks are rejected. An optional calibrated
+profile can choose original or WaveAlign row order for a matching workload.
+Without paired measurements for both orders, it uses original order. This is a
+bounded planning reference, not the Tessera CUDA kernel catalog. Each clip's cache
+holds at most 64 architecture-bound plans and is cleared after the clip.
+
+For subsequent parity and synthetic latency/L2 inspection in the configured
+remote GPU environment after acquiring its exclusive lease:
+
+```bash
+MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k cuda_scheduler_parity_with_lease -q
+python scripts/agent/probe_bsa_execution_planner.py --planner off --warmup 3 --iterations 10
+python scripts/agent/probe_bsa_execution_planner.py --planner wavealign --warmup 3 --iterations 10 --cold
+ncu --metrics gpu__time_duration.sum,lts__t_sector_hit_rate.pct python scripts/agent/probe_bsa_execution_planner.py --planner off --warmup 3 --iterations 10
+ncu --metrics gpu__time_duration.sum,lts__t_sector_hit_rate.pct python scripts/agent/probe_bsa_execution_planner.py --planner wavealign --warmup 3 --iterations 10 --cold
+```
+
+The probe reports total synchronized latency and peak device and host memory.
+`--cold` includes replanning each call; omit it to measure cache reuse. Nsight
+Compute reports individual eager kernels; metric availability and access depend
+on the GPU and profiler configuration. Compare identical cache conditions and
+workloads, and evaluate complete generation before drawing performance conclusions.
+
+### `bsa_execution_profile_path`
+
+- **Type:** str
+- **Default:** `""`
+
+Optional JSON calibration input for `bsa_execution_planner="tessera"`, limited
+to 64 KiB and 100 observations. The file identifies version `1`, the exact
+`architecture` string printed by the probe, `executor="eager_rows"`, and a
+`measurements` array. Each measurement contains `rows`, `queries`, `keys`,
+positive finite `latency_ms`, and a `spec` with `query_tile`, `key_tile`,
+`tiles_per_task`, and `row_order`. For the current executor those values are
+`null`, `null`, `1`, and either `"original"` or `"wavealign"`. Use paired
+median timings measured under the same conditions for both orders. Matching is
+by the aggregate row, query and key counts; masks with the same counts can still
+have different locality. Architecture mismatches fail explicitly.
+
+```json
+{"version": 1, "architecture": "cpu", "executor": "eager_rows", "measurements": [
+  {"rows": 1, "queries": 2, "keys": 3, "latency_ms": 1.0,
+   "spec": {"query_tile": null, "key_tile": null, "tiles_per_task": 1, "row_order": "original"}},
+  {"rows": 1, "queries": 2, "keys": 3, "latency_ms": 1.0,
+   "spec": {"query_tile": null, "key_tile": null, "tiles_per_task": 1, "row_order": "wavealign"}}
+]}
+```
+
+The example shows the schema only; its numbers are not calibration evidence.
+The caller supplies the profile; no calibration capture CLI is provided. The path
+must be empty for other planner modes.
+
 ### `sparse_attention_layout`
 
 - **Type:** str

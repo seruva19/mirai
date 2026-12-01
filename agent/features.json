@@ -7019,6 +7019,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "wavealign_tessera_bsa_planner",
+      "kind": "inference",
+      "owner": "mirai/core/models/bsa_execution_planner.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "BSAExecutionPlanner",
+        "PhysicalPlan"
+      ],
+      "config_keys": [
+        "inference.bsa_execution_planner",
+        "inference.bsa_execution_profile_path"
+      ],
+      "disabled_config": {
+        "inference.bsa_execution_planner": "off",
+        "inference.bsa_execution_profile_path": ""
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/bsa_execution_planner.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "mirai/core/models/bsa_execution_planner.py",
+      "readme_claim": "Block-sparse execution planning reference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.34814; https://arxiv.org/abs/2609.25869",
+      "promotion_evidence": ""
+    },
+    {
       "name": "weight_decomposed_lora",
       "kind": "adapter",
       "owner": "mirai/core/models/adapters/dora.py",

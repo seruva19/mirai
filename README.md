@@ -111,6 +111,10 @@ configuration and compatibility rules are documented in
   [(AB)](https://arxiv.org/abs/2610.39663),
   [(HVA)](https://arxiv.org/abs/2607.03012),
   [(SPADE)](https://arxiv.org/abs/2608.03335)
+- **Block-sparse execution planning reference** — Experimental row ordering and
+  physical-plan metadata for the bounded LingBot attention path.
+  [(WaveAlign)](https://arxiv.org/abs/2609.34814),
+  [(Tessera)](https://arxiv.org/abs/2609.25869)
 - **Output-guided attention allocation** — Experimental, default-off measured
   per-layer and per-step BASA window plans for sequential LingBot inference.
   [(ALLOT paper)](https://arxiv.org/abs/2610.29441)

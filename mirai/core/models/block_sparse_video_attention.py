@@ -24,6 +24,8 @@ class BlockSparsePolicy:
     density: float = 0.5
     selector: str = "none"
     west_prior_path: str = ""
+    execution_planner: str = "off"
+    execution_profile_path: str = ""
 
     def __post_init__(self) -> None:
         if self.mode not in {"ab_sparse", "hva", "spade"}:
@@ -34,6 +36,12 @@ class BlockSparsePolicy:
             raise ValueError("Unknown block-sparse selector.")
         if not isinstance(self.west_prior_path, str) or bool(self.west_prior_path) != (self.selector == "west"):
             raise ValueError("WEST requires exactly one offline prior path.")
+        if (not isinstance(self.execution_planner, str)
+                or self.execution_planner not in {"off", "wavealign", "tessera"}
+                or not isinstance(self.execution_profile_path, str)
+                or any(ch in self.execution_profile_path for ch in "\n\r\t")
+                or self.execution_profile_path and self.execution_planner != "tessera"):
+            raise ValueError("Invalid block-sparse execution planner or profile.")
 
 
 @dataclass(frozen=True)

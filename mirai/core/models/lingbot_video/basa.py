@@ -262,6 +262,8 @@ class LingBotBlockSparseRun:
         self.clip = uuid.uuid4().hex
         self.state = HVAState(self.clip, max_entries=8192, max_tokens=2_000_000)
         self.selector = None
+        self.scheduler = None
+        self.scheduler_device = None
         self.west_adapter_guard = None
         self.generators = {}
         self.branch = None
@@ -290,10 +292,22 @@ class LingBotBlockSparseRun:
             raise ValueError("Block-sparse eager reference is limited to 1024 packed tokens.")
         request = BlockSparseRequest(query, key, layout, density=self.policy.density,
                                      step=self.step, branch=self.branch, layer=layer, clip=self.clip)
+        if self.policy.execution_planner != "off" and self.scheduler is None:
+            from mirai.core.models.bsa_execution_planner import (
+                BSAExecutionPlanner, CalibrationProfile, execution_architecture,
+            )
+
+            profile = (CalibrationProfile.load(self.policy.execution_profile_path)
+                       if self.policy.execution_profile_path else None)
+            self.scheduler = BSAExecutionPlanner(self.policy.execution_planner,
+                                                 execution_architecture(query.device), profile=profile)
+            self.scheduler_device = query.device
+        if self.scheduler is not None and query.device != self.scheduler_device:
+            raise ValueError("Block-sparse execution planner cannot change devices during a clip.")
         if self.selector is not None:
             if self.west_adapter_guard is not None:
                 self.west_adapter_guard()
-            return self.selector.attention(request, value)
+            return self.selector.attention(request, value, scheduler=self.scheduler)
         if self.policy.mode == "ab_sparse":
             generator_key = (self.branch, layer, str(query.device))
             if generator_key not in self.generators:
@@ -306,7 +320,7 @@ class LingBotBlockSparseRun:
             picker = HVAPicker(self.state)
         else:
             picker = SPADEPicker()
-        return block_sparse_attention(request, value, picker)
+        return block_sparse_attention(request, value, picker, scheduler=self.scheduler)
 
 
 @contextmanager
@@ -345,6 +359,8 @@ def bind_lingbot_block_sparse_run(transformer, seed):
         run.state.clear()
         if run.selector is not None:
             run.selector.clear()
+        if run.scheduler is not None:
+            run.scheduler.clear()
         run.west_adapter_guard = None
         run.generators.clear()
 

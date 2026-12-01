@@ -422,7 +422,9 @@ class InferenceSession:
                 policy = BlockSparsePolicy(cfg.inference.sparse_attention_mode,
                                            cfg.inference.sparse_attention_density,
                                            cfg.inference.sparse_attention_selector,
-                                           cfg.inference.sparse_attention_west_prior_path)
+                                           cfg.inference.sparse_attention_west_prior_path,
+                                           cfg.inference.bsa_execution_planner,
+                                           cfg.inference.bsa_execution_profile_path)
             trainer.pipeline.configure_sparse_attention(policy)
 
         if getattr(cfg.inference, "sparse_cache_coupling", "off") != "off":

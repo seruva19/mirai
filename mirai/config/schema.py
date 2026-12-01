@@ -353,6 +353,8 @@ class InferenceConfig:
     sparse_attention_density: float = 0.5
     sparse_attention_selector: str = "none"
     sparse_attention_west_prior_path: str = ""
+    bsa_execution_planner: str = "off"
+    bsa_execution_profile_path: str = ""
     sparse_attention_layout: str = "3d"
     sparse_attention_window: tuple[int, int, int] = (0, 8, 8)
     sparse_attention_window_1d: int = 256
@@ -816,6 +818,8 @@ class TrainingConfig:
                 "sparse_attention_density",
                 "sparse_attention_selector",
                 "sparse_attention_west_prior_path",
+                "bsa_execution_planner",
+                "bsa_execution_profile_path",
                 "sparse_attention_layout",
                 "sparse_attention_window",
                 "sparse_attention_window_1d",
@@ -1052,6 +1056,12 @@ class TrainingConfig:
         sparse_density = inference_table.get("sparse_attention_density", 0.5)
         selector = inference_table.get("sparse_attention_selector", "none")
         west_prior = inference_table.get("sparse_attention_west_prior_path", "")
+        bsa_planner = inference_table.get("bsa_execution_planner", "off")
+        bsa_profile = inference_table.get("bsa_execution_profile_path", "")
+        if not isinstance(bsa_planner, str) or not isinstance(bsa_profile, str):
+            raise ConfigError("Block-sparse execution planner and profile path must be strings.")
+        bsa_planner = bsa_planner.strip().lower()
+        bsa_profile = _validate_no_control_path("inference.bsa_execution_profile_path", bsa_profile).strip()
         if not isinstance(selector, str) or not isinstance(west_prior, str):
             raise ConfigError("Sparse-attention selector and WEST prior path must be strings.")
         selector, west_prior = selector.strip().lower(), west_prior.strip()
@@ -1073,6 +1083,12 @@ class TrainingConfig:
             raise ConfigError("inference.sparse_attention_density must be in (0, 1].")
         if selector not in ("none", *SELECTORS):
             raise ConfigError("Unknown inference sparse-attention selector.")
+        if bsa_planner not in {"off", "wavealign", "tessera"}:
+            raise ConfigError("Unknown block-sparse execution planner.")
+        if bsa_planner != "off" and sparse_mode not in {"ab_sparse", "hva", "spade"}:
+            raise ConfigError("A block-sparse execution planner requires a block-sparse attention mode.")
+        if bsa_profile and bsa_planner != "tessera":
+            raise ConfigError("A block-sparse execution profile requires the Tessera planner.")
         if selector != "none" and sparse_mode not in {"ab_sparse", "hva", "spade"}:
             raise ConfigError("A block-sparse selector requires a block-sparse attention mode.")
         if bool(west_prior) != (selector == "west"):
@@ -3897,6 +3913,8 @@ class TrainingConfig:
                 sparse_attention_density=float(sparse_density),
                 sparse_attention_selector=selector,
                 sparse_attention_west_prior_path=west_prior,
+                bsa_execution_planner=bsa_planner,
+                bsa_execution_profile_path=bsa_profile,
                 sparse_attention_layout=sparse_layout,
                 sparse_attention_window=tuple(sparse_window),
                 sparse_attention_window_1d=sparse_window_1d,
