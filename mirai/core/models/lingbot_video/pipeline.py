@@ -1380,8 +1380,18 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
     supports_sparse_cache_coupling = True
 
     def configure_sparse_attention(self, policy) -> None:
-        from mirai.core.models.lingbot_video.basa import bind_lingbot_basa
-        bind_lingbot_basa(self.transformer, policy)
+        from mirai.core.models.lingbot_video.basa import bind_lingbot_basa, bind_lingbot_block_sparse
+        if policy.mode == "basa":
+            bind_lingbot_basa(self.transformer, policy)
+        else:
+            from mirai.core.models.block_sparse_video_attention import BlockSparsePolicy
+            if not isinstance(policy, BlockSparsePolicy):
+                raise ValueError("Unsupported LingBot sparse-attention policy.")
+            bind_lingbot_block_sparse(self.transformer, policy)
+
+    def block_sparse_attention_run(self, seed):
+        from mirai.core.models.lingbot_video.basa import bind_lingbot_block_sparse_run
+        return bind_lingbot_block_sparse_run(self.transformer, seed)
 
     def sparse_cache_coupling(self, controller):
         from mirai.core.models.lingbot_video.basa import bind_lingbot_sparse_cache

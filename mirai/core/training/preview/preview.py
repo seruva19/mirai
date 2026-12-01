@@ -203,6 +203,7 @@ def run_native_denoise_loop(
     diffusion_cache: DiffusionPredictionCache | None = None,
     sparse_cache_coupling: Any = None,
     temporal_expert_run: Any = None,
+    block_sparse_run: Any = None,
     esea_schedule: Any = None,
     esea_provider: Any = None,
     esea_calibration: Any = None,
@@ -367,7 +368,14 @@ def run_native_denoise_loop(
         if getattr(pipeline, "supports_native_cfg_schedule", False):
             schedule_kwargs["cfg_schedule"] = cfg_schedule
 
+    if block_sparse_run is not None and (
+        cfg_mode_key != "sequential" or diffusion_cache is not None or sparse_cache_coupling is not None
+        or temporal_expert_run is not None or cfg_schedule is not None and cfg_schedule.enabled
+    ):
+        raise ValueError("Block-sparse reference requires sequential CFG and competing caches and schedules off.")
     conditioned_sampler = getattr(pipeline, "sample_native_conditioned_media", None)
+    if block_sparse_run is not None and callable(conditioned_sampler) and getattr(pipeline, "owns_native_conditioned_sampling", False):
+        raise ValueError("Block-sparse reference requires the native denoising step/branch boundary.")
     if callable(conditioned_sampler):
         if getattr(pipeline, "owns_native_conditioned_sampling", False) and diffusion_cache is not None and not cache_kwargs:
             raise ValueError("This native conditioned sampler does not support diffusion caching.")
@@ -388,9 +396,13 @@ def run_native_denoise_loop(
             **({} if requested_cfg_mode is None else {"cfg_mode": requested_cfg_mode}),
         )
         if sampled is not None:
+            if block_sparse_run is not None:
+                raise ValueError("Block-sparse reference requires the native denoising step/branch boundary.")
             return sampled, []
 
     native_sampler = getattr(pipeline, "sample_native_preview", None)
+    if block_sparse_run is not None and callable(native_sampler):
+        raise ValueError("Block-sparse reference requires the native denoising step/branch boundary.")
     if callable(native_sampler) and request.task == TEXT_TO_VIDEO:
         if diffusion_cache is not None and not cache_kwargs:
             raise ValueError("This native sampler does not support diffusion caching.")
@@ -515,14 +527,20 @@ def run_native_denoise_loop(
                if sparse_cache_coupling is not None else contextlib.nullcontext())
 
     def branch_forward(branch, sample, timestep, text, **kwargs):
-        if temporal_expert_run is not None:
-            temporal_expert_run.begin_branch(idx, branch)
-            result = fwd(sample, timestep, text, **kwargs)
-            temporal_expert_run.end_branch()
-            return result
-        if sparse_cache_coupling is None:
-            return fwd(sample, timestep, text, **kwargs)
-        return sparse_cache_coupling.predict(branch, lambda: fwd(sample, timestep, text, **kwargs))
+        if block_sparse_run is not None:
+            block_sparse_run.begin_branch(idx, branch)
+        try:
+            if temporal_expert_run is not None:
+                temporal_expert_run.begin_branch(idx, branch)
+                result = fwd(sample, timestep, text, **kwargs)
+                temporal_expert_run.end_branch()
+                return result
+            if sparse_cache_coupling is None:
+                return fwd(sample, timestep, text, **kwargs)
+            return sparse_cache_coupling.predict(branch, lambda: fwd(sample, timestep, text, **kwargs))
+        finally:
+            if block_sparse_run is not None:
+                block_sparse_run.end_branch()
 
     with torch.no_grad(), autocast_ctx, binding, esea_binding as esea_state, allot_binding as allot_state, (allot_measurement or contextlib.nullcontext()):
         for idx, t_val in enumerate(solver.timesteps):

@@ -409,15 +409,19 @@ class InferenceSession:
 
         if cfg.inference.sparse_attention_mode != "dense":
             if str(compile_mode or "").strip():
-                raise ValueError("BASA sparse attention is incompatible with --compile-mode.")
-            from mirai.core.models.basa_attention import BasaPolicy
+                raise ValueError("Sparse attention is incompatible with --compile-mode.")
+            if cfg.inference.sparse_attention_mode == "basa":
+                from mirai.core.models.basa_attention import BasaPolicy
 
-            trainer.pipeline.configure_sparse_attention(BasaPolicy(
-                mode=cfg.inference.sparse_attention_mode,
-                layout=cfg.inference.sparse_attention_layout,
-                window=cfg.inference.sparse_attention_window,
-                window_1d=cfg.inference.sparse_attention_window_1d,
-            ))
+                policy = BasaPolicy(mode="basa", layout=cfg.inference.sparse_attention_layout,
+                                    window=cfg.inference.sparse_attention_window,
+                                    window_1d=cfg.inference.sparse_attention_window_1d)
+            else:
+                from mirai.core.models.block_sparse_video_attention import BlockSparsePolicy
+
+                policy = BlockSparsePolicy(cfg.inference.sparse_attention_mode,
+                                           cfg.inference.sparse_attention_density)
+            trainer.pipeline.configure_sparse_attention(policy)
 
         if getattr(cfg.inference, "sparse_cache_coupling", "off") != "off":
             if not getattr(trainer.pipeline, "supports_sparse_cache_coupling", False):
@@ -833,6 +837,20 @@ class InferenceSession:
                 raise ValueError("Temporal expert execution requires BF16 eager native text-to-video inference with sequential unscheduled CFG and competing caches off.")
         esea_path = str(getattr(self.cfg.inference, "esea_schedule_path", "") or "").strip()
         allot_path = str(getattr(self.cfg.inference, "allot_plan_path", "") or "").strip()
+        block_sparse_requested = str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) in {
+            "ab_sparse", "hva", "spade",
+        }
+        if block_sparse_requested and (
+            not self.use_native or decode_latent_path or task_key != TEXT_TO_VIDEO or refine is not None
+            or cfg_mode_key != "sequential" or cfg_schedule.enabled or diffusion_cache is not None
+            or coupling_mode != "off" or temporal_requested or self._expert_feature_cache is not None
+            or self._forward_fn is not None or esea_path or allot_path
+            or self._residency_strategy not in {"", "disabled"}
+            or getattr(self.pipeline, "high_noise_model", None) is not None
+            or getattr(self.pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
+            or not callable(getattr(self.pipeline, "block_sparse_attention_run", None))
+        ):
+            raise ValueError("Block-sparse reference requires resident native text-to-video inference with sequential CFG and competing caches and schedules off.")
         if allot_path:
             consumer = provider.attention_density_consumer(self.pipeline)
             if (not self.use_native or consumer is None or decode_latent_path or refine is not None
@@ -986,7 +1004,9 @@ class InferenceSession:
                     self.pipeline.temporal_expert_execution(self.cfg.inference, self._compute_device)
                     if temporal_requested else nullcontext(None)
                 )
-                with temporal_binding as temporal_run:
+                block_binding = (self.pipeline.block_sparse_attention_run(seed)
+                                 if block_sparse_requested else nullcontext(None))
+                with temporal_binding as temporal_run, block_binding as block_run:
                     pred, _denoise_stats = run_native_denoise_loop(
                         pipeline=self.pipeline,
                         prompt=prompt,
@@ -1005,6 +1025,7 @@ class InferenceSession:
                         conditioning=conditioning,
                         encoded_context=encoded_context,
                         **({"temporal_expert_run": temporal_run} if temporal_run is not None else {}),
+                        **({"block_sparse_run": block_run} if block_run is not None else {}),
                         **schedule_kwargs,
                     )
             else:

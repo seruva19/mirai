@@ -1126,7 +1126,7 @@ representative held-out quality evaluation.
 
 - **Type:** str
 - **Default:** `"dense"`
-- **Allowed:** `"dense"`, `"basa"`
+- **Allowed:** `"dense"`, `"basa"`, `"ab_sparse"`, `"hva"`, `"spade"`
 
 `basa` enables experimental shifted local windows in the LingBot, Agnes, and
 MAGI-2 base denoisers. The implementation uses the shifted-window component of
@@ -1137,6 +1137,29 @@ conditioning queries see all valid tokens of that sample. No sample shares keys
 with another. This changes attention and requires quality and resource evaluation
 for the intended model and workload. `dense` leaves the original execution path
 unchanged.
+
+`ab_sparse`, `hva`, and `spade` select experimental eager PyTorch reference
+implementations for resident LingBot text-to-video inference with sequential,
+unscheduled CFG and `model.attention_backend = "auto"`. The reference accepts
+up to 1024 packed tokens. Other providers, separate refiners, compiled execution,
+competing caches, ALLOT and ESEA are unsupported. No optimized Triton backend is
+provided; `hva_triton` is not a valid backend or mode. HVA clip state is bounded,
+branch-specific and discarded after generation, with at most 64 MiB of cached
+assignment tensors. HVA uses local centroid search, periodic anchors and subset
+updates with greedy tile-cost merging. SPADE uses per-head SICS, mean-pooled
+block scores and a Top-K policy. AB sampling uses a generator derived from the
+generation seed and CFG branch. Its inverse-probability weights estimate the
+attention numerator and denominator separately; their normalized ratio is
+generally biased. These references require a paired held-out video evaluation
+against `dense`, measuring output quality, complete-generation latency and peak
+host and device memory, before practical use.
+
+For a synthetic BF16 dense-parity probe in the configured remote GPU environment
+with its exclusive lease free, run:
+
+```bash
+MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/block_sparse_video_attention.py -k cuda_dense_reference -q
+```
 
 The mode requires single-device inference and a complete row-major rectangular
 visual grid per sample. MAGI-2 inputs with additional reference-image visual
@@ -1154,6 +1177,18 @@ python scripts/agent/probe_basa_attention.py --shape 2 32 32 --text 128 --window
 
 The probe reports per-iteration latency, median, peak allocated CUDA memory and
 sampled peak process RSS for each mode; it is not a model-quality evaluation.
+
+### `sparse_attention_density`
+
+- **Type:** float
+- **Default:** `0.5`
+- **Allowed / range:** `(0, 1]`
+
+Target fraction of visual blocks retained by `ab_sparse`, `hva`, or `spade`.
+Integer block budgets round up, and global conditioning keys remain visible.
+HVA cluster merging can retain additional blocks beyond the selected budget.
+This setting has no effect for `dense` or `basa`. At `1.0` the reference keeps
+all sample-local visual and valid global keys.
 
 ### `sparse_attention_layout`
 

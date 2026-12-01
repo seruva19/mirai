@@ -348,6 +348,7 @@ class InferenceConfig:
     diffusion_cache_threshold: float = 0.0
     diffusion_cache_max_reuse: int = 1
     sparse_attention_mode: str = "dense"
+    sparse_attention_density: float = 0.5
     sparse_attention_layout: str = "3d"
     sparse_attention_window: tuple[int, int, int] = (0, 8, 8)
     sparse_attention_window_1d: int = 256
@@ -808,6 +809,7 @@ class TrainingConfig:
                 "diffusion_cache_threshold",
                 "diffusion_cache_max_reuse",
                 "sparse_attention_mode",
+                "sparse_attention_density",
                 "sparse_attention_layout",
                 "sparse_attention_window",
                 "sparse_attention_window_1d",
@@ -1041,6 +1043,7 @@ class TrainingConfig:
                 f"got '{cfg_mode}'."
             )
         sparse_mode = str(inference_table.get("sparse_attention_mode", "dense")).strip().lower()
+        sparse_density = inference_table.get("sparse_attention_density", 0.5)
         esea_schedule_path = inference_table.get("esea_schedule_path", "")
         if not isinstance(esea_schedule_path, str):
             raise ConfigError("inference.esea_schedule_path must be a path string.")
@@ -1052,8 +1055,12 @@ class TrainingConfig:
         sparse_layout = str(inference_table.get("sparse_attention_layout", "3d")).strip().lower()
         sparse_window = inference_table.get("sparse_attention_window", (0, 8, 8))
         sparse_window_1d = inference_table.get("sparse_attention_window_1d", 256)
-        if sparse_mode not in {"dense", "basa"} or sparse_layout not in {"3d", "1d"}:
-            raise ConfigError("inference sparse attention requires mode 'dense' or 'basa' and layout '3d' or '1d'.")
+        if sparse_mode not in {"dense", "basa", "ab_sparse", "hva", "spade"} or sparse_layout not in {"3d", "1d"}:
+            raise ConfigError("Invalid inference sparse-attention mode or layout.")
+        if type(sparse_density) not in {int, float} or not 0 < sparse_density <= 1:
+            raise ConfigError("inference.sparse_attention_density must be in (0, 1].")
+        if sparse_mode in {"ab_sparse", "hva", "spade"} and sparse_layout != "3d":
+            raise ConfigError("Block-sparse video attention requires the 3-D layout.")
         if allot_plan_path and (sparse_mode != "basa" or sparse_layout != "1d" or esea_schedule_path):
             raise ConfigError("ALLOT requires 1-D BASA and cannot be combined with ESEA.")
         if (not isinstance(sparse_window, (list, tuple)) or len(sparse_window) != 3
@@ -3869,6 +3876,7 @@ class TrainingConfig:
                 diffusion_cache_threshold=float(diffusion_threshold),
                 diffusion_cache_max_reuse=diffusion_max_reuse,
                 sparse_attention_mode=sparse_mode,
+                sparse_attention_density=float(sparse_density),
                 sparse_attention_layout=sparse_layout,
                 sparse_attention_window=tuple(sparse_window),
                 sparse_attention_window_1d=sparse_window_1d,

@@ -672,6 +672,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "block_sparse_video_attention_engines",
+      "kind": "inference",
+      "owner": "mirai/core/models/block_sparse_video_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "BlockSparsePolicy",
+        "BlockSparsePlan",
+        "block_sparse_attention"
+      ],
+      "config_keys": [
+        "inference.sparse_attention_mode",
+        "inference.sparse_attention_density"
+      ],
+      "disabled_config": {
+        "inference.sparse_attention_mode": "dense"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/block_sparse_video_attention.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "mirai/core/models/block_sparse_video_attention.py",
+      "readme_claim": "Block-sparse video attention reference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2610.39663; https://arxiv.org/abs/2607.03012; https://arxiv.org/abs/2608.03335",
+      "promotion_evidence": ""
+    },
+    {
       "name": "block_swap_memory_check_interval",
       "kind": "runtime_guard",
       "owner": "mirai/core/training/residency/block_swap.py",

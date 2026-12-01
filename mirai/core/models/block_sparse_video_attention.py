@@ -1,0 +1,521 @@
+"""Reference block-sparse video attention and its selector/executor contract.
+
+Algorithms: https://arxiv.org/abs/2610.39663,
+https://arxiv.org/abs/2607.03012, https://arxiv.org/abs/2608.03335.
+This eager implementation is intended for bounded correctness experiments.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Protocol
+
+import torch
+import torch.nn.functional as F
+
+from mirai.core.models.basa_attention import BasaLayout, BasaSample
+
+
+@dataclass(frozen=True)
+class BlockSparsePolicy:
+    mode: str
+    density: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.mode not in {"ab_sparse", "hva", "spade"}:
+            raise ValueError("Unknown block-sparse video attention mode.")
+        if not math.isfinite(self.density) or not 0 < self.density <= 1:
+            raise ValueError("Block-sparse video attention density must be in (0, 1].")
+
+
+@dataclass(frozen=True)
+class BlockSparseRequest:
+    query: torch.Tensor
+    key: torch.Tensor
+    layout: BasaLayout
+    density: float = 1.0
+    scale: float | None = None
+    step: int = 0
+    branch: str = "cond"
+    layer: int = 0
+    clip: str = ""
+
+    def validate(self) -> None:
+        q, k = self.query, self.key
+        if (q.ndim != 3 or k.ndim != 3 or q.shape[0] != self.layout.tokens
+                or k.shape[0] != self.layout.tokens or q.device != k.device
+                or q.dtype != k.dtype or not q.is_floating_point()
+                or q.shape[-1] != k.shape[-1] or not k.shape[1]
+                or not q.shape[1] or q.shape[1] % k.shape[1]):
+            raise ValueError("Block-sparse attention requires compatible packed THD Q/K tensors.")
+        if (not math.isfinite(self.density) or not 0 < self.density <= 1
+                or self.scale is not None and not math.isfinite(self.scale)
+                or type(self.step) is not int or self.step < 0
+                or type(self.layer) is not int or self.layer < 0 or not self.branch):
+            raise ValueError("Invalid block-sparse density, scale, step, layer, or branch.")
+        covered = []
+        for sample in self.layout.samples:
+            if (len(sample.grid) != 3 or any(type(v) is not int or v < 1 for v in sample.grid)
+                    or not sample.video.numel() or math.prod(sample.grid) != sample.video.numel()):
+                raise ValueError("Each sample requires a complete row-major video grid.")
+            for indices in (sample.video, sample.global_queries, sample.global_keys):
+                if (indices.ndim != 1 or indices.dtype not in (torch.int32, torch.int64)
+                        or indices.device != q.device
+                        or bool(((indices < 0) | (indices >= self.layout.tokens)).any())):
+                    raise ValueError("Layout indices must be valid integers on the attention device.")
+                if torch.unique(indices).numel() != indices.numel():
+                    raise ValueError("Layout indices cannot contain duplicates.")
+            if not bool(torch.isin(sample.global_keys, sample.global_queries).all()):
+                raise ValueError("Global keys must be a subset of global queries.")
+            covered.append(torch.cat((sample.video, sample.global_queries)))
+        if not covered:
+            raise ValueError("Block-sparse attention requires at least one sample.")
+        all_queries = torch.cat(covered)
+        if all_queries.numel() != self.layout.tokens or torch.unique(all_queries).numel() != self.layout.tokens:
+            raise ValueError("Layout must cover each query exactly once without sharing samples.")
+
+
+@dataclass(frozen=True)
+class BlockSparseRow:
+    sample: int
+    head: int
+    queries: torch.Tensor
+    keys: torch.Tensor
+    log_weights: torch.Tensor
+
+
+@dataclass(frozen=True)
+class BlockSparsePlan:
+    """Rows use original token indices; reordering rows never changes output order."""
+
+    rows: tuple[BlockSparseRow, ...]
+
+
+class BlockSparsePicker(Protocol):
+    def __call__(self, request: BlockSparseRequest) -> BlockSparsePlan: ...
+
+
+class BlockSparseScheduler(Protocol):
+    def __call__(self, plan: BlockSparsePlan) -> tuple[int, ...]: ...
+
+
+def _validate_plan(request: BlockSparseRequest, plan: BlockSparsePlan) -> None:
+    seen = torch.zeros((request.query.shape[1], request.layout.tokens),
+                       device=request.query.device, dtype=torch.int32)
+    for row in plan.rows:
+        if not 0 <= row.sample < len(request.layout.samples) or not 0 <= row.head < request.query.shape[1]:
+            raise ValueError("Block-sparse row references an invalid sample or head.")
+        sample = request.layout.samples[row.sample]
+        valid_queries = torch.cat((sample.video, sample.global_queries))
+        valid_keys = torch.cat((sample.video, sample.global_keys))
+        for indices, valid in ((row.queries, valid_queries), (row.keys, valid_keys)):
+            if (indices.ndim != 1 or indices.device != request.query.device
+                    or indices.dtype not in (torch.int32, torch.int64) or not indices.numel()
+                    or torch.unique(indices).numel() != indices.numel()
+                    or not bool(torch.isin(indices, valid).all())):
+                raise ValueError("Block-sparse row has invalid or duplicate sample-local indices.")
+        if (row.log_weights.shape != row.keys.shape or row.log_weights.device != request.query.device
+                or not row.log_weights.is_floating_point() or not bool(torch.isfinite(row.log_weights).all())):
+            raise ValueError("Block-sparse row must have finite per-key log weights.")
+        if not bool(torch.isin(sample.global_keys, row.keys).all()):
+            raise ValueError("Every row must retain the sample's global keys.")
+        if bool((row.log_weights[torch.isin(row.keys, sample.global_keys)] != 0).any()):
+            raise ValueError("Global keys must have zero sampling correction.")
+        if bool(torch.isin(row.queries, sample.global_queries).any()):
+            if not bool(torch.isin(valid_keys, row.keys).all()) or bool((row.log_weights != 0).any()):
+                raise ValueError("Global queries must attend all valid sample keys without correction.")
+        seen[row.head, row.queries.long()] += 1
+    if not bool((seen == 1).all()):
+        raise ValueError("Block-sparse plan must cover every query once per head.")
+
+
+def _row(sample: int, head: int, queries: torch.Tensor, keys: torch.Tensor,
+         weights: torch.Tensor | None = None) -> BlockSparseRow:
+    if weights is None:
+        weights = torch.zeros(keys.numel(), device=keys.device, dtype=torch.float32)
+    return BlockSparseRow(sample, head, queries.long(), keys.long(), weights)
+
+
+def _global_row(sample_id: int, head: int, sample: BasaSample) -> list[BlockSparseRow]:
+    if not sample.global_queries.numel():
+        return []
+    return [_row(sample_id, head, sample.global_queries, torch.cat((sample.video, sample.global_keys)))]
+
+
+def _blocks(video: torch.Tensor, grid: tuple[int, int, int],
+            shape: tuple[int, int, int]) -> list[torch.Tensor]:
+    if len(shape) != 3 or any(type(size) is not int or size < 1 for size in shape):
+        raise ValueError("Block shape must contain three positive integers.")
+    lattice = video.reshape(grid)
+    return [lattice[t:t + shape[0], h:h + shape[1], w:w + shape[2]].reshape(-1)
+            for t in range(0, grid[0], shape[0])
+            for h in range(0, grid[1], shape[1])
+            for w in range(0, grid[2], shape[2])]
+
+
+def inclusion_probabilities(scores: torch.Tensor, budget: int) -> torch.Tensor:
+    """Positive PPS inclusion probabilities whose sum is the integer budget."""
+    if (scores.ndim != 1 or not scores.numel() or type(budget) is not int
+            or not 1 <= budget <= scores.numel() or not bool(torch.isfinite(scores).all())
+            or bool((scores < 0).any())):
+        raise ValueError("Sampling requires finite nonnegative scores and a valid integer budget.")
+    weights = scores.to(torch.float64).clamp_min(1e-30)
+    probabilities = torch.zeros_like(weights)
+    active = torch.ones_like(weights, dtype=torch.bool)
+    remaining = budget
+    while bool(active.any()):
+        candidates = weights[active] * (remaining / weights[active].sum())
+        saturated = candidates >= 1
+        if not bool(saturated.any()):
+            probabilities[active] = candidates
+            break
+        indices = torch.nonzero(active, as_tuple=False).flatten()[saturated]
+        probabilities[indices] = 1
+        active[indices] = False
+        remaining -= indices.numel()
+        if not remaining:
+            break
+    return probabilities
+
+
+def systematic_sample(probabilities: torch.Tensor, offset: float) -> torch.Tensor:
+    """Draw a fixed-size sample with the stated first-order inclusion probabilities."""
+    if (probabilities.ndim != 1 or not probabilities.numel() or not math.isfinite(offset)
+            or not 0 <= offset < 1 or not bool(torch.isfinite(probabilities).all())
+            or bool(((probabilities <= 0) | (probabilities > 1)).any())):
+        raise ValueError("Systematic sampling needs probabilities in (0, 1] and offset in [0, 1).")
+    p = probabilities.to(torch.float64)
+    budget = round(float(p.sum()))
+    if not math.isclose(float(p.sum()), budget, rel_tol=0, abs_tol=1e-7):
+        raise ValueError("Inclusion probabilities must sum to an integer.")
+    points = torch.arange(budget, device=p.device, dtype=p.dtype) + offset
+    return torch.searchsorted(p.cumsum(0), points, right=True).clamp_max(p.numel() - 1)
+
+
+def _centroids(query: torch.Tensor, count: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """One farthest-first intra-block assignment and mean update."""
+    x = query.float()
+    chosen = [0]
+    for _ in range(1, min(count, x.shape[0])):
+        distance = torch.cdist(x, x[chosen]).square().amin(dim=1)
+        distance[chosen] = -1
+        chosen.append(int(distance.argmax()))
+    labels = torch.cdist(x, x[chosen]).argmin(dim=1)
+    centers, weights = [], []
+    for label in range(len(chosen)):
+        members = x[labels == label]
+        if members.numel():
+            centers.append(members.mean(0))
+            weights.append(members.shape[0] / x.shape[0])
+    return torch.stack(centers), torch.tensor(weights, device=x.device)
+
+
+@dataclass(frozen=True)
+class ABPicker:
+    query_block: int = 128
+    key_block: int = 4
+    clusters: int = 4
+    offset: float | None = None
+    generator: torch.Generator | None = None
+
+    def __call__(self, request: BlockSparseRequest) -> BlockSparsePlan:
+        request.validate()
+        if min(self.query_block, self.key_block, self.clusters) < 1:
+            raise ValueError("AB block and cluster sizes must be positive.")
+        rows = []
+        scale = request.scale if request.scale is not None else request.query.shape[-1] ** -0.5
+        for sample_id, sample in enumerate(request.layout.samples):
+            keys = list(sample.video.split(self.key_block))
+            budget = max(1, math.ceil(request.density * len(keys)))
+            for head in range(request.query.shape[1]):
+                kh = head // (request.query.shape[1] // request.key.shape[1])
+                pools = [(block_id, group) for block_id, block in enumerate(keys) for group in block.split(2)]
+                pooled = torch.stack([request.key[index, kh].float().mean(0) for _, index in pools])
+                pool_owners = torch.tensor([block_id for block_id, _ in pools], device=pooled.device)
+                lengths = torch.tensor([index.numel() for _, index in pools], device=pooled.device)
+                for queries in sample.video.split(self.query_block):
+                    if budget == len(keys):
+                        probabilities = torch.ones(len(keys), device=pooled.device, dtype=torch.float64)
+                        selected = torch.arange(len(keys), device=pooled.device)
+                    else:
+                        centers, weights = _centroids(request.query[queries, head], self.clusters)
+                        logits = centers @ pooled.T * scale + lengths.float().log()
+                        masses = (logits.softmax(-1) * weights[:, None]).sum(0)
+                        scores = masses.new_zeros(len(keys)).index_add_(0, pool_owners, masses)
+                        probabilities = inclusion_probabilities(scores, budget)
+                        if self.offset is None and self.generator is None:
+                            raise ValueError("AB sampling requires an explicit generator or systematic offset.")
+                        offset = (self.offset if self.offset is not None else
+                                  float(torch.rand((), device=pooled.device, generator=self.generator)))
+                        selected = systematic_sample(probabilities, offset)
+                    selected_keys = torch.cat([keys[int(i)] for i in selected])
+                    correction = torch.cat([(-probabilities[int(i)].log()).expand(keys[int(i)].numel())
+                                            for i in selected]).float()
+                    rows.append(_row(sample_id, head, queries, torch.cat((selected_keys, sample.global_keys)),
+                                     torch.cat((correction, correction.new_zeros(sample.global_keys.numel())))))
+                rows.extend(_global_row(sample_id, head, sample))
+        return BlockSparsePlan(tuple(rows))
+
+
+@dataclass(frozen=True)
+class SpadeHeadPolicy:
+    local_blocks: int = 0
+    keep_fraction: float = 1.0
+
+
+class SpadePolicyFunction(Protocol):
+    def __call__(self, *, head: int, score: float, request: BlockSparseRequest) -> SpadeHeadPolicy: ...
+
+
+@dataclass(frozen=True)
+class SPADEPicker:
+    candidates: tuple[tuple[int, int, int], ...] = ((1, 4, 4), (2, 2, 4), (4, 2, 2))
+    policy: SpadePolicyFunction | None = None
+
+    def __call__(self, request: BlockSparseRequest) -> BlockSparsePlan:
+        request.validate()
+        if not self.candidates:
+            raise ValueError("SPADE requires at least one 3-D blocking candidate.")
+        rows = []
+        for sample_id, sample in enumerate(request.layout.samples):
+            candidates = [_blocks(sample.video, sample.grid, shape) for shape in self.candidates]
+            for head in range(request.query.shape[1]):
+                scores = []
+                for blocks in candidates:
+                    score = sum(float(F.normalize(request.query[b, head].float(), dim=-1).sum(0).square().sum())
+                                for b in blocks)
+                    scores.append(score)
+                winner = max(range(len(scores)), key=scores.__getitem__)
+                blocks = candidates[winner]
+                policy = (self.policy(head=head, score=scores[winner], request=request) if self.policy
+                          else SpadeHeadPolicy(keep_fraction=request.density))
+                if (not isinstance(policy, SpadeHeadPolicy) or type(policy.local_blocks) is not int
+                        or policy.local_blocks < 0 or not math.isfinite(policy.keep_fraction)
+                        or not 0 < policy.keep_fraction <= 1):
+                    raise ValueError("SPADE policy must return a valid per-head sparsity scheme.")
+                kh = head // (request.query.shape[1] // request.key.shape[1])
+                key_summary = torch.stack([request.key[b, kh].float().mean(0) for b in blocks])
+                for i, queries in enumerate(blocks):
+                    q_summary = request.query[queries, head].float().mean(0)
+                    importance = key_summary @ q_summary
+                    keep = max(1, math.ceil(policy.keep_fraction * len(blocks)))
+                    selected = set(importance.topk(keep).indices.tolist())
+                    selected.update(range(max(0, i - policy.local_blocks), min(len(blocks), i + policy.local_blocks + 1)))
+                    video_keys = torch.cat([blocks[j] for j in sorted(selected)])
+                    rows.append(_row(sample_id, head, queries, torch.cat((video_keys, sample.global_keys))))
+                rows.extend(_global_row(sample_id, head, sample))
+        return BlockSparsePlan(tuple(rows))
+
+
+@dataclass
+class _ClusterState:
+    signature: tuple
+    step: int
+    labels: torch.Tensor
+    subset: torch.Tensor
+    centers: torch.Tensor
+
+
+class HVAState:
+    """Transient, bounded assignments for a single explicitly identified clip."""
+
+    def __init__(self, clip: str, *, max_entries: int, max_tokens: int, max_bytes: int = 64 * 1024 * 1024):
+        if (not clip or type(max_entries) is not int or max_entries < 1 or type(max_tokens) is not int
+                or max_tokens < 1 or type(max_bytes) is not int or max_bytes < 1):
+            raise ValueError("HVA requires a clip identifier and positive state limits.")
+        self.clip, self.max_entries, self.max_tokens, self.max_bytes = clip, max_entries, max_tokens, max_bytes
+        self._states: dict[tuple, _ClusterState] = {}
+
+    def clear(self) -> None:
+        self._states.clear()
+
+    def __getstate__(self):
+        raise TypeError("HVA clip state is transient and cannot be serialized.")
+
+    def update(self, x: torch.Tensor, grid: tuple[int, int, int], block: tuple[int, int, int],
+               *, key: tuple, step: int, anchor_interval: int, subset_fraction: float,
+               indices: torch.Tensor) -> torch.Tensor:
+        signature = (grid, block, tuple(x.shape), str(x.dtype), str(x.device), tuple(indices.tolist()))
+        old = self._states.get(key)
+        if old is not None and (old.signature != signature or step <= old.step):
+            raise ValueError("HVA state lineage changed or the step did not advance.")
+        if old is None:
+            if len(self._states) >= self.max_entries:
+                raise ValueError("HVA state entry limit exceeded.")
+            used = sum(int(state.labels.numel()) for state in self._states.values())
+            if used + x.shape[0] > self.max_tokens:
+                raise ValueError("HVA state token limit exceeded.")
+        anchor = old is None or step % anchor_interval == 0 or step != old.step + 1
+        data = x.detach().float()
+        if anchor:
+            lattice = torch.arange(x.shape[0], device=x.device).reshape(grid)
+            blocks = _blocks(lattice.reshape(-1), grid, block)
+            centers = torch.stack([data[index].mean(0) for index in blocks])
+            dims = tuple(math.ceil(grid[i] / block[i]) for i in range(3))
+            axes = [torch.arange(size, device=x.device) for size in dims]
+            center_coords = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
+            axes = [torch.arange(size, device=x.device) for size in grid]
+            token_coords = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
+            home = torch.div(token_coords, torch.tensor(block, device=x.device), rounding_mode="floor")
+            local = (home[:, None, :] - center_coords[None, :, :]).abs().amax(-1) <= 1
+            distances = torch.cdist(data, centers).masked_fill(~local, float("inf"))
+            labels = distances.argmin(-1)
+            if centers.shape[0] > 1:
+                nearest = distances.topk(2, largest=False).values
+                ratio = nearest[:, 0] / nearest[:, 1].clamp_min(1e-12)
+                ratio = torch.nan_to_num(ratio, nan=0.0)
+            else:
+                ratio = data.new_zeros(x.shape[0])
+            count = min(x.shape[0], max(1, math.ceil(subset_fraction * x.shape[0])))
+            subset = ratio.topk(count).indices
+        else:
+            labels, centers, subset = old.labels.clone(), old.centers, old.subset
+            labels[subset] = torch.cdist(data[subset], centers).argmin(-1)
+        sums = torch.zeros_like(centers).index_add_(0, labels, data)
+        counts = torch.bincount(labels, minlength=centers.shape[0]).to(sums.dtype)
+        centers = torch.where(counts[:, None] > 0, sums / counts.clamp_min(1)[:, None], centers)
+        state = _ClusterState(signature, step, labels.detach(), subset.detach(), centers.detach())
+        states = (entry for existing_key, entry in self._states.items() if existing_key != key)
+        size = sum(tensor.numel() * tensor.element_size() for entry in states
+                   for tensor in (entry.labels, entry.subset, entry.centers))
+        size += sum(tensor.numel() * tensor.element_size() for tensor in (state.labels, state.subset, state.centers))
+        if size > self.max_bytes:
+            raise ValueError("HVA state byte limit exceeded.")
+        self._states[key] = state
+        return labels
+
+
+@dataclass(frozen=True)
+class HVAPicker:
+    state: HVAState
+    block: tuple[int, int, int] = (1, 4, 4)
+    anchor_interval: int = 4
+    subset_fraction: float = 0.25
+    query_tile: int = 128
+    key_tile: int = 128
+
+    def __call__(self, request: BlockSparseRequest) -> BlockSparsePlan:
+        saved = self.state._states.copy()
+        try:
+            return self._plan(request)
+        except Exception:
+            self.state._states = saved
+            raise
+
+    def _plan(self, request: BlockSparseRequest) -> BlockSparsePlan:
+        request.validate()
+        if (request.clip != self.state.clip or not request.clip or type(self.anchor_interval) is not int
+                or self.anchor_interval < 1 or not 0 < self.subset_fraction <= 1
+                or type(self.query_tile) is not int or type(self.key_tile) is not int
+                or min(self.query_tile, self.key_tile) < 1):
+            raise ValueError("HVA requires matching clip lineage and valid refresh, subset, and tile settings.")
+        _blocks(request.layout.samples[0].video, request.layout.samples[0].grid, self.block)
+        rows = []
+        for sample_id, sample in enumerate(request.layout.samples):
+            for head in range(request.query.shape[1]):
+                kh = head // (request.query.shape[1] // request.key.shape[1])
+                prefix = (request.branch, request.layer, sample_id, head)
+                kwargs = dict(grid=sample.grid, block=self.block, step=request.step,
+                              anchor_interval=self.anchor_interval, subset_fraction=self.subset_fraction,
+                              indices=sample.video)
+                q_labels = self.state.update(request.query[sample.video, head], key=(*prefix, "q"), **kwargs)
+                k_labels = self.state.update(request.key[sample.video, kh], key=(*prefix, "k"), **kwargs)
+                q_groups = [sample.video[q_labels == i] for i in q_labels.unique().tolist()]
+                k_groups = [sample.video[k_labels == i] for i in k_labels.unique().tolist()]
+                k_centers = torch.stack([request.key[group, kh].float().mean(0) for group in k_groups])
+                keep = max(1, math.ceil(request.density * len(k_groups)))
+                groups = []
+                for q_group in q_groups:
+                    q_center = request.query[q_group, head].float().mean(0)
+                    selected = set((k_centers @ q_center).topk(keep).indices.tolist())
+                    groups.append((q_group, selected))
+
+                sizes = tuple(group.numel() for group in k_groups)
+                global_size = sample.global_keys.numel()
+
+                def cost(queries: torch.Tensor, selected: set[int], sizes=sizes, global_size=global_size) -> int:
+                    size = sum(sizes[i] for i in selected) + global_size
+                    return math.ceil(queries.numel() / self.query_tile) * math.ceil(size / self.key_tile)
+
+                # Merge only when CTA-aligned work is reduced; union preserves all prior keys.
+                changed = True
+                while changed:
+                    changed = False
+                    for i in range(len(groups)):
+                        for j in range(i + 1, len(groups)):
+                            qi, ki = groups[i]
+                            qj, kj = groups[j]
+                            merged_q, merged_k = torch.cat((qi, qj)), ki | kj
+                            if cost(merged_q, merged_k) < cost(qi, ki) + cost(qj, kj):
+                                groups[i] = (merged_q, merged_k)
+                                groups.pop(j)
+                                changed = True
+                                break
+                        if changed:
+                            break
+                for queries, selected in groups:
+                    keys = torch.cat([k_groups[i] for i in sorted(selected)] + [sample.global_keys])
+                    rows.append(_row(sample_id, head, queries, keys))
+                rows.extend(_global_row(sample_id, head, sample))
+        return BlockSparsePlan(tuple(rows))
+
+
+def block_sparse_attention(
+    request: BlockSparseRequest, value: torch.Tensor, picker: BlockSparsePicker, *,
+    attn_mask: torch.Tensor | None = None, is_causal: bool = False,
+    sink_logits: torch.Tensor | None = None, softcap: float = 0.0,
+    scheduler: BlockSparseScheduler | None = None, query_chunk: int = 128,
+) -> torch.Tensor:
+    """Execute a selector plan in original token order with sample-local visibility.
+
+    Sink logits have shape [sinks, query_heads] and contribute to the softmax
+    denominator with zero values. SIP's inverse probabilities are added after
+    softcap; its normalized output is a ratio estimator and can be biased.
+    """
+    request.validate()
+    q, k = request.query, request.key
+    if value.shape != k.shape or value.device != k.device or value.dtype != k.dtype:
+        raise ValueError("Block-sparse attention requires matching K/V shape, device, and dtype.")
+    if (type(is_causal) is not bool or not math.isfinite(softcap) or softcap < 0
+            or type(query_chunk) is not int or query_chunk < 1):
+        raise ValueError("Invalid causal or softcap setting.")
+    if sink_logits is not None and (sink_logits.ndim != 2 or sink_logits.shape[1] != q.shape[1]
+                                    or sink_logits.device != q.device or not sink_logits.is_floating_point()):
+        raise ValueError("Sink logits must have shape [sinks, query_heads] on the attention device.")
+    if attn_mask is not None and (attn_mask.device != q.device or attn_mask.ndim not in (2, 3)
+                                  or attn_mask.shape[-2:] != (q.shape[0], k.shape[0])
+                                  or attn_mask.ndim == 3 and attn_mask.shape[0] not in (1, q.shape[1])
+                                  or attn_mask.dtype != torch.bool and not attn_mask.is_floating_point()):
+        raise ValueError("Attention mask must be bool or additive [tokens, tokens] or [heads, tokens, tokens].")
+    plan = picker(request)
+    _validate_plan(request, plan)
+    order = tuple(range(len(plan.rows))) if scheduler is None else scheduler(plan)
+    if tuple(sorted(order)) != tuple(range(len(plan.rows))):
+        raise ValueError("Block-sparse scheduler must return a permutation of all row indices.")
+    dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    result = torch.empty_like(q)
+    scale = request.scale if request.scale is not None else q.shape[-1] ** -0.5
+    for row_index in order:
+        row = plan.rows[row_index]
+        kh = row.head // (q.shape[1] // k.shape[1])
+        for queries in row.queries.split(query_chunk):
+            scores = q[queries, row.head].to(dtype) @ k[row.keys, kh].to(dtype).T * scale
+            if softcap:
+                scores = softcap * torch.tanh(scores / softcap)
+            scores = scores + row.log_weights.to(dtype)[None, :]
+            if attn_mask is not None:
+                mask = attn_mask if attn_mask.ndim == 2 else attn_mask[0 if attn_mask.shape[0] == 1 else row.head]
+                selected = mask[queries[:, None], row.keys[None, :]]
+                scores = scores.masked_fill(~selected, float("-inf")) if selected.dtype == torch.bool else scores + selected
+            if is_causal:
+                scores = scores.masked_fill(row.keys[None, :] > queries[:, None], float("-inf"))
+            key_count = scores.shape[1]
+            if sink_logits is not None and sink_logits.numel():
+                sinks = sink_logits[:, row.head].to(dtype).expand(scores.shape[0], -1)
+                scores = torch.cat((scores, sinks), dim=-1)
+            fully_masked = torch.isneginf(scores).all(dim=-1, keepdim=True)
+            safe_scores = torch.where(fully_masked, torch.zeros_like(scores), scores)
+            probabilities = torch.softmax(safe_scores, dim=-1).masked_fill(fully_masked, 0)[:, :key_count]
+            result[queries, row.head] = (probabilities @ value[row.keys, kh].to(dtype)).to(q.dtype)
+    return result

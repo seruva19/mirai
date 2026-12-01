@@ -411,6 +411,7 @@ class LingBotVideoAttention(nn.Module):
         # together instead of materializing a second full attention matrix.
         self._mirai_last_received_attention = None
         basa_policy = getattr(self, "_mirai_basa_policy", None)
+        block_sparse_policy = getattr(self, "_mirai_block_sparse_policy", None)
         sparse_cache = getattr(self, "_mirai_sparse_cache", None)
         sparse_out = None
         if sparse_cache is not None:
@@ -425,6 +426,18 @@ class LingBotVideoAttention(nn.Module):
             )
         if sparse_out is not None:
             out = sparse_out.reshape(B, S, self.num_heads, self.head_dim)
+        elif block_sparse_policy is not None:
+            if self.training or parallel_config is not None or self._mirai_capture_received_attention or self.backend != "auto":
+                raise ValueError("Block-sparse attention requires single-device inference with automatic backend and no score capture.")
+            run = getattr(self, "_mirai_block_sparse_run", None)
+            if run is None:
+                raise ValueError("Block-sparse attention requires a clip-scoped inference run.")
+            out = run.attention(
+                q.reshape(-1, self.num_heads, self.head_dim),
+                k.reshape(-1, self.num_heads, self.head_dim),
+                v.reshape(-1, self.num_heads, self.head_dim),
+                layout=self._mirai_basa_layout, layer=self._mirai_block_sparse_layer,
+            ).reshape(B, S, self.num_heads, self.head_dim)
         elif basa_policy is not None:
             if self.training or parallel_config is not None or self._mirai_capture_received_attention:
                 raise ValueError("BASA requires single-device inference without attention-score capture.")

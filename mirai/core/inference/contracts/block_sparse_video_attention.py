@@ -1,0 +1,355 @@
+"""Behavioral contracts for the video block-sparse reference."""
+
+import math
+import os
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from mirai.core.models.basa_attention import BasaLayout, BasaSample
+from mirai.core.models.block_sparse_video_attention import (
+    ABPicker,
+    BlockSparsePlan,
+    BlockSparsePolicy,
+    BlockSparseRequest,
+    BlockSparseRow,
+    HVAPicker,
+    HVAState,
+    SPADEPicker,
+    SpadeHeadPolicy,
+    block_sparse_attention,
+    inclusion_probabilities,
+    systematic_sample,
+)
+
+
+def _layout(device="cpu"):
+    def indices(start, stop):
+        return torch.arange(start, stop, device=device)
+
+    return BasaLayout((
+        BasaSample(indices(0, 12), indices(12, 15), indices(12, 14), (2, 3, 2)),
+        BasaSample(indices(15, 21), indices(21, 23), indices(21, 23), (1, 2, 3)),
+    ), 23)
+
+
+def _inputs(device="cpu", dtype=torch.float32):
+    generator = torch.Generator(device=device).manual_seed(410)
+    return tuple(torch.randn(23, heads, 4, device=device, dtype=dtype, generator=generator)
+                 for heads in (4, 2, 2))
+
+
+def _dense(q, k, v, layout, *, mask=None, causal=False, scale=None, sink=None, softcap=0.0):
+    output = torch.empty_like(q)
+    dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    for sample in layout.samples:
+        queries = torch.cat((sample.video, sample.global_queries))
+        keys = torch.cat((sample.video, sample.global_keys))
+        for head in range(q.shape[1]):
+            kh = head // (q.shape[1] // k.shape[1])
+            logits = q[queries, head].to(dtype) @ k[keys, kh].to(dtype).T
+            logits = logits * (scale if scale is not None else q.shape[-1] ** -0.5)
+            if softcap:
+                logits = softcap * torch.tanh(logits / softcap)
+            if mask is not None:
+                selected = (mask if mask.ndim == 2 else mask[head])[queries[:, None], keys[None, :]]
+                logits = logits.masked_fill(~selected, -torch.inf) if selected.dtype == torch.bool else logits + selected
+            if causal:
+                logits = logits.masked_fill(keys[None, :] > queries[:, None], -torch.inf)
+            if sink is not None:
+                logits = torch.cat((logits, sink[:, head].to(dtype).expand(queries.numel(), -1)), dim=-1)
+            probability = torch.nan_to_num(logits.softmax(-1), nan=0.0)[:, :keys.numel()]
+            output[queries, head] = (probability @ v[keys, kh].to(dtype)).to(q.dtype)
+    return output
+
+
+@pytest.mark.parametrize("kind", ["ab", "hva", "spade"])
+@pytest.mark.parametrize("causal,mask_kind", [(False, "none"), (True, "bool"), (False, "additive")])
+def test_full_density_matches_dense_with_padding_masks_and_sink(kind, causal, mask_kind):
+    q, k, v = _inputs(dtype=torch.float64)
+    layout = _layout()
+    request = BlockSparseRequest(q, k, layout, density=1.0, scale=0.31, clip="clip")
+    pickers = {
+        "ab": ABPicker(query_block=5, key_block=4),
+        "hva": HVAPicker(HVAState("clip", max_entries=16, max_tokens=200), block=(1, 2, 2)),
+        "spade": SPADEPicker(candidates=((1, 2, 2), (2, 1, 2))),
+    }
+    mask = None
+    if mask_kind == "bool":
+        mask = torch.ones(23, 23, dtype=torch.bool)
+        mask[:, 2] = False
+    elif mask_kind == "additive":
+        mask = torch.zeros(4, 23, 23, dtype=torch.float64)
+        mask[:, :, 3] = -1.2
+    sink = torch.tensor([[0.2, -0.4, 0.1, 0.7]], dtype=q.dtype)
+    actual = block_sparse_attention(request, v, pickers[kind], attn_mask=mask,
+                                    is_causal=causal, sink_logits=sink, softcap=1.7)
+    expected = _dense(q, k, v, layout, mask=mask, causal=causal, scale=0.31, sink=sink, softcap=1.7)
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+    assert actual.dtype == q.dtype
+
+
+def test_systematic_pps_unbiased_totals_and_biased_ratio():
+    probabilities = inclusion_probabilities(torch.tensor([3.0, 8.0, 1.0]), 2)
+    torch.testing.assert_close(probabilities, torch.tensor([0.75, 1.0, 0.25], dtype=torch.float64))
+    mass = torch.tensor([1.0, 3.0, 10.0], dtype=torch.float64)
+    numerator = mass * torch.tensor([0.0, 1.0, 1.0], dtype=torch.float64)
+    totals, ratios = [], []
+    for offset in (0.125, 0.375, 0.625, 0.875):
+        selected = systematic_sample(probabilities, offset)
+        denominator_hat = (mass[selected] / probabilities[selected]).sum()
+        numerator_hat = (numerator[selected] / probabilities[selected]).sum()
+        totals.append(torch.stack((numerator_hat, denominator_hat)))
+        ratios.append(numerator_hat / denominator_hat)
+    torch.testing.assert_close(torch.stack(totals).mean(0), torch.stack((numerator.sum(), mass.sum())))
+    assert not math.isclose(float(torch.stack(ratios).mean()), float(numerator.sum() / mass.sum()))
+
+
+def test_ab_requires_owned_rng_and_dense_does_not_consume_it():
+    q, k, v = _inputs()
+    generator = torch.Generator().manual_seed(19)
+    before = generator.get_state().clone()
+    picker = ABPicker(query_block=4, key_block=2, generator=generator)
+    block_sparse_attention(BlockSparseRequest(q, k, _layout(), density=1), v, picker)
+    assert torch.equal(generator.get_state(), before)
+    with pytest.raises(ValueError, match="explicit generator"):
+        ABPicker(key_block=2)(BlockSparseRequest(q, k, _layout(), density=0.5))
+    first = ABPicker(key_block=2, generator=torch.Generator().manual_seed(9))
+    second = ABPicker(key_block=2, generator=torch.Generator().manual_seed(9))
+    request = BlockSparseRequest(q, k, _layout(), density=0.5)
+    torch.testing.assert_close(block_sparse_attention(request, v, first), block_sparse_attention(request, v, second))
+
+
+def test_scheduler_reorders_rows_without_changing_results():
+    q, k, v = _inputs()
+    request = BlockSparseRequest(q, k, _layout(), density=0.5)
+    picker = ABPicker(query_block=4, key_block=2, offset=0.31)
+    original = block_sparse_attention(request, v, picker)
+    reverse = block_sparse_attention(request, v, picker, scheduler=lambda plan: tuple(reversed(range(len(plan.rows)))))
+    torch.testing.assert_close(original, reverse)
+    with pytest.raises(ValueError, match="permutation"):
+        block_sparse_attention(request, v, picker, scheduler=lambda plan: (0,))
+
+
+def test_fully_masked_queries_have_zero_output_and_finite_gradients():
+    q, k, v = (tensor.requires_grad_() for tensor in _inputs())
+    mask = torch.zeros(23, 23, dtype=torch.bool)
+    request = BlockSparseRequest(q, k, _layout())
+    output = block_sparse_attention(request, v, ABPicker(), attn_mask=mask, query_chunk=2)
+    assert torch.equal(output, torch.zeros_like(output))
+    output.sum().backward()
+    assert all(tensor.grad is not None and torch.isfinite(tensor.grad).all() for tensor in (q, k, v))
+    assert all(torch.equal(tensor.grad, torch.zeros_like(tensor)) for tensor in (q, k, v))
+
+
+def test_plan_rejects_cross_sample_missing_global_and_corrected_global():
+    q, k, v = _inputs()
+    request = BlockSparseRequest(q, k, _layout())
+    valid = ABPicker()(request)
+    original = valid.rows[0]
+    assert original.sample == 0
+    for keys, weights in (
+        (torch.cat((original.keys, torch.tensor([15]))), torch.cat((original.log_weights, torch.zeros(1)))),
+        (original.keys[:-1], original.log_weights[:-1]),
+        (original.keys, torch.where(original.keys == 12, 1.0, original.log_weights)),
+    ):
+        bad = BlockSparseRow(0, original.head, original.queries, keys, weights)
+        invalid_plan = BlockSparsePlan((bad, *valid.rows[1:]))
+        with pytest.raises(ValueError):
+            block_sparse_attention(request, v, lambda _, plan=invalid_plan: plan)
+    text_row = next(row for row in valid.rows if row.sample == 0 and bool((row.queries == 12).any()))
+    corrected = BlockSparseRow(text_row.sample, text_row.head, text_row.queries, text_row.keys,
+                               torch.where(text_row.keys == 0, 1.0, text_row.log_weights))
+    rows = tuple(corrected if row is text_row else row for row in valid.rows)
+    with pytest.raises(ValueError, match="without correction"):
+        block_sparse_attention(request, v, lambda _: BlockSparsePlan(rows))
+
+
+def test_hva_clip_step_branch_lineage_and_bounded_rollback():
+    q, k, v = _inputs()
+    state = HVAState("clip-a", max_entries=16, max_tokens=200)
+    picker = HVAPicker(state, block=(1, 2, 2), anchor_interval=2, subset_fraction=0.25)
+    make = lambda step, branch="cond", clip="clip-a": BlockSparseRequest(  # noqa: E731
+        q + step * 0.01, k, _layout(), density=0.5, step=step, branch=branch, clip=clip)
+    block_sparse_attention(make(0), v, picker)
+    first = state._states[("cond", 0, 0, 0, "q")]
+    assert 0 < first.subset.numel() < first.labels.numel()
+    block_sparse_attention(make(1), v, picker)
+    assert state._states[("cond", 0, 0, 0, "q")].step == 1
+    block_sparse_attention(make(2), v, picker)
+    with pytest.raises(ValueError, match="did not advance"):
+        block_sparse_attention(make(2), v, picker)
+    with pytest.raises(ValueError, match="clip lineage"):
+        block_sparse_attention(make(3, clip="clip-b"), v, picker)
+    before = dict(state._states)
+    with pytest.raises(ValueError, match="entry limit"):
+        block_sparse_attention(make(0, branch="uncond"), v, picker)
+    assert state._states == before
+    state.clear()
+    assert not state._states
+    bounded = HVAState("clip-a", max_entries=16, max_tokens=200, max_bytes=1)
+    with pytest.raises(ValueError, match="byte limit"):
+        block_sparse_attention(make(0), v, HVAPicker(bounded))
+    assert not bounded._states
+
+
+def test_hva_cfg_branches_have_independent_state():
+    q, k, v = _inputs()
+    state = HVAState("clip", max_entries=32, max_tokens=400)
+    picker = HVAPicker(state, block=(1, 2, 2))
+    for step, branch in ((0, "cond"), (0, "uncond"), (1, "cond")):
+        request = BlockSparseRequest(q, k, _layout(), density=0.5, step=step, branch=branch, clip="clip")
+        block_sparse_attention(request, v, picker)
+    assert state._states[("cond", 0, 0, 0, "q")].step == 1
+    assert state._states[("uncond", 0, 0, 0, "q")].step == 0
+
+
+def test_spade_policy_is_evaluated_per_head_with_inference_state():
+    q, k, v = _inputs()
+    calls = []
+
+    def policy(*, head, score, request):
+        calls.append((head, request.layer, request.step, request.branch, score))
+        return SpadeHeadPolicy(local_blocks=0, keep_fraction=1.0 if head == 0 else 0.25)
+
+    request = BlockSparseRequest(q, k, _layout(), density=0.5, layer=3, step=4, branch="uncond")
+    plan = SPADEPicker(candidates=((1, 2, 2), (2, 1, 2)), policy=policy)(request)
+    assert {call[0] for call in calls} == set(range(4))
+    assert all(call[1:4] == (3, 4, "uncond") for call in calls)
+    sample = _layout().samples[0]
+    dense = [row for row in plan.rows if row.sample == 0 and row.head == 0 and bool(torch.isin(row.queries, sample.video).all())]
+    sparse = [row for row in plan.rows if row.sample == 0 and row.head == 1 and bool(torch.isin(row.queries, sample.video).all())]
+    assert all(row.keys.numel() == 14 for row in dense)
+    assert all(row.keys.numel() < 14 for row in sparse)
+
+
+def test_config_defaults_and_reference_modes():
+    from mirai.config.schema import ConfigError, TrainingConfig
+
+    assert TrainingConfig.from_dict({}).inference.sparse_attention_mode == "dense"
+    for mode in ("ab_sparse", "hva", "spade"):
+        cfg = TrainingConfig.from_dict({"inference": {"sparse_attention_mode": mode,
+                                                       "sparse_attention_density": 0.25}})
+        assert cfg.inference.sparse_attention_mode == mode
+        assert cfg.inference.sparse_attention_density == 0.25
+    for inference in (
+        {"sparse_attention_mode": "hva_triton"},
+        {"sparse_attention_mode": "spade", "sparse_attention_layout": "1d"},
+        {"sparse_attention_density": 0},
+        {"sparse_attention_density": float("nan")},
+    ):
+        with pytest.raises(ConfigError):
+            TrainingConfig.from_dict({"inference": inference})
+
+
+@pytest.mark.parametrize("mode", ["ab_sparse", "hva", "spade"])
+def test_lingbot_binding_dense_parity_and_exception_cleanup(mode):
+    from types import SimpleNamespace
+
+    from mirai.core.models.lingbot_video.basa import (
+        bind_lingbot_block_sparse, bind_lingbot_block_sparse_run, lingbot_basa_layout,
+    )
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import LingBotVideoAttention
+
+    torch.manual_seed(81)
+    attention = LingBotVideoAttention(16, 2, 1e-6, False, True).eval()
+    hidden = torch.randn(1, 7, 16)
+    rotary = torch.ones(1, 7, 4, dtype=torch.complex64)
+    transformer = SimpleNamespace(blocks=[SimpleNamespace(attn=attention)])
+    with torch.inference_mode():
+        dense = attention(hidden, rotary)
+        assert not hasattr(attention, "_mirai_block_sparse_policy")
+        bind_lingbot_block_sparse(transformer, BlockSparsePolicy(mode, density=1.0))
+        attention._mirai_basa_layout = lingbot_basa_layout((1, 2, 3), [1], 1, None, device="cpu")
+        with pytest.raises(ValueError, match="clip-scoped"):
+            attention(hidden, rotary)
+        with pytest.raises(RuntimeError, match="interrupt"):
+            with bind_lingbot_block_sparse_run(transformer, 42) as run:
+                run.begin_branch(0, "cond")
+                actual = attention(hidden, rotary)
+                run.end_branch()
+                raise RuntimeError("interrupt")
+        torch.testing.assert_close(actual, dense, rtol=2e-5, atol=2e-5)
+        assert not hasattr(attention, "_mirai_block_sparse_run")
+        assert not hasattr(transformer, "_mirai_block_sparse_run")
+        assert not run.state._states and not run.generators
+
+
+def test_unsupported_provider_policies_fail_before_binding():
+    from mirai.core.models.agnes_video.pipeline import AgnesVideoPipeline
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    policy = BlockSparsePolicy("hva")
+    with pytest.raises(ValueError, match="only BASA"):
+        AgnesVideoPipeline.configure_sparse_attention(None, policy)
+    with pytest.raises(ValueError, match="only BASA"):
+        Magi2PreviewPipeline.configure_sparse_attention(None, policy)
+
+
+def test_native_loop_scopes_step_and_cfg_branch_even_on_failure():
+    from mirai.core.training.preview.preview import run_native_denoise_loop
+
+    class Run:
+        def __init__(self):
+            self.current = None
+            self.visits = []
+
+        def begin_branch(self, step, branch):
+            assert self.current is None
+            self.current = (step, branch)
+            self.visits.append(self.current)
+
+        def end_branch(self):
+            self.current = None
+
+    class Pipeline:
+        def __init__(self, run):
+            self.model, self.run = torch.nn.Linear(1, 1), run
+            self.fail = False
+
+        def get_training_model(self): return self.model
+        def load_text_encoder(self, *, device): pass
+        def offload_text_encoder(self): pass
+        def encode_prompt(self, prompt, *, device): return torch.ones(1, 1, 1, device=device)
+        def preview_latent_geometry(self, **kwargs): return (1, 1, 1, 1)
+        def resolve_flow_shift_for_latent_shape(self, shape): return 1.0
+
+        def forward(self, sample, timestep, text):
+            assert self.run.current is not None
+            if self.fail:
+                raise RuntimeError("interrupt")
+            return sample * 0 + text["t5"].mean()
+
+    run = Run()
+    pipeline = Pipeline(run)
+    kwargs = dict(pipeline=pipeline, prompt="a", negative_prompt="b", cfg_scale=2,
+                  seed=2, step=0, denoise_steps=2, scheduler="euler", solver_name="euler",
+                  frame_count=1, height=8, width=8, cfg_mode="sequential", block_sparse_run=run)
+    run_native_denoise_loop(**kwargs)
+    assert run.visits == [(0, "cond"), (0, "uncond"), (1, "cond"), (1, "uncond")]
+    assert run.current is None
+    pipeline.fail = True
+    with pytest.raises(RuntimeError, match="interrupt"):
+        run_native_denoise_loop(**kwargs)
+    assert run.current is None
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+def test_cuda_dense_reference_with_lease():
+    from pathlib import Path
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0):
+        q, k, v = _inputs("cuda", torch.bfloat16)
+        layout = _layout("cuda")
+        actual = block_sparse_attention(BlockSparseRequest(q, k, layout), v, ABPicker())
+        for sample in layout.samples:
+            queries = torch.cat((sample.video, sample.global_queries))
+            keys = torch.cat((sample.video, sample.global_keys))
+            dense = F.scaled_dot_product_attention(q[queries].transpose(0, 1),
+                                                  k[keys].repeat_interleave(2, 1).transpose(0, 1),
+                                                  v[keys].repeat_interleave(2, 1).transpose(0, 1))
+            torch.testing.assert_close(actual[queries], dense.transpose(0, 1), rtol=0.03, atol=0.03)

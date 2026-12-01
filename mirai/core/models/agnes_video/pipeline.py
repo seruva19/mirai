@@ -53,6 +53,8 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
     REQUIRED_BATCH_KEYS_BY_STRATEGY = {"text_to_video": ["audio_latents"], "image_to_video": ["audio_latents"]}
 
     def configure_sparse_attention(self, policy):
+        if policy.mode != "basa":
+            raise ValueError("Agnes supports only BASA sparse attention.")
         from mirai.core.models.agnes_video.basa import bind_agnes_basa
         bind_agnes_basa(self.transformer, policy)
 

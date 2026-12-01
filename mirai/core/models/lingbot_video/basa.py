@@ -2,8 +2,10 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+import hashlib
 import math
 import time
+import uuid
 
 import torch
 
@@ -237,6 +239,84 @@ def bind_lingbot_basa(transformer, policy):
     for index, block in enumerate(transformer.blocks):
         block.attn._mirai_basa_policy = policy
         block.attn._mirai_basa_layer = index
+
+
+def bind_lingbot_block_sparse(transformer, policy):
+    if getattr(transformer, "_mirai_basa_layout_factory", None) is not None:
+        raise ValueError("Block-sparse attention cannot share another sparse-attention binding.")
+    if any(block.attn.backend != "auto" for block in transformer.blocks):
+        raise ValueError("Block-sparse reference requires the automatic attention backend.")
+    transformer._mirai_basa_layout_factory = lingbot_basa_layout
+    transformer._mirai_block_sparse_policy = policy
+    for index, block in enumerate(transformer.blocks):
+        block.attn._mirai_block_sparse_policy = policy
+        block.attn._mirai_block_sparse_layer = index
+
+
+class LingBotBlockSparseRun:
+    def __init__(self, policy, seed):
+        from mirai.core.models.block_sparse_video_attention import HVAState
+
+        self.policy = policy
+        self.seed = int(seed)
+        self.clip = uuid.uuid4().hex
+        self.state = HVAState(self.clip, max_entries=8192, max_tokens=2_000_000)
+        self.generators = {}
+        self.branch = None
+        self.step = None
+
+    def begin_branch(self, step, branch):
+        if self.branch is not None or type(step) is not int or step < 0 or branch not in {"cond", "uncond"}:
+            raise ValueError("Block-sparse inference requires a non-overlapping step and CFG branch.")
+        self.step, self.branch = step, branch
+
+    def end_branch(self):
+        self.step, self.branch = None, None
+
+    def attention(self, query, key, value, *, layout, layer):
+        from mirai.core.models.block_sparse_video_attention import (
+            ABPicker, BlockSparseRequest, HVAPicker, SPADEPicker, block_sparse_attention,
+        )
+
+        if self.branch is None or self.step is None:
+            raise ValueError("Block-sparse attention requires a clip-scoped step and CFG branch.")
+        if layout.tokens > 1024:
+            raise ValueError("Block-sparse eager reference is limited to 1024 packed tokens.")
+        request = BlockSparseRequest(query, key, layout, density=self.policy.density,
+                                     step=self.step, branch=self.branch, layer=layer, clip=self.clip)
+        if self.policy.mode == "ab_sparse":
+            generator_key = (self.branch, layer, str(query.device))
+            if generator_key not in self.generators:
+                digest = hashlib.sha256(f"{self.seed}:{self.branch}:{layer}".encode()).digest()
+                generator = torch.Generator(device=query.device)
+                generator.manual_seed(int.from_bytes(digest[:8], "little"))
+                self.generators[generator_key] = generator
+            picker = ABPicker(generator=self.generators[generator_key])
+        elif self.policy.mode == "hva":
+            picker = HVAPicker(self.state)
+        else:
+            picker = SPADEPicker()
+        return block_sparse_attention(request, value, picker)
+
+
+@contextmanager
+def bind_lingbot_block_sparse_run(transformer, seed):
+    policy = getattr(transformer, "_mirai_block_sparse_policy", None)
+    if policy is None or getattr(transformer, "_mirai_block_sparse_run", None) is not None:
+        raise ValueError("Block-sparse attention requires an unshared configured inference run.")
+    run = LingBotBlockSparseRun(policy, seed)
+    transformer._mirai_block_sparse_run = run
+    try:
+        for block in transformer.blocks:
+            block.attn._mirai_block_sparse_run = run
+        yield run
+    finally:
+        for block in transformer.blocks:
+            if getattr(block.attn, "_mirai_block_sparse_run", None) is run:
+                del block.attn._mirai_block_sparse_run
+        del transformer._mirai_block_sparse_run
+        run.state.clear()
+        run.generators.clear()
 
 
 @contextmanager

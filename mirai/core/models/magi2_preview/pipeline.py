@@ -254,6 +254,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
     supports_native_diffusion_cache = True
 
     def configure_sparse_attention(self, policy) -> None:
+        if policy.mode != "basa":
+            raise ValueError("MAGI-2 supports only BASA sparse attention with its sink and softcap semantics.")
         from mirai.core.models.magi2_preview.basa import bind_magi2_basa
         bind_magi2_basa(self.transformer, policy)
     # Class-level defaults so every policy seam answers identically before
