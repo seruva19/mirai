@@ -556,6 +556,9 @@ configuration and compatibility rules are documented in
   grouped GEMMs may select different capability-checked backends.
 - **Routed FP8/FP4 reference** — An opt-in path evaluates MXFP8 activations
   against frozen MXFP4 or NVFP4 experts with differentiable adapters.
+- **Gated expert MLP reference** — An experimental CPU path evaluates resident
+  INT8, MXFP4, or NVFP4 routed experts and deterministic LoRA with per-expert
+  backward recomputation. Native fused and PDL kernels are not provided.
 - **Experimental PyTorch GEMM and graph options** — Optional public grouped
   weight gradients, FP8 residual accumulation, and compiler budget settings
   are selected through configuration and checked against runtime capabilities.

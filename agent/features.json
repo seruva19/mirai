@@ -2433,6 +2433,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "fused_dual_gemm_gated_moe",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/moe/runtime/fused_gated_moe.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "gated_moe_recompute"
+      ],
+      "config_keys": [
+        "memory.moe_fused_gated_mlp"
+      ],
+      "disabled_config": {
+        "memory.moe_fused_gated_mlp": false
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/fused_gated_moe.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "mirai/core/moe/runtime/fused_gated_moe.py",
+      "readme_claim": "Gated expert MLP reference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.04244",
+      "promotion_evidence": ""
+    },
+    {
       "name": "generic_checkpoint_persistence",
       "kind": "generic",
       "owner": "mirai/core/persistence/checkpoints.py",

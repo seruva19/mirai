@@ -35,7 +35,7 @@ EXPERT_TENSOR_ROLES = {
 
 EXPERT_TENSOR_AXES = {"expert", "out", "in", "hidden", "intermediate"}
 
-EXPERT_MLP_ACTIVATIONS = {"silu", "gelu", "relu", "identity"}
+EXPERT_MLP_ACTIVATIONS = {"silu", "gelu", "relu", "identity", "swiglu7"}
 EXPERT_MLP_COMBINERS = {"gated_product", "activated"}
 
 EXPERT_WEIGHT_ACCESS_POLICIES = {
@@ -157,6 +157,8 @@ class ExpertMLPExecutionSpec:
                 + ", ".join(sorted(EXPERT_MLP_COMBINERS))
                 + "."
             )
+        if activation == "swiglu7" and combiner != "gated_product":
+            raise ValueError("SwiGLU7 requires a gated_product expert MLP.")
         required = (
             {"gate", "up", "down"}
             if combiner == "gated_product"
@@ -260,6 +262,7 @@ class MoEOptimizationPolicy:
     moe_gemm_backend_forward: str = ""
     moe_gemm_backend_dx: str = ""
     moe_gemm_backend_dw: str = ""
+    moe_fused_gated_mlp: bool = False
     pytorch_grouped_mm_dw: bool = False
     pytorch_scaled_addmm: bool = False
     moe_routed_gemm: str = "disabled"
@@ -418,6 +421,7 @@ class MoEOptimizationPolicy:
         object.__setattr__(self, "moe_gemm_backend_forward", gemm_forward)
         object.__setattr__(self, "moe_gemm_backend_dx", gemm_dx)
         object.__setattr__(self, "moe_gemm_backend_dw", gemm_dw)
+        object.__setattr__(self, "moe_fused_gated_mlp", bool(self.moe_fused_gated_mlp))
         object.__setattr__(self, "moe_routed_gemm", routed_gemm)
         object.__setattr__(self, "moe_routed_gemm_tuning", routed_tuning)
         object.__setattr__(self, "moe_routed_gemm_cache_path", routed_cache_path)
@@ -484,6 +488,7 @@ class MoEOptimizationPolicy:
             ),
             moe_gemm_backend_dx=getattr(memory, "moe_gemm_backend_dx", ""),
             moe_gemm_backend_dw=getattr(memory, "moe_gemm_backend_dw", ""),
+            moe_fused_gated_mlp=bool(getattr(memory, "moe_fused_gated_mlp", False)),
             pytorch_grouped_mm_dw=bool(getattr(memory, "pytorch_grouped_mm_dw", False)),
             pytorch_scaled_addmm=bool(getattr(memory, "pytorch_scaled_addmm", False)),
             moe_routed_gemm=getattr(memory, "moe_routed_gemm", "disabled"),
@@ -512,6 +517,7 @@ class MoEOptimizationPolicy:
             or self.kernel_backend not in {"", "auto", "torch"}
             or self.moe_activation_backend != "torch"
             or self.moe_expert_autograd == "relay_per_expert"
+            or self.moe_fused_gated_mlp
         )
 
 

@@ -727,6 +727,7 @@ class MemoryConfig:
     moe_gemm_backend_forward: str = ""  # inherited backend or deepgemm_fp8
     moe_gemm_backend_dx: str = ""  # ""|auto|bmm|persistent|torch_grouped
     moe_gemm_backend_dw: str = ""  # ""|auto|bmm|persistent|torch_grouped
+    moe_fused_gated_mlp: bool = False
     pytorch_grouped_mm_dw: bool = False
     pytorch_scaled_addmm: bool = False
     cudagraph_partition_memory_budget: int = 0
@@ -1654,6 +1655,7 @@ class TrainingConfig:
             "moe_gemm_backend_forward",
             "moe_gemm_backend_dx",
             "moe_gemm_backend_dw",
+            "moe_fused_gated_mlp",
             "pytorch_grouped_mm_dw",
             "pytorch_scaled_addmm",
             "cudagraph_partition_memory_budget",
@@ -3698,6 +3700,7 @@ class TrainingConfig:
             ),
             moe_gemm_backend_dx=str(memory_table.get("moe_gemm_backend_dx", "")),
             moe_gemm_backend_dw=str(memory_table.get("moe_gemm_backend_dw", "")),
+            moe_fused_gated_mlp=bool(memory_table.get("moe_fused_gated_mlp", False)),
             pytorch_grouped_mm_dw=bool(memory_table.get("pytorch_grouped_mm_dw", False)),
             pytorch_scaled_addmm=bool(memory_table.get("pytorch_scaled_addmm", False)),
             cudagraph_partition_memory_budget=int(memory_table.get("cudagraph_partition_memory_budget", 0)),
@@ -3791,6 +3794,21 @@ class TrainingConfig:
             raise ConfigError("memory.moe_expert_autograd must be one of: " + ", ".join(MOE_EXPERT_AUTOGRAD_MODES) + ".")
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
+        if memory_cfg.moe_fused_gated_mlp and (
+            memory_cfg.frozen_weight_quantization.strip().lower() not in {"int8", "mxfp4", "nvfp4"}
+            or memory_cfg.expert_weight_access.strip().lower() not in {"active_dequant", "chunked_dequant"}
+            or memory_cfg.moe_kernel_backend.strip().lower() not in {"auto", "torch"}
+            or memory_cfg.moe_expert_autograd != "standard"
+            or memory_cfg.moe_routed_gemm.strip().lower() not in {"disabled", "off", "none"}
+            or memory_cfg.moe_gemm_backend.strip().lower() != "auto"
+            or any(str(getattr(memory_cfg, f"moe_gemm_backend_{role}")).strip() for role in ("forward", "dx", "dw"))
+            or memory_cfg.moe_dispatch_counting_sort
+            or memory_cfg.moe_dispatch_preprocess.strip().lower() != "host"
+            or temporal_feature_cache or temporal_device_policy == "oled_temporal"
+            or optimizer.in_backward_expert_step
+            or bool(memory_cfg.expert_precision_plan_path.strip())
+        ):
+            raise ConfigError("memory.moe_fused_gated_mlp requires resident INT8/MXFP4/NVFP4 direct routing with standard autograd and no other expert execution override.")
         if (
             str(model.params.router_repair_artifact_path).strip()
             and not str(memory_cfg.frozen_weight_packed_state_path).strip()

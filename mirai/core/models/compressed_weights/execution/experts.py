@@ -100,6 +100,13 @@ from .linear import (
 logger = logging.getLogger(__name__)
 
 
+def _reject_gated_mlp_other_entry() -> None:
+    from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+
+    if get_active_moe_optimization_policy().moe_fused_gated_mlp:
+        raise RuntimeError("memory.moe_fused_gated_mlp requires the direct token-choice expert route.")
+
+
 class _CompressedRelayExecutor:
     def __init__(self, owner, adapters):
         self.owner = owner
@@ -127,6 +134,33 @@ class _CompressedRelayExecutor:
             if owner.expert_mlp_spec.uses_gated_product else None
         )
         return project(owner.projection_for_role("down"), owner._combine_expert_inputs(primary, secondary))
+
+
+class _PackedGatedSource:
+    def __init__(self, owner, packed, adapters, shapes):
+        self.owner = owner
+        self.packed = packed + adapters.buffers
+        self.adapters = adapters
+        self.shapes = shapes
+        self.factor_signatures = tuple((a.rank, a.use_rslora) for a in adapters.adapters)
+
+    def packed_tensors(self):
+        return self.packed
+
+    def projection_shape(self, name):
+        return self.shapes[name]
+
+    def materialize(self, name, group, *, dtype, device):
+        return self.owner._dequantize_expert(name, group, dtype=dtype, device=device)
+
+    def validate(self):
+        from mirai.core.moe.runtime.relay_recompute import RelayAdapterState
+
+        self.adapters.validate()
+        RelayAdapterState.capture(self.adapters.adapters)
+        if (any(a._expert_selection_active for a in self.adapters.adapters)
+                or tuple((a.rank, a.use_rslora) for a in self.adapters.adapters) != self.factor_signatures):
+            raise RuntimeError("Gated reference requires unchanged, unmasked expert LoRA factors.")
 
 
 class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
@@ -369,6 +403,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         primary: torch.Tensor,
         secondary: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.expert_mlp_spec.activation == "swiglu7":
+            if secondary is None:
+                raise RuntimeError("SwiGLU7 requires an up projection.")
+            from mirai.core.moe.runtime.fused_gated_moe import gated_activation
+
+            return gated_activation(primary, secondary, "swiglu7", output_dtype=primary.dtype)
         activated = self._activate_expert_hidden(primary)
         if self.expert_mlp_spec.combiner == "activated":
             if secondary is not None:
@@ -1010,6 +1050,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         *,
         grouped_gemm_ops: Any,
     ) -> torch.Tensor:
+        _reject_gated_mlp_other_entry()
         if self._whitening_calibration_observer is not None:
             raise RuntimeError(
                 "Expert whitening calibration requires the reference grouped "
@@ -1050,6 +1091,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         return hidden
 
     def run_batched(self, tokens: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        _reject_gated_mlp_other_entry()
         if self._whitening_calibration_observer is not None:
             return self.run_for_loop(tokens, counts)
         if self.prefers_for_loop():
@@ -1887,6 +1929,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         )
 
     def run_for_loop(self, tokens: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        _reject_gated_mlp_other_entry()
         if self._prototype_calibration_observer is not None:
             raise RuntimeError(
                 "Prototype calibration requires direct routed execution with route weights."
@@ -1999,6 +2042,13 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             )
         if int(top_indices.shape[0]) != int(tokens.shape[0]):
             raise ValueError("Direct routed expert indices do not match token count.")
+        from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+
+        policy = get_active_moe_optimization_policy()
+        if policy.moe_fused_gated_mlp:
+            if _force_reference:
+                raise RuntimeError("The gated MLP option is incompatible with another reference override.")
+            return self._run_gated_reference(tokens, top_scores, top_indices, policy)
         temporal = getattr(self, "_temporal_expert_run", None)
         if temporal is not None:
             result = temporal.execute(self, tokens, top_scores, top_indices)
@@ -2006,9 +2056,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 return result
         elif self._expert_device_cache.admission_policy == "oled_temporal":
             raise RuntimeError("oled_temporal requires an active native inference generation.")
-        from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
-
-        if get_active_moe_optimization_policy().moe_expert_autograd == "relay_per_expert":
+        if policy.moe_expert_autograd == "relay_per_expert":
             if _force_reference:
                 raise RuntimeError("FlashInfer training reference does not support relay autograd.")
             return self._run_relay_routed(tokens, top_scores, top_indices)
@@ -2166,6 +2214,68 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             if intermediate_observer is not None:
                 intermediate_observer.end_routes()
 
+    def _run_gated_reference(self, tokens, top_scores, top_indices, policy):
+        from mirai.core.models.adapters.lora_allocation import lora_scale
+        from mirai.core.moe.runtime.fused_gated_moe import GatedLoRA, gated_moe_recompute
+        from mirai.core.moe.runtime.relay_recompute import RelayAdapterState, snapshot_packed_buffers
+        from mirai.core.moe.runtime.routed_gemm import RoutedGroupLayout
+
+        if tokens.device.type != "cpu":
+            raise RuntimeError("memory.moe_fused_gated_mlp currently supports the CPU reference only; no CUDA provider is registered.")
+        if (
+            self._quant_format not in {"int8", "mxfp4", "nvfp4"} or not self.is_fully_loaded()
+            or self._packed_source is not None or self._physical_weight_provider is not None
+            or self.has_logical_expert_aliases() or self.has_ragged_intermediate_widths()
+            or self._expert_deletion_plan is not None
+            or self._expert_rotation_keys or self._routed_adapter_gate is not None
+            or self._flexmoe_channel_mask is not None or self._prototype_calibration_observer is not None
+            or self._whitening_calibration_observer is not None or self._flexmoe_taylor_observer is not None
+            or self.active_routed_output_observer() is not None
+            or self.active_routed_intermediate_observer() is not None
+            or getattr(self, "_temporal_expert_run", None) is not None
+            or self._expert_device_cache.admission_policy == "oled_temporal"
+        ):
+            raise RuntimeError("Gated reference requires resident unaliased INT8/MXFP4/NVFP4 experts without rotation, masks, caches, or observers.")
+        if (policy.moe_expert_autograd != "standard" or policy.moe_routed_gemm != "disabled"
+                or policy.kernel_backend not in {"auto", "torch"}
+                or policy.moe_gemm_backend != "auto" or any((policy.moe_gemm_backend_forward,
+                    policy.moe_gemm_backend_dx, policy.moe_gemm_backend_dw))
+                or policy.moe_dispatch_counting_sort or policy.moe_dispatch_preprocess != "host"):
+            raise RuntimeError("Gated reference cannot be combined with another expert execution override.")
+        if (top_indices.device != tokens.device or top_indices.dtype not in (torch.int32, torch.int64)
+                or top_scores.device != tokens.device or top_indices.shape[1] <= 0):
+            raise ValueError("Gated reference needs integer expert indices and scores on the token device.")
+        adapters = RelayAdapterState.capture(self.expert_lora.values())
+        if any(adapter._expert_selection_active for adapter in adapters.adapters):
+            raise RuntimeError("Gated reference does not support expert LoRA masks.")
+        names = tuple(self.projection_for_role(role) for role in ("gate", "up", "down"))
+        shapes = {name: self.expert_weight_shape(name) for name in names}
+        attributes = (
+            "num_experts", "mirai_expert_mlp_spec", "_quant_format", "_nf4_meta", "_nf4_shapes",
+            "_microscaling_meta",
+            "_packed_source", "_physical_weight_provider", "_expert_rotation_keys",
+            *(f"{name}_group_size" for name in names),
+        )
+        snapshot, packed = snapshot_packed_buffers(
+            self, attributes=attributes, buffer_prefixes=tuple(f"{name}_" for name in names),
+        )
+        source = _PackedGatedSource(snapshot, packed, adapters, shapes)
+        loras = []
+        for name in names:
+            adapter = self.expert_lora[name] if name in self.expert_lora else None
+            loras.append(None if adapter is None else GatedLoRA(
+                adapter.lora_a, adapter.lora_b,
+                lora_scale(adapter._alpha(), adapter.rank, use_rslora=adapter.use_rslora)
+                * adapter._lora_scale * adapter._rank_schedule_scale,
+            ))
+        indices = top_indices.reshape(-1).long()
+        if indices.numel() and (int(indices.min()) < 0 or int(indices.max()) >= self.num_experts):
+            raise ValueError("Gated reference expert index is out of range.")
+        order = indices.argsort(stable=True)
+        boundaries = torch.bincount(indices, minlength=self.num_experts).cumsum(0).to(torch.int32)
+        layout = RoutedGroupLayout(boundaries, order, int(tokens.shape[0]), int(top_indices.shape[1]), self.num_experts)
+        return gated_moe_recompute(tokens, top_scores, layout, self.expert_mlp_spec, source, loras=tuple(loras))
+
     def _run_relay_routed(self, tokens, top_scores, top_indices):
         from mirai.core.moe.runtime.relay_recompute import (
             RelayAdapterState,
@@ -2220,6 +2330,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         top_indices: torch.Tensor,
     ) -> torch.Tensor:
         """Use the differentiable reference for training and B12x for inference."""
+        _reject_gated_mlp_other_entry()
         if top_indices.ndim != 2 or top_scores.shape != top_indices.shape:
             raise ValueError("FlashInfer routes require matching [tokens, top_k] tensors.")
         if tokens.ndim != 2 or int(top_indices.shape[0]) != int(tokens.shape[0]):
@@ -2277,6 +2388,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         order and rounding placement differ), so it must stay explicitly
         selected and never be reached through 'auto'.
         """
+        _reject_gated_mlp_other_entry()
         if self._whitening_calibration_observer is not None:
             raise RuntimeError("Expert whitening calibration requires unrotated reference inputs.")
         if self.expert_weight_access not in {"chunked_dequant", "fused_kernel"}:
@@ -2309,6 +2421,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         top_indices: torch.Tensor,
     ) -> torch.Tensor:
         """Execute canonical routed SwiGLU with the explicit W4A8 kernel."""
+        _reject_gated_mlp_other_entry()
         if self._quant_format != "w4a8":
             raise RuntimeError("w4a8_int8 execution requires W4A8 expert storage.")
         if self.expert_weight_access != "chunked_dequant":
@@ -2370,6 +2483,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         The route conversion and every promoted runner remain device-resident;
         no token-choice padding or route-dependent host list is introduced.
         """
+        _reject_gated_mlp_other_entry()
         from .expert_choice import run_compressed_expert_choice
 
         return run_compressed_expert_choice(

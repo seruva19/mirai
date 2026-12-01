@@ -4450,6 +4450,23 @@ Input-gradient backend selection; `deepgemm_fp8` is rejected.
 
 Adapter-gradient backend selection; `deepgemm_fp8` is rejected.
 
+### `moe_fused_gated_mlp`
+
+- **Type:** bool
+- **Default:** `false`
+
+Selects the experimental gated expert MLP reference on CPU. It supports
+resident INT8, MXFP4, or NVFP4 frozen experts with direct token-choice routing,
+SiLU, GELU, or SwiGLU7 gating, and deterministic fixed-scale expert LoRA.
+Backward rematerializes one expert at a time. This setting does not provide a
+CUDA fused or PDL kernel and rejects CUDA execution. It requires
+`expert_weight_access` of `active_dequant` or `chunked_dequant`,
+`moe_kernel_backend` of `auto` or `torch`, standard expert autograd, and the
+default GEMM selection, host dispatch preprocessing, and disabled routed GEMM.
+Packed streaming, physical aliases, ragged expert widths, rotation, expert or
+route masks, observers, temporal caching, and stochastic or gated LoRA are not
+supported by this setting.
+
 ### `pytorch_grouped_mm_dw`
 
 - **Type:** bool
