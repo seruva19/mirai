@@ -1,0 +1,103 @@
+"""Lease-gated synthetic low-bit attention error, latency, and memory probe."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+from pathlib import Path
+import statistics
+import time
+
+import torch
+import torch.nn.functional as F
+
+from mirai.core.models.attention_backends import attention_backend_status, dispatch_attention
+from mirai.core.models.lowbit_dit_attention import register_lowbit_attention_kernel
+from mirai.core.training.residency.memory import track_resource_peaks
+from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--backend", action="append", required=True,
+                        choices=("vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda", "flash4", "sage2"))
+    parser.add_argument("--provider-factory", default="", help="Explicit module:factory for a kernel provider.")
+    parser.add_argument("--tokens", type=int, default=512)
+    parser.add_argument("--heads", type=int, default=4)
+    parser.add_argument("--dim", type=int, default=128)
+    parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument("--seed", type=int, default=2021)
+    args = parser.parse_args()
+    if min(args.tokens, args.heads, args.dim, args.iterations) < 1 or args.warmup < 0:
+        raise ValueError("shape and iterations must be positive; warmup must be nonnegative")
+    with acquire_gpu_lease(lock_path=resolve_lease_lock_path(Path.cwd()), timeout_seconds=0.0):
+        if args.provider_factory:
+            module_name, separator, factory_name = args.provider_factory.partition(":")
+            if not separator or not module_name or not factory_name:
+                raise ValueError("provider factory must have the form module:factory")
+            factory = getattr(importlib.import_module(module_name), factory_name)
+            register_lowbit_attention_kernel(factory())
+        run_probe(args)
+
+
+def run_probe(args: argparse.Namespace) -> None:
+    if not torch.cuda.is_available():
+        raise RuntimeError("this probe requires CUDA")
+    device = torch.device("cuda")
+    for backend in args.backend:
+        status = attention_backend_status(backend, device=device)
+        if not status.available:
+            raise RuntimeError(f"{backend} unavailable: {status.reason}")
+    generator = torch.Generator(device=device).manual_seed(args.seed)
+    shape = (1, args.tokens, args.heads, args.dim)
+    q, k, v = [torch.randn(shape, device=device, dtype=torch.bfloat16, generator=generator)
+               for _ in range(3)]
+    v[:, 0, :, :] *= 20
+    with torch.inference_mode():
+        dense = F.scaled_dot_product_attention(q.float().transpose(1, 2),
+                                               k.float().transpose(1, 2),
+                                               v.float().transpose(1, 2)).transpose(1, 2)
+        results = []
+        for backend in args.backend:
+            def operation(backend=backend):
+                return dispatch_attention(q, k, v, backend=backend, self_attention=True)
+
+            for _ in range(args.warmup):
+                operation()
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            baseline = torch.cuda.memory_allocated()
+            samples = []
+            with track_resource_peaks(sample_interval_seconds=.02) as tracker:
+                for index in range(args.iterations):
+                    started = time.perf_counter()
+                    output = operation()
+                    torch.cuda.synchronize()
+                    samples.append((time.perf_counter() - started) * 1000)
+                    if index + 1 < args.iterations:
+                        del output
+            peak = torch.cuda.max_memory_allocated() - baseline
+            delta = output.float() - dense
+            scale = dense.square().mean().sqrt().clamp_min(1e-12)
+            results.append({
+                "backend": backend,
+                "execution": "eager_reference" if backend in {"vc_fp8", "mx_fp4"} else "native_kernel",
+                "median_ms": statistics.median(samples), "samples_ms": samples,
+                "max_abs_error_vs_fp32_dense": float(delta.abs().max()),
+                "normalized_rmse_vs_fp32_dense": float(delta.square().mean().sqrt() / scale),
+                "incremental_peak_cuda_allocated_bytes": peak,
+                "sampled_peak_process_rss_mb": tracker.snapshot()["tracked_process_peak_rss_mb"],
+            })
+            del output, delta
+        report = {"device": torch.cuda.get_device_name(device),
+                  "capability": list(torch.cuda.get_device_capability(device)),
+                  "torch": torch.__version__, "shape": shape, "dtype": "bfloat16",
+                  "seed": args.seed, "value_outlier_multiplier": 20,
+                  "warmup": args.warmup, "iterations": args.iterations, "results": results}
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

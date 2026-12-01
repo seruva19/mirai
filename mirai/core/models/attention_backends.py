@@ -81,6 +81,10 @@ ATTENTION_BACKEND_SPECS = {
     "flashinfer_nvfp4_sm120": AttentionBackendSpec(
         "flashinfer_nvfp4_sm120", "flashinfer_dit", minimum_cuda_capability=(12, 0),
     ),
+    "vc_fp8": AttentionBackendSpec("vc_fp8", "lowbit_reference"),
+    "mx_fp4": AttentionBackendSpec("mx_fp4", "lowbit_reference"),
+    "vc_fp8_cuda": AttentionBackendSpec("vc_fp8_cuda", "lowbit_kernel"),
+    "mx_fp4_cuda": AttentionBackendSpec("mx_fp4_cuda", "lowbit_kernel"),
     "flex": AttentionBackendSpec(
         "flex",
         "flex",
@@ -94,6 +98,13 @@ _SAGE_CAPABILITIES = {
     "sage": {(8, 0), (8, 6), (8, 9), (9, 0)},
     "sage2": {(8, 9), (9, 0), (12, 0), (12, 1)},
 }
+_LOWBIT_BACKENDS = frozenset({"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda"})
+
+
+def _lowbit_policy(name: str):
+    from mirai.core.models.lowbit_dit_attention import LowBitAttentionPolicy, LowBitMode
+
+    return LowBitAttentionPolicy(LowBitMode(name.removesuffix("_cuda")))
 
 
 def normalize_attention_backend(value: str) -> str:
@@ -182,6 +193,13 @@ def attention_backend_status(
             + ")",
             capability,
         )
+    if spec.engine == "lowbit_reference":
+        return AttentionBackendStatus(resolved, True, "bounded eager PyTorch reference", capability)
+    if spec.engine == "lowbit_kernel":
+        from mirai.core.models.lowbit_dit_attention import lowbit_kernel_status
+
+        available, reason = lowbit_kernel_status(_lowbit_policy(resolved).mode, torch.device(device))
+        return AttentionBackendStatus(resolved, available, reason, capability)
     if spec.engine == "flex":
         # FlexAttention has an eager reference lowering, so it is functional on
         # any device; only a fused CUDA execution needs a compiled kernel.
@@ -326,6 +344,8 @@ def varlen_attention_backward_status(
         return AttentionBackendStatus(status.name, False, "SageAttention is inference-only", status.cuda_capability)
     if status.name == "flashinfer_nvfp4_sm120":
         return AttentionBackendStatus(status.name, False, "FlashInfer NVFP4 attention is inference-only", status.cuda_capability)
+    if status.name in _LOWBIT_BACKENDS:
+        return AttentionBackendStatus(status.name, False, "low-bit attention is inference-only", status.cuda_capability)
     if ATTENTION_BACKEND_SPECS[status.name].engine != "external":
         return status
     resolved = torch.device(device)
@@ -502,6 +522,14 @@ def dispatch_attention(
 ) -> torch.Tensor:
     """Execute attention for BSHD tensors through one explicit backend contract."""
     name = normalize_attention_backend(backend)
+    if name in _LOWBIT_BACKENDS:
+        if training or lazy_sparse_backward is not None:
+            raise ValueError("low-bit attention is inference-only and does not support sparse backward")
+        from mirai.core.models.lowbit_dit_attention import (
+            execute_lowbit_kernel, lowbit_attention_reference,
+        )
+        function = execute_lowbit_kernel if name.endswith("_cuda") else lowbit_attention_reference
+        return function(query, key, value, policy=_lowbit_policy(name), attn_mask=attn_mask)
     if lazy_sparse_backward is not None:
         from mirai.core.models.lazy_sparse_backward_attention import (
             LazySparseBackwardPolicy, lazy_sparse_backward_attention,
@@ -606,6 +634,14 @@ def dispatch_varlen_attention(
 ) -> torch.Tensor:
     """Execute packed THD attention through the selected backend."""
     name = normalize_attention_backend(backend)
+    if name in _LOWBIT_BACKENDS:
+        from mirai.core.models.lowbit_dit_attention import lowbit_varlen_attention
+
+        return lowbit_varlen_attention(
+            query, key, value, cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
+            policy=_lowbit_policy(name), kernel=name.endswith("_cuda"),
+        )
     if name == "flashinfer_nvfp4_sm120":
         from mirai.core.models.flashinfer_dit_ops import packed_attention_flashinfer
         if not self_attention:

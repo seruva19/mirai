@@ -101,6 +101,11 @@ configuration and compatibility rules are documented in
 - **FlashInfer NVFP4 attention** — Experimental, default-off SM120 inference
   for compatible BF16 packed self-attention; unsupported layouts fail closed.
   [(FlashInfer)](https://docs.flashinfer.ai/api/diffusion_ops.html)
+- **Low-bit video attention reference** — Experimental, default-off bounded
+  PyTorch references for VC FP8 and MXFP4 inference, with an explicit kernel
+  provider contract and no bundled CUDA kernel.
+  [(VC-Attention)](https://arxiv.org/abs/2609.15810)
+  [(MXAttention)](https://arxiv.org/abs/2607.24377)
 - **Selected-query backward reference** — Experimental, default-off CPU reference
   for fixed LingBot attention. Sub-full selection fails on CUDA until a sparse
   backward executor is available. [(LazyFlash)](https://arxiv.org/abs/2610.31911)

@@ -132,7 +132,7 @@ Compute/param dtype ([`base.py`](mirai/core/models/base.py), models/*).
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`
+- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `vc_fp8`, `mx_fp4`, `vc_fp8_cuda`, `mx_fp4_cuda`
 
 Model-agnostic attention kernel policy. `auto` uses PyTorch SDPA for
 dense/masked attention; for packed variable-length attention it selects an
@@ -146,8 +146,37 @@ isolated. MAGI-2 retains its per-head attention sinks, reuses document masks
 for matching packed layouts, and omits the document mask when one document
 covers all query and key tokens
 ([`flex_attention.py`](mirai/core/models/magi2_preview/flex_attention.py)).
-Explicit backends accept maskless attention only and fail rather than silently
-falling back.
+Explicit backends fail rather than silently falling back; the low-bit reference
+and any low-bit provider that declares mask support also accept masks.
+
+`vc_fp8` and `mx_fp4` select experimental, inference-only eager PyTorch
+references. The former jointly permutes keys and values by per-KV-head value
+clusters, de-means value blocks, quantizes residuals and uses ExpCast for the
+probability product while restoring means using unquantized softmax mass. The
+latter applies normalized Q/K Hadamard rotation, E2M1 MXFP4 UOS and PNQ using
+the same quantized exponential weights in numerator and denominator. The UOS
+7.25 boundary selects a power-of-two scale; E2M1 saturates at 6. Masks retain
+their original logical key positions; packed documents and GQA remain isolated.
+MAGI-2 sink logits contribute to the denominator with zero values, while model
+output gating remains outside attention. All-masked rows with no finite sink
+produce zero. The reference materializes scores and clustering distances and
+rejects either workspace above 4,194,304 elements. It synchronizes packed offsets
+and does not support CUDA graph capture. Evaluate against default attention on
+the target workload; the reference is not a fused kernel.
+LingBot rejects a separate mask on its packed path and rejects combinations with
+sparse attention policies, sparse caches, or attention-score capture.
+
+`vc_fp8_cuda` and `mx_fp4_cuda` select an explicitly registered kernel provider.
+They fail if none is registered or if the provider does not advertise the mode,
+actual CUDA capability, and requested mask/GQA/sink/softcap features. No such
+kernel ships with Mirai. The CPU numerical contract is `python -m pytest
+mirai/core/inference/contracts/lowbit_dit_attention.py -q`.
+On an exclusive CUDA device, `python scripts/agent/probe_lowbit_dit_attention.py
+--backend vc_fp8 --backend mx_fp4 --backend flash4 --backend sage2` records
+synthetic FP32-dense error, latency and memory. It labels the first two as eager
+references. For a registered native provider add `--provider-factory
+module:factory` and select `--backend vc_fp8_cuda` or `--backend mx_fp4_cuda`;
+an unavailable requested kernel fails the probe.
 
 `sage` and `sage2` are experimental, inference-only options for models using
 the shared attention dispatch. Both require the optional upstream SageAttention

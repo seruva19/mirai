@@ -377,6 +377,16 @@ class LingBotVideoAttention(nn.Module):
         parallel_config=None,
     ):
         B, S, _ = x.shape
+        if self.backend in {"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda"}:
+            if self.training or parallel_config is not None:
+                raise ValueError("Low-bit attention requires single-device inference.")
+            if packed_indices is not None and attention_mask is not None:
+                raise ValueError("Packed low-bit attention cannot also accept an attention mask.")
+            if (self._mirai_capture_received_attention
+                    or getattr(self, "_mirai_sparse_cache", None) is not None
+                    or getattr(self, "_mirai_block_sparse_policy", None) is not None
+                    or getattr(self, "_mirai_basa_policy", None) is not None):
+                raise ValueError("Low-bit attention does not support sparse policies or attention-score capture.")
         if self.backend == "flashinfer_nvfp4_sm120":
             if attention_mask is not None:
                 raise ValueError("FlashInfer NVFP4 attention does not support attention masks.")

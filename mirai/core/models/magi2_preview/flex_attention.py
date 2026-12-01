@@ -266,13 +266,40 @@ class Magi2Flash4AttentionBackend:
         return output.to(q.dtype)
 
 
-def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend | Magi2Flash4AttentionBackend | None:
+@dataclass(frozen=True)
+class Magi2LowBitAttentionBackend:
+    name: str
+
+    def execute(self, q, k, v, *, cu_seqlens_q, cu_seqlens_k, softcap, sink):
+        from mirai.core.models.attention_backends import _lowbit_policy
+        from mirai.core.models.lowbit_dit_attention import lowbit_varlen_attention
+
+        query_dtype = q.dtype
+        if q.ndim == 4 and k.ndim == 4 and v.ndim == 4:
+            q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+        if any(t.ndim != 3 for t in (q, k, v)):
+            raise Magi2FlexAttentionUnsupported("MAGI-2 low-bit attention requires packed Q/K/V.")
+        query_lengths = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+        key_lengths = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
+        output = lowbit_varlen_attention(
+            q.to(v.dtype), k.to(v.dtype), v,
+            cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=int(query_lengths.max()), max_seqlen_k=int(key_lengths.max()),
+            policy=_lowbit_policy(self.name), sink=sink, softcap=softcap,
+            kernel=self.name.endswith("_cuda"),
+        )
+        return output.to(query_dtype)
+
+
+def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend | Magi2Flash4AttentionBackend | Magi2LowBitAttentionBackend | None:
     """Return the flex backend when ``model.attention_backend`` selects it.
 
     FlashAttention-4 applies the same sink denominator in inference.
     Other values keep the vendored dispatch.
     """
     requested = str(getattr(model_config, "attention_backend", "auto")).strip().lower()
+    if requested in {"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda"}:
+        return Magi2LowBitAttentionBackend(requested)
     if requested == "flash4":
         return Magi2Flash4AttentionBackend()
     if requested != "flex":
@@ -281,7 +308,7 @@ def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend
 
 
 def attach_flex_attention_backend(
-    transformer: Any, backend: Magi2FlexAttentionBackend | Magi2Flash4AttentionBackend | None
+    transformer: Any, backend: Magi2FlexAttentionBackend | Magi2Flash4AttentionBackend | Magi2LowBitAttentionBackend | None
 ) -> int:
     """Bind (or clear) the attention execution seam on every vendored module."""
     from mirai.vendors.magi2_preview.model.magi2_preview import Attention
@@ -302,6 +329,7 @@ def attach_flex_attention_backend(
 __all__ = [
     "Magi2FlexAttentionBackend",
     "Magi2FlexAttentionUnsupported",
+    "Magi2LowBitAttentionBackend",
     "attach_flex_attention_backend",
     "flex_varlen_attention_with_sink",
     "resolve_magi2_flex_attention",
