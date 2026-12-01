@@ -134,7 +134,7 @@ def initialize_trainer_runtime(*, config: TrainingConfig, pipeline: Any) -> Trai
     pipeline.train()
     compilation_session = prepare_training_compilation(
         pipeline=pipeline,
-        policy=CompilationPolicy.from_training_config(config.training),
+        policy=CompilationPolicy.from_training_config(config.training, config.memory),
     )
     return TrainerRuntimeSetup(
         runtime_policy_notes=runtime_policy_notes,

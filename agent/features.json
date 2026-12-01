@@ -4823,6 +4823,46 @@
       "promotion_evidence": ""
     },
     {
+      "name": "pytorch215_grouped_mm_and_cudagraphs",
+      "kind": "generic",
+      "owner": "mirai/core/moe/runtime/gemm.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "run_grouped_dw",
+        "scaled_addmm_available"
+      ],
+      "config_keys": [
+        "memory.cudagraph_partition_memory_budget",
+        "memory.pytorch_grouped_mm_dw",
+        "memory.pytorch_scaled_addmm"
+      ],
+      "disabled_config": {
+        "memory.cudagraph_partition_memory_budget": 0,
+        "memory.pytorch_grouped_mm_dw": false,
+        "memory.pytorch_scaled_addmm": false
+      },
+      "contract_paths": [
+        "tests/test_compressed_weights_quantization.py",
+        "mirai/core/moe/contracts/routed_gemm.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/gemm.py",
+      "readme_claim": "Experimental PyTorch GEMM and graph options",
+      "readme_claims": [],
+      "provenance": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.grouped_mm.html",
+      "promotion_evidence": ""
+    },
+    {
       "name": "rectified_flow_timestep_sampling",
       "kind": "generic",
       "owner": "mirai/core/training/objectives/sampling.py",
@@ -4878,10 +4918,12 @@
         "training.compile_scope",
         "training.compile_mode",
         "training.compile_dynamic",
-        "training.compile_token_buckets"
+        "training.compile_token_buckets",
+        "memory.cudagraph_partition_memory_budget"
       ],
       "disabled_config": {
-        "training.compile": false
+        "training.compile": false,
+        "memory.cudagraph_partition_memory_budget": 0
       },
       "contract_paths": [
         "mirai/core/training/runtime/contracts/compilation.py"
@@ -4947,19 +4989,27 @@
       ],
       "symbols": [
         "resolve_moe_gemm_backend",
-        "run_grouped_dx"
+        "run_grouped_dx",
+        "run_grouped_dw",
+        "scaled_addmm_available"
       ],
       "config_keys": [
         "memory.moe_gemm_backend",
         "memory.moe_gemm_backend_forward",
         "memory.moe_gemm_backend_dx",
-        "memory.moe_gemm_backend_dw"
+        "memory.moe_gemm_backend_dw",
+        "memory.pytorch_grouped_mm_dw",
+        "memory.pytorch_scaled_addmm"
       ],
       "disabled_config": {
-        "memory.moe_gemm_backend": "auto"
+        "memory.moe_gemm_backend": "auto",
+        "memory.pytorch_grouped_mm_dw": false,
+        "memory.pytorch_scaled_addmm": false
       },
       "contract_paths": [
-        "tests/test_moe_expert_optimizations.py"
+        "tests/test_moe_expert_optimizations.py",
+        "tests/test_compressed_weights_quantization.py",
+        "mirai/core/moe/contracts/routed_gemm.py"
       ],
       "default_off": true,
       "stateful": false,

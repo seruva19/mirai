@@ -735,3 +735,70 @@ def test_cuda_group_segmentation_matches_reference_around_backend_limit(
         activation.unsqueeze(1), weight.index_select(0, group_rows)
     ).squeeze(1)
     torch.testing.assert_close(candidate, reference, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1",
+    reason="configured remote CUDA validation required",
+)
+def test_cuda_public_grouped_dw_matches_reference_with_empty_split_groups(monkeypatch) -> None:
+    from mirai.core.moe.runtime import gemm
+
+    if not gemm.torch_grouped_public_available():
+        pytest.skip("public grouped_mm is unavailable")
+    device = torch.device("cuda")
+    if not gemm.probe_backend("torch_grouped", device=device).available:
+        pytest.skip("public grouped_mm unavailable on device")
+    torch.manual_seed(297)
+    counts = torch.ones(1024, device=device, dtype=torch.int32)
+    counts[2] = 0
+    counts[1022] = 0
+    offsets = counts.cumsum(0, dtype=torch.int32)
+    rows = int(offsets[-1].item())
+    x = torch.randn(rows, 16, device=device, dtype=torch.bfloat16)
+    dy = torch.randn(rows, 16, device=device, dtype=torch.bfloat16)
+    original = gemm.grouped_mm_op()
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(int(kwargs["offs"].numel()))
+        assert int(kwargs["offs"][-1].item()) < int(args[0].shape[-1])
+        assert int(args[0].shape[-1]) == int(args[1].shape[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(gemm, "grouped_mm_op", lambda: record)
+    actual = gemm.run_grouped_dw(x, dy, offsets, backend="torch_grouped")
+    expected = gemm.run_grouped_dw(x, dy, offsets, backend="bmm")
+    assert calls == [1023, 1]
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    assert torch.count_nonzero(actual[2]) == 0
+    assert torch.count_nonzero(actual[1022]) == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1",
+    reason="configured remote CUDA validation required",
+)
+def test_cuda_trainable_grouped_projection_output_loss_and_gradients() -> None:
+    from mirai.core.moe.runtime.gemm import probe_backend, torch_grouped_public_available
+    from mirai.core.models.compressed_weights.execution.torch_grouped import _TrainableGroupedMMLinear
+
+    device = torch.device("cuda")
+    if not torch_grouped_public_available() or not probe_backend("torch_grouped", device=device).available:
+        pytest.skip("public grouped_mm unavailable on device")
+    torch.manual_seed(301)
+    x = torch.randn(5, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(3, 16, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
+    xr = x.detach().clone().requires_grad_()
+    wr = weight.detach().clone().requires_grad_()
+    offsets = torch.tensor([2, 2, 5], device=device, dtype=torch.int32)
+    actual = _TrainableGroupedMMLinear.apply(x, weight, offsets)
+    expected = torch.cat((xr[:2] @ wr[0], xr[2:] @ wr[2]))
+    loss = actual.float().square().mean()
+    reference_loss = expected.float().square().mean()
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(loss, reference_loss, rtol=2e-2, atol=2e-2)
+    loss.backward()
+    reference_loss.backward()
+    torch.testing.assert_close(x.grad, xr.grad, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(weight.grad, wr.grad, rtol=3e-2, atol=3e-2)

@@ -554,7 +554,8 @@ class ActiveExpertLoRA(nn.Module):
             if dw_backend in {"auto", "persistent"}:
                 return grouped_gemm(input_tensor.contiguous(), weight, offs)
             if dw_backend == "torch_grouped":
-                from .torch_grouped import _grouped_mm
+                from .torch_grouped import _TrainableGroupedMMLinear, _grouped_mm
+                from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
 
                 operand = weight.transpose(-2, -1)
                 candidates = (operand, operand.contiguous())
@@ -570,11 +571,9 @@ class ActiveExpertLoRA(nn.Module):
                         "Framework grouped expert LoRA cannot represent this "
                         "factor with 16-byte-aligned matrix strides."
                     )
-                return _grouped_mm(
-                    input_tensor.contiguous(),
-                    candidate,
-                    offs,
-                )
+                if get_active_moe_optimization_policy().pytorch_grouped_mm_dw:
+                    return _TrainableGroupedMMLinear.apply(input_tensor.contiguous(), candidate, offs)
+                return _grouped_mm(input_tensor.contiguous(), candidate, offs)
             boundaries = offs.detach().to(device="cpu", dtype=torch.int64).tolist()
             chunks = []
             start = 0

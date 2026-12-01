@@ -24,8 +24,10 @@ sorted-contiguous path.
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
-from mirai.core.moe.runtime.gemm import resolve_moe_gemm_backend, run_grouped_dx
+from mirai.core.moe.runtime.gemm import (
+    grouped_mm_op, grouped_mm_operand, grouped_mm_stride_violations,
+    resolve_moe_gemm_backend, run_grouped_dx, run_grouped_dw, run_grouped_mm,
+)
 
 from .dispatch_preprocess import build_dispatch_plan
 from .dispatch_ops import combine_routed_tokens, permute_routed_tokens
@@ -39,15 +41,39 @@ def _grouped_mm(x: torch.Tensor, weight_operand: torch.Tensor, offsets: torch.Te
     ``[E, N, K]`` weight itself). ``offsets`` is the int32 inclusive-cumsum group
     boundary vector.
     """
-    op = getattr(F, "grouped_mm", None)
-    if not callable(op):
-        op = getattr(torch, "_grouped_mm", None)
+    op = grouped_mm_op()
     if not callable(op):
         raise RuntimeError(
             "moe_gemm_backend='torch_grouped' needs torch.nn.functional.grouped_mm "
             "or torch._grouped_mm; neither exists in this torch build."
         )
-    return op(x, weight_operand, offs=offsets)
+    return run_grouped_mm(op, x, weight_operand, offsets)
+
+
+class _TrainableGroupedMMLinear(torch.autograd.Function):
+    """Trainable grouped factors with public 2D x 2D dW when available."""
+
+    @staticmethod
+    def forward(ctx, x, operand, offsets):
+        ctx.save_for_backward(x, operand, offsets)
+        return _grouped_mm(x.contiguous(), operand, offsets)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, operand, offsets = ctx.saved_tensors
+        dx = None
+        if ctx.needs_input_grad[0]:
+            weight = operand.transpose(-2, -1).contiguous()
+            grad = grad_output.contiguous()
+            violations = grouped_mm_stride_violations([
+                grouped_mm_operand(grad, label="dX grad_output"),
+                grouped_mm_operand(weight, label="dX weight"),
+            ])
+            dx = run_grouped_dx(grad, weight, offsets, backend="bmm" if violations else "torch_grouped")
+        dw = None
+        if ctx.needs_input_grad[1]:
+            dw = run_grouped_dw(x, grad_output, offsets, backend="torch_grouped").transpose(-2, -1)
+        return dx, dw, None
 
 
 class _FrozenGroupedMMLinear(torch.autograd.Function):

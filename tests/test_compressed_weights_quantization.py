@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -784,6 +785,108 @@ class CompressedWeightQuantizationTests(unittest.TestCase):
                 torch.testing.assert_close(
                     native_fp4_linear(x, *w_payload), a @ b.t(), rtol=1e-4, atol=1e-3
                 )
+
+    def test_scaled_addmm_fp8_fake_capability_fallback_and_gradients(self) -> None:
+        from types import SimpleNamespace
+        import torch.nn.functional as F
+        from mirai.core.models.compressed_weights.quantization.blockwise_fp8 import blockwise_fp8_linear_with_residual
+
+        torch.manual_seed(211)
+        codes, scales, meta = quantize_blockwise_fp8_weight(torch.randn(133, 259))
+        x = torch.randn(5, 259, requires_grad=True)
+        a = torch.randn(259, 8, requires_grad=True)
+        b = torch.randn(8, 133, requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_()
+        a_ref = a.detach().clone().requires_grad_()
+        b_ref = b.detach().clone().requires_grad_()
+        calls = []
+
+        def fake_mm(left, right, *, scale_a, scale_b, **kwargs):
+            return (left.float() @ right.float()) * scale_a * scale_b
+
+        def fake_addmm(accumulator, left, right, scale_a, recipe_a, scale_b, recipe_b, **kwargs):
+            calls.append((recipe_a, recipe_b))
+            return accumulator + (left.float() @ right.float()) * scale_a * scale_b
+
+        recipe = object()
+        with patch("mirai.core.moe.runtime.gemm.probe_backend", return_value=SimpleNamespace(available=True)), \
+             patch.object(torch, "_scaled_mm", side_effect=fake_mm), \
+             patch.object(F, "ScalingType", SimpleNamespace(RowWise=recipe), create=True), \
+             patch.object(F, "scaled_addmm", side_effect=fake_addmm, create=True):
+            actual = blockwise_fp8_linear_with_residual(x, codes, scales, meta, (x @ a) @ b)
+            expected = blockwise_fp8_linear(x_ref, codes, scales, meta, native=True) + (x_ref @ a_ref) @ b_ref
+            torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-4)
+            upstream = torch.randn_like(actual)
+            actual.backward(upstream)
+            expected.backward(upstream)
+        self.assertEqual(calls, [(recipe, recipe)])
+        for observed, reference in ((x.grad, x_ref.grad), (a.grad, a_ref.grad), (b.grad, b_ref.grad)):
+            torch.testing.assert_close(observed, reference, rtol=2e-5, atol=2e-4)
+
+        with patch("mirai.core.moe.runtime.gemm.probe_backend", return_value=SimpleNamespace(available=True)), \
+             patch.object(torch, "_scaled_mm", side_effect=fake_mm), \
+             patch.object(F, "ScalingType", SimpleNamespace(RowWise=recipe), create=True), \
+             patch.object(F, "scaled_addmm", side_effect=NotImplementedError("recipe unavailable"), create=True):
+            residual = torch.randn(5, 133)
+            actual = blockwise_fp8_linear_with_residual(x.detach(), codes, scales, meta, residual)
+            expected = blockwise_fp8_linear(x.detach(), codes, scales, meta, native=True) + residual
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        with patch.object(torch, "_scaled_mm", side_effect=fake_mm), \
+             patch.object(F, "ScalingType", SimpleNamespace(RowWise=recipe), create=True), \
+             patch.object(F, "scaled_addmm", side_effect=RuntimeError("out of memory"), create=True):
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                blockwise_fp8_linear_with_residual(x.detach(), codes, scales, meta, residual)
+
+    def test_scaled_addmm_disabled_and_cpu_keep_existing_path(self) -> None:
+        from mirai.core.moe.runtime.gemm import scaled_addmm_available
+        from mirai.core.models.adapters.lora import LoRALinear
+
+        with active_moe_optimization_policy(MoEOptimizationPolicy(pytorch_scaled_addmm=True)):
+            self.assertFalse(scaled_addmm_available(torch.device("cpu")))
+        base = torch.nn.Linear(8, 8, bias=False)
+        module = LoRALinear(base, rank=4, alpha=4)
+        x = torch.randn(3, 8)
+        with active_moe_optimization_policy(MoEOptimizationPolicy(pytorch_scaled_addmm=False)):
+            output = module(x)
+        torch.testing.assert_close(output, base(x) + torch.nn.functional.linear(torch.nn.functional.linear(x, module.lora_a), module.lora_b), rtol=0, atol=0)
+
+    @unittest.skipUnless(os.environ.get("MIRAI_REMOTE_GPU_TESTS") == "1", "configured remote CUDA validation required")
+    def test_scaled_addmm_native_cuda_lora_output_and_gradients(self) -> None:
+        import torch.nn.functional as F
+        from mirai.core.moe.runtime.gemm import scaled_addmm_available
+        from mirai.core.models.compressed_weights.quantization.blockwise_fp8 import blockwise_fp8_linear_with_residual
+
+        device = torch.device("cuda")
+        with active_moe_optimization_policy(MoEOptimizationPolicy(pytorch_scaled_addmm=True)):
+            if not scaled_addmm_available(device):
+                self.skipTest("public row-scaled addmm unavailable")
+        torch.manual_seed(219)
+        codes, scales, meta = quantize_blockwise_fp8_weight(torch.randn(133, 259, device=device))
+        x = torch.randn(16, 259, device=device, dtype=torch.bfloat16, requires_grad=True)
+        a = torch.randn(259, 16, device=device, dtype=torch.bfloat16, requires_grad=True) * 0.02
+        b = torch.randn(16, 133, device=device, dtype=torch.bfloat16, requires_grad=True) * 0.02
+        a = a.detach().requires_grad_()
+        b = b.detach().requires_grad_()
+        xr, ar, br = (t.detach().clone().requires_grad_() for t in (x, a, b))
+        called = []
+        original = F.scaled_addmm
+
+        def recording(*args, **kwargs):
+            result = original(*args, **kwargs)
+            called.append(True)
+            return result
+
+        with patch.object(F, "scaled_addmm", side_effect=recording):
+            actual = blockwise_fp8_linear_with_residual(x, codes, scales, meta, (x @ a) @ b)
+        if not called:
+            self.skipTest("installed CUDA library does not support row-scaled addmm")
+        expected = blockwise_fp8_linear(xr, codes, scales, meta, native=True) + (xr @ ar) @ br
+        torch.testing.assert_close(actual, expected, rtol=3e-2, atol=1e-1)
+        upstream = torch.randn_like(actual)
+        actual.backward(upstream)
+        expected.backward(upstream)
+        for observed, reference in ((x.grad, xr.grad), (a.grad, ar.grad), (b.grad, br.grad)):
+            torch.testing.assert_close(observed, reference, rtol=2e-2, atol=2e-2)
 
     def test_scaled_mm_fp8_preserves_block_scaling_and_reference_dgrad(self) -> None:
         from types import SimpleNamespace

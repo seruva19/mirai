@@ -826,6 +826,25 @@ class CompressedLinear(nn.Module):
             device=device,
         )
 
+    def can_fuse_lora_residual(self, x: torch.Tensor) -> bool:
+        from mirai.core.moe.runtime.gemm import resolve_moe_gemm_backend, scaled_addmm_available
+
+        return bool(
+            self._quant_format in BLOCKWISE_FP8_FORMATS
+            and self.bias is None
+            and x.numel() > 0
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and resolve_moe_gemm_backend("forward") == "scaled_mm_fp8"
+            and scaled_addmm_available(x.device)
+        )
+
+    def forward_with_lora_residual(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        from ..quantization.blockwise_fp8 import blockwise_fp8_linear_with_residual
+
+        return blockwise_fp8_linear_with_residual(
+            x, self.weight_fp8, self.weight_fp8_scale, self._blockwise_fp8_meta, residual,
+        )
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self._quant_format == "nf4":
             from mirai.core.moe.runtime.gemm import resolve_moe_gemm_backend

@@ -150,6 +150,21 @@ def torch_grouped_public_available() -> bool:
     return callable(getattr(functional, "grouped_mm", None))
 
 
+def scaled_addmm_available(device=None) -> bool:
+    """Whether the optional CUDA row-scaled FP8 residual path can be attempted."""
+    if torch is None or not bool(getattr(_active_policy(), "pytorch_scaled_addmm", False)):
+        return False
+    functional = getattr(getattr(torch, "nn", None), "functional", None)
+    scaling = getattr(functional, "ScalingType", None)
+    return bool(
+        callable(getattr(functional, "scaled_addmm", None))
+        and getattr(scaling, "RowWise", None) is not None
+        and device is not None and getattr(device, "type", None) == "cuda"
+        and getattr(torch.version, "hip", None) is None
+        and (_cuda_capability(device) or (0, 0)) >= (9, 0)
+    )
+
+
 def _cuda_capability(device=None) -> Optional[tuple[int, int]]:
     if torch is None or not torch.cuda.is_available():
         return None
@@ -474,6 +489,8 @@ def run_grouped_mm(
     row order.
     """
     groups = int(weight.shape[0])
+    if max_groups < 1:
+        raise ValueError("max_groups must be at least 1.")
     if groups <= max_groups:
         return op(lhs, weight, offs=offsets)
     boundaries = offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
@@ -636,3 +653,74 @@ def run_grouped_dx(
             result[start:stop] = grad_output[start:stop] @ weight[expert_idx]
         start = stop
     return result
+
+
+def run_grouped_dw(activation, grad_output, offsets, *, backend: str,
+                   max_groups: int = GROUPED_MM_MAX_GROUPS):
+    """Return [group, output, input] gradients for sorted expert rows.
+
+    The public 2D x 2D operator partitions the contraction dimension at the
+    offsets. Older builds and unsupported layouts use the per-group reference.
+    """
+    selected = normalize_moe_gemm_backend(backend)
+    if selected not in {"bmm", "torch_grouped"}:
+        raise ValueError("run_grouped_dw requires bmm or torch_grouped.")
+    if activation.ndim != 2 or grad_output.ndim != 2 or activation.shape[0] != grad_output.shape[0]:
+        raise ValueError("grouped dW requires matching 2-D sorted row tensors.")
+    if activation.device != grad_output.device or activation.dtype != grad_output.dtype:
+        raise ValueError("grouped dW operands must share a device and dtype.")
+    if offsets.ndim != 1 or offsets.dtype not in (torch.int32, torch.int64) or offsets.device != activation.device:
+        raise ValueError("grouped dW offsets must be a same-device integer vector.")
+    boundaries = offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
+    segments = grouped_mm_segments(boundaries, max_groups=max_groups)
+    if not boundaries and int(activation.shape[0]):
+        raise ValueError("grouped dW offsets must cover all sorted rows.")
+    if boundaries and boundaries[-1] != int(activation.shape[0]):
+        raise ValueError("grouped dW offsets must cover all sorted rows.")
+    a = grad_output.contiguous().transpose(0, 1)
+    b = activation.contiguous()
+    public = (
+        selected == "torch_grouped"
+        and torch_grouped_public_available()
+        and activation.device.type == "cuda"
+        and activation.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and offsets.dtype == torch.int32
+        and probe_backend("torch_grouped", device=activation.device).available
+        and not grouped_mm_stride_violations([
+            grouped_mm_operand(a, label="dW grad_output"),
+            grouped_mm_operand(b, label="dW activation"),
+        ])
+    )
+    if public:
+        op = grouped_mm_op()
+        outputs = []
+        for segment in segments:
+            if not segment.row_count:
+                outputs.append(activation.new_zeros((segment.group_count, a.shape[0], b.shape[1])))
+                continue
+            # Public grouped_mm documents offsets strictly below the sliced
+            # extent. Add an ignored aligned tail to both contraction axes.
+            alignment = max(1, GROUPED_MM_ALIGNMENT_BYTES // activation.element_size())
+            tail = alignment - segment.row_count % alignment
+            grad_rows = grad_output[segment.row_start:segment.row_stop]
+            input_rows = activation[segment.row_start:segment.row_stop]
+            padded_grad = torch.cat((grad_rows, grad_rows.new_zeros((tail, grad_rows.shape[1]))), dim=0)
+            padded_input = torch.cat((input_rows, input_rows.new_zeros((tail, input_rows.shape[1]))), dim=0)
+            part = op(
+                padded_grad.transpose(0, 1),
+                padded_input,
+                offs=(offsets[segment.group_start:segment.group_stop] - segment.row_start).contiguous(),
+            )
+            counts = [boundaries[i] - (boundaries[i - 1] if i else 0)
+                      for i in range(segment.group_start, segment.group_stop)]
+            if 0 in counts:
+                empty = torch.tensor(counts, device=activation.device).eq(0)
+                part = part.masked_fill(empty[:, None, None], 0)
+            outputs.append(part)
+        return torch.cat(outputs, dim=0) if outputs else activation.new_empty((0, a.shape[0], b.shape[1]))
+    result = []
+    start = 0
+    for stop in boundaries:
+        result.append(grad_output[start:stop].transpose(0, 1) @ activation[start:stop])
+        start = stop
+    return torch.stack(result) if result else activation.new_empty((0, a.shape[0], b.shape[1]))

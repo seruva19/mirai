@@ -257,6 +257,8 @@ class MoEOptimizationPolicy:
     moe_gemm_backend_forward: str = ""
     moe_gemm_backend_dx: str = ""
     moe_gemm_backend_dw: str = ""
+    pytorch_grouped_mm_dw: bool = False
+    pytorch_scaled_addmm: bool = False
     moe_routed_gemm: str = "disabled"
     moe_routed_gemm_tuning: str = "off"
     moe_routed_gemm_cache_path: str = ""
@@ -462,6 +464,8 @@ class MoEOptimizationPolicy:
             ),
             moe_gemm_backend_dx=getattr(memory, "moe_gemm_backend_dx", ""),
             moe_gemm_backend_dw=getattr(memory, "moe_gemm_backend_dw", ""),
+            pytorch_grouped_mm_dw=bool(getattr(memory, "pytorch_grouped_mm_dw", False)),
+            pytorch_scaled_addmm=bool(getattr(memory, "pytorch_scaled_addmm", False)),
             moe_routed_gemm=getattr(memory, "moe_routed_gemm", "disabled"),
             moe_routed_gemm_tuning=getattr(memory, "moe_routed_gemm_tuning", "off"),
             moe_routed_gemm_cache_path=getattr(memory, "moe_routed_gemm_cache_path", ""),

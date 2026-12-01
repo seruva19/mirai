@@ -3928,6 +3928,48 @@ Input-gradient backend selection; `deepgemm_fp8` is rejected.
 
 Adapter-gradient backend selection; `deepgemm_fp8` is rejected.
 
+### `pytorch_grouped_mm_dw`
+
+- **Type:** bool
+- **Default:** `false`
+
+Experimental grouped adapter weight gradients for the explicit
+`torch_grouped` dW backend. Compatible CUDA builds use the public 2D × 2D
+`torch.nn.functional.grouped_mm` operator with aligned matrix strides and
+bounded group segments. Older builds and unsupported layouts use the per-group
+reference. Forward and input gradients use the selected grouped backend.
+
+### `pytorch_scaled_addmm`
+
+- **Type:** bool
+- **Default:** `false`
+
+Experimental residual accumulation for bias-free FP8 compressed linear LoRA
+with `moe_gemm_backend_forward="scaled_mm_fp8"`. CUDA SM90+ builds exposing a
+compatible row-scaled `torch.nn.functional.scaled_addmm` may combine the final
+FP8 tile with the adapter residual. Unsupported builds use the existing path;
+fused rounding can differ from the separate operations. Input and adapter
+gradients retain the corresponding reference paths.
+
+### `cudagraph_partition_memory_budget`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `>= 0`
+
+Experimental Inductor graph-partition budget. A positive value is passed as a
+per-compilation option only when the installed Inductor exposes and recognizes
+`cudagraph_partition_memory_budget`; its units and valid nonzero values are
+defined by that PyTorch build. Zero or an unavailable option leaves the compiler
+settings unchanged. It has no effect unless `training.compile=true`.
+
+For grouped and FP8 parity, run the GPU contracts in
+`mirai/core/moe/contracts/routed_gemm.py` and
+`tests/test_compressed_weights_quantization.py` with
+`MIRAI_REMOTE_GPU_TESTS=1` on an exclusively leased compatible CUDA device.
+Compare baseline and candidate latency and peak device/host memory on a
+representative workload before drawing efficiency conclusions.
+
 ### `moe_routed_gemm`
 
 - **Type:** str

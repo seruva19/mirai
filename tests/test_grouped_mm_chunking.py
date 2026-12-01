@@ -20,7 +20,45 @@ from mirai.core.moe.runtime.gemm import (
     grouped_mm_stride_violation,
     grouped_mm_operand,
     run_grouped_mm,
+    run_grouped_dw,
 )
+
+
+def test_grouped_dw_cpu_fallback_and_invalid_boundaries(monkeypatch) -> None:
+    import mirai.core.moe.runtime.gemm as gemm
+
+    monkeypatch.setattr(gemm, "torch_grouped_public_available", lambda: True)
+    x = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    dy = torch.arange(18, dtype=torch.float32).reshape(6, 3)
+    offsets = torch.tensor([2, 2, 6], dtype=torch.int32)
+    expected = torch.stack((dy[:2].t() @ x[:2], torch.zeros(3, 4), dy[2:].t() @ x[2:]))
+    actual = run_grouped_dw(x, dy, offsets, backend="torch_grouped", max_groups=2)
+    torch.testing.assert_close(actual, expected)
+    with pytest.raises(ValueError, match="cover"):
+        run_grouped_dw(x, dy, torch.empty(0, dtype=torch.int32), backend="torch_grouped")
+    with pytest.raises(ValueError, match="integer vector"):
+        run_grouped_dw(x, dy, offsets.float(), backend="torch_grouped")
+    with pytest.raises(ValueError, match="non-decreasing"):
+        run_grouped_dw(x, dy, torch.tensor([4, 3, 6]), backend="torch_grouped")
+
+
+def test_grouped_capability_prefers_public_and_gates_private_arch(monkeypatch) -> None:
+    import torch.nn.functional as functional
+    import mirai.core.moe.runtime.gemm as gemm
+
+    public = lambda *args, **kwargs: None
+    private = lambda *args, **kwargs: None
+    monkeypatch.setattr(functional, "grouped_mm", public, raising=False)
+    monkeypatch.setattr(torch, "_grouped_mm", private, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(gemm, "_cuda_capability", lambda device=None: (8, 0))
+    assert gemm.grouped_mm_op() is public
+    assert gemm.probe_backend("torch_grouped", device=torch.device("cuda")).available
+    monkeypatch.delattr(functional, "grouped_mm")
+    assert gemm.grouped_mm_op() is private
+    assert not gemm.probe_backend("torch_grouped", device=torch.device("cuda")).available
+    monkeypatch.setattr(gemm, "_cuda_capability", lambda device=None: (9, 0))
+    assert gemm.probe_backend("torch_grouped", device=torch.device("cuda")).available
 
 
 def _reference_grouped_mm(lhs: torch.Tensor, weight: torch.Tensor, *, offs) -> torch.Tensor:

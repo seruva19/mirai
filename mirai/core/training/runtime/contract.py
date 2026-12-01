@@ -78,7 +78,7 @@ def normalize_checkpointing_mode(value: bool | str) -> str:
 
 
 def validate_training_runtime_config(config: TrainingConfig) -> None:
-    CompilationPolicy.from_training_config(config.training)
+    CompilationPolicy.from_training_config(config.training, config.memory)
     errors: list[str] = []
 
     def _check(condition: bool, message: str) -> None:

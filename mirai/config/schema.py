@@ -704,6 +704,9 @@ class MemoryConfig:
     moe_gemm_backend_forward: str = ""  # inherited backend or deepgemm_fp8
     moe_gemm_backend_dx: str = ""  # ""|auto|bmm|persistent|torch_grouped
     moe_gemm_backend_dw: str = ""  # ""|auto|bmm|persistent|torch_grouped
+    pytorch_grouped_mm_dw: bool = False
+    pytorch_scaled_addmm: bool = False
+    cudagraph_partition_memory_budget: int = 0
     moe_routed_gemm: str = "disabled"  # disabled|auto|triton
     moe_routed_gemm_tuning: str = "off"  # off|online|warmup_only
     moe_routed_gemm_cache_path: str = ""
@@ -1503,6 +1506,9 @@ class TrainingConfig:
             "moe_gemm_backend_forward",
             "moe_gemm_backend_dx",
             "moe_gemm_backend_dw",
+            "pytorch_grouped_mm_dw",
+            "pytorch_scaled_addmm",
+            "cudagraph_partition_memory_budget",
             "moe_routed_gemm",
             "moe_routed_gemm_tuning",
             "moe_routed_gemm_cache_path",
@@ -3528,6 +3534,9 @@ class TrainingConfig:
             ),
             moe_gemm_backend_dx=str(memory_table.get("moe_gemm_backend_dx", "")),
             moe_gemm_backend_dw=str(memory_table.get("moe_gemm_backend_dw", "")),
+            pytorch_grouped_mm_dw=bool(memory_table.get("pytorch_grouped_mm_dw", False)),
+            pytorch_scaled_addmm=bool(memory_table.get("pytorch_scaled_addmm", False)),
+            cudagraph_partition_memory_budget=int(memory_table.get("cudagraph_partition_memory_budget", 0)),
             moe_routed_gemm=str(memory_table.get("moe_routed_gemm", "disabled")),
             moe_routed_gemm_tuning=str(
                 memory_table.get("moe_routed_gemm_tuning", "off")

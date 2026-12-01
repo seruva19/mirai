@@ -193,6 +193,10 @@ def _quantize_activation_tiles(
     return codes, scales
 
 
+class _ScaledAddmmUnsupported(RuntimeError):
+    pass
+
+
 def _blockwise_fp8_matmul_2d(
     x_2d: "torch.Tensor",
     codes: "torch.Tensor",
@@ -200,6 +204,7 @@ def _blockwise_fp8_matmul_2d(
     meta: BlockwiseFP8Meta,
     *,
     native: bool = False,
+    residual: "torch.Tensor | None" = None,
 ) -> "torch.Tensor":
     _validate_blockwise_fp8_layout(codes, scales, meta)
     if int(x_2d.shape[-1]) != meta.shape[1]:
@@ -223,11 +228,33 @@ def _blockwise_fp8_matmul_2d(
     )
     output_scales = scales.to(device=x_2d.device).repeat_interleave(block, dim=-2)
     unit_scale = torch.ones(1, device=x_2d.device, dtype=torch.float32) if native else None
+    if residual is not None:
+        accumulator.add_(F.pad(residual.float(), (0, padded_out - meta.shape[0])))
     for k_block in range(padded_in // block):
         if native:
             left = activation_codes[:, k_block].contiguous().view(torch.float8_e4m3fn)
             right = weight_codes[:, k_block * block : (k_block + 1) * block].contiguous()
             right = right.view(torch.float8_e4m3fn).transpose(0, 1)
+            if residual is not None and k_block == padded_in // block - 1:
+                # The last tile can accumulate directly into the adapter residual.
+                recipe = F.ScalingType.RowWise
+                try:
+                    accumulator = F.scaled_addmm(
+                        accumulator, left, right,
+                        activation_scales[:, k_block, None].contiguous(), recipe,
+                        output_scales[:, k_block][None, :].contiguous(), recipe,
+                        use_fast_accum=False,
+                    )
+                except (RuntimeError, NotImplementedError) as exc:
+                    message = str(exc).lower()
+                    if not isinstance(exc, NotImplementedError) and not any(
+                        term in message for term in (
+                            "not supported", "unsupported", "not implemented", "no available kernel",
+                        )
+                    ):
+                        raise
+                    raise _ScaledAddmmUnsupported(str(exc)) from exc
+                continue
             partial = torch._scaled_mm(
                 left, right, scale_a=unit_scale, scale_b=unit_scale,
                 out_dtype=torch.float32, use_fast_accum=False,
@@ -278,6 +305,37 @@ if torch is not None:
             return grad_input.to(dtype=ctx.input_dtype), None, None, None, None
 
 
+    class _BlockwiseFP8LinearWithResidual(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, inputs, codes, scales, meta, residual):
+            leading = tuple(int(dim) for dim in inputs.shape[:-1])
+            ctx.save_for_backward(codes, scales)
+            ctx.meta = meta
+            ctx.input_dtype = inputs.dtype
+            ctx.residual_dtype = residual.dtype
+            try:
+                output = _blockwise_fp8_matmul_2d(
+                    inputs.reshape(-1, inputs.shape[-1]), codes, scales, meta,
+                    native=True, residual=residual.reshape(-1, meta.shape[0]),
+                )
+            except _ScaledAddmmUnsupported:
+                # Some CUDA/library builds expose the symbol without this recipe.
+                output = _blockwise_fp8_matmul_2d(
+                    inputs.reshape(-1, inputs.shape[-1]), codes, scales, meta, native=True,
+                )
+                return output.reshape(*leading, meta.shape[0]).to(dtype=inputs.dtype) + residual
+            return output.reshape(*leading, meta.shape[0]).to(dtype=inputs.dtype)
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            codes, scales = ctx.saved_tensors
+            weight = dequantize_blockwise_fp8_weight(
+                codes, scales, ctx.meta, dtype=torch.float32, device=grad_output.device,
+            )
+            grad_input = grad_output.float() @ weight
+            return grad_input.to(ctx.input_dtype), None, None, None, grad_output.to(ctx.residual_dtype)
+
+
 def blockwise_fp8_linear(
     inputs: "torch.Tensor",
     codes: "torch.Tensor",
@@ -295,6 +353,13 @@ def blockwise_fp8_linear(
         if not status.available:
             raise RuntimeError(status.reason)
     return _BlockwiseFP8Linear.apply(inputs, codes, scales, meta, native)
+
+
+def blockwise_fp8_linear_with_residual(inputs, codes, scales, meta, residual):
+    """Use native FP8 codes to accumulate a same-shape adapter residual."""
+    if residual.shape != (*inputs.shape[:-1], meta.shape[0]):
+        raise ValueError("FP8 residual shape must match the linear output.")
+    return _BlockwiseFP8LinearWithResidual.apply(inputs, codes, scales, meta, residual)
 
 
 def blockwise_fp8_batched_linear(

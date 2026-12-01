@@ -21,6 +21,28 @@ _COMPILE_MODES = {
 _COMPILE_SCOPES = {"full", "regional"}
 
 
+def _inductor_budget_options(budget: int, mode: str, dynamic: bool | None,
+                             *, inductor: Any = None, config: Any = None) -> dict[str, Any] | None:
+    if not budget or torch is None:
+        return None
+    if inductor is None or config is None:
+        try:
+            import torch._inductor as inductor
+            import torch._inductor.config as config
+        except ImportError:
+            return None
+    key = "cudagraph_partition_memory_budget"
+    list_options = getattr(inductor, "list_options", None)
+    list_modes = getattr(inductor, "list_mode_options", None)
+    if not hasattr(config, key) or not callable(list_options) or not callable(list_modes):
+        return None
+    if key not in list_options():
+        return None
+    options = dict(list_modes(mode, dynamic))
+    options[key] = budget
+    return options
+
+
 @dataclass(frozen=True)
 class CompilationPolicy:
     """Validated user policy for opt-in graph compilation."""
@@ -30,11 +52,14 @@ class CompilationPolicy:
     mode: str = "default"
     dynamic: bool | None = None
     token_buckets: tuple[int, ...] = ()
+    cudagraph_partition_memory_budget: int = 0
 
     def __post_init__(self) -> None:
         scope = str(self.scope).strip().lower()
         mode = str(self.mode).strip().lower()
         buckets = tuple(int(value) for value in self.token_buckets)
+        if self.cudagraph_partition_memory_budget < 0:
+            raise ValueError("memory.cudagraph_partition_memory_budget must be >= 0.")
         if scope not in _COMPILE_SCOPES:
             raise ValueError(
                 "training.compile_scope must be one of: full, regional."
@@ -64,7 +89,7 @@ class CompilationPolicy:
         object.__setattr__(self, "token_buckets", buckets)
 
     @classmethod
-    def from_training_config(cls, training: Any) -> "CompilationPolicy":
+    def from_training_config(cls, training: Any, memory: Any = None) -> "CompilationPolicy":
         return cls(
             enabled=bool(getattr(training, "compile", False)),
             scope=str(getattr(training, "compile_scope", "regional")),
@@ -74,11 +99,19 @@ class CompilationPolicy:
                 int(value)
                 for value in getattr(training, "compile_token_buckets", ())
             ),
+            cudagraph_partition_memory_budget=int(
+                getattr(memory, "cudagraph_partition_memory_budget", 0)
+            ),
         )
 
     def compile_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
-        if self.mode != "default":
+        options = _inductor_budget_options(
+            self.cudagraph_partition_memory_budget, self.mode, self.dynamic,
+        )
+        if options is not None:
+            kwargs["options"] = options
+        elif self.mode != "default":
             kwargs["mode"] = self.mode
         if self.dynamic is not None:
             kwargs["dynamic"] = bool(self.dynamic)
@@ -306,7 +339,10 @@ def prepare_training_compilation(
         session.token_bucket_plan = bucket_plan
 
         for region in regions:
-            compiled = torch.compile(region.eager_callable, **kwargs)
+            region_kwargs = dict(kwargs)
+            if "options" in region_kwargs:
+                region_kwargs["options"] = dict(region_kwargs["options"])
+            compiled = torch.compile(region.eager_callable, **region_kwargs)
             region.install(compiled)
             session.regions.append(region)
         session.forward_fn = pipeline.forward

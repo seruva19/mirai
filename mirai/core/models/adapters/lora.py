@@ -324,7 +324,9 @@ class LoRALinear(nn.Module):
             param.requires_grad_(False)
 
     def forward(self, x: Any) -> Any:
-        base_out = self._base_forward(x)
+        can_fuse = getattr(self.base, "can_fuse_lora_residual", None)
+        fuse_residual = not self.use_dora and callable(can_fuse) and can_fuse(x)
+        base_out = None if fuse_residual else self._base_forward(x)
         if self.training and self._rank_dropout > 0.0:
             lora_in = F.dropout(x, p=float(self._rank_dropout), training=True)
         else:
@@ -367,6 +369,8 @@ class LoRALinear(nn.Module):
                 ),
             )
             return base_out + F.linear(lora_in, effective - base_weight, None)
+        if fuse_residual:
+            return self.base.forward_with_lora_residual(x, delta * scale)
         return base_out + (delta * scale)
 
     def _base_forward(self, x: Any) -> Any:

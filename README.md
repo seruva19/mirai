@@ -513,6 +513,9 @@ configuration and compatibility rules are documented in
   Export and import reject other provider-declared layouts.
 - **Role-specific grouped backward selection** — Forward and input-gradient
   grouped GEMMs may select different capability-checked backends.
+- **Experimental PyTorch GEMM and graph options** — Optional public grouped
+  weight gradients, FP8 residual accumulation, and compiler budget settings
+  are selected through configuration and checked against runtime capabilities.
 - **Autograd-complete dispatch operations** — Routed permutation and
   duplicate-safe weighted combine have explicit inverse-gradient contracts.
 - **Expert-Choice routing** — Experts select capacity-bounded token sets,

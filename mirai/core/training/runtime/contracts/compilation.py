@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from unittest import mock
+from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -13,6 +14,7 @@ from mirai.core.training.runtime.compilation import (
     CompilationRegion,
     TokenBucketPlan,
     prepare_training_compilation,
+    _inductor_budget_options,
 )
 
 
@@ -41,6 +43,27 @@ class _Pipeline:
 
 
 class CompilationContract(unittest.TestCase):
+    def test_budget_capability_preserves_mode_and_never_mutates_config(self) -> None:
+        key = "cudagraph_partition_memory_budget"
+        preset = {"triton.cudagraphs": True}
+        fake = SimpleNamespace(
+            list_options=lambda: [key],
+            list_mode_options=lambda mode, dynamic: preset,
+        )
+        missing = SimpleNamespace()
+        self.assertIsNone(_inductor_budget_options(128, "reduce-overhead", True, inductor=fake, config=missing))
+        config = SimpleNamespace(cudagraph_partition_memory_budget=77)
+        self.assertIsNone(_inductor_budget_options(0, "default", None, inductor=fake, config=config))
+        options = _inductor_budget_options(128, "reduce-overhead", True, inductor=fake, config=config)
+        self.assertEqual(options, {"triton.cudagraphs": True, key: 128})
+        self.assertEqual(preset, {"triton.cudagraphs": True})
+        self.assertEqual(config.cudagraph_partition_memory_budget, 77)
+        with mock.patch("mirai.core.training.runtime.compilation._inductor_budget_options", return_value=options):
+            policy = CompilationPolicy(enabled=True, mode="reduce-overhead", dynamic=True, cudagraph_partition_memory_budget=128)
+            self.assertEqual(policy.compile_kwargs(), {"options": options, "dynamic": True})
+        with self.assertRaisesRegex(ValueError, "must be >= 0"):
+            CompilationPolicy(cudagraph_partition_memory_budget=-1)
+
     def test_disabled_path_preserves_exact_forward_and_has_no_side_effects(self) -> None:
         pipeline = _Pipeline()
         original = pipeline.forward
