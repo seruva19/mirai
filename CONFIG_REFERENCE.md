@@ -4102,14 +4102,28 @@ performance envelope or performance recommendation.
 
 - **Type:** str
 - **Default:** `"standard"`
-- **Allowed / range:** `standard`, `segmented_recompute`
+- **Allowed / range:** `standard`, `segmented_recompute`, `relay_per_expert`
 
 Autograd schedule for frozen routed-expert MLPs. `standard` preserves the
 projection-by-projection graph. `segmented_recompute` keeps only the sorted
 expert input and rematerializes each packed expert segment during backward,
 bounding gate/up activation residency at the cost of extra projection work.
-Support is provider-owned; MAGI-2 implements it for NF4-packed grouped experts
-and rejects it for dense experts.
+`relay_per_expert` is experimental and replays one routed expert at a time,
+including routing-score and supported expert-LoRA gradients. LingBot supports
+resident INT8/NF4 compressed experts with `active_dequant` or `chunked_dequant`,
+host routing and default unfused GEMM. MAGI-2 supports uniform resident packed
+grouped experts with dequantizing grouped GEMM. MAGI-2 also supports resident
+dense selected-expert weights when all three projection tensors are trainable,
+with unfused BMM execution. Mixed frozen/trainable dense projections,
+disk/range streaming, aliases, routed observer/gating/mask extensions, compact
+LoRA, stochastic LoRA dropout, routed GEMM, hybrid CPU expert execution, and
+INT8 expert-checkpoint compression are unsupported. LingBot token-chunk
+checkpointing cannot enclose relay. CUDA deterministic algorithms and higher
+order gradients are unsupported. The packed buffers used by forward stay alive
+through backward, even if the original module is moved; in-place mutation is
+rejected. No memory or latency improvement is claimed without the
+`relay_recompute_gpu` peak probe. `segmented_recompute` remains provider-owned;
+MAGI-2 implements it for packed grouped experts and rejects dense experts.
 
 ### `moe_activation_backend`
 

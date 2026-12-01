@@ -4682,6 +4682,28 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         return list(validate_expert_tensor_specs(specs))
 
     def configure_moe_optimization_policy(self, policy: MoEOptimizationPolicy) -> None:
+        if policy.moe_expert_autograd == "relay_per_expert":
+            access = _expert_access_from_policy(policy)
+            if (
+                self._frozen_weight_quantization not in {"int8", "nf4"}
+                or access not in {"active_dequant", "chunked_dequant"}
+                or policy.kernel_backend not in {"auto", "torch"}
+                or policy.moe_routed_gemm != "disabled"
+                or policy.moe_routed_gemm_tuning != "off"
+                or policy.moe_dispatch_counting_sort
+                or policy.moe_dispatch != "vectorized"
+                or policy.moe_dispatch_preprocess != "host"
+                or policy.moe_gemm_backend != "auto"
+                or policy.moe_gemm_backend_forward not in {"", "auto"}
+                or policy.moe_gemm_backend_dx not in {"", "auto"}
+                or policy.moe_gemm_backend_dw not in {"", "auto"}
+                or policy.pytorch_grouped_mm_dw
+                or policy.moe_activation_backend != "torch"
+            ):
+                raise ValueError(
+                    "Relay requires INT8 or NF4 compressed LingBot experts, active/chunked "
+                    "dequant, host routing, and the default unfused GEMM backend."
+                )
         if policy.router_quantization == "int8_per_channel":
             if self._router_fp32_master_enabled:
                 raise ValueError(

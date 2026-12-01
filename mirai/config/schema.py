@@ -3588,6 +3588,13 @@ class TrainingConfig:
                 memory_table.get("block_swap_transfer_strategy", "per_tensor")
             ),
         )
+        from mirai.core.moe.runtime.specs import MOE_EXPERT_AUTOGRAD_MODES
+
+        memory_cfg.moe_expert_autograd = memory_cfg.moe_expert_autograd.strip().lower()
+        if memory_cfg.moe_expert_autograd not in MOE_EXPERT_AUTOGRAD_MODES:
+            raise ConfigError("memory.moe_expert_autograd must be one of: " + ", ".join(MOE_EXPERT_AUTOGRAD_MODES) + ".")
+        if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
+            raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
         if (
             str(model.params.router_repair_artifact_path).strip()
             and not str(memory_cfg.frozen_weight_packed_state_path).strip()

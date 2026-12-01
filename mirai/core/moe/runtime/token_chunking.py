@@ -74,6 +74,10 @@ class MoETokenChunkPolicy:
         if torch is None:  # pragma: no cover
             raise RuntimeError("Torch is required for MoE token chunking.")
 
+        from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+
+        if get_active_moe_optimization_policy().moe_expert_autograd == "relay_per_expert":
+            raise RuntimeError("Relay cannot be nested inside MoE token checkpointing.")
         use_checkpoint = bool(torch.is_grad_enabled())
         outputs: list[Any] = []
         for start in range(0, token_count, self.token_chunk_size):

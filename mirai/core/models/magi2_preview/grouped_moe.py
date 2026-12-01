@@ -468,6 +468,49 @@ class _ConfiguredSwiGlu7(torch.autograd.Function):
         return grad_gate, grad_up, None, None
 
 
+def _magi2_relay_layout(module, x_heads, topk_probs, topk_indices):
+    from mirai.core.moe.runtime.routed_gemm import RoutedGroupLayout
+
+    if x_heads.ndim != 3 or topk_indices.shape != topk_probs.shape or topk_indices.ndim != 3:
+        raise ValueError("MAGI-2 relay requires inputs [tokens, heads, width] and matching [heads, tokens, top_k] routes.")
+    if topk_indices.dtype not in (torch.int32, torch.int64) or topk_indices.device != x_heads.device:
+        raise ValueError("MAGI-2 relay expert indices must be integers on the input device.")
+    tokens, heads, _ = x_heads.shape
+    if tuple(topk_indices.shape[:2]) != (heads, tokens):
+        raise ValueError("MAGI-2 relay routes do not match the input heads and tokens.")
+    experts = int(module.num_experts)
+    if topk_indices.numel() and (int(topk_indices.min()) < 0 or int(topk_indices.max()) >= experts):
+        raise ValueError("MAGI-2 relay expert index is out of range.")
+    head_axis = torch.arange(heads, device=x_heads.device).view(heads, 1, 1)
+    token_axis = torch.arange(tokens, device=x_heads.device).view(1, tokens, 1)
+    flat_experts = (topk_indices + head_axis * experts).reshape(-1).long()
+    assignment_tokens = (token_axis * heads + head_axis).expand_as(topk_indices).reshape(-1).long()
+    order = flat_experts.argsort(stable=True)
+    groups = heads * experts
+    boundaries = torch.bincount(flat_experts, minlength=groups).cumsum(0).to(torch.int32)
+    return RoutedGroupLayout(
+        boundaries, order, tokens * heads, int(topk_indices.shape[-1]), groups, ("head", "expert"),
+    ), assignment_tokens
+
+
+class _Magi2DenseRelayExecutor:
+    def __init__(self, weights, activation_backend):
+        self.weights = weights
+        self.activation_backend = activation_backend
+
+    def validate(self):
+        return None
+
+    def run(self, expert, rows, factors):
+        gate_weight, up_weight, down_weight = (
+            factors[id(weight)] if id(weight) in factors else weight[expert]
+            for weight in self.weights
+        )
+        gate, up = rows @ gate_weight, rows @ up_weight
+        hidden = _ConfiguredSwiGlu7.apply(gate, up, down_weight.dtype, self.activation_backend)
+        return hidden @ down_weight
+
+
 class Magi2GroupedMoEBackend:
     """Grouped execution seam attached to vendored ``CoreMultiHeadMoE`` layers."""
 
@@ -479,12 +522,21 @@ class Magi2GroupedMoEBackend:
         *,
         token_chunk_size: int = 0,
         activation_backend: str = "torch",
+        expert_autograd: str = "standard",
     ) -> None:
         if int(token_chunk_size) < 0:
             raise ValueError("MAGI-2 MoE token chunk size must be >= 0.")
         self.plan = plan
         self.token_chunk_size = int(token_chunk_size)
         self.activation_backend = str(activation_backend)
+        self.expert_autograd = str(expert_autograd)
+        if self.expert_autograd not in {"standard", "relay_per_expert"}:
+            raise Magi2GroupedMoEPolicyError("Dense MAGI-2 supports standard or relay_per_expert autograd.")
+        if self.expert_autograd == "relay_per_expert" and (
+            plan.routed_gemm != "disabled" or plan.forward_backend not in {"auto", "bmm"}
+            or plan.dx_backend not in {"auto", "bmm"}
+        ):
+            raise Magi2GroupedMoEPolicyError("Dense MAGI-2 relay requires unfused BMM execution.")
         self._resolved: dict[str, tuple[str, str]] = {}
         self._alignment: tuple[str, ...] | None = None
 
@@ -699,6 +751,9 @@ class Magi2GroupedMoEBackend:
     ) -> torch.Tensor:
         """Execute already-computed routes for one contiguous token range."""
 
+        if self.expert_autograd == "relay_per_expert":
+            return self._relay_dense_routed_chunk(module, x_heads, topk_probs, topk_indices)
+
         forward_backend, dx_backend = self._resolve(x_heads.device, module)
         device = x_heads.device
         tokens = int(x_heads.shape[0])
@@ -820,6 +875,36 @@ class Magi2GroupedMoEBackend:
             tokens * num_heads, d_head, device=device, dtype=x_heads.dtype
         ).index_add(0, sorted_rows, weighted.to(x_heads.dtype))
         return output.view(tokens, num_heads, d_head)
+
+    def _relay_dense_routed_chunk(self, module, x_heads, topk_probs, topk_indices):
+        from mirai.core.moe.runtime.relay_recompute import relay_per_expert
+
+        if (
+            getattr(module, "_mirai_expert_alias_indices", None) is not None
+            or getattr(module, "_mirai_expert_aliases", None) is not None
+            or getattr(module, "_mirai_expert_lora", None) is not None
+            or getattr(module, "_mirai_importance_observer", None) is not None
+            or (callable(getattr(module, "get_expert_output_observer", None))
+                and module.get_expert_output_observer() is not None)
+        ):
+            raise Magi2GroupedMoEPolicyError("Dense relay does not support expert aliases, adapters, or observers.")
+        weights = tuple(getattr(module, key, None) for key in ("W_gate", "W_up", "W_down"))
+        if not all(isinstance(weight, torch.nn.Parameter) and weight.requires_grad and weight.is_leaf for weight in weights):
+            raise Magi2GroupedMoEPolicyError("Dense relay requires all three expert weight tensors to be trainable leaf parameters.")
+        layout, assignment_tokens = _magi2_relay_layout(module, x_heads, topk_probs, topk_indices)
+        tokens, heads, width = x_heads.shape
+        if any(weight.ndim != 3 or weight.shape[0] != layout.group_count or weight.device != x_heads.device for weight in weights):
+            raise Magi2GroupedMoEPolicyError("Dense relay expert weights must use the resident flattened group layout.")
+        if (weights[0].shape != weights[1].shape or weights[0].shape[1] != width
+                or weights[2].shape[1:] != (weights[0].shape[2], width)
+                or any(weight.dtype != weights[0].dtype for weight in weights)):
+            raise Magi2GroupedMoEPolicyError("Dense relay expert projection shapes and dtypes must agree.")
+        executor = _Magi2DenseRelayExecutor(weights, self.activation_backend)
+        output = relay_per_expert(
+            x_heads.reshape(tokens * heads, width), topk_probs, layout, assignment_tokens, executor,
+            trainable=weights, multiply_in_expert_dtype=True,
+        )
+        return output.view(tokens, heads, width)
 
 
     def _grouped_branch_features(
@@ -1655,6 +1740,40 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
         return grad_input, None, None, None, None
 
 
+class _Magi2RelayExecutor:
+    def __init__(self, store, adapters, state, forward_backend, dx_backend, activation_backend):
+        self.store = store
+        self.adapters = adapters
+        self.state = state
+        self.forward_backend = forward_backend
+        self.dx_backend = dx_backend
+        self.activation_backend = activation_backend
+
+    def validate(self):
+        self.state.validate()
+
+    def run(self, expert, rows, factors):
+        from mirai.core.moe.runtime.relay_recompute import relay_lora
+
+        store = _ActiveExpertGroups(self.store, torch.tensor([expert]))
+        offsets = torch.tensor([rows.shape[0]], dtype=torch.int32, device=rows.device)
+
+        def project(key, value):
+            output = _QuantizedGroupedExpertLinear.apply(
+                value, offsets, store, key, self.forward_backend, self.dx_backend,
+            )
+            adapter = self.adapters.get(key)
+            if adapter is not None:
+                output = output + relay_lora(adapter, expert, value, factors)
+            return output
+
+        gate, up = project("W_gate", rows), project("W_up", rows)
+        hidden = _ConfiguredSwiGlu7.apply(
+            gate, up, self.store.expert_weight_dtype("W_down"), self.activation_backend,
+        )
+        return project("W_down", hidden)
+
+
 class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
     """Grouped execution over NF4-packed MAGI-2 routed experts.
 
@@ -1691,6 +1810,16 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             activation_backend=activation_backend,
         )
         self.expert_autograd = str(expert_autograd)
+        if self.expert_autograd not in {"standard", "segmented_recompute", "relay_per_expert"}:
+            raise Magi2GroupedMoEPolicyError("Unsupported MAGI-2 expert autograd mode.")
+        if self.expert_autograd == "relay_per_expert" and (
+            plan.routed_gemm != "disabled" or cpu_expert_max_tokens
+            or int8_expert_checkpoint or plan.forward_backend not in {"auto", "bmm", "torch_grouped"}
+            or plan.dx_backend not in {"auto", "bmm", "torch_grouped"}
+        ):
+            raise Magi2GroupedMoEPolicyError(
+                "Relay requires grouped resident packed experts without routed kernels or expert checkpoint compression."
+            )
         self.cpu_expert_max_tokens = cpu_expert_max_tokens
         self.int8_expert_checkpoint = int8_expert_checkpoint
         self.int8_expert_checkpoint_offload = int8_expert_checkpoint_offload
@@ -1907,6 +2036,8 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         topk_probs: torch.Tensor,
         topk_indices: torch.Tensor,
     ) -> torch.Tensor:
+        if self.expert_autograd == "relay_per_expert":
+            return self._relay_routed_chunk(module, x_heads, topk_probs, topk_indices)
         if getattr(module, "_mirai_expert_lora", None) is not None and (
             self.plan.routed_gemm != "disabled" or self.cpu_expert_max_tokens
         ):
@@ -1929,6 +2060,42 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         return super()._execute_routed_chunk(
             module, x_heads, topk_probs, topk_indices
         )
+
+    def _relay_routed_chunk(self, module, x_heads, topk_probs, topk_indices):
+        from mirai.core.models.magi2_preview.expert_lora import Magi2ExpertLoRA
+        from mirai.core.moe.runtime.relay_recompute import (
+            RelayAdapterState,
+            relay_per_expert,
+            snapshot_packed_buffers,
+        )
+        store = self._store(module)
+        if type(store) not in {Magi2Nf4ExpertStore, Magi2PackedExpertStore}:
+            raise Magi2GroupedMoEPolicyError("Relay requires a uniform packed expert store.")
+        if getattr(store, "_packed_range_reader", None) is not None:
+            raise Magi2GroupedMoEPolicyError("Relay requires resident packed expert buffers, not a range reader.")
+        if getattr(module, "_mirai_expert_alias_indices", None) is not None:
+            raise Magi2GroupedMoEPolicyError("Relay does not support physical expert aliases.")
+        layout, assignment_tokens = _magi2_relay_layout(module, x_heads, topk_probs, topk_indices)
+        tokens, heads, width = x_heads.shape
+        adapters = getattr(module, "_mirai_expert_lora", None)
+        adapters = {} if adapters is None else dict(adapters.items())
+        state = RelayAdapterState.capture(adapters.values(), allowed_types=(Magi2ExpertLoRA,))
+        snapshot, packed = snapshot_packed_buffers(store, buffer_prefixes=("W_gate_", "W_up_", "W_down_"), attributes=(
+            "num_groups", "_blocksize", "_meta", "_shapes", "_dtypes", "expert_weight_access",
+            "expert_dequant_chunk_size", "quant_format", "native_nvfp4_layout", "nvfp4_scale_rule",
+            "expected_shapes",
+        ))
+        forward_backend, dx_backend = self._resolve(x_heads.device, module)
+        executor = _Magi2RelayExecutor(
+            snapshot, adapters, state, forward_backend, dx_backend, self.activation_backend,
+        )
+        output = relay_per_expert(
+            x_heads.reshape(tokens * heads, width), topk_probs, layout, assignment_tokens, executor,
+            trainable=state.parameters, frozen_state=packed + state.frozen_parameters + state.buffers,
+            accumulate_float32=torch.are_deterministic_algorithms_enabled(),
+            multiply_in_expert_dtype=not torch.are_deterministic_algorithms_enabled(),
+        )
+        return output.view(tokens, heads, width)
 
     def branch_features(
         self,
@@ -2107,6 +2274,7 @@ _CONSUMED_POLICY_FIELDS = frozenset(
         "moe_gemm_backend_forward",
         "moe_gemm_backend_dx",
         "moe_activation_backend",
+        "moe_expert_autograd",
         "moe_routed_gemm",
         "moe_routed_gemm_tuning",
         "moe_routed_gemm_cache_path",
@@ -2235,6 +2403,9 @@ def resolve_magi2_moe_execution(
     _reject_unconsumed_policy_fields(
         policy, quantized_experts=quantized_experts, packed_stream_bound=packed_stream_bound,
     )
+    expert_autograd = str(getattr(policy, "moe_expert_autograd", "standard"))
+    if not quantized_experts and expert_autograd not in {"standard", "relay_per_expert"}:
+        raise Magi2GroupedMoEPolicyError("Dense MAGI-2 does not support segmented_recompute expert autograd.")
     if quantized_experts and kernel_backend == "torch":
         raise Magi2GroupedMoEPolicyError(
             "memory.moe_kernel_backend='torch' selects the vendored per-expert "
@@ -2249,6 +2420,7 @@ def resolve_magi2_moe_execution(
         kernel_backend in _DEFAULT_KERNEL_BACKENDS
         and not quantized_experts
         and routed_gemm == "disabled"
+        and expert_autograd == "standard"
     ):
         return None
     main = normalize_moe_gemm_backend(getattr(policy, "moe_gemm_backend", "auto"))

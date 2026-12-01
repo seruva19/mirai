@@ -4938,6 +4938,38 @@
       "promotion_evidence": ""
     },
     {
+      "name": "relay_per_expert_backward_recompute",
+      "kind": "training_policy",
+      "owner": "mirai/core/moe/runtime/relay_recompute.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "documentation"
+      ],
+      "symbols": [
+        "relay_per_expert"
+      ],
+      "config_keys": [
+        "memory.moe_expert_autograd"
+      ],
+      "disabled_config": {
+        "memory.moe_expert_autograd": "standard"
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/relay_recompute.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/routed_gemm.py",
+      "readme_claim": "Per-expert relay recomputation",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2610.07333",
+      "promotion_evidence": ""
+    },
+    {
       "name": "residual_prototypical_routing",
       "kind": "routing_topology",
       "owner": "mirai/core/moe/routing/prototypical.py",

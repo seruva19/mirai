@@ -52,7 +52,7 @@ ROUTER_QUANTIZATION_POLICIES = {"disabled", "int8_per_channel"}
 
 PACKED_STATE_PRELOAD_MODES = ("off", "ram", "pinned")
 PACKED_STREAM_BACKENDS = ("staged", "direct_io", "io_uring", "gds")
-MOE_EXPERT_AUTOGRAD_MODES = ("standard", "segmented_recompute")
+MOE_EXPERT_AUTOGRAD_MODES = ("standard", "segmented_recompute", "relay_per_expert")
 MOE_ACTIVATION_BACKENDS = ("torch", "triton")
 
 @dataclass(frozen=True)
@@ -490,6 +490,7 @@ class MoEOptimizationPolicy:
             or bool(self.router_quantization_calibration_path)
             or self.kernel_backend not in {"", "auto", "torch"}
             or self.moe_activation_backend != "torch"
+            or self.moe_expert_autograd == "relay_per_expert"
         )
 
 

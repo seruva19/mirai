@@ -100,6 +100,35 @@ from .linear import (
 logger = logging.getLogger(__name__)
 
 
+class _CompressedRelayExecutor:
+    def __init__(self, owner, adapters):
+        self.owner = owner
+        self.adapters = adapters
+
+    def validate(self):
+        self.adapters.validate()
+
+    def run(self, expert, rows, factors):
+        from mirai.core.moe.runtime.relay_recompute import relay_lora
+
+        owner = self.owner
+
+        def project(key, value):
+            weight = owner._dequantize_expert(key, expert, dtype=value.dtype, device=value.device)
+            output = _FrozenDequantExpertLinear.apply(value, weight, owner, key, expert)
+            if key in owner.expert_lora:
+                output = output + relay_lora(owner.expert_lora[key], expert, value, factors)
+            return output
+
+        primary_role = "gate" if owner.expert_mlp_spec.uses_gated_product else "input"
+        primary = project(owner.projection_for_role(primary_role), rows)
+        secondary = (
+            project(owner.projection_for_role("up"), rows)
+            if owner.expert_mlp_spec.uses_gated_product else None
+        )
+        return project(owner.projection_for_role("down"), owner._combine_expert_inputs(primary, secondary))
+
+
 class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
     """Provider-described grouped experts stored in frozen packed formats."""
 
@@ -1963,6 +1992,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             )
         if int(top_indices.shape[0]) != int(tokens.shape[0]):
             raise ValueError("Direct routed expert indices do not match token count.")
+        from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+
+        if get_active_moe_optimization_policy().moe_expert_autograd == "relay_per_expert":
+            return self._run_relay_routed(tokens, top_scores, top_indices)
         top_scores, top_indices = self._coalesce_logical_routes(top_scores, top_indices)
         self._record_all_expert_output_prototypes(tokens)
         observer = self.active_routed_output_observer()
@@ -2111,6 +2144,53 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 observer.end_routes()
             if intermediate_observer is not None:
                 intermediate_observer.end_routes()
+
+    def _run_relay_routed(self, tokens, top_scores, top_indices):
+        from mirai.core.moe.runtime.relay_recompute import (
+            RelayAdapterState,
+            relay_per_expert,
+            snapshot_packed_buffers,
+        )
+        from mirai.core.moe.runtime.routed_gemm import RoutedGroupLayout
+
+        if (
+            self._packed_source is not None or self._physical_weight_provider is not None
+            or self.has_logical_expert_aliases() or self._expert_deletion_plan is not None
+            or self._routed_adapter_gate is not None or self._flexmoe_channel_mask is not None
+            or self._prototype_calibration_observer is not None
+            or self._whitening_calibration_observer is not None or self._flexmoe_taylor_observer is not None
+            or self.active_routed_output_observer() is not None
+            or self.active_routed_intermediate_observer() is not None
+        ):
+            raise RuntimeError("Relay requires resident unaliased packed experts without routed gates, masks, or observers.")
+        if self._quant_format not in {"int8", "nf4"}:
+            raise RuntimeError("Relay supports resident INT8 or NF4 compressed experts.")
+        if not self.is_fully_loaded():
+            raise RuntimeError("Relay requires a complete packed expert generation.")
+        adapters = RelayAdapterState.capture(self.expert_lora.values())
+        attributes = (
+            "num_experts", "mirai_expert_mlp_spec", "_quant_format", "_nf4_meta", "_nf4_shapes",
+            "_packed_source", "_physical_weight_provider", "_expert_rotation_keys",
+            *(f"{key}_group_size" for key in self.expert_mlp_spec.tensor_names),
+        )
+        snapshot, packed = snapshot_packed_buffers(
+            self, attributes=attributes, submodules=("expert_lora",),
+            buffer_prefixes=tuple(f"{key}_" for key in self.expert_mlp_spec.tensor_names),
+        )
+        executor = _CompressedRelayExecutor(snapshot, adapters)
+        indices = top_indices.reshape(-1).long()
+        if indices.numel() and (int(indices.min()) < 0 or int(indices.max()) >= self.num_experts):
+            raise ValueError("Relay expert index is out of range.")
+        order = indices.argsort(stable=True)
+        boundaries = torch.bincount(indices, minlength=self.num_experts).cumsum(0).to(torch.int32)
+        top_k = int(top_indices.shape[1])
+        layout = RoutedGroupLayout(boundaries, order, int(tokens.shape[0]), top_k, self.num_experts)
+        assignment_tokens = torch.arange(indices.numel(), device=tokens.device) // top_k
+        return relay_per_expert(
+            tokens, top_scores, layout, assignment_tokens, executor,
+            trainable=adapters.parameters,
+            frozen_state=packed + adapters.frozen_parameters + adapters.buffers, accumulate_float32=True,
+        )
 
     def run_direct_routed_rotated_int8(
         self,
