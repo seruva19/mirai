@@ -360,7 +360,11 @@ class ActiveExpertLoRA(nn.Module):
             * self._lora_scale
             * self._rank_schedule_scale
         )
-        out = F.linear(self._apply_timestep_rank_mask(F.linear(x, a)), b) * scale
+        from mirai.core.training.objectives.backward_compaction import compacted_linear
+
+        out = compacted_linear(
+            self._apply_timestep_rank_mask(compacted_linear(x, a)), b
+        ) * scale
         if self._expert_selection_active:
             gate = self.active_expert_mask[int(expert_idx)].to(
                 device=out.device, dtype=out.dtype

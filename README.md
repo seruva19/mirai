@@ -299,6 +299,12 @@ configuration and compatibility rules are documented in
 
 ### MoE
 
+- **Experimental sparse backward** — Opt-in expert LoRA parameter-gradient
+  compaction and velocity-loss position selection preserve the full forward;
+  the reference path and its limitations are described in the configuration
+  reference. [(LRMoE)](https://arxiv.org/abs/2610.37720)
+  [(Token Hypothesis)](https://arxiv.org/abs/2611.40111)
+
 - **Token-chunk MoE checkpointing** — Routes the complete batch once, then
   checkpoints bounded local expert-compute chunks to reduce routed-activation
   lifetime without changing routing topology.

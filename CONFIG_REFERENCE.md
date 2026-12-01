@@ -1838,6 +1838,65 @@ Global RNG seed ([`training_session.py`](mirai/core/training/lifecycle/training_
 
 Per-step batch (training_step*.py).
 
+### `backward_compaction_mode`
+
+- **Type / default:** str / `"off"`
+- **Allowed:** `off`, `lrmoe`, `token_hypothesis`
+
+Experimental single-device references inspired by [LRMoE](https://arxiv.org/abs/2610.37720)
+and [Token Hypothesis](https://arxiv.org/abs/2611.40111). Both leave the forward
+and reported loss unchanged. `lrmoe` retains a per-expert fraction of rows for
+each LoRA factor's parameter gradient, ordered by the norm of its actual
+activation/grad-output outer product. Equal scores retain the earlier route
+slot. Retained outer products are summed without rescaling; full input and
+router gradients are preserved. Each factor is scored separately, because its
+contributions need not rank like a dense expert-weight gradient. The reference
+compacts rows and executes per-expert matrix products; it does not implement
+expert placement or an accelerated grouped kernel.
+
+`lrmoe` requires `adapter.type="lora"`,
+`adapter.expert_tensor_lora_backend="activation"`,
+`model.params.moe_expert_backend="loop"`, `memory.moe_expert_autograd="standard"`,
+`memory.moe_routed_gemm="disabled"`, `training.gradient_checkpointing="off"`,
+`training.moe_token_chunk_size=0`, `training.compile=false`, and deferred
+optimizer updates. A forward with no supported expert LoRA projection fails.
+Trainable dense expert weights, grouped adapters, fused/recomputed experts and
+checkpointed experts are not supported by this mode.
+
+`token_hypothesis` selects evenly spaced velocity-output positions per sample
+and drops the other direct loss gradients without rescaling. This is a biased,
+deterministic loss-gradient estimator for video diffusion, not the paper's
+language-model selection procedure. It retains the original loss reduction,
+source weights and accumulation divisor. Input tokens outside the selection
+can still receive gradients through attention and other token-mixing layers;
+this reference does not skip their internal backward computation. Pipeline
+auxiliary and regularization-prior losses remain full. This mode requires
+`flow_matching` with MSE and zero contrastive and latent-wavelet weights.
+Prediction tensors must be `[batch, channels, ...positions]`.
+
+Both modes remain experimental: compare paired velocity loss and gradient error
+on representative data before use. `python scripts/tools/evaluate_backward_compaction.py`
+provides a deterministic paired synthetic reference; it does not establish model
+quality, latency or memory savings.
+
+### `backward_compaction_fraction`
+
+- **Type / default:** float / `1.0`
+- **Allowed / range:** finite `[0, 1]`
+
+Fraction retained per expert projection or per sample. Positive fractions round
+up to at least one row in a non-empty group; `0` keeps none and `1` uses the
+ordinary exact path.
+
+### `backward_compaction_warmup_steps`
+
+- **Type / default:** int / `0`
+- **Allowed / range:** integer >= 0
+
+Use the full budget for this many completed optimizer steps. Every microbatch in
+one accumulation window uses the same budget. The restored global step and
+checkpoint-bound configuration determine the budget after resume.
+
 ### `gradient_accumulation`
 
 - **Type:** int

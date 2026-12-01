@@ -131,6 +131,7 @@
     {"path": "scripts/agent/probe_moe_runtime.py", "checks": ["compressed_weights", "residency", "static"]},
     {"path": "scripts/agent/calibrate_hetero_experts.py", "checks": ["compressed_weights", "residency", "static"]},
     {"path": "scripts/tools/lr_find.py", "checks": ["dataset", "static", "training_lifecycle"]},
+    {"path": "scripts/tools/evaluate_backward_compaction.py", "checks": ["static", "training_lifecycle"]},
     {"path": "scripts/download.py", "checks": ["publication", "static"]},
     {"path": "scripts/verify_model_snapshot.py", "checks": ["publication", "static"]},
     {"path": "mirai/core/models/lingbot_video/pipeline.py", "checks": ["model_family", "static"]},
@@ -441,12 +442,13 @@
         "scripts/tools/calibrate_routing_agreement.py",
         "scripts/tools/repair_router_kd.py",
         "scripts/tools/reconstruct_posthoc_ema.py",
-        "scripts/tools/lr_find.py"
+        "scripts/tools/lr_find.py",
+        "scripts/tools/evaluate_backward_compaction.py"
       ],
       "commands": [
         "python -m pytest mirai/core/training/runtime/contracts/compilation.py -q",
         "python -m pytest mirai/core/models/contracts/lazy_sparse_backward_attention.py -q",
-        "python -m pytest mirai/core/training/objectives/contracts/sampling.py mirai/core/training/objectives/contracts/contrastive_flow.py mirai/core/training/objectives/contracts/adaptive_weighting.py mirai/core/training/objectives/contracts/latent_wavelet.py mirai/core/moe/contracts/sharp_moe.py -q",
+        "python -m pytest mirai/core/training/objectives/contracts/sampling.py mirai/core/training/objectives/contracts/contrastive_flow.py mirai/core/training/objectives/contracts/adaptive_weighting.py mirai/core/training/objectives/contracts/latent_wavelet.py mirai/core/training/objectives/contracts/backward_compaction.py mirai/core/moe/contracts/sharp_moe.py -q",
         "python -m pytest mirai/core/training/calibration/contracts/router_repair.py -q",
         "python -m pytest mirai/core/training/calibration/contracts/flexmoe.py -q",
         "python -m pytest tests/test_training_runtime_policy_contract.py mirai/core/training/optim/contracts/posthoc_ema.py mirai/core/training/policies/contracts/representation_preservation.py -q",

@@ -123,7 +123,18 @@ def accumulate_training_gradients(
             batch = build_batch(micro_batch_index)
             if callable(on_forward_started):
                 on_forward_started(int(micro_batch_index) + 1, int(grad_accum))
+            compaction = None
+            config_training = getattr(getattr(trainer, "config", None), "training", None)
+            if getattr(config_training, "backward_compaction_mode", "off") == "lrmoe":
+                from mirai.core.training.objectives.backward_compaction import current_backward_compaction
+
+                compaction = current_backward_compaction()
+                if compaction is None:
+                    raise RuntimeError("lrmoe requires the training-step context")
+                previous_projections = compaction.projections
             loss_result = _compute_loss_result(trainer, batch)
+            if compaction is not None and compaction.projections == previous_projections:
+                raise RuntimeError("lrmoe requires a supported routed expert LoRA projection")
             touch_guard = enforce_expert_touch_guard(
                 loss_result.diagnostics,
                 mode=expert_touch_guard_mode,

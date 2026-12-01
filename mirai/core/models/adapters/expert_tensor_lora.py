@@ -102,7 +102,9 @@ class ExpertTensorLoRAExecutor:
         original, a, b, scale = self._parts(owner, key, tokens)
         index = int(expert_index)
         base = F.linear(tokens, original[index])
-        delta = F.linear(F.linear(tokens, a[index]), b[index])
+        from mirai.core.training.objectives.backward_compaction import compacted_linear
+
+        delta = compacted_linear(compacted_linear(tokens, a[index]), b[index])
         if route_gate is not None:
             if tuple(route_gate.shape) != tuple(delta.shape[:-1]):
                 raise ValueError("route_gate must match every expert route.")

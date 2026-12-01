@@ -397,6 +397,9 @@ class TrainingSection:
     seed: int = 42
     batch_size: int = 2
     gradient_accumulation: int = 1
+    backward_compaction_mode: str = "off"
+    backward_compaction_fraction: float = 1.0
+    backward_compaction_warmup_steps: int = 0
     max_steps: int = 100
     loss_function: str = "mse"
     objective: str = "flow_matching"
@@ -1312,6 +1315,9 @@ class TrainingConfig:
             "seed",
             "batch_size",
             "gradient_accumulation",
+            "backward_compaction_mode",
+            "backward_compaction_fraction",
+            "backward_compaction_warmup_steps",
             "max_steps",
             "loss_function",
             "objective",
@@ -1378,6 +1384,9 @@ class TrainingConfig:
             "policy_options",
         }
         _forbid_unknown("training", training_table, training_allowed)
+        compaction_warmup_raw = training_table.get("backward_compaction_warmup_steps", 0)
+        if isinstance(compaction_warmup_raw, bool) or not isinstance(compaction_warmup_raw, int):
+            raise ConfigError("training.backward_compaction_warmup_steps must be an integer.")
         curriculum_raw = training_table.get("curriculum", {})
         if not isinstance(curriculum_raw, dict):
             raise ConfigError("Expected table at 'training.curriculum'.")
@@ -2973,6 +2982,9 @@ class TrainingConfig:
             seed=int(training_table.get("seed", 42)),
             batch_size=int(training_table.get("batch_size", 2)),
             gradient_accumulation=int(training_table.get("gradient_accumulation", 1)),
+            backward_compaction_mode=str(training_table.get("backward_compaction_mode", "off")).strip().lower(),
+            backward_compaction_fraction=float(training_table.get("backward_compaction_fraction", 1.0)),
+            backward_compaction_warmup_steps=int(training_table.get("backward_compaction_warmup_steps", 0)),
             max_steps=int(training_table.get("max_steps", 100)),
             loss_function=str(training_table.get("loss_function", "mse")),
             objective=str(training_table.get("objective", "flow_matching")),
@@ -3816,6 +3828,32 @@ class TrainingConfig:
             raise ConfigError("memory.moe_expert_autograd must be one of: " + ", ".join(MOE_EXPERT_AUTOGRAD_MODES) + ".")
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
+        compaction_mode = training.backward_compaction_mode
+        if compaction_mode not in {"off", "lrmoe", "token_hypothesis"}:
+            raise ConfigError("training.backward_compaction_mode must be off, lrmoe, or token_hypothesis.")
+        if not 0 <= training.backward_compaction_fraction <= 1:
+            raise ConfigError("training.backward_compaction_fraction must be finite and in [0, 1].")
+        if training.backward_compaction_warmup_steps < 0:
+            raise ConfigError("training.backward_compaction_warmup_steps must be >= 0.")
+        if compaction_mode == "token_hypothesis" and (
+            training.objective.strip().lower() != "flow_matching"
+            or training.loss_function.strip().lower() != "mse"
+            or training.contrastive_flow_weight != 0
+            or training.latent_wavelet_loss_weight != 0
+        ):
+            raise ConfigError("token_hypothesis requires flow_matching MSE without contrastive or latent-wavelet loss.")
+        if compaction_mode == "lrmoe" and (
+            adapter.type.strip().lower() != "lora"
+            or adapter.expert_tensor_lora_backend.strip().lower() != "activation"
+            or model.params.moe_expert_backend.strip().lower() != "loop"
+            or memory_cfg.moe_expert_autograd != "standard"
+            or memory_cfg.moe_routed_gemm.strip().lower() != "disabled"
+            or optimizer.in_backward_expert_step
+            or training.compile
+            or str(training.gradient_checkpointing).strip().lower() != "off"
+            or training.moe_token_chunk_size != 0
+        ):
+            raise ConfigError("lrmoe requires loop experts, activation-space LoRA, standard autograd, no checkpointing or token chunking, disabled routed GEMM and compile, and deferred optimizer steps.")
         bitplane_provider = str(model.params.expert_weight_compression).strip().lower() == "paged_bitplane"
         if memory_cfg.packed_bitplane_streaming != bitplane_provider:
             raise ConfigError("Paged bitplane requires both memory.packed_bitplane_streaming=true and model.params.expert_weight_compression='paged_bitplane'.")

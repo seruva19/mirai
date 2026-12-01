@@ -163,64 +163,80 @@ def _run_pre_postprocessed_training_step(
         )
         live_control.poll_pending_request(global_step=int(run_state.global_step))
 
-    accumulation_result = accumulate_training_gradients(
-        trainer=trainer,
-        grad_accum=session.grad_accum,
-        build_batch=_build_training_batch_factory(
-            session=session,
-            sampling_context=sampling_context,
-        ),
-        params=session.params,
-        gradient_cpu_offload=bool(config.training.gradient_cpu_offload),
-        microbatch_weight_cache_bytes=(
-            int(config.memory.microbatch_weight_cache_gib * 1024**3)
-            if config.memory.microbatch_weight_cache else 0
-        ),
-        gradient_cpu_offload_bitpack=bool(config.training.gradient_cpu_offload_bitpack),
-        expert_touch_guard_mode=str(config.training.moe_expert_touch_guard),
-        expert_touch_max_fraction=float(
-            config.training.moe_expert_touch_max_fraction
-        ),
-        oom_error_predicate=is_oom_runtime_error,
-        on_forward_started=lambda micro_batch_index, micro_batch_total: emit_event(
-            session.event_bus,
-            session.callbacks,
-            event_type="forward.started",
-            step=run_state.global_step,
-            payload={
-                "micro_batch_index": int(micro_batch_index),
-                "micro_batch_total": int(micro_batch_total),
-            },
-        ),
-        on_forward_completed=lambda loss_pre_accum: emit_event(
-            session.event_bus,
-            session.callbacks,
-            event_type="forward.completed",
-            step=run_state.global_step,
-            payload={"loss_pre_accum": loss_pre_accum},
-        ),
-        on_backward_started=lambda loss_value: emit_event(
-            session.event_bus,
-            session.callbacks,
-            event_type="backward.started",
-            step=run_state.global_step,
-            payload={"loss": loss_value},
-        ),
-        on_backward_completed=lambda loss_value: emit_event(
-            session.event_bus,
-            session.callbacks,
-            event_type="backward.completed",
-            step=run_state.global_step,
-            payload={"loss": loss_value},
-        ),
-        on_microstep_completed=lambda micro_batch_index: _sync_live_control(
-            session=session,
-            micro_batch_index=int(micro_batch_index),
-            applied_control_holder=applied_control_holder,
-        ),
-        finish_backward_offloads=trainer.pipeline.finish_backward_offloads,
-        in_backward_experts=in_backward_experts,
-    )
+    from contextlib import nullcontext
+
+    scope = nullcontext()
+    mode = str(getattr(config.training, "backward_compaction_mode", "off"))
+    if mode != "off":
+        from mirai.core.training.objectives.backward_compaction import (
+            BackwardCompaction, active_backward_compaction,
+        )
+
+        scope = active_backward_compaction(BackwardCompaction(
+            mode=mode,
+            fraction=float(config.training.backward_compaction_fraction),
+            warmup_steps=int(config.training.backward_compaction_warmup_steps),
+            step=int(run_state.global_step),
+        ))
+    with scope:
+        accumulation_result = accumulate_training_gradients(
+            trainer=trainer,
+            grad_accum=session.grad_accum,
+            build_batch=_build_training_batch_factory(
+                session=session,
+                sampling_context=sampling_context,
+            ),
+            params=session.params,
+            gradient_cpu_offload=bool(config.training.gradient_cpu_offload),
+            microbatch_weight_cache_bytes=(
+                int(config.memory.microbatch_weight_cache_gib * 1024**3)
+                if config.memory.microbatch_weight_cache else 0
+            ),
+            gradient_cpu_offload_bitpack=bool(config.training.gradient_cpu_offload_bitpack),
+            expert_touch_guard_mode=str(config.training.moe_expert_touch_guard),
+            expert_touch_max_fraction=float(
+                config.training.moe_expert_touch_max_fraction
+            ),
+            oom_error_predicate=is_oom_runtime_error,
+            on_forward_started=lambda micro_batch_index, micro_batch_total: emit_event(
+                session.event_bus,
+                session.callbacks,
+                event_type="forward.started",
+                step=run_state.global_step,
+                payload={
+                    "micro_batch_index": int(micro_batch_index),
+                    "micro_batch_total": int(micro_batch_total),
+                },
+            ),
+            on_forward_completed=lambda loss_pre_accum: emit_event(
+                session.event_bus,
+                session.callbacks,
+                event_type="forward.completed",
+                step=run_state.global_step,
+                payload={"loss_pre_accum": loss_pre_accum},
+            ),
+            on_backward_started=lambda loss_value: emit_event(
+                session.event_bus,
+                session.callbacks,
+                event_type="backward.started",
+                step=run_state.global_step,
+                payload={"loss": loss_value},
+            ),
+            on_backward_completed=lambda loss_value: emit_event(
+                session.event_bus,
+                session.callbacks,
+                event_type="backward.completed",
+                step=run_state.global_step,
+                payload={"loss": loss_value},
+            ),
+            on_microstep_completed=lambda micro_batch_index: _sync_live_control(
+                session=session,
+                micro_batch_index=int(micro_batch_index),
+                applied_control_holder=applied_control_holder,
+            ),
+            finish_backward_offloads=trainer.pipeline.finish_backward_offloads,
+            in_backward_experts=in_backward_experts,
+        )
     run_state.gradient_offload_ops += accumulation_result.gradient_offload_ops
     run_state.last_metrics = accumulation_result.last_metrics
 

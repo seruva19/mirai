@@ -228,6 +228,19 @@ def compute_training_loss(
         noise=inputs.noise,
         timesteps=loss_timesteps,
     )
+    if training and str(getattr(config.training, "backward_compaction_mode", "off")) != "off":
+        from mirai.core.training.objectives.backward_compaction import (
+            current_backward_compaction,
+            select_velocity_tokens,
+        )
+
+        policy = current_backward_compaction()
+        if policy is None:
+            raise RuntimeError("backward compaction requires the training-step context")
+        if policy.mode == "token_hypothesis":
+            if not is_torch_tensor(prediction):
+                raise TypeError("token selection requires a tensor prediction")
+            prediction = select_velocity_tokens(prediction, policy.effective_fraction)
     objective_loss = objective.compute_per_sample_loss(
         prediction=prediction,
         target=target,
