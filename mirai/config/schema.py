@@ -2653,10 +2653,11 @@ class TrainingConfig:
             "off",
             "imatrix",
             "alphaq",
+            "contrast",
         }:
             raise ConfigError(
                 "model.params.expert_precision_calibration must be 'off' "
-                "(default), 'imatrix', or 'alphaq'."
+                "(default), 'imatrix', 'alphaq', or 'contrast'."
             )
         if not math.isfinite(float(_mp.expert_precision_alphaq_gamma)) or float(
             _mp.expert_precision_alphaq_gamma
@@ -3553,7 +3554,7 @@ class TrainingConfig:
             )
         if (
             str(model.params.expert_precision_calibration).strip().lower()
-            == "imatrix"
+            in {"imatrix", "contrast"}
             and (
                 _frozen_quantization not in {"", "none", "off", "disabled"}
                 or str(memory_cfg.frozen_weight_packed_state_path).strip()
@@ -3561,7 +3562,7 @@ class TrainingConfig:
             )
         ):
             raise ConfigError(
-                "Imatrix precision calibration requires floating-point source "
+                "Dataset precision calibration requires floating-point source "
                 "experts: set memory.frozen_weight_quantization='none' and "
                 "leave packed-state and precision-plan paths empty."
             )

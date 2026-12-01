@@ -2917,6 +2917,9 @@ class CoreMultiHeadMoE(nn.Module):
     def clear_importance_calibration_observer(self) -> None:
         self._mirai_importance_observer = None
 
+    def get_importance_calibration_observer(self):
+        return getattr(self, "_mirai_importance_observer", None)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return magi2_mh_moe(x, self._moe_key)
 

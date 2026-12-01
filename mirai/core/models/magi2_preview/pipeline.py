@@ -449,7 +449,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if self._expert_rotation_group_size and not (
             self._packed_expert_state_path
             or self._expert_precision_plan_path
-            or str(getattr(model_config.params, "expert_precision_calibration", "off")).strip().lower() in {"imatrix", "alphaq"}
+            or str(getattr(model_config.params, "expert_precision_calibration", "off")).strip().lower() in {"imatrix", "alphaq", "contrast"}
         ):
             raise ValueError("MAGI-2 expert rotation requires precision calibration, a mixed plan, or a rotated artifact.")
         self._expert_pruning_plan_path = str(family.get("expert_pruning_plan_path", "")).strip()

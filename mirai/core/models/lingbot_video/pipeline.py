@@ -4813,10 +4813,16 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     router_tensor_fingerprint(source_tensors)
                     != precision_plan.source_weight_fingerprint
                 ):
-                    raise ValueError(
-                        "Tensor precision plan source-weight fingerprint does "
-                        "not match the loaded model."
-                    )
+                    source_tensors.update({
+                        f"{module_name}.experts.router": module.router.weight
+                        for module_name, module in self.transformer.named_modules()
+                        if isinstance(module, LingBotVideoSparseMoeBlock)
+                    })
+                    if router_tensor_fingerprint(source_tensors) != precision_plan.source_weight_fingerprint:
+                        raise ValueError(
+                            "Tensor precision plan source-weight fingerprint does "
+                            "not match the loaded model."
+                        )
                 if set(precision_plan.module_names()) != {
                     name.rsplit(".", 1)[0]
                     for name in source_tensors

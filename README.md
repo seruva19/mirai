@@ -328,6 +328,10 @@ configuration and compatibility rules are documented in
   GPTQ-noise surrogate or MILP solver.
   [(paper)](https://arxiv.org/abs/2606.04980)
   [(repo)](https://github.com/Superone77/AlphaQ)
+- **Joint contrast expert precision** — Experimental offline calibration measures
+  joint expert projection distortion, compares routing frequency with sensitivity,
+  and scores byte-constrained block allocations against full model predictions.
+  [(papers)](https://arxiv.org/abs/2610.20353)
 - **2:4 semi-structured frozen-expert execution** — Frozen projections retain
   exactly two values per contiguous group of four and use native
   semi-structured CUDA linear when supported, with dense reference math.

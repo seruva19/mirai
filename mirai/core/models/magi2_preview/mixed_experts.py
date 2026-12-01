@@ -67,6 +67,14 @@ def _reconstruct_projection(source, quant_format, projection, *, blocksize, rota
     return restored[0].transpose(0, 1), store.payload_bytes()
 
 
+def _joint_expert_reference(inputs, weights):
+    """CPU reference for the native expert's clamped SwiGLU7 projections."""
+    gate = torch.nn.functional.linear(inputs, weights["w1"]).clamp(max=7.0)
+    up = torch.nn.functional.linear(inputs, weights["w3"]).clamp(min=-7.0, max=7.0)
+    hidden = gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
+    return torch.nn.functional.linear(hidden, weights["w2"])
+
+
 def build_magi2_precision_calibration_targets(
     transformer, *, blocksize, audio_noise_generator=None, rotation_group_size=0,
 ):
@@ -90,6 +98,7 @@ def build_magi2_precision_calibration_targets(
             ),
             supported_formats=frozenset(_SUPPORTED_FORMATS),
             replay_generators=(audio_noise_generator,) if audio_noise_generator is not None else (),
+            joint_expert_reference=_joint_expert_reference,
         ).validate()
     return targets
 

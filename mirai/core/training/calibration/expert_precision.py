@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from mirai.core.models.compressed_weights.quantization.sensitivity import (
     EXPERT_TENSOR_PRECISION_FORMATS,
@@ -34,6 +34,9 @@ try:
     import torch
 except ModuleNotFoundError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
+
+if TYPE_CHECKING:
+    from mirai.core.training.calibration.contrast_precision import ContrastPrecisionReport
 
 
 @dataclass(frozen=True)
@@ -270,8 +273,12 @@ def run_expert_precision_calibration_session(
     budget_bytes: int,
     allowed_formats: Sequence[str],
     spectral_gamma: float = 0.0,
+    contrast_rows_per_expert: int = 32,
+    contrast_max_frontier_states: int = 4096,
+    contrast_beam_width: int = 16,
+    contrast_max_model_evaluations: int = 512,
     overwrite: bool = False,
-) -> ExpertPrecisionCalibrationRunReport:
+) -> ExpertPrecisionCalibrationRunReport | ContrastPrecisionReport:
     """Collect imatrix or spectral evidence and emit a schema-v2 runtime plan."""
 
     if torch is None:  # pragma: no cover
@@ -282,6 +289,19 @@ def run_expert_precision_calibration_session(
         .strip()
         .lower()
     )
+    if gate == "contrast":
+        from mirai.core.training.calibration.contrast_precision import (
+            run_contrast_precision_calibration_session,
+        )
+
+        return run_contrast_precision_calibration_session(
+            session, output_path=output_path, calibration_steps=calibration_steps,
+            max_accumulator_gib=max_accumulator_gib, budget_bytes=budget_bytes,
+            allowed_formats=allowed_formats, rows_per_expert=contrast_rows_per_expert,
+            max_frontier_states=contrast_max_frontier_states,
+            beam_width=contrast_beam_width,
+            max_model_evaluations=contrast_max_model_evaluations, overwrite=overwrite,
+        )
     if gate not in {"imatrix", "alphaq"}:
         raise ValueError(
             "Expert precision calibration requires "

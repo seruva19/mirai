@@ -38,6 +38,10 @@ def calibrate_expert_precision(
     budget_gib: float,
     allowed_formats: tuple[str, ...] | None,
     spectral_gamma: float | None = None,
+    contrast_rows_per_expert: int = 32,
+    contrast_max_frontier_states: int = 4096,
+    contrast_beam_width: int = 16,
+    contrast_max_model_evaluations: int = 512,
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Run an isolated leased calibration session and write a schema-v2 plan."""
@@ -63,7 +67,7 @@ def calibrate_expert_precision(
         )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     mode = str(config.model.params.expert_precision_calibration).strip().lower()
-    if mode == "imatrix":
+    if mode in {"imatrix", "contrast"}:
         enforce_dataset_compliance(
             dataset_path=config.dataset.path,
             compliance_enabled=config.compliance.enabled,
@@ -102,6 +106,10 @@ def calibrate_expert_precision(
                         if spectral_gamma is None
                         else float(spectral_gamma)
                     ),
+                    contrast_rows_per_expert=int(contrast_rows_per_expert),
+                    contrast_max_frontier_states=int(contrast_max_frontier_states),
+                    contrast_beam_width=int(contrast_beam_width),
+                    contrast_max_model_evaluations=int(contrast_max_model_evaluations),
                     overwrite=bool(overwrite),
                 ).to_dict()
         finally:
@@ -131,6 +139,10 @@ def main() -> int:
         "--formats",
         help="Comma-separated candidate formats.",
     )
+    parser.add_argument("--contrast-rows-per-expert", type=int, default=32)
+    parser.add_argument("--contrast-max-frontier-states", type=int, default=4096)
+    parser.add_argument("--contrast-beam-width", type=int, default=16)
+    parser.add_argument("--contrast-max-model-evaluations", type=int, default=512)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
     formats = None if args.formats is None else tuple(
@@ -150,6 +162,10 @@ def main() -> int:
         budget_gib=args.budget_gib,
         allowed_formats=formats,
         spectral_gamma=args.spectral_gamma,
+        contrast_rows_per_expert=args.contrast_rows_per_expert,
+        contrast_max_frontier_states=args.contrast_max_frontier_states,
+        contrast_beam_width=args.contrast_beam_width,
+        contrast_max_model_evaluations=args.contrast_max_model_evaluations,
         overwrite=args.overwrite,
     )
     print(json.dumps(report, indent=2, sort_keys=True))

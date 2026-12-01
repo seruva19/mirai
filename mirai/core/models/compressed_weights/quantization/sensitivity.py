@@ -40,6 +40,56 @@ def _buffer_bytes(module: Any) -> int:
     )
 
 
+def reconstruct_projection_format(
+    weight: Any,
+    *,
+    quant_format: str,
+    projection: str,
+    group_sizes: str | int | tuple[int, ...] | None = None,
+    reconstruct_projection: Any | None = None,
+) -> tuple[Any, int]:
+    """Reconstruct one projection using its runtime storage representation."""
+    if torch is None:  # pragma: no cover
+        raise RuntimeError("Expert precision measurement requires torch.")
+    source = torch.as_tensor(weight).detach()
+    fmt = str(quant_format).strip().lower()
+    name = str(projection)
+    if source.ndim != 2 or not source.numel():
+        raise ValueError("Projection precision measurement requires a 2D weight.")
+    if fmt not in EXPERT_TENSOR_PRECISION_FORMATS or name not in {"w1", "w2", "w3"}:
+        raise ValueError("Unsupported expert projection or precision format.")
+    if reconstruct_projection is not None:
+        reconstructed, stored_bytes = reconstruct_projection(source, fmt, name)
+    elif fmt == "bf16":
+        reconstructed = source.to(torch.bfloat16).to(torch.float32)
+        stored_bytes = int(source.numel()) * 2
+    else:
+        from mirai.core.models.compressed_weights.execution.experts import (
+            CompressedGroupedExperts,
+        )
+
+        host = CompressedGroupedExperts.from_empty(
+            num_experts=1,
+            group_sizes=group_sizes,
+            expert_weight_access="active_dequant",
+            quant_format=fmt,
+        )
+        host.load_dense_weight(name, source.unsqueeze(0))
+        reconstructed = host._dequantize_expert(  # noqa: SLF001
+            name, 0, dtype=torch.float32, device=source.device,
+        )
+        stored_bytes = _buffer_bytes(host)
+        del host
+    reconstructed = torch.as_tensor(reconstructed).detach()
+    if (
+        reconstructed.shape != source.shape
+        or int(stored_bytes) <= 0
+        or not bool(torch.isfinite(reconstructed).all().item())
+    ):
+        raise ValueError("Projection reconstruction produced invalid evidence.")
+    return reconstructed, int(stored_bytes)
+
+
 def measure_projection_format(
     weight: Any,
     importance: Any,
@@ -78,31 +128,10 @@ def measure_projection_format(
         raise ValueError(f"Unsupported expert tensor precision format {fmt!r}.")
     if str(projection) not in {"w1", "w2", "w3"}:
         raise ValueError("Projection precision measurement requires w1, w2, or w3.")
-    if reconstruct_projection is not None:
-        reconstructed, stored_bytes = reconstruct_projection(source, fmt, str(projection))
-    elif fmt == "bf16":
-        reconstructed = source.to(torch.bfloat16).to(torch.float32)
-        stored_bytes = int(source.numel()) * 2
-    else:
-        from mirai.core.models.compressed_weights.execution.experts import (
-            CompressedGroupedExperts,
-        )
-
-        host = CompressedGroupedExperts.from_empty(
-            num_experts=1,
-            group_sizes=group_sizes,
-            expert_weight_access="active_dequant",
-            quant_format=fmt,
-        )
-        host.load_dense_weight(str(projection), source.unsqueeze(0))
-        reconstructed = host._dequantize_expert(  # noqa: SLF001
-            str(projection),
-            0,
-            dtype=torch.float32,
-            device=source.device,
-        )
-        stored_bytes = _buffer_bytes(host)
-        del host
+    reconstructed, stored_bytes = reconstruct_projection_format(
+        source, quant_format=fmt, projection=str(projection),
+        group_sizes=group_sizes, reconstruct_projection=reconstruct_projection,
+    )
     difference = reconstructed.to(torch.float64) - source.to(torch.float64)
     weighted_mse = float(
         (difference.square() * weights.unsqueeze(0)).sum().item() / normalizer
@@ -120,4 +149,5 @@ __all__ = [
     "EXPERT_TENSOR_PRECISION_FORMATS",
     "ProjectionFormatMeasurement",
     "measure_projection_format",
+    "reconstruct_projection_format",
 ]

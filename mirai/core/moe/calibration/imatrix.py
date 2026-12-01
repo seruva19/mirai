@@ -94,6 +94,7 @@ class ExpertImportanceCalibrationTarget:
     reconstruct_projection: Callable[[Any, str, str], tuple[Any, int]] | None = None
     supported_formats: frozenset[str] | None = None
     replay_generators: tuple[Any, ...] = ()
+    joint_expert_reference: Callable[[Any, Mapping[str, Any]], Any] | None = None
 
     def validate(self) -> "ExpertImportanceCalibrationTarget":
         if not str(self.name).strip():

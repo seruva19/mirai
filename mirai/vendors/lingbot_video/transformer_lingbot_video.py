@@ -1324,6 +1324,9 @@ class LingBotVideoSparseMoeBlock(nn.Module):
     def clear_importance_calibration_observer(self):
         self._mirai_importance_calibration_observer = None
 
+    def get_importance_calibration_observer(self):
+        return self._mirai_importance_calibration_observer
+
     def set_expert_output_observer(self, observer):
         self._mirai_expert_output_observer = observer
         setter = getattr(self.experts, "set_routed_output_observer", None)
