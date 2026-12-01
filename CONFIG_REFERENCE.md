@@ -132,7 +132,7 @@ Compute/param dtype ([`base.py`](mirai/core/models/base.py), models/*).
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `vc_fp8`, `mx_fp4`, `vc_fp8_cuda`, `mx_fp4_cuda`
+- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `vc_fp8`, `mx_fp4`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `qk4v8_mpfa`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
 
 Model-agnostic attention kernel policy. `auto` uses PyTorch SDPA for
 dense/masked attention; for packed variable-length attention it selects an
@@ -177,6 +177,43 @@ synthetic FP32-dense error, latency and memory. It labels the first two as eager
 references. For a registered native provider add `--provider-factory
 module:factory` and select `--backend vc_fp8_cuda` or `--backend mx_fp4_cuda`;
 an unavailable requested kernel fails the probe.
+
+`qk4v8_mpfa` selects an experimental inference-only eager reference using
+centered, block-scaled NVFP4 Q/K, rank-one score compensation, FP8 probability
+and value operands, and FP32 accumulation. The score row constant is retained
+for sink and softcap semantics. Packed documents, GQA, masks, and MAGI-2 sink
+logits use the same logical contracts as the other low-bit references.
+
+`nvfp4_vsqa` selects an experimental inference-only reference with 3-D cube
+pooling, deterministic top-k selection, a model-provided gated coarse branch,
+Zen score corrections for bidirectional attention, and EFQ E2M1 probability
+operands with online row-max rescaling. Its fixed EFQ parameters are an
+illustrative operating point, not calibration for a Mirai model. The same EFQ
+operand updates both the numerator and denominator; block partition affects
+approximation. A zero-sparsity request omits the coarse branch and provides a
+full-budget limit. With quantization disabled this limit equals dense attention.
+
+VSQA requires an explicit `VSQARequest` at fixed-length dispatch containing a
+row-major video `VSQALayout` with its expected cube count, matching gate lineage,
+and a finite model-produced gate of shape `[batch, tokens, query_heads, value_dim]`. Packed model calls do
+not currently supply that information and fail explicitly. Sparse requests
+reject masks, sinks, softcap, causal and window semantics because the coarse
+branch cannot preserve those semantics. Full-budget requests retain them. No
+VSQA gate training, straight-through gradient, ODE/DMD or staged LoRA recipe is
+provided; the low-bit paths reject training. Quality evaluation requires a
+trained gate and paired held-out video generation; synthetic timing does not
+establish quality.
+
+`nvfp4_vsqa_cuda` and `qk4v8_mpfa_cuda` use the explicitly registered low-bit
+kernel provider. The provider must advertise the exact mode, actual CUDA device
+capability and all requested features; an SM100 declaration does not enable
+SM120. No such kernel is bundled. The reference contract is `python -m pytest
+mirai/core/inference/contracts/nvfp4_sparse_attention.py -q`. On an exclusive
+CUDA device, `python scripts/agent/probe_lowbit_dit_attention.py --backend
+nvfp4_vsqa --backend qk4v8_mpfa --backend flash4 --backend sage2 --vsqa-grid 1
+16 32 --vsqa-cube 1 4 4 --vsqa-sparsity 0.9` measures synthetic error, latency,
+and memory with a zero gate, not a trained VSQA gate. Add a provider factory and
+the corresponding `_cuda` names to measure a registered native implementation.
 
 `sage` and `sage2` are experimental, inference-only options for models using
 the shared attention dispatch. Both require the optional upstream SageAttention

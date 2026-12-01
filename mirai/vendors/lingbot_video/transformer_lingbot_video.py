@@ -377,7 +377,7 @@ class LingBotVideoAttention(nn.Module):
         parallel_config=None,
     ):
         B, S, _ = x.shape
-        if self.backend in {"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda"}:
+        if self.backend in {"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "qk4v8_mpfa", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
             if self.training or parallel_config is not None:
                 raise ValueError("Low-bit attention requires single-device inference.")
             if packed_indices is not None and attention_mask is not None:

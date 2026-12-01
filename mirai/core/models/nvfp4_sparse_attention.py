@@ -1,0 +1,291 @@
+"""Bounded inference references for VSQA, Zen, MpFA and EFQ attention.
+
+Algorithms: https://arxiv.org/abs/2611.33268, https://arxiv.org/abs/2611.35314,
+https://arxiv.org/abs/2609.33135 and https://arxiv.org/abs/2609.09721.
+No native kernel or streaming KV-cache tier is supplied here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import TYPE_CHECKING
+
+import torch
+import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from mirai.core.models.lowbit_dit_attention import LowBitAttentionPolicy
+
+
+@dataclass(frozen=True)
+class VSQALayout:
+    """Row-major video tokens, their 3-D cube dimensions, and gate lineage."""
+
+    grid: tuple[int, int, int]
+    cube: tuple[int, int, int]
+    lineage: str
+    cube_count: int
+
+    def __post_init__(self) -> None:
+        if (len(self.grid) != 3 or len(self.cube) != 3
+                or any(type(x) is not int or x < 1 for x in (*self.grid, *self.cube))):
+            raise ValueError("VSQA grid and cube must contain three positive integers")
+        if not isinstance(self.lineage, str) or not self.lineage.strip():
+            raise ValueError("VSQA layout requires a nonempty lineage")
+        expected = math.prod((size + extent - 1) // extent for size, extent in zip(self.grid, self.cube))
+        if type(self.cube_count) is not int or self.cube_count != expected:
+            raise ValueError("VSQA declared cube count does not match the grid and cube shape")
+
+
+@dataclass(frozen=True)
+class VSQARequest:
+    layout: VSQALayout
+    sparsity: float
+    gate: torch.Tensor
+    gate_lineage: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.layout, VSQALayout):
+            raise TypeError("VSQA layout must be a VSQALayout")
+        if not math.isfinite(self.sparsity) or not 0 <= self.sparsity < 1:
+            raise ValueError("VSQA sparsity must be in [0, 1)")
+        if self.gate_lineage != self.layout.lineage:
+            raise ValueError("VSQA gate and layout lineage mismatch")
+        if not isinstance(self.gate, torch.Tensor):
+            raise TypeError("VSQA gate must be a tensor")
+
+
+def validate_vsqa_request(query, key, value, request, *, attn_mask, sink, softcap, causal, window):
+    if not isinstance(request, VSQARequest):
+        raise ValueError("VSQA requires an explicit layout and trained coarse gate")
+    if query.shape[1] != math.prod(request.layout.grid) or key.shape[1] != query.shape[1]:
+        raise ValueError("VSQA layout does not match the self-attention token sequence")
+    expected = (*query.shape[:3], value.shape[-1])
+    if (request.gate.shape != expected or request.gate.device != query.device
+            or not request.gate.is_floating_point() or not bool(torch.isfinite(request.gate).all())):
+        raise ValueError("VSQA gate must be finite BSHD on the input device")
+    if request.sparsity > 0 and (attn_mask is not None or (sink is not None and sink.numel())
+                                  or softcap > 0 or causal or window is not None):
+        raise ValueError("sparse VSQA coarse attention does not support masks, sinks, softcap or windows")
+
+
+@dataclass(frozen=True)
+class OnlineAttentionState:
+    row_max: torch.Tensor
+    denominator: torch.Tensor
+    numerator: torch.Tensor
+
+
+@dataclass(frozen=True)
+class EFQParameters:
+    tau: float = -3.06
+    h: float = 2.30
+    microscale: int = 32
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.tau) or not math.isfinite(self.h) or self.h <= 0 or self.microscale < 1:
+            raise ValueError("invalid EFQ affine parameters")
+
+
+DEFAULT_EFQ_PARAMETERS = EFQParameters()
+
+
+def efq_unnormalized(shifted: torch.Tensor, params: EFQParameters = DEFAULT_EFQ_PARAMETERS) -> torch.Tensor:
+    """Decode the affine E2M1 operand shared by numerator and denominator."""
+    if bool((torch.isnan(shifted) | torch.isposinf(shifted) | (shifted > 0)).any()):
+        raise ValueError("EFQ requires nonpositive shifted scores or -inf")
+    if shifted.shape[-1] == 0:
+        return shifted.float()
+    length = shifted.shape[-1]
+    padded = F.pad(shifted.float(), (0, (-length) % params.microscale), value=-torch.inf)
+    blocks = padded.reshape(*padded.shape[:-1], -1, params.microscale)
+    maxima = blocks.amax(dim=-1, keepdim=True)
+    finite = torch.isfinite(maxima)
+    safe_maxima = torch.where(finite, maxima, torch.zeros_like(maxima))
+    exponent = torch.floor((safe_maxima + math.log(2 / 9)) / math.log(2)).clamp(-149, 127)
+    scale = torch.exp2(exponent)
+    residual = blocks - exponent * math.log(2) - math.log(6)
+    code = (torch.floor((residual - params.tau) * params.h) + 1).clamp(0, 7).long()
+    levels = blocks.new_tensor((0., .5, 1., 1.5, 2., 3., 4., 6.))
+    result = levels[code] * scale
+    result = torch.where(finite & torch.isfinite(blocks), result, torch.zeros_like(result))
+    return result.reshape(padded.shape)[..., :length]
+
+
+def online_attention_update(state: OnlineAttentionState, scores: torch.Tensor, values: torch.Tensor,
+                            *, probability: str, efq: EFQParameters = DEFAULT_EFQ_PARAMETERS) -> OnlineAttentionState:
+    """Accumulate one logical KV block, including all-masked and empty blocks."""
+    from mirai.core.models.lowbit_dit_attention import _quant_e4m3
+
+    if (scores.ndim != 4 or values.ndim != 4 or scores.shape[:2] != values.shape[:2]
+            or scores.shape[-1] != values.shape[-2]
+            or state.row_max.shape != (*scores.shape[:-1], 1)
+            or state.denominator.shape != state.row_max.shape
+            or state.numerator.shape != (*scores.shape[:-1], values.shape[-1])):
+        raise ValueError("online attention state and block shapes do not match")
+    if bool((torch.isnan(scores) | torch.isposinf(scores)).any()):
+        raise ValueError("attention scores cannot contain NaN or positive infinity")
+    if scores.shape[-1] == 0:
+        return state
+    new_max = torch.maximum(state.row_max, scores.amax(dim=-1, keepdim=True))
+    safe_max = torch.where(torch.isfinite(new_max), new_max, torch.zeros_like(new_max))
+    factor = torch.exp(state.row_max - safe_max)
+    shifted = scores - safe_max
+    if probability == "efq":
+        operand = efq_unnormalized(shifted, efq)
+        denominator_operand = operand
+    elif probability == "fp8":
+        denominator_operand = torch.exp(shifted)
+        operand = _quant_e4m3(denominator_operand, denominator_operand.new_tensor(1 / 448))
+    elif probability == "exact":
+        operand = denominator_operand = torch.exp(shifted)
+    else:
+        raise ValueError("unsupported online probability format")
+    return OnlineAttentionState(new_max, factor * state.denominator + denominator_operand.sum(-1, keepdim=True),
+                                factor * state.numerator + torch.matmul(operand, values))
+
+
+def _nvfp4(value: torch.Tensor) -> torch.Tensor:
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+        dequantize_microscaling, quantize_microscaling,
+    )
+    width = value.shape[-1]
+    padded = F.pad(value.float(), (0, (-width) % 16))
+    packed, scales, global_scale, meta = quantize_microscaling("nvfp4", padded)
+    return dequantize_microscaling(packed, scales, global_scale, meta,
+                                   dtype=torch.float32, device=value.device)[..., :width]
+
+
+def _zen_inputs(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Equation 1 for one bidirectional key set and groups of up to 128 queries."""
+    dim = q.shape[-1]
+    kmean = k.mean(dim=-2, keepdim=True)
+    kres = k - kmean
+    khat = _nvfp4(kres)
+    kdot = (khat * kres).sum(-1, keepdim=True)
+    knorm = kres.square().sum(-1, keepdim=True)
+    if bool(((knorm > 0) & (kdot <= 0)).any()):
+        raise ValueError("Zen key shrinkage correction is undefined")
+    beta = torch.where(knorm > 0, knorm / kdot.clamp_min(1e-30), torch.ones_like(knorm))
+    parts_q, parts_bias = [], []
+    for start in range(0, q.shape[-2], 128):
+        block = q[..., start:start + 128, :]
+        qmean = block.mean(dim=-2, keepdim=True)
+        qres = block - qmean
+        qhat = _nvfp4(qres)
+        qnorm = qres.square().sum(-1, keepdim=True)
+        qdot = (qhat * qres).sum(-1, keepdim=True)
+        if bool(((qnorm > 0) & (qdot <= 0)).any()):
+            raise ValueError("Zen query shrinkage correction is undefined")
+        alpha = torch.where(qnorm > 0, qdot / qnorm.clamp_min(1e-30), torch.ones_like(qnorm))
+        variance = ((qhat - qres).square().sum(-1, keepdim=True) @ khat.square().sum(-1).unsqueeze(-2)
+                    + block.square().sum(-1, keepdim=True) @ (khat - kres).square().sum(-1).unsqueeze(-2)) / dim**2
+        compensation = (qmean @ (beta * khat).transpose(-1, -2) + block @ kmean.transpose(-1, -2)) / math.sqrt(dim)
+        parts_q.append(qhat / alpha)
+        parts_bias.append(compensation - .5 * variance)
+    return torch.cat(parts_q, dim=-2), beta * khat, torch.cat(parts_bias, dim=-2)
+
+
+def _cube_ids(layout: VSQALayout, device: torch.device) -> tuple[torch.Tensor, int]:
+    t, h, w = layout.grid
+    ct, ch, cw = layout.cube
+    pos = torch.arange(t * h * w, device=device)
+    z, y, x = pos // (h * w), (pos // w) % h, pos % w
+    ny, nx = math.ceil(h / ch), math.ceil(w / cw)
+    ids = ((z // ct) * ny + y // ch) * nx + x // cw
+    return ids, layout.cube_count
+
+
+def vsqa_mask_and_coarse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                         request: VSQARequest) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pool 3-D cubes, select keys per cube and return the gated global branch."""
+    ids, count = _cube_ids(request.layout, q.device)
+    def pool(x):
+        return torch.stack([x[..., ids == i, :].mean(dim=-2) for i in range(count)], dim=-2)
+    qp, kp, vp = pool(q), pool(k), pool(v)
+    coarse_scores = qp @ kp.transpose(-1, -2) / math.sqrt(q.shape[-1])
+    count_keep = max(1, math.ceil((1 - request.sparsity) * count))
+    selected = torch.argsort(coarse_scores, dim=-1, descending=True, stable=True)[..., :count_keep]
+    cube_mask = torch.zeros_like(coarse_scores, dtype=torch.bool).scatter(-1, selected, True)
+    mask = cube_mask.index_select(-2, ids).index_select(-1, ids)
+    coarse = (torch.softmax(coarse_scores, dim=-1) @ vp).index_select(-2, ids)
+    return mask, coarse * request.gate.float().transpose(1, 2)
+
+
+def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+                              policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
+                              sink: torch.Tensor | None = None, softcap: float = 0.0,
+                              causal: bool = False, window: tuple[int, int] | None = None,
+                              quantized: bool = True) -> torch.Tensor:
+    from mirai.core.models.lowbit_dit_attention import LowBitMode, _logits, _quant_e4m3, _validate_inputs
+
+    if query.is_cuda and torch.cuda.is_current_stream_capturing():
+        raise ValueError("low-bit attention reference does not support CUDA graph capture")
+    _validate_inputs(query, key, value)
+    if not math.isfinite(softcap):
+        raise ValueError("attention softcap must be finite")
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, sink) if t is not None):
+        raise ValueError("low-bit attention references are inference-only")
+    if (torch.is_grad_enabled() and policy.vsqa is not None and policy.vsqa.gate.requires_grad):
+        raise ValueError("low-bit attention references are inference-only")
+    batch, nq, heads, dim = query.shape
+    nk, kvheads = key.shape[1:3]
+    if sink is not None and (sink.ndim != 2 or sink.shape[1] != heads or sink.device != query.device
+                             or bool((torch.isnan(sink) | torch.isposinf(sink)).any())):
+        raise ValueError("sink must be [sink_tokens, query_heads] with finite or -inf logits")
+    sink_count = 0 if sink is None else sink.shape[0]
+    if batch * heads * nq * (nk + sink_count) > policy.max_score_elements:
+        raise ValueError("low-bit attention reference score budget exceeded")
+    q = query.float().transpose(1, 2)
+    k = key.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
+    v = value.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
+    coarse = None
+    if policy.mode == LowBitMode.NVFP4_VSQA:
+        validate_vsqa_request(query, key, value, policy.vsqa, attn_mask=attn_mask, sink=sink,
+                              softcap=softcap, causal=causal, window=window)
+        if policy.vsqa.sparsity > 0:
+            attn_mask, coarse = vsqa_mask_and_coarse(q, k, v, policy.vsqa)
+    bias = None
+    if quantized and policy.mode == LowBitMode.NVFP4_VSQA:
+        qscore, kscore, bias = _zen_inputs(q, k)
+        v = _nvfp4(v)
+    elif quantized and policy.mode == LowBitMode.QK4V8_MPFA:
+        qmean, kmean = q.mean(-2, keepdim=True), k.mean(-2, keepdim=True)
+        qc, kc = q - qmean, k - kmean
+        qscore, kscore = _nvfp4(qc), _nvfp4(kc)
+        bias = (qmean @ kc.transpose(-1, -2) + q @ kmean.transpose(-1, -2)) / math.sqrt(dim)
+        v = _quant_e4m3(v, v.abs().amax(dim=(-2, -1), keepdim=True) / 448)
+    else:
+        qscore, kscore = q, k
+    scores = _logits(qscore, kscore, original_dim=dim, attn_mask=attn_mask, permutation=None,
+                     causal=causal, window=window, softcap=softcap, score_bias=bias)
+    if sink_count:
+        extra = sink.float().T.view(1, heads, 1, -1).expand(batch, -1, nq, -1)
+        scores = torch.cat((scores, extra), dim=-1)
+        v = F.pad(v, (0, 0, 0, sink_count))
+    shape = (*scores.shape[:-1], 1)
+    state = OnlineAttentionState(scores.new_full(shape, -torch.inf), scores.new_zeros(shape),
+                                 scores.new_zeros((*scores.shape[:-1], v.shape[-1])))
+    probability = "exact" if not quantized else ("efq" if policy.mode == LowBitMode.NVFP4_VSQA else "fp8")
+    for start in range(0, scores.shape[-1], policy.value_block_size):
+        stop = min(start + policy.value_block_size, scores.shape[-1])
+        state = online_attention_update(state, scores[..., start:stop], v[..., start:stop, :],
+                                        probability=probability)
+    output = state.numerator / torch.where(state.denominator > 0, state.denominator,
+                                            torch.ones_like(state.denominator))
+    if coarse is not None:
+        output = output + coarse
+    return output.transpose(1, 2).to(query.dtype)
+
+
+def nvfp4_attention_reference(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+                              policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
+                              sink: torch.Tensor | None = None, softcap: float = 0.0,
+                              causal: bool = False, window: tuple[int, int] | None = None,
+                              quantized: bool = True) -> torch.Tensor:
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _nvfp4_attention_reference_impl(
+            query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
+            softcap=softcap, causal=causal, window=window, quantized=quantized,
+        )

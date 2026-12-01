@@ -12,10 +12,13 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 import importlib
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from mirai.core.models.nvfp4_sparse_attention import VSQARequest
 
 try:  # torch>=2.3
     from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -85,6 +88,10 @@ ATTENTION_BACKEND_SPECS = {
     "mx_fp4": AttentionBackendSpec("mx_fp4", "lowbit_reference"),
     "vc_fp8_cuda": AttentionBackendSpec("vc_fp8_cuda", "lowbit_kernel"),
     "mx_fp4_cuda": AttentionBackendSpec("mx_fp4_cuda", "lowbit_kernel"),
+    "nvfp4_vsqa": AttentionBackendSpec("nvfp4_vsqa", "lowbit_reference"),
+    "qk4v8_mpfa": AttentionBackendSpec("qk4v8_mpfa", "lowbit_reference"),
+    "nvfp4_vsqa_cuda": AttentionBackendSpec("nvfp4_vsqa_cuda", "lowbit_kernel"),
+    "qk4v8_mpfa_cuda": AttentionBackendSpec("qk4v8_mpfa_cuda", "lowbit_kernel"),
     "flex": AttentionBackendSpec(
         "flex",
         "flex",
@@ -98,13 +105,14 @@ _SAGE_CAPABILITIES = {
     "sage": {(8, 0), (8, 6), (8, 9), (9, 0)},
     "sage2": {(8, 9), (9, 0), (12, 0), (12, 1)},
 }
-_LOWBIT_BACKENDS = frozenset({"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda"})
+_LOWBIT_BACKENDS = frozenset({"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda",
+                              "nvfp4_vsqa", "qk4v8_mpfa", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"})
 
 
-def _lowbit_policy(name: str):
+def _lowbit_policy(name: str, *, vsqa: VSQARequest | None = None):
     from mirai.core.models.lowbit_dit_attention import LowBitAttentionPolicy, LowBitMode
 
-    return LowBitAttentionPolicy(LowBitMode(name.removesuffix("_cuda")))
+    return LowBitAttentionPolicy(LowBitMode(name.removesuffix("_cuda")), vsqa=vsqa)
 
 
 def normalize_attention_backend(value: str) -> str:
@@ -519,6 +527,7 @@ def dispatch_attention(
     self_attention: bool = False,
     lazy_sparse_backward: Any | None = None,
     training: bool = False,
+    vsqa: VSQARequest | None = None,
 ) -> torch.Tensor:
     """Execute attention for BSHD tensors through one explicit backend contract."""
     name = normalize_attention_backend(backend)
@@ -529,7 +538,9 @@ def dispatch_attention(
             execute_lowbit_kernel, lowbit_attention_reference,
         )
         function = execute_lowbit_kernel if name.endswith("_cuda") else lowbit_attention_reference
-        return function(query, key, value, policy=_lowbit_policy(name), attn_mask=attn_mask)
+        return function(query, key, value, policy=_lowbit_policy(name, vsqa=vsqa), attn_mask=attn_mask)
+    if vsqa is not None:
+        raise ValueError("VSQA request requires the nvfp4_vsqa backend")
     if lazy_sparse_backward is not None:
         from mirai.core.models.lazy_sparse_backward_attention import (
             LazySparseBackwardPolicy, lazy_sparse_backward_attention,

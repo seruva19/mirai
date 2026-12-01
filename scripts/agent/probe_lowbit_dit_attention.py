@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import math
 from pathlib import Path
 import statistics
 import time
@@ -21,7 +22,8 @@ from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lea
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", action="append", required=True,
-                        choices=("vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda", "flash4", "sage2"))
+                        choices=("vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa",
+                                 "qk4v8_mpfa", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda", "flash4", "sage2"))
     parser.add_argument("--provider-factory", default="", help="Explicit module:factory for a kernel provider.")
     parser.add_argument("--tokens", type=int, default=512)
     parser.add_argument("--heads", type=int, default=4)
@@ -29,9 +31,17 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--seed", type=int, default=2021)
+    parser.add_argument("--vsqa-grid", type=int, nargs=3, metavar=("T", "H", "W"))
+    parser.add_argument("--vsqa-cube", type=int, nargs=3, default=(1, 4, 4), metavar=("T", "H", "W"))
+    parser.add_argument("--vsqa-sparsity", type=float, default=.9)
     args = parser.parse_args()
     if min(args.tokens, args.heads, args.dim, args.iterations) < 1 or args.warmup < 0:
         raise ValueError("shape and iterations must be positive; warmup must be nonnegative")
+    if any(name.startswith("nvfp4_vsqa") for name in args.backend):
+        if args.vsqa_grid is None or math.prod(args.vsqa_grid) != args.tokens:
+            raise ValueError("VSQA probe grid must contain exactly --tokens positions")
+    if args.vsqa_grid is not None and min(*args.vsqa_grid, *args.vsqa_cube) < 1:
+        raise ValueError("VSQA probe grid and cube extents must be positive")
     with acquire_gpu_lease(lock_path=resolve_lease_lock_path(Path.cwd()), timeout_seconds=0.0):
         if args.provider_factory:
             module_name, separator, factory_name = args.provider_factory.partition(":")
@@ -55,6 +65,12 @@ def run_probe(args: argparse.Namespace) -> None:
     q, k, v = [torch.randn(shape, device=device, dtype=torch.bfloat16, generator=generator)
                for _ in range(3)]
     v[:, 0, :, :] *= 20
+    vsqa = None
+    if args.vsqa_grid is not None:
+        from mirai.core.models.nvfp4_sparse_attention import VSQALayout, VSQARequest
+        cubes = math.prod((size + extent - 1) // extent for size, extent in zip(args.vsqa_grid, args.vsqa_cube))
+        layout = VSQALayout(tuple(args.vsqa_grid), tuple(args.vsqa_cube), "synthetic-probe", cubes)
+        vsqa = VSQARequest(layout, args.vsqa_sparsity, torch.zeros_like(v), "synthetic-probe")
     with torch.inference_mode():
         dense = F.scaled_dot_product_attention(q.float().transpose(1, 2),
                                                k.float().transpose(1, 2),
@@ -62,7 +78,8 @@ def run_probe(args: argparse.Namespace) -> None:
         results = []
         for backend in args.backend:
             def operation(backend=backend):
-                return dispatch_attention(q, k, v, backend=backend, self_attention=True)
+                return dispatch_attention(q, k, v, backend=backend, self_attention=True,
+                                          vsqa=vsqa if backend.startswith("nvfp4_vsqa") else None)
 
             for _ in range(args.warmup):
                 operation()
@@ -83,7 +100,7 @@ def run_probe(args: argparse.Namespace) -> None:
             scale = dense.square().mean().sqrt().clamp_min(1e-12)
             results.append({
                 "backend": backend,
-                "execution": "eager_reference" if backend in {"vc_fp8", "mx_fp4"} else "native_kernel",
+                "execution": "eager_reference" if backend in {"vc_fp8", "mx_fp4", "nvfp4_vsqa", "qk4v8_mpfa"} else "native_kernel",
                 "median_ms": statistics.median(samples), "samples_ms": samples,
                 "max_abs_error_vs_fp32_dense": float(delta.abs().max()),
                 "normalized_rmse_vs_fp32_dense": float(delta.square().mean().sqrt() / scale),
@@ -95,7 +112,11 @@ def run_probe(args: argparse.Namespace) -> None:
                   "capability": list(torch.cuda.get_device_capability(device)),
                   "torch": torch.__version__, "shape": shape, "dtype": "bfloat16",
                   "seed": args.seed, "value_outlier_multiplier": 20,
-                  "warmup": args.warmup, "iterations": args.iterations, "results": results}
+                  "warmup": args.warmup,
+                  "iterations": args.iterations, "vsqa_grid": args.vsqa_grid,
+                  "vsqa_cube": args.vsqa_cube if vsqa is not None else None,
+                  "vsqa_sparsity": args.vsqa_sparsity if vsqa is not None else None,
+                  "vsqa_gate": "synthetic_zero" if vsqa is not None else None, "results": results}
     print(json.dumps(report, indent=2))
 
 

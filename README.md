@@ -106,6 +106,14 @@ configuration and compatibility rules are documented in
   provider contract and no bundled CUDA kernel.
   [(VC-Attention)](https://arxiv.org/abs/2609.15810)
   [(MXAttention)](https://arxiv.org/abs/2607.24377)
+- **NVFP4 sparse video attention reference** — Experimental, default-off
+  MpFA and VSQA/Zen/EFQ inference references with explicit provider and video
+  layout contracts. VSQA needs a model-supplied coarse gate; no native kernel
+  or VSQA adaptation trainer is bundled.
+  [(JetDiffusion)](https://arxiv.org/abs/2611.33268)
+  [(ZenAttention)](https://arxiv.org/abs/2611.35314)
+  [(MpFA)](https://arxiv.org/abs/2609.33135)
+  [(EFQ-Softmax)](https://arxiv.org/abs/2609.09721)
 - **Selected-query backward reference** — Experimental, default-off CPU reference
   for fixed LingBot attention. Sub-full selection fails on CUDA until a sparse
   backward executor is available. [(LazyFlash)](https://arxiv.org/abs/2610.31911)

@@ -4730,6 +4730,40 @@
       "promotion_evidence": ""
     },
     {
+      "name": "nvfp4_sparse_vsqa_zen_attention",
+      "kind": "inference",
+      "owner": "mirai/core/models/nvfp4_sparse_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "VSQARequest",
+        "nvfp4_attention_reference"
+      ],
+      "config_keys": [
+        "model.attention_backend"
+      ],
+      "disabled_config": {
+        "model.attention_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/nvfp4_sparse_attention.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "mirai/core/models/nvfp4_sparse_attention.py",
+      "readme_claim": "NVFP4 sparse video attention reference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.33268; https://arxiv.org/abs/2611.35314; https://arxiv.org/abs/2609.33135; https://arxiv.org/abs/2609.09721",
+      "promotion_evidence": ""
+    },
+    {
       "name": "optimized_mixture_basis_expert_compression",
       "kind": "artifact_transform",
       "owner": "mirai/core/models/compressed_weights/factorization/mixture_basis_artifact.py",

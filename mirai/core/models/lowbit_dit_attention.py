@@ -10,15 +10,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import math
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from mirai.core.models.nvfp4_sparse_attention import VSQARequest
 
 
 class LowBitMode(str, Enum):
     VC_FP8 = "vc_fp8"
     MX_FP4 = "mx_fp4"
+    NVFP4_VSQA = "nvfp4_vsqa"
+    QK4V8_MPFA = "qk4v8_mpfa"
 
 
 @dataclass(frozen=True)
@@ -27,12 +32,17 @@ class LowBitAttentionPolicy:
     value_block_size: int = 128
     cluster_iterations: int = 3
     max_score_elements: int = 4_194_304
+    vsqa: VSQARequest | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, LowBitMode):
             raise TypeError("mode must be a LowBitMode")
         if self.value_block_size < 1 or self.cluster_iterations < 1 or self.max_score_elements < 1:
             raise ValueError("low-bit reference bounds must be positive")
+        if self.vsqa is not None:
+            from mirai.core.models.nvfp4_sparse_attention import VSQARequest
+            if not isinstance(self.vsqa, VSQARequest) or self.mode != LowBitMode.NVFP4_VSQA:
+                raise ValueError("VSQA request requires nvfp4_vsqa mode")
 
 
 @dataclass(frozen=True)
@@ -45,6 +55,7 @@ class LowBitKernelCapabilities:
     softcap: bool = False
     causal: bool = False
     window: bool = False
+    vsqa: bool = False
 
 
 class LowBitAttentionKernel(Protocol):
@@ -93,9 +104,15 @@ def execute_lowbit_kernel(
     if query.is_cuda and torch.cuda.is_current_stream_capturing():
         raise ValueError("low-bit attention does not support CUDA graph capture")
     _validate_inputs(query, key, value)
+    if policy.mode == LowBitMode.NVFP4_VSQA:
+        from mirai.core.models.nvfp4_sparse_attention import validate_vsqa_request
+        validate_vsqa_request(query, key, value, policy.vsqa, attn_mask=attn_mask,
+                              sink=sink, softcap=softcap, causal=causal, window=window)
     if not math.isfinite(softcap):
         raise ValueError("attention softcap must be finite")
     if torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, sink) if t is not None):
+        raise ValueError("low-bit attention kernels are inference-only")
+    if torch.is_grad_enabled() and policy.vsqa is not None and policy.vsqa.gate.requires_grad:
         raise ValueError("low-bit attention kernels are inference-only")
     available, reason = lowbit_kernel_status(policy.mode, query.device)
     if not available or _KERNEL is None:
@@ -108,7 +125,8 @@ def execute_lowbit_kernel(
                  (sink is not None and sink.numel() > 0, caps.sinks, "sinks"),
                  (softcap > 0, caps.softcap, "softcap"),
                  (causal, caps.causal, "causal mask"),
-                 (window is not None, caps.window, "window mask"))
+                 (window is not None, caps.window, "window mask"),
+                 (policy.mode == LowBitMode.NVFP4_VSQA, caps.vsqa, "VSQA"))
     for active, supported, feature in requested:
         if active and not supported:
             raise ValueError(f"low-bit attention kernel does not support {feature}")
@@ -228,10 +246,13 @@ def _logits(
     q: torch.Tensor, k: torch.Tensor, *, original_dim: int,
     attn_mask: torch.Tensor | None, permutation: torch.Tensor | None,
     causal: bool, window: tuple[int, int] | None, softcap: float,
+    score_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     batch, heads, nq, _ = q.shape
     nk = k.shape[-2]
     scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(original_dim)
+    if score_bias is not None:
+        scores = scores + score_bias
     if softcap > 0:
         scores = softcap * torch.tanh(scores / softcap)
     logical_mask = None
@@ -374,6 +395,14 @@ def lowbit_attention_reference(
 ) -> torch.Tensor:
     """Evaluate the bounded reference with FP32 accumulation under autocast."""
     with torch.autocast(device_type=query.device.type, enabled=False):
+        if policy.mode in {LowBitMode.NVFP4_VSQA, LowBitMode.QK4V8_MPFA}:
+            from mirai.core.models.nvfp4_sparse_attention import nvfp4_attention_reference
+            if permutation is not None:
+                raise ValueError("permutation is unsupported for this low-bit mode")
+            return nvfp4_attention_reference(
+                query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
+                softcap=softcap, causal=causal, window=window, quantized=quantized,
+            )
         return _lowbit_attention_reference_impl(
             query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
             softcap=softcap, causal=causal, window=window,
