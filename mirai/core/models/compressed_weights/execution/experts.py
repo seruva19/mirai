@@ -105,6 +105,8 @@ def _reject_gated_mlp_other_entry() -> None:
 
     if get_active_moe_optimization_policy().moe_fused_gated_mlp:
         raise RuntimeError("memory.moe_fused_gated_mlp requires the direct token-choice expert route.")
+    if get_active_moe_optimization_policy().pact_nvfp4_dataflow:
+        raise RuntimeError("adapter.pact_nvfp4_dataflow requires the direct token-choice expert route.")
 
 
 class _CompressedRelayExecutor:
@@ -207,6 +209,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
     def _apply(self, fn, recurse: bool = True):
         # A cached device workspace must not keep an old device resident after .to().
         self.__dict__.pop("_flashinfer_mxfp4_runtime", None)
+        self.__dict__.pop("_pact_weight_layout_cache", None)
         return super()._apply(fn, recurse=recurse)
 
     @classmethod
@@ -1731,6 +1734,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         self._packed_source = None
 
     def _set_buffer(self, name: str, value: torch.Tensor) -> None:
+        self.__dict__.pop("_pact_weight_layout_cache", None)
         cache = getattr(self, "_microbatch_weight_cache", None)
         if cache is not None:
             cache.invalidate(self)
@@ -2045,6 +2049,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
 
         policy = get_active_moe_optimization_policy()
+        if policy.pact_nvfp4_dataflow:
+            if _force_reference:
+                raise RuntimeError("PACT cannot be combined with another reference override.")
+            return self._run_pact_routed(tokens, top_scores, top_indices, policy)
+        self.__dict__.pop("_pact_weight_layout_cache", None)
         if policy.moe_fused_gated_mlp:
             if _force_reference:
                 raise RuntimeError("The gated MLP option is incompatible with another reference override.")
@@ -2213,6 +2222,76 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 observer.end_routes()
             if intermediate_observer is not None:
                 intermediate_observer.end_routes()
+
+    def _run_pact_routed(self, tokens, top_scores, top_indices, policy):
+        from .pact_nvfp4_lora import (
+            PactForwardCache, PactRecipe, PactResidentWeightCache, pact_lora_linear, pact_nonlinear,
+        )
+
+        if (self._quant_format != "nvfp4" or not self.is_fully_loaded()
+                or self._packed_source is not None or self._physical_weight_provider is not None
+                or self.has_logical_expert_aliases() or self.has_ragged_intermediate_widths()
+                or self._expert_deletion_plan is not None or self._expert_rotation_keys
+                or self._routed_adapter_gate is not None or self._flexmoe_channel_mask is not None
+                or self._prototype_calibration_observer is not None
+                or self._whitening_calibration_observer is not None or self._flexmoe_taylor_observer is not None
+                or self.active_routed_output_observer() is not None
+                or self.active_routed_intermediate_observer() is not None
+                or getattr(self, "_temporal_expert_run", None) is not None
+                or getattr(self, "_microbatch_weight_cache", None) is not None
+                or self._expert_device_cache.enabled
+                or self._expert_device_cache.admission_policy == "oled_temporal"
+                or not self.expert_lora):
+            raise RuntimeError("PACT requires resident unaliased NVFP4 experts with LoRA, without masks, caches or observers.")
+        if (not self.expert_mlp_spec.uses_gated_product or self.expert_mlp_spec.activation not in {"silu", "swiglu7"}
+                or policy.moe_fused_gated_mlp or policy.moe_expert_autograd != "standard"
+                or policy.moe_routed_gemm != "disabled" or policy.kernel_backend not in {"auto", "torch"}
+                or policy.moe_gemm_backend != "auto" or any((policy.moe_gemm_backend_forward,
+                    policy.moe_gemm_backend_dx, policy.moe_gemm_backend_dw))
+                or policy.moe_dispatch != "vectorized" or policy.moe_activation_backend != "torch"
+                or policy.pytorch_grouped_mm_dw or policy.pytorch_scaled_addmm
+                or policy.moe_dispatch_counting_sort or policy.moe_dispatch_preprocess != "host"):
+            raise RuntimeError("PACT requires a gated SiLU/SwiGLU7 expert path without other execution overrides.")
+        if (top_indices.device != tokens.device or top_indices.dtype not in (torch.int32, torch.int64)
+                or top_scores.device != tokens.device or top_indices.shape[1] <= 0):
+            raise ValueError("PACT needs integer expert indices and scores on the token device.")
+        if top_indices.numel() and (int(top_indices.min()) < 0 or int(top_indices.max()) >= self.num_experts):
+            raise ValueError("PACT expert index is out of range.")
+        names = tuple(self.projection_for_role(role) for role in ("gate", "up", "down"))
+        if any(getattr(self, f"{name}_mx").device != tokens.device for name in names):
+            raise RuntimeError("PACT packed expert weights must be resident on the token device.")
+        weight_cache = getattr(self, "_pact_weight_layout_cache", None)
+        if weight_cache is None:
+            weight_cache = PactResidentWeightCache(self)
+            self._pact_weight_layout_cache = weight_cache
+        recipe = PactRecipe(self._nvfp4_scale_rule)
+        anchor = tokens.reshape(-1)[:0].sum().float() + top_scores.reshape(-1)[:0].sum().float()
+        output = torch.zeros_like(tokens, dtype=torch.float32) + anchor
+        with PactForwardCache(64 * 1024 * 1024) as cache:
+            for expert in range(self.num_experts):
+                assignments = torch.nonzero(top_indices == expert, as_tuple=False)
+                if not assignments.numel():
+                    continue
+                token_ids, slots = assignments[:, 0], assignments[:, 1]
+                rows = tokens.index_select(0, token_ids)
+
+                def project(name, value, expert=expert):
+                    layouts = weight_cache.get(name, expert)
+                    adapter = self.expert_lora[name] if name in self.expert_lora else None
+                    if adapter is not None:
+                        return adapter.pact_forward(value, expert_idx=expert, layouts=layouts,
+                                                    cache=cache, native=value.is_cuda, recipe=recipe)
+                    n, k = layouts.forward.meta.shape
+                    return pact_lora_linear(value, value.new_empty((0, k)), value.new_empty((n, 0)),
+                                            layouts, cache, native=value.is_cuda, recipe=recipe)
+
+                gate = project(names[0], rows)
+                up = project(names[1], rows)
+                hidden = pact_nonlinear(gate, up, self.expert_mlp_spec.activation, recipe)
+                value = project(names[2], hidden)
+                weighted = value.float() * top_scores[token_ids, slots].float().unsqueeze(-1)
+                output = output.index_add(0, token_ids, weighted)
+        return output.to(tokens.dtype)
 
     def _run_gated_reference(self, tokens, top_scores, top_indices, policy):
         from mirai.core.models.adapters.lora_allocation import lora_scale

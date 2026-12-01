@@ -4849,6 +4849,40 @@
       "promotion_evidence": ""
     },
     {
+      "name": "pact_nvfp4_lora_dataflow",
+      "kind": "adapter",
+      "owner": "mirai/core/models/compressed_weights/execution/pact_nvfp4_lora.py",
+      "check": "adapters",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "pact_lora_linear"
+      ],
+      "config_keys": [
+        "adapter.pact_nvfp4_dataflow"
+      ],
+      "disabled_config": {
+        "adapter.pact_nvfp4_dataflow": false
+      },
+      "contract_paths": [
+        "mirai/core/models/adapters/contracts/pact_nvfp4.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/execution/pact_nvfp4_lora.py",
+      "readme_claim": "PACT NVFP4 expert LoRA reference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2610.25048",
+      "promotion_evidence": ""
+    },
+    {
       "name": "pairwise_expert_combination_balancing",
       "kind": "routing_objective",
       "owner": "mirai/core/moe/adaptation/losses.py",

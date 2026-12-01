@@ -807,6 +807,19 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         MoEOptimizationPolicy.from_memory_config(config.memory)
     except ValueError as exc:
         errors.append(str(exc))
+    if config.adapter.pact_nvfp4_dataflow:
+        _check(str(config.adapter.type).strip().lower() == "lora"
+               and str(config.memory.frozen_weight_quantization).strip().lower() == "nvfp4"
+               and str(config.memory.frozen_weight_quantization_strategy).strip().lower() == "compressed_weights",
+               "PACT requires LoRA and compressed_weights NVFP4 frozen weights.")
+        _check(str(config.memory.weight_residency_strategy).strip().lower() == "disabled"
+               and int(config.training.blocks_to_swap) == 0
+               and str(config.memory.expert_weight_access).strip().lower() in {"active_dequant", "chunked_dequant"},
+               "PACT requires resident experts and active_dequant or chunked_dequant access.")
+        _check(not bool(config.training.compile) and not bool(config.training.activation_compression)
+               and not bool(config.training.activation_cpu_offload) and not bool(config.memory.microbatch_weight_cache)
+               and not bool(config.adapter.use_dora) and not bool(config.adapter.use_lora_fa),
+               "PACT does not support compilation, activation hooks, microbatch cache, DoRA or LoRA-FA.")
     _check(
         str(config.memory.weight_residency_strategy).strip().lower()
         in {"disabled", "block_swap", "stream_disk"},

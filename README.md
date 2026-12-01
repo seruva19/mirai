@@ -679,6 +679,12 @@ configuration and compatibility rules are documented in
   preserves the initial model function.
   [(paper)](https://arxiv.org/abs/2404.02948)
   [(paper)](https://arxiv.org/abs/2407.05000)
+- **PACT NVFP4 expert LoRA reference** — Experimental, default-off packed
+  activation and frozen-weight execution for resident direct-routed experts.
+  Offline activation-aware calibration and a separately quantized backward
+  layout are available; see [`pact_nvfp4_dataflow`](CONFIG_REFERENCE.md#pact_nvfp4_dataflow)
+  for supported hosts, numerical contracts and evaluation requirements.
+  [(paper)](https://arxiv.org/abs/2610.25048)
 - **Fixed-support sparse high-rank deltas** — Persistent indices expose a
   small fraction of dense projection entries as a trainable full-rank update.
   [(paper)](https://arxiv.org/abs/2406.13175)

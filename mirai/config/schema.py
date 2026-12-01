@@ -510,6 +510,7 @@ class AdapterConfig:
     use_rslora: bool = False
     use_lora_fa: bool = False
     use_dora: bool = False
+    pact_nvfp4_dataflow: bool = False
     expert_tensor_lora_backend: str = "weight_space"
     init_from: str = ""
     rank_dropout: float = 0.0
@@ -1457,6 +1458,7 @@ class TrainingConfig:
             "use_rslora",
             "use_lora_fa",
             "use_dora",
+            "pact_nvfp4_dataflow",
             "expert_tensor_lora_backend",
             "init_from",
             "rank_dropout",
@@ -1494,6 +1496,8 @@ class TrainingConfig:
             "train_router",
         }
         _forbid_unknown("adapter", adapter_table, adapter_allowed)
+        if not isinstance(adapter_table.get("pact_nvfp4_dataflow", False), bool):
+            raise ConfigError("adapter.pact_nvfp4_dataflow must be a boolean.")
         lr_multipliers_raw = adapter_table.get("lr_multipliers", {})
         if not isinstance(lr_multipliers_raw, dict):
             raise ConfigError("Expected table at 'adapter.lr_multipliers'.")
@@ -3231,6 +3235,7 @@ class TrainingConfig:
             use_rslora=bool(adapter_table.get("use_rslora", False)),
             use_lora_fa=bool(adapter_table.get("use_lora_fa", False)),
             use_dora=bool(adapter_table.get("use_dora", False)),
+            pact_nvfp4_dataflow=bool(adapter_table.get("pact_nvfp4_dataflow", False)),
             expert_tensor_lora_backend=str(
                 adapter_table.get("expert_tensor_lora_backend", "weight_space")
             ).strip().lower(),

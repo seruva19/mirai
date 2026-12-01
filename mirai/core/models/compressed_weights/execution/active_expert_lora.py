@@ -313,6 +313,32 @@ class ActiveExpertLoRA(nn.Module):
             raise ValueError("route_gate must match every adapter-output row.")
         return out * route_gate.to(device=out.device, dtype=out.dtype).unsqueeze(-1)
 
+    def pact_forward(self, x: torch.Tensor, *, expert_idx: int, layouts: Any,
+                     cache: Any, native: bool = False, recipe: Any = None) -> torch.Tensor:
+        """Evaluate one frozen PACT projection and its LoRA factors together."""
+        from .pact_nvfp4_lora import PactForwardCache, PactRecipe, PactWeightLayouts, pact_lora_linear
+
+        if not isinstance(layouts, PactWeightLayouts) or not isinstance(cache, PactForwardCache):
+            raise TypeError("PACT requires typed weight layouts and a forward-scoped cache")
+        if recipe is None:
+            recipe = PactRecipe()
+        if not isinstance(recipe, PactRecipe):
+            raise TypeError("PACT requires a PactRecipe")
+        if (self._expert_selection_active or self._lora_fa_enabled or self.has_condenser()
+                or self._timestep_mask_uniform is not None
+                or self._tc_gate_hypernet is not None or self._activation_calibration_observer is not None
+                or (self.training and (self._rank_dropout > 0 or self._lora_parameter_dropout > 0))):
+            raise RuntimeError("PACT projection does not support masks, condenser, observers or active dropout")
+        index = int(expert_idx)
+        if index < 0 or index >= self.active_expert_mask.numel():
+            raise ValueError("PACT expert index is out of range")
+        row = self._factor_row(index)
+        a = self.lora_a[row].to(device=x.device, dtype=x.dtype)
+        b = self.lora_b[row].to(device=x.device, dtype=x.dtype)
+        scale = (lora_scale(self._alpha(), self.rank, use_rslora=self.use_rslora)
+                 * self._lora_scale * self._rank_schedule_scale)
+        return pact_lora_linear(x, a, b, layouts, cache, scale=scale, native=native, recipe=recipe)
+
     def forward(
         self, x: torch.Tensor, *, expert_idx: int, route_gate: Any | None = None
     ) -> torch.Tensor:

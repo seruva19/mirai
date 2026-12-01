@@ -263,6 +263,7 @@ class MoEOptimizationPolicy:
     moe_gemm_backend_dx: str = ""
     moe_gemm_backend_dw: str = ""
     moe_fused_gated_mlp: bool = False
+    pact_nvfp4_dataflow: bool = False
     pytorch_grouped_mm_dw: bool = False
     pytorch_scaled_addmm: bool = False
     moe_routed_gemm: str = "disabled"
@@ -422,6 +423,7 @@ class MoEOptimizationPolicy:
         object.__setattr__(self, "moe_gemm_backend_dx", gemm_dx)
         object.__setattr__(self, "moe_gemm_backend_dw", gemm_dw)
         object.__setattr__(self, "moe_fused_gated_mlp", bool(self.moe_fused_gated_mlp))
+        object.__setattr__(self, "pact_nvfp4_dataflow", bool(self.pact_nvfp4_dataflow))
         object.__setattr__(self, "moe_routed_gemm", routed_gemm)
         object.__setattr__(self, "moe_routed_gemm_tuning", routed_tuning)
         object.__setattr__(self, "moe_routed_gemm_cache_path", routed_cache_path)
@@ -518,6 +520,7 @@ class MoEOptimizationPolicy:
             or self.moe_activation_backend != "torch"
             or self.moe_expert_autograd == "relay_per_expert"
             or self.moe_fused_gated_mlp
+            or self.pact_nvfp4_dataflow
         )
 
 

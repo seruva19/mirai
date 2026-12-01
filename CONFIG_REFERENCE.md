@@ -2929,6 +2929,18 @@ Opt-in rank-stabilized LoRA scaling `alpha/sqrt(rank)` instead of `alpha/rank`. 
 
 Enables [DoRA](https://arxiv.org/abs/2402.09353): LoRA represents the direction `W + sBA`, while a trainable output-channel vector represents its magnitude. Mirai evaluates the normalization in FP32 and applies runtime adapter scaling to the complete decomposed update, so scale zero restores the frozen base exactly. Dense linear and grouped expert weight-space targets are supported. Packed/compressed bases, activation-space expert execution, LoRA-FA, rank/timestep masks, sparse expert selection, condenser adapters, LoftQ, LoRA-GA, and GoRA are rejected explicitly. Native state uses `*.dora_magnitude`; Kohya `*.dora_scale` and Diffusers/PEFT `*.lora_magnitude_vector.weight` round-trip through the adapter loader ([`dora.py`](mirai/core/models/adapters/dora.py), [`lora.py`](mirai/core/models/adapters/lora.py)).
 
+### `pact_nvfp4_dataflow`
+
+- **Type:** bool
+- **Default:** `False`
+- **Allowed / range:** resident, aligned NVFP4 `compressed_weights` experts with LoRA and direct token-choice SiLU/SwiGLU7 execution
+
+Enables the experimental [PACT](https://arxiv.org/abs/2610.25048) expert reference: each frozen projection uses packed NVFP4 inputs and forward weights; the BF16 adapter branch consumes the reconstructed input. Gate/up forward nonlinearities consume their original BF16 values, while backward stores NVFP4 copies and bit-packed clamp-branch masks. Input gradients use a separately requantized transposed layout and quantized output gradients, so they approximate the adjoint of the forward weights. The route requires both projection dimensions to be divisible by 16, resident expert weights, deterministic adapters and default expert dispatch/GEMM settings. It rejects competing expert modes, dropout, masks, condenser, DoRA, LoRA-FA, activation hooks and compilation. MAGI-2 and Agnes do not currently bind this route. SM120 native matmul requires a compatible PyTorch block-scaled CUDA operator; other CUDA hardware fails closed. CPU execution is a portable numerical reference.
+
+The forward activation cache is limited to 64 MiB per invocation. Cached transposed weights are limited to 256 MiB **per expert owner/layer**, not globally; across `N` active owners the aggregate cache capacity is `N × 256 MiB`, excluding packed forward weights and tensors retained by in-flight autograd. `pact_cache_residency(model)` reports aggregate resident and capacity bytes. Cached layouts are invalidated on source changes, device moves, or the next direct forward after disabling this option. RMSNorm reuse is available as an explicit operator but is not connected across attention and MLP providers; it requires finite nonzero frozen affine weights.
+
+Offline `calibrate_pact_gptq` fits E2M1 codes and E4M3 scales using Hessian statistics from reconstructed NVFP4 activations; `PactCalibrationArtifact` validates source and calibration fingerprints, and `install_pact_gptq_experts` loads a complete per-expert set into the packed owner. Calibration data and Hessians are not stored. Quantized-reference FP32 checks use `rtol=1e-5, atol=1e-5`; the SM120 BF16 probe uses `rtol=0.03, atol=0.125`. A seeded linear fixture checks normalized L2 error below `0.65` for output and gradients versus dense weights and activations; that fixture bound is not a general accuracy guarantee. Compare loss, trainable gradients, peak VRAM, step time, and held-out task quality on the intended model before relying on this experimental path.
+
 ### `init_from`
 
 - **Type:** str

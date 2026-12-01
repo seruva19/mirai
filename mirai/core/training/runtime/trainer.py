@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from mirai.config.runtime_policy import (
@@ -100,7 +100,10 @@ def initialize_trainer_runtime(*, config: TrainingConfig, pipeline: Any) -> Trai
         getattr(config.memory, "weight_residency_strategy", "auto")
     ).strip().lower()
     weight_residency_strategy = resolve_weight_residency_strategy(config)
-    moe_optimization_policy = MoEOptimizationPolicy.from_memory_config(config.memory)
+    moe_optimization_policy = replace(
+        MoEOptimizationPolicy.from_memory_config(config.memory),
+        pact_nvfp4_dataflow=bool(config.adapter.pact_nvfp4_dataflow),
+    )
     # Publish the config-derived MoE policy for compressed-weight execution.
     set_active_moe_optimization_policy(moe_optimization_policy)
     trainable_parameter_offload = bool(
