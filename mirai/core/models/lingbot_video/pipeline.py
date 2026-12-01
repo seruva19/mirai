@@ -1109,6 +1109,11 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
         return {name: build_esea_target(target) for name, target in
                 self.build_diet_calibration_targets(pipeline).items()}
 
+    def attention_density_consumer(self, pipeline: Any):
+        from mirai.core.models.lingbot_video.basa import LingBotBasaDensityConsumer
+
+        return LingBotBasaDensityConsumer(pipeline, self.model_type)
+
     def bind_esea_schedule(self, pipeline: Any, schedule: Any, **sampling: Any) -> Any:
         from mirai.core.moe.routing.esea_schedule import ESEABinding, fingerprint_model
         from mirai.core.moe.routing.layer_policy import LayerRouterBand

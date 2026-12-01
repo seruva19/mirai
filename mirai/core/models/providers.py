@@ -11,6 +11,7 @@ from mirai.core.moe.runtime.specs import ExpertMLPExecutionSpec
 
 if TYPE_CHECKING:
     from mirai.config.schema import TrainingConfig
+    from mirai.core.inference.allot_sparsity_plan import AttentionDensityConsumer
     from mirai.core.moe.calibration.esft import ESFTCalibrationTarget
     from mirai.core.moe.calibration.flexmoe import FlexMoECalibrationTarget
     from mirai.core.moe.calibration.pruning import (
@@ -407,6 +408,11 @@ class ModelFamilyProvider:
     def bind_esea_schedule(self, pipeline: Any, schedule: Any, **sampling: Any) -> Any:
         _ = (pipeline, schedule, sampling)
         raise ValueError(f"Model family '{self.model_type}' does not support ESEA schedules.")
+
+    def attention_density_consumer(self, pipeline: Any) -> AttentionDensityConsumer | None:
+        """Return the provider's executable density mapping, when available."""
+        _ = pipeline
+        return None
 
     def supports_progressive_sparsification(
         self, cfg: "TrainingConfig | None" = None

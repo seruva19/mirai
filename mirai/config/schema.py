@@ -338,6 +338,7 @@ class StrategyConfig:
 class InferenceConfig:
     task: str = "text_to_video"
     esea_schedule_path: str = ""
+    allot_plan_path: str = ""
     input_audio: str = ""
     denoising_strength: float = 1.0
     prompt_rewriter: str = "none"
@@ -789,6 +790,8 @@ class TrainingConfig:
             inference_table,
             {
                 "task",
+                "esea_schedule_path",
+                "allot_plan_path",
                 "input_audio",
                 "denoising_strength",
                 "prompt_rewriter",
@@ -1035,11 +1038,17 @@ class TrainingConfig:
         if not isinstance(esea_schedule_path, str):
             raise ConfigError("inference.esea_schedule_path must be a path string.")
         esea_schedule_path = esea_schedule_path.strip()
+        allot_plan_path = inference_table.get("allot_plan_path", "")
+        if not isinstance(allot_plan_path, str):
+            raise ConfigError("inference.allot_plan_path must be a path string.")
+        allot_plan_path = allot_plan_path.strip()
         sparse_layout = str(inference_table.get("sparse_attention_layout", "3d")).strip().lower()
         sparse_window = inference_table.get("sparse_attention_window", (0, 8, 8))
         sparse_window_1d = inference_table.get("sparse_attention_window_1d", 256)
         if sparse_mode not in {"dense", "basa"} or sparse_layout not in {"3d", "1d"}:
             raise ConfigError("inference sparse attention requires mode 'dense' or 'basa' and layout '3d' or '1d'.")
+        if allot_plan_path and (sparse_mode != "basa" or sparse_layout != "1d" or esea_schedule_path):
+            raise ConfigError("ALLOT requires 1-D BASA and cannot be combined with ESEA.")
         if (not isinstance(sparse_window, (list, tuple)) or len(sparse_window) != 3
                 or any(type(v) is not int for v in sparse_window)
                 or sparse_window[0] < 0 or min(sparse_window[1:]) < 1):
@@ -3841,6 +3850,7 @@ class TrainingConfig:
             inference=InferenceConfig(
                 task=inference_task,
                 esea_schedule_path=esea_schedule_path,
+                allot_plan_path=allot_plan_path,
                 input_audio=inference_input_audio,
                 denoising_strength=denoising_strength,
                 prompt_rewriter=prompt_rewriter,

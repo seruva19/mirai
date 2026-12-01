@@ -1,10 +1,218 @@
 """LingBot's joint video/text layout for sparse attention."""
 
 from contextlib import contextmanager
+from dataclasses import replace
+import math
+import time
 
 import torch
 
 from mirai.core.models.basa_attention import BasaLayout, BasaSample
+
+
+ALLOT_BASA_MAPPING = "basa.1d_visual_window_tokens.v1"
+
+
+def allot_device_profile(tensor):
+    """Describe the execution device used by a measured latency profile."""
+    device = tensor.device
+    if device.type == "cuda":
+        capability = torch.cuda.get_device_capability(device)
+        name = torch.cuda.get_device_name(device)
+        hardware = f"cuda:{name}:sm{capability[0]}{capability[1]}"
+    else:
+        hardware = device.type
+    return f"{hardware}|torch={torch.__version__}|cuda={torch.version.cuda}"
+
+
+def allot_backend_identity(backend, device):
+    """Record which packed-attention implementation automatic selection uses."""
+    if backend != "auto":
+        return str(backend)
+    from mirai.core.models.attention_backends import attention_backend_status
+
+    for candidate in ("flash4", "flash3"):
+        if attention_backend_status(candidate, device=device, varlen=True).available:
+            return f"auto:{candidate}"
+    return "auto:sdpa"
+
+
+def allot_basa_window(density, visual_grid):
+    """Map a target visual-window fraction to an exact integer window size.
+
+    The fraction describes the maximum candidate video window, not the actual
+    number of visible query-key pairs; partial windows and global text differ.
+    """
+    if type(density) not in (int, float) or not math.isfinite(density) or not 0 < density <= 1:
+        raise ValueError("ALLOT density must be finite and in (0, 1].")
+    count = math.prod(visual_grid)
+    size = round(density * count)
+    if size < 1 or size > count or not math.isclose(density, size / count, rel_tol=0, abs_tol=1e-12):
+        raise ValueError("ALLOT density cannot be represented by this BASA window mapping.")
+    return size
+
+
+class LingBotBasaDensityConsumer:
+    """Bind a validated per-step allocation to LingBot's existing BASA hooks."""
+
+    def __init__(self, pipeline, model_type):
+        self.pipeline = pipeline
+        self.model_type = model_type
+
+    def calibration_lineage(self, *, split_sha256, sampler, timesteps, geometry, cfg_scale):
+        from mirai.core.inference.allot_sparsity_plan import AllotLineage
+        from mirai.core.moe.routing.esea_schedule import fingerprint_model
+
+        model = self.pipeline.get_training_model()
+        if model is None or model.training:
+            raise ValueError("ALLOT calibration requires a loaded evaluation denoiser.")
+        blocks = tuple(model.blocks)
+        parameter = next(model.parameters(), None)
+        if parameter is None or not blocks:
+            raise ValueError("ALLOT calibration requires nonempty model layers.")
+        policies = tuple(getattr(block.attn, "_mirai_basa_policy", None) for block in blocks)
+        backends = {allot_backend_identity(block.attn.backend, parameter.device) for block in blocks}
+        if (len(backends) != 1 or any(policy is None or policy.mode != "basa" or policy.layout != "1d"
+                                     for policy in policies)):
+            raise ValueError("ALLOT calibration requires one 1-D BASA attention backend.")
+        patch = tuple(int(v) for v in model.config.patch_size)
+        latent = self.pipeline.preview_latent_geometry(frame_count=geometry[0], height=geometry[1], width=geometry[2])
+        dims = tuple(int(v) for v in latent[1:])
+        if any(size % p for size, p in zip(dims, patch)):
+            raise ValueError("ALLOT latent shape is not divisible by the model patch size.")
+        return AllotLineage(
+            model_sha256=fingerprint_model(model), calibration_split_sha256=split_sha256,
+            model_type=self.model_type, sampler=sampler, timesteps=timesteps, geometry=geometry,
+            visual_grid=tuple(size // p for size, p in zip(dims, patch)),
+            layers=tuple(f"blocks.{i}.attn" for i in range(len(blocks))),
+            mapping=ALLOT_BASA_MAPPING, backend=next(iter(backends)), dtype=str(parameter.dtype),
+            device_profile=allot_device_profile(parameter), cfg_scale=cfg_scale,
+        ).validate()
+
+    def timer(self, steps):
+        return LingBotAttentionTimer(self.pipeline.get_training_model(), steps)
+
+    @contextmanager
+    def bind(self, lineage, densities, **sampling):
+        from mirai.core.moe.routing.esea_schedule import fingerprint_model
+
+        lineage.validate()
+        transformer = self.pipeline.get_training_model()
+        blocks = tuple(transformer.blocks)
+        expected = (self.model_type, sampling["sampler"], tuple(sampling["timesteps"]),
+                    tuple(sampling["geometry"]), float(sampling["cfg_scale"]))
+        actual = (lineage.model_type, lineage.sampler, lineage.timesteps,
+                  lineage.geometry, lineage.cfg_scale)
+        names = tuple(f"blocks.{i}.attn" for i in range(len(blocks)))
+        patch = tuple(int(v) for v in transformer.config.patch_size)
+        latent = self.pipeline.preview_latent_geometry(
+            frame_count=lineage.geometry[0], height=lineage.geometry[1], width=lineage.geometry[2])
+        dims = tuple(int(v) for v in latent[1:])
+        if any(size % p for size, p in zip(dims, patch)):
+            raise ValueError("ALLOT latent shape is not divisible by the model patch size.")
+        grid = tuple(size // p for size, p in zip(dims, patch))
+        parameter = next(transformer.parameters(), None)
+        if (expected != actual or lineage.mapping != ALLOT_BASA_MAPPING or lineage.layers != names
+                or grid != lineage.visual_grid or parameter is None
+                or str(parameter.dtype) != lineage.dtype or allot_device_profile(parameter) != lineage.device_profile
+                or fingerprint_model(transformer) != lineage.model_sha256):
+            raise ValueError("ALLOT artifact model, sampler, shape, layer or device lineage mismatch.")
+        if (len(densities) != len(lineage.timesteps)
+                or any(len(row) != len(blocks) for row in densities)):
+            raise ValueError("ALLOT density matrix does not match the model and sampler.")
+        windows = tuple(tuple(allot_basa_window(density, grid) for density in row) for row in densities)
+        if (getattr(transformer, "_mirai_allot_active", False)
+                or getattr(transformer, "_mirai_basa_layout_factory", None) is not lingbot_basa_layout):
+            raise ValueError("ALLOT requires an unshared active LingBot BASA binding.")
+        originals = tuple(getattr(block.attn, "_mirai_basa_policy", None) for block in blocks)
+        if any(policy is None or policy.mode != "basa" or policy.layout != "1d"
+               or allot_backend_identity(block.attn.backend, parameter.device) != lineage.backend
+               for block, policy in zip(blocks, originals)):
+            raise ValueError("ALLOT requires the calibrated 1-D BASA consumer and backend.")
+
+        class Binding:
+            def set_step(self, step):
+                if type(step) is not int or not 0 <= step < len(windows):
+                    raise ValueError("ALLOT step is outside its calibrated sampler grid.")
+                transformer._mirai_allot_step = step
+                for block, policy, window in zip(blocks, originals, windows[step]):
+                    block.attn._mirai_basa_policy = replace(policy, window_1d=window)
+
+        def checked_layout(actual_grid, *args, **kwargs):
+            if tuple(actual_grid) != grid:
+                raise ValueError("ALLOT actual visual token grid changed during sampling.")
+            return lingbot_basa_layout(actual_grid, *args, **kwargs)
+
+        transformer._mirai_allot_active = True
+        transformer._mirai_basa_layout_factory = checked_layout
+        try:
+            yield Binding()
+        finally:
+            for block, policy in zip(blocks, originals):
+                block.attn._mirai_basa_policy = policy
+            transformer._mirai_basa_layout_factory = lingbot_basa_layout
+            if hasattr(transformer, "_mirai_allot_step"):
+                del transformer._mirai_allot_step
+            del transformer._mirai_allot_active
+
+
+class LingBotAttentionTimer:
+    """Measure complete denoising wall time and each sequential attention call."""
+
+    def __init__(self, transformer, steps):
+        self.transformer = transformer
+        self.steps = steps
+        self.latency_ms = 0.0
+        self.cell_latency_ms = ()
+        self.handles = []
+        self.pending = {}
+        self.events = []
+
+    def __enter__(self):
+        parameter = next(self.transformer.parameters())
+        if parameter.device.type != "cuda":
+            raise ValueError("Native ALLOT latency calibration requires a CUDA denoiser.")
+        self.device = parameter.device
+        try:
+            for layer, block in enumerate(self.transformer.blocks):
+                def start(module, args, index=layer):
+                    del args
+                    if module in self.pending:
+                        raise RuntimeError("ALLOT attention timing does not support reentrant forwards.")
+                    event = torch.cuda.Event(enable_timing=True)
+                    event.record(torch.cuda.current_stream(self.device))
+                    self.pending[module] = (getattr(self.transformer, "_mirai_allot_step"), index, event)
+
+                def end(module, args, output):
+                    del args, output
+                    step, index, begin = self.pending.pop(module)
+                    finish = torch.cuda.Event(enable_timing=True)
+                    finish.record(torch.cuda.current_stream(self.device))
+                    self.events.append((step, index, begin, finish))
+
+                self.handles.append(block.attn.register_forward_pre_hook(start))
+                self.handles.append(block.attn.register_forward_hook(end))
+            torch.cuda.synchronize(self.device)
+            self.started = time.perf_counter()
+        except Exception:
+            for handle in self.handles:
+                handle.remove()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            torch.cuda.synchronize(self.device)
+            self.latency_ms = (time.perf_counter() - self.started) * 1000.0
+            if exc_type is None:
+                totals = [[0.0 for _ in self.transformer.blocks] for _ in range(self.steps)]
+                for step, layer, begin, end in self.events:
+                    totals[step][layer] += float(begin.elapsed_time(end))
+                self.cell_latency_ms = tuple(tuple(row) for row in totals)
+        finally:
+            for handle in self.handles:
+                handle.remove()
+            self.pending.clear()
 
 
 def lingbot_basa_layout(grid, text_lengths, text_width, attention_mask, *, device):

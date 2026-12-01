@@ -832,6 +832,23 @@ class InferenceSession:
                     or not callable(getattr(self.pipeline, "temporal_expert_execution", None))):
                 raise ValueError("Temporal expert execution requires BF16 eager native text-to-video inference with sequential unscheduled CFG and competing caches off.")
         esea_path = str(getattr(self.cfg.inference, "esea_schedule_path", "") or "").strip()
+        allot_path = str(getattr(self.cfg.inference, "allot_plan_path", "") or "").strip()
+        if allot_path:
+            consumer = provider.attention_density_consumer(self.pipeline)
+            if (not self.use_native or consumer is None or decode_latent_path or refine is not None
+                    or temporal_requested or esea_path or task_key != TEXT_TO_VIDEO
+                    or cfg_mode_key != "sequential" or cfg_schedule.enabled or diffusion_cache is not None
+                    or coupling_mode != "off" or self._expert_feature_cache is not None
+                    or self._forward_fn is not None
+                    or str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "basa"
+                    or str(getattr(self.cfg.inference, "sparse_attention_layout", "3d")) != "1d"
+                    or int(getattr(self.cfg.inference, "moe_token_chunk_size", 0)) != 0
+                    or self._residency_strategy not in {"", "disabled"}):
+                raise ValueError("ALLOT requires eager resident native text-to-video inference, 1-D BASA, sequential CFG and caches, ESEA and refiner off.")
+            from mirai.core.inference.allot_sparsity_plan import AllotPlan
+
+            schedule_kwargs["allot_plan"] = AllotPlan.load(allot_path)
+            schedule_kwargs["allot_consumer"] = consumer
         if temporal_requested and esea_path:
             raise ValueError("Temporal expert execution is incompatible with ESEA.")
         if esea_path:

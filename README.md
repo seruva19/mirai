@@ -101,6 +101,9 @@ configuration and compatibility rules are documented in
 - **Shifted-window attention** — Experimental, default-off local attention for
   supported native denoisers, with sample-local conditioning visibility.
   [(BASA paper)](https://arxiv.org/abs/2610.08772)
+- **Output-guided attention allocation** — Experimental, default-off measured
+  per-layer and per-step BASA window plans for sequential LingBot inference.
+  [(ALLOT paper)](https://arxiv.org/abs/2610.29441)
 - **LoSA and RECAP attention caching** — Experimental, default-off retained-mass
   attention and prediction refinement for sequential LingBot inference.
 - **ESEA error-aware sparse expert allocation** — Experimental, default-off

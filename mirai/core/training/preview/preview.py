@@ -206,6 +206,10 @@ def run_native_denoise_loop(
     esea_schedule: Any = None,
     esea_provider: Any = None,
     esea_calibration: Any = None,
+    allot_plan: Any = None,
+    allot_consumer: Any = None,
+    allot_probe: Any = None,
+    allot_measurement: Any = None,
     forward_fn: Any = None,
     conditioning: Any | None = None,
     encoded_context: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -266,6 +270,23 @@ def run_native_denoise_loop(
         width=int(width),
     )
     request.validate()
+
+    if allot_measurement is not None and allot_plan is None and allot_probe is None:
+        raise ValueError("ALLOT timing requires a bound plan or calibration probe.")
+
+    if allot_plan is not None or allot_probe is not None:
+        if (allot_plan is not None and allot_probe is not None or allot_consumer is None
+                or esea_schedule is not None or esea_calibration is not None
+                or temporal_expert_run is not None or request.task != TEXT_TO_VIDEO
+                or cfg_mode_key != "sequential" or forward_fn is not None
+                or diffusion_cache is not None or sparse_cache_coupling is not None
+                or (cfg_schedule is not None and cfg_schedule.enabled)
+                or getattr(pipeline, "_expert_feature_cache", None) is not None
+                or getattr(pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
+                or getattr(pipeline, "high_noise_model", None) is not None
+                or getattr(pipeline, "owns_native_conditioned_sampling", False)
+                or callable(getattr(pipeline, "sample_native_preview", None))):
+            raise ValueError("ALLOT requires an independent single-denoiser sequential text-to-video trajectory with caches off.")
 
     if esea_schedule is not None or esea_calibration is not None:
         if (esea_schedule is not None and esea_calibration is not None
@@ -407,6 +428,23 @@ def run_native_denoise_loop(
         ),
     )
     esea_binding = contextlib.nullcontext()
+    allot_binding = contextlib.nullcontext()
+    if allot_plan is not None or allot_probe is not None:
+        from mirai.core.inference.solvers.flow import EulerFlowSolver, FlowUniPCMultistepSolver
+
+        supported = {"euler": EulerFlowSolver, "unipc": FlowUniPCMultistepSolver}
+        if solver_name not in supported or type(solver) is not supported[solver_name]:
+            raise ValueError("ALLOT requires the built-in Euler or UniPC sigma sampler.")
+        if allot_plan is not None:
+            allot_plan.validate()
+            lineage, densities = allot_plan.lineage, allot_plan.densities
+        else:
+            lineage, densities = allot_probe
+        allot_binding = allot_consumer.bind(
+            lineage, densities, sampler=str(solver_name),
+            timesteps=tuple(float(value) for value in solver.timesteps.detach().cpu().tolist()),
+            geometry=(int(frame_count), int(height), int(width)), cfg_scale=scale,
+        )
     if esea_schedule is not None or esea_calibration is not None:
         from mirai.core.inference.solvers.flow import EulerFlowSolver, FlowUniPCMultistepSolver
 
@@ -486,8 +524,10 @@ def run_native_denoise_loop(
             return fwd(sample, timestep, text, **kwargs)
         return sparse_cache_coupling.predict(branch, lambda: fwd(sample, timestep, text, **kwargs))
 
-    with torch.no_grad(), autocast_ctx, binding, esea_binding as esea_state:
+    with torch.no_grad(), autocast_ctx, binding, esea_binding as esea_state, allot_binding as allot_state, (allot_measurement or contextlib.nullcontext()):
         for idx, t_val in enumerate(solver.timesteps):
+            if allot_state is not None:
+                allot_state.set_step(idx)
             if esea_state is not None:
                 esea_state.set_step(idx)
             if esea_calibration is not None:

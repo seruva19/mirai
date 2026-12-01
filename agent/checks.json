@@ -3,6 +3,8 @@
   "contract_budget": 16,
   "routing_cases": [
     {"path": "scripts/tools/calibrate_esea.py", "checks": ["moe_routing", "static", "training_lifecycle"]},
+    {"path": "scripts/tools/calibrate_allot.py", "checks": ["inference", "static"]},
+    {"path": "mirai/core/training/calibration/allot.py", "checks": ["inference", "static"]},
     {"path": "mirai/core/training/calibration/esea.py", "checks": ["moe_routing", "static", "training_lifecycle"]},
     {"path": "mirai/core/moe/calibration/diet.py", "checks": ["compressed_weights", "moe_routing", "static"]},
     {"path": "mirai/core/moe/contracts/diet.py", "checks": ["compressed_weights", "moe_routing", "static"]},
@@ -431,11 +433,11 @@
     },
     {
       "name": "inference",
-      "paths": ["mirai/core/inference/", "mirai/core/training/preview/", "mirai/core/models/basa_attention.py", "scripts/agent/probe_basa_attention.py", "scripts/agent/probe_sparse_cache.py", "scripts/infer.py", "inference/"],
+      "paths": ["mirai/core/inference/", "mirai/core/training/preview/", "mirai/core/training/calibration/allot.py", "mirai/core/models/basa_attention.py", "scripts/tools/calibrate_allot.py", "scripts/agent/probe_basa_attention.py", "scripts/agent/probe_sparse_cache.py", "scripts/infer.py", "inference/"],
       "commands": [
         "python -m pytest mirai/core/inference/contracts/conditioning.py tests/test_inference_session.py tests/test_lingbot_native_inference.py tests/test_cfg_batching.py tests/test_preview_solvers.py tests/test_sampler_parity.py tests/test_expert_feature_cache.py -q",
         "python -m pytest tests/test_joint_media_inference.py tests/test_joint_media_preview.py -q",
-        "python -m pytest mirai/core/inference/contracts/basa_attention.py -q",
+        "python -m pytest mirai/core/inference/contracts/basa_attention.py mirai/core/inference/contracts/allot_sparsity_plan.py -q",
         "python -m pytest mirai/core/inference/contracts/sparse_cache_coupling.py -q"
       ],
       "invariants": [
@@ -443,6 +445,7 @@
         "solver outputs match their reference recurrences",
         "inference never depends on training-only mutable state",
         "shifted windows preserve sample boundaries, conditioning visibility, and original token order",
+        "ALLOT plans preserve lineage and apply only representable per-step densities within measured budgets",
         "retained-mass masks preserve legal sample keys and RECAP refreshes corrected per-clip predictions",
         "a disabled expert-feature cache holds no state and changes no output",
         "an armed expert-feature cache that never reuses is bit-identical to uncached execution"

@@ -326,6 +326,40 @@
       "promotion_evidence": ""
     },
     {
+      "name": "allot_output_guided_sparsity_plan",
+      "kind": "inference",
+      "owner": "mirai/core/inference/allot_sparsity_plan.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "AllotPlan"
+      ],
+      "config_keys": [
+        "inference.allot_plan_path"
+      ],
+      "disabled_config": {
+        "inference.allot_plan_path": ""
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/allot_sparsity_plan.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Output-guided attention allocation",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2610.29441",
+      "promotion_evidence": ""
+    },
+    {
       "name": "alphaq_spectral_precision_calibration",
       "kind": "compressed_weight",
       "owner": "mirai/core/moe/calibration/alphaq.py",

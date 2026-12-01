@@ -1166,6 +1166,71 @@ Spatial sizes must be positive. Partial edge windows are supported.
 
 Visual token count per window for the `1d` layout.
 
+### `allot_plan_path`
+
+- **Type:** path string
+- **Default:** `""` (disabled)
+
+Load an experimental [ALLOT](https://arxiv.org/abs/2610.29441) attention
+allocation for LingBot's eager, resident, single-denoiser text-to-video path.
+It requires `sparse_attention_mode="basa"`, `sparse_attention_layout="1d"`,
+sequential unscheduled CFG, and caches, ESEA, chunking, and refiner disabled.
+The plan contains one candidate density per step and attention layer and binds
+the loaded model tensors, sampler and exact timesteps, requested and token-grid
+shapes, layer order, CFG scale, backend, dtype, device profile, and the window
+mapping. Mismatches and unrepresentable candidates fail. The candidate is the
+maximum visual-window size divided by the visual token count; partial windows
+and always-visible valid text mean it is not realized attention occupancy.
+Text queries, valid text keys, shifted windows, and sample boundaries retain
+the BASA semantics above. Existing ESEA schedules are calibrated with dense
+attention and cannot be combined with this independently calibrated plan.
+
+`scripts/tools/calibrate_allot.py` probes one `(step, layer)` at a time against
+the decoded all-full-window video, solves a discrete latency-budget problem,
+and measures/corrects complete allocations. It uses mean decoded-video MSE and
+mean synchronized denoising milliseconds over a fixed-seed calibration split;
+text encoding and VAE decoding are outside the latency. CUDA events measure
+the complete attention module calls for all sequential CFG branches. The saved
+budget is empirical for the calibration split and device, not a latency
+guarantee for other prompts. `--budget-kind frame` multiplies the supplied
+milliseconds by the requested frame count; `trajectory` uses milliseconds
+per complete denoise. The optimizer fails rather than exceeding its exact
+frontier and expansion limits. Calibration requires a free exclusive GPU lease.
+
+Use a config with the requirements above and `keep_vae_resident=false`. The
+manifest is a nonempty JSON array; for example:
+
+```json
+[{"prompt":"a red kite", "negative_prompt":"", "seed":7, "steps":2,
+  "cfg_scale":3.0, "frames":17, "height":256, "width":256, "scheduler":"euler"}]
+```
+
+For a bounded calibration, choose `--max-evaluations` at least
+`2 + steps * layers * (candidate_count - 1) + correction_rounds`, and
+`--max-trajectory-runs` at least `max_evaluations * request_count + warmup_runs`:
+
+```bash
+python scripts/tools/calibrate_allot.py --config candidate.toml --manifest calibration.json --output allot.json --window-sizes 1 0 --budget-kind trajectory --budget-ms 10000 --max-evaluations 1000 --max-trajectory-runs 1001
+```
+
+Here `0` selects the complete visual grid. Larger useful window sizes can be
+listed as integer token counts. The reference-video storage limit is controlled
+by `--max-reference-mib`; the decoded references stay in host memory only.
+Set `allot_plan_path="allot.json"` in the candidate config to use the result.
+Evaluate against the full-window BASA baseline on separate held-out prompts,
+with fixed seeds and the same sampler and shape. Record output-video quality,
+`scripts/infer.py --timings-out` latency and peak VRAM, host peak RAM, plan size,
+and workload fingerprints before considering a quality or performance claim.
+
+For later contract verification, use the CPU command below. Run the second
+command only in the configured remote CUDA environment with its exclusive GPU
+lease free; it exercises native timing, decoding and calibration on a tiny model.
+
+```bash
+python -m pytest mirai/core/inference/contracts/allot_sparsity_plan.py -q
+MIRAI_RUN_ALLOT_GPU=1 python -m pytest mirai/core/inference/contracts/allot_sparsity_plan.py -q -k 'native_denoising_steps and cuda'
+```
+
 ### `sparse_cache_coupling`
 
 - **Type:** str
