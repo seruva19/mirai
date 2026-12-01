@@ -1031,6 +1031,83 @@ Strategy-owned options; must be a table and unknown keys fail. `text_to_video` a
 
 ## `[inference]` — InferenceConfig
 
+### `esea_schedule_path`
+
+- **Type:** str
+- **Default:** `""`
+
+An empty path leaves native routing unchanged. A path enables experimental
+error-aware expert allocation for the LingBot base denoiser. The schedule
+contains one expert width per denoising step and routed layer, local output
+errors and sample counts, expert similarities, an exact integer total budget,
+and a versioned integrity fingerprint. It binds to the loaded model tensors,
+router topology, calibration-split fingerprint, sampler's exact sigma grid,
+output geometry and CFG scale. A mismatch fails before denoising. Hashing the
+loaded model reads its persistent tensor values in bounded host-memory chunks.
+
+The supported path is eager, resident, text-to-video inference with dense
+attention, one denoiser, sequential unscheduled CFG, and the built-in Euler or
+UniPC sampler. Separate refiners, compiled execution, block swapping, expert
+feature and diffusion caches, sparse-cache coupling, token chunking, and
+alternate route-selection or expert-deletion policies are incompatible. The
+provider checks these constraints and restores the native selector after each
+run. A full-width cell preserves native selection order and gate weights.
+
+The offline objective measures `1 - mean cosine` between the full native routed
+expert output and each reduced-width output and weights it by
+`1 + alpha * sigma`. Dynamic programming minimizes the sum at the specified
+total budget. Mirai's similarity correction aggregates pairwise output cosine
+only for co-routed experts over each layer and redistributes a dropped expert's
+native gate weight to selected experts in proportion to similarities at least
+the threshold (default `0.9`). This differs from ESEA's all-expert measurement
+and step/layer rescale decision. The width is an exact count, not a fractional
+average; multiply the desired average by the number of step/layer cells and
+choose an integer within the feasible range.
+
+For example, write a private JSON manifest with one object per calibration
+request; all objects must share the same steps, scheduler, CFG scale and
+geometry. The prompts and seeds below are illustrative:
+
+```json
+[{"prompt":"a red kite over a field","negative_prompt":"blurred",
+  "seed":11,"steps":2,"cfg_scale":3.0,"frames":17,"height":480,
+  "width":832,"scheduler":"euler"}]
+```
+
+For a denoiser with exactly 48 routed layers and native top-8, the following
+probe uses two steps and an average of six experts (budget `2*48*6=576`):
+
+```bash
+python scripts/tools/calibrate_esea.py --config base.toml --manifest calibration.json --output schedule.json --budget 576 --tokens-per-call 1 --max-capture-bytes 67108864
+```
+
+The cumulative limit covers retained capture tensors, not model weights or
+temporary expert-output and similarity calculations. For `P` requests, `S`
+steps, `L` routed layers, `B` CFG branches, `R` rows per call, `E` experts,
+native width `K`, hidden width `D`, and `b` bytes per native output element,
+the captured tensors require approximately
+`P*S*L*B*R*(4*E + 12*K + b*K*D)` bytes. The example's 64 MiB cap covers
+`E<=256`, `K<=8`, `D<=8192`, `b<=4` for one two-branch request; larger runs
+must choose their own cap and available host/GPU memory. Outputs are retained
+in their native dtype, and individual records are widened for offline math.
+
+To probe a real GPU, use the configured remote environment with its exclusive
+GPU lease free. Keep `base.toml` unchanged for baseline; copy it to
+`candidate.toml` and set `esea_schedule_path = "schedule.json"` under
+`[inference]`. With the same loaded checkpoint and a prompt and seed excluded
+from calibration, run both commands with the same arguments:
+
+```bash
+python scripts/infer.py --config base.toml --prompt "a blue boat on a lake" --negative-prompt "blurred" --seed 29 --steps 2 --scheduler euler --cfg-scale 3 --frames 17 --height 480 --width 832 --out baseline.mp4 --timings-out baseline-timing.json
+python scripts/infer.py --config candidate.toml --prompt "a blue boat on a lake" --negative-prompt "blurred" --seed 29 --steps 2 --scheduler euler --cfg-scale 3 --frames 17 --height 480 --width 832 --out candidate.mp4 --timings-out candidate-timing.json
+```
+
+Repeat paired runs after warmup and compare `denoise_s` and `peak_vram_mb`,
+alongside the generated held-out outputs and their artifact fingerprints. This
+small probe is a correctness/resource starting point, not paired quality
+evidence or a performance claim. Promotion requires a separately recorded,
+representative held-out quality evaluation.
+
 ### `sparse_attention_mode`
 
 - **Type:** str

@@ -230,6 +230,18 @@ class LayerRouterPolicy:
                 )
         return self._fallback
 
+    def resolve_scheduled_top_k(
+        self, layer_index: int, step: int, widths: Sequence[Sequence[int]]
+    ) -> int:
+        """Resolve an inference schedule against this layer's native width."""
+        settings = self.resolve(layer_index)
+        if not 0 <= step < len(widths) or len(widths[step]) != self._num_layers:
+            raise ValueError("Scheduled router grid does not match the layer policy.")
+        width = widths[step][layer_index]
+        if type(width) is not int or not 1 <= width <= settings.top_k:
+            raise ValueError("Scheduled top_k exceeds the native layer policy.")
+        return width
+
 
 __all__ = [
     "LayerRouterBand",

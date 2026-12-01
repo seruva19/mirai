@@ -202,6 +202,9 @@ def run_native_denoise_loop(
     cfg_schedule: CfgSchedule | None = None,
     diffusion_cache: DiffusionPredictionCache | None = None,
     sparse_cache_coupling: Any = None,
+    esea_schedule: Any = None,
+    esea_provider: Any = None,
+    esea_calibration: Any = None,
     forward_fn: Any = None,
     conditioning: Any | None = None,
     encoded_context: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -254,6 +257,18 @@ def run_native_denoise_loop(
         width=int(width),
     )
     request.validate()
+
+    if esea_schedule is not None or esea_calibration is not None:
+        if (esea_schedule is not None and esea_calibration is not None
+                or request.task != TEXT_TO_VIDEO or cfg_mode_key != "sequential"
+                or diffusion_cache is not None or sparse_cache_coupling is not None
+                or (cfg_schedule is not None and cfg_schedule.enabled)
+                or getattr(pipeline, "_expert_feature_cache", None) is not None
+                or getattr(pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
+                or getattr(pipeline, "high_noise_model", None) is not None
+                or getattr(pipeline, "owns_native_conditioned_sampling", False)
+                or callable(getattr(pipeline, "sample_native_preview", None))):
+            raise ValueError("ESEA requires single-denoiser text-to-video sampling with sequential unscheduled CFG and caches off.")
 
     # Model-agnostic latent geometry: [C, T_lat, H_lat, W_lat]
     channels, t_lat, h_lat, w_lat = pipeline.preview_latent_geometry(
@@ -382,6 +397,26 @@ def run_native_denoise_loop(
             num_train_timesteps=1000,
         ),
     )
+    esea_binding = contextlib.nullcontext()
+    if esea_schedule is not None or esea_calibration is not None:
+        from mirai.core.inference.solvers.flow import EulerFlowSolver, FlowUniPCMultistepSolver
+
+        supported = {"euler": EulerFlowSolver, "unipc": FlowUniPCMultistepSolver}
+        if solver_name not in supported or type(solver) is not supported[solver_name]:
+            raise ValueError("ESEA requires the built-in Euler or UniPC sigma sampler.")
+        sampling = {
+            "sampler": str(solver_name),
+            "timesteps": tuple(float(value) for value in solver.timesteps.detach().cpu().tolist()),
+            "geometry": (int(frame_count), int(height), int(width)),
+            "cfg_mode": cfg_mode_key,
+            "cfg_scale": scale,
+        }
+        if esea_calibration is not None:
+            esea_calibration.begin_run(**sampling)
+        else:
+            if esea_provider is None or not esea_provider.esea_schedule:
+                raise ValueError("ESEA requires a supporting model provider.")
+            esea_binding = esea_provider.bind_esea_schedule(pipeline, esea_schedule, **sampling)
     if request.task == VIDEO_TO_VIDEO:
         source = torch.as_tensor(prepared.source_latent)
         if source.ndim == 5 and int(source.shape[0]) == 1:
@@ -437,8 +472,12 @@ def run_native_denoise_loop(
             return fwd(sample, timestep, text, **kwargs)
         return sparse_cache_coupling.predict(branch, lambda: fwd(sample, timestep, text, **kwargs))
 
-    with torch.no_grad(), autocast_ctx, binding:
+    with torch.no_grad(), autocast_ctx, binding, esea_binding as esea_state:
         for idx, t_val in enumerate(solver.timesteps):
+            if esea_state is not None:
+                esea_state.set_step(idx)
+            if esea_calibration is not None:
+                esea_calibration.set_step(idx)
             prepared.pin_condition(latents[0])
             timestep = t_val.unsqueeze(0).to(device)
             x_list = latents

@@ -103,6 +103,8 @@ configuration and compatibility rules are documented in
   [(BASA paper)](https://arxiv.org/abs/2610.08772)
 - **LoSA and RECAP attention caching** — Experimental, default-off retained-mass
   attention and prediction refinement for sequential LingBot inference.
+- **ESEA error-aware sparse expert allocation** — Experimental, default-off
+  calibration and timestep/layer schedules for LingBot inference.
   [(LoSA)](https://arxiv.org/abs/2608.12032)
   [(RECAP)](https://arxiv.org/abs/2610.26244)
 - **Native cache pipeline** — Raw-video preprocessing and indexed latent/text

@@ -138,6 +138,7 @@ class ModelFamilyProvider:
     expert_dropout_policy: bool = False
     router_temperature_policy: bool = False
     layer_router_policy: bool = False
+    esea_schedule: bool = False
     progressive_sparsification: bool = False
     chain_of_experts: bool = False
     dispersive_loss_policy: bool = False
@@ -309,6 +310,8 @@ class ModelFamilyProvider:
                 f"Model family '{self.model_type}' does not support "
                 "model.params.moe_layer_router_policy."
             ]
+        if getattr(cfg.inference, "esea_schedule_path", "") and not self.esea_schedule:
+            return [f"Model family '{self.model_type}' does not support inference.esea_schedule_path."]
         if (
             getattr(
                 cfg.model.params,
@@ -396,6 +399,14 @@ class ModelFamilyProvider:
     ) -> bool:
         _ = cfg
         return bool(self.layer_router_policy)
+
+    def build_esea_calibration_targets(self, pipeline: Any) -> dict[str, Any]:
+        _ = pipeline
+        return {}
+
+    def bind_esea_schedule(self, pipeline: Any, schedule: Any, **sampling: Any) -> Any:
+        _ = (pipeline, schedule, sampling)
+        raise ValueError(f"Model family '{self.model_type}' does not support ESEA schedules.")
 
     def supports_progressive_sparsification(
         self, cfg: "TrainingConfig | None" = None

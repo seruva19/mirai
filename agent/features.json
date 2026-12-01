@@ -1571,6 +1571,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "esea_sparse_expert_allocation",
+      "kind": "routing_topology",
+      "owner": "mirai/core/moe/routing/esea_schedule.py",
+      "check": "moe_routing",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "held_out_evidence",
+        "documentation"
+      ],
+      "symbols": [
+        "ESEASchedule"
+      ],
+      "config_keys": [
+        "inference.esea_schedule_path"
+      ],
+      "disabled_config": {
+        "inference.esea_schedule_path": ""
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/esea_schedule.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "ESEA error-aware sparse expert allocation",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.36930",
+      "promotion_evidence": ""
+    },
+    {
       "name": "esft_task_affinity_selection",
       "kind": "adapter",
       "owner": "mirai/core/moe/calibration/esft.py",

@@ -337,6 +337,7 @@ class StrategyConfig:
 @dataclass
 class InferenceConfig:
     task: str = "text_to_video"
+    esea_schedule_path: str = ""
     input_audio: str = ""
     denoising_strength: float = 1.0
     prompt_rewriter: str = "none"
@@ -958,6 +959,10 @@ class TrainingConfig:
                 f"got '{cfg_mode}'."
             )
         sparse_mode = str(inference_table.get("sparse_attention_mode", "dense")).strip().lower()
+        esea_schedule_path = inference_table.get("esea_schedule_path", "")
+        if not isinstance(esea_schedule_path, str):
+            raise ConfigError("inference.esea_schedule_path must be a path string.")
+        esea_schedule_path = esea_schedule_path.strip()
         sparse_layout = str(inference_table.get("sparse_attention_layout", "3d")).strip().lower()
         sparse_window = inference_table.get("sparse_attention_window", (0, 8, 8))
         sparse_window_1d = inference_table.get("sparse_attention_window_1d", 256)
@@ -3683,6 +3688,7 @@ class TrainingConfig:
             strategy=strategy,
             inference=InferenceConfig(
                 task=inference_task,
+                esea_schedule_path=esea_schedule_path,
                 input_audio=inference_input_audio,
                 denoising_strength=denoising_strength,
                 prompt_rewriter=prompt_rewriter,

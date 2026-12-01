@@ -835,6 +835,7 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
             expert_dropout_policy=True,
             router_temperature_policy=True,
             layer_router_policy=True,
+            esea_schedule=True,
             progressive_sparsification=True,
             chain_of_experts=True,
             dispersive_loss_policy=True,
@@ -1098,6 +1099,50 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
         if not targets:
             raise ValueError("LingBot DIET calibration found no native MoE hosts.")
         return targets
+
+    def build_esea_calibration_targets(self, pipeline: Any) -> dict[str, Any]:
+        from mirai.core.models.lingbot_video.esea import build_esea_target
+
+        if getattr(pipeline, "_mixture_of_depths_spec", None) is not None:
+            raise ValueError("ESEA does not support Mixture-of-Depths routing layouts.")
+        return {name: build_esea_target(target) for name, target in
+                self.build_diet_calibration_targets(pipeline).items()}
+
+    def bind_esea_schedule(self, pipeline: Any, schedule: Any, **sampling: Any) -> Any:
+        from mirai.core.moe.routing.esea_schedule import ESEABinding, fingerprint_model
+        from mirai.core.moe.routing.layer_policy import LayerRouterBand
+
+        line = schedule.validate().lineage
+        actual = (self.model_type, sampling["sampler"], tuple(sampling["timesteps"]),
+                  tuple(sampling["geometry"]), sampling["cfg_mode"], float(sampling["cfg_scale"]))
+        expected = (line.model_type, line.sampler, line.timesteps, line.geometry,
+                    line.cfg_mode, line.cfg_scale)
+        if actual != expected:
+            raise ValueError("ESEA artifact sampler, geometry, CFG or model family mismatch.")
+        if getattr(pipeline, "high_noise_model", None) is not None:
+            raise ValueError("ESEA requires a single denoiser.")
+        model = pipeline.get_training_model()
+        if model is None or fingerprint_model(model) != line.model_sha256:
+            raise ValueError("ESEA artifact does not match the loaded model tensors.")
+        targets = tuple(self.build_esea_calibration_targets(pipeline).values())
+        existing = pipeline._layer_router_policy
+        if existing is not None:
+            for index, target in enumerate(targets):
+                if existing.resolve(index).top_k != target.top_k:
+                    raise ValueError("ESEA conflicts with the configured layer router policy.")
+        if not targets:
+            raise ValueError("ESEA requires routed expert layers.")
+        first = targets[0]
+        policy = LayerRouterPolicy(
+            tuple(LayerRouterBand(i, i + 1, top_k=target.top_k)
+                  for i, target in enumerate(targets)),
+            num_layers=len(targets), num_experts=first.num_experts,
+            fallback_top_k=first.top_k, fallback_subset_fraction=1.0,
+            fallback_z_loss_weight=0.0,
+        )
+        if any(target.num_experts != first.num_experts for target in targets):
+            raise ValueError("ESEA currently requires the same expert count in every routed layer.")
+        return ESEABinding(targets, schedule, policy)
 
     def build_flexmoe_calibration_targets(
         self,

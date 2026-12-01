@@ -814,6 +814,20 @@ class InferenceSession:
         cfg_mode_key = str(
             cfg_mode if cfg_mode is not None else self.cfg.inference.cfg_mode
         ).strip().lower() or "sequential"
+        esea_path = str(getattr(self.cfg.inference, "esea_schedule_path", "") or "").strip()
+        if esea_path:
+            if (not self.use_native or not provider.esea_schedule or decode_latent_path
+                    or refine is not None or cfg_mode_key != "sequential" or cfg_schedule.enabled
+                    or diffusion_cache is not None or coupling_mode != "off"
+                    or self._expert_feature_cache is not None or self._forward_fn is not None
+                    or str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense"
+                    or int(getattr(self.cfg.inference, "moe_token_chunk_size", 0)) != 0
+                    or self._residency_strategy not in {"", "disabled"}):
+                raise ValueError("ESEA requires eager, resident native inference, dense attention, sequential CFG, and caches, chunking and refiner off.")
+            from mirai.core.moe.routing.esea_schedule import ESEASchedule
+
+            schedule_kwargs["esea_schedule"] = ESEASchedule.load(esea_path)
+            schedule_kwargs["esea_provider"] = provider
         if coupling_mode != "off" and not decode_latent_path and cfg_mode_key != "sequential":
             raise ValueError("Sparse-cache coupling requires sequential CFG.")
         if cfg_mode_key == "batched" and not provider.supports_batched_cfg_inference():
