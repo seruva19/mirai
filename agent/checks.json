@@ -321,6 +321,7 @@
         "python -m pytest tests/test_block_swap_release.py mirai/core/training/residency/contracts/block_swap.py mirai/core/training/residency/contracts/tape_sac.py mirai/core/training/residency/contracts/tape_sac_gpu.py mirai/core/training/residency/contracts/h2d_ring.py mirai/core/training/residency/contracts/device_residency.py mirai/core/training/residency/contracts/pinned_host_budget.py mirai/core/models/compressed_weights/packed/contracts/residency.py -q",
         "python -m pytest mirai/core/moe/contracts/relay_recompute.py mirai/core/moe/contracts/relay_recompute_gpu.py -q -s",
         "python -m pytest mirai/core/moe/contracts/temporal_expert_cache.py -q",
+        "python -m pytest mirai/core/training/residency/contracts/unified_paged_pool.py mirai/core/training/residency/contracts/unified_paged_pool_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/hetero_cpu_gpu_balance.py mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py -q"
       ],
       "invariants": [

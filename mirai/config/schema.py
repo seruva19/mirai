@@ -673,6 +673,7 @@ class MemoryConfig:
     microbatch_weight_cache_gib: float = 0.0
     expert_transfer_profile_path: str = ""
     device_residency_budget_gib: float = 0.0
+    unified_paged_vram_pool: bool = False
     quantize_experts_on_load: bool = False
     router_quantization: str = "disabled"
     router_quantization_calibration_path: str = ""
@@ -735,6 +736,12 @@ class MemoryConfig:
     block_swap_prefetch_depth: int = 1  # async prefetch ring depth (1-4)
     block_residency_priority: str = "index"  # index | routing_hot
     block_swap_transfer_strategy: str = "per_tensor"
+
+    def __post_init__(self) -> None:
+        if type(self.unified_paged_vram_pool) is not bool:
+            raise ConfigError("memory.unified_paged_vram_pool must be a boolean.")
+        if self.unified_paged_vram_pool:
+            raise ConfigError("memory.unified_paged_vram_pool requires an unavailable device page-table executor.")
 
 
 @dataclass
@@ -1576,6 +1583,7 @@ class TrainingConfig:
             "microbatch_weight_cache_gib",
             "expert_transfer_profile_path",
             "device_residency_budget_gib",
+            "unified_paged_vram_pool",
             "quantize_experts_on_load",
             "router_quantization",
             "router_quantization_calibration_path",
@@ -3583,6 +3591,7 @@ class TrainingConfig:
             device_residency_budget_gib=float(
                 memory_table.get("device_residency_budget_gib", 0.0)
             ),
+            unified_paged_vram_pool=memory_table.get("unified_paged_vram_pool", False),
             quantize_experts_on_load=bool(
                 memory_table.get("quantize_experts_on_load", False)
             ),

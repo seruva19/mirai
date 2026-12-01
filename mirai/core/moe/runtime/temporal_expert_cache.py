@@ -93,6 +93,40 @@ class TemporalRouteHistory:
         return result
 
 
+def rank_temporal_weight_requests(
+    predictions: dict[TemporalExpertLineage, tuple[tuple[int, int], ...]],
+    *,
+    projections: tuple[str, ...],
+    key_for: Callable[[TemporalExpertLineage, int, str], ExpertDeviceCacheKey],
+    known_lineage: dict[ExpertDeviceCacheKey, tuple[str, str, str, str]],
+    limit: int,
+) -> tuple[
+    list[tuple[ExpertDeviceCacheKey, tuple[int, TemporalExpertLineage, int, str]]],
+    dict[ExpertDeviceCacheKey, tuple[str, str, str, str]],
+]:
+    """Deduplicate and order temporal predictions by physical key and demand."""
+    if type(limit) is not int or limit < 1:
+        raise ValueError("Temporal prefetch bound must be positive.")
+    if not projections or any(not name for name in projections):
+        raise ValueError("Temporal prefetch needs explicit projection identities.")
+    candidates: dict[ExpertDeviceCacheKey, tuple[int, TemporalExpertLineage, int, str]] = {}
+    candidate_lineage: dict[ExpertDeviceCacheKey, tuple[str, str, str, str]] = {}
+    for lineage, experts in predictions.items():
+        for expert, score in experts:
+            for projection in projections:
+                key = key_for(lineage, expert, projection)
+                identity = (lineage.model, lineage.layer, lineage.weight_version, projection)
+                known = candidate_lineage.get(key, known_lineage.get(key, identity))
+                if key[1] != expert or key[2] != lineage.device or known != identity:
+                    raise ValueError("Temporal prefetch physical key has incompatible weight lineage.")
+                candidate_lineage[key] = identity
+                prior = candidates.get(key)
+                if prior is None or score > prior[0]:
+                    candidates[key] = (score, lineage, expert, projection)
+    selected = sorted(candidates.items(), key=lambda item: -item[1][0])[:limit]
+    return selected, candidate_lineage
+
+
 class TemporalWeightPrefetcher:
     """Schedule bounded, deduplicated H2D transfers through the shared cache."""
 
@@ -132,21 +166,10 @@ class TemporalWeightPrefetcher:
         self._weight_lineage = {
             key: value for key, value in self._weight_lineage.items() if self.cache.contains(key)
         }
-        candidates: dict[ExpertDeviceCacheKey, tuple[int, TemporalExpertLineage, int, str]] = {}
-        candidate_lineage: dict[ExpertDeviceCacheKey, tuple[str, str, str, str]] = {}
-        for lineage, experts in predictions.items():
-            for expert, score in experts:
-                for projection in projections:
-                    key = key_for(lineage, expert, projection)
-                    identity = (lineage.model, lineage.layer, lineage.weight_version, projection)
-                    known = candidate_lineage.get(key, self._weight_lineage.get(key, identity))
-                    if key[1] != expert or key[2] != lineage.device or known != identity:
-                        raise ValueError("Temporal prefetch physical key has incompatible weight lineage.")
-                    candidate_lineage[key] = identity
-                    prior = candidates.get(key)
-                    if prior is None or score > prior[0]:
-                        candidates[key] = (score, lineage, expert, projection)
-        selected = sorted(candidates.items(), key=lambda item: -item[1][0])[:self.max_prefetch]
+        selected, candidate_lineage = rank_temporal_weight_requests(
+            predictions, projections=projections, key_for=key_for,
+            known_lineage=self._weight_lineage, limit=self.max_prefetch,
+        )
         self.cache.set_temporal_demand({key: value[0] for key, value in selected})
         for key, _value in selected:
             if self.cache.contains(key):
@@ -385,4 +408,4 @@ class TemporalExpertRun:
             self._planner.release(self._route_reservation)
 
 
-__all__ = ["TemporalExpertLayer", "TemporalExpertLineage", "TemporalExpertRun", "TemporalRouteHistory", "TemporalWeightPrefetcher"]
+__all__ = ["TemporalExpertLayer", "TemporalExpertLineage", "TemporalExpertRun", "TemporalRouteHistory", "TemporalWeightPrefetcher", "rank_temporal_weight_requests"]

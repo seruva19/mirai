@@ -17,6 +17,7 @@ class _CapturedMlp:
     graph: torch.cuda.CUDAGraph
     weights: tuple[torch.Tensor, ...]
     done: torch.cuda.Event
+    failed: bool = False
 
     def load(self, rows, ends):
         count = rows.shape[0]
@@ -48,18 +49,36 @@ class PackedMlpGraphCache:
             entry = self._entries.get(key)
             if entry is None:
                 if len(self._entries) == self._capacity:
-                    _, evicted = self._entries.popitem(last=False)
+                    oldest = next(iter(self._entries))
+                    evicted = self._entries[oldest]
+                    if evicted.failed:
+                        raise RuntimeError("Packed graph completion could not be verified.")
                     evicted.done.synchronize()
-                    del evicted
+                    del self._entries[oldest]
                 entry = self._capture(rows, ends, weights, execute, bucket, current)
                 self._entries[key] = entry
             else:
+                if entry.failed:
+                    raise RuntimeError("Packed graph completion could not be verified.")
                 self._entries.move_to_end(key)
-            entry.load(rows, ends)
-            entry.graph.replay()
-            result = entry.output[:count].clone()
-            entry.done.record(current)
+            try:
+                entry.load(rows, ends)
+                entry.graph.replay()
+                result = entry.output[:count].clone()
+                entry.done.record(current)
+            except BaseException:
+                entry.failed = True
+                raise
             return result
+
+    def invalidate(self) -> None:
+        """Drain and discard captures before their weight storage is repurposed."""
+        with self._lock:
+            if any(entry.failed for entry in self._entries.values()):
+                raise RuntimeError("Packed graph completion could not be verified.")
+            for entry in self._entries.values():
+                entry.done.synchronize()
+            self._entries.clear()
 
     @staticmethod
     def _capture(rows, ends, weights, execute, bucket, current):

@@ -1,0 +1,261 @@
+"""CPU contracts for page admission, generations, leases, and lookup."""
+
+from __future__ import annotations
+
+from unittest import mock
+
+import pytest
+import torch
+
+from mirai.config.schema import ConfigError, MemoryConfig, TrainingConfig
+from mirai.core.models.compressed_weights.execution.expert_device_cache import ExpertDeviceCache
+from mirai.core.models.magi2_preview.packed_mlp_graph import PackedMlpGraphCache
+from mirai.core.moe.runtime.graph_compatible_offload import (
+    GraphPageSpec,
+    TemporalPagedReference,
+    require_paged_graph_executor,
+)
+from mirai.core.moe.runtime.temporal_expert_cache import TemporalExpertLineage
+from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
+from mirai.core.training.residency.unified_paged_pool import PageKind, UnifiedPagedPool
+
+
+class Fence:
+    def __init__(self, ready: bool = False) -> None:
+        self.ready = ready
+
+    def query(self) -> bool:
+        return self.ready
+
+
+def make_pool(pages=8, *, floor=0):
+    planner = DeviceResidencyPlanner(pages * 4)
+    pool = UnifiedPagedPool(planner=planner, owner="pages", capacity_bytes=pages * 4,
+                            page_bytes=4, weight_floor_pages=floor)
+    return pool, planner
+
+
+def weight(pool, key, values):
+    tensor = torch.tensor(values, dtype=torch.uint8)
+    handle, created = pool.request(key, tensor.numel(), kind=PageKind.WEIGHT)
+    assert created
+    pool.write_reference(handle, (tensor,))
+    return handle
+
+
+def test_backing_allocation_is_reserved_and_failure_rolls_back():
+    planner = DeviceResidencyPlanner(32)
+    with mock.patch("torch.empty", side_effect=MemoryError("allocation")):
+        with pytest.raises(MemoryError, match="allocation"):
+            UnifiedPagedPool(planner=planner, owner="pages", capacity_bytes=32, page_bytes=4)
+    assert planner.snapshot()["reserved_bytes"] == 0
+    pool = UnifiedPagedPool(planner=planner, owner="pages", capacity_bytes=32, page_bytes=4)
+    assert planner.snapshot()["reservations"] == {"pages": 32}
+    assert pool._storage.numel() == 32
+    with pytest.raises(ValueError, match="already in use"):
+        UnifiedPagedPool(planner=planner, owner="pages", capacity_bytes=4, page_bytes=4)
+    pool.close()
+    assert planner.snapshot()["reserved_bytes"] == 0
+
+
+def test_atomic_unique_planner_reservation():
+    planner = DeviceResidencyPlanner(8)
+    planner.reserve_new("owner", 4)
+    with pytest.raises(ValueError, match="already in use"):
+        planner.reserve_new("owner", 2)
+    assert planner.snapshot()["reservations"] == {"owner": 4}
+
+
+def test_duplicate_requests_and_stale_generations():
+    pool, _ = make_pool()
+    first, created = pool.request("key", 3, kind=PageKind.WEIGHT)
+    assert created
+    assert pool.request("key", 3, kind=PageKind.WEIGHT) == (first, False)
+    with pytest.raises(ValueError, match="incompatible"):
+        pool.request("key", 4, kind=PageKind.WEIGHT)
+    with pytest.raises(RuntimeError, match="not ready"):
+        pool.acquire(first)
+    pool.write_reference(first, (torch.tensor([1, 2, 3], dtype=torch.uint8),))
+    pool.invalidate(first)
+    second = weight(pool, "key", [4, 5, 6])
+    assert second.slot == first.slot and second.generation > first.generation
+    with pytest.raises(ValueError, match="stale"):
+        pool.acquire(first)
+    pool.close()
+
+
+def test_reference_copy_failure_invalidates_only_the_unpublished_generation():
+    pool, _ = make_pool(4)
+    resident = weight(pool, "resident", [9, 8, 7, 6])
+    pending, _ = pool.request("pending", 6, kind=PageKind.WEIGHT)
+    payload = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.uint8)
+    with mock.patch.object(torch.Tensor, "copy_", side_effect=RuntimeError("copy failed")):
+        with pytest.raises(RuntimeError, match="copy failed"):
+            pool.write_reference(pending, (payload,))
+    assert pool.current_handle("pending") is None
+    assert pool.current_handle("resident") == resident
+    with pytest.raises(ValueError, match="stale"):
+        pool.acquire(pending)
+    replacement = weight(pool, "replacement", [3, 2, 1])
+    assert replacement.slot == pending.slot and replacement.generation > pending.generation
+    pool.close()
+
+
+def test_readers_and_transfers_are_independently_protected_and_reaped():
+    pool, _ = make_pool(2)
+    first = weight(pool, "first", [1, 2, 3, 4])
+    second, _ = pool.request("second", 4, kind=PageKind.WEIGHT)
+    source = object()
+    pool.begin_transfer(second, source=source)
+    transfer = Fence()
+    pool.finish_transfer(second, transfer, source=source)
+    lease = pool.acquire(first)
+    reader = Fence()
+    lease.release(reader)
+    with pytest.raises(MemoryError, match="protected"):
+        pool.request("third", 4, kind=PageKind.WEIGHT)
+    transfer.ready = True
+    pool.reap()
+    assert pool.snapshot()["pending_transfers"] == 0
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.invalidate(first)
+    third, _ = pool.request("third", 4, kind=PageKind.WEIGHT, forecast=("first",))
+    assert third.pages == second.pages
+    reader.ready = True
+    pool.reap()
+    pool.invalidate(first)
+    pool.close()
+
+
+def test_reap_checks_all_reader_fences_and_keeps_failed_transfer_quarantined():
+    pool, _ = make_pool(3)
+    a = weight(pool, "a", [1])
+    b = weight(pool, "b", [2])
+    la, lb = pool.acquire(a), pool.acquire(b)
+    fa, fb = Fence(), Fence(True)
+    la.release(fa)
+    lb.release(fb)
+    pool.reap()
+    pool.invalidate(b)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.invalidate(a)
+    failed, _ = pool.request("failed", 4, kind=PageKind.WEIGHT)
+    pool.begin_transfer(failed, source=object())
+    pool.fail_transfer(failed)
+    pool.reap()
+    with pytest.raises(RuntimeError, match="failed transfer"):
+        pool.request("failed", 4, kind=PageKind.WEIGHT)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.close()
+    done = Fence(True)
+    pool.fence_failed_transfer(failed, done)
+    pool.reap()
+    assert pool.current_handle("failed") is None
+    fa.ready = True
+    pool.reap()
+    pool.close()
+
+
+def test_workspace_growth_evicts_farthest_forecast_and_failure_is_atomic():
+    pool, planner = make_pool(6, floor=1)
+    a = weight(pool, "a", [1])
+    b = weight(pool, "b", [2])
+    c = weight(pool, "c", [3])
+    workspace, _ = pool.request("workspace", 4, kind=PageKind.WORKSPACE)
+    workspace = pool.resize_workspace(workspace, 13, forecast=("a", "b", "a"))
+    assert pool.current_handle("c") is None
+    assert pool.current_handle("a") == a and pool.current_handle("b") == b
+    with pytest.raises(ValueError, match="stale"):
+        pool.acquire(c)
+    before = pool.snapshot()
+    with pytest.raises(MemoryError, match="floor"):
+        pool.resize_workspace(workspace, 24)
+    assert pool.snapshot() == before and pool.current_handle("workspace") == workspace
+    assert planner.snapshot()["reserved_bytes"] == 24
+    pool.close()
+
+
+def test_reference_gather_uses_noncontiguous_pages_and_zeroes_padding():
+    pool, _ = make_pool(9)
+    a = weight(pool, "a", [1, 2, 3, 4])
+    temporary = weight(pool, "temporary", [99, 99, 99, 99])
+    weight(pool, "b", [4, 3, 2, 1])
+    pool.invalidate(temporary)
+    c = weight(pool, "c", [5, 6, 7, 8, 9, 10])
+    assert c.pages == (1, 3)
+    assert pool._storage[c.pages[-1]].tolist() == [9, 10, 0, 0]
+    workspace, _ = pool.request("workspace", 18, kind=PageKind.WORKSPACE)
+    with pool.acquire(a) as la, pool.acquire(c) as lc, pool.acquire(workspace) as output:
+        pool.gather_reference((lc, la, lc), output)
+        result = [byte for page in pool.reference_views(output) for byte in page.tolist()]
+        assert result == [5, 6, 7, 8, 9, 10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0]
+        assert pool._storage[workspace.pages[-1]].tolist() == [0, 0, 0, 0]
+    pool.close()
+
+
+def test_invalidation_is_atomic_and_graph_cache_drain_fails_closed():
+    pool, _ = make_pool()
+    a, b = weight(pool, "a", [1]), weight(pool, "b", [2])
+    lease = pool.acquire(b)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.invalidate_many((a, b))
+    assert pool.current_handle("a") == a and pool.current_handle("b") == b
+    lease.release()
+    pool.invalidate_many((a, b))
+    pool.close()
+    cache = PackedMlpGraphCache(2)
+    first, second = mock.Mock(), mock.Mock()
+    first.failed = second.failed = False
+    second.done.synchronize.side_effect = RuntimeError("event failed")
+    cache._entries.update({"first": first, "second": second})
+    with pytest.raises(RuntimeError, match="event failed"):
+        cache.invalidate()
+    assert len(cache._entries) == 2
+    second.done.synchronize.side_effect = None
+    cache.invalidate()
+    assert not cache._entries
+    cache._entries["failed"] = first
+    first.failed = True
+    with pytest.raises(RuntimeError, match="completion could not be verified"):
+        cache.invalidate()
+    assert len(cache._entries) == 1
+
+
+def test_temporal_reference_reuses_t15_physical_keys_and_deduplicates():
+    pool, _ = make_pool()
+    prefetch = TemporalPagedReference(pool, max_prefetch=2)
+    prefetch.begin_clip("clip")
+    cond = TemporalExpertLineage("clip", "m", "l", "cond", "cpu", "v", "r")
+    uncond = TemporalExpertLineage("clip", "m", "l", "uncond", "cpu", "v", "r")
+    predictions = {cond: ((0, 2),), uncond: ((0, 4), (1, 1))}
+    calls = []
+
+    def key_for(lineage, expert, projection):
+        return ExpertDeviceCache.key(f"{lineage.layer}:{projection}", expert, lineage.device)
+
+    def source(lineage, expert, projection):
+        calls.append(expert)
+        return (torch.tensor([expert + 1], dtype=torch.uint8),)
+
+    assert prefetch.schedule(predictions, projections=("w",), key_for=key_for, source=source) == 2
+    assert calls == [0, 1]
+    assert prefetch.schedule(predictions, projections=("w",), key_for=key_for, source=source) == 0
+    assert calls == [0, 1]
+    prefetch.begin_clip("next")
+    assert pool.snapshot()["weight_bytes"] == 0
+    pool.close()
+
+
+def test_no_accelerator_executor_is_advertised():
+    pool, _ = make_pool()
+    with pytest.raises(RuntimeError, match="No graph-compatible paged device executor"):
+        require_paged_graph_executor(pool, GraphPageSpec(2, 2, 4))
+    pool.close()
+
+
+def test_paged_runtime_config_is_default_off_and_unavailable_fails_closed():
+    assert TrainingConfig.from_dict({}).memory.unified_paged_vram_pool is False
+    with pytest.raises(ConfigError, match="device page-table executor"):
+        TrainingConfig.from_dict({"memory": {"unified_paged_vram_pool": True}})
+    with pytest.raises(ConfigError, match="must be a boolean"):
+        MemoryConfig(unified_paged_vram_pool=1)

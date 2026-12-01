@@ -472,6 +472,10 @@ configuration and compatibility rules are documented in
   declared overcommit but does not
   measure or bound activations, dequantization transients, allocator overhead,
   or total CUDA peak memory.
+- **Bounded paged residency reference** — A fixed byte arena supports leased
+  weight and workspace pages, temporal request ordering, and CPU reference
+  lookup. Device page-table execution and automatic activation management are
+  unavailable; the arena accounts only its own reserved allocation.
 - **Hardware-tier planning** — Named hardware policies resolve conservative
   memory settings without changing feature defaults.
 - **Explicit disk streaming** — Packed experts may stream from disk only when

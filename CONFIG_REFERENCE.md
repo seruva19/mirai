@@ -3990,6 +3990,18 @@ workload. No native library is loaded when the path is empty.
 
 Optional shared VRAM-residency ceiling across the routed-expert device cache, always-resident transformer blocks, and the block-transfer window. Zero disables enforcement without changing placement. Positive values fail before training when independent reservations exceed the common byte budget.
 
+### `unified_paged_vram_pool`
+
+- **Type:** bool
+- **Default:** `False`
+- **Allowed / range:** `False`
+
+The paged residency API has a CPU lookup reference and reserves only its own
+explicitly allocated arena. No device page-table executor is available;
+setting this option to `True` fails validation. PyTorch activations, workspaces,
+and temporary buffers remain outside the arena unless explicitly allocated
+from it.
+
 ### `quantize_experts_on_load`
 
 - **Type:** bool

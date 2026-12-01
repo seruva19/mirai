@@ -1,0 +1,424 @@
+"""Bounded page ownership for weights and explicitly managed workspaces.
+
+Forecast-guided eviction and shared pages are motivated by SeqMoE, Rimuru, and
+WiSP: https://arxiv.org/abs/2609.12978, https://arxiv.org/abs/2610.40305,
+and https://arxiv.org/abs/2606.21868. This module does not intercept PyTorch's
+allocator; only the backing tensor and its leased pages are accounted here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Hashable, Protocol, Sequence
+from uuid import uuid4
+
+from .device_residency import DeviceResidencyPlanner
+
+
+class PageKind(str, Enum):
+    WEIGHT = "weight"
+    WORKSPACE = "workspace"
+
+
+class CompletionFence(Protocol):
+    """An event whose query is nonblocking and proves all prior uses completed."""
+
+    def query(self) -> bool: ...
+
+
+@dataclass(frozen=True)
+class PageHandle:
+    pool_id: str
+    slot: int
+    generation: int
+    key: Hashable
+    kind: PageKind
+    size_bytes: int
+    pages: tuple[int, ...]
+
+
+@dataclass
+class _Entry:
+    handle: PageHandle
+    state: str
+    readers: int = 0
+    fence: CompletionFence | None = None
+    source: Any = None
+
+
+class PageReadLease:
+    """A page pin; CUDA readers retain it until their completion event fires."""
+
+    def __init__(self, pool: UnifiedPagedPool, handle: PageHandle) -> None:
+        self._pool = pool
+        self.handle = handle
+        self._released = False
+
+    def release(self, fence: CompletionFence | None = None) -> None:
+        if self._released:
+            raise RuntimeError("Page read lease has already been released.")
+        self._pool._release_reader(self.handle, fence)
+        self._released = True
+
+    def __enter__(self) -> PageReadLease:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.release()
+
+
+class UnifiedPagedPool:
+    """One fixed allocation with deterministic pages and generation-checked handles.
+
+    Calls are serialized by the owner. Eviction never selects workspaces,
+    transfers, or graph readers, and preserves the weight admission floor.
+    A CUDA backend must order all transfers and consumers and supply fences;
+    this class does not itself publish a device page table.
+    """
+
+    def __init__(
+        self,
+        *,
+        planner: DeviceResidencyPlanner,
+        owner: str,
+        capacity_bytes: int,
+        page_bytes: int,
+        device: Any = "cpu",
+        weight_floor_pages: int = 0,
+    ) -> None:
+        if (type(capacity_bytes) is not int or type(page_bytes) is not int
+                or page_bytes <= 0 or capacity_bytes <= 0 or capacity_bytes % page_bytes):
+            raise ValueError("Pool capacity must be a positive multiple of page size.")
+        count = capacity_bytes // page_bytes
+        if type(weight_floor_pages) is not int or not 0 <= weight_floor_pages <= count:
+            raise ValueError("Weight admission floor must fit the pool.")
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("Pool reservation owner must be non-empty.")
+        owner = owner.strip()
+        import torch
+
+        target = torch.device(device)
+        if target.type not in {"cpu", "cuda"}:
+            raise ValueError("Paged pool supports CPU and CUDA storage only.")
+        planner.reserve_new(owner, capacity_bytes)
+        try:
+            storage = torch.empty((count, page_bytes), dtype=torch.uint8, device=target)
+        except BaseException:
+            planner.release(owner)
+            raise
+        self._planner, self._owner = planner, owner
+        self._storage = storage
+        self.device = target
+        self.page_bytes = page_bytes
+        self.capacity_bytes = capacity_bytes
+        self.weight_floor_pages = weight_floor_pages
+        self._id = uuid4().hex
+        self._free = set(range(count))
+        self._generations = [0] * count
+        self._entries: dict[Hashable, _Entry] = {}
+        self._read_fences: list[tuple[PageHandle, CompletionFence]] = []
+        self._closed = False
+
+    def _entry(self, handle: PageHandle) -> _Entry:
+        if self._closed or handle.pool_id != self._id:
+            raise ValueError("Page handle does not belong to an open pool.")
+        entry = self._entries.get(handle.key)
+        if entry is None or entry.handle != handle:
+            raise ValueError("Page handle is stale or invalid.")
+        return entry
+
+    def current_handle(self, key: Hashable) -> PageHandle | None:
+        if self._closed:
+            raise RuntimeError("Paged pool is closed.")
+        entry = self._entries.get(key)
+        return entry.handle if entry is not None else None
+
+    def _pages_needed(self, size_bytes: int) -> int:
+        if type(size_bytes) is not int or size_bytes <= 0:
+            raise ValueError("Page request size must be a positive integer.")
+        return (size_bytes + self.page_bytes - 1) // self.page_bytes
+
+    def _victims(
+        self, needed: int, forecast: Sequence[Hashable], *, exclude: Hashable,
+        incoming_weight_pages: int = 0,
+    ) -> list[_Entry]:
+        shortfall = needed - len(self._free)
+        if shortfall <= 0:
+            return []
+        first_use: dict[Hashable, int] = {}
+        for index, key in enumerate(forecast):
+            first_use.setdefault(key, index)
+        weights = sum(len(e.handle.pages) for e in self._entries.values() if e.handle.kind is PageKind.WEIGHT)
+        candidates = sorted(
+            (e for e in self._entries.values()
+             if e.handle.key != exclude and e.handle.kind is PageKind.WEIGHT
+             and e.state == "ready" and not e.readers),
+            key=lambda e: (first_use.get(e.handle.key, float("inf")), -e.handle.slot),
+            reverse=True,
+        )
+        victims: list[_Entry] = []
+        for entry in candidates:
+            pages = len(entry.handle.pages)
+            if weights - pages + incoming_weight_pages < self.weight_floor_pages:
+                continue
+            victims.append(entry)
+            weights -= pages
+            shortfall -= pages
+            if shortfall <= 0:
+                return victims
+        raise MemoryError("Paged pool cannot satisfy the request without evicting protected pages.")
+
+    def _remove(self, entry: _Entry) -> None:
+        del self._entries[entry.handle.key]
+        self._free.update(entry.handle.pages)
+
+    def request(
+        self, key: Hashable, size_bytes: int, *, kind: PageKind,
+        forecast: Sequence[Hashable] = (),
+    ) -> tuple[PageHandle, bool]:
+        """Reserve pages; duplicate requests return the existing generation."""
+        if self._closed:
+            raise RuntimeError("Paged pool is closed.")
+        hash(key)
+        if not isinstance(kind, PageKind):
+            raise TypeError("Page kind must be a PageKind.")
+        count = self._pages_needed(size_bytes)
+        existing = self._entries.get(key)
+        if existing is not None:
+            if existing.handle.size_bytes != size_bytes or existing.handle.kind is not kind:
+                raise ValueError("Duplicate page request has incompatible size or kind.")
+            if existing.state == "failed":
+                raise RuntimeError("A failed transfer still owns this page request.")
+            return existing.handle, False
+        if count > len(self._generations):
+            raise MemoryError("Page request exceeds the pool capacity.")
+        if kind is PageKind.WORKSPACE:
+            workspace_pages = sum(len(e.handle.pages) for e in self._entries.values()
+                                  if e.handle.kind is PageKind.WORKSPACE)
+            if workspace_pages + count > len(self._generations) - self.weight_floor_pages:
+                raise MemoryError("Workspace request violates the weight admission floor.")
+        victims = self._victims(
+            count, forecast, exclude=key,
+            incoming_weight_pages=count if kind is PageKind.WEIGHT else 0,
+        )
+        # All potentially failing checks precede changes to pages or generations.
+        victim_keys = {entry.handle.key for entry in victims}
+        available_slots = set(range(len(self._generations))) - {
+            e.handle.slot for e in self._entries.values() if e.handle.key not in victim_keys
+        }
+        slot = min(available_slots)
+        for entry in victims:
+            self._remove(entry)
+        pages = tuple(sorted(self._free)[:count])
+        self._free.difference_update(pages)
+        self._generations[slot] += 1
+        handle = PageHandle(self._id, slot, self._generations[slot], key, kind, size_bytes, pages)
+        self._entries[key] = _Entry(handle, "ready" if kind is PageKind.WORKSPACE else "reserved")
+        return handle, True
+
+    def resize_workspace(
+        self, handle: PageHandle, size_bytes: int, *, forecast: Sequence[Hashable] = (),
+    ) -> PageHandle:
+        entry = self._entry(handle)
+        if handle.kind is not PageKind.WORKSPACE or entry.state != "ready" or entry.readers:
+            raise RuntimeError("Only an unpinned ready workspace can be resized.")
+        count = self._pages_needed(size_bytes)
+        delta = count - len(handle.pages)
+        workspace_pages = sum(len(e.handle.pages) for e in self._entries.values()
+                              if e.handle.kind is PageKind.WORKSPACE)
+        if workspace_pages + delta > len(self._generations) - self.weight_floor_pages:
+            raise MemoryError("Workspace growth violates the weight admission floor.")
+        victims = self._victims(delta, forecast, exclude=handle.key) if delta > 0 else []
+        for victim in victims:
+            self._remove(victim)
+        pages = list(handle.pages[:count])
+        if delta < 0:
+            self._free.update(handle.pages[count:])
+        elif delta > 0:
+            extra = sorted(self._free)[:delta]
+            self._free.difference_update(extra)
+            pages.extend(extra)
+        self._generations[handle.slot] += 1
+        updated = PageHandle(self._id, handle.slot, self._generations[handle.slot], handle.key,
+                             handle.kind, size_bytes, tuple(pages))
+        entry.handle = updated
+        return updated
+
+    def begin_transfer(self, handle: PageHandle, *, source: Any) -> None:
+        entry = self._entry(handle)
+        if handle.kind is not PageKind.WEIGHT or entry.state != "reserved":
+            raise RuntimeError("Only a reserved weight can start a transfer.")
+        entry.state, entry.source = "transferring", source
+
+    def finish_transfer(self, handle: PageHandle, fence: CompletionFence, *, source: Any) -> None:
+        entry = self._entry(handle)
+        if entry.state != "transferring" or entry.fence is not None:
+            raise RuntimeError("Transfer is not awaiting a completion fence.")
+        if not callable(getattr(fence, "query", None)):
+            raise TypeError("Transfer completion requires a queryable fence.")
+        entry.fence, entry.source = fence, (entry.source, source)
+
+    def fail_transfer(self, handle: PageHandle, fence: CompletionFence | None = None) -> None:
+        entry = self._entry(handle)
+        if entry.state != "transferring":
+            raise RuntimeError("No transfer is in progress.")
+        if fence is not None and not callable(getattr(fence, "query", None)):
+            raise TypeError("Transfer completion requires a queryable fence.")
+        # Without a fence, a potentially submitted device operation is quarantined.
+        entry.state, entry.fence = "failed", fence if fence is not None else entry.fence
+
+    def fence_failed_transfer(self, handle: PageHandle, fence: CompletionFence) -> None:
+        entry = self._entry(handle)
+        if entry.state != "failed" or entry.fence is not None:
+            raise RuntimeError("Transfer does not need a failure fence.")
+        if not callable(getattr(fence, "query", None)):
+            raise TypeError("Transfer completion requires a queryable fence.")
+        entry.fence = fence
+
+    def reap(self) -> None:
+        """Reclaim only pages whose transfer or reader fence reports completion."""
+        for key, entry in tuple(self._entries.items()):
+            if entry.state in {"transferring", "failed"} and entry.fence is not None and entry.fence.query():
+                if entry.state == "failed":
+                    self._remove(entry)
+                else:
+                    entry.state, entry.fence, entry.source = "ready", None, None
+        index = 0
+        while index < len(self._read_fences):
+            handle, fence = self._read_fences[index]
+            if fence.query():
+                self._entry(handle).readers -= 1
+                self._read_fences.pop(index)
+            else:
+                index += 1
+
+    def acquire(self, handle: PageHandle) -> PageReadLease:
+        entry = self._entry(handle)
+        if entry.state != "ready":
+            raise RuntimeError("Page handle is not ready for readers.")
+        entry.readers += 1
+        return PageReadLease(self, handle)
+
+    def _release_reader(self, handle: PageHandle, fence: CompletionFence | None) -> None:
+        entry = self._entry(handle)
+        if entry.readers <= 0:
+            raise RuntimeError("Page handle has no reader lease.")
+        if fence is None:
+            if self.device.type != "cpu":
+                raise RuntimeError("CUDA page readers require a completion fence.")
+            entry.readers -= 1
+        else:
+            if not callable(getattr(fence, "query", None)):
+                raise TypeError("Page reader completion requires a queryable fence.")
+            self._read_fences.append((handle, fence))
+
+    def invalidate(self, handle: PageHandle) -> None:
+        self.invalidate_many((handle,))
+
+    def invalidate_many(self, handles: Sequence[PageHandle]) -> None:
+        entries = [self._entry(handle) for handle in handles]
+        if len({entry.handle.key for entry in entries}) != len(entries):
+            raise ValueError("Invalidation contains duplicate page handles.")
+        if any(entry.readers or entry.state in {"transferring", "failed"} for entry in entries):
+            raise RuntimeError("Cannot invalidate pages with outstanding use.")
+        for entry in entries:
+            self._remove(entry)
+
+    def write_reference(self, handle: PageHandle, chunks: Sequence[Any]) -> None:
+        """Copy CPU byte views to a reserved weight without an intermediate buffer."""
+        import torch
+
+        entry = self._entry(handle)
+        if self.device.type != "cpu" or handle.kind is not PageKind.WEIGHT or entry.state != "reserved":
+            raise RuntimeError("Reference writes require a reserved CPU weight.")
+        if any(not isinstance(c, torch.Tensor) or c.device.type != "cpu" or c.dtype != torch.uint8
+               or c.ndim != 1 or not c.is_contiguous() for c in chunks):
+            raise ValueError("Reference source chunks must be contiguous CPU byte tensors.")
+        if sum(c.numel() for c in chunks) != handle.size_bytes:
+            raise ValueError("Reference source length must match the requested size.")
+        self.begin_transfer(handle, source=chunks)
+        try:
+            page_index = offset = 0
+            for chunk in chunks:
+                position = 0
+                while position < chunk.numel():
+                    count = min(self.page_bytes - offset, chunk.numel() - position)
+                    self._storage[handle.pages[page_index], offset:offset + count].copy_(chunk[position:position + count])
+                    position += count
+                    offset += count
+                    if offset == self.page_bytes:
+                        page_index += 1
+                        offset = 0
+            if offset:
+                self._storage[handle.pages[page_index], offset:].zero_()
+        except BaseException:
+            self._remove(entry)
+            raise
+        entry.state, entry.source = "ready", None
+
+    def reference_views(self, lease: PageReadLease) -> tuple[Any, ...]:
+        if self.device.type != "cpu" or lease._pool is not self or lease._released:
+            raise RuntimeError("Reference lookup requires an active CPU lease.")
+        self._entry(lease.handle)
+        remaining = lease.handle.size_bytes
+        result = []
+        for page in lease.handle.pages:
+            count = min(remaining, self.page_bytes)
+            result.append(self._storage[page, :count])
+            remaining -= count
+        return tuple(result)
+
+    def gather_reference(
+        self, sources: Sequence[PageReadLease], destination: PageReadLease,
+    ) -> None:
+        """Gather ordered CPU byte pages into a leased, preallocated workspace."""
+        if destination.handle.kind is not PageKind.WORKSPACE:
+            raise ValueError("Reference gather destination must be a workspace.")
+        target = self.reference_views(destination)
+        source_views = tuple(self.reference_views(lease) for lease in sources)
+        if any(set(lease.handle.pages) & set(destination.handle.pages) for lease in sources):
+            raise ValueError("Reference gather source and destination pages overlap.")
+        if sum(lease.handle.size_bytes for lease in sources) > destination.handle.size_bytes:
+            raise MemoryError("Reference gather output exceeds its workspace.")
+        # Clear both the unused logical bytes and the physical tail of the last page.
+        for page in destination.handle.pages:
+            self._storage[page].zero_()
+        target_index = target_offset = 0
+        for views in source_views:
+            for view in views:
+                position = 0
+                while position < view.numel():
+                    count = min(target[target_index].numel() - target_offset, view.numel() - position)
+                    target[target_index][target_offset:target_offset + count].copy_(view[position:position + count])
+                    position += count
+                    target_offset += count
+                    if target_offset == target[target_index].numel():
+                        target_index += 1
+                        target_offset = 0
+
+    def snapshot(self) -> dict[str, int]:
+        return {
+            "capacity_bytes": self.capacity_bytes,
+            "allocated_bytes": (len(self._generations) - len(self._free)) * self.page_bytes,
+            "free_bytes": len(self._free) * self.page_bytes,
+            "weight_bytes": sum(len(e.handle.pages) * self.page_bytes for e in self._entries.values()
+                                if e.handle.kind is PageKind.WEIGHT),
+            "workspace_bytes": sum(len(e.handle.pages) * self.page_bytes for e in self._entries.values()
+                                   if e.handle.kind is PageKind.WORKSPACE),
+            "pending_transfers": sum(e.state in {"transferring", "failed"} for e in self._entries.values()),
+            "reader_leases": sum(e.readers for e in self._entries.values()),
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        if any(e.readers or e.state in {"transferring", "failed"} for e in self._entries.values()):
+            raise RuntimeError("Paged pool has outstanding transfer or reader leases.")
+        self._entries.clear()
+        self._storage = None
+        self._planner.release(self._owner)
+        self._closed = True
+
+
+__all__ = ["CompletionFence", "PageHandle", "PageKind", "PageReadLease", "UnifiedPagedPool"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from threading import RLock
 from typing import Mapping
 
 
@@ -22,6 +23,7 @@ class DeviceResidencyPlanner:
         self._capacity_bytes = capacity
         self._reservations: dict[str, int] = {}
         self._peak_reserved_bytes = 0
+        self._lock = RLock()
 
     @property
     def enabled(self) -> bool:
@@ -35,6 +37,20 @@ class DeviceResidencyPlanner:
         self.replace_many({str(owner): int(size_bytes)})
 
     def replace_many(self, reservations: Mapping[str, int]) -> None:
+        with self._lock:
+            self._replace_many(reservations)
+
+    def reserve_new(self, owner: str, size_bytes: int) -> None:
+        """Reserve a previously unused owner without a check-then-act race."""
+        name = str(owner).strip()
+        with self._lock:
+            if name in self._reservations:
+                raise ValueError(f"Device residency reservation '{name}' is already in use.")
+            if int(size_bytes) <= 0:
+                raise ValueError("A new device residency reservation must be positive.")
+            self._replace_many({name: int(size_bytes)})
+
+    def _replace_many(self, reservations: Mapping[str, int]) -> None:
         candidate = dict(self._reservations)
         for owner, raw_size in reservations.items():
             name = str(owner).strip()
@@ -63,22 +79,24 @@ class DeviceResidencyPlanner:
         self._peak_reserved_bytes = max(self._peak_reserved_bytes, total)
 
     def release(self, owner: str) -> None:
-        self._reservations.pop(str(owner), None)
+        with self._lock:
+            self._reservations.pop(str(owner), None)
 
     def snapshot(self) -> dict[str, object]:
-        reserved = sum(self._reservations.values())
-        return {
-            "enabled": self.enabled,
-            "capacity_bytes": self._capacity_bytes,
-            "reserved_bytes": reserved,
-            "available_bytes": (
-                max(0, self._capacity_bytes - reserved)
-                if self.enabled
-                else 0
-            ),
-            "peak_reserved_bytes": self._peak_reserved_bytes,
-            "reservations": dict(sorted(self._reservations.items())),
-        }
+        with self._lock:
+            reserved = sum(self._reservations.values())
+            return {
+                "enabled": self.enabled,
+                "capacity_bytes": self._capacity_bytes,
+                "reserved_bytes": reserved,
+                "available_bytes": (
+                    max(0, self._capacity_bytes - reserved)
+                    if self.enabled
+                    else 0
+                ),
+                "peak_reserved_bytes": self._peak_reserved_bytes,
+                "reservations": dict(sorted(self._reservations.items())),
+            }
 
 
 __all__ = ["DeviceResidencyPlanner", "DeviceResidencyReservation"]

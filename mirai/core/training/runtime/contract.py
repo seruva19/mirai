@@ -85,6 +85,11 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         if not condition:
             errors.append(message)
 
+    _check(
+        type(config.memory.unified_paged_vram_pool) is bool and not config.memory.unified_paged_vram_pool,
+        "memory.unified_paged_vram_pool requires an unavailable device page-table executor.",
+    )
+
     try:
         curriculum = CurriculumSchedule.from_config(config.training.curriculum)
     except (TypeError, ValueError) as exc:
