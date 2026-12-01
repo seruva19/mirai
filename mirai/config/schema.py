@@ -7,6 +7,8 @@ from difflib import get_close_matches
 import math
 from typing import Any
 
+from mirai.core.models.bsa_selector_names import SELECTORS
+
 
 class ConfigError(ValueError):
     """Raised for invalid config payloads."""
@@ -349,6 +351,8 @@ class InferenceConfig:
     diffusion_cache_max_reuse: int = 1
     sparse_attention_mode: str = "dense"
     sparse_attention_density: float = 0.5
+    sparse_attention_selector: str = "none"
+    sparse_attention_west_prior_path: str = ""
     sparse_attention_layout: str = "3d"
     sparse_attention_window: tuple[int, int, int] = (0, 8, 8)
     sparse_attention_window_1d: int = 256
@@ -810,6 +814,8 @@ class TrainingConfig:
                 "diffusion_cache_max_reuse",
                 "sparse_attention_mode",
                 "sparse_attention_density",
+                "sparse_attention_selector",
+                "sparse_attention_west_prior_path",
                 "sparse_attention_layout",
                 "sparse_attention_window",
                 "sparse_attention_window_1d",
@@ -1044,6 +1050,12 @@ class TrainingConfig:
             )
         sparse_mode = str(inference_table.get("sparse_attention_mode", "dense")).strip().lower()
         sparse_density = inference_table.get("sparse_attention_density", 0.5)
+        selector = inference_table.get("sparse_attention_selector", "none")
+        west_prior = inference_table.get("sparse_attention_west_prior_path", "")
+        if not isinstance(selector, str) or not isinstance(west_prior, str):
+            raise ConfigError("Sparse-attention selector and WEST prior path must be strings.")
+        selector, west_prior = selector.strip().lower(), west_prior.strip()
+        west_prior = _validate_no_control_path("inference.sparse_attention_west_prior_path", west_prior)
         esea_schedule_path = inference_table.get("esea_schedule_path", "")
         if not isinstance(esea_schedule_path, str):
             raise ConfigError("inference.esea_schedule_path must be a path string.")
@@ -1059,6 +1071,12 @@ class TrainingConfig:
             raise ConfigError("Invalid inference sparse-attention mode or layout.")
         if type(sparse_density) not in {int, float} or not 0 < sparse_density <= 1:
             raise ConfigError("inference.sparse_attention_density must be in (0, 1].")
+        if selector not in ("none", *SELECTORS):
+            raise ConfigError("Unknown inference sparse-attention selector.")
+        if selector != "none" and sparse_mode not in {"ab_sparse", "hva", "spade"}:
+            raise ConfigError("A block-sparse selector requires a block-sparse attention mode.")
+        if bool(west_prior) != (selector == "west"):
+            raise ConfigError("WEST requires exactly one offline prior path.")
         if sparse_mode in {"ab_sparse", "hva", "spade"} and sparse_layout != "3d":
             raise ConfigError("Block-sparse video attention requires the 3-D layout.")
         if allot_plan_path and (sparse_mode != "basa" or sparse_layout != "1d" or esea_schedule_path):
@@ -3877,6 +3895,8 @@ class TrainingConfig:
                 diffusion_cache_max_reuse=diffusion_max_reuse,
                 sparse_attention_mode=sparse_mode,
                 sparse_attention_density=float(sparse_density),
+                sparse_attention_selector=selector,
+                sparse_attention_west_prior_path=west_prior,
                 sparse_attention_layout=sparse_layout,
                 sparse_attention_window=tuple(sparse_window),
                 sparse_attention_window_1d=sparse_window_1d,

@@ -809,6 +809,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "bsa_selector_registry",
+      "kind": "inference",
+      "owner": "mirai/core/models/bsa_selectors.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "SelectorRun",
+        "WestPrior"
+      ],
+      "config_keys": [
+        "inference.sparse_attention_selector",
+        "inference.sparse_attention_west_prior_path"
+      ],
+      "disabled_config": {
+        "inference.sparse_attention_selector": "none",
+        "inference.sparse_attention_west_prior_path": ""
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/bsa_selectors.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/models/bsa_selectors.py",
+      "readme_claim": "Modular attention selector reference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.38978; https://arxiv.org/abs/2610.21129; https://arxiv.org/abs/2610.11302; https://arxiv.org/abs/2606.23019; https://arxiv.org/abs/2610.06801; https://arxiv.org/abs/2609.37001; https://arxiv.org/abs/2610.14672",
+      "promotion_evidence": ""
+    },
+    {
       "name": "cache_aware_expert_miss_coalescing",
       "kind": "residency",
       "owner": "mirai/core/models/compressed_weights/execution/experts.py",

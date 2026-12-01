@@ -15,18 +15,25 @@ import torch
 import torch.nn.functional as F
 
 from mirai.core.models.basa_attention import BasaLayout, BasaSample
+from mirai.core.models.bsa_selector_names import SELECTORS
 
 
 @dataclass(frozen=True)
 class BlockSparsePolicy:
     mode: str
     density: float = 0.5
+    selector: str = "none"
+    west_prior_path: str = ""
 
     def __post_init__(self) -> None:
         if self.mode not in {"ab_sparse", "hva", "spade"}:
             raise ValueError("Unknown block-sparse video attention mode.")
         if not math.isfinite(self.density) or not 0 < self.density <= 1:
             raise ValueError("Block-sparse video attention density must be in (0, 1].")
+        if self.selector not in ("none", *SELECTORS):
+            raise ValueError("Unknown block-sparse selector.")
+        if not isinstance(self.west_prior_path, str) or bool(self.west_prior_path) != (self.selector == "west"):
+            raise ValueError("WEST requires exactly one offline prior path.")
 
 
 @dataclass(frozen=True)

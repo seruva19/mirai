@@ -439,6 +439,9 @@ def run_native_denoise_loop(
             num_train_timesteps=1000,
         ),
     )
+    configure_block_timesteps = getattr(block_sparse_run, "configure_timesteps", None)
+    if configure_block_timesteps is not None:
+        configure_block_timesteps(solver.timesteps)
     esea_binding = contextlib.nullcontext()
     allot_binding = contextlib.nullcontext()
     if allot_plan is not None or allot_probe is not None:

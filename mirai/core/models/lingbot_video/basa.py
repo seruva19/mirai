@@ -261,9 +261,15 @@ class LingBotBlockSparseRun:
         self.seed = int(seed)
         self.clip = uuid.uuid4().hex
         self.state = HVAState(self.clip, max_entries=8192, max_tokens=2_000_000)
+        self.selector = None
+        self.west_adapter_guard = None
         self.generators = {}
         self.branch = None
         self.step = None
+
+    def configure_timesteps(self, timesteps):
+        if self.selector is not None:
+            self.selector.configure_schedule(tuple(float(value) for value in timesteps.detach().cpu().tolist()))
 
     def begin_branch(self, step, branch):
         if self.branch is not None or type(step) is not int or step < 0 or branch not in {"cond", "uncond"}:
@@ -284,6 +290,10 @@ class LingBotBlockSparseRun:
             raise ValueError("Block-sparse eager reference is limited to 1024 packed tokens.")
         request = BlockSparseRequest(query, key, layout, density=self.policy.density,
                                      step=self.step, branch=self.branch, layer=layer, clip=self.clip)
+        if self.selector is not None:
+            if self.west_adapter_guard is not None:
+                self.west_adapter_guard()
+            return self.selector.attention(request, value)
         if self.policy.mode == "ab_sparse":
             generator_key = (self.branch, layer, str(query.device))
             if generator_key not in self.generators:
@@ -305,6 +315,23 @@ def bind_lingbot_block_sparse_run(transformer, seed):
     if policy is None or getattr(transformer, "_mirai_block_sparse_run", None) is not None:
         raise ValueError("Block-sparse attention requires an unshared configured inference run.")
     run = LingBotBlockSparseRun(policy, seed)
+    if policy.selector != "none":
+        from mirai.core.models.bsa_selectors import (
+            SelectorRun, WestPrior, fingerprint_west_model, west_adapter_signature,
+        )
+
+        prior = None
+        if policy.selector == "west":
+            prior = WestPrior.load(policy.west_prior_path, model_sha256=fingerprint_west_model(transformer))
+            adapter_signature = west_adapter_signature(transformer)
+
+            def guard_west_adapters():
+                if west_adapter_signature(transformer) != adapter_signature:
+                    raise ValueError("WEST adapter settings changed after calibration binding.")
+
+            run.west_adapter_guard = guard_west_adapters
+        run.selector = SelectorRun(policy.selector, run.clip, prior=prior,
+                                   block_size=prior.block_size if prior is not None else 16)
     transformer._mirai_block_sparse_run = run
     try:
         for block in transformer.blocks:
@@ -316,6 +343,9 @@ def bind_lingbot_block_sparse_run(transformer, seed):
                 del block.attn._mirai_block_sparse_run
         del transformer._mirai_block_sparse_run
         run.state.clear()
+        if run.selector is not None:
+            run.selector.clear()
+        run.west_adapter_guard = None
         run.generators.clear()
 
 

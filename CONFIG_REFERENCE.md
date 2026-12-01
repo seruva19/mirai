@@ -1184,11 +1184,61 @@ sampled peak process RSS for each mode; it is not a model-quality evaluation.
 - **Default:** `0.5`
 - **Allowed / range:** `(0, 1]`
 
-Target fraction of visual blocks retained by `ab_sparse`, `hva`, or `spade`.
+Target fraction of visual blocks retained by `ab_sparse`, `hva`, or `spade` when
+no additional selector is enabled. For modular selectors this controls their
+retained-mass, block-budget, stripe, or calibrated-threshold policy.
 Integer block budgets round up, and global conditioning keys remain visible.
 HVA cluster merging can retain additional blocks beyond the selected budget.
 This setting has no effect for `dense` or `basa`. At `1.0` the reference keeps
 all sample-local visual and valid global keys.
+
+### `sparse_attention_selector`
+
+- **Type:** str
+- **Default:** `"none"`
+- **Allowed:** `"none"`, `"park"`, `"gsrs"`, `"icats"`, `"west"`, `"mc_sparse"`, `"psa"`, `"eg_sparse"`
+
+Selects an experimental eager reference on top of a block-sparse mode. `none`
+uses that mode's existing selector. Each non-`none` value replaces its selector
+and uses the shared block-sparse executor, with the same LingBot and 1024-token
+limits described above. Valid conditioning keys remain visible to visual queries;
+conditioning queries see all valid keys, and padding is excluded from key sets.
+
+PARK uses per-query normalization before averaging and query-metric key
+clustering. GSRS uses a decreasing retained-mass threshold and restricts later
+searches to the first step's candidate blocks. iCATS alternates interaction-metric
+clustering, uses the flow solver's sigma schedule for an SNR-dependent threshold,
+and merges small query tails by mask union. MC-Sparse uses PDDP query groups,
+exact token-level selection, and a dense-minus-sparse residual refreshed every
+four steps. PSA uses fixed periodic temporal and spatial stripe parameters derived
+from the grid and density. EG-Sparse splits heads by median entropy, uses a
+value-aware shared pool for concentrated heads and per-row selection for diffuse
+heads. These references use eager PyTorch, not optimized paper kernels; the GSRS
+search occurs at every step and PSA does not include automatic parameter search.
+
+The selector tensor state is bounded to 64 MiB and 8192 branch/layer entries per clip,
+and cleared on completion or error. These methods change attention and require
+held-out paired dense-reference video quality and full-generation latency, peak
+VRAM, host RAM, and state-size evaluation before practical use. No selector
+overhead or quality claim follows from the reference implementation.
+
+### `sparse_attention_west_prior_path`
+
+- **Type:** str
+- **Default:** `""`
+
+WEST requires a versioned offline threshold-map artifact and does no online
+search. Create it with `build_west_prior` in `mirai.core.models.bsa_selectors`
+from post-projection, post-position-encoding `BlockSparseRequest` observations
+covering every timestep and intended transformer layer for a disjoint calibration set; supply
+the loaded transformer's `fingerprint_west_model` SHA-256 and the calibration split's
+SHA-256 and the exact `sigmas` tuple, then call `WestPrior.save(path)`. The caller must collect these model
+activations; a model-driving calibration CLI is not provided. The artifact binds
+model tensors, adapter scaling, calibration split, grid, head count, layer, timestep schedule and block size, carries
+an integrity checksum, and is limited to 16 MiB. The producer accepts at most 256
+observations. Runtime rejects mismatches and
+rows with no block below the configured density. The path must be empty unless
+`sparse_attention_selector="west"`. Dynamic adapter gates are unsupported.
 
 ### `sparse_attention_layout`
 

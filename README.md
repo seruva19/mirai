@@ -104,8 +104,10 @@ configuration and compatibility rules are documented in
 - **Shifted-window attention** — Experimental, default-off local attention for
   supported native denoisers, with sample-local conditioning visibility.
   [(BASA paper)](https://arxiv.org/abs/2610.08772)
-- **Block-sparse video attention reference** — Experimental, default-off AB,
-  HVA, and SPADE-style eager selectors for bounded LingBot inference.
+- **Block-sparse video attention reference** — Experimental, default-off eager
+  AB, HVA and SPADE selectors for bounded LingBot inference.
+- **Modular attention selector reference** — Optional PARK, GSRS, iCATS, WEST,
+  MC-Sparse, PSA and EG-Sparse selectors for the same bounded execution path.
   [(AB)](https://arxiv.org/abs/2610.39663),
   [(HVA)](https://arxiv.org/abs/2607.03012),
   [(SPADE)](https://arxiv.org/abs/2608.03335)

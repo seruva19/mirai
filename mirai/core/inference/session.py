@@ -420,7 +420,9 @@ class InferenceSession:
                 from mirai.core.models.block_sparse_video_attention import BlockSparsePolicy
 
                 policy = BlockSparsePolicy(cfg.inference.sparse_attention_mode,
-                                           cfg.inference.sparse_attention_density)
+                                           cfg.inference.sparse_attention_density,
+                                           cfg.inference.sparse_attention_selector,
+                                           cfg.inference.sparse_attention_west_prior_path)
             trainer.pipeline.configure_sparse_attention(policy)
 
         if getattr(cfg.inference, "sparse_cache_coupling", "off") != "off":
