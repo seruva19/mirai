@@ -511,6 +511,22 @@ Token capacity per expert (active model provider).
 
 Selects the native token-choice router or config-driven Expert-Choice routing. The default preserves released checkpoint routing. Expert-Choice uses the pretrained router projection but changes dispatch to a capacity-bounded expert→token assignment.
 
+### `cache_aware_routing_mode`
+
+- **Type:** str
+- **Default:** `"off"`
+- **Allowed / range:** `off`, `maskcoft`
+
+Experimental LingBot-Video MaskCoFT adaptation ([paper](https://arxiv.org/abs/2609.34077)). During training one sampled working-set mask is shared by the routed tokens in a forward, with a straight-through gradient to its learned logits. Evaluation uses the learned soft prior for expert selection and retains the native selected gate weights. This adaptation ranks the native gate scores without the provider's group restriction or correction bias. It does not read or modify the device cache, and does not implement joint cache retention or reuse-distance routing. Training requires `moe_balance_mode="off"`, `moe_routing_mode="token_choice"`, an `attn_router_routed_experts` LoRA preset with `adapter.train_router=true`, `training.gradient_checkpointing="off"` and `training.compile=false`. It rejects conflicting selectors, dataset affinity, expert subsets, lightweight experts and dynamic top-k. Native adapter checkpoints retain the mask; portable LoRA-only formats do not carry it. Validate held-out video quality and transfer traffic before use.
+
+### `cache_aware_working_set`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `0` with routing off; otherwise between each router's top-k and its expert count
+
+Number of distinct logical experts sampled for each MaskCoFT training forward. Aliased logical experts still occupy separate positions in this mask.
+
 ### `moe_chain_of_experts`
 
 - **Type:** bool

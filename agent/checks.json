@@ -277,8 +277,9 @@
     },
     {
       "name": "moe_adaptation",
-      "paths": ["mirai/core/training/policies/"],
+      "paths": ["mirai/core/training/policies/", "mirai/core/moe/adaptation/cache_aware_router.py", "mirai/core/moe/contracts/cache_aware_router.py"],
       "commands": [
+        "python -m pytest mirai/core/moe/contracts/cache_aware_router.py -q",
         "python -m pytest mirai/core/training/policies/contracts/specialization.py mirai/core/training/policies/contracts/dispersive_loss.py mirai/core/training/policies/contracts/simbal.py mirai/core/moe/contracts/selective_sinkhorn.py mirai/core/moe/contracts/prototypical_routing.py mirai/core/moe/contracts/sharp_moe.py mirai/core/moe/contracts/mixture_of_depths.py mirai/core/training/policies/contracts/diversity.py mirai/core/training/policies/contracts/expert_dropout.py mirai/core/training/policies/contracts/router_temperature.py mirai/core/training/policies/contracts/distillation.py mirai/core/training/policies/contracts/stage_schedule.py mirai/core/training/policies/contracts/domain_specialization.py mirai/core/training/policies/contracts/moe_token_chunking.py mirai/core/training/policies/contracts/representation_preservation.py -q"
       ],
       "invariants": [

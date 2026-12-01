@@ -957,6 +957,29 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
     def expert_device_cache_snapshot(self) -> Mapping[str, Any]:
         return self._expert_device_cache.snapshot()
 
+    def expert_cache_availability(self, device: Any) -> Any:
+        """Capture ready physical projections for the current logical layout."""
+        from mirai.core.moe.adaptation.cache_aware_router import (
+            ExpertCacheLayout,
+            capture_cache_availability,
+        )
+
+        if not self._expert_device_cache_namespace:
+            raise ValueError("Cache-aware routing requires a bound expert cache namespace.")
+        if self._expert_deletion_plan is not None:
+            mapping = tuple(
+                value if value >= 0 else None
+                for value in self._expert_deletion_plan.logical_to_physical
+            )
+        else:
+            mapping = self.logical_to_physical_map() or tuple(range(self.num_experts))
+        layout = ExpertCacheLayout(
+            self._expert_device_cache_namespace,
+            tuple(self.expert_mlp_spec.tensor_names),
+            mapping,
+        )
+        return capture_cache_availability(self._expert_device_cache, layout, device)
+
     def prefers_for_loop(self) -> bool:
         return self.flexmoe_channel_mask_active or self._quant_format in BLOCKWISE_FP8_FORMATS or self.expert_weight_access in {
             "active_dequant",

@@ -303,6 +303,11 @@ configuration and compatibility rules are documented in
 
 ### MoE
 
+- **Masked co-adaptive routing** — An experimental, default-off LingBot-Video
+  training mode learns a shared expert working-set mask and uses its soft prior
+  for inference selection. Native adapter checkpoints retain the mask. Its
+  held-out video quality and transfer traffic need evaluation.
+
 - **Experimental sparse backward** — Opt-in expert LoRA parameter-gradient
   compaction and velocity-loss position selection preserve the full forward;
   the reference path and its limitations are described in the configuration

@@ -846,6 +846,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "cache_aware_coadaptive_routing",
+      "kind": "routing_topology",
+      "owner": "mirai/core/moe/adaptation/cache_aware_router.py",
+      "check": "moe_adaptation",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "held_out_evidence",
+        "documentation"
+      ],
+      "symbols": [
+        "MaskCoFT"
+      ],
+      "config_keys": [
+        "model.params.cache_aware_routing_mode",
+        "model.params.cache_aware_working_set"
+      ],
+      "disabled_config": {
+        "model.params.cache_aware_routing_mode": "off"
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/cache_aware_router.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Masked co-adaptive routing",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.34077; https://arxiv.org/abs/2609.04895; https://arxiv.org/abs/2611.20119",
+      "promotion_evidence": ""
+    },
+    {
       "name": "cache_aware_expert_miss_coalescing",
       "kind": "residency",
       "owner": "mirai/core/models/compressed_weights/execution/experts.py",

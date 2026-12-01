@@ -146,6 +146,22 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         )
 
     routing_mode = str(config.model.params.moe_routing_mode).strip().lower()
+    if str(config.model.params.cache_aware_routing_mode).strip().lower() == "maskcoft":
+        _check(normalize_checkpointing_mode(config.training.gradient_checkpointing) == "off",
+               "MaskCoFT search requires training.gradient_checkpointing='off'.")
+        _check(not bool(config.training.compile), "MaskCoFT search requires training.compile=false.")
+        _check(str(config.adapter.type).strip().lower() == "lora"
+               and str(config.adapter.target_preset).strip() == "attn_router_routed_experts"
+               and config.adapter.train_router is True,
+               "MaskCoFT requires trainable router and routed-expert LoRA adapters.")
+        _check(str(config.dataset.moe_routing.specialization_mode).strip().lower() == "emergent",
+               "MaskCoFT cannot compose with dataset routing affinity.")
+        for policy in ("diversity_routing", "selective_sinkhorn", "prototypical_routing",
+                       "router_temperature", "expert_dropout", "simbal"):
+            _check(not bool(config.training.policy_options.get(policy, {}).get("enabled", False)),
+                   f"MaskCoFT cannot compose with training policy '{policy}'.")
+        _check(str(config.optimizer.type).strip().lower() not in _PAIRED_LORA_OPTIMIZER_TYPES,
+               "MaskCoFT requires an optimizer that updates the learned mask parameter.")
     if routing_mode == "expert_choice":
         _check(
             int(config.model.params.moe_dynamic_topk_min) == 0

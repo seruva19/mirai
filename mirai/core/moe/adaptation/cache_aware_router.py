@@ -1,0 +1,427 @@
+"""Cache-aware routing primitives and their explicit state boundaries.
+
+MaskCoFT's sampled straight-through mask and evaluation prior follow
+https://arxiv.org/abs/2609.34077. The temporal coverage objective follows
+https://arxiv.org/abs/2609.04895. The cache-resident, reuse-weighted logit
+bonus follows https://arxiv.org/abs/2611.20119; route pruning and the paper's
+learned cache replacement policy are not implied by this selection primitive.
+
+These primitives do not acquire, evict, or load cache entries. A provider must
+capture availability before routing, execute the chosen experts, and make any
+cache-policy decision only after execution, using the same cache generation.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Mapping, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+PhysicalKey = tuple[str, int, str]
+
+
+@dataclass(frozen=True)
+class ExpertCacheLayout:
+    """Map each logical router expert to its physical projections."""
+
+    namespace: str
+    projections: tuple[str, ...]
+    logical_to_physical: tuple[int | None, ...]
+
+    def __post_init__(self) -> None:
+        if not self.namespace or not self.projections or not self.logical_to_physical:
+            raise ValueError("An expert cache layout requires a namespace, projections and experts.")
+        if (len(set(self.projections)) != len(self.projections)
+                or any(not isinstance(p, str) or not p for p in self.projections)):
+            raise ValueError("Projection names must be nonempty and unique.")
+        if any(value is not None and (type(value) is not int or value < 0)
+               for value in self.logical_to_physical):
+            raise ValueError("Logical experts must map to nonnegative physical ids or None.")
+
+    def keys(self, physical: int, device: str) -> tuple[PhysicalKey, ...]:
+        return tuple((f"{self.namespace}:{projection}", physical, device)
+                     for projection in self.projections)
+
+
+@dataclass(frozen=True)
+class CacheAvailability:
+    generation: int
+    ready_keys: frozenset[PhysicalKey]
+    device: str
+    layout: ExpertCacheLayout
+
+    def logical_residency(self) -> tuple[bool, ...]:
+        return tuple(
+            physical is not None and all(
+                key in self.ready_keys for key in self.layout.keys(physical, self.device)
+            )
+            for physical in self.layout.logical_to_physical
+        )
+
+
+def capture_cache_availability(cache: Any, layout: ExpertCacheLayout, device: Any) -> CacheAvailability:
+    """Capture ready entries without updating recency or waiting for transfers."""
+    generation, ready = cache.availability_snapshot()
+    if type(generation) is not int or generation < 0 or not isinstance(ready, frozenset):
+        raise ValueError("Invalid expert cache availability snapshot.")
+    return CacheAvailability(generation, ready, str(device), layout)
+
+
+def require_same_generation(before: CacheAvailability, after: CacheAvailability) -> None:
+    if (before.generation != after.generation or before.device != after.device
+            or before.layout != after.layout):
+        raise ValueError("Expert cache generation or layout changed across the route.")
+
+
+@dataclass(frozen=True)
+class CacheAwareRoutes:
+    indices: torch.Tensor
+    weights: torch.Tensor
+
+    @property
+    def top_indices(self) -> torch.Tensor:
+        return self.indices
+
+    @property
+    def top_weights(self) -> torch.Tensor:
+        return self.weights
+
+
+def _stable_topk(scores: torch.Tensor, k: int) -> torch.Tensor:
+    return torch.argsort(scores, dim=-1, descending=True, stable=True)[..., :k]
+
+
+def _gather_weights(scores: torch.Tensor, indices: torch.Tensor, *,
+                    normalize: bool, route_scale: float) -> torch.Tensor:
+    result = scores.gather(-1, indices)
+    if normalize:
+        result = result / result.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+    return result * route_scale
+
+
+class MaskCoFT(nn.Module):
+    """One learned concentration mask shared by the tokens in a batch."""
+
+    def __init__(self, num_experts: int, working_set: int, *, device: Any = None) -> None:
+        super().__init__()
+        if type(num_experts) is not int or type(working_set) is not int or not 1 <= working_set <= num_experts:
+            raise ValueError("working_set must be in [1, num_experts].")
+        self.num_experts = num_experts
+        self.working_set = working_set
+        self.mask_logits = nn.Parameter(torch.zeros(num_experts, device=device, dtype=torch.float32))
+        self.register_buffer("fixed_mask", torch.zeros(num_experts, device=device, dtype=torch.bool))
+        self.register_buffer("mask_is_fixed", torch.tensor(False, device=device))
+        self.observed_training = False
+
+    def fix_mask(self, indices: Sequence[int]) -> None:
+        ids = tuple(indices)
+        if (len(ids) != self.working_set or len(set(ids)) != len(ids)
+                or any(type(i) is not int or not 0 <= i < self.num_experts for i in ids)):
+            raise ValueError("A fixed mask requires working_set distinct expert ids.")
+        with torch.no_grad():
+            self.fixed_mask.zero_()
+            self.fixed_mask[list(ids)] = True
+            self.mask_is_fixed.fill_(True)
+        self.mask_logits.requires_grad_(False)
+
+    def select(self, probabilities: torch.Tensor, *, top_k: int, training: bool,
+               normalize: bool, route_scale: float = 1.0,
+               generator: torch.Generator | None = None) -> CacheAwareRoutes:
+        if probabilities.ndim != 2 or probabilities.shape[-1] != self.num_experts:
+            raise ValueError("MaskCoFT requires [tokens, experts] probabilities.")
+        if type(top_k) is not int or not 1 <= top_k <= self.working_set:
+            raise ValueError("top_k must fit in the concentration set.")
+        if training and normalize and top_k == 1 and not bool(self.mask_is_fixed):
+            raise ValueError("Normalized top-1 cancels the MaskCoFT search gradient.")
+        if not math.isfinite(float(route_scale)):
+            raise ValueError("route_scale must be finite.")
+        prior = self.mask_logits.float().softmax(dim=-1)
+        if training:
+            if bool(self.mask_is_fixed):
+                hard = self.fixed_mask.to(dtype=probabilities.dtype)
+                mask = hard
+            else:
+                ids = torch.multinomial(prior, self.working_set, replacement=False, generator=generator)
+                hard = torch.zeros_like(prior).scatter_(0, ids, 1.0)
+                mask = hard + (prior - prior.detach())
+            choice = probabilities.float().masked_fill(~hard.bool(), -torch.inf)
+            indices = _stable_topk(choice, top_k)
+            weights = _gather_weights(probabilities.float() * mask, indices,
+                                      normalize=normalize, route_scale=float(route_scale))
+        else:
+            indices = _stable_topk(probabilities.float() * prior, top_k)
+            weights = _gather_weights(probabilities.float(), indices,
+                                      normalize=normalize, route_scale=float(route_scale))
+        return CacheAwareRoutes(indices, weights.to(probabilities.dtype))
+
+
+class TemporalCacheRouter(nn.Module):
+    """Auxiliary router for teacher-forced same-sequence coverage."""
+
+    def __init__(self, native_weight: torch.Tensor) -> None:
+        super().__init__()
+        if native_weight.ndim != 2 or not native_weight.is_floating_point():
+            raise ValueError("Native router weight must be floating [experts, hidden].")
+        self.weight = nn.Parameter(native_weight.detach().float().clone())
+
+    def coverage_loss(self, tokens: torch.Tensor, native_logits: torch.Tensor, *,
+                      valid: torch.Tensor, capacity: int, temperature: float,
+                      weight: float = 1.0) -> torch.Tensor:
+        """Mean soft top-B miss mass over valid same-sample successor pairs."""
+        if tokens.ndim != 3 or native_logits.ndim != 3 or valid.ndim != 2:
+            raise ValueError("Coverage requires [batch, time, hidden/experts] and [batch, time] validity.")
+        if (tokens.shape[:2] != native_logits.shape[:2] or tokens.shape[:2] != valid.shape
+                or tokens.shape[-1] != self.weight.shape[-1]
+                or native_logits.shape[-1] != self.weight.shape[0] or valid.dtype != torch.bool):
+            raise ValueError("Coverage token, router and validity shapes must match.")
+        if (type(capacity) is not int or not 1 <= capacity <= self.weight.shape[0]
+                or not math.isfinite(float(temperature)) or temperature <= 0
+                or not math.isfinite(float(weight)) or weight < 0):
+            raise ValueError("Coverage capacity, temperature or weight is invalid.")
+        zero = native_logits.float().sum() * 0.0 + self.weight.sum() * 0.0
+        if weight == 0 or tokens.shape[1] < 2:
+            return zero
+        mask = valid[:, :-1] & valid[:, 1:]
+        if not bool(mask.any()):
+            return zero
+        native = native_logits.float().softmax(dim=-1)
+        temporal = F.linear(tokens.float(), self.weight).softmax(dim=-1)
+        priority = native[:, :-1] + temporal[:, :-1]
+        threshold = torch.sort(priority, dim=-1, descending=True, stable=True).values[..., capacity - 1:capacity]
+        membership = torch.sigmoid((priority - threshold) / float(temperature))
+        loss = (native[:, 1:] * (1.0 - membership)).sum(dim=-1)
+        return loss[mask].mean() * float(weight)
+
+
+def cecar_logit_selection(logits: torch.Tensor, gate_scores: torch.Tensor,
+                          native_indices: torch.Tensor, native_weights: torch.Tensor, *,
+                          availability: CacheAvailability, expected_generation: int,
+                          eviction_scores: torch.Tensor, margin_index: int,
+                          strength: float, normalize: bool,
+                          route_scale: float = 1.0) -> CacheAwareRoutes:
+    """Select with CECAR's resident bonus and preserve native gating scores.
+
+    ``eviction_scores`` must come from a separately trained reuse predictor.
+    The operation retains all selected slots; CECAR's optional pruning is not
+    performed here. A zero strength or empty snapshot returns native routes.
+    """
+    if logits.ndim != 2 or gate_scores.shape != logits.shape:
+        raise ValueError("CECAR requires matching [tokens, experts] logits and gates.")
+    if (native_indices.ndim != 2 or native_weights.shape != native_indices.shape
+            or native_indices.shape[0] != logits.shape[0]):
+        raise ValueError("CECAR requires matching native token-major routes.")
+    experts = logits.shape[-1]
+    mapping = availability.layout.logical_to_physical
+    physical_count = max((i for i in mapping if i is not None), default=-1) + 1
+    if (len(mapping) != experts or eviction_scores.shape != (physical_count,)
+            or eviction_scores.device != logits.device):
+        raise ValueError("CECAR score and cache layouts must match the router.")
+    if (availability.generation != expected_generation or type(expected_generation) is not int
+            or type(margin_index) is not int or not 1 <= margin_index <= experts
+            or not math.isfinite(float(strength)) or strength < 0
+            or not math.isfinite(float(route_scale))):
+        raise ValueError("CECAR generation, margin or strength is invalid.")
+    if not bool(torch.isfinite(eviction_scores).all()) or bool((eviction_scores < 0).any()):
+        raise ValueError("Predicted eviction scores must be finite and nonnegative.")
+    resident = torch.tensor(availability.logical_residency(), device=logits.device, dtype=torch.bool)
+    if strength == 0 or not bool(resident.any()):
+        return CacheAwareRoutes(native_indices, native_weights)
+    physical_ids = torch.tensor([i if i is not None else 0 for i in mapping],
+                                device=logits.device, dtype=torch.long)
+    predicted = eviction_scores.detach().float().index_select(0, physical_ids)
+    max_score = predicted[resident].max()
+    relative = torch.where(max_score > 0, predicted / max_score.clamp_min(1e-20),
+                           torch.zeros_like(predicted))
+    bonus = (1.0 - relative).clamp(min=0.0, max=1.0) * resident
+    ordered = torch.sort(logits.float(), dim=-1, descending=True, stable=True).values
+    margin = ordered[:, :1] - ordered[:, margin_index - 1:margin_index]
+    if not bool((margin != 0).any()) or not bool((bonus != 0).any()):
+        return CacheAwareRoutes(native_indices, native_weights)
+    adjusted = logits.float() + float(strength) * margin * bonus
+    deleted = torch.tensor([i is None for i in mapping], device=logits.device, dtype=torch.bool)
+    adjusted = adjusted.masked_fill(deleted, -torch.inf)
+    indices = _stable_topk(adjusted, int(native_indices.shape[-1]))
+    weights = _gather_weights(gate_scores.float(), indices, normalize=normalize,
+                              route_scale=float(route_scale))
+    return CacheAwareRoutes(indices, weights.to(native_weights.dtype))
+
+
+MASKCOFT_STATE_PREFIX = "cache_aware_maskcoft."
+
+
+def export_maskcoft_state(root: nn.Module) -> dict[str, Any]:
+    modules = {name: module for name, module in root.named_modules()
+               if isinstance(module, MaskCoFT)}
+    if not modules:
+        return {}
+    result: dict[str, Any] = {
+        MASKCOFT_STATE_PREFIX + "schema_version": 1,
+        MASKCOFT_STATE_PREFIX + "topology": {
+            name: (module.num_experts, module.working_set)
+            for name, module in sorted(modules.items())
+        },
+    }
+    for name, module in sorted(modules.items()):
+        for key, value in module.state_dict().items():
+            result[f"{MASKCOFT_STATE_PREFIX}modules.{name}.{key}"] = value.detach().cpu().clone()
+    return result
+
+
+def load_maskcoft_state(root: nn.Module, state: Mapping[str, Any]) -> None:
+    supplied = {str(key): value for key, value in state.items()
+                if str(key).startswith(MASKCOFT_STATE_PREFIX)}
+    modules = {name: module for name, module in root.named_modules()
+               if isinstance(module, MaskCoFT)}
+    if not modules:
+        if supplied:
+            raise ValueError("Adapter contains MaskCoFT state but the feature is disabled.")
+        return
+    expected_topology = {name: (module.num_experts, module.working_set)
+                         for name, module in sorted(modules.items())}
+    if (supplied.get(MASKCOFT_STATE_PREFIX + "schema_version") != 1
+            or supplied.get(MASKCOFT_STATE_PREFIX + "topology") != expected_topology):
+        raise ValueError("MaskCoFT checkpoint schema or topology does not match the model.")
+    consumed = {MASKCOFT_STATE_PREFIX + "schema_version", MASKCOFT_STATE_PREFIX + "topology"}
+    for name, module in sorted(modules.items()):
+        prefix = f"{MASKCOFT_STATE_PREFIX}modules.{name}."
+        values = {key[len(prefix):]: value for key, value in supplied.items()
+                  if key.startswith(prefix)}
+        if set(values) != set(module.state_dict()):
+            raise ValueError(f"MaskCoFT checkpoint tensor keys do not match '{name}'.")
+        fixed = values["fixed_mask"]
+        is_fixed = values["mask_is_fixed"]
+        logits = values["mask_logits"]
+        if (not all(isinstance(value, torch.Tensor) for value in (fixed, is_fixed, logits))
+                or fixed.dtype != torch.bool or fixed.shape != module.fixed_mask.shape
+                or is_fixed.dtype != torch.bool or is_fixed.shape != module.mask_is_fixed.shape
+                or logits.shape != module.mask_logits.shape or not bool(torch.isfinite(logits).all())
+                or (bool(is_fixed) and int(fixed.sum()) != module.working_set)
+                or (not bool(is_fixed) and bool(fixed.any()))):
+            raise ValueError(f"Invalid MaskCoFT checkpoint state for '{name}'.")
+        module.load_state_dict(values, strict=True)
+        module.observed_training = True
+        module.mask_logits.requires_grad_(not bool(module.mask_is_fixed))
+        consumed.update(prefix + key for key in values)
+    if set(supplied) != consumed:
+        raise ValueError("MaskCoFT checkpoint contains unknown keys.")
+
+
+class ReuseDistanceScorer(nn.Module):
+    """Expert-independent hot/cold eviction predictors from CECAR."""
+
+    def __init__(self, hidden_size: int = 32) -> None:
+        super().__init__()
+        if type(hidden_size) is not int or hidden_size < 1:
+            raise ValueError("The reuse predictor hidden size must be positive.")
+        def network() -> nn.Sequential:
+            return nn.Sequential(nn.Linear(2, hidden_size), nn.SiLU(),
+                                 nn.Linear(hidden_size, hidden_size), nn.SiLU(),
+                                 nn.Linear(hidden_size, 1))
+        self.hot = network()
+        self.cold = network()
+
+    def forward(self, features: torch.Tensor, *, capacity: int, capacity_scale: int) -> torch.Tensor:
+        if features.ndim != 2 or features.shape[-1] != 2:
+            raise ValueError("Reuse features must have shape [physical_experts, 2].")
+        if type(capacity) is not int or capacity < 0 or type(capacity_scale) is not int or capacity_scale < 1:
+            raise ValueError("Reuse predictor capacity and capacity scale are invalid.")
+        cold_weight = min(0.5, 0.5 * capacity / capacity_scale)
+        # A nonnegative prediction gives the paper's relative eviction bonus a
+        # well-defined scale even before the regressors are fully converged.
+        hot = F.softplus(self.hot(features.float()).squeeze(-1))
+        cold = F.softplus(self.cold(features.float()).squeeze(-1))
+        return (1.0 - cold_weight) * hot + cold_weight * cold
+
+
+def post_access_retention(before: CacheAvailability, after: CacheAvailability, *,
+                          selected_logical: Sequence[int], priorities: Sequence[float],
+                          capacity: int) -> tuple[int, ...]:
+    """Plan physical retention from ready post-access entries without loading.
+
+    A selected expert is protected only when all of its projections actually
+    remain ready after execution. Actual admission and eviction stay with the
+    cache owner; this function never pretends that a rejected load succeeded.
+    """
+    require_same_generation(before, after)
+    mapping = after.layout.logical_to_physical
+    physical_count = max((i for i in mapping if i is not None), default=-1) + 1
+    if (type(capacity) is not int or capacity < 0 or len(priorities) != physical_count
+            or any(not math.isfinite(float(value)) for value in priorities)):
+        raise ValueError("Retention requires finite physical priorities and a nonnegative capacity.")
+    if any(type(i) is not int or not 0 <= i < len(mapping) or mapping[i] is None
+           for i in selected_logical):
+        raise ValueError("Retention received an invalid logical route.")
+    residents = {physical for physical in mapping if physical is not None
+                 and all(key in after.ready_keys for key in after.layout.keys(physical, after.device))}
+    protected = {mapping[i] for i in selected_logical} & residents
+    if len(protected) > capacity:
+        raise ValueError("Capacity cannot protect all resident selected experts.")
+    others = sorted(residents - protected, key=lambda i: (-float(priorities[i]), i))
+    return tuple(sorted(protected | set(others[:capacity - len(protected)])))
+
+
+class ReuseHistory:
+    """Prompt-bound physical access counts, advanced only after a route executes."""
+
+    def __init__(self, *, sequence: str, generation: int, physical_experts: int) -> None:
+        if (not isinstance(sequence, str) or not sequence or type(generation) is not int
+                or generation < 0 or type(physical_experts) is not int or physical_experts < 1):
+            raise ValueError("Reuse history requires sequence, generation and expert count.")
+        self.sequence = sequence
+        self.generation = generation
+        self.step = 0
+        self.counts = [0] * physical_experts
+        self.last = [-1] * physical_experts
+
+    def features(self) -> torch.Tensor:
+        maximum = max(self.counts, default=0)
+        return torch.tensor([
+            (0.0 if last < 0 else 1.0 / (self.step - last),
+             0.0 if maximum == 0 else count / maximum)
+            for count, last in zip(self.counts, self.last)
+        ], dtype=torch.float32)
+
+    def record_executed(self, logical_ids: Sequence[int], *, before: CacheAvailability,
+                        after: CacheAvailability, sequence: str) -> None:
+        require_same_generation(before, after)
+        if sequence != self.sequence or before.generation != self.generation:
+            raise ValueError("Reuse history sequence or cache generation changed.")
+        mapping = before.layout.logical_to_physical
+        if any(type(i) is not int or not 0 <= i < len(mapping) or mapping[i] is None
+               for i in logical_ids):
+            raise ValueError("Executed logical expert is invalid or deleted.")
+        physical = {mapping[i] for i in logical_ids}
+        if any(i is None or i >= len(self.counts) for i in physical):
+            raise ValueError("Executed physical expert is outside the history layout.")
+        self.step += 1
+        for i in physical:
+            assert i is not None
+            self.counts[i] += 1
+            self.last[i] = self.step - 1
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"schema_version": 1, "sequence": self.sequence, "generation": self.generation,
+                "step": self.step, "counts": list(self.counts), "last": list(self.last)}
+
+    @classmethod
+    def from_state_dict(cls, state: Mapping[str, Any], *, sequence: str,
+                        generation: int, physical_experts: int) -> ReuseHistory:
+        result = cls(sequence=sequence, generation=generation, physical_experts=physical_experts)
+        if (state.get("schema_version") != 1 or state.get("sequence") != sequence
+                or state.get("generation") != generation):
+            raise ValueError("Reuse history checkpoint lineage mismatch.")
+        step, counts, last = state.get("step"), state.get("counts"), state.get("last")
+        if (type(step) is not int or step < 0 or not isinstance(counts, list)
+                or not isinstance(last, list) or len(counts) != physical_experts
+                or len(last) != physical_experts
+                or any(type(c) is not int or not 0 <= c <= step for c in counts)
+                or any(type(t) is not int or not -1 <= t < step for t in last)
+                or any((c == 0) != (t == -1) for c, t in zip(counts, last))):
+            raise ValueError("Invalid reuse history checkpoint.")
+        result.step, result.counts, result.last = step, list(counts), list(last)
+        return result

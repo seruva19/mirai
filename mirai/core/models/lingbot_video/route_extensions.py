@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+if TYPE_CHECKING:
+    from mirai.core.moe.adaptation.cache_aware_router import MaskCoFT
 from mirai.core.moe.adaptation.diversity import DiversityAwareRoutingController
 from mirai.core.moe.adaptation.dropout import ExpertDropoutController
 from mirai.core.moe.adaptation.temperature import RouterTemperatureController
@@ -41,6 +43,7 @@ def _route_selector(
     diversity: DiversityAwareRoutingController | None,
     selective_sinkhorn: SelectiveSinkhornController | None,
     prototypical: PrototypicalRouterExtension | None,
+    cache_aware: MaskCoFT | None = None,
 ) -> Any:
     owners = tuple(
         name
@@ -48,6 +51,7 @@ def _route_selector(
             ("diversity", diversity),
             ("selective_sinkhorn", selective_sinkhorn),
             ("prototypical", prototypical),
+            ("cache_aware", cache_aware),
         )
         if value is not None
     )
@@ -56,6 +60,51 @@ def _route_selector(
             "Multiple policies cannot own the same route selection: "
             + ", ".join(owners)
         )
+    if cache_aware is not None:
+        def select_maskcoft(
+            _layer_name: str,
+            _choice_scores: Any,
+            native_top_indices: Any,
+            *,
+            training: bool,
+            native_gate_scores: Any,
+            native_top_weights: Any,
+            valid_token_mask: Any | None,
+            route_scope_mask: Any | None,
+            norm_topk_prob: bool,
+            route_scale: float,
+            **_: Any,
+        ) -> Any:
+            import torch
+            from mirai.core.moe.adaptation.cache_aware_router import CacheAwareRoutes
+
+            eligible = torch.ones(native_gate_scores.shape[0], dtype=torch.bool,
+                                  device=native_gate_scores.device)
+            for value in (valid_token_mask, route_scope_mask):
+                if value is not None:
+                    selected = torch.as_tensor(value, device=eligible.device, dtype=torch.bool).reshape(-1)
+                    if selected.shape != eligible.shape:
+                        raise ValueError("MaskCoFT token eligibility shape does not match the router.")
+                    eligible &= selected
+            if not bool(eligible.any()):
+                return CacheAwareRoutes(native_top_indices, native_top_weights)
+            if training:
+                cache_aware.observed_training = True
+            elif not cache_aware.observed_training:
+                raise RuntimeError("MaskCoFT inference requires a trained native adapter checkpoint.")
+            result = cache_aware.select(
+                native_gate_scores[eligible], top_k=int(native_top_indices.shape[-1]),
+                training=training,
+                normalize=norm_topk_prob and int(native_top_indices.shape[-1]) > 1,
+                route_scale=route_scale,
+            )
+            indices, weights = native_top_indices.clone(), native_top_weights.clone()
+            indices[eligible] = result.indices.to(indices.dtype)
+            weights[eligible] = result.weights.to(weights.dtype)
+            return CacheAwareRoutes(indices, weights)
+
+        select_maskcoft._mirai_apply_in_eval = True  # type: ignore[attr-defined]
+        return select_maskcoft
     if diversity is not None:
         def select_diverse(
             layer_name: str,
@@ -145,6 +194,7 @@ def bind_lingbot_route_extensions(
     router_temperature: RouterTemperatureController | None,
     selective_sinkhorn: SelectiveSinkhornController | None,
     prototypical: PrototypicalRouterExtension | None,
+    cache_aware: MaskCoFT | None = None,
 ) -> None:
     router.set_router_logit_extension(
         layer_name=layer_name,
@@ -160,6 +210,7 @@ def bind_lingbot_route_extensions(
             diversity=diversity,
             selective_sinkhorn=selective_sinkhorn,
             prototypical=prototypical,
+            cache_aware=cache_aware,
         ),
     )
     router.set_route_score_extension(

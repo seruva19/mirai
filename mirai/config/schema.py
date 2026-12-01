@@ -169,6 +169,8 @@ class ModelParams:
     patch_size: int = 1
     expert_capacity_factor: float = 1.0
     moe_routing_mode: str = "token_choice"
+    cache_aware_routing_mode: str = "off"
+    cache_aware_working_set: int = 0
     moe_chain_of_experts: bool = False
     moe_chain_router_rank: int = 0
     moe_layer_router_policy: list[dict[str, Any]] = field(default_factory=list)
@@ -1228,6 +1230,8 @@ class TrainingConfig:
             "patch_size",
             "expert_capacity_factor",
             "moe_routing_mode",
+            "cache_aware_routing_mode",
+            "cache_aware_working_set",
             "moe_chain_of_experts",
             "moe_chain_router_rank",
             "moe_layer_router_policy",
@@ -1826,6 +1830,12 @@ class TrainingConfig:
                 moe_routing_mode=str(
                     model_params_table.get("moe_routing_mode", "token_choice")
                 ),
+                cache_aware_routing_mode=str(
+                    model_params_table.get("cache_aware_routing_mode", "off")
+                ),
+                cache_aware_working_set=int(
+                    model_params_table.get("cache_aware_working_set", 0)
+                ),
                 moe_chain_of_experts=bool(
                     model_params_table.get("moe_chain_of_experts", False)
                 ),
@@ -2185,6 +2195,23 @@ class TrainingConfig:
                 "model.params.moe_routing_mode must be 'token_choice' or "
                 "'expert_choice'."
             )
+        _cache_aware_mode = str(_mp.cache_aware_routing_mode).strip().lower()
+        if _cache_aware_mode not in {"off", "maskcoft"}:
+            raise ConfigError("model.params.cache_aware_routing_mode must be 'off' or 'maskcoft'.")
+        if _cache_aware_mode == "off" and int(_mp.cache_aware_working_set) != 0:
+            raise ConfigError("cache_aware_working_set must be zero when cache-aware routing is off.")
+        if _cache_aware_mode == "maskcoft":
+            if model.type not in {"lingbot-video", "lingbot_video"}:
+                raise ConfigError("MaskCoFT currently requires the LingBot-Video provider.")
+            if int(_mp.cache_aware_working_set) < 1:
+                raise ConfigError("MaskCoFT requires a positive cache_aware_working_set.")
+            if (str(_mp.moe_routing_mode).strip().lower() != "token_choice"
+                    or bool(_mp.moe_chain_of_experts)
+                    or int(_mp.moe_lightweight_top_k) != 0
+                    or int(_mp.moe_dynamic_topk_min) != 0
+                    or float(_mp.expert_subset_fraction) != 1.0
+                    or str(_mp.moe_balance_mode).strip().lower() != "off"):
+                raise ConfigError("MaskCoFT requires token-choice routing, balance off, and no competing route policy.")
         if bool(_mp.moe_chain_of_experts):
             if str(_mp.moe_routing_mode).strip().lower() != "token_choice":
                 raise ConfigError(
