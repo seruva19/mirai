@@ -252,6 +252,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     supports_native_cfg_schedule = True
     supports_native_diffusion_cache = True
+
+    def configure_sparse_attention(self, policy) -> None:
+        from mirai.core.models.magi2_preview.basa import bind_magi2_basa
+        bind_magi2_basa(self.transformer, policy)
     # Class-level defaults so every policy seam answers identically before
     # __init__ has run, which is how the weightless contract probes reach them.
     _refiner: Any | None = None
@@ -2252,6 +2256,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         return pair
 
     def load_refiner(self, *, device: str) -> None:
+        if getattr(self.transformer, "_mirai_basa_layout_factory", None) is not None:
+            raise ValueError("BASA sparse attention does not support the MAGI-2 refiner.")
         self._refiner_assets().load(
             device=device, residency=self.refiner_residency_request()
         )

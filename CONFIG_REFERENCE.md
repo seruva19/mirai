@@ -1031,6 +1031,64 @@ Strategy-owned options; must be a table and unknown keys fail. `text_to_video` a
 
 ## `[inference]` — InferenceConfig
 
+### `sparse_attention_mode`
+
+- **Type:** str
+- **Default:** `"dense"`
+- **Allowed:** `"dense"`, `"basa"`
+
+`basa` enables experimental shifted local windows in the LingBot, Agnes, and
+MAGI-2 base denoisers. The implementation uses the shifted-window component of
+[BASA](https://arxiv.org/abs/2610.08772); it does not add pooled global visual
+memory or content-adaptive window retrieval. Every visual query sees its local
+visual window and all valid text and other conditioning tokens in its sample;
+conditioning queries see all valid tokens of that sample. No sample shares keys
+with another. This changes attention and requires quality and resource evaluation
+for the intended model and workload. `dense` leaves the original execution path
+unchanged.
+
+The mode requires single-device inference and a complete row-major rectangular
+visual grid per sample. MAGI-2 inputs with additional reference-image visual
+grids, LingBot Mixture-of-Depths, separate refiners, and `--compile-mode` are
+unsupported and fail explicitly. Layout validation reads sample metadata on the
+host once per forward; window indices are cached by shift parity within that
+forward. Window key/value packing can increase transient memory.
+
+An optional synthetic CUDA latency and memory comparison, run from the project
+root in the configured remote GPU environment with its exclusive lease free, is:
+
+```bash
+python scripts/agent/probe_basa_attention.py --shape 2 32 32 --text 128 --window 0 8 8 --heads 8 --head-dim 64 --backend auto --warmup 3 --iterations 10
+```
+
+The probe reports per-iteration latency, median, peak allocated CUDA memory and
+sampled peak process RSS for each mode; it is not a model-quality evaluation.
+
+### `sparse_attention_layout`
+
+- **Type:** str
+- **Default:** `"3d"`
+- **Allowed:** `"3d"`, `"1d"`
+
+`3d` partitions the visual `(T,H,W)` grid into rectangular windows. `1d`
+partitions its row-major token order into linear windows. Adjacent layers use an
+alternating half-window cyclic shift and restore the original query order.
+
+### `sparse_attention_window`
+
+- **Type:** three-integer array
+- **Default:** `[0, 8, 8]`
+
+Window sizes `(T,H,W)` for `3d`; `T=0` selects the complete temporal axis.
+Spatial sizes must be positive. Partial edge windows are supported.
+
+### `sparse_attention_window_1d`
+
+- **Type:** positive integer
+- **Default:** `256`
+
+Visual token count per window for the `1d` layout.
+
 ### `task`
 
 - **Type:** str

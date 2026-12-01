@@ -405,7 +405,20 @@ class LingBotVideoAttention(nn.Module):
         # exact striped path produces the ordinary output and routing statistic
         # together instead of materializing a second full attention matrix.
         self._mirai_last_received_attention = None
-        if bool(self._mirai_capture_received_attention):
+        basa_policy = getattr(self, "_mirai_basa_policy", None)
+        if basa_policy is not None:
+            if self.training or parallel_config is not None or self._mirai_capture_received_attention:
+                raise ValueError("BASA requires single-device inference without attention-score capture.")
+            from mirai.core.models.basa_attention import basa_attention
+
+            out = basa_attention(
+                q.reshape(-1, self.num_heads, self.head_dim),
+                k.reshape(-1, self.num_heads, self.head_dim),
+                v.reshape(-1, self.num_heads, self.head_dim),
+                layout=self._mirai_basa_layout, policy=basa_policy,
+                layer=self._mirai_basa_layer, backend=self.backend,
+            ).reshape(B, S, self.num_heads, self.head_dim)
+        elif bool(self._mirai_capture_received_attention):
             if parallel_config is not None:
                 raise ValueError(
                     "Mixture-of-Depths attention routing does not support "
@@ -3318,6 +3331,17 @@ class LingBotVideoTransformer3DModel(nn.Module):
             )
             attention_mask = key_mask[:, None, None, :]      # (B,1,1,S) → SDPA broadcast
             moe_padding_mask = key_mask.reshape(-1).float()  # (B*S,)
+        basa_layout_factory = getattr(self, "_mirai_basa_layout_factory", None)
+        if basa_layout_factory is not None:
+            if self.training or parallel_config is not None:
+                raise ValueError("BASA requires single-device LingBot inference.")
+            if self._mirai_mixture_of_depths_spec is not None:
+                raise ValueError("BASA is incompatible with LingBot Mixture-of-Depths.")
+            basa_layout = basa_layout_factory(
+                (gt, gh, gw), text_lens_list, L, encoder_attention_mask, device=device,
+            )
+            for block in self.blocks:
+                block.attn._mirai_basa_layout = basa_layout
         packed_cp = packed_indices is not None and parallel_config is not None
         padding_size = 0
         if packed_cp:

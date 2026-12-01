@@ -345,6 +345,10 @@ class InferenceConfig:
     uncond_reuse_stride: int = 1
     diffusion_cache_threshold: float = 0.0
     diffusion_cache_max_reuse: int = 1
+    sparse_attention_mode: str = "dense"
+    sparse_attention_layout: str = "3d"
+    sparse_attention_window: tuple[int, int, int] = (0, 8, 8)
+    sparse_attention_window_1d: int = 256
     keep_text_encoder_resident: bool = False
     stage_text_encoder_before_denoiser: bool = False
     text_encoder_weight_quantization: str = "none"
@@ -773,6 +777,10 @@ class TrainingConfig:
                 "uncond_reuse_stride",
                 "diffusion_cache_threshold",
                 "diffusion_cache_max_reuse",
+                "sparse_attention_mode",
+                "sparse_attention_layout",
+                "sparse_attention_window",
+                "sparse_attention_window_1d",
                 "keep_text_encoder_resident",
                 "stage_text_encoder_before_denoiser",
                 "text_encoder_weight_quantization",
@@ -937,6 +945,18 @@ class TrainingConfig:
                 "inference.cfg_mode must be 'sequential', 'batched', or 'paired'; "
                 f"got '{cfg_mode}'."
             )
+        sparse_mode = str(inference_table.get("sparse_attention_mode", "dense")).strip().lower()
+        sparse_layout = str(inference_table.get("sparse_attention_layout", "3d")).strip().lower()
+        sparse_window = inference_table.get("sparse_attention_window", (0, 8, 8))
+        sparse_window_1d = inference_table.get("sparse_attention_window_1d", 256)
+        if sparse_mode not in {"dense", "basa"} or sparse_layout not in {"3d", "1d"}:
+            raise ConfigError("inference sparse attention requires mode 'dense' or 'basa' and layout '3d' or '1d'.")
+        if (not isinstance(sparse_window, (list, tuple)) or len(sparse_window) != 3
+                or any(type(v) is not int for v in sparse_window)
+                or sparse_window[0] < 0 or min(sparse_window[1:]) < 1):
+            raise ConfigError("inference.sparse_attention_window must be [T,H,W] with T >= 0 and H,W > 0.")
+        if type(sparse_window_1d) is not int or sparse_window_1d < 1:
+            raise ConfigError("inference.sparse_attention_window_1d must be a positive integer.")
         from mirai.core.moe.runtime.expert_feature_cache import (
             ExpertFeatureCacheError,
             ExpertFeatureCachePolicy,
@@ -3637,6 +3657,10 @@ class TrainingConfig:
                 uncond_reuse_stride=reuse_stride,
                 diffusion_cache_threshold=float(diffusion_threshold),
                 diffusion_cache_max_reuse=diffusion_max_reuse,
+                sparse_attention_mode=sparse_mode,
+                sparse_attention_layout=sparse_layout,
+                sparse_attention_window=tuple(sparse_window),
+                sparse_attention_window_1d=sparse_window_1d,
                 keep_text_encoder_resident=bool(
                     inference_table.get("keep_text_encoder_resident", False)
                 ),

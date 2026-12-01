@@ -52,6 +52,10 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
     owns_native_conditioned_sampling = True
     REQUIRED_BATCH_KEYS_BY_STRATEGY = {"text_to_video": ["audio_latents"], "image_to_video": ["audio_latents"]}
 
+    def configure_sparse_attention(self, policy):
+        from mirai.core.models.agnes_video.basa import bind_agnes_basa
+        bind_agnes_basa(self.transformer, policy)
+
     def __init__(self, model_config: Any, memory_config: Any = None, *, seed: int = 0,
                  transformer: AgnesDiT | None = None) -> None:
         super().__init__()

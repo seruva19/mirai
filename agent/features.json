@@ -517,6 +517,45 @@
       "promotion_evidence": ""
     },
     {
+      "name": "basa_shifted_window_attention",
+      "kind": "inference",
+      "owner": "mirai/core/models/basa_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "BasaPolicy",
+        "BasaLayout",
+        "basa_attention"
+      ],
+      "config_keys": [
+        "inference.sparse_attention_mode",
+        "inference.sparse_attention_layout",
+        "inference.sparse_attention_window",
+        "inference.sparse_attention_window_1d"
+      ],
+      "disabled_config": {
+        "inference.sparse_attention_mode": "dense"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/basa_attention.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/basa_attention.py",
+      "readme_claim": "Shifted-window attention",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2610.08772",
+      "promotion_evidence": ""
+    },
+    {
       "name": "bf16_stochastic_rounding",
       "kind": "generic",
       "owner": "mirai/core/training/optim/stochastic_rounding.py",

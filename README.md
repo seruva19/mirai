@@ -98,6 +98,9 @@ configuration and compatibility rules are documented in
   [(FA3 repo)](https://github.com/Dao-AILab/flash-attention/tree/main/hopper)
   [(FA4 paper)](https://arxiv.org/abs/2603.05451)
   [(FA4 repo)](https://github.com/Dao-AILab/flash-attention)
+- **Shifted-window attention** — Experimental, default-off local attention for
+  supported native denoisers, with sample-local conditioning visibility.
+  [(BASA paper)](https://arxiv.org/abs/2610.08772)
 - **Native cache pipeline** — Raw-video preprocessing and indexed latent/text
   caches.
 - **Cache integrity** — Lineage, recovery, fingerprints, and sharded

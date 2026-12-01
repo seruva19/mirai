@@ -36,7 +36,7 @@
       "name": "model_providers",
       "root": "mirai/core/models",
       "authority": "mirai/core/models/providers.py",
-      "search_terms": ["ModelFamilyProvider", "register_model_family_provider", "ATTENTION_BACKEND_SPECS", "dispatch_attention"]
+      "search_terms": ["ModelFamilyProvider", "register_model_family_provider", "ATTENTION_BACKEND_SPECS", "dispatch_attention", "BasaPolicy", "basa_attention"]
     },
       {
         "name": "lingbot_video",

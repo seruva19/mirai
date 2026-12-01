@@ -1326,6 +1326,10 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
 class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPipeline):
     """Native LingBot-Video denoiser training pipeline for cached latents/text."""
 
+    def configure_sparse_attention(self, policy) -> None:
+        from mirai.core.models.lingbot_video.basa import bind_lingbot_basa
+        bind_lingbot_basa(self.transformer, policy)
+
     def __init__(
         self,
         model_config: ModelConfig,
@@ -2310,6 +2314,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         return bool(self._refiner_assets().has_weights())
 
     def load_refiner(self, *, device: str, dtype: Any | None = None) -> None:
+        if getattr(self.transformer, "_mirai_basa_layout_factory", None) is not None:
+            raise ValueError("BASA sparse attention does not support the LingBot refiner.")
         self._refiner_assets().load(
             device=device,
             dtype=dtype,

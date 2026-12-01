@@ -305,7 +305,18 @@ class Attention(nn.Module):
         q, k, v = [t[dispatcher.inv_permute_mapping] for t in (q, k, v)]
         sin, cos = rope.chunk(2, -1)
         q, k = [apply_rotary_emb_torch(t, cos, sin).to(torch.bfloat16) for t in (q, k)]
-        out = self._packed_attention(q, k, v.to(torch.bfloat16), cu_seqlens)[dispatcher.permute_mapping]
+        basa_policy = getattr(self, "_mirai_basa_policy", None)
+        if basa_policy is not None:
+            if self.training:
+                raise ValueError("BASA requires Agnes inference mode.")
+            from mirai.core.models.basa_attention import basa_attention
+            out = basa_attention(
+                q, k, v.to(torch.bfloat16), layout=dispatcher._mirai_basa_layout,
+                policy=basa_policy, layer=self._mirai_basa_layer, backend=self.backend,
+            )
+        else:
+            out = self._packed_attention(q, k, v.to(torch.bfloat16), cu_seqlens)
+        out = out[dispatcher.permute_mapping]
         if self.gating_size:
             out = out * g.reshape(-1, self.num_heads_q, 1).sigmoid()
         return self.linear_proj(out.flatten(1).to(torch.bfloat16), dispatcher)
@@ -566,6 +577,11 @@ class AgnesDiT(nn.Module):
         if ((modality < 0) | (modality > 2)).any():
             raise ValueError("invalid modality")
         dispatcher = ModalityDispatcher(modality)
+        basa_layout_factory = getattr(self, "_mirai_basa_layout_factory", None)
+        if basa_layout_factory is not None:
+            if self.training:
+                raise ValueError("BASA requires Agnes inference mode.")
+            dispatcher._mirai_basa_layout = basa_layout_factory(coords, modality, cu_seqlens)
         x, rope = self.adapter(tokens, coords, modality)
         x = x.to(self.config.params_dtype)[dispatcher.permute_mapping]
         x = self.block(x, rope, dispatcher, cu_seqlens)[dispatcher.inv_permute_mapping]

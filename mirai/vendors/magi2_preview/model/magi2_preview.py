@@ -2555,16 +2555,22 @@ class Attention(nn.Module):
         sin_emb, cos_emb = rope.tensor_split(2, -1)
         q = apply_rotary_emb_torch(q, cos_emb, sin_emb)
         k = apply_rotary_emb_torch(k, cos_emb, sin_emb)
-        out = flash_attn_with_sink(
-            q,
-            k,
-            v,
-            varlen_handler,
-            cp_split_sizes,
-            self.config.attn_softcap,
-            self.sinks,
-            self._mirai_attention_backend,
-        )
+        basa_execute = getattr(self, "_mirai_basa_execute", None)
+        if basa_execute is not None:
+            if self.training:
+                raise ValueError("BASA requires MAGI-2 inference mode.")
+            out = basa_execute(self, q, k, v, modality_dispatcher._mirai_basa_layout, cp_split_sizes)
+        else:
+            out = flash_attn_with_sink(
+                q,
+                k,
+                v,
+                varlen_handler,
+                cp_split_sizes,
+                self.config.attn_softcap,
+                self.sinks,
+                self._mirai_attention_backend,
+            )
 
         out = modality_dispatcher._permute(out)
         out = out * torch.sigmoid(g)
@@ -3560,6 +3566,15 @@ class Transformer(nn.Module):
         modality_mapping = modality_mapping.clone()
         modality_mapping[time_mask] = Modality.TEXT
         modality_dispatcher = ModalityDispatcher(modality_mapping, 3)
+        basa_layout_factory = getattr(self, "_mirai_basa_layout_factory", None)
+        if basa_layout_factory is not None:
+            if self.training or psm.get_world_size("cp") > 1 or psm.get_world_size("ep") > 1:
+                raise ValueError("BASA requires single-device MAGI-2 inference.")
+            if not torch.equal(varlen_handler.cu_seqlens_q, varlen_handler.cu_seqlens_k):
+                raise ValueError("BASA requires identical MAGI-2 query and key sample boundaries.")
+            modality_dispatcher._mirai_basa_layout = basa_layout_factory(
+                coords_mapping, modality_mapping, varlen_handler.cu_seqlens_q,
+            )
         video_idx = (modality_mapping == Modality.VIDEO).nonzero().flatten()
         audio_idx = (modality_mapping == Modality.AUDIO).nonzero().flatten()
         text_idx = (modality_mapping == Modality.TEXT).nonzero().flatten()

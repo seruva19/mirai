@@ -194,6 +194,9 @@ class NativeVideoPipeline(BasePipeline):
     def prepare_inference_runtime(self) -> None:
         """Prepare family-owned inference math after loading weights/adapters."""
 
+    def configure_sparse_attention(self, policy: Any) -> None:
+        raise ValueError(f"{type(self).__name__} does not support sparse attention.")
+
     def get_video_latent_layout(self) -> VideoLatentLayout:
         raise NotImplementedError(
             f"{type(self).__name__} must declare its video latent layout."

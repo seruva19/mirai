@@ -406,6 +406,18 @@ class InferenceSession:
         if isinstance(trainer.pipeline, NativeVideoPipeline):
             trainer.pipeline.prepare_inference_runtime()
 
+        if cfg.inference.sparse_attention_mode != "dense":
+            if str(compile_mode or "").strip():
+                raise ValueError("BASA sparse attention is incompatible with --compile-mode.")
+            from mirai.core.models.basa_attention import BasaPolicy
+
+            trainer.pipeline.configure_sparse_attention(BasaPolicy(
+                mode=cfg.inference.sparse_attention_mode,
+                layout=cfg.inference.sparse_attention_layout,
+                window=cfg.inference.sparse_attention_window,
+                window_1d=cfg.inference.sparse_attention_window_1d,
+            ))
+
         inference_mode = resolve_inference_mode(trainer.pipeline)
         compute_device = _device_fn()
         compute_dtype = _dtype_fn(cfg)
@@ -638,6 +650,8 @@ class InferenceSession:
         returns the request the family resolved, so the run reports the values
         that drove it rather than the values that were typed.
         """
+        if str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense":
+            raise ValueError("BASA sparse attention does not support a separate refiner.")
         resolved = self.pipeline.validate_refinement_request(
             refine, frames=int(frames), height=int(height), width=int(width)
         )
