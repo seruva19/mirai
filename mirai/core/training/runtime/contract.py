@@ -733,6 +733,11 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "training.optimizer_cpu_offload=false; FP32 CPU shadow weights would "
         "bypass BF16 stochastic updates.",
     )
+    _check(
+        optimizer_type not in {"adamw_bf16_sr", "flash_adamw", "flash_adamw_fused"}
+        or not bool(config.training.optimizer_cpu_offload),
+        "BF16 and FlashAdamW optimizers require training.optimizer_cpu_offload=false.",
+    )
     try:
         MoEOptimizationPolicy.from_memory_config(config.memory)
     except ValueError as exc:

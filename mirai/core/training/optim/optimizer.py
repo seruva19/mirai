@@ -327,6 +327,8 @@ def build_optimizer(
     lora_muon_gauge_rebalance_interval: int = 0,
     lora_muon_gauge_rebalance_alpha: float = 1.0,
 ) -> OptimizerBuildResult:
+    if named_params is not None:
+        named_params = tuple(named_params)
     param_groups = None
     selected_expert_optimizer = (
         str(optimizer_type).strip().lower() in SELECTED_EXPERT_OPTIMIZER_TYPES
@@ -405,6 +407,43 @@ def _build_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
         has_param_groups=ctx.has_param_groups,
     )
     return OptimizerBuildResult(optimizer=opt, resolved_type="adamw", used_fallback=False)
+
+
+@register_optimizer("adamw_bf16_sr")
+def _build_adamw_bf16_sr(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    from mirai.core.training.optim.philox_adamw import PhiloxAdamW
+
+    optimizer = PhiloxAdamW(
+        ctx.opt_params,
+        named_params=ctx.selected_expert_named_params,
+        lr=ctx.lr,
+        weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
+    )
+    return OptimizerBuildResult(optimizer=optimizer, resolved_type="adamw_bf16_sr", used_fallback=False)
+
+
+@register_optimizer("flash_adamw")
+def _build_flash_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    from mirai.core.training.optim.flash_adamw import FlashAdamWReference
+
+    optimizer = FlashAdamWReference(
+        ctx.opt_params,
+        lr=ctx.lr,
+        weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
+    )
+    return OptimizerBuildResult(optimizer=optimizer, resolved_type="flash_adamw", used_fallback=False)
+
+
+@register_optimizer("flash_adamw_fused")
+def _build_flash_adamw_fused(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    from mirai.core.training.optim.flash_adamw import build_fused_flash_adamw
+
+    optimizer = build_fused_flash_adamw(
+        ctx.opt_params,
+        lr=ctx.lr,
+        weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
+    )
+    return OptimizerBuildResult(optimizer=optimizer, resolved_type="flash_adamw_fused", used_fallback=False)
 
 
 @register_optimizer("lora_pro_adamw")

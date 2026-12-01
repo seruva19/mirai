@@ -354,7 +354,7 @@
       "name": "training_optim",
       "paths": ["mirai/core/training/optim/"],
       "commands": [
-          "python -m pytest tests/test_optimizer_contract.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py -q"
+          "python -m pytest tests/test_optimizer_contract.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py mirai/core/training/optim/contracts/flash_adamw.py -q"
       ],
       "invariants": [
         "optional optimizer dependencies obey the configured fallback policy",

@@ -167,6 +167,7 @@ configuration and compatibility rules are documented in
   snapshots.
 - **Optimizers** — AdamW, AdamW8bit, paged AdamW8bit, Prodigy, Adafactor, Lion,
   and CAME.
+- **Optional Philox BF16 and FlashAdamW optimizers** — Experimental optimizer modes.
 - **BF16 stochastic-rounding updates** — Opt-in AdamW, paired-LoRA, and
   selected-expert paths use unbiased mantissa dithering for BF16 parameter
   writes without persistent FP32 master weights. Supported BF16-moment paths
