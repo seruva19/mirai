@@ -728,6 +728,8 @@ class MemoryConfig:
     moe_gemm_backend_forward: str = ""  # inherited backend or deepgemm_fp8
     moe_gemm_backend_dx: str = ""  # ""|auto|bmm|persistent|torch_grouped
     moe_gemm_backend_dw: str = ""  # ""|auto|bmm|persistent|torch_grouped
+    sharq_activation_decomp: bool = False
+    sharq_selector: str = "element24"
     moe_fused_gated_mlp: bool = False
     pytorch_grouped_mm_dw: bool = False
     pytorch_scaled_addmm: bool = False
@@ -1612,6 +1614,8 @@ class TrainingConfig:
         }
         _forbid_unknown("compliance", compliance_table, compliance_allowed)
         memory_table = _expect_table("memory", payload.get("memory", {}))
+        if not isinstance(memory_table.get("sharq_activation_decomp", False), bool):
+            raise ConfigError("memory.sharq_activation_decomp must be a boolean.")
         memory_allowed = {
             "hardware_policy",
             "activation_checkpointing_policy",
@@ -1659,6 +1663,8 @@ class TrainingConfig:
             "moe_gemm_backend_forward",
             "moe_gemm_backend_dx",
             "moe_gemm_backend_dw",
+            "sharq_activation_decomp",
+            "sharq_selector",
             "moe_fused_gated_mlp",
             "pytorch_grouped_mm_dw",
             "pytorch_scaled_addmm",
@@ -3705,6 +3711,8 @@ class TrainingConfig:
             ),
             moe_gemm_backend_dx=str(memory_table.get("moe_gemm_backend_dx", "")),
             moe_gemm_backend_dw=str(memory_table.get("moe_gemm_backend_dw", "")),
+            sharq_activation_decomp=memory_table.get("sharq_activation_decomp", False),
+            sharq_selector=str(memory_table.get("sharq_selector", "element24")).strip().lower(),
             moe_fused_gated_mlp=bool(memory_table.get("moe_fused_gated_mlp", False)),
             pytorch_grouped_mm_dw=bool(memory_table.get("pytorch_grouped_mm_dw", False)),
             pytorch_scaled_addmm=bool(memory_table.get("pytorch_scaled_addmm", False)),
@@ -3799,6 +3807,32 @@ class TrainingConfig:
             raise ConfigError("memory.moe_expert_autograd must be one of: " + ", ".join(MOE_EXPERT_AUTOGRAD_MODES) + ".")
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
+        if memory_cfg.sharq_selector not in {"element24", "pair48"}:
+            raise ConfigError("memory.sharq_selector must be element24 or pair48.")
+        if memory_cfg.sharq_activation_decomp and (
+            memory_cfg.frozen_weight_quantization != "nvfp4"
+            or memory_cfg.frozen_weight_quantization_strategy != "compressed_weights"
+            or memory_cfg.expert_weight_access.strip().lower() not in {"active_dequant", "chunked_dequant"}
+            or memory_cfg.moe_gemm_backend.strip().lower() != "auto"
+            or memory_cfg.moe_gemm_backend_forward.strip().lower() not in {"grouped_fp8_fp4_ref", "sharq_nvfp4_sm120"}
+            or any(str(getattr(memory_cfg, f"moe_gemm_backend_{role}")).strip() not in {"", "auto"} for role in ("dx", "dw"))
+            or memory_cfg.moe_kernel_backend.strip().lower() not in {"auto", "torch"}
+            or memory_cfg.moe_expert_autograd != "standard"
+            or memory_cfg.moe_routed_gemm.strip().lower() != "disabled"
+            or memory_cfg.moe_dispatch_preprocess.strip().lower() != "host"
+            or memory_cfg.moe_dispatch_counting_sort or memory_cfg.moe_fused_gated_mlp
+            or adapter.pact_nvfp4_dataflow or temporal_feature_cache or temporal_device_policy == "oled_temporal"
+            or optimizer.in_backward_expert_step
+            or bool(memory_cfg.expert_precision_plan_path.strip())
+        ):
+            raise ConfigError("SharQ requires uniform compressed NVFP4 direct-routed experts, a grouped FP4 forward backend, standard autograd and no conflicting expert overrides.")
+        if (memory_cfg.sharq_activation_decomp
+                and memory_cfg.moe_gemm_backend_forward.strip().lower() == "sharq_nvfp4_sm120"
+                and memory_cfg.sharq_selector != "pair48"):
+            raise ConfigError("SharQ SM120 requires memory.sharq_selector='pair48'.")
+        if (memory_cfg.moe_gemm_backend_forward.strip().lower() == "sharq_nvfp4_sm120"
+                and not memory_cfg.sharq_activation_decomp):
+            raise ConfigError("sharq_nvfp4_sm120 requires memory.sharq_activation_decomp=true.")
         if memory_cfg.moe_fused_gated_mlp and (
             memory_cfg.frozen_weight_quantization.strip().lower() not in {"int8", "mxfp4", "nvfp4"}
             or memory_cfg.expert_weight_access.strip().lower() not in {"active_dequant", "chunked_dequant"}

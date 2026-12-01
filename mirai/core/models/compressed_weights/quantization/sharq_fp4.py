@@ -1,0 +1,200 @@
+"""SharQ sparse-backbone and dense-residual NVFP4 reference.
+
+The decomposition follows https://arxiv.org/abs/2606.26587 and the authors'
+pair selector in https://github.com/actypedef/SharQ. Sparse scales cover 32
+logical channels (16 retained values); dense scales cover 16 channels.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+
+from .microscaling_quant import (
+    _decode_e2m1,
+    _decode_e4m3,
+    _encode_e2m1,
+    _encode_e4m3,
+    dequantize_microscaling,
+)
+from .sm120_grouped_fp4 import GroupedFP4Payload, _ends
+
+
+@dataclass(frozen=True)
+class SharQDecomposition:
+    """Dense logical mask and decoded branches, not hardware sparse metadata."""
+
+    mask: torch.Tensor
+    sparse: torch.Tensor
+    residual: torch.Tensor
+
+
+@dataclass(frozen=True)
+class SharQWeightScaleViews:
+    """Logical scale-code views over a single canonical NVFP4 weight payload."""
+
+    dense: torch.Tensor  # [experts, N, K/16]
+    sparse: torch.Tensor  # [experts, N, K/32]
+    global_scales: torch.Tensor  # per-expert FP32 decode multipliers
+
+
+def sharq_weight_scale_views(payload: GroupedFP4Payload) -> SharQWeightScaleViews:
+    """Expose exact scale views; mismatched 16-channel scales cannot share a 32-scale."""
+    payload.validate()
+    n, k = payload.meta.shape
+    if payload.meta.format != "nvfp4" or k % 32:
+        raise ValueError("SharQ scale views require row-aligned NVFP4 K divisible by 32")
+    dense = payload.scales.reshape(-1, n, k // 16)
+    if not torch.equal(dense[..., 0::2], dense[..., 1::2]):
+        raise ValueError("SharQ sparse 32-channel weight scales require equal adjacent dense scales")
+    return SharQWeightScaleViews(dense, dense[..., 0::2], payload.global_scales)
+
+
+def _mask(inputs: torch.Tensor, selector: str) -> torch.Tensor:
+    k = int(inputs.shape[1])
+    group = 4 if selector == "element24" else 8
+    padded = F.pad(inputs.float(), (0, (-k) % group))
+    if selector == "element24":
+        scores = padded.abs().reshape(inputs.shape[0], -1, 4)
+    elif selector == "pair48":
+        scores = padded.abs().reshape(inputs.shape[0], -1, 4, 2).amax(dim=-1)
+    else:
+        raise ValueError("SharQ selector must be element24 or pair48")
+    # Stable descending sort gives lower channel/pair indices priority on ties.
+    selected = torch.argsort(scores, dim=-1, descending=True, stable=True)[..., :2]
+    mask = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, selected, True)
+    if selector == "pair48":
+        mask = mask.unsqueeze(-1).expand(*mask.shape, 2)
+    return mask.reshape(inputs.shape[0], -1)[:, :k]
+
+
+def _decode_groups(values: torch.Tensor, *, group: int, global_scale: torch.Tensor) -> torch.Tensor:
+    """NVFP4 decode, with blocks aligned to each input row."""
+    k = int(values.shape[1])
+    padded = F.pad(values.float(), (0, (-k) % group))
+    blocks = padded.reshape(values.shape[0], -1, group)
+    maxima = blocks.abs().amax(dim=-1)
+    scale_codes = _encode_e4m3((maxima / 6.0) / global_scale)
+    scale = _decode_e4m3(scale_codes) * global_scale
+    safe = torch.where(scale > 0, scale, torch.ones_like(scale))
+    decoded = _decode_e2m1(_encode_e2m1(blocks / safe.unsqueeze(-1))) * scale.unsqueeze(-1)
+    return decoded.reshape(values.shape[0], -1)[:, :k]
+
+
+def sharq_decompose(inputs: torch.Tensor, *, selector: str = "element24") -> SharQDecomposition:
+    """Decode the sparse branch, then quantize its dense residual.
+
+    Short final tuples are padded with zeros before selection; padded positions
+    are removed from the logical mask. An empty row set yields empty branches.
+    Masking and quantization are non-differentiable; routed execution supplies
+    a single identity STE for their combined activation reconstruction.
+    """
+    if inputs.ndim != 2 or not inputs.is_floating_point() or inputs.shape[1] <= 0:
+        raise ValueError("SharQ activations must be a floating [rows, positive K] matrix")
+    if selector not in {"element24", "pair48"}:
+        raise ValueError("SharQ selector must be element24 or pair48")
+    if not bool(torch.isfinite(inputs).all().item()):
+        raise ValueError("SharQ activations must be finite")
+    if inputs.shape[0] == 0:
+        empty = inputs.detach().float()
+        return SharQDecomposition(torch.zeros_like(inputs, dtype=torch.bool), empty, empty)
+    source = inputs.detach().float()
+    mask = _mask(source, selector)
+    global_scale = (source.abs().amax() / (448.0 * 6.0)).clamp(min=1e-30)
+    sparse = _decode_groups(torch.where(mask, source, 0.0), group=32, global_scale=global_scale)
+    residual = _decode_groups(source - sparse, group=16, global_scale=global_scale)
+    return SharQDecomposition(mask, sparse, residual)
+
+
+def _native_forward(inputs, payload, ends, selector):
+    """Call the optional grouped_nvfp4_v1 provider with logical scale views.
+
+    The provider receives (BF16 rows, canonical packed codes, sparse K/32
+    scales, dense K/16 scales, per-expert FP32 scales, row endpoints). It owns
+    physical swizzles and sparse metadata and must implement pair48 selection,
+    per-expert activation scaling, and decoded-sparse residual construction.
+    """
+    if inputs.device.type != "cuda" or torch.cuda.get_device_capability(inputs.device) != (12, 0):
+        raise RuntimeError("SharQ native provider requires CUDA SM120")
+    n, k = payload.meta.shape
+    if (payload.meta.format != "nvfp4" or selector != "pair48" or inputs.dtype != torch.bfloat16
+            or k % 128 or k // 32 > 1024 or not inputs.is_contiguous()):
+        raise RuntimeError("SharQ native provider requires contiguous BF16, NVFP4, pair48 and K divisible by 128 (K/32 <= 1024)")
+    if not bool(torch.isfinite(inputs).all().item()):
+        raise ValueError("SharQ activations must be finite")
+    views = sharq_weight_scale_views(payload)
+    if not inputs.shape[0]:
+        return inputs.new_empty((0, n))
+    try:
+        import mirai_sharq_provider
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("SharQ SM120 provider is not installed") from exc
+    provider = getattr(mirai_sharq_provider, "grouped_nvfp4_v1", None)
+    if not callable(provider):
+        raise RuntimeError("SharQ SM120 provider does not expose grouped_nvfp4_v1")
+    result = provider(inputs, payload.codes, views.sparse, views.dense, views.global_scales, ends)
+    if not isinstance(result, torch.Tensor) or result.shape != (inputs.shape[0], n) or result.device != inputs.device or result.dtype != inputs.dtype:
+        raise RuntimeError("SharQ SM120 provider returned an incompatible output")
+    return result
+
+
+class _SharQGrouped(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inputs, codes, scales, global_scales, meta, rule, ends, selector, native):
+        ctx.save_for_backward(codes, scales, global_scales)
+        ctx.meta, ctx.ends, ctx.input_dtype = meta, ends, inputs.dtype
+        payload = GroupedFP4Payload(codes, scales, global_scales, meta, rule)
+        if native:
+            return _native_forward(inputs, payload, ends, selector)
+        pieces = []
+        start = 0
+        for expert, stop in enumerate(ends):
+            if stop > start:
+                parts = sharq_decompose(inputs[start:stop], selector=selector)
+                weight = dequantize_microscaling(codes[expert], scales[expert], global_scales[expert], meta,
+                                                dtype=torch.float32, device=inputs.device)
+                with torch.autocast(device_type=inputs.device.type, enabled=False):
+                    pieces.append(parts.sparse @ weight.t() + parts.residual @ weight.t())
+            start = stop
+        result = torch.cat(pieces) if pieces else inputs.new_empty((0, meta.shape[0]), dtype=torch.float32)
+        return result.to(inputs.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        codes, scales, global_scales = ctx.saved_tensors
+        pieces = []
+        start = 0
+        for expert, stop in enumerate(ctx.ends):
+            if stop > start:
+                weight = dequantize_microscaling(codes[expert], scales[expert], global_scales[expert], ctx.meta,
+                                                dtype=torch.float32, device=grad_output.device)
+                with torch.autocast(device_type=grad_output.device.type, enabled=False):
+                    pieces.append(grad_output[start:stop].float() @ weight)
+            start = stop
+        dx = torch.cat(pieces) if pieces else grad_output.new_empty((0, ctx.meta.shape[1]), dtype=torch.float32)
+        return dx.to(ctx.input_dtype), None, None, None, None, None, None, None, None
+
+
+def sharq_grouped_fp4(inputs: torch.Tensor, payload: GroupedFP4Payload, boundaries: torch.Tensor,
+                      *, selector: str = "element24", native: bool = False) -> torch.Tensor:
+    """Apply routed SharQ with identity activation STE and frozen packed weights.
+
+    The STE ignores the selection and rounding derivatives. Input gradients use
+    the decoded frozen weight once; separate LoRA paths keep ordinary gradients.
+    """
+    payload.validate()
+    if payload.meta.format != "nvfp4":
+        raise ValueError("SharQ requires NVFP4 frozen weights")
+    if inputs.ndim != 2 or not inputs.is_floating_point() or int(inputs.shape[1]) != payload.meta.shape[1]:
+        raise ValueError("SharQ inputs must match the packed weight reduction dimension")
+    if selector not in {"element24", "pair48"}:
+        raise ValueError("SharQ selector must be element24 or pair48")
+    if inputs.device != payload.codes.device or boundaries.device != inputs.device:
+        raise ValueError("SharQ inputs, weights and boundaries must share a device")
+    layout = _ends(boundaries, rows=int(inputs.shape[0]), columns=int(inputs.shape[1]), fmt="nvfp4")
+    if len(layout.ends) != int(payload.codes.shape[0]):
+        raise ValueError("SharQ group count must match packed expert weights")
+    return _SharQGrouped.apply(inputs, payload.codes, payload.scales, payload.global_scales,
+                                payload.meta, payload.nvfp4_scale_rule, layout.ends, selector, native)

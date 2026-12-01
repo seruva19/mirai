@@ -107,6 +107,8 @@ def _reject_gated_mlp_other_entry() -> None:
         raise RuntimeError("memory.moe_fused_gated_mlp requires the direct token-choice expert route.")
     if get_active_moe_optimization_policy().pact_nvfp4_dataflow:
         raise RuntimeError("adapter.pact_nvfp4_dataflow requires the direct token-choice expert route.")
+    if get_active_moe_optimization_policy().sharq_activation_decomp:
+        raise RuntimeError("memory.sharq_activation_decomp requires the direct token-choice expert route.")
 
 
 class _CompressedRelayExecutor:
@@ -2049,6 +2051,19 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
 
         policy = get_active_moe_optimization_policy()
+        if policy.sharq_activation_decomp and (
+            _force_reference or policy.pact_nvfp4_dataflow or policy.moe_fused_gated_mlp
+            or policy.moe_gemm_backend_forward not in {"grouped_fp8_fp4_ref", "sharq_nvfp4_sm120"}
+            or (policy.moe_gemm_backend_forward == "sharq_nvfp4_sm120" and policy.sharq_selector != "pair48")
+        ):
+            raise RuntimeError("SharQ requires a compatible grouped FP4 forward backend and selector.")
+        if not policy.sharq_activation_decomp and policy.moe_gemm_backend_forward == "sharq_nvfp4_sm120":
+            raise RuntimeError("sharq_nvfp4_sm120 requires SharQ activation decomposition.")
+        if policy.sharq_activation_decomp and (
+            getattr(self, "_temporal_expert_run", None) is not None
+            or self._expert_device_cache.admission_policy == "oled_temporal"
+        ):
+            raise RuntimeError("SharQ does not support temporal expert caching.")
         if policy.pact_nvfp4_dataflow:
             if _force_reference:
                 raise RuntimeError("PACT cannot be combined with another reference override.")
@@ -2118,7 +2133,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             "auto" if _force_reference
             else resolve_moe_gemm_backend("forward", device=tokens.device)
         )
-        native_quantized = not _force_reference and forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4"}
+        native_quantized = not _force_reference and forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120"}
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
         if get_active_moe_optimization_policy().moe_dispatch_counting_sort and (
             chunk_size <= 1 or self._whitening_calibration_observer is not None
@@ -2601,7 +2616,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             runner = self._run_direct_routed_batched_torch_grouped
         elif forward_backend == "deepgemm_fp8":
             runner = self._run_direct_routed_deepgemm_fp8
-        elif forward_backend in {"grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4"}:
+        elif forward_backend in {"grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120"}:
             runner = self._run_direct_routed_fp8_fp4
         else:  # auto or a format-owned primitive -> dispatch selects token layout
             mode = resolve_moe_dispatch_mode()
@@ -2681,6 +2696,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise RuntimeError("grouped FP8/FP4 reference requires resident unaliased expert payloads")
         if self.has_ragged_intermediate_widths() or self._routed_adapter_gate is not None:
             raise RuntimeError("grouped FP8/FP4 reference does not support ragged or gated experts")
+        from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+        policy = get_active_moe_optimization_policy()
+        if policy.sharq_activation_decomp and self.flexmoe_channel_mask_active:
+            raise RuntimeError("SharQ does not support FlexMoE channel masks")
 
         from mirai.core.moe.runtime.routed_gemm import RoutedGroupLayout
         from ..quantization.deepgemm_fp8 import routed_weighted_combine
@@ -2688,11 +2707,16 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             GroupedFP4Payload, grouped_fp8_fp4_native, grouped_fp8_fp4_reference,
         )
 
-        implementation = (
-            grouped_fp8_fp4_native
-            if resolve_moe_gemm_backend("forward", device=tokens.device) == "sm120_grouped_fp8_fp4"
-            else grouped_fp8_fp4_reference
-        )
+        forward_backend = resolve_moe_gemm_backend("forward", device=tokens.device)
+        if policy.sharq_activation_decomp:
+            from ..quantization.sharq_fp4 import sharq_grouped_fp4
+
+            def implementation(inputs, payload, boundaries):
+                return sharq_grouped_fp4(inputs, payload, boundaries, selector=policy.sharq_selector,
+                                         native=forward_backend == "sharq_nvfp4_sm120")
+        else:
+            implementation = (grouped_fp8_fp4_native if forward_backend == "sm120_grouped_fp8_fp4"
+                              else grouped_fp8_fp4_reference)
 
         sorted_assignment = torch.argsort(top_indices.reshape(-1), stable=True)
         counts = torch.bincount(top_indices.reshape(-1), minlength=self.num_experts)
@@ -2709,6 +2733,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         ends = tuple(int(value) for value in boundaries.detach().cpu().tolist())
 
         def project(key: str, inputs: torch.Tensor) -> torch.Tensor:
+            if policy.sharq_activation_decomp and any(
+                getattr(self, f"{key}_{suffix}").device != tokens.device
+                for suffix in ("mx", "mx_scale", "mx_global")
+            ):
+                raise RuntimeError("SharQ requires resident packed expert weights on the input device")
             payload = GroupedFP4Payload(
                 getattr(self, f"{key}_mx").to(tokens.device),
                 getattr(self, f"{key}_mx_scale").to(tokens.device),

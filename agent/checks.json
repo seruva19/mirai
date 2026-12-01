@@ -325,6 +325,7 @@
         "python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_moe.py -q",
         "python -m pytest mirai/core/moe/contracts/fused_gated_moe.py -q",
         "python -m pytest mirai/core/models/compressed_weights/contracts/sm120_grouped_fp4.py mirai/core/models/compressed_weights/contracts/sm120_grouped_fp4_gpu.py -q",
+        "python -m pytest mirai/core/models/compressed_weights/contracts/sharq_fp4.py mirai/core/models/compressed_weights/contracts/sharq_fp4_gpu.py -q",
         "python -m pytest mirai/core/models/adapters/contracts/pact_nvfp4_gpu.py -q -s",
         "python -m pytest tests/test_microbatch_weight_cache.py -q",
         "python -m pytest mirai/core/training/calibration/contracts/expert_input_scale.py -q",

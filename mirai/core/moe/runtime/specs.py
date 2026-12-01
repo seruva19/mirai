@@ -262,6 +262,8 @@ class MoEOptimizationPolicy:
     moe_gemm_backend_forward: str = ""
     moe_gemm_backend_dx: str = ""
     moe_gemm_backend_dw: str = ""
+    sharq_activation_decomp: bool = False
+    sharq_selector: str = "element24"
     moe_fused_gated_mlp: bool = False
     pact_nvfp4_dataflow: bool = False
     pytorch_grouped_mm_dw: bool = False
@@ -300,6 +302,9 @@ class MoEOptimizationPolicy:
         gemm_forward = normalize_moe_gemm_role_backend(self.moe_gemm_backend_forward)
         gemm_dx = normalize_moe_gemm_role_backend(self.moe_gemm_backend_dx)
         gemm_dw = normalize_moe_gemm_role_backend(self.moe_gemm_backend_dw)
+        sharq_selector = str(self.sharq_selector).strip().lower()
+        if sharq_selector not in {"element24", "pair48"}:
+            raise ValueError("memory.sharq_selector must be element24 or pair48.")
         routed_gemm = normalize_routed_gemm_mode(self.moe_routed_gemm)
         routed_tuning = str(self.moe_routed_gemm_tuning).strip().lower()
         if routed_tuning not in {"off", "online", "warmup_only"}:
@@ -422,6 +427,8 @@ class MoEOptimizationPolicy:
         object.__setattr__(self, "moe_gemm_backend_forward", gemm_forward)
         object.__setattr__(self, "moe_gemm_backend_dx", gemm_dx)
         object.__setattr__(self, "moe_gemm_backend_dw", gemm_dw)
+        object.__setattr__(self, "sharq_activation_decomp", bool(self.sharq_activation_decomp))
+        object.__setattr__(self, "sharq_selector", sharq_selector)
         object.__setattr__(self, "moe_fused_gated_mlp", bool(self.moe_fused_gated_mlp))
         object.__setattr__(self, "pact_nvfp4_dataflow", bool(self.pact_nvfp4_dataflow))
         object.__setattr__(self, "moe_routed_gemm", routed_gemm)
@@ -490,6 +497,8 @@ class MoEOptimizationPolicy:
             ),
             moe_gemm_backend_dx=getattr(memory, "moe_gemm_backend_dx", ""),
             moe_gemm_backend_dw=getattr(memory, "moe_gemm_backend_dw", ""),
+            sharq_activation_decomp=bool(getattr(memory, "sharq_activation_decomp", False)),
+            sharq_selector=getattr(memory, "sharq_selector", "element24"),
             moe_fused_gated_mlp=bool(getattr(memory, "moe_fused_gated_mlp", False)),
             pytorch_grouped_mm_dw=bool(getattr(memory, "pytorch_grouped_mm_dw", False)),
             pytorch_scaled_addmm=bool(getattr(memory, "pytorch_scaled_addmm", False)),
@@ -520,6 +529,7 @@ class MoEOptimizationPolicy:
             or self.moe_activation_backend != "torch"
             or self.moe_expert_autograd == "relay_per_expert"
             or self.moe_fused_gated_mlp
+            or self.sharq_activation_decomp
             or self.pact_nvfp4_dataflow
         )
 

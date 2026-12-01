@@ -698,6 +698,11 @@ configuration and compatibility rules are documented in
   layout are available; see [`pact_nvfp4_dataflow`](CONFIG_REFERENCE.md#pact_nvfp4_dataflow)
   for supported hosts, numerical contracts and evaluation requirements.
   [(paper)](https://arxiv.org/abs/2610.25048)
+- **SharQ sparse and residual FP4 activations** — Experimental, default-off
+  PyTorch reference for resident direct-routed NVFP4 experts, with elementwise
+  and paired sparsity selectors; see [`sharq_activation_decomp`](CONFIG_REFERENCE.md#sharq_activation_decomp)
+  for gradient, provider and evaluation requirements.
+  [(paper)](https://arxiv.org/abs/2606.26587)
 - **Fixed-support sparse high-rank deltas** — Persistent indices expose a
   small fraction of dense projection entries as a trainable full-rank update.
   [(paper)](https://arxiv.org/abs/2406.13175)
