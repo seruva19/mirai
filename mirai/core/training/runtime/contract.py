@@ -400,6 +400,11 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         in {"host", "device", "sonic"},
         "memory.moe_dispatch_preprocess must be one of: host, device, sonic.",
     )
+    _check(
+        not config.memory.moe_dispatch_counting_sort
+        or str(config.memory.moe_dispatch_preprocess).strip().lower() == "device",
+        "memory.moe_dispatch_counting_sort requires memory.moe_dispatch_preprocess='device'.",
+    )
     _warmup_rows = int(config.memory.moe_autotune_warmup_rows)
     _check(
         _warmup_rows >= 0,

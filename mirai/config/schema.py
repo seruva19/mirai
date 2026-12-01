@@ -679,6 +679,7 @@ class MemoryConfig:
     # surface; execution owners validate backend availability.
     moe_dispatch: str = "vectorized"  # vectorized|legacy|triton|triton_persistent
     moe_dispatch_preprocess: str = "host"  # host|device|sonic
+    moe_dispatch_counting_sort: bool = False
     # Zero preserves lazy first-use autotuning. Positive values tune the
     # provider-declared persistent grouped-GEMM shapes during trainer startup.
     moe_autotune_warmup_rows: int = 0
@@ -1431,6 +1432,7 @@ class TrainingConfig:
             "packed_stream_prefetch_depth",
             "moe_dispatch",
             "moe_dispatch_preprocess",
+            "moe_dispatch_counting_sort",
             "moe_autotune_warmup_rows",
             "moe_gemm_backend",
             "moe_gemm_backend_forward",
@@ -3440,6 +3442,9 @@ class TrainingConfig:
             moe_dispatch=str(memory_table.get("moe_dispatch", "vectorized")),
             moe_dispatch_preprocess=str(
                 memory_table.get("moe_dispatch_preprocess", "host")
+            ),
+            moe_dispatch_counting_sort=bool(
+                memory_table.get("moe_dispatch_counting_sort", False)
             ),
             moe_autotune_warmup_rows=int(
                 memory_table.get("moe_autotune_warmup_rows", 0)

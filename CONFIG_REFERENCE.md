@@ -3535,6 +3535,30 @@ MoE dispatch kernel. `triton` (padded count-aware grouped GEMM) and `triton_pers
 
 Owner of count/offset/stable-order preprocessing. `host` preserves per-chunk host assembly. `device` builds the plan with PyTorch device operations. `sonic` uses SonicMoE's fused general-routing metadata kernel and requires the optional `sonic-moe` package, Python 3.12+, PyTorch 2.7.1–2.9.1, and SM90, SM100, or SM120. Both device modes preserve the same `DispatchPlan`; explicit disk streaming should use `host` because device preprocessing includes idle experts.
 
+### `moe_dispatch_counting_sort`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** `true` requires `moe_dispatch_preprocess="device"`, CUDA SM80+, Triton, and chunked compressed LingBot-Video experts with chunk size > 1.
+
+Experimental stable expert counting sort for compressed LingBot-Video routed
+experts. MAGI-2 Preview and Agnes reject this policy. MegaBlocks, W4A8, DeepGEMM
+FP8 routing, routed GEMM, and per-expert execution do not consume it and are
+rejected. The
+three-kernel sorter keeps route metadata on the GPU and orders equal expert IDs
+by their original flattened slot. It accepts 1–4095 experts, at most 1,048,576
+slots, and at most 64 MiB of histogram/prefix scratch, with int32 offsets;
+out-of-range IDs fail asynchronously through separate ATen validation operations.
+Empty routes are
+supported. `false` retains the established dispatch. The sorter retains the
+ordinary differentiable score gather and does not change checkpoint state. The
+validation path is `python -m pytest tests/test_moe_expert_optimizations.py -k
+counting_sort -q` on an exclusively leased CUDA GPU; compare baseline and
+candidate latency and peak device/host memory on representative routed batches
+before drawing efficiency conclusions. Grouped expert LoRA pads execution-only
+rank dimensions to 16-byte alignment while keeping checkpoint factors at their
+configured rank.
+
 ### `moe_autotune_warmup_rows`
 
 - **Type:** int

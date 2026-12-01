@@ -4589,6 +4589,17 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     if isinstance(module, LingBotVideoRouter):
                         module.enable_int8_weight()
         access = _expert_access_from_policy(policy)
+        if policy.moe_dispatch_counting_sort:
+            if self._frozen_weight_quantization in {"", "none"}:
+                raise ValueError("counting-sort dispatch requires compressed LingBot-Video experts.")
+            if access not in {"chunked_dequant", "fused_kernel"} or policy.expert_dequant_chunk_size <= 1:
+                raise ValueError("counting-sort dispatch requires chunked expert access with chunk size > 1.")
+            if policy.kernel_backend not in {"auto", "torch", "compiled_packed", "rotated_int8"}:
+                raise ValueError("counting-sort dispatch requires a direct-routed compressed expert backend.")
+            if (policy.moe_gemm_backend_forward or policy.moe_gemm_backend) == "deepgemm_fp8":
+                raise ValueError("counting-sort dispatch is not implemented by DeepGEMM FP8 routing.")
+            if policy.moe_routed_gemm != "disabled":
+                raise ValueError("counting-sort dispatch cannot be combined with routed GEMM.")
         self._moe_optimization_policy = policy
         routed_mode = str(policy.moe_routed_gemm)
         routed_backend = None

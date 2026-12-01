@@ -396,6 +396,8 @@ configuration and compatibility rules are documented in
   operands across registered dense, per-expert, batched, and grouped projection
   paths for input-gradient computation instead of retaining their dequantized
   forward tensors in autograd.
+- **Triton counting-sort dispatch** — Experimental, opt-in stable routing
+  metadata for compressed expert execution.
 - **Paired and chunked dequantization** — Routed expert projections are
   reconstructed in bounded pairs or chunks per operation; this is not a bound
   on total process VRAM.

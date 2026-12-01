@@ -470,5 +470,165 @@ class RoutedDispatchOperationTests(unittest.TestCase):
         torch.testing.assert_close(scores.grad, actual_score_grad)
 
 
+@unittest.skipIf(torch is None, "torch not installed")
+class CountingSortDispatchTests(unittest.TestCase):
+    def test_counting_sort_cpu_reference_and_disabled_path(self) -> None:
+        from mirai.core.models.compressed_weights.execution.dispatch_preprocess import (
+            build_dispatch_plan, counting_sort_reference,
+        )
+        from mirai.core.models.compressed_weights.execution.counting_sort_triton import counting_sort_blocks
+
+        indices = torch.tensor([[2, 0, 2], [1, 0, 2], [2, 1, 0]])
+        scores = torch.randn(3, 3, requires_grad=True)
+        reference = counting_sort_reference(indices, scores, 4)
+        with active_moe_optimization_policy(MoEOptimizationPolicy()):
+            disabled = build_dispatch_plan(indices, scores, 4)
+        self.assertEqual(reference.sort_positions.tolist(), [1, 4, 8, 3, 7, 0, 2, 5, 6])
+        for field in ("counts", "starts", "offsets", "sort_positions",
+                      "sorted_token_indices", "sorted_scores", "inverse_order"):
+            torch.testing.assert_close(getattr(disabled, field), getattr(reference, field), rtol=0, atol=0)
+        empty = counting_sort_reference(indices[:0], scores[:0], 4)
+        self.assertEqual(empty.offsets.tolist(), [0, 0, 0, 0])
+        self.assertEqual(empty.sort_positions.numel(), 0)
+        with self.assertRaisesRegex(ValueError, "out-of-range"):
+            counting_sort_reference(torch.tensor([[4]]), torch.ones(1, 1), 4)
+        with self.assertRaisesRegex(ValueError, "requires"):
+            MoEOptimizationPolicy(moe_dispatch_counting_sort=True)
+        self.assertEqual(counting_sort_blocks(3072, 257), 3)
+        with self.assertRaisesRegex(ValueError, "int32"):
+            counting_sort_blocks(1, 2**31)
+        with self.assertRaisesRegex(ValueError, "scratch"):
+            counting_sort_blocks(3072, 1048576)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA required")
+    def test_counting_sort_gpu_metadata_gradients_and_no_stream_sync(self) -> None:
+        from mirai.core.models.compressed_weights.execution.dispatch_preprocess import build_dispatch_plan
+
+        if torch.cuda.get_device_capability() < (8, 0):
+            self.skipTest("counting sort requires SM80+")
+        torch.manual_seed(281)
+        indices = torch.randint(0, 17, (259, 4), device="cuda")
+        indices[:64] = 3  # repeated assignments and an imbalanced segment
+        scores = torch.randn(259, 4, device="cuda")
+        tokens = torch.randn(259, 16, device="cuda")
+        a = torch.randn(19, 5, 16, device="cuda")
+        b = torch.randn(19, 16, 5, device="cuda")
+
+        def evaluate(enabled):
+            x = tokens.detach().clone().requires_grad_()
+            s = scores.detach().clone().requires_grad_()
+            aa = a.detach().clone().requires_grad_()
+            bb = b.detach().clone().requires_grad_()
+            policy = MoEOptimizationPolicy(moe_dispatch_preprocess="device", moe_dispatch_counting_sort=enabled)
+            with active_moe_optimization_policy(policy):
+                plan = build_dispatch_plan(indices, s, 19)
+            expert = indices.reshape(-1).index_select(0, plan.sort_positions)
+            routed = x.index_select(0, plan.sorted_token_indices)
+            low = torch.bmm(aa.index_select(0, expert), routed.unsqueeze(-1))
+            projected = torch.bmm(bb.index_select(0, expert), low).squeeze(-1)
+            output = torch.zeros_like(x).index_add(0, plan.sorted_token_indices,
+                                                  projected * plan.sorted_scores[:, None])
+            loss = output.square().mean()
+            loss.backward()
+            return plan, output.detach(), loss.detach(), x.grad, s.grad, aa.grad, bb.grad
+
+        reference = evaluate(False)
+        candidate = evaluate(True)
+        for field in ("counts", "starts", "offsets", "sort_positions",
+                      "sorted_token_indices", "sorted_scores", "inverse_order"):
+            torch.testing.assert_close(getattr(candidate[0], field), getattr(reference[0], field), rtol=0, atol=0)
+        for actual, expected in zip(candidate[1:], reference[1:]):
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        large_indices = torch.randint(0, 3072, (257, 2), device="cuda")
+        large_scores = torch.randn(257, 2, device="cuda")
+        with active_moe_optimization_policy(MoEOptimizationPolicy()):
+            large_reference = build_dispatch_plan(large_indices, large_scores, 3072)
+        with active_moe_optimization_policy(MoEOptimizationPolicy(moe_dispatch_preprocess="device", moe_dispatch_counting_sort=True)):
+            large_actual = build_dispatch_plan(large_indices, large_scores, 3072)
+        for field in ("counts", "starts", "offsets", "sort_positions", "inverse_order"):
+            torch.testing.assert_close(getattr(large_actual, field), getattr(large_reference, field), rtol=0, atol=0)
+        with active_moe_optimization_policy(MoEOptimizationPolicy(moe_dispatch_preprocess="device", moe_dispatch_counting_sort=True)):
+            empty = build_dispatch_plan(indices[:0], scores[:0], 19)
+            self.assertEqual(empty.sort_positions.numel(), 0)
+            build_dispatch_plan(indices, scores, 19)  # compile outside the measured region
+            torch.cuda.synchronize()
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                     torch.profiler.ProfilerActivity.CUDA]) as profile:
+                with torch.profiler.record_function("counting_sort_region"):
+                    build_dispatch_plan(indices, scores, 19)
+                torch.cuda.synchronize()
+            for event in profile.events():
+                if "cudaStreamSynchronize" not in event.name:
+                    continue
+                parent = event.cpu_parent
+                while parent is not None:
+                    self.assertNotEqual(parent.name, "counting_sort_region")
+                    parent = parent.cpu_parent
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA required")
+    def test_counting_sort_compressed_expert_training_parity(self) -> None:
+        if torch.cuda.get_device_capability() < (8, 0):
+            self.skipTest("counting sort requires SM80+")
+        torch.manual_seed(97)
+        module = CompressedGroupedExperts.from_empty(
+            num_experts=4, group_sizes=16, expert_weight_access="chunked_dequant",
+            expert_dequant_chunk_size=2, quant_format="int8",
+        )
+        for key in ("w1", "w2", "w3"):
+            module.load_dense_weight(key, torch.randn(4, 16, 16) * 0.1)
+            adapter = module.attach_expert_lora(tensor_name=key, adapter_name=key, rank=5, alpha=5)
+            with torch.no_grad():
+                adapter.lora_b.normal_(std=0.1)
+        module.cuda()
+        base_tokens = torch.randn(131, 16, device="cuda")
+        base_scores = torch.randn(131, 2, device="cuda")
+        ids = torch.arange(131, device="cuda") % 3
+        indices = torch.stack((ids, (ids + 1) % 3), dim=1)
+
+        def run(enabled):
+            module.zero_grad(set_to_none=True)
+            x = base_tokens.detach().clone().requires_grad_()
+            scores = base_scores.detach().clone().requires_grad_()
+            policy = MoEOptimizationPolicy(moe_dispatch_preprocess="device", moe_dispatch_counting_sort=enabled)
+            with active_moe_optimization_policy(policy):
+                output = module.run_direct_routed(x, scores, indices)
+                loss = output.square().mean()
+                loss.backward()
+            adapters = tuple(p.grad.detach().clone() for p in module.parameters() if p.requires_grad)
+            return output.detach(), loss.detach(), x.grad.detach(), scores.grad.detach(), adapters
+
+        reference, candidate = run(False), run(True)
+        for actual, expected in zip(candidate[:4], reference[:4]):
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        for actual, expected in zip(candidate[4], reference[4]):
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA required")
+    def test_counting_sort_odd_rank_grouped_lora(self) -> None:
+        from mirai.core.models.compressed_weights.execution.active_expert_lora import ActiveExpertLoRA
+        from mirai.core.moe.runtime.gemm import probe_backend
+
+        if not probe_backend("torch_grouped", device=torch.device("cuda")).available:
+            self.skipTest("framework grouped_mm unavailable")
+        torch.manual_seed(33)
+        adapter = ActiveExpertLoRA(adapter_name="test", num_experts=3, in_features=16,
+                                   out_features=16, rank=5, alpha=5).cuda().bfloat16()
+        with torch.no_grad():
+            adapter.lora_b.normal_()
+        x = torch.randn(7, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        reference_x = x.detach().clone().requires_grad_()
+        offsets = torch.tensor([2, 2, 7], device="cuda", dtype=torch.int32)
+        output = adapter.grouped_forward(x, offsets=offsets)
+        expected = torch.cat((adapter(reference_x[:2], expert_idx=0),
+                              adapter(reference_x[2:], expert_idx=2)))
+        self.assertEqual(tuple(adapter.lora_a.shape), (3, 5, 16))
+        self.assertEqual(tuple(adapter.lora_b.shape), (3, 16, 5))
+        torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
+        grads = torch.autograd.grad(output.float().sum(), (x, adapter.lora_a, adapter.lora_b), retain_graph=True)
+        expected_grads = torch.autograd.grad(expected.float().sum(), (reference_x, adapter.lora_a, adapter.lora_b))
+        for actual, expected in zip(grads, expected_grads):
+            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
 if __name__ == "__main__":
     unittest.main()

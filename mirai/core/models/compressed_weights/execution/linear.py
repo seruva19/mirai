@@ -130,15 +130,40 @@ if torch is not None:
         """MegaBlocks grouped linear without retaining its floating weight stack."""
 
         @staticmethod
-        def forward(ctx, x, owner, key, counts, grouped_gemm_ops):
+        def forward(ctx, x, owner, key, batch_sizes, grouped_gemm_ops):
+            if owner._packed_source is not None or owner._physical_weight_provider is not None:
+                raise RuntimeError("MegaBlocks requires resident packed expert tensors.")
             weight = owner._dequantize(str(key), dtype=x.dtype, device=x.device)
-            batch_sizes = counts.detach().to(device="cpu", dtype=torch.int64)
             output = grouped_gemm_ops.gmm(x, weight, batch_sizes, trans_b=True)
-            ctx.owner = owner
-            ctx.key = str(key)
-            ctx.counts = tuple(int(value) for value in batch_sizes.tolist())
+            # Module residency may replace buffers before backward. Retain the
+            # packed fields for this projection, never the materialized weight.
+            key = str(key)
+            state = {
+                "_buffers": {
+                    name: value for name, value in owner._buffers.items()
+                    if name.startswith(f"{key}_")
+                },
+                "_parameters": {}, "_modules": {},
+                "_packed_source": None, "_physical_weight_provider": None,
+                "_quant_format": owner._quant_format,
+                "num_experts": owner.num_experts,
+                "_nf4_meta": owner._nf4_meta,
+                "_expert_rotation_keys": frozenset(owner._expert_rotation_keys),
+            }
+            for name in ("_nf4_shapes", "_gguf_shapes", "_microscaling_shapes",
+                         "_microscaling_meta", "_w4a8_metadata", "_blockwise_fp8_meta"):
+                values = getattr(owner, name, {})
+                state[name] = {key: values[key]} if key in values else {}
+            group_size = f"{key}_group_size"
+            if hasattr(owner, group_size):
+                state[group_size] = getattr(owner, group_size)
+            snapshot = object.__new__(type(owner))
+            snapshot.__dict__ = state
+            ctx.owner = snapshot
+            ctx.key = key
+            ctx.batch_sizes = batch_sizes
+            ctx.grouped_gemm_ops = grouped_gemm_ops
             ctx.input_dtype = x.dtype
-            ctx.input_shape = tuple(int(dim) for dim in x.shape)
             return output
 
         @staticmethod
@@ -148,20 +173,12 @@ if torch is not None:
                 dtype=ctx.input_dtype,
                 device=grad_output.device,
             )
-            grad_input = torch.empty(
-                ctx.input_shape,
-                dtype=ctx.input_dtype,
-                device=grad_output.device,
+            grad_input = ctx.grouped_gemm_ops.gmm(
+                grad_output.to(dtype=ctx.input_dtype).contiguous(),
+                weight,
+                ctx.batch_sizes,
+                trans_b=False,
             )
-            offset = 0
-            for expert_idx, count in enumerate(ctx.counts):
-                end = offset + count
-                if count:
-                    grad_input[offset:end] = (
-                        grad_output[offset:end].to(dtype=ctx.input_dtype)
-                        @ weight[expert_idx]
-                    )
-                offset = end
             return grad_input, None, None, None, None
 
     class _FrozenDequantBatchedLinearPair(torch.autograd.Function):

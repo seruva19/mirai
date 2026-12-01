@@ -45,6 +45,45 @@ def sonic_dispatch_preprocess_available() -> bool:
     return importlib.util.find_spec("sonicmoe") is not None
 
 
+def _validate_counting_sort_inputs(top_indices: Tensor, top_scores: Tensor, num_experts: int) -> None:
+    if top_indices.ndim != 2 or top_scores.shape != top_indices.shape:
+        raise ValueError("counting sort requires matching [tokens, top_k] tensors.")
+    if top_indices.device != top_scores.device:
+        raise ValueError("counting sort indices and scores must share a device.")
+    if top_indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError("counting sort expert ids must be int32 or int64.")
+    if int(top_indices.shape[1]) <= 0 or int(num_experts) <= 0:
+        raise ValueError("counting sort requires positive top_k and expert count.")
+    if top_indices.numel() >= 2**31:
+        raise ValueError("counting sort exceeds the int32 slot range.")
+
+
+def counting_sort_reference(top_indices: Tensor, top_scores: Tensor, num_experts: int) -> DispatchPlan:
+    """CPU reference using the same stable flat-slot ordering as the GPU sort."""
+    _validate_counting_sort_inputs(top_indices, top_scores, num_experts)
+    if top_indices.device.type != "cpu":
+        raise ValueError("counting_sort_reference requires CPU tensors.")
+    if bool(((top_indices < 0) | (top_indices >= num_experts)).any()):
+        raise ValueError("counting sort received an out-of-range expert id.")
+    return _build_device_dispatch_plan(top_indices, top_scores, num_experts)
+
+
+def _build_counting_sort_plan(top_indices: Tensor, top_scores: Tensor, num_experts: int) -> DispatchPlan:
+    _validate_counting_sort_inputs(top_indices, top_scores, num_experts)
+    from .counting_sort_triton import counting_sort_metadata
+
+    counts, starts, offsets, positions, tokens, inverse = counting_sort_metadata(
+        top_indices, int(num_experts)
+    )
+    return DispatchPlan(
+        counts=counts, starts=starts, offsets=offsets, sort_positions=positions,
+        sorted_token_indices=tokens,
+        sorted_scores=top_scores.reshape(-1).index_select(0, positions),
+        inverse_order=inverse, total_slots=int(top_indices.numel()),
+        top_k=int(top_indices.shape[1]), max_count_bound=int(top_indices.numel()),
+    )
+
+
 def _build_sonic_dispatch_plan(
     top_indices: Tensor,
     top_scores: Tensor,
@@ -139,10 +178,22 @@ def build_dispatch_plan(
     an expert segment so downstream reductions keep their exact semantics.
     """
     selected_backend = str(backend).strip().lower()
+    if selected_backend == "device":
+        from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+
+        if get_active_moe_optimization_policy().moe_dispatch_counting_sort:
+            selected_backend = "counting_sort"
+    if selected_backend == "counting_sort":
+        return _build_counting_sort_plan(top_indices, top_scores, num_experts)
     if selected_backend == "sonic":
         return _build_sonic_dispatch_plan(top_indices, top_scores, num_experts)
     if selected_backend != "device":
-        raise ValueError("dispatch-plan backend must be 'device' or 'sonic'.")
+        raise ValueError("dispatch-plan backend must be 'device', 'sonic', or 'counting_sort'.")
+
+    return _build_device_dispatch_plan(top_indices, top_scores, num_experts)
+
+
+def _build_device_dispatch_plan(top_indices: Tensor, top_scores: Tensor, num_experts: int) -> DispatchPlan:
 
     top_k = int(top_indices.shape[1])
     flat_experts = top_indices.reshape(-1)

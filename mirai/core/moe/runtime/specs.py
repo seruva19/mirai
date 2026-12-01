@@ -252,6 +252,7 @@ class MoEOptimizationPolicy:
     # Kernel and dispatch behavior is controlled only by the typed memory config.
     moe_dispatch: str = "vectorized"
     moe_dispatch_preprocess: str = "host"
+    moe_dispatch_counting_sort: bool = False
     moe_gemm_backend: str = "auto"
     moe_gemm_backend_forward: str = ""
     moe_gemm_backend_dx: str = ""
@@ -281,6 +282,11 @@ class MoEOptimizationPolicy:
         dispatch_preprocess = normalize_moe_dispatch_preprocess(
             self.moe_dispatch_preprocess
         )
+        if self.moe_dispatch_counting_sort and dispatch_preprocess != "device":
+            raise ValueError(
+                "memory.moe_dispatch_counting_sort requires "
+                "memory.moe_dispatch_preprocess='device'."
+            )
         gemm_backend = normalize_moe_gemm_backend(self.moe_gemm_backend)
         gemm_forward = normalize_moe_gemm_role_backend(self.moe_gemm_backend_forward)
         gemm_dx = normalize_moe_gemm_role_backend(self.moe_gemm_backend_dx)
@@ -388,6 +394,7 @@ class MoEOptimizationPolicy:
         object.__setattr__(self, "quantize_experts_on_load", bool(self.quantize_experts_on_load))
         object.__setattr__(self, "moe_dispatch", dispatch)
         object.__setattr__(self, "moe_dispatch_preprocess", dispatch_preprocess)
+        object.__setattr__(self, "moe_dispatch_counting_sort", bool(self.moe_dispatch_counting_sort))
         object.__setattr__(self, "moe_gemm_backend", gemm_backend)
         object.__setattr__(self, "moe_gemm_backend_forward", gemm_forward)
         object.__setattr__(self, "moe_gemm_backend_dx", gemm_dx)
@@ -448,6 +455,7 @@ class MoEOptimizationPolicy:
             moe_dispatch_preprocess=getattr(
                 memory, "moe_dispatch_preprocess", "host"
             ),
+            moe_dispatch_counting_sort=getattr(memory, "moe_dispatch_counting_sort", False),
             moe_gemm_backend=getattr(memory, "moe_gemm_backend", "auto"),
             moe_gemm_backend_forward=getattr(
                 memory, "moe_gemm_backend_forward", ""

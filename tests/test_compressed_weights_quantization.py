@@ -466,10 +466,9 @@ class CompressedWeightQuantizationTests(unittest.TestCase):
         class _GroupedGemmOps:
             @staticmethod
             def gmm(inputs, weights, batch_sizes, *, trans_b):
-                assert trans_b
                 return torch.cat(
                     [
-                        part @ weights[index].transpose(-2, -1)
+                        part @ (weights[index].transpose(-2, -1) if trans_b else weights[index])
                         for index, part in enumerate(
                             torch.split(inputs, batch_sizes.tolist())
                         )
@@ -506,6 +505,9 @@ class CompressedWeightQuantizationTests(unittest.TestCase):
 
         self.assertEqual(saved, [])
         torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+        # A residency transition can replace the module's packed tensors before
+        # backward; rematerialization must use the forward projection's state.
+        module._set_buffer("w1_int8", torch.zeros_like(module.w1_int8))
         grad = torch.randn_like(actual)
         actual.backward(grad)
         expected.backward(grad)
@@ -515,6 +517,43 @@ class CompressedWeightQuantizationTests(unittest.TestCase):
             rtol=0.0,
             atol=0.0,
         )
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA required")
+    def test_megablocks_cuda_grouped_backward_and_adapter(self) -> None:
+        if torch.cuda.get_device_capability() < (8, 0):
+            self.skipTest("grouped GEMM probe requires SM80+")
+        try:
+            from grouped_gemm import ops
+        except (ImportError, OSError):
+            self.skipTest("grouped_gemm CUDA extension is not installed")
+
+        class _Experts(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.num_experts = 3
+                for key in ("w1", "w2", "w3"):
+                    setattr(self, key, nn.Parameter(torch.randn(3, 32, 32), requires_grad=False))
+
+        torch.manual_seed(1271)
+        module = CompressedGroupedExperts(_Experts(), group_sizes=16).cuda()
+        adapter = module.attach_expert_lora(tensor_name="w1", adapter_name="probe", rank=8, alpha=8).cuda().bfloat16()
+        with torch.no_grad():
+            adapter.lora_b.normal_()
+        counts = torch.tensor([16, 0, 16], device="cuda", dtype=torch.int64)
+        x = torch.randn(32, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        ref_x = x.detach().clone().requires_grad_()
+        weight = module._dequantize("w1", dtype=x.dtype, device=x.device)
+        actual = module.megablocks_linear("w1", x, counts=counts, grouped_gemm_ops=ops)
+        expected = torch.cat([
+            torch.nn.functional.linear(ref_x[start:stop], weight[index])
+            + adapter(ref_x[start:stop], expert_idx=index)
+            for index, (start, stop) in enumerate(((0, 16), (16, 16), (16, 32)))
+        ])
+        loss, ref_loss = actual.float().square().mean(), expected.float().square().mean()
+        grads = torch.autograd.grad(loss, (x, adapter.lora_a, adapter.lora_b))
+        ref_grads = torch.autograd.grad(ref_loss, (ref_x, adapter.lora_a, adapter.lora_b))
+        for value, reference in ((actual, expected), (loss, ref_loss), *zip(grads, ref_grads)):
+            torch.testing.assert_close(value, reference, rtol=2e-2, atol=2e-2)
 
     def test_dense_compressed_linear_does_not_save_materialized_weight(self) -> None:
         torch.manual_seed(121)

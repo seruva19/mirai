@@ -1898,6 +1898,19 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "may only be selected"):
                     validate_training_runtime_config(cfg)
 
+    def test_counting_sort_config_default_and_requirement(self) -> None:
+        default = TrainingConfig.from_dict({})
+        self.assertFalse(default.memory.moe_dispatch_counting_sort)
+        enabled = TrainingConfig.from_dict({"memory": {
+            "moe_dispatch_preprocess": "device", "moe_dispatch_counting_sort": True,
+        }})
+        self.assertTrue(enabled.memory.moe_dispatch_counting_sort)
+        from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
+        self.assertTrue(MoEOptimizationPolicy.from_memory_config(enabled.memory).moe_dispatch_counting_sort)
+        invalid = TrainingConfig.from_dict({"memory": {"moe_dispatch_counting_sort": True}})
+        with self.assertRaisesRegex(ValueError, "moe_dispatch_preprocess"):
+            validate_training_runtime_config(invalid)
+
     def test_deepgemm_fp8_requires_fp8_quantization(self) -> None:
         cfg = load_config(
             self._write(

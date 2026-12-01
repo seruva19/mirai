@@ -350,8 +350,11 @@ class ActiveExpertLoRA(nn.Module):
         return expert_idx
 
     def grouped_forward(self, x: torch.Tensor, *, offsets: torch.Tensor) -> torch.Tensor:
-        if not hasattr(torch, "_grouped_mm") or x.device.type != "cuda":
-            raise RuntimeError("Grouped expert LoRA requires CUDA torch._grouped_mm.")
+        from mirai.core.moe.runtime.gemm import grouped_mm_op, run_grouped_mm
+
+        op = grouped_mm_op()
+        if op is None or x.device.type != "cuda":
+            raise RuntimeError("Grouped expert LoRA requires CUDA grouped_mm.")
         if self._activation_calibration_observer is not None:
             starts = torch.cat((offsets.new_zeros(1), offsets[:-1]))
             self._observe_segmented(
@@ -383,7 +386,7 @@ class ActiveExpertLoRA(nn.Module):
         if rank_padding:
             grouped_a = F.pad(grouped_a, (0, rank_padding))
             grouped_b = F.pad(grouped_b, (0, 0, 0, rank_padding))
-        low_rank = torch._grouped_mm(x, grouped_a, offs=offsets)
+        low_rank = run_grouped_mm(op, x, grouped_a, offsets)
         if rank_padding:
             masked_low_rank = self._apply_timestep_rank_mask(
                 low_rank[..., : self.rank]
@@ -396,7 +399,7 @@ class ActiveExpertLoRA(nn.Module):
             * self._lora_scale
             * self._rank_schedule_scale
         )
-        out = torch._grouped_mm(low_rank, grouped_b, offs=offsets) * scale
+        out = run_grouped_mm(op, low_rank, grouped_b, offsets) * scale
         cond = self._condenser_delta(x)
         if cond is not None:
             out = out + cond
@@ -619,6 +622,7 @@ class ActiveExpertLoRA(nn.Module):
         *,
         counts: torch.Tensor,
         grouped_gemm_ops: Any,
+        batch_sizes: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self._activation_calibration_observer is not None:
             self._observe_segmented(
@@ -638,7 +642,8 @@ class ActiveExpertLoRA(nn.Module):
         )
         if self.training and self._rank_dropout > 0.0:
             x = F.dropout(x, p=self._rank_dropout, training=True)
-        batch_sizes = counts.detach().to(device="cpu", dtype=torch.int64)
+        if batch_sizes is None:
+            batch_sizes = counts.detach().to(device="cpu", dtype=torch.int64)
         low_rank = self._apply_timestep_rank_mask(
             grouped_gemm_ops.gmm(x, a, batch_sizes, trans_b=True)
         )

@@ -942,17 +942,20 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         *,
         counts: torch.Tensor,
         grouped_gemm_ops: Any,
+        batch_sizes: torch.Tensor | None = None,
     ) -> torch.Tensor:
         self._require_native_activation_support()
         if self.prefers_for_loop():
             raise RuntimeError(
                 "MegaBlocks grouped execution requires resident full_dequant experts."
             )
+        if batch_sizes is None:
+            batch_sizes = counts.detach().to(device="cpu", dtype=torch.int64)
         output = _FrozenDequantMegaBlocksLinear.apply(
             x,
             self,
             str(key),
-            counts,
+            batch_sizes,
             grouped_gemm_ops,
         )
         adapter = self.expert_lora[key] if key in self.expert_lora else None
@@ -961,6 +964,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 x,
                 counts=counts,
                 grouped_gemm_ops=grouped_gemm_ops,
+                batch_sizes=batch_sizes,
             )
         return output
 
@@ -978,12 +982,14 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             )
         if tokens.device.type != "cuda":
             raise RuntimeError("MegaBlocks grouped experts require CUDA tensors.")
+        batch_sizes = counts.detach().to(device="cpu", dtype=torch.int64)
         primary_role = "gate" if self.expert_mlp_spec.uses_gated_product else "input"
         primary = self.megablocks_linear(
             self.projection_for_role(primary_role),
             tokens,
             counts=counts,
             grouped_gemm_ops=grouped_gemm_ops,
+            batch_sizes=batch_sizes,
         )
         secondary = None
         if self.expert_mlp_spec.uses_gated_product:
@@ -992,6 +998,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 tokens,
                 counts=counts,
                 grouped_gemm_ops=grouped_gemm_ops,
+                batch_sizes=batch_sizes,
             )
         return self.megablocks_linear(
             self.projection_for_role("down"),
@@ -1000,6 +1007,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             ),
             counts=counts,
             grouped_gemm_ops=grouped_gemm_ops,
+            batch_sizes=batch_sizes,
         )
 
     def _capture_and_return_sorted_intermediate(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -1995,6 +2003,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             chunk_size = 1
         forward_backend = resolve_moe_gemm_backend("forward", device=tokens.device)
         native_quantized = forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16"}
+        from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+        if get_active_moe_optimization_policy().moe_dispatch_counting_sort and (
+            chunk_size <= 1 or self._whitening_calibration_observer is not None
+            or self._flexmoe_taylor_observer is not None
+        ):
+            raise RuntimeError("counting-sort dispatch requires batched routed expert execution.")
         if native_quantized and self._whitening_calibration_observer is not None:
             raise RuntimeError("Native quantized routed execution does not support whitening calibration.")
         if (chunk_size > 1 or native_quantized) and self._whitening_calibration_observer is None:
