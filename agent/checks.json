@@ -30,6 +30,9 @@
     {"path": "mirai/core/moe/runtime/expert_feature_cache.py", "checks": ["inference", "residency", "static"]},
     {"path": "mirai/core/moe/runtime/temporal_expert_cache.py", "checks": ["residency", "static"]},
     {"path": "mirai/core/moe/contracts/temporal_expert_cache.py", "checks": ["residency", "static"]},
+    {"path": "mirai/core/moe/runtime/dynamic_expert_folding.py", "checks": ["moe_routing", "residency", "static"]},
+    {"path": "mirai/core/moe/contracts/dynamic_expert_folding.py", "checks": ["moe_routing", "residency", "static"]},
+    {"path": "mirai/core/moe/contracts/dynamic_expert_folding_gpu.py", "checks": ["residency", "static"]},
     {"path": "mirai/core/moe/runtime/hetero_cpu_gpu_balance.py", "checks": ["moe_routing", "residency", "static"]},
     {"path": "mirai/core/moe/contracts/hetero_cpu_gpu_balance.py", "checks": ["moe_routing", "residency", "static"]},
     {"path": "mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py", "checks": ["residency", "static"]},
@@ -258,6 +261,7 @@
         "paths": ["mirai/core/moe/", "mirai/core/models/testbed/", "mirai/core/parity/", "mirai/vendors/qwen3_moe_fused/", "mirai/core/training/calibration/esea.py", "scripts/tools/calibrate_esea.py", "scripts/tools/calibrate_routing_agreement.py", "scripts/tools/evaluate_domain_routing.py", "scripts/tools/evaluate_local_routing_cache.py", "scripts/tools/estimate_moe_capacity.py", "scripts/tools/router_health_report.py", "scripts/tools/router_quantization_agreement.py"],
       "commands": [
         "python -m pytest tests/test_sparse_moe_contract.py tests/test_grouped_mm_chunking.py tests/test_routing_collapse_telemetry.py mirai/core/moe/contracts/training_losses.py mirai/core/moe/contracts/dynamic_topk.py mirai/core/moe/contracts/spatiotemporal_routing.py mirai/core/moe/contracts/runtime_controls.py mirai/core/moe/contracts/autotune_warmup.py mirai/core/moe/contracts/expert_transfer_profile.py mirai/core/moe/contracts/domain_routing_testbed.py mirai/core/moe/contracts/local_routing.py mirai/core/moe/contracts/lightweight_experts.py mirai/core/moe/contracts/adjugate_experts.py mirai/core/moe/contracts/decoupled_routing.py mirai/core/moe/contracts/chain_of_experts.py mirai/core/moe/contracts/selective_sinkhorn.py mirai/core/moe/contracts/prototypical_routing.py mirai/core/moe/contracts/sharp_moe.py mirai/core/moe/contracts/mixture_of_depths.py mirai/core/moe/contracts/timestep_capacity.py mirai/core/moe/contracts/layer_router_policy.py mirai/core/moe/contracts/progressive_sparsification.py mirai/core/moe/contracts/balance_schedule.py mirai/core/moe/contracts/global_batch_balance.py mirai/core/moe/contracts/subset_routing.py mirai/core/moe/contracts/routing_health.py mirai/core/moe/contracts/parity.py -q",
+        "python -m pytest mirai/core/moe/contracts/dynamic_expert_folding.py -q",
         "python -m pytest mirai/core/moe/contracts/esea_schedule.py -q",
         "python -m pytest mirai/core/moe/contracts/relay_recompute.py -q",
         "python -m pytest mirai/core/moe/contracts/fused_gated_moe.py -q",
@@ -351,6 +355,7 @@
         "python -m pytest mirai/core/moe/contracts/relay_recompute.py mirai/core/moe/contracts/relay_recompute_gpu.py -q -s",
         "python -m pytest mirai/core/moe/contracts/fused_gated_moe_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/temporal_expert_cache.py -q",
+        "python -m pytest mirai/core/moe/contracts/dynamic_expert_folding.py mirai/core/moe/contracts/dynamic_expert_folding_gpu.py -q",
         "python -m pytest mirai/core/training/residency/contracts/unified_paged_pool.py mirai/core/training/residency/contracts/unified_paged_pool_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/hetero_cpu_gpu_balance.py mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py -q"
       ],

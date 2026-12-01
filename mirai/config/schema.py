@@ -381,6 +381,7 @@ class InferenceConfig:
     temporal_expert_feature_cache_cosine_threshold: float = 0.99
     temporal_expert_feature_cache_max_reuse_span: int = 2
     temporal_expert_feature_cache_capacity_gib: float = 0.0
+    expert_folding_mode: str = "off"
     # Bound routed-expert activation workspace without changing routing.
     moe_token_chunk_size: int = 0
     # Inference-entrypoint frozen-weight block residency. 0 keeps the denoiser
@@ -858,6 +859,7 @@ class TrainingConfig:
                 "temporal_expert_feature_cache_cosine_threshold",
                 "temporal_expert_feature_cache_max_reuse_span",
                 "temporal_expert_feature_cache_capacity_gib",
+                "expert_folding_mode",
                 "moe_token_chunk_size",
                 "blocks_to_swap",
                 "block_swap_mode",
@@ -913,9 +915,14 @@ class TrainingConfig:
         )
         if inference_moe_token_chunk_size < 0:
             raise ConfigError("inference.moe_token_chunk_size must be >= 0.")
+        expert_folding_mode = str(inference_table.get("expert_folding_mode", "off")).strip().lower()
+        if expert_folding_mode not in {"off", "video_warmup_pruning"}:
+            raise ConfigError("inference.expert_folding_mode must be 'off' or 'video_warmup_pruning'.")
         temporal_feature_cache = inference_table.get("temporal_expert_feature_cache", False)
         if not isinstance(temporal_feature_cache, bool):
             raise ConfigError("inference.temporal_expert_feature_cache must be a boolean.")
+        if expert_folding_mode != "off" and (temporal_feature_cache or inference_moe_token_chunk_size > 0):
+            raise ConfigError("Video warmup pruning is incompatible with temporal feature reuse or token chunking.")
         temporal_threshold_raw = inference_table.get(
             "temporal_expert_feature_cache_cosine_threshold", 0.99
         )
@@ -1164,6 +1171,8 @@ class TrainingConfig:
                 "inference.temporal_expert_feature_cache requires "
                 "inference.expert_feature_cache='off'."
             )
+        if expert_folding_mode != "off" and expert_feature_cache_policy.enabled:
+            raise ConfigError("Video warmup pruning is incompatible with expert feature caching.")
         if expert_feature_cache_policy.enabled:
             # Branch-level reuse needs the grouped expert-execution seam: the
             # per-expert reference loop and the fused kernel both produce only a
@@ -4121,6 +4130,7 @@ class TrainingConfig:
                 temporal_expert_feature_cache_cosine_threshold=temporal_threshold,
                 temporal_expert_feature_cache_max_reuse_span=temporal_max_reuse_span,
                 temporal_expert_feature_cache_capacity_gib=temporal_capacity,
+                expert_folding_mode=expert_folding_mode,
                 moe_token_chunk_size=inference_moe_token_chunk_size,
                 blocks_to_swap=inference_blocks_to_swap,
                 block_swap_mode=inference_block_swap_mode,

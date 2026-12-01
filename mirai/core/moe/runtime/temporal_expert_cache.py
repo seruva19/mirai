@@ -208,12 +208,15 @@ class TemporalExpertRun:
         feature_span: int,
         feature_capacity_bytes: int,
         prefetch_cache: ExpertDeviceCache | None,
+        warmup_pruning: bool = False,
+        version_module: torch.nn.Module | None = None,
     ) -> None:
         if not layers or len({layer.name for layer in layers}) != len(layers):
             raise ValueError("Temporal execution requires uniquely named expert layers.")
         self.layers = layers
         self._planner = planner
         self._route_reservation = f"temporal_route_tables:{id(self)}"
+        self._pruning_reservation = f"video_warmup_pruning:{id(self)}"
         self.device = torch.device(device)
         if self.device.type != "cuda" or self.device.index is None:
             raise ValueError("Temporal expert execution requires a concrete CUDA device.")
@@ -246,6 +249,16 @@ class TemporalExpertRun:
         self._tables: dict[str, torch.Tensor] = {}
         self._hosts: dict[str, torch.Tensor] = {}
         self._prefetch_stream = None
+        self._pruner = None
+        self._version_module = version_module
+        self._version_signature = None
+        if warmup_pruning:
+            if version_module is None or feature_threshold is not None:
+                raise ValueError("Warmup pruning needs a versioned model and excludes feature reuse.")
+            from .dynamic_expert_folding import VideoWarmupPruner, module_version_signature
+
+            self._pruner = VideoWarmupPruner()
+            self._version_signature = module_version_signature(version_module)
         if prefetch_cache is not None:
             max_experts = max(int(layer.owner.num_experts) for layer in layers)
             self._history = TemporalRouteHistory(max_layers=2 * len(layers), max_experts=max_experts)
@@ -284,6 +297,20 @@ class TemporalExpertRun:
             except BaseException:
                 planner.release(self._route_reservation)
                 raise
+        if self._pruner is not None:
+            try:
+                planner.replace(self._pruning_reservation,
+                                2 * sum(int(layer.owner.num_experts) for layer in layers) * 9)
+            except BaseException:
+                planner.release(self._route_reservation)
+                raise
+
+    def _check_pruning_version(self) -> None:
+        if self._pruner is not None:
+            from .dynamic_expert_folding import module_version_signature
+
+            if module_version_signature(self._version_module) != self._version_signature:
+                raise RuntimeError("Model state changed during video warmup pruning.")
 
     def _lineage(self, layer: TemporalExpertLayer, branch: str) -> TemporalExpertLineage:
         return TemporalExpertLineage(
@@ -312,6 +339,7 @@ class TemporalExpertRun:
             raise ValueError("Temporal branch boundaries are invalid or nested.")
         if torch.cuda.current_stream(self.device) != self._compute_stream:
             raise RuntimeError("Temporal expert execution requires one compute stream per generation.")
+        self._check_pruning_version()
         if self._history is not None:
             self._consume_counts(branch)
             assert self._prefetcher is not None and self._prefetch_stream is not None
@@ -344,6 +372,7 @@ class TemporalExpertRun:
             raise RuntimeError("Temporal expert execution changed compute streams.")
         if len(self._visited) != len(self.layers):
             raise RuntimeError("Temporal execution requires exactly one visit per expert layer and branch.")
+        self._check_pruning_version()
         if self._history is not None:
             branch = self._branch
             host = self._hosts[branch]
@@ -368,6 +397,11 @@ class TemporalExpertRun:
                 or indices.shape[0] != tokens.shape[0] or indices.shape[1] < 1):
             raise ValueError("Temporal execution requires matching token-major route tensors.")
         self._visited.add(index)
+        retained = None
+        if self._pruner is not None:
+            retained = self._pruner.observe(
+                self.layers[index].name, self._branch, self._step, indices, int(owner.num_experts)
+            )
         plan = None
         if self._feature_cache is not None:
             from mirai.core.models.compressed_weights.execution.dispatch_preprocess import build_dispatch_plan
@@ -381,6 +415,10 @@ class TemporalExpertRun:
                 flat = indices.reshape(-1).to(torch.int64)
                 counts.scatter_add_(0, flat, torch.ones_like(flat, dtype=counts.dtype))
         if self._feature_cache is None:
+            if retained is not None:
+                from .dynamic_expert_folding import run_pruned_reference
+
+                return run_pruned_reference(owner, tokens, scores, indices, retained)
             return None
         assert plan is not None
         from mirai.core.models.compressed_weights.execution.temporal import PackedTemporalExpertExecutor
@@ -406,6 +444,7 @@ class TemporalExpertRun:
             if self._feature_cache is not None:
                 self._feature_cache.reset(self.clip)
             self._planner.release(self._route_reservation)
+            self._planner.release(self._pruning_reservation)
 
 
 __all__ = ["TemporalExpertLayer", "TemporalExpertLineage", "TemporalExpertRun", "TemporalRouteHistory", "TemporalWeightPrefetcher", "rank_temporal_weight_requests"]

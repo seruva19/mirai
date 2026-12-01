@@ -290,6 +290,10 @@ configuration and compatibility rules are documented in
   grouped expert execution, is lossy against the uncached path, and reports its
   per-layer reuse and invalidation counters.
   [(paper)](https://arxiv.org/abs/2606.15615)
+- **Video warmup expert pruning** — An experimental reference retains a
+  request-specific subset after two denoising steps and drops excluded routed
+  contributions. It is disabled by default and requires model-matched,
+  paired held-out quality evidence before use.
 - **Operational runtime controls** — Synthetic-step dry-run diagnostics,
   structured metrics/events, resource telemetry, and GPU leases. Dry-run still
   constructs the configured model and therefore requires its model assets and

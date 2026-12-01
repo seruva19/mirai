@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import wraps
+from threading import RLock
 from typing import Any, Callable
 
 
@@ -13,6 +15,14 @@ _MAX_FREQUENCY = (1 << 31) - 1
 
 def _tensor_bytes(value: Any) -> int:
     return int(value.numel()) * int(value.element_size())
+
+
+def _synchronized(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._generation_lock:
+            return method(self, *args, **kwargs)
+    return wrapped
 
 
 class ExpertDeviceCache:
@@ -47,6 +57,11 @@ class ExpertDeviceCache:
         self._temporal_demand: dict[ExpertDeviceCacheKey, int] = {}
         self._pending: dict[ExpertDeviceCacheKey, tuple[Any, ExpertDeviceCacheValue]] = {}
         self._async_entries: set[ExpertDeviceCacheKey] = set()
+        # A generation is a cache lineage, not a count of individual mutations.
+        self._generation = 0
+        self._generation_lock = RLock()
+        self._readers: dict[ExpertDeviceCacheKey, int] = {}
+        self._reader_fences: list[tuple[ExpertDeviceCacheKey, Any]] = []
         self._resident_bytes = 0
         self._peak_bytes = 0
         self._hits = 0
@@ -83,6 +98,7 @@ class ExpertDeviceCache:
     def key(namespace: str, expert: int, device: Any) -> ExpertDeviceCacheKey:
         return str(namespace), int(expert), str(device)
 
+    @_synchronized
     def get(self, key: ExpertDeviceCacheKey) -> ExpertDeviceCacheValue | None:
         if not self.enabled:
             return None
@@ -104,10 +120,62 @@ class ExpertDeviceCache:
         self._hits += 1
         return entry[0]
 
+    @_synchronized
     def contains(self, key: ExpertDeviceCacheKey) -> bool:
         """Include transfers still in flight without waiting or updating recency."""
         return key in self._entries
 
+    def availability_snapshot(self) -> tuple[int, frozenset[ExpertDeviceCacheKey]]:
+        """Return the lineage and ready physical keys without changing cache state.
+
+        Pending transfers are excluded even when their event has completed but
+        has not yet been reaped. This is intentionally conservative.
+        """
+        with self._generation_lock:
+            return self._generation, frozenset(self._entries.keys() - self._pending.keys())
+
+    @_synchronized
+    def acquire(self, key: ExpertDeviceCacheKey) -> ExpertDeviceCacheLease | None:
+        """Pin a ready entry until its reader and any completion fence finish."""
+        self._reap_readers()
+        if key in self._pending:
+            return None
+        value = self.get(key)
+        if value is None:
+            return None
+        self._readers[key] = self._readers.get(key, 0) + 1
+        return ExpertDeviceCacheLease(self, key, value)
+
+    def _reap_readers(self) -> None:
+        if not self._reader_fences:
+            return
+        for key, fence in tuple(self._reader_fences):
+            if fence.query():
+                self._reader_fences.remove((key, fence))
+                self._release_reader(key)
+
+    def _release_reader(self, key: ExpertDeviceCacheKey) -> None:
+        remaining = self._readers[key] - 1
+        if remaining:
+            self._readers[key] = remaining
+        else:
+            del self._readers[key]
+
+    def put_if_generation(
+        self, key: ExpertDeviceCacheKey, value: ExpertDeviceCacheValue, *, generation: int,
+    ) -> bool:
+        """Publish an asynchronous result only into its original lineage."""
+        with self._generation_lock:
+            if generation != self._generation or key in self._entries:
+                return False
+            return self.put(key, value)
+
+    def load_ticket(self, key: ExpertDeviceCacheKey) -> ExpertDeviceCacheLoadTicket:
+        """Capture the current generation for an independently produced load."""
+        generation, _keys = self.availability_snapshot()
+        return ExpertDeviceCacheLoadTicket(self, key, generation)
+
+    @_synchronized
     def set_temporal_demand(self, scores: dict[ExpertDeviceCacheKey, int]) -> None:
         """Replace predicted next-visit load; the caller owns route lineage."""
         if self._admission_policy != "oled_temporal":
@@ -124,13 +192,15 @@ class ExpertDeviceCache:
     def _temporal_room(self, key: ExpertDeviceCacheKey, size: int) -> bool:
         """Reserve capacity without evicting an unfinished H2D transfer."""
         self._reap_pending()
+        self._reap_readers()
         prior_size = self._entries[key][1] if key in self._entries else 0
         needed = self._resident_bytes - prior_size + size - self._capacity_bytes
         if needed <= 0:
             return True
         candidate = self._temporal_demand.get(key, 0)
         victims = sorted(
-            (resident for resident in self._entries if resident != key and resident not in self._pending),
+            (resident for resident in self._entries
+             if resident != key and resident not in self._pending and resident not in self._readers),
             key=lambda resident: self._temporal_demand.get(resident, 0),
         )
         selected: list[ExpertDeviceCacheKey] = []
@@ -151,6 +221,7 @@ class ExpertDeviceCache:
             self._evictions += 1
         return True
 
+    @_synchronized
     def prefetch(
         self,
         key: ExpertDeviceCacheKey,
@@ -189,12 +260,17 @@ class ExpertDeviceCache:
         self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
         return True
 
+    @_synchronized
     def put(
         self,
         key: ExpertDeviceCacheKey,
         value: ExpertDeviceCacheValue,
     ) -> bool:
         if not self.enabled:
+            return False
+        self._reap_readers()
+        if key in self._readers:
+            self._admission_rejections += 1
             return False
         if key not in self._frequencies:
             self._observe(key)
@@ -215,6 +291,14 @@ class ExpertDeviceCache:
             self._resident_bytes += size
             self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
             return True
+        prior = self._entries.get(key)
+        needed = self._resident_bytes - (prior[1] if prior is not None else 0) + size - self._capacity_bytes
+        if needed > 0 and self._readers:
+            available = sum(entry[1] for resident, entry in self._entries.items()
+                            if resident != key and resident not in self._readers)
+            if available < needed:
+                self._admission_rejections += 1
+                return False
         prior = self._entries.pop(key, None)
         if prior is not None:
             self._resident_bytes -= prior[1]
@@ -225,22 +309,21 @@ class ExpertDeviceCache:
             and self._entries
             and self._resident_bytes + size > self._capacity_bytes
         ):
-            victim_key = min(
-                self._entries,
-                key=lambda resident_key: self._frequencies.get(resident_key, 0),
-            )
-            if candidate_frequency <= self._frequencies.get(victim_key, 0):
+            candidates = (resident for resident in self._entries if resident not in self._readers)
+            victim_key = min(candidates, key=lambda resident: self._frequencies.get(resident, 0), default=None)
+            if victim_key is None or candidate_frequency <= self._frequencies.get(victim_key, 0):
                 self._admission_rejections += 1
                 return False
         while self._entries and self._resident_bytes + size > self._capacity_bytes:
             if self._admission_policy == "routing_frequency":
                 old_key = min(
-                    self._entries,
+                    (resident for resident in self._entries if resident not in self._readers),
                     key=lambda resident_key: self._frequencies.get(resident_key, 0),
                 )
                 _old_value, old_size = self._entries.pop(old_key)
             else:
-                _old_key, (_old_value, old_size) = self._entries.popitem(last=False)
+                old_key = next(resident for resident in self._entries if resident not in self._readers)
+                _old_value, old_size = self._entries.pop(old_key)
             self._resident_bytes -= old_size
             self._evictions += 1
         self._entries[key] = (immutable_value, size)
@@ -249,14 +332,30 @@ class ExpertDeviceCache:
         return True
 
     def clear(self) -> None:
-        for event, _source in self._pending.values():
-            event.synchronize()
-        self._entries.clear()
-        self._frequencies.clear()
-        self._pending.clear()
-        self._async_entries.clear()
-        self._temporal_demand.clear()
-        self._resident_bytes = 0
+        with self._generation_lock:
+            self._reap_readers()
+            queued: dict[ExpertDeviceCacheKey, int] = {}
+            for key, _fence in self._reader_fences:
+                queued[key] = queued.get(key, 0) + 1
+            if any(count != queued.get(key, 0) for key, count in self._readers.items()):
+                raise RuntimeError("Cannot clear expert cache while entries are leased.")
+            for _key, fence in self._reader_fences:
+                synchronize = getattr(fence, "synchronize", None)
+                if not callable(synchronize):
+                    raise RuntimeError("Outstanding expert reader fence cannot be synchronized.")
+                synchronize()
+            self._reap_readers()
+            if self._readers:
+                raise RuntimeError("Expert reader fence did not complete during synchronization.")
+            for event, _source in self._pending.values():
+                event.synchronize()
+            self._generation += 1
+            self._entries.clear()
+            self._frequencies.clear()
+            self._pending.clear()
+            self._async_entries.clear()
+            self._temporal_demand.clear()
+            self._resident_bytes = 0
 
     def record_transfer_request(
         self,
@@ -324,4 +423,61 @@ class ExpertDeviceCache:
         return result
 
 
-__all__ = ["ExpertDeviceCache", "ExpertDeviceCacheKey", "ExpertDeviceCacheValue"]
+class ExpertDeviceCacheLease:
+    """A cache entry pin; CUDA readers release with a completion event."""
+
+    def __init__(self, cache: ExpertDeviceCache, key: ExpertDeviceCacheKey,
+                 value: ExpertDeviceCacheValue) -> None:
+        self._cache = cache
+        self.key = key
+        self.value = value
+        self._released = False
+
+    def release(self, fence: Any | None = None) -> None:
+        with self._cache._generation_lock:
+            if self._released:
+                raise RuntimeError("Expert cache lease has already been released.")
+            if fence is None:
+                if any(getattr(tensor.device, "type", None) == "cuda" for tensor in self.value):
+                    raise RuntimeError("CUDA cache readers require a completion fence.")
+                self._cache._release_reader(self.key)
+            else:
+                if not callable(getattr(fence, "query", None)):
+                    raise TypeError("Expert cache reader fence must support query().")
+                self._cache._reader_fences.append((self.key, fence))
+            self._released = True
+
+
+class ExpertDeviceCacheLoadTicket:
+    """Cancelable publication of a completed load into one cache generation."""
+
+    def __init__(self, cache: ExpertDeviceCache, key: ExpertDeviceCacheKey, generation: int) -> None:
+        self._cache, self.key, self.generation = cache, key, generation
+        self._lock = RLock()
+        self._closed = False
+
+    def cancel(self) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            self._closed = True
+            return True
+
+    def publish(self, value: ExpertDeviceCacheValue, *, fence: Any | None = None) -> bool:
+        """Publish only after a CUDA producer reports completion; never block."""
+        with self._lock:
+            if self._closed:
+                return False
+            if any(getattr(tensor.device, "type", None) == "cuda" for tensor in value):
+                if fence is None or not callable(getattr(fence, "query", None)):
+                    raise ValueError("CUDA load publication requires a completion fence.")
+                if not fence.query():
+                    return False
+            self._closed = True
+            return self._cache.put_if_generation(self.key, value, generation=self.generation)
+
+
+__all__ = [
+    "ExpertDeviceCache", "ExpertDeviceCacheKey", "ExpertDeviceCacheLease",
+    "ExpertDeviceCacheLoadTicket", "ExpertDeviceCacheValue",
+]

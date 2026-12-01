@@ -4346,10 +4346,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             target = torch.device("cuda", torch.cuda.current_device())
         use_features = bool(inference.temporal_expert_feature_cache)
         use_prefetch = self._moe_optimization_policy.expert_device_cache_policy == "oled_temporal"
-        if not (use_features or use_prefetch):
+        folding_mode = str(getattr(inference, "expert_folding_mode", "off")).strip().lower()
+        if folding_mode not in {"off", "video_warmup_pruning"}:
+            raise ValueError("Unsupported expert folding mode.")
+        use_pruning = folding_mode == "video_warmup_pruning"
+        if not (use_features or use_prefetch or use_pruning):
             raise ValueError("Temporal expert execution requires an enabled temporal policy.")
-        if use_features and use_prefetch:
-            raise ValueError("Temporal feature reuse and pinned expert prefetch cannot be combined.")
+        if use_features and (use_prefetch or use_pruning):
+            raise ValueError("Temporal feature reuse cannot be combined with prefetch or warmup pruning.")
         if torch.cuda.get_device_capability(target) < (8, 0):
             raise ValueError("Temporal expert execution requires CUDA SM80+.")
         if use_features:
@@ -4399,6 +4403,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     or not owner.expert_mlp_spec.uses_gated_product
                     or owner.expert_mlp_spec.activation != "silu"):
                 raise ValueError("Temporal expert execution requires unmodified direct packed INT8 SwiGLU experts.")
+            if use_pruning and owner._packed_source is not None:
+                raise ValueError("Video warmup pruning requires materialized packed model tensors.")
             names = tuple(owner.expert_mlp_spec.tensor_names)
             if projection_names is not None and names != projection_names:
                 raise ValueError("Temporal expert layers must share projection identities.")
@@ -4420,6 +4426,10 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             layers.append(TemporalExpertLayer(f"blocks.{index}.ffn.experts", owner))
         if any(getattr(layer.owner, "_temporal_expert_run", None) is not None for layer in layers):
             raise RuntimeError("Temporal expert execution is already active.")
+        if use_pruning:
+            from mirai.core.moe.runtime.dynamic_expert_folding import require_warmup_pruning_evidence
+
+            require_warmup_pruning_evidence(self.transformer)
         run = TemporalExpertRun(
             tuple(layers), model=str(id(self.transformer)), device=target,
             planner=self._device_residency_planner,
@@ -4428,6 +4438,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             feature_span=int(inference.temporal_expert_feature_cache_max_reuse_span),
             feature_capacity_bytes=int(inference.temporal_expert_feature_cache_capacity_gib * (1024 ** 3)),
             prefetch_cache=self._expert_device_cache if use_prefetch else None,
+            warmup_pruning=use_pruning,
+            version_module=self.transformer if use_pruning else None,
         )
         try:
             for layer in layers:

@@ -1773,6 +1773,40 @@ Explicit GiB bound for retained temporal feature cache storage. A zero value
 keeps the default disabled configuration valid. Runtime residency checks also
 enforce the shared device budget; this bound does not describe total VRAM use.
 
+### `expert_folding_mode`
+
+- **Type:** str
+- **Default:** `"off"`
+- **Allowed / range:** `"off"`, `"video_warmup_pruning"`
+
+`video_warmup_pruning` is an experimental, lossy video-specific adaptation of
+request-dependent expert selection. It observes native top-k routes separately
+for each layer and CFG branch for the first two denoising steps, then retains
+the most frequently selected half of that layer's experts (rounded up; ties
+use the lower expert index). Subsequent native top-k selections are unchanged,
+but contributions from excluded experts are dropped without renormalization;
+a token with no retained route receives zero routed-expert contribution. The
+shared expert path is unchanged. The eager reference synchronizes for each
+expert and makes no latency or quality claim.
+
+This option requires paired held-out quality evidence at
+`agent/evidence/dynamic_expert_folding_and_tier_cache.json` for the loaded
+model state and this fixed policy. No such evidence is bundled, so the mode
+fails closed until it is supplied. The reference functions
+`model_state_fingerprint` and `warmup_candidate_fingerprint` define the two
+evidence fingerprints; model hashing reads all loaded transformer tensors in
+bounded chunks. Run paired baseline and reference-policy video samples with the
+same seeds and geometry, then record quality, latency, peak VRAM and peak host
+RAM before registering evidence.
+
+The supported execution seam is native LingBot text-to-video, BF16, sequential
+unscheduled CFG, eager direct packed INT8 SwiGLU experts with
+`memory.expert_weight_access="chunked_dequant"` and chunk size at least 2;
+model tensors must be materialized. Feature caches, token chunking, alternate
+expert implementations and runtime overrides are incompatible. State is new
+for every generation, and model tensor changes during a generation fail
+explicitly. `off` leaves the existing inference path unchanged.
+
 ### `moe_token_chunk_size`
 
 - **Type:** int
