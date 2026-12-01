@@ -2482,6 +2482,43 @@ Polynomial power ([`scheduler.py`](mirai/core/training/optim/scheduler.py)).
 
 Floor LR ratio ([`scheduler.py`](mirai/core/training/optim/scheduler.py)).
 
+### `in_backward_expert_step`
+
+- **Type:** bool
+- **Default:** `False`
+- **Allowed / range:** `True` only with a selected-expert optimizer and the constraints below
+
+Experimental Sonar-MoE whole-tensor post-accumulation updates release each expert gradient during backward while retaining the optimizer's selected-row mapping, state and outer learning-rate scheduler ([Sonar-MoE](https://arxiv.org/abs/2611.03577)). Set `training.gradient_accumulation = 1`, `training.max_grad_norm = inf` (TOML), `training.gradient_checkpointing = "off"`, `training.moe_token_chunk_size = 0`, and `training.compile = false`. Weights must be resident with block swapping, CPU optimizer/gradient/trainable-parameter offload, activation offload/compression, stochastic rounding, and active training policies disabled. The option rejects global clipping because expert gradients are released before its global norm is known. Reentrant or Python custom autograd nodes, CUDA graph capture, shared model storage, and saved expert-storage aliases without an expert-gradient dependency are rejected. A non-finite loss is handled before backward as usual; if a non-finite gradient or another failure occurs after any update, the step is poisoned and cannot be skipped or checkpointed; resume from a prior checkpoint in a new session.
+
+Example additions to a resident LingBot training config:
+
+```toml
+[model]
+attention_backend = "auto"
+
+[model.params]
+moe_expert_backend = "loop"
+
+[training]
+gradient_accumulation = 1
+gradient_checkpointing = "off"
+max_grad_norm = inf
+
+[adapter]
+type = "selected_expert"
+
+[optimizer]
+type = "selected_expert_adamw"
+selected_expert_ids = [0]
+in_backward_expert_step = true
+
+[memory]
+moe_routed_gemm = "disabled"
+weight_residency_strategy = "disabled"
+```
+
+One candidate provider configuration uses `model.attention_backend = "auto"` (SDPA), `model.params.moe_expert_backend = "loop"`, `memory.moe_routed_gemm = "disabled"`, and dense resident expert weights; other graph operations are checked at runtime. CPU contract tests cover parity and state. With an exclusive CUDA device, run `$env:MIRAI_RUN_SONAR_GPU_PEAK="1"; python -m pytest mirai/core/training/optim/contracts/in_backward_experts.py -k cuda_peak -q` to compare steady-state incremental peak allocation against the deferred optimizer path. This feature remains experimental pending representative model quality, latency, host-memory and VRAM measurements.
+
 ### `selected_expert_ids`
 
 - **Type:** list[int]

@@ -111,6 +111,20 @@ def build_training_runtime_components(
             resolved_type=optimizer_result.resolved_type,
             used_fallback=optimizer_result.used_fallback,
         )
+    if bool(config.optimizer.in_backward_expert_step):
+        active_policies = tuple(trainer.training_policies.active_names)
+        if active_policies:
+            raise ValueError(
+                "In-backward expert updates do not support active training policies: "
+                + ", ".join(active_policies)
+                + "; policy optimizer hooks run after backward."
+            )
+        from mirai.core.training.optim.in_backward_experts import InBackwardExpertStep
+
+        owner = InBackwardExpertStep(
+            optimizer_result.optimizer, trainer.pipeline.get_training_model()
+        )
+        optimizer_result.optimizer._mirai_in_backward_experts = owner
     warning = warmup_optimizer_warning(
         optimizer_type=config.optimizer.type,
         warmup_steps=config.training.warmup_steps,

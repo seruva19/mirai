@@ -640,6 +640,12 @@ configuration and compatibility rules are documented in
   dense expert rows update directly while optimizer state and checkpoints
   retain only the configured expert subset.
   [(paper)](https://arxiv.org/abs/2407.01906)
+- **In-backward selected-expert updates** — An experimental, default-off mode
+  applies the existing selected-row optimizer to whole expert tensors during
+  backward and releases their gradients. It requires an unclipped, resident,
+  single-microbatch, non-checkpointed graph; see
+  [`in_backward_expert_step`](CONFIG_REFERENCE.md#in_backward_expert_step) for
+  graph restrictions and the CUDA peak probe.
 - **SOLO 4/2-bit selected-expert optimizer state** — The compact row-sparse
   AdamW path can persist its first moment as signed dynamic-exponent 4-bit
   codes and its second moment as unsigned logarithmic 2-bit codes. Both use

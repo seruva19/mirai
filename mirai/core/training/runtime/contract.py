@@ -997,6 +997,28 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     )
     direct_expert = str(config.adapter.type).strip().lower() == "selected_expert"
     selected_expert_optimizer = optimizer_type in SELECTED_EXPERT_OPTIMIZER_TYPES
+    if bool(config.optimizer.in_backward_expert_step):
+        _check(direct_expert and selected_expert_optimizer,
+               "optimizer.in_backward_expert_step requires adapter.type='selected_expert' and a selected-expert optimizer.")
+        _check(int(config.training.gradient_accumulation) == 1,
+               "optimizer.in_backward_expert_step requires training.gradient_accumulation=1.")
+        _check(float(config.training.max_grad_norm) == math.inf,
+               "optimizer.in_backward_expert_step requires training.max_grad_norm=inf; global clipping cannot include already-released gradients.")
+        _check(not bool(config.training.optimizer_cpu_offload) and not bool(config.training.gradient_cpu_offload)
+               and not bool(config.memory.trainable_parameter_offload),
+               "optimizer.in_backward_expert_step does not support optimizer, gradient, or trainable-parameter CPU offload.")
+        _check(normalize_checkpointing_mode(config.training.gradient_checkpointing) == "off"
+               and int(config.training.moe_token_chunk_size) == 0,
+               "optimizer.in_backward_expert_step requires checkpointing and MoE token chunk recomputation disabled.")
+        _check(not bool(config.training.compile),
+               "optimizer.in_backward_expert_step does not support compiled graphs.")
+        _check(int(config.training.blocks_to_swap) == 0
+               and str(config.memory.weight_residency_strategy).strip().lower() == "disabled",
+               "optimizer.in_backward_expert_step requires resident weights without block swapping or streaming.")
+        _check(not bool(config.training.activation_cpu_offload) and not bool(config.training.activation_compression),
+               "optimizer.in_backward_expert_step does not support activation offload or compression hooks.")
+        _check(not bool(config.optimizer.stochastic_rounding),
+               "optimizer.in_backward_expert_step does not support stochastic rounding because backward changes update order.")
     expert_selection = str(config.adapter.expert_selection).strip().lower()
     esft_selection = expert_selection in {"esft_gate", "esft_token"}
     sparse_delta = str(config.adapter.type).strip().lower() == "sparse_delta"

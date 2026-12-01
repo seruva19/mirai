@@ -140,6 +140,77 @@ class SelectedExpertAdamMini(torch.optim.Optimizer):
                     self._validate_state(parameter, state)
 
     @torch.no_grad()
+    def step_parameter(self, parameter, group, indices=None):
+        """Apply this optimizer's selected-row update to one whole tensor."""
+        if indices is None:
+            indices = {}
+        if parameter.grad is None:
+            return
+        beta1, beta2 = group["betas"]
+        if parameter.grad.is_sparse:
+            raise RuntimeError(
+                "SelectedExpertAdamMini does not support sparse gradients."
+            )
+        index = self._binding.index_for(parameter, indices)
+        gradient = parameter.grad.index_select(0, index)
+        state = self.state[parameter]
+        if not state:
+            state["step"] = torch.tensor(0, dtype=torch.int64)
+            state["exp_avg"] = torch.zeros_like(
+                gradient,
+                memory_format=torch.preserve_format,
+            )
+            state["exp_avg_sq_mean"] = torch.zeros_like(
+                gradient.mean(dim=-1, keepdim=True),
+                memory_format=torch.preserve_format,
+            )
+            self._binding.initialize_state_metadata(parameter, state)
+        self._validate_state(parameter, state)
+
+        state["step"].add_(1)
+        exp_avg = state["exp_avg"]
+        exp_avg_sq_mean = state["exp_avg_sq_mean"]
+        stochastic_bf16 = (
+            self.stochastic_rounding
+            and parameter.dtype == torch.bfloat16
+        )
+        if stochastic_bf16:
+            stochastic_ema_bfloat16_(
+                exp_avg,
+                gradient,
+                beta=float(beta1),
+            )
+            stochastic_ema_bfloat16_(
+                exp_avg_sq_mean,
+                gradient.float().square().mean(dim=-1, keepdim=True),
+                beta=float(beta2),
+            )
+        else:
+            exp_avg.mul_(beta1).add_(gradient, alpha=1.0 - beta1)
+            exp_avg_sq_mean.mul_(beta2).add_(
+                gradient.square().mean(dim=-1, keepdim=True),
+                alpha=1.0 - beta2,
+            )
+
+        step = int(state["step"].item())
+        denominator = exp_avg_sq_mean.sqrt().div_(
+            (1.0 - beta2**step) ** 0.5
+        ).add_(group["eps"])
+        current = parameter.index_select(0, index)
+        if stochastic_bf16:
+            current = current.float()
+        if group["weight_decay"]:
+            current.mul_(1.0 - group["lr"] * group["weight_decay"])
+        current.addcdiv_(
+            exp_avg.float() if stochastic_bf16 else exp_avg,
+            denominator.float() if stochastic_bf16 else denominator,
+            value=-(group["lr"] / (1.0 - beta1**step)),
+        )
+        if stochastic_bf16:
+            current = stochastic_round_bfloat16(current)
+        parameter.index_copy_(0, index, current)
+
+    @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = None
         if closure is not None:
@@ -147,72 +218,8 @@ class SelectedExpertAdamMini(torch.optim.Optimizer):
                 loss = closure()
         indices: dict[tuple[Any, tuple[int, ...]], Any] = {}
         for group in self.param_groups:
-            beta1, beta2 = group["betas"]
             for parameter in group["params"]:
-                if parameter.grad is None:
-                    continue
-                if parameter.grad.is_sparse:
-                    raise RuntimeError(
-                        "SelectedExpertAdamMini does not support sparse gradients."
-                    )
-                index = self._binding.index_for(parameter, indices)
-                gradient = parameter.grad.index_select(0, index)
-                state = self.state[parameter]
-                if not state:
-                    state["step"] = torch.tensor(0, dtype=torch.int64)
-                    state["exp_avg"] = torch.zeros_like(
-                        gradient,
-                        memory_format=torch.preserve_format,
-                    )
-                    state["exp_avg_sq_mean"] = torch.zeros_like(
-                        gradient.mean(dim=-1, keepdim=True),
-                        memory_format=torch.preserve_format,
-                    )
-                    self._binding.initialize_state_metadata(parameter, state)
-                self._validate_state(parameter, state)
-
-                state["step"].add_(1)
-                exp_avg = state["exp_avg"]
-                exp_avg_sq_mean = state["exp_avg_sq_mean"]
-                stochastic_bf16 = (
-                    self.stochastic_rounding
-                    and parameter.dtype == torch.bfloat16
-                )
-                if stochastic_bf16:
-                    stochastic_ema_bfloat16_(
-                        exp_avg,
-                        gradient,
-                        beta=float(beta1),
-                    )
-                    stochastic_ema_bfloat16_(
-                        exp_avg_sq_mean,
-                        gradient.float().square().mean(dim=-1, keepdim=True),
-                        beta=float(beta2),
-                    )
-                else:
-                    exp_avg.mul_(beta1).add_(gradient, alpha=1.0 - beta1)
-                    exp_avg_sq_mean.mul_(beta2).add_(
-                        gradient.square().mean(dim=-1, keepdim=True),
-                        alpha=1.0 - beta2,
-                    )
-
-                step = int(state["step"].item())
-                denominator = exp_avg_sq_mean.sqrt().div_(
-                    (1.0 - beta2**step) ** 0.5
-                ).add_(group["eps"])
-                current = parameter.index_select(0, index)
-                if stochastic_bf16:
-                    current = current.float()
-                if group["weight_decay"]:
-                    current.mul_(1.0 - group["lr"] * group["weight_decay"])
-                current.addcdiv_(
-                    exp_avg.float() if stochastic_bf16 else exp_avg,
-                    denominator.float() if stochastic_bf16 else denominator,
-                    value=-(group["lr"] / (1.0 - beta1**step)),
-                )
-                if stochastic_bf16:
-                    current = stochastic_round_bfloat16(current)
-                parameter.index_copy_(0, index, current)
+                self.step_parameter(parameter, group, indices)
         return loss
 
 

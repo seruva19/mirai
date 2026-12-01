@@ -103,6 +103,9 @@ class TrainingSession:
     expert_selection_report: Any = None
 
     def close_callbacks(self) -> None:
+        owner = getattr(self.optimizer, "_mirai_in_backward_experts", None)
+        if owner is not None:
+            owner.close()
         for cb in self.callbacks:
             close_cb = getattr(cb, "close", None)
             if callable(close_cb):

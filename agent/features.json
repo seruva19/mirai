@@ -5945,6 +5945,40 @@
       "promotion_evidence": ""
     },
     {
+      "name": "sonar_in_backward_expert_updates",
+      "kind": "adapter",
+      "owner": "mirai/core/training/optim/in_backward_experts.py",
+      "check": "training_optim",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "InBackwardExpertStep"
+      ],
+      "config_keys": [
+        "optimizer.in_backward_expert_step"
+      ],
+      "disabled_config": {
+        "optimizer.in_backward_expert_step": false
+      },
+      "contract_paths": [
+        "mirai/core/training/optim/contracts/in_backward_experts.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/optim/selected_expert_adamw.py",
+      "readme_claim": "In-backward selected-expert updates",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.03577",
+      "promotion_evidence": ""
+    },
+    {
       "name": "sonicmoe_fused_routing_metadata",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/execution/dispatch_preprocess.py",

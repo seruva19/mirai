@@ -479,6 +479,7 @@ class OptimizerConfig:
     scheduler_power: float = 1.0
     min_lr_ratio: float = 0.0
     selected_expert_ids: list[int] = field(default_factory=list)
+    in_backward_expert_step: bool = False
 
 @dataclass
 class AdapterConfig:
@@ -1299,8 +1300,11 @@ class TrainingConfig:
             "scheduler_power",
             "min_lr_ratio",
             "selected_expert_ids",
+            "in_backward_expert_step",
         }
         _forbid_unknown("optimizer", optimizer_table, optimizer_allowed)
+        if not isinstance(optimizer_table.get("in_backward_expert_step", False), bool):
+            raise ConfigError("optimizer.in_backward_expert_step must be a boolean.")
         adapter_table = _expect_table("adapter", payload.get("adapter", {}))
         adapter_allowed = {
             "target_preset",
@@ -3001,6 +3005,7 @@ class TrainingConfig:
                 int(value)
                 for value in optimizer_table.get("selected_expert_ids", [])
             ],
+            in_backward_expert_step=optimizer_table.get("in_backward_expert_step", False),
         )
         if not (
             optimizer.prodigy_beta3 == 0.0

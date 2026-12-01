@@ -102,6 +102,7 @@ def accumulate_training_gradients(
     expert_touch_guard_mode: str = "off",
     expert_touch_max_fraction: float = 1.0,
     microbatch_weight_cache_bytes: int = 0,
+    in_backward_experts: Any | None = None,
 ) -> GradientAccumulationResult:
     gradient_offload_ops = 0
     last_metrics: dict[str, Any] = {}
@@ -147,7 +148,10 @@ def accumulate_training_gradients(
             loss_value = to_python_scalar(loss)
             if callable(on_backward_started):
                 on_backward_started(loss_value)
-            loss.backward()
+            if in_backward_experts is None:
+                loss.backward()
+            else:
+                in_backward_experts.backward(loss)
             if callable(finish_backward_offloads):
                 finish_backward_offloads()
             if callable(on_backward_completed):
@@ -209,7 +213,10 @@ def apply_optimizer_update(
     global_step: int,
     training_policies: Any | None = None,
     non_finite_source: str = "gradients",
+    in_backward_experts: Any | None = None,
 ) -> OptimizerUpdateResult:
+    if in_backward_experts is not None:
+        in_backward_experts.enter_outer(non_finite=bool(non_finite_gradients))
     if bool(non_finite_gradients):
         action, next_skips = resolve_non_finite_policy(
             policy=non_finite_grad_policy,
@@ -259,6 +266,9 @@ def apply_optimizer_update(
     scheduler.step()
     if bool(pipeline.supports_runtime_offload_flush()):
         pipeline.flush_runtime_offloads()
+    if in_backward_experts is not None:
+        grad_norm = float(torch.tensor([grad_norm, *in_backward_experts.norms]).norm(2).item())
+        in_backward_experts.commit()
     return OptimizerUpdateResult(
         advanced=True,
         grad_norm=float(grad_norm),

@@ -83,11 +83,29 @@ def run_pre_postprocessed_training_step(
     *,
     sampling_context: StepSamplingContext,
 ) -> StepAdvanceResult:
+    owner = getattr(session.optimizer, "_mirai_in_backward_experts", None)
+    try:
+        return _run_pre_postprocessed_training_step(session, sampling_context=sampling_context)
+    except BaseException as exc:
+        if owner is not None:
+            try:
+                owner.fail()
+            except RuntimeError as poisoned:
+                raise poisoned from exc
+        raise
+
+
+def _run_pre_postprocessed_training_step(
+    session: Any,
+    *,
+    sampling_context: StepSamplingContext,
+) -> StepAdvanceResult:
     config = session.config
     trainer = session.trainer
     optimizer = session.optimizer
     scheduler = session.scheduler
     run_state = session.run_state
+    in_backward_experts = getattr(optimizer, "_mirai_in_backward_experts", None)
 
     if bool(trainer.pipeline.supports_rank_schedule_progress()):
         trainer.pipeline.set_rank_schedule_progress(
@@ -201,6 +219,7 @@ def run_pre_postprocessed_training_step(
             applied_control_holder=applied_control_holder,
         ),
         finish_backward_offloads=trainer.pipeline.finish_backward_offloads,
+        in_backward_experts=in_backward_experts,
     )
     run_state.gradient_offload_ops += accumulation_result.gradient_offload_ops
     run_state.last_metrics = accumulation_result.last_metrics
@@ -217,6 +236,7 @@ def run_pre_postprocessed_training_step(
     )
     non_finite_gradients = bool(
         accumulation_result.non_finite_loss
+        or (in_backward_experts is not None and in_backward_experts.non_finite)
         or has_non_finite_gradients(session.params)
     )
     if not non_finite_gradients:
@@ -242,6 +262,7 @@ def run_pre_postprocessed_training_step(
         global_step=int(run_state.global_step),
         training_policies=getattr(trainer, "training_policies", None),
         non_finite_source=non_finite_source,
+        in_backward_experts=in_backward_experts,
     )
     if not optimizer_update_result.advanced:
         emit_event(

@@ -194,6 +194,101 @@ class SelectedExpertAdamW(torch.optim.Optimizer):
                 )
 
     @torch.no_grad()
+    def step_parameter(self, param, group, indices=None):
+        """Apply this optimizer's selected-row update to one whole tensor."""
+        if indices is None:
+            indices = {}
+        if param.grad is None:
+            return
+        beta1, beta2 = group["betas"]
+        index = self._binding.index_for(param, indices)
+        grad = param.grad.index_select(0, index)
+        state = self.state[param]
+        if not state:
+            state["step"] = torch.tensor(0, dtype=torch.int64)
+            first = torch.zeros_like(grad)
+            second = torch.zeros_like(grad)
+            if self._low_bit_state:
+                state["exp_avg"], state["exp_avg_sq"] = (
+                    encode_solo_4_2_moments(first, second)
+                )
+            else:
+                state["exp_avg"] = first
+                state["exp_avg_sq"] = second
+            self._binding.initialize_state_metadata(param, state)
+        tensor_keys: tuple[str, ...] = ("exp_avg", "exp_avg_sq")
+        if self._low_bit_state:
+            self._validate_low_bit_state(param, state)
+            tensor_keys = ()
+        self._binding.validate_state(
+            param,
+            state,
+            tensor_keys=tensor_keys,
+        )
+        state["step"].add_(1)
+        if self._low_bit_state:
+            exp_avg, exp_avg_sq = decode_solo_4_2_moments(
+                state["exp_avg"],
+                state["exp_avg_sq"],
+                device=param.device,
+            )
+            grad_for_state = grad.float()
+            exp_avg = exp_avg.lerp(grad_for_state, 1.0 - beta1)
+            exp_avg_sq = exp_avg_sq.lerp(
+                grad_for_state.square(),
+                1.0 - beta2,
+            )
+            state["exp_avg"], state["exp_avg_sq"] = (
+                encode_solo_4_2_moments(exp_avg, exp_avg_sq)
+            )
+        else:
+            exp_avg = state["exp_avg"]
+            exp_avg_sq = state["exp_avg_sq"]
+            stochastic_bf16 = (
+                self.stochastic_rounding
+                and param.dtype == torch.bfloat16
+            )
+            if stochastic_bf16:
+                stochastic_ema_bfloat16_(exp_avg, grad, beta=float(beta1))
+                stochastic_ema_bfloat16_(
+                    exp_avg_sq,
+                    grad,
+                    beta=float(beta2),
+                    square_observation=True,
+                )
+            else:
+                exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                exp_avg_sq.mul_(beta2).addcmul_(
+                    grad,
+                    grad,
+                    value=1.0 - beta2,
+                )
+        step = int(state["step"].item())
+        denom = exp_avg_sq.sqrt().div_((1.0 - beta2**step) ** 0.5).add_(group["eps"])
+        current = param.index_select(0, index)
+        stochastic_bf16 = (
+            self.stochastic_rounding
+            and param.dtype == torch.bfloat16
+        )
+        fp32_parameter_update = self._low_bit_state or stochastic_bf16
+        if fp32_parameter_update:
+            current = current.float()
+        if group["weight_decay"]:
+            current.mul_(1.0 - group["lr"] * group["weight_decay"])
+        update_moment = exp_avg.float() if fp32_parameter_update else exp_avg
+        update_denom = denom.float() if fp32_parameter_update else denom
+        current.addcdiv_(
+            update_moment,
+            update_denom,
+            value=-(group["lr"] / (1.0 - beta1**step)),
+        )
+        if stochastic_bf16:
+            current = stochastic_round_bfloat16(current)
+        elif current.dtype != param.dtype:
+            current = current.to(param.dtype)
+        param.index_copy_(0, index, current)
+
+    @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = None
         if closure is not None:
@@ -201,94 +296,6 @@ class SelectedExpertAdamW(torch.optim.Optimizer):
                 loss = closure()
         indices: dict[tuple[Any, tuple[int, ...]], Any] = {}
         for group in self.param_groups:
-            beta1, beta2 = group["betas"]
             for param in group["params"]:
-                if param.grad is None:
-                    continue
-                index = self._binding.index_for(param, indices)
-                grad = param.grad.index_select(0, index)
-                state = self.state[param]
-                if not state:
-                    state["step"] = torch.tensor(0, dtype=torch.int64)
-                    first = torch.zeros_like(grad)
-                    second = torch.zeros_like(grad)
-                    if self._low_bit_state:
-                        state["exp_avg"], state["exp_avg_sq"] = (
-                            encode_solo_4_2_moments(first, second)
-                        )
-                    else:
-                        state["exp_avg"] = first
-                        state["exp_avg_sq"] = second
-                    self._binding.initialize_state_metadata(param, state)
-                tensor_keys: tuple[str, ...] = ("exp_avg", "exp_avg_sq")
-                if self._low_bit_state:
-                    self._validate_low_bit_state(param, state)
-                    tensor_keys = ()
-                self._binding.validate_state(
-                    param,
-                    state,
-                    tensor_keys=tensor_keys,
-                )
-                state["step"].add_(1)
-                if self._low_bit_state:
-                    exp_avg, exp_avg_sq = decode_solo_4_2_moments(
-                        state["exp_avg"],
-                        state["exp_avg_sq"],
-                        device=param.device,
-                    )
-                    grad_for_state = grad.float()
-                    exp_avg = exp_avg.lerp(grad_for_state, 1.0 - beta1)
-                    exp_avg_sq = exp_avg_sq.lerp(
-                        grad_for_state.square(),
-                        1.0 - beta2,
-                    )
-                    state["exp_avg"], state["exp_avg_sq"] = (
-                        encode_solo_4_2_moments(exp_avg, exp_avg_sq)
-                    )
-                else:
-                    exp_avg = state["exp_avg"]
-                    exp_avg_sq = state["exp_avg_sq"]
-                    stochastic_bf16 = (
-                        self.stochastic_rounding
-                        and param.dtype == torch.bfloat16
-                    )
-                    if stochastic_bf16:
-                        stochastic_ema_bfloat16_(exp_avg, grad, beta=float(beta1))
-                        stochastic_ema_bfloat16_(
-                            exp_avg_sq,
-                            grad,
-                            beta=float(beta2),
-                            square_observation=True,
-                        )
-                    else:
-                        exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
-                        exp_avg_sq.mul_(beta2).addcmul_(
-                            grad,
-                            grad,
-                            value=1.0 - beta2,
-                        )
-                step = int(state["step"].item())
-                denom = exp_avg_sq.sqrt().div_((1.0 - beta2**step) ** 0.5).add_(group["eps"])
-                current = param.index_select(0, index)
-                stochastic_bf16 = (
-                    self.stochastic_rounding
-                    and param.dtype == torch.bfloat16
-                )
-                fp32_parameter_update = self._low_bit_state or stochastic_bf16
-                if fp32_parameter_update:
-                    current = current.float()
-                if group["weight_decay"]:
-                    current.mul_(1.0 - group["lr"] * group["weight_decay"])
-                update_moment = exp_avg.float() if fp32_parameter_update else exp_avg
-                update_denom = denom.float() if fp32_parameter_update else denom
-                current.addcdiv_(
-                    update_moment,
-                    update_denom,
-                    value=-(group["lr"] / (1.0 - beta1**step)),
-                )
-                if stochastic_bf16:
-                    current = stochastic_round_bfloat16(current)
-                elif current.dtype != param.dtype:
-                    current = current.to(param.dtype)
-                param.index_copy_(0, index, current)
+                self.step_parameter(param, group, indices)
         return loss

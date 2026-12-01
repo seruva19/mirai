@@ -313,6 +313,52 @@ class _SelectedExpertMuonBase(torch.optim.Optimizer):
         )
 
     @torch.no_grad()
+    def step_parameter(self, parameter, group, indices=None):
+        """Apply this optimizer's selected-row update to one whole tensor."""
+        if indices is None:
+            indices = {}
+        if parameter.grad is None:
+            return
+        if parameter.grad.is_sparse:
+            raise RuntimeError(
+                "Selected-expert Muon does not support sparse gradients."
+            )
+        index = self._binding.index_for(parameter, indices)
+        gradient = parameter.grad.index_select(0, index).float()
+        state = self.state[parameter]
+        if not state:
+            self._initialize_state(parameter, gradient, state)
+        self._validate_state(parameter, state)
+        state["step"].add_(1)
+        momentum = state["momentum_buffer"]
+        momentum.mul_(float(group["momentum"])).add_(gradient)
+        update_input = (
+            gradient.add(
+                momentum,
+                alpha=float(group["momentum"]),
+            )
+            if bool(group["nesterov"])
+            else momentum
+        )
+        direction = self._direction(update_input, state, group)
+        current = parameter.index_select(0, index).float()
+        if float(group["weight_decay"]):
+            current.mul_(
+                1.0
+                - float(group["lr"])
+                * float(group["weight_decay"])
+            )
+        current.add_(direction, alpha=-float(group["lr"]))
+        if (
+            self.stochastic_rounding
+            and parameter.dtype == torch.bfloat16
+        ):
+            current = stochastic_round_bfloat16(current)
+        else:
+            current = current.to(dtype=parameter.dtype)
+        parameter.index_copy_(0, index, current)
+
+    @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = None
         if closure is not None:
@@ -321,46 +367,7 @@ class _SelectedExpertMuonBase(torch.optim.Optimizer):
         indices: dict[tuple[Any, tuple[int, ...]], Any] = {}
         for group in self.param_groups:
             for parameter in group["params"]:
-                if parameter.grad is None:
-                    continue
-                if parameter.grad.is_sparse:
-                    raise RuntimeError(
-                        "Selected-expert Muon does not support sparse gradients."
-                    )
-                index = self._binding.index_for(parameter, indices)
-                gradient = parameter.grad.index_select(0, index).float()
-                state = self.state[parameter]
-                if not state:
-                    self._initialize_state(parameter, gradient, state)
-                self._validate_state(parameter, state)
-                state["step"].add_(1)
-                momentum = state["momentum_buffer"]
-                momentum.mul_(float(group["momentum"])).add_(gradient)
-                update_input = (
-                    gradient.add(
-                        momentum,
-                        alpha=float(group["momentum"]),
-                    )
-                    if bool(group["nesterov"])
-                    else momentum
-                )
-                direction = self._direction(update_input, state, group)
-                current = parameter.index_select(0, index).float()
-                if float(group["weight_decay"]):
-                    current.mul_(
-                        1.0
-                        - float(group["lr"])
-                        * float(group["weight_decay"])
-                    )
-                current.add_(direction, alpha=-float(group["lr"]))
-                if (
-                    self.stochastic_rounding
-                    and parameter.dtype == torch.bfloat16
-                ):
-                    current = stochastic_round_bfloat16(current)
-                else:
-                    current = current.to(dtype=parameter.dtype)
-                parameter.index_copy_(0, index, current)
+                self.step_parameter(parameter, group, indices)
         return loss
 
 
