@@ -101,6 +101,9 @@ configuration and compatibility rules are documented in
 - **FlashInfer NVFP4 attention** — Experimental, default-off SM120 inference
   for compatible BF16 packed self-attention; unsupported layouts fail closed.
   [(FlashInfer)](https://docs.flashinfer.ai/api/diffusion_ops.html)
+- **Selected-query backward reference** — Experimental, default-off CPU reference
+  for fixed LingBot attention. Sub-full selection fails on CUDA until a sparse
+  backward executor is available. [(LazyFlash)](https://arxiv.org/abs/2610.31911)
 - **Shifted-window attention** — Experimental, default-off local attention for
   supported native denoisers, with sample-local conditioning visibility.
   [(BASA paper)](https://arxiv.org/abs/2610.08772)

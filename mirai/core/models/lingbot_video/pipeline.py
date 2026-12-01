@@ -1379,6 +1379,15 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
 
     supports_sparse_cache_coupling = True
 
+    def configure_lazy_sparse_backward(self, policy) -> None:
+        from mirai.core.models.lazy_sparse_backward_attention import LazySparseBackwardPolicy
+        if not isinstance(policy, LazySparseBackwardPolicy):
+            raise TypeError("Expected a LazySparseBackwardPolicy.")
+        policy.validate()
+        for module in self.transformer.modules():
+            if isinstance(module, LingBotVideoAttention):
+                module._mirai_lazy_sparse_backward_policy = policy
+
     def configure_sparse_attention(self, policy) -> None:
         from mirai.core.models.lingbot_video.basa import bind_lingbot_basa, bind_lingbot_block_sparse
         if policy.mode == "basa":

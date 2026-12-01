@@ -115,6 +115,8 @@ def dispatch_attention_fn(
     attn_mask: torch.Tensor | None = None,
     parallel_config: Any | None = None,
     backend: str = "auto",
+    lazy_sparse_backward: Any | None = None,
+    training: bool = False,
 ) -> torch.Tensor:
     _ = parallel_config
     return dispatch_attention(
@@ -124,4 +126,6 @@ def dispatch_attention_fn(
         attn_mask=attn_mask,
         backend=backend,
         self_attention=True,
+        lazy_sparse_backward=lazy_sparse_backward,
+        training=training,
     )

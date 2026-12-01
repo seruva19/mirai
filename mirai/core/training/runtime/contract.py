@@ -90,6 +90,25 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "memory.unified_paged_vram_pool requires an unavailable device page-table executor.",
     )
 
+    lazy_backward = getattr(config.training, "lazy_sparse_attention_backward", False)
+    _check(type(lazy_backward) is bool,
+           "training.lazy_sparse_attention_backward must be a boolean.")
+    energy = getattr(config.training, "lazy_sparse_attention_energy_fraction", 0.9)
+    tail = getattr(config.training, "lazy_sparse_attention_tail_probability", 0.25)
+    block_size = getattr(config.training, "lazy_sparse_attention_block_size", 128)
+    _check(isinstance(energy, (int, float)) and math.isfinite(energy) and 0 <= energy <= 1,
+           "training.lazy_sparse_attention_energy_fraction must be finite and in [0, 1].")
+    _check(isinstance(tail, (int, float)) and math.isfinite(tail) and 0 < tail <= 1,
+           "training.lazy_sparse_attention_tail_probability must be finite and in (0, 1].")
+    _check(type(block_size) is int and block_size > 0,
+           "training.lazy_sparse_attention_block_size must be a positive integer.")
+    if lazy_backward is True:
+        from mirai.core.models.lazy_sparse_backward_attention import LazySparseBackwardPolicy
+        try:
+            LazySparseBackwardPolicy.from_training_config(config)
+        except (TypeError, ValueError) as exc:
+            errors.append(str(exc))
+
     try:
         curriculum = CurriculumSchedule.from_config(config.training.curriculum)
     except (TypeError, ValueError) as exc:

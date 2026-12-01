@@ -199,6 +199,9 @@ class NativeVideoPipeline(BasePipeline):
     def configure_sparse_attention(self, policy: Any) -> None:
         raise ValueError(f"{type(self).__name__} does not support sparse attention.")
 
+    def configure_lazy_sparse_backward(self, policy: Any) -> None:
+        raise ValueError(f"{type(self).__name__} does not support lazy sparse attention backward.")
+
     def sparse_cache_coupling(self, controller: Any) -> Any:
         raise ValueError(f"{type(self).__name__} does not support sparse-cache coupling.")
 

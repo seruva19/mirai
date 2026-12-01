@@ -413,6 +413,18 @@ class LingBotVideoAttention(nn.Module):
         basa_policy = getattr(self, "_mirai_basa_policy", None)
         block_sparse_policy = getattr(self, "_mirai_block_sparse_policy", None)
         sparse_cache = getattr(self, "_mirai_sparse_cache", None)
+        lazy_policy = getattr(self, "_mirai_lazy_sparse_backward_policy", None)
+        if lazy_policy is not None and self.training:
+            if (packed_indices is not None or parallel_config is not None
+                    or self._mirai_capture_received_attention
+                    or sparse_cache is not None or block_sparse_policy is not None or basa_policy is not None):
+                raise ValueError("Lazy attention requires fixed, unsharded attention without score capture.")
+            if lazy_policy.energy_fraction < 1 and q.device.type != "cpu":
+                raise RuntimeError("Lazy attention has no sparse GPU backward executor.")
+            if lazy_policy.energy_fraction < 1 and any(t.requires_grad for t in (q, k, v)):
+                lazy_policy = lazy_policy.next_seed()
+        else:
+            lazy_policy = None
         sparse_out = None
         if sparse_cache is not None:
             if self.training or parallel_config is not None or self._mirai_capture_received_attention:
@@ -478,6 +490,8 @@ class LingBotVideoAttention(nn.Module):
                 attn_mask=attention_mask,
                 parallel_config=parallel_config,
                 backend=self.backend,
+                lazy_sparse_backward=lazy_policy,
+                training=self.training,
             )
         else:
             if parallel_config is None:

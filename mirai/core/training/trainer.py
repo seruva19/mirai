@@ -96,6 +96,16 @@ class Trainer:
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(int(config.training.seed))
                 self.pipeline = _instantiate_model_pipeline(model_cls, config)
+        lazy_backward = getattr(config.training, "lazy_sparse_attention_backward", False)
+        if type(lazy_backward) is not bool:
+            raise ValueError("training.lazy_sparse_attention_backward must be a boolean.")
+        if lazy_backward:
+            from mirai.core.models.lazy_sparse_backward_attention import LazySparseBackwardPolicy
+            policy = LazySparseBackwardPolicy.from_training_config(config)
+            configure = getattr(self.pipeline, "configure_lazy_sparse_backward", None)
+            if not callable(configure):
+                raise ValueError("The model provider does not support lazy sparse attention backward.")
+            configure(policy)
         self.training_policies = TrainingPolicySet.from_config(config)
         self.training_policies.configure_pipeline(self.pipeline)
         assert_system_memory_headroom(context="model construction")

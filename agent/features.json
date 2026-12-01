@@ -3227,6 +3227,44 @@
       "promotion_evidence": ""
     },
     {
+      "name": "lazyflash_backward_sparse_attention",
+      "kind": "training_policy",
+      "owner": "mirai/core/models/lazy_sparse_backward_attention.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "LazySparseBackwardPolicy",
+        "selected_block_vjp"
+      ],
+      "config_keys": [
+        "training.lazy_sparse_attention_backward",
+        "training.lazy_sparse_attention_energy_fraction",
+        "training.lazy_sparse_attention_tail_probability",
+        "training.lazy_sparse_attention_block_size"
+      ],
+      "disabled_config": {
+        "training.lazy_sparse_attention_backward": false
+      },
+      "contract_paths": [
+        "mirai/core/models/contracts/lazy_sparse_backward_attention.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/models/lazy_sparse_backward_attention.py",
+      "readme_claim": "Selected-query backward reference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2610.31911",
+      "promotion_evidence": ""
+    },
+    {
       "name": "lbp_losa_recap_cache_coupling",
       "kind": "inference",
       "owner": "mirai/core/inference/sparse_cache_coupling.py",

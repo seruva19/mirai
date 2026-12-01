@@ -497,9 +497,21 @@ def dispatch_attention(
     attn_mask: torch.Tensor | None = None,
     backend: str = "auto",
     self_attention: bool = False,
+    lazy_sparse_backward: Any | None = None,
+    training: bool = False,
 ) -> torch.Tensor:
     """Execute attention for BSHD tensors through one explicit backend contract."""
     name = normalize_attention_backend(backend)
+    if lazy_sparse_backward is not None:
+        from mirai.core.models.lazy_sparse_backward_attention import (
+            LazySparseBackwardPolicy, lazy_sparse_backward_attention,
+        )
+        if not isinstance(lazy_sparse_backward, LazySparseBackwardPolicy):
+            raise TypeError("lazy_sparse_backward must be a LazySparseBackwardPolicy.")
+        return lazy_sparse_backward_attention(
+            query, key, value, attn_mask=attn_mask, backend=name,
+            self_attention=self_attention, policy=lazy_sparse_backward, training=training,
+        )
     if attn_mask is not None and name != "auto":
         raise ValueError(
             "Explicit attention backends require maskless input; use 'auto' for "

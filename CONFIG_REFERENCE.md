@@ -2012,6 +2012,38 @@ Grad-breakdown log interval ([`gradients.py`](mirai/core/training/optim/gradient
 
 Activation checkpointing mode; `selective` caches expensive matrix/attention operators while recomputing elementwise work; TOML `true`/`false` coerce to `standard`/`off`.
 
+### `lazy_sparse_attention_backward`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** `false`, `true`
+
+Experimental selected-query backward reference for LingBot fixed, non-packed attention. Dense forward is unchanged. Sub-full selection is a CPU reference and fails on CUDA because a sparse GPU executor is unavailable; a full energy fraction uses the original dense backward. Requires checkpointing, compile, MoE token chunking, activation offload/compression, TapeSAC and in-backward expert updates to be disabled. Packed attention, parallel attention, score capture, causal/softcap variants, CPU autocast and other providers are unsupported and fail explicitly. The sampled CPU RNG seed is included in the existing checkpointed Torch RNG sequence; the reference does not support higher-order gradients. Compare a resident LingBot adapter run with dense attention for output, gradient, held-out quality, latency and peak memory before use.
+
+### `lazy_sparse_attention_energy_fraction`
+
+- **Type:** float
+- **Default:** `0.9`
+- **Allowed / range:** finite `[0.0, 1.0]`
+
+Per-head deterministic heavy-block target for the sum of squared output-gradient magnitudes. `1.0` uses the original dense path and does not draw an additional seed.
+
+### `lazy_sparse_attention_tail_probability`
+
+- **Type:** float
+- **Default:** `0.25`
+- **Allowed / range:** finite `(0.0, 1.0]`
+
+Independent inclusion probability for each remaining block, rounded up to the nearest multiple of `1/65536`; sampled output gradients are divided by that effective probability before replaying the block VJP.
+
+### `lazy_sparse_attention_block_size`
+
+- **Type:** int
+- **Default:** `128`
+- **Allowed / range:** positive integer
+
+Number of query positions per selected block. The final block may be shorter.
+
 ### `noise_offset`
 
 - **Type:** float

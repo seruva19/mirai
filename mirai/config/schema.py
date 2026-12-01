@@ -428,6 +428,10 @@ class TrainingSection:
     prior_ratio: float = 0.0
     log_grad_breakdown_every_n_steps: int = 0
     gradient_checkpointing: str = "standard"
+    lazy_sparse_attention_backward: bool = False
+    lazy_sparse_attention_energy_fraction: float = 0.9
+    lazy_sparse_attention_tail_probability: float = 0.25
+    lazy_sparse_attention_block_size: int = 128
     noise_offset: float = 0.0
     loss_bucket_normalization: str = "none"
     blocks_to_swap: int = 0
@@ -1331,6 +1335,10 @@ class TrainingConfig:
             "prior_ratio",
             "log_grad_breakdown_every_n_steps",
             "gradient_checkpointing",
+            "lazy_sparse_attention_backward",
+            "lazy_sparse_attention_energy_fraction",
+            "lazy_sparse_attention_tail_probability",
+            "lazy_sparse_attention_block_size",
             "noise_offset",
             "loss_bucket_normalization",
             "blocks_to_swap",
@@ -3018,6 +3026,10 @@ class TrainingConfig:
                     else str(training_table.get("gradient_checkpointing", "standard"))
                 )
             ),
+            lazy_sparse_attention_backward=training_table.get("lazy_sparse_attention_backward", False),
+            lazy_sparse_attention_energy_fraction=float(training_table.get("lazy_sparse_attention_energy_fraction", 0.9)),
+            lazy_sparse_attention_tail_probability=float(training_table.get("lazy_sparse_attention_tail_probability", 0.25)),
+            lazy_sparse_attention_block_size=training_table.get("lazy_sparse_attention_block_size", 128),
             noise_offset=float(training_table.get("noise_offset", 0.0)),
             loss_bucket_normalization=str(
                 training_table.get("loss_bucket_normalization", "none")
