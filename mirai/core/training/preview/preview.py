@@ -201,6 +201,7 @@ def run_native_denoise_loop(
     cfg_mode: str | None = None,
     cfg_schedule: CfgSchedule | None = None,
     diffusion_cache: DiffusionPredictionCache | None = None,
+    sparse_cache_coupling: Any = None,
     forward_fn: Any = None,
     conditioning: Any | None = None,
     encoded_context: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -225,6 +226,16 @@ def run_native_denoise_loop(
     cfg_mode_key = requested_cfg_mode or "sequential"
     if cfg_mode_key not in {"sequential", "batched", "paired"}:
         raise ValueError(f"Unknown CFG mode '{cfg_mode}'.")
+    if sparse_cache_coupling is not None:
+        if (not getattr(pipeline, "supports_sparse_cache_coupling", False)
+                or cfg_mode_key != "sequential" or (cfg_schedule is not None and cfg_schedule.enabled)
+                or getattr(pipeline, "_expert_feature_cache", None) is not None):
+            raise ValueError("Sparse-cache coupling requires a supported provider and sequential unscheduled CFG.")
+        if sparse_cache_coupling.policy.mode == "recap" and diffusion_cache is None:
+            raise ValueError("RECAP requires a diffusion prediction cache.")
+        if getattr(pipeline, "owns_native_conditioned_sampling", False) or callable(
+                getattr(pipeline, "sample_native_preview", None)):
+            raise ValueError("This native sampler does not implement sparse-cache coupling.")
     device = _resolve_model_compute_device(pipeline)
     model_dtype = _resolve_model_compute_dtype(pipeline)
 
@@ -405,7 +416,7 @@ def run_native_denoise_loop(
     uses_saliency_guidance = bool(
         getattr(pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
     )
-    if diffusion_cache is not None and (
+    if (diffusion_cache is not None or sparse_cache_coupling is not None) and (
         uses_saliency_guidance or getattr(pipeline, "high_noise_model", None) is not None
     ):
         raise ValueError("Diffusion caching requires a single denoiser without previous-step routing guidance.")
@@ -418,7 +429,15 @@ def run_native_denoise_loop(
     cached_uncond = None
     last_uncond_step = -1
     reuse_stride = cfg_schedule.uncond_reuse_stride if cfg_schedule is not None else 1
-    with torch.no_grad(), autocast_ctx:
+    binding = (pipeline.sparse_cache_coupling(sparse_cache_coupling)
+               if sparse_cache_coupling is not None else contextlib.nullcontext())
+
+    def branch_forward(branch, sample, timestep, text, **kwargs):
+        if sparse_cache_coupling is None:
+            return fwd(sample, timestep, text, **kwargs)
+        return sparse_cache_coupling.predict(branch, lambda: fwd(sample, timestep, text, **kwargs))
+
+    with torch.no_grad(), autocast_ctx, binding:
         for idx, t_val in enumerate(solver.timesteps):
             prepared.pin_condition(latents[0])
             timestep = t_val.unsqueeze(0).to(device)
@@ -428,6 +447,13 @@ def run_native_denoise_loop(
                 saliency_guidance = sample_a.detach()
 
             cache_inputs = (sample_a, timestep)
+            if sparse_cache_coupling is not None and not sparse_cache_coupling.exact_dense:
+                sparse_cache_coupling.tick()
+                branches = ("cond", "uncond") if scale > 1.0 else ("cond",)
+                if diffusion_cache is not None and any(
+                    sparse_cache_coupling.needs_anchor(branch) for branch in branches
+                ):
+                    diffusion_cache.invalidate()
             reused = diffusion_cache.lookup(cache_inputs) if diffusion_cache is not None else None
             if reused is not None:
                 v_out = reused[0]
@@ -438,7 +464,8 @@ def run_native_denoise_loop(
                 )
                 if not guided:
                     cached_uncond = None
-                    v_out = fwd(
+                    v_out = branch_forward(
+                        "cond",
                         sample_a,
                         timestep,
                         text_cond,
@@ -486,9 +513,9 @@ def run_native_denoise_loop(
                             if uses_saliency_guidance
                             else {}
                         )
-                        v_cond = fwd(sample_a, timestep, text_cond, **guidance_kwargs)
+                        v_cond = branch_forward("cond", sample_a, timestep, text_cond, **guidance_kwargs)
                         v_uncond = (
-                            fwd(sample_a, timestep, text_uncond, **guidance_kwargs)
+                            branch_forward("uncond", sample_a, timestep, text_uncond, **guidance_kwargs)
                             if refresh else cached_uncond
                         )
                     if refresh and reuse_stride > 1:

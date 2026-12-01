@@ -349,6 +349,12 @@ class InferenceConfig:
     sparse_attention_layout: str = "3d"
     sparse_attention_window: tuple[int, int, int] = (0, 8, 8)
     sparse_attention_window_1d: int = 256
+    sparse_cache_coupling: str = "off"
+    sparse_cache_mass: float = 0.99
+    sparse_cache_block_size: int = 128
+    sparse_cache_max_age: int = 2
+    sparse_cache_drift_threshold: float = 0.1
+    sparse_cache_residual_decay: float = 1.0
     keep_text_encoder_resident: bool = False
     stage_text_encoder_before_denoiser: bool = False
     text_encoder_weight_quantization: str = "none"
@@ -781,6 +787,12 @@ class TrainingConfig:
                 "sparse_attention_layout",
                 "sparse_attention_window",
                 "sparse_attention_window_1d",
+                "sparse_cache_coupling",
+                "sparse_cache_mass",
+                "sparse_cache_block_size",
+                "sparse_cache_max_age",
+                "sparse_cache_drift_threshold",
+                "sparse_cache_residual_decay",
                 "keep_text_encoder_resident",
                 "stage_text_encoder_before_denoiser",
                 "text_encoder_weight_quantization",
@@ -957,6 +969,28 @@ class TrainingConfig:
             raise ConfigError("inference.sparse_attention_window must be [T,H,W] with T >= 0 and H,W > 0.")
         if type(sparse_window_1d) is not int or sparse_window_1d < 1:
             raise ConfigError("inference.sparse_attention_window_1d must be a positive integer.")
+        coupling_mode = str(inference_table.get("sparse_cache_coupling", "off")).strip().lower()
+        coupling_mass = inference_table.get("sparse_cache_mass", 0.99)
+        coupling_block = inference_table.get("sparse_cache_block_size", 128)
+        coupling_age = inference_table.get("sparse_cache_max_age", 2)
+        coupling_drift = inference_table.get("sparse_cache_drift_threshold", 0.1)
+        coupling_decay = inference_table.get("sparse_cache_residual_decay", 1.0)
+        if coupling_mode not in {"off", "losa", "recap"}:
+            raise ConfigError("inference.sparse_cache_coupling must be 'off', 'losa', or 'recap'.")
+        if type(coupling_mass) not in {int, float} or not 0 < coupling_mass <= 1:
+            raise ConfigError("inference.sparse_cache_mass must be in (0, 1].")
+        if type(coupling_block) is not int or coupling_block < 1:
+            raise ConfigError("inference.sparse_cache_block_size must be a positive integer.")
+        if type(coupling_age) is not int or coupling_age < 1:
+            raise ConfigError("inference.sparse_cache_max_age must be a positive integer.")
+        if type(coupling_drift) not in {int, float} or not 0 <= coupling_drift < float("inf"):
+            raise ConfigError("inference.sparse_cache_drift_threshold must be finite and nonnegative.")
+        if type(coupling_decay) not in {int, float} or not 0 <= coupling_decay <= 1:
+            raise ConfigError("inference.sparse_cache_residual_decay must be in [0, 1].")
+        if coupling_mode != "off" and (sparse_mode != "dense" or cfg_mode != "sequential"):
+            raise ConfigError("Sparse-cache coupling requires dense attention mode and sequential CFG.")
+        if coupling_mode == "recap" and not diffusion_threshold:
+            raise ConfigError("RECAP requires a positive inference.diffusion_cache_threshold.")
         from mirai.core.moe.runtime.expert_feature_cache import (
             ExpertFeatureCacheError,
             ExpertFeatureCachePolicy,
@@ -3661,6 +3695,12 @@ class TrainingConfig:
                 sparse_attention_layout=sparse_layout,
                 sparse_attention_window=tuple(sparse_window),
                 sparse_attention_window_1d=sparse_window_1d,
+                sparse_cache_coupling=coupling_mode,
+                sparse_cache_mass=float(coupling_mass),
+                sparse_cache_block_size=coupling_block,
+                sparse_cache_max_age=coupling_age,
+                sparse_cache_drift_threshold=float(coupling_drift),
+                sparse_cache_residual_decay=float(coupling_decay),
                 keep_text_encoder_resident=bool(
                     inference_table.get("keep_text_encoder_resident", False)
                 ),

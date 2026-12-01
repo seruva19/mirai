@@ -101,6 +101,10 @@ configuration and compatibility rules are documented in
 - **Shifted-window attention** — Experimental, default-off local attention for
   supported native denoisers, with sample-local conditioning visibility.
   [(BASA paper)](https://arxiv.org/abs/2610.08772)
+- **LoSA and RECAP attention caching** — Experimental, default-off retained-mass
+  attention and prediction refinement for sequential LingBot inference.
+  [(LoSA)](https://arxiv.org/abs/2608.12032)
+  [(RECAP)](https://arxiv.org/abs/2610.26244)
 - **Native cache pipeline** — Raw-video preprocessing and indexed latent/text
   caches.
 - **Cache integrity** — Lineage, recovery, fingerprints, and sharded

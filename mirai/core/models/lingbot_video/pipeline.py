@@ -1326,9 +1326,15 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
 class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPipeline):
     """Native LingBot-Video denoiser training pipeline for cached latents/text."""
 
+    supports_sparse_cache_coupling = True
+
     def configure_sparse_attention(self, policy) -> None:
         from mirai.core.models.lingbot_video.basa import bind_lingbot_basa
         bind_lingbot_basa(self.transformer, policy)
+
+    def sparse_cache_coupling(self, controller):
+        from mirai.core.models.lingbot_video.basa import bind_lingbot_sparse_cache
+        return bind_lingbot_sparse_cache(self.transformer, controller)
 
     def __init__(
         self,

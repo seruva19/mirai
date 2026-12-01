@@ -2938,6 +2938,46 @@
       "promotion_evidence": ""
     },
     {
+      "name": "lbp_losa_recap_cache_coupling",
+      "kind": "inference",
+      "owner": "mirai/core/inference/sparse_cache_coupling.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "SparseCachePolicy",
+        "SparseCacheCoupling"
+      ],
+      "config_keys": [
+        "inference.sparse_cache_coupling",
+        "inference.sparse_cache_mass",
+        "inference.sparse_cache_block_size",
+        "inference.sparse_cache_max_age",
+        "inference.sparse_cache_drift_threshold",
+        "inference.sparse_cache_residual_decay"
+      ],
+      "disabled_config": {
+        "inference.sparse_cache_coupling": "off"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/sparse_cache_coupling.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/inference/sparse_cache_coupling.py",
+      "readme_claim": "LoSA and RECAP attention caching",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2608.12032; https://arxiv.org/abs/2610.26244",
+      "promotion_evidence": ""
+    },
+    {
       "name": "learned_orthogonal_expert_quantization_rotation",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/quantization/learned_rotation.py",

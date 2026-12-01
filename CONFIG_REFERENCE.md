@@ -1089,6 +1089,85 @@ Spatial sizes must be positive. Partial edge windows are supported.
 
 Visual token count per window for the `1d` layout.
 
+### `sparse_cache_coupling`
+
+- **Type:** str
+- **Default:** `"off"`
+- **Allowed:** `"off"`, `"losa"`, `"recap"`
+
+Experimental LingBot base-denoiser inference with sequential CFG. `losa` uses
+the first dense step to select and freeze legal key blocks independently for
+each sample, attention head and query block. Blocks are ranked by their exact
+dense softmax mass summed over the query block; the smallest prefix reaching
+`sparse_cache_mass` is retained. `recap` additionally computes the difference
+between dense and sparse branch predictions at each anchor and adds a decayed
+residual to later sparse predictions. Per-layer sparse-output magnitude drift
+or maximum age triggers a fresh anchor. The prediction cache stores the final
+guided, corrected prediction; a scheduled dense refresh bypasses its old entry.
+
+The feature requires `sparse_attention_mode="dense"`, sequential unscheduled
+CFG, a single denoiser without previous-step routing guidance, expert-feature
+caching off, and eager single-device inference. `recap` also requires a positive
+`diffusion_cache_threshold`. MAGI-2, Agnes, compiled execution, BASA windows,
+and separate refiners do not implement this combination and fail explicitly.
+Masks, branch statistics and residuals are transient, never checkpointed, and
+are reset after each clip or exception; concurrent inference on the same pipeline
+is rejected. Selection materializes dense probabilities for each query block and
+can require substantial time and memory. Evaluate quality, latency, peak VRAM
+and host RAM on the intended model and workload before use.
+
+```toml
+[inference]
+cfg_mode = "sequential"
+sparse_cache_coupling = "recap"
+diffusion_cache_threshold = 0.01
+```
+
+For a synthetic CUDA attention probe with an exclusive GPU lease, run
+`python scripts/agent/probe_sparse_cache.py --tokens 2048 --heads 8 --head-dim 64 --block-size 128 --mass 0.99`.
+This reports dense/anchor/sparse latency, peak CUDA and sampled host memory,
+retained blocks, and numerical error. A model-level paired held-out video
+evaluation is still needed to assess output quality and end-to-end costs.
+
+### `sparse_cache_mass`
+
+- **Type:** float in `(0, 1]`
+- **Default:** `0.99`
+
+Target fraction of each head/query block's total legal softmax mass. At `1.0`,
+all legal blocks are retained and the original dense attention path is used.
+
+### `sparse_cache_block_size`
+
+- **Type:** positive integer
+- **Default:** `128`
+
+Maximum tokens per query or legal key block.
+
+### `sparse_cache_max_age`
+
+- **Type:** positive integer
+- **Default:** `2`
+
+In `recap`, refresh an anchor before this many denoising steps have elapsed,
+including whole-prediction cache hits.
+
+### `sparse_cache_drift_threshold`
+
+- **Type:** nonnegative finite float
+- **Default:** `0.1`
+
+In `recap`, refresh when any layer's mean absolute sparse attention output
+changes from its anchor by more than this relative amount.
+
+### `sparse_cache_residual_decay`
+
+- **Type:** float in `[0, 1]`
+- **Default:** `1.0`
+
+In `recap`, multiply the stored dense-minus-sparse branch residual by this
+factor raised to the number of denoising steps since its anchor.
+
 ### `task`
 
 - **Type:** str

@@ -191,11 +191,16 @@ class VideoLatentLayout:
 class NativeVideoPipeline(BasePipeline):
     """Base contract for native sparse-MoE video diffusion backends."""
 
+    supports_sparse_cache_coupling = False
+
     def prepare_inference_runtime(self) -> None:
         """Prepare family-owned inference math after loading weights/adapters."""
 
     def configure_sparse_attention(self, policy: Any) -> None:
         raise ValueError(f"{type(self).__name__} does not support sparse attention.")
+
+    def sparse_cache_coupling(self, controller: Any) -> Any:
+        raise ValueError(f"{type(self).__name__} does not support sparse-cache coupling.")
 
     def get_video_latent_layout(self) -> VideoLatentLayout:
         raise NotImplementedError(

@@ -418,6 +418,12 @@ class InferenceSession:
                 window_1d=cfg.inference.sparse_attention_window_1d,
             ))
 
+        if getattr(cfg.inference, "sparse_cache_coupling", "off") != "off":
+            if not getattr(trainer.pipeline, "supports_sparse_cache_coupling", False):
+                raise ValueError(f"{type(trainer.pipeline).__name__} does not support sparse-cache coupling.")
+            if str(compile_mode or "").strip():
+                raise ValueError("Sparse-cache coupling is incompatible with --compile-mode.")
+
         inference_mode = resolve_inference_mode(trainer.pipeline)
         compute_device = _device_fn()
         compute_dtype = _dtype_fn(cfg)
@@ -733,6 +739,23 @@ class InferenceSession:
                 max_reuse=self.cfg.inference.diffusion_cache_max_reuse,
             )
             schedule_kwargs["diffusion_cache"] = diffusion_cache
+        coupling_mode = getattr(self.cfg.inference, "sparse_cache_coupling", "off")
+        if coupling_mode != "off" and not decode_latent_path:
+            if refine is not None:
+                raise ValueError("Sparse-cache coupling does not support a separate refiner.")
+            if not self.use_native or cfg_schedule.enabled or self._expert_feature_cache is not None:
+                raise ValueError("Sparse-cache coupling requires native inference, default CFG scheduling, and expert caching off.")
+            from mirai.core.inference.sparse_cache_coupling import SparseCacheCoupling, SparseCachePolicy
+
+            policy = SparseCachePolicy(
+                mode=coupling_mode,
+                mass=self.cfg.inference.sparse_cache_mass,
+                block_size=self.cfg.inference.sparse_cache_block_size,
+                max_age=self.cfg.inference.sparse_cache_max_age,
+                drift_threshold=self.cfg.inference.sparse_cache_drift_threshold,
+                residual_decay=self.cfg.inference.sparse_cache_residual_decay,
+            )
+            schedule_kwargs["sparse_cache_coupling"] = SparseCacheCoupling(policy)
         discard_refiner_context = getattr(
             self.pipeline, "discard_refiner_context", None
         )
@@ -791,6 +814,8 @@ class InferenceSession:
         cfg_mode_key = str(
             cfg_mode if cfg_mode is not None else self.cfg.inference.cfg_mode
         ).strip().lower() or "sequential"
+        if coupling_mode != "off" and not decode_latent_path and cfg_mode_key != "sequential":
+            raise ValueError("Sparse-cache coupling requires sequential CFG.")
         if cfg_mode_key == "batched" and not provider.supports_batched_cfg_inference():
             raise ValueError(
                 f"Model family '{provider.model_type}' does not support batched CFG inference."

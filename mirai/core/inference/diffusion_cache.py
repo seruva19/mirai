@@ -50,5 +50,13 @@ class DiffusionPredictionCache:
         self._span = 0
         self.computed += 1
 
+    def invalidate(self) -> None:
+        """Discard an anchor before a separately requested dense refresh."""
+        if self._prediction is not None:
+            self.invalidated += 1
+        self._inputs = ()
+        self._prediction = None
+        self._span = 0
+
     def snapshot(self) -> dict[str, int]:
         return {"reused": self.reused, "computed": self.computed, "invalidated": self.invalidated}
