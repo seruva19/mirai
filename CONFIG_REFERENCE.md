@@ -4491,7 +4491,7 @@ reorders block scales for the native kernel, and retains reference input
 gradients. Input channels must align to the stored scale block.
 
 `grouped_fp8_fp4_ref` is an experimental, device-independent reference for
-routed compressed experts. It quantizes each group's activations to MXFP8,
+routed compressed experts. With `quant_grid_rotation_mode="off"`, it quantizes each group's activations to MXFP8,
 decodes the stored MXFP4 or NVFP4 weight with its own global scale, and uses
 FP32 accumulation. The input gradient uses the decoded frozen weight; LoRA and
 routing coefficients remain differentiable. It requires resident unaliased
@@ -4515,6 +4515,37 @@ requirements are specified under `sharq_activation_decomp`.
 linear layers and routed experts. It requires Triton, CUDA SM80 or newer, and
 FP16 or BF16 input. Forward decodes weight tiles inside the matmul and
 accumulates in FP32. Frozen-weight input gradients use the reference decoder.
+
+### `quant_grid_rotation_mode`
+
+- **Type:** str
+- **Default:** `"off"`
+- **Allowed / range:** `off`, `int8_mxfp4_ref`, `int8_mxfp4_sm80`
+
+Selects an experimental INT8-activation by MXFP4-weight grouped expert
+reference or its optional native provider. Both require uniform resident MXFP4
+`compressed_weights`, `active_dequant` or `chunked_dequant`,
+`moe_gemm_backend_forward="grouped_fp8_fp4_ref"`, host routing, standard
+autograd and no conflicting expert overrides. The canonical weight payload is
+unchanged. Activations use signed INT8 scales per 32 values; doubled E2M1
+values multiply them as integers and each block's independent scale is applied
+before accumulating across blocks. The reference handles partial row blocks;
+its input gradient uses the decoded frozen weight and adapters retain their
+separate gradient path.
+
+`int8_mxfp4_sm80` additionally requires CUDA SM80 or SM86, contiguous BF16
+inputs, K divisible by 32, N divisible by 16, and an installed
+`mirai_int8_mxfp4_provider` that declares support for the exact geometry and
+implements `grouped_int8_mxfp4_v1`. No provider is bundled; unavailable or
+unsupported requests fail explicitly. A representative routed-expert output,
+gradient, latency, peak VRAM and peak host-memory comparison against the
+default path is required to evaluate this option on either GPU architecture.
+
+The code-level `SHQLinear` and `PrismLinear` adapters accept explicit validated
+SHq artifacts or calibrated Prism factors. They are separate from this mode:
+the trainer and packed-state exporter do not install or persist them. Evaluate
+their reconstruction MSE and held-out model-output KL against the matching
+uncompressed and existing quantized paths before choosing either representation.
 
 ### `sharq_activation_decomp`
 

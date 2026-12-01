@@ -703,6 +703,13 @@ configuration and compatibility rules are documented in
   and paired sparsity selectors; see [`sharq_activation_decomp`](CONFIG_REFERENCE.md#sharq_activation_decomp)
   for gradient, provider and evaluation requirements.
   [(paper)](https://arxiv.org/abs/2606.26587)
+- **SHq, PrismQuant and INT8 MXFP4 references** — Experimental typed SHq
+  artifact and calibrated Prism linear adapters, plus opt-in grouped INT8
+  MXFP4 execution. See [`quant_grid_rotation_mode`](CONFIG_REFERENCE.md#quant_grid_rotation_mode)
+  for supported execution and evaluation paths.
+  [(SHq)](https://arxiv.org/abs/2611.02966)
+  [(PrismQuant)](https://arxiv.org/abs/2609.32429)
+  [(integer-exact microscaling)](https://arxiv.org/abs/2611.00486)
 - **Fixed-support sparse high-rank deltas** — Persistent indices expose a
   small fraction of dense projection entries as a trainable full-rank update.
   [(paper)](https://arxiv.org/abs/2406.13175)

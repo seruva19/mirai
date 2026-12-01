@@ -107,8 +107,9 @@ def _reject_gated_mlp_other_entry() -> None:
         raise RuntimeError("memory.moe_fused_gated_mlp requires the direct token-choice expert route.")
     if get_active_moe_optimization_policy().pact_nvfp4_dataflow:
         raise RuntimeError("adapter.pact_nvfp4_dataflow requires the direct token-choice expert route.")
-    if get_active_moe_optimization_policy().sharq_activation_decomp:
-        raise RuntimeError("memory.sharq_activation_decomp requires the direct token-choice expert route.")
+    policy = get_active_moe_optimization_policy()
+    if policy.sharq_activation_decomp or policy.quant_grid_rotation_mode != "off":
+        raise RuntimeError("Quantized activation options require the direct token-choice expert route.")
 
 
 class _CompressedRelayExecutor:
@@ -2051,6 +2052,14 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
 
         policy = get_active_moe_optimization_policy()
+        if policy.quant_grid_rotation_mode != "off" and (
+            _force_reference or policy.pact_nvfp4_dataflow or policy.moe_fused_gated_mlp
+            or policy.sharq_activation_decomp or policy.moe_gemm_backend_forward != "grouped_fp8_fp4_ref"
+            or self._quant_format != "mxfp4" or self.flexmoe_channel_mask_active
+            or getattr(self, "_temporal_expert_run", None) is not None
+            or self._expert_device_cache.admission_policy == "oled_temporal"
+        ):
+            raise RuntimeError("INT8 MXFP4 requires the compatible grouped MXFP4 route without expert overrides.")
         if policy.sharq_activation_decomp and (
             _force_reference or policy.pact_nvfp4_dataflow or policy.moe_fused_gated_mlp
             or policy.moe_gemm_backend_forward not in {"grouped_fp8_fp4_ref", "sharq_nvfp4_sm120"}
@@ -2714,6 +2723,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             def implementation(inputs, payload, boundaries):
                 return sharq_grouped_fp4(inputs, payload, boundaries, selector=policy.sharq_selector,
                                          native=forward_backend == "sharq_nvfp4_sm120")
+        elif policy.quant_grid_rotation_mode in {"int8_mxfp4_ref", "int8_mxfp4_sm80"}:
+            from ..quantization.shq_prism_int8mx import grouped_int8_mxfp4
+
+            def implementation(inputs, payload, boundaries):
+                return grouped_int8_mxfp4(inputs, payload, boundaries,
+                                         native=policy.quant_grid_rotation_mode == "int8_mxfp4_sm80")
         else:
             implementation = (grouped_fp8_fp4_native if forward_backend == "sm120_grouped_fp8_fp4"
                               else grouped_fp8_fp4_reference)
@@ -2733,11 +2748,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         ends = tuple(int(value) for value in boundaries.detach().cpu().tolist())
 
         def project(key: str, inputs: torch.Tensor) -> torch.Tensor:
-            if policy.sharq_activation_decomp and any(
+            if (policy.sharq_activation_decomp or policy.quant_grid_rotation_mode != "off") and any(
                 getattr(self, f"{key}_{suffix}").device != tokens.device
                 for suffix in ("mx", "mx_scale", "mx_global")
             ):
-                raise RuntimeError("SharQ requires resident packed expert weights on the input device")
+                raise RuntimeError("Selected quantized execution requires resident packed expert weights on the input device")
             payload = GroupedFP4Payload(
                 getattr(self, f"{key}_mx").to(tokens.device),
                 getattr(self, f"{key}_mx_scale").to(tokens.device),

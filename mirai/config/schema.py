@@ -730,6 +730,7 @@ class MemoryConfig:
     moe_gemm_backend_dw: str = ""  # ""|auto|bmm|persistent|torch_grouped
     sharq_activation_decomp: bool = False
     sharq_selector: str = "element24"
+    quant_grid_rotation_mode: str = "off"
     moe_fused_gated_mlp: bool = False
     pytorch_grouped_mm_dw: bool = False
     pytorch_scaled_addmm: bool = False
@@ -1665,6 +1666,7 @@ class TrainingConfig:
             "moe_gemm_backend_dw",
             "sharq_activation_decomp",
             "sharq_selector",
+            "quant_grid_rotation_mode",
             "moe_fused_gated_mlp",
             "pytorch_grouped_mm_dw",
             "pytorch_scaled_addmm",
@@ -3713,6 +3715,7 @@ class TrainingConfig:
             moe_gemm_backend_dw=str(memory_table.get("moe_gemm_backend_dw", "")),
             sharq_activation_decomp=memory_table.get("sharq_activation_decomp", False),
             sharq_selector=str(memory_table.get("sharq_selector", "element24")).strip().lower(),
+            quant_grid_rotation_mode=str(memory_table.get("quant_grid_rotation_mode", "off")).strip().lower(),
             moe_fused_gated_mlp=bool(memory_table.get("moe_fused_gated_mlp", False)),
             pytorch_grouped_mm_dw=bool(memory_table.get("pytorch_grouped_mm_dw", False)),
             pytorch_scaled_addmm=bool(memory_table.get("pytorch_scaled_addmm", False)),
@@ -3833,6 +3836,25 @@ class TrainingConfig:
         if (memory_cfg.moe_gemm_backend_forward.strip().lower() == "sharq_nvfp4_sm120"
                 and not memory_cfg.sharq_activation_decomp):
             raise ConfigError("sharq_nvfp4_sm120 requires memory.sharq_activation_decomp=true.")
+        if memory_cfg.quant_grid_rotation_mode not in {"off", "int8_mxfp4_ref", "int8_mxfp4_sm80"}:
+            raise ConfigError("memory.quant_grid_rotation_mode must be off, int8_mxfp4_ref, or int8_mxfp4_sm80.")
+        if memory_cfg.quant_grid_rotation_mode != "off" and (
+            memory_cfg.frozen_weight_quantization != "mxfp4"
+            or memory_cfg.frozen_weight_quantization_strategy != "compressed_weights"
+            or memory_cfg.expert_weight_access.strip().lower() not in {"active_dequant", "chunked_dequant"}
+            or memory_cfg.moe_gemm_backend.strip().lower() != "auto"
+            or memory_cfg.moe_gemm_backend_forward.strip().lower() != "grouped_fp8_fp4_ref"
+            or any(str(getattr(memory_cfg, f"moe_gemm_backend_{role}")).strip() not in {"", "auto"} for role in ("dx", "dw"))
+            or memory_cfg.moe_kernel_backend.strip().lower() not in {"auto", "torch"}
+            or memory_cfg.moe_expert_autograd != "standard"
+            or memory_cfg.moe_routed_gemm.strip().lower() != "disabled"
+            or memory_cfg.moe_dispatch_preprocess.strip().lower() != "host"
+            or memory_cfg.moe_dispatch_counting_sort or memory_cfg.moe_fused_gated_mlp
+            or memory_cfg.sharq_activation_decomp or adapter.pact_nvfp4_dataflow
+            or temporal_feature_cache or temporal_device_policy == "oled_temporal"
+            or optimizer.in_backward_expert_step or bool(memory_cfg.expert_precision_plan_path.strip())
+        ):
+            raise ConfigError("INT8 MXFP4 requires uniform compressed MXFP4 direct-routed experts, the grouped reference backend and standard autograd without conflicting expert overrides.")
         if memory_cfg.moe_fused_gated_mlp and (
             memory_cfg.frozen_weight_quantization.strip().lower() not in {"int8", "mxfp4", "nvfp4"}
             or memory_cfg.expert_weight_access.strip().lower() not in {"active_dequant", "chunked_dequant"}
