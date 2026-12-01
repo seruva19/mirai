@@ -1085,7 +1085,16 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     )
     direct_expert = str(config.adapter.type).strip().lower() == "selected_expert"
     selected_expert_optimizer = optimizer_type in SELECTED_EXPERT_OPTIMIZER_TYPES
+    skew_mesh_optimizer = optimizer_type in {
+        "selected_expert_skew_adam", "selected_expert_mesh_full"
+    }
+    _check(
+        not skew_mesh_optimizer or not bool(config.training.gradient_cpu_offload),
+        "Selected-expert SkewAdam and MESH-Full require gradient_cpu_offload=false.",
+    )
     if bool(config.optimizer.in_backward_expert_step):
+        _check(not skew_mesh_optimizer,
+               "Selected-expert SkewAdam and MESH-Full do not support in-backward updates.")
         _check(direct_expert and selected_expert_optimizer,
                "optimizer.in_backward_expert_step requires adapter.type='selected_expert' and a selected-expert optimizer.")
         _check(int(config.training.gradient_accumulation) == 1,

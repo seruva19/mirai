@@ -742,6 +742,12 @@ configuration and compatibility rules are documented in
   checkpoint-bound; its compact state round-trips with BF16 stochastic writes.
   [(paper)](https://arxiv.org/abs/2406.16793)
   [(repo)](https://github.com/zyushun/Adam-mini)
+- **SkewAdam and MESH-Full selected-expert optimizers** — Experimental,
+  default-off factored expert second moments and an explicit-momentum Sinkhorn
+  diagnostic. See [`optimizer.type`](CONFIG_REFERENCE.md#type) for the
+  state, restrictions and evaluation path.
+  [(SkewAdam)](https://arxiv.org/abs/2607.19058)
+  [(MESH)](https://arxiv.org/abs/2608.04407)
 - **Matrix-geometry selected-expert optimization** — Muon applies an
   RMS-aligned polar update independently to every selected expert matrix;
   AdaMuon adds sign-stabilized orthogonal directions and an element-wise

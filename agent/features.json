@@ -6477,6 +6477,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "skew_adam_and_mesh_optimizer",
+      "kind": "adapter",
+      "owner": "mirai/core/training/optim/selected_expert_skew_mesh.py",
+      "check": "training_optim",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "SelectedExpertSkewAdam",
+        "SelectedExpertMESHFull"
+      ],
+      "config_keys": [
+        "optimizer.type"
+      ],
+      "disabled_config": {
+        "optimizer.type": "adamw"
+      },
+      "contract_paths": [
+        "tests/test_optimizer_contract.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "SkewAdam and MESH-Full selected-expert optimizers",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2607.19058; https://arxiv.org/abs/2608.04407",
+      "promotion_evidence": ""
+    },
+    {
       "name": "sm120_native_grouped_fp8_fp4_mma",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",

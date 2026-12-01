@@ -53,6 +53,11 @@ from mirai.core.training.optim.low_bit_state import (
     packed_solo_4_2_state_nbytes,
 )
 from mirai.core.training.optim.selected_expert_adamw import SelectedExpertAdamW
+from mirai.core.training.optim.selected_expert_skew_mesh import (
+    SelectedExpertMESHFull,
+    SelectedExpertSkewAdam,
+    optimizer_owned_tensor_bytes,
+)
 from mirai.core.training.optim.selected_expert_adam_mini import (
     SelectedExpertAdamMini,
     estimate_selected_expert_adam_mini_state_bytes,
@@ -1504,6 +1509,211 @@ class ESFTContractTests(unittest.TestCase):
         config.model.params.moe_routing_mode = "expert_choice"
         with self.assertRaisesRegex(ValueError, "fixed-cardinality token-choice"):
             validate_training_runtime_config(config)
+
+
+class SkewMeshContractTests(unittest.TestCase):
+    @staticmethod
+    def _skew_reference(gradient, state, role, beta1, beta2, eps):
+        # Independent reconstruction of the paper's row/column outer product.
+        state["t"] = state.get("t", 0) + 1
+        squared = gradient.square()
+        if gradient.ndim >= 2 and role != "router":
+            row = state.get("row", torch.zeros_like(squared.mean(-1, keepdim=True)))
+            col = state.get("col", torch.zeros_like(squared.mean(-2, keepdim=True)))
+            row = beta2 * row + (1 - beta2) * squared.mean(-1, keepdim=True)
+            col = beta2 * col + (1 - beta2) * squared.mean(-2, keepdim=True)
+            state["row"], state["col"] = row, col
+            row_factor = (row / row.mean(-2, keepdim=True).clamp_min(1e-15)).clamp_min(eps)
+            denominator = (row_factor * col.clamp_min(eps)).sqrt()
+        else:
+            previous = state.get("v", torch.zeros_like(gradient))
+            state["v"] = beta2 * previous + (1 - beta2) * squared
+            denominator = state["v"].clamp_min(eps).sqrt()
+        if role == "backbone":
+            previous = state.get("m", torch.zeros_like(gradient))
+            state["m"] = beta1 * previous + (1 - beta1) * gradient
+            numerator = state["m"] / (1 - beta1 ** state["t"])
+        else:
+            numerator = gradient
+        direction = numerator * (1 - beta2 ** state["t"]) ** 0.5 / denominator
+        return direction / direction.square().mean().sqrt().clamp_min(1.0)
+
+    @staticmethod
+    def _sinkhorn_reference(value, rounds, eps):
+        result = value.float().clone()
+        if result.ndim < 2:
+            result = result.reshape(1, -1)
+        for _ in range(rounds):
+            result = result / (result.square().sum(-1, keepdim=True).sqrt() + eps)
+            result = result / (result.square().sum(-2, keepdim=True).sqrt() + eps)
+        return result.reshape(value.shape)
+
+    def test_skew_roles_axes_and_bias_correction(self):
+        expert = torch.nn.Parameter(torch.ones(3, 2, 3, 4))
+        backbone = torch.nn.Parameter(torch.ones(2, 3, 4))
+        router = torch.nn.Parameter(torch.ones(2, 4))
+        vector = torch.nn.Parameter(torch.ones(3))
+        untouched = torch.nn.Parameter(torch.ones(()))
+        named = [("expert", expert), ("backbone", backbone), ("router", router),
+                 ("vector", vector), ("untouched", untouched)]
+        roles = {"expert": "expert", "backbone": "backbone", "router": "router",
+                 "vector": "backbone", "untouched": "router"}
+        optimizer = SelectedExpertSkewAdam(
+            [p for _, p in named], named_params=named,
+            expert_ids_by_name={"expert": (0, 2)}, parameter_roles=roles,
+            lr=0.03, weight_decay=0.2, betas=(0.6, 0.8), eps=1e-7,
+        )
+        states = {name: {} for name in ("expert0", "expert2", "backbone", "router", "vector")}
+        expected = {name: p.detach().clone() for name, p in named}
+        for iteration in range(3):
+            for name, parameter in named[:-1]:
+                parameter.grad = (torch.arange(parameter.numel()).reshape(parameter.shape).float() + 1) * (iteration + 1) / 17
+                if name == "expert":
+                    for row in (0, 2):
+                        direction = self._skew_reference(parameter.grad[row], states[f"expert{row}"], "expert", 0.6, 0.8, 1e-7)
+                        expected[name][row] = expected[name][row] * (1 - 0.03 * 0.2) - 0.03 * direction
+                else:
+                    direction = self._skew_reference(parameter.grad, states[name], roles[name], 0.6, 0.8, 1e-7)
+                    decay = 0 if name == "router" else 0.2
+                    expected[name] = expected[name] * (1 - 0.03 * decay) - 0.03 * direction
+            optimizer.step()
+        for name, parameter in named:
+            torch.testing.assert_close(parameter, expected[name], rtol=2e-6, atol=2e-6)
+        self.assertNotIn(untouched, optimizer.state)
+        self.assertEqual(tuple(optimizer.state[expert]["expert_rows"][0]["v_row"].shape), (2, 3, 1))
+        self.assertEqual(tuple(optimizer.state[expert]["expert_rows"][0]["v_col"].shape), (2, 1, 4))
+        self.assertEqual(set(optimizer.state[router]), {"step", "v"})
+        self.assertEqual(set(optimizer.state[vector]), {"step", "m", "v"})
+
+    def test_mesh_full_accumulation_zero_grad_and_checkpoint(self):
+        parameter = torch.nn.Parameter(torch.zeros(3, 2, 2))
+        optimizer = SelectedExpertMESHFull([parameter], expert_ids=(0, 2), lr=0.01,
+                                           betas=(0.5, 0.99), sinkhorn_rounds=3,
+                                           sinkhorn_scale=2.0)
+        first = torch.tensor([[1., 2.], [3., 4.]])
+        second = torch.tensor([[2., -1.], [1., 3.]])
+        ((parameter[0] * first).sum()).backward()
+        ((parameter[0] * second).sum()).backward()
+        optimizer.step()
+        hidden = first + second
+        expected = -0.02 * self._sinkhorn_reference(hidden, 3, 1e-8)
+        torch.testing.assert_close(parameter[0], expected)
+        self.assertEqual(set(optimizer.state[parameter]["expert_rows"]), {0})
+        optimizer.zero_grad(set_to_none=True)
+        self.assertIsNone(parameter.grad)
+        payload = copy.deepcopy(optimizer.state_dict())
+        restored_parameter = torch.nn.Parameter(parameter.detach().clone())
+        restored = SelectedExpertMESHFull([restored_parameter], expert_ids=(0, 2), lr=0.01,
+                                         betas=(0.5, 0.99), sinkhorn_rounds=3,
+                                         sinkhorn_scale=2.0)
+        restored.load_state_dict(payload)
+        for candidate, owner in ((parameter, optimizer), (restored_parameter, restored)):
+            ((candidate[2] * first).sum()).backward()
+            owner.step()
+            owner.zero_grad(set_to_none=True)
+            ((candidate[0] * second).sum()).backward()
+            owner.step()
+        hidden = 0.5 * hidden + second
+        expected = expected - 0.02 * self._sinkhorn_reference(hidden, 3, 1e-8)
+        torch.testing.assert_close(parameter[0], expected)
+        torch.testing.assert_close(parameter, restored_parameter, rtol=0, atol=0)
+        self.assertEqual(optimizer.state[parameter]["expert_rows"][0]["step"], 2)
+        self.assertEqual(optimizer.state[parameter]["expert_rows"][2]["step"], 1)
+
+    def test_selection_checkpoint_closure_zeros_and_memory(self):
+        for cls in (SelectedExpertSkewAdam, SelectedExpertMESHFull):
+            parameter = torch.nn.Parameter(torch.ones(4, 16, 16))
+            optimizer = cls([parameter], expert_ids=(1, 3), lr=0.01)
+            calls = []
+            def closure(calls=calls, parameter=parameter):
+                calls.append(torch.is_grad_enabled())
+                return parameter.sum()
+            parameter.grad = torch.zeros_like(parameter)
+            self.assertIsNotNone(optimizer.step(closure))
+            self.assertEqual(calls, [True])
+            self.assertEqual(len(optimizer.state), 0)
+            parameter.grad[1].fill_(1)
+            parameter.grad[3].fill_(2)
+            optimizer.step()
+            payload = copy.deepcopy(optimizer.state_dict())
+            wrong = cls([torch.nn.Parameter(parameter.detach().clone())], expert_ids=(0, 3))
+            with self.assertRaisesRegex(ValueError, "selection"):
+                wrong.load_state_dict(payload)
+            reference_parameter = torch.nn.Parameter(torch.ones(4, 16, 16))
+            reference_parameter.grad = torch.ones_like(reference_parameter)
+            reference = SelectedExpertAdamW([reference_parameter], expert_ids=(1, 3))
+            reference.step()
+            self.assertLess(optimizer_owned_tensor_bytes(optimizer), optimizer_owned_tensor_bytes(reference))
+            self.assertTrue(bool(torch.isfinite(parameter).all()))
+
+    def test_invalid_hyperparameters_and_registration(self):
+        for cls in (SelectedExpertSkewAdam, SelectedExpertMESHFull):
+            for kwargs in ({"lr": float("nan")}, {"eps": 0}, {"betas": (1, 0.9)},
+                           {"weight_decay": float("inf")}, {"sinkhorn_rounds": 0}):
+                with self.assertRaises(ValueError):
+                    cls([torch.nn.Parameter(torch.ones(2, 2))], expert_ids=(0,), **kwargs)
+        for name in ("selected_expert_skew_adam", "selected_expert_mesh_full"):
+            p = torch.nn.Parameter(torch.ones(2, 2, 2))
+            result = build_optimizer(params=[p], optimizer_type=name, lr=1e-3,
+                                     weight_decay=0, allow_fallback=False,
+                                     selected_expert_ids=(0,))
+            self.assertEqual(result.resolved_type, name)
+
+    def test_scalar_vector_fallback_and_invalid_checkpoint_are_safe(self):
+        for cls in (SelectedExpertSkewAdam, SelectedExpertMESHFull):
+            for shape in ((3,), (3, 5)):
+                parameter = torch.nn.Parameter(torch.ones(shape, dtype=torch.bfloat16))
+                optimizer = cls([parameter], expert_ids=(1,), lr=0.01)
+                parameter.grad = torch.zeros_like(parameter)
+                parameter.grad[1] = 0.375
+                optimizer.step()
+                self.assertTrue(bool(torch.isfinite(parameter).all()))
+                saved = copy.deepcopy(optimizer.state_dict())
+                restored_parameter = torch.nn.Parameter(parameter.detach().clone())
+                restored = cls([restored_parameter], expert_ids=(1,), lr=0.01)
+                restored.load_state_dict(saved)
+                original_state = optimizer.state[parameter]["expert_rows"][1]
+                restored_state = restored.state[restored_parameter]["expert_rows"][1]
+                self.assertEqual(original_state["step"], restored_state["step"])
+                for key in set(original_state) - {"step"}:
+                    self.assertEqual(restored_state[key].dtype, torch.float32)
+                    torch.testing.assert_close(original_state[key], restored_state[key], rtol=0, atol=0)
+                bad = copy.deepcopy(saved)
+                bad["param_groups"][0]["lr"] = float("nan")
+                before = copy.deepcopy(restored.state_dict())
+                with self.assertRaisesRegex(ValueError, "hyperparameters"):
+                    restored.load_state_dict(bad)
+                self.assertEqual(restored.param_groups[0]["lr"], before["param_groups"][0]["lr"])
+                self.assertEqual(restored.state[restored_parameter]["expert_rows"][1]["step"], original_state["step"])
+
+    def test_synthetic_moe_residual_attention_fit_200_steps(self):
+        # A fixed attention residual and deterministic token-to-expert routing
+        # exercise selected matrices in a small diffusion-transformer-like block.
+        positions = torch.linspace(-1, 1, 16)
+        tokens = torch.stack((positions, positions.square() - 0.3,
+                              torch.sin(positions * 3.14159265),
+                              torch.cos(positions * 3.14159265)), dim=1)
+        hidden = tokens + torch.softmax(tokens @ tokens.T * 0.5, dim=-1) @ tokens
+        expert_ids = torch.where(positions < 0, 0, 2)
+        generator = torch.Generator().manual_seed(918)
+        target_weights = torch.randn(4, 4, 4, generator=generator) * 0.2
+        target = hidden + torch.bmm(hidden.unsqueeze(1), target_weights[expert_ids]).squeeze(1)
+        for cls, learning_rate in ((SelectedExpertSkewAdam, 0.003),
+                                   (SelectedExpertMESHFull, 0.0005)):
+            weights = torch.nn.Parameter(torch.zeros(4, 4, 4))
+            optimizer = cls([weights], expert_ids=(0, 2), lr=learning_rate)
+            initial_loss = None
+            for step in range(200):
+                optimizer.zero_grad(set_to_none=True)
+                predicted = hidden + torch.bmm(hidden.unsqueeze(1), weights[expert_ids]).squeeze(1)
+                loss = (predicted - target).square().mean()
+                if step == 0:
+                    initial_loss = float(loss.detach())
+                loss.backward()
+                optimizer.step()
+            predicted = hidden + torch.bmm(hidden.unsqueeze(1), weights[expert_ids]).squeeze(1)
+            self.assertLess(float((predicted - target).square().mean()), initial_loss * 0.5)
+            torch.testing.assert_close(weights[[1, 3]], torch.zeros(2, 4, 4), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

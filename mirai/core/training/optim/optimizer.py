@@ -27,6 +27,8 @@ SELECTED_EXPERT_OPTIMIZER_TYPES = frozenset(
         "selected_expert_adam_mini",
         "selected_expert_muon",
         "selected_expert_adamuon",
+        "selected_expert_skew_adam",
+        "selected_expert_mesh_full",
     }
 )
 
@@ -50,6 +52,7 @@ class _OptimizerBuildContext:
     selected_expert_ids: tuple[int, ...] = ()
     selected_expert_plan: dict[str, tuple[int, ...]] | None = None
     selected_expert_named_params: tuple[tuple[str, Any], ...] = ()
+    selected_expert_parameter_roles: dict[str, str] | None = None
     stochastic_rounding: bool = False
     prodigy_beta3: float = 0.0
     prodigy_decouple: bool = True
@@ -308,6 +311,7 @@ def build_optimizer(
     allow_fallback: bool,
     selected_expert_ids: Any = (),
     selected_expert_plan: dict[str, tuple[int, ...]] | None = None,
+    selected_expert_parameter_roles: dict[str, str] | None = None,
     stochastic_rounding: bool = False,
     prodigy_beta3: float = 0.0,
     prodigy_decouple: bool = True,
@@ -356,6 +360,7 @@ def build_optimizer(
             for name, ids in dict(selected_expert_plan or {}).items()
         },
         selected_expert_named_params=tuple(named_params or ()),
+        selected_expert_parameter_roles=selected_expert_parameter_roles,
         stochastic_rounding=bool(stochastic_rounding),
         prodigy_beta3=float(prodigy_beta3),
         prodigy_decouple=bool(prodigy_decouple),
@@ -562,6 +567,39 @@ def _build_selected_expert_adam_mini(
         resolved_type="selected_expert_adam_mini",
         used_fallback=False,
     )
+
+
+def _build_selected_expert_skew_mesh(ctx: _OptimizerBuildContext, *, mesh_full: bool) -> OptimizerBuildResult:
+    if ctx.has_param_groups:
+        raise ValueError("Selected-expert SkewAdam and MESH-Full require ungrouped tensors.")
+    from mirai.core.training.optim.selected_expert_skew_mesh import (
+        SelectedExpertMESHFull,
+        SelectedExpertSkewAdam,
+    )
+
+    cls = SelectedExpertMESHFull if mesh_full else SelectedExpertSkewAdam
+    name = "selected_expert_mesh_full" if mesh_full else "selected_expert_skew_adam"
+    optimizer = cls(
+        ctx.opt_params,
+        expert_ids=ctx.selected_expert_ids,
+        named_params=ctx.selected_expert_named_params,
+        expert_ids_by_name=ctx.selected_expert_plan,
+        parameter_roles=ctx.selected_expert_parameter_roles,
+        lr=ctx.lr,
+        weight_decay=ctx.weight_decay,
+        stochastic_rounding=ctx.stochastic_rounding,
+    )
+    return OptimizerBuildResult(optimizer=optimizer, resolved_type=name, used_fallback=False)
+
+
+@register_optimizer("selected_expert_skew_adam")
+def _build_selected_expert_skew_adam(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    return _build_selected_expert_skew_mesh(ctx, mesh_full=False)
+
+
+@register_optimizer("selected_expert_mesh_full")
+def _build_selected_expert_mesh_full(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    return _build_selected_expert_skew_mesh(ctx, mesh_full=True)
 
 
 def _build_selected_expert_muon_family(
