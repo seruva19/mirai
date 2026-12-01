@@ -397,6 +397,7 @@ class TrainingSection:
     seed: int = 42
     batch_size: int = 2
     gradient_accumulation: int = 1
+    fp4_training_recipe: str = "off"
     backward_compaction_mode: str = "off"
     backward_compaction_fraction: float = 1.0
     backward_compaction_warmup_steps: int = 0
@@ -1315,6 +1316,7 @@ class TrainingConfig:
             "seed",
             "batch_size",
             "gradient_accumulation",
+            "fp4_training_recipe",
             "backward_compaction_mode",
             "backward_compaction_fraction",
             "backward_compaction_warmup_steps",
@@ -2982,6 +2984,7 @@ class TrainingConfig:
             seed=int(training_table.get("seed", 42)),
             batch_size=int(training_table.get("batch_size", 2)),
             gradient_accumulation=int(training_table.get("gradient_accumulation", 1)),
+            fp4_training_recipe=str(training_table.get("fp4_training_recipe", "off")).strip().lower(),
             backward_compaction_mode=str(training_table.get("backward_compaction_mode", "off")).strip().lower(),
             backward_compaction_fraction=float(training_table.get("backward_compaction_fraction", 1.0)),
             backward_compaction_warmup_steps=int(training_table.get("backward_compaction_warmup_steps", 0)),
@@ -3828,6 +3831,14 @@ class TrainingConfig:
             raise ConfigError("memory.moe_expert_autograd must be one of: " + ", ".join(MOE_EXPERT_AUTOGRAD_MODES) + ".")
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
+        if training.fp4_training_recipe not in {"off", "mxfp4_grad", "nvfp4_grad"}:
+            raise ConfigError("training.fp4_training_recipe must be off, mxfp4_grad, or nvfp4_grad.")
+        if training.fp4_training_recipe != "off" and (
+            training.gradient_cpu_offload or training.optimizer_cpu_offload
+            or optimizer.in_backward_expert_step
+            or memory_cfg.moe_expert_autograd == "relay_per_expert"
+        ):
+            raise ConfigError("FP4 gradient reference requires deferred updates and no CPU gradient/optimizer offload or relay_per_expert autograd.")
         compaction_mode = training.backward_compaction_mode
         if compaction_mode not in {"off", "lrmoe", "token_hypothesis"}:
             raise ConfigError("training.backward_compaction_mode must be off, lrmoe, or token_hypothesis.")

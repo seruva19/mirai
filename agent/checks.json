@@ -447,6 +447,7 @@
       ],
       "commands": [
         "python -m pytest mirai/core/training/runtime/contracts/compilation.py -q",
+        "python -m pytest mirai/core/training/objectives/contracts/fp4_training_recipe.py -q",
         "python -m pytest mirai/core/models/contracts/lazy_sparse_backward_attention.py -q",
         "python -m pytest mirai/core/training/objectives/contracts/sampling.py mirai/core/training/objectives/contracts/contrastive_flow.py mirai/core/training/objectives/contracts/adaptive_weighting.py mirai/core/training/objectives/contracts/latent_wavelet.py mirai/core/training/objectives/contracts/backward_compaction.py mirai/core/moe/contracts/sharp_moe.py -q",
         "python -m pytest mirai/core/training/calibration/contracts/router_repair.py -q",

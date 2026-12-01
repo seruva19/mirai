@@ -2325,6 +2325,39 @@
       "promotion_evidence": ""
     },
     {
+      "name": "fp4_training_stability_and_qad",
+      "kind": "training_policy",
+      "owner": "mirai/core/training/objectives/fp4_training_recipe.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "FP32GradientAccumulator"
+      ],
+      "config_keys": [
+        "training.fp4_training_recipe"
+      ],
+      "disabled_config": {
+        "training.fp4_training_recipe": "off"
+      },
+      "contract_paths": [
+        "mirai/core/training/objectives/contracts/fp4_training_recipe.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "FP4 training references",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.39032; https://arxiv.org/abs/2607.24953; https://arxiv.org/abs/2610.32229; https://arxiv.org/abs/2610.24343; https://arxiv.org/abs/2609.33601; https://arxiv.org/abs/2601.22813",
+      "promotion_evidence": ""
+    },
+    {
       "name": "frozen_reference_representation_preservation",
       "kind": "training_policy",
       "owner": "mirai/core/training/policies/representation_preservation.py",

@@ -27,6 +27,7 @@ class GradientAccumulationResult:
     last_metrics: dict[str, Any]
     gradient_offload_ops: int
     non_finite_loss: bool = False
+    non_finite_gradient: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,12 +104,32 @@ def accumulate_training_gradients(
     expert_touch_max_fraction: float = 1.0,
     microbatch_weight_cache_bytes: int = 0,
     in_backward_experts: Any | None = None,
+    fp4_seed: int | None = None,
 ) -> GradientAccumulationResult:
     gradient_offload_ops = 0
     last_metrics: dict[str, Any] = {}
     if gradient_cpu_offload_bitpack and not gradient_cpu_offload:
         raise ValueError("gradient_cpu_offload_bitpack requires gradient_cpu_offload.")
     gradient_transfers = PendingGradientOffload(bitpack=gradient_cpu_offload_bitpack) if gradient_cpu_offload else None
+    config_training = getattr(getattr(trainer, "config", None), "training", None)
+    fp4_mode = str(getattr(config_training, "fp4_training_recipe", "off"))
+    fp4_accumulators = None
+    fp4_overflow = False
+    if fp4_mode != "off":
+        if fp4_mode not in {"mxfp4_grad", "nvfp4_grad"}:
+            raise ValueError("unsupported FP4 gradient reference")
+        if gradient_cpu_offload or in_backward_experts is not None:
+            raise ValueError("FP4 gradient reference requires deferred, device-resident gradients")
+        if any(parameter.grad is not None for parameter in params):
+            raise ValueError("FP4 gradient reference requires empty gradients at step start")
+        if fp4_seed is None:
+            raise ValueError("FP4 gradient reference requires an explicit optimizer-step seed")
+        from mirai.core.training.objectives.fp4_training_recipe import FP32GradientAccumulator, RandomStreams
+
+        streams = RandomStreams(fp4_seed)
+        fp4_accumulators = [FP32GradientAccumulator(fp4_mode.removesuffix("_grad"), streams,
+                                                    f"parameter.{index}")
+                            for index, _ in enumerate(params)]
     weight_cache = None
     if microbatch_weight_cache_bytes:
         from mirai.core.models.compressed_weights.execution.microbatch_weight_cache import (
@@ -167,6 +188,16 @@ def accumulate_training_gradients(
                 finish_backward_offloads()
             if callable(on_backward_completed):
                 on_backward_completed(loss_value)
+            if fp4_accumulators is not None:
+                for parameter, accumulator in zip(params, fp4_accumulators):
+                    gradient = parameter.grad
+                    if gradient is None:
+                        continue
+                    if gradient.is_sparse:
+                        raise ValueError("FP4 gradient reference does not support sparse gradients")
+                    accumulator.add(gradient)
+                    parameter.grad = None
+                    fp4_overflow = fp4_overflow or accumulator.overflow
             if gradient_transfers is not None:
                 gradient_transfers.finish()
                 gradient_offload_ops += offload_gradients_to_cpu(params, pending=gradient_transfers)
@@ -189,6 +220,8 @@ def accumulate_training_gradients(
                 last_metrics["diagnostics"]["moe_expert_touch_exceeded"] = (
                     touch_guard.exceeded
                 )
+            if fp4_overflow:
+                break
     except RuntimeError as exc:
         if callable(oom_error_predicate) and oom_error_predicate(exc):
             report_fatal_training_error(exc)
@@ -201,10 +234,23 @@ def accumulate_training_gradients(
         finally:
             if weight_cache is not None:
                 weight_cache.close()
+    if fp4_accumulators is not None:
+        if not fp4_overflow:
+            try:
+                for parameter, accumulator in zip(params, fp4_accumulators):
+                    if accumulator.count:
+                        accumulator.commit(parameter)
+            except FloatingPointError:
+                fp4_overflow = True
+        if fp4_overflow:
+            for parameter, accumulator in zip(params, fp4_accumulators):
+                parameter.grad = None
+                accumulator.discard()
     return GradientAccumulationResult(
         last_metrics=last_metrics,
         gradient_offload_ops=int(gradient_offload_ops),
         non_finite_loss=False,
+        non_finite_gradient=fp4_overflow,
     )
 
 

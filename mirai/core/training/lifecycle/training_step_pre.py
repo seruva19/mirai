@@ -178,6 +178,12 @@ def _run_pre_postprocessed_training_step(
             warmup_steps=int(config.training.backward_compaction_warmup_steps),
             step=int(run_state.global_step),
         ))
+    fp4_seed = None
+    if str(getattr(config.training, "fp4_training_recipe", "off")) != "off":
+        from mirai.core.training.objectives.fp4_training_recipe import RandomStreams
+
+        root = RandomStreams(int(config.training.seed) % (2**64))
+        fp4_seed = root.reserve_seed(f"step.{run_state.global_step}.skip.{run_state.skipped_steps}")
     with scope:
         accumulation_result = accumulate_training_gradients(
             trainer=trainer,
@@ -236,6 +242,7 @@ def _run_pre_postprocessed_training_step(
             ),
             finish_backward_offloads=trainer.pipeline.finish_backward_offloads,
             in_backward_experts=in_backward_experts,
+            **({"fp4_seed": fp4_seed} if fp4_seed is not None else {}),
         )
     run_state.gradient_offload_ops += accumulation_result.gradient_offload_ops
     run_state.last_metrics = accumulation_result.last_metrics
@@ -252,6 +259,7 @@ def _run_pre_postprocessed_training_step(
     )
     non_finite_gradients = bool(
         accumulation_result.non_finite_loss
+        or getattr(accumulation_result, "non_finite_gradient", False)
         or (in_backward_experts is not None and in_backward_experts.non_finite)
         or has_non_finite_gradients(session.params)
     )

@@ -1838,6 +1838,33 @@ Global RNG seed ([`training_session.py`](mirai/core/training/lifecycle/training_
 
 Per-step batch (training_step*.py).
 
+### `fp4_training_recipe`
+
+- **Type / default:** str / `"off"`
+- **Allowed:** `off`, `mxfp4_grad`, `nvfp4_grad`
+
+Experimental per-microbatch parameter-gradient approximation. After each
+backward, gradients are quantized with stochastic E2M1 rounding in 32-element
+MXFP4 or 16-element NVFP4 blocks, reconstructed, and accumulated in a separate
+FP32 buffer. The buffer is converted once to the parameter dtype when handed to
+the optimizer. Non-finite inputs, FP32 accumulation overflow, or overflow at
+that final conversion discard the window and follow `non_finite_grad_policy`.
+Only whole optimizer-step checkpoints are supported; the configured seed,
+completed step and skipped-step count determine the named per-parameter random
+streams on resume without consuming the model's RNG stream.
+
+This reference materializes gradients and does not fuse a gradient producer,
+perform FP4 GEMMs, or retain an on-chip accumulator. It requires deferred
+optimizer updates, device-resident gradients and optimizer state, and excludes
+`relay_per_expert` autograd. Sparse parameter gradients are rejected. Compare
+against BF16 with paired seeds, including gradient accumulation and resume;
+no model-quality or resource improvement is established.
+
+The associated Python reference also exposes transpose-invariant FP4 weight
+tiles, Hadamard/MS-EDEN, ALTO de-oscillation, and teacher-forced Theseus QAD.
+These are standalone building blocks: model-family block adapters, native
+FP4 producers/GEMMs, and trainer-stage integration are not provided.
+
 ### `backward_compaction_mode`
 
 - **Type / default:** str / `"off"`

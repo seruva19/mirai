@@ -704,6 +704,12 @@ configuration and compatibility rules are documented in
   layout are available; see [`pact_nvfp4_dataflow`](CONFIG_REFERENCE.md#pact_nvfp4_dataflow)
   for supported hosts, numerical contracts and evaluation requirements.
   [(paper)](https://arxiv.org/abs/2610.25048)
+- **FP4 training references** — Experimental, default-off stochastic
+  per-microbatch parameter-gradient approximation with FP32 accumulation;
+  standalone tile quantization and teacher-forced distillation primitives are
+  also available. See [`fp4_training_recipe`](CONFIG_REFERENCE.md#fp4_training_recipe)
+  for supported execution and evaluation requirements.
+  [(papers)](https://arxiv.org/abs/2607.24953)
 - **SharQ sparse and residual FP4 activations** — Experimental, default-off
   PyTorch reference for resident direct-routed NVFP4 experts, with elementwise
   and paired sparsity selectors; see [`sharq_activation_decomp`](CONFIG_REFERENCE.md#sharq_activation_decomp)
