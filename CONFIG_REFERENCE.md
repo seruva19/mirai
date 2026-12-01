@@ -3824,6 +3824,85 @@ with `scripts/agent/probe_moe_runtime.py --expert-transfer-profile-out <path>`
 on an explicitly leased GPU
 ([`expert_transfer_profile.py`](mirai/core/moe/runtime/expert_transfer_profile.py)).
 
+### `expert_cpu_offload_policy`
+
+- **Type:** str
+- **Default:** `"static_tokens"`
+- **Allowed / range:** `static_tokens`, `roofline`
+
+`static_tokens` preserves the family's existing CPU token threshold. The
+experimental `roofline` policy uses a recorded hardware profile and live,
+host-visible group counts to choose a CPU/GPU partition. MAGI-2 supports it
+for host-backed packed streams with `moe_expert_autograd="segmented_recompute"`,
+`moe_routed_gemm="disabled"`, BF16 inputs, the `bmm` forward backend, and
+family parameter `expert_cpu_max_tokens=0`.
+It uses the hybrid dispatcher's existing counts synchronization. MAGI-2's
+stream cache is a host cache, so its groups are treated as uncached on GPU.
+The newer device-mask temporal cache remains on its existing device-only path.
+Other families reject `roofline`. Expert outputs are combined in canonical
+slot order with an FP32 accumulator. CPU and CUDA expert arithmetic can still
+differ; this is not a bitwise placement-invariance guarantee.
+
+### `expert_cpu_roofline_profile_path`
+
+- **Type:** string path
+- **Default:** `""`
+- **Allowed / range:** empty with `static_tokens`; a `mirai.hetero_expert_profile.v1` JSON file with `roofline`
+
+Loads one bounded, fixed-shape profile per policy configuration. Fields are
+`schema`, `gpu_name`, `cpu_name`, `expert_format`, `cpu_backend`, `cpu_threads`,
+`projection_shapes` (three `[K,N]` matrices), `expert_bytes`, `h2d_bytes_per_second`,
+`cpu_read_bytes_per_second`, `cpu_curve`, `gpu_curve`,
+`cpu_overhead_seconds`, `gpu_overhead_seconds`, `transfer_cpu_fraction`, and
+`protocol`. Curves are `[routed_rows, seconds]` pairs beginning with `[0,0]`,
+with at most 32 increasing row counts and nondecreasing times. The CPU curve
+models fused compute by aggregate rows, while the GPU curve models one expert;
+the scheduler takes the maximum of CPU compute and weight-read time and models
+GPU transfer and execution overlap. Values outside measured points are linearly
+extrapolated. Rates are bytes per second and times are seconds. Record the
+measurement method, thread count, synchronization, weight format, shapes, and
+sample counts in `protocol`. GPU name, `platform.processor() or
+platform.machine()`, format, CPU backend, thread count, and shapes must match
+the runtime. For example, on an exclusively leased GPU, create a bounded FP8
+profile for a `128 x 256` expert with:
+
+```bash
+python scripts/agent/calibrate_hetero_experts.py --device cuda:0 --input-width 128 --hidden-width 256 --rows 1,4,16,64 --holdout-rows 2,8,32 --warmup 2 --samples 5 --output hetero_fp8_128x256.json
+```
+
+Substitute the actual expert dimensions before using a profile with a model.
+The probe measures a synthetic single-expert MLP on both devices, a host copy,
+and a pinned H2D transfer. It rejects the profile when held-out single-expert
+curve errors exceed its configured bound. CPU fused-call behavior and actual
+transfer/compute overlap are approximations, not measured by this probe; run a
+representative static-threshold A/B before making performance decisions. The
+CPU contract also contains a synthetic fixture whose values are not hardware
+measurements. When using the optional native CPU library, add
+`--cpu-fp8-library <library>` to calibrate that lane. Match the runtime's
+PyTorch CPU thread count to the profile's `cpu_threads`.
+
+### `expert_cpu_fp8_library_path`
+
+- **Type:** string path
+- **Default:** `""`
+- **Allowed / range:** empty, or a compiled FP8 CPU library with `roofline`
+
+An explicitly loaded, inference-only FP8/BF16 CPU lane for uniformly packed
+FP8 MAGI-2 experts. Build the provided
+[`fp8_cpu_avx512.cpp`](mirai/core/models/compressed_weights/execution/fp8_cpu_avx512.cpp)
+on Linux x86-64 with a C++17 compiler, for example:
+
+```bash
+c++ -O3 -std=c++17 -fPIC -shared mirai/core/models/compressed_weights/execution/fp8_cpu_avx512.cpp -o libmirai_fp8_cpu.so
+```
+
+Set the path to the resulting library. Unsupported CPUs and non-BF16 inputs use
+the PyTorch CPU reference; malformed payloads and an invalid library fail
+explicitly. The native lane rounds scaled FP8 weights to BF16 and accumulates
+FP32 products with BF16 activations, matching the reference operand preparation.
+Accumulation orders can differ. Compare outputs with tolerance on the target
+workload. No native library is loaded when the path is empty.
+
 ### `device_residency_budget_gib`
 
 - **Type:** float

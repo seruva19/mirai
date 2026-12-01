@@ -174,6 +174,8 @@ configuration and compatibility rules are documented in
   rematerialization with per-shape plans ([paper](https://arxiv.org/abs/2611.04897)).
 - **Per-expert relay recomputation** — Experimental routed expert replay for
   supported packed training paths ([paper](https://arxiv.org/abs/2610.07333)).
+- **Heterogeneous expert balancing** — Experimental profile-guided CPU/GPU
+  partitioning for MAGI-2 packed streams ([paper](https://arxiv.org/abs/2611.40668)).
 - **Low-rank activation compression** — Opt-in approximate compression of
   eligible saved activations.
 - **Asynchronous checkpoint serialization** — Single-flight immutable

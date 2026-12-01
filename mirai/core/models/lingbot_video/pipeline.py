@@ -4790,6 +4790,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         return list(validate_expert_tensor_specs(specs))
 
     def configure_moe_optimization_policy(self, policy: MoEOptimizationPolicy) -> None:
+        if policy.expert_cpu_offload_policy != "static_tokens":
+            raise ValueError("LingBot does not implement heterogeneous expert scheduling.")
         if policy.moe_expert_autograd == "relay_per_expert":
             access = _expert_access_from_policy(policy)
             if (

@@ -359,6 +359,17 @@ larger expert groups run on CUDA. Use a host-backed packed stream with
 compute device. Compare latency and packed-transfer bytes against threshold `0`
 using identical routes and the same artifact.
 
+For experimental activation-aware scheduling, set
+`memory.expert_cpu_offload_policy="roofline"` and provide
+`memory.expert_cpu_roofline_profile_path` as described in the configuration
+reference. Set `expert_cpu_max_tokens=0`; the same host-backed stream,
+segmented recomputation, disabled routed GEMM, and BF16/`bmm` requirements apply. The
+profile is specific to the hardware, packed format, and expert shapes. Compare
+latency, transfer bytes, peak VRAM, and peak host RAM against the static token
+policy with the same routes. The optional FP8 CPU library is inference-only.
+Canonical FP32 slot-order accumulation removes placement-dependent combine
+ordering, while CPU and CUDA expert arithmetic may still differ.
+
 Set `model.params.family_params.expert_int8_checkpoint = true` with packed
 experts and `memory.moe_expert_autograd="segmented_recompute"` to save routed
 activations as INT8 rows with FP32 scales. Forward routing uses uncompressed

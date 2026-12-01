@@ -1,0 +1,194 @@
+"""Bounded host-side scheduling of concurrent CPU and GPU expert work.
+
+The fused CPU roofline and transfer-prefix search follow
+https://arxiv.org/abs/2611.40668. Canonical accumulation alone does not make
+different CPU and GPU expert arithmetic bit-identical:
+https://arxiv.org/abs/2611.27604.
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
+from typing import Any, Mapping
+
+
+_SCHEMA = "mirai.hetero_expert_profile.v1"
+_MAX_CURVE_POINTS = 32
+_MAX_EXPERTS = 65536
+
+
+def _number(name: str, value: Any, *, positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number.")
+    result = float(value)
+    if not math.isfinite(result) or result < 0 or (positive and result == 0):
+        raise ValueError(f"{name} must be finite and {'positive' if positive else 'nonnegative'}.")
+    return result
+
+
+def _curve(name: str, value: Any) -> tuple[tuple[int, float], ...]:
+    if not isinstance(value, (list, tuple)) or not 2 <= len(value) <= _MAX_CURVE_POINTS:
+        raise ValueError(f"{name} must contain 2 to {_MAX_CURVE_POINTS} points.")
+    result = []
+    for pair in value:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2 or type(pair[0]) is not int:
+            raise ValueError(f"{name} points must contain an integer count and a time.")
+        result.append((pair[0], _number(name, pair[1])))
+    if result[0] != (0, 0.0) or any(
+        a[0] >= b[0] or a[1] > b[1] for a, b in zip(result, result[1:])
+    ):
+        raise ValueError(f"{name} must start at zero and have increasing counts and nondecreasing times.")
+    return tuple(result)
+
+
+def _interpolate(curve: tuple[tuple[int, float], ...], count: int) -> float:
+    index = min(max(1, bisect_right(curve, (count, math.inf))), len(curve) - 1)
+    x0, y0 = curve[index - 1]
+    x1, y1 = curve[index]
+    return y0 + (y1 - y0) * (count - x0) / (x1 - x0)
+
+
+@dataclass(frozen=True)
+class HeteroExpertProfile:
+    """One fixed-shape calibration; seconds and bytes use SI units.
+
+    CPU points estimate fused compute time by aggregate routed rows, excluding
+    memory traffic. GPU points estimate one expert's kernel time by row count.
+    Measurements should cover the intended row range; values outside it are
+    linearly extrapolated. The profile is loaded once, not fitted per layer.
+    """
+
+    gpu_name: str
+    cpu_name: str
+    expert_format: str
+    cpu_backend: str
+    cpu_threads: int
+    projection_shapes: tuple[tuple[int, int], ...]
+    expert_bytes: int
+    h2d_bytes_per_second: float
+    cpu_read_bytes_per_second: float
+    cpu_curve: tuple[tuple[int, float], ...]
+    gpu_curve: tuple[tuple[int, float], ...]
+    cpu_overhead_seconds: float
+    gpu_overhead_seconds: float
+    transfer_cpu_fraction: float
+    protocol: str
+    schema: str = _SCHEMA
+
+    def __post_init__(self) -> None:
+        if self.schema != _SCHEMA:
+            raise ValueError("Unsupported heterogeneous expert profile schema.")
+        for name in ("gpu_name", "cpu_name", "expert_format", "protocol"):
+            if (not isinstance(getattr(self, name), str) or not getattr(self, name).strip()
+                    or len(getattr(self, name)) > 4096):
+                raise ValueError(f"{name} must be a non-empty, bounded string.")
+        if type(self.expert_bytes) is not int or self.expert_bytes <= 0:
+            raise ValueError("expert_bytes must be a positive integer.")
+        if self.cpu_backend not in {"torch_bf16", "avx512_fp8"}:
+            raise ValueError("cpu_backend must be torch_bf16 or avx512_fp8.")
+        if type(self.cpu_threads) is not int or not 1 <= self.cpu_threads <= 256:
+            raise ValueError("cpu_threads must be an integer in [1, 256].")
+        if not isinstance(self.projection_shapes, (list, tuple)) or any(
+            not isinstance(shape, (list, tuple)) for shape in self.projection_shapes
+        ):
+            raise ValueError("projection_shapes must contain three positive matrix shapes.")
+        shapes = tuple(tuple(shape) for shape in self.projection_shapes)
+        if len(shapes) != 3 or any(len(shape) != 2 or any(type(v) is not int or v <= 0 for v in shape)
+                                   for shape in shapes):
+            raise ValueError("projection_shapes must contain three positive matrix shapes.")
+        object.__setattr__(self, "projection_shapes", shapes)
+        for name in ("h2d_bytes_per_second", "cpu_read_bytes_per_second"):
+            object.__setattr__(self, name, _number(name, getattr(self, name), positive=True))
+        for name in ("cpu_overhead_seconds", "gpu_overhead_seconds", "transfer_cpu_fraction"):
+            object.__setattr__(self, name, _number(name, getattr(self, name)))
+        if self.transfer_cpu_fraction > 1:
+            raise ValueError("transfer_cpu_fraction must not exceed one.")
+        object.__setattr__(self, "cpu_curve", _curve("cpu_curve", self.cpu_curve))
+        object.__setattr__(self, "gpu_curve", _curve("gpu_curve", self.gpu_curve))
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> HeteroExpertProfile:
+        fields = set(cls.__dataclass_fields__)
+        if set(value) != fields:
+            raise ValueError(f"Profile fields differ: missing={sorted(fields - set(value))}, "
+                             f"unknown={sorted(set(value) - fields)}.")
+        return cls(**dict(value))
+
+
+def load_hetero_expert_profile(path: str | Path) -> HeteroExpertProfile:
+    try:
+        source = Path(path)
+        if source.stat().st_size > 65536:
+            raise ValueError("Heterogeneous expert profile exceeds 64 KiB.")
+        payload = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot load heterogeneous expert profile: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Heterogeneous expert profile must be a JSON object.")
+    return HeteroExpertProfile.from_dict(payload)
+
+
+@dataclass(frozen=True)
+class HeteroPlacement:
+    cpu: tuple[int, ...]
+    cached_gpu: tuple[int, ...]
+    transferred_gpu: tuple[int, ...]
+    predicted_seconds: float
+
+
+def plan_hetero_experts(
+    counts: tuple[int, ...], cached: tuple[bool, ...], profile: HeteroExpertProfile,
+) -> HeteroPlacement:
+    """Choose a hottest-first transfer prefix in O(E log E) time and O(E) space.
+
+    Only active resident experts are forced onto the GPU. The caller supplies
+    actual device residency, not a host-cache membership approximation.
+    """
+    if (not isinstance(counts, tuple) or not isinstance(cached, tuple) or not counts
+            or len(counts) != len(cached) or len(counts) > _MAX_EXPERTS
+            or any(type(count) is not int or not 0 <= count <= (1 << 31) - 1 for count in counts)
+            or any(type(value) is not bool for value in cached)):
+        raise ValueError("Counts and cache state must be bounded host tuples of integers and booleans.")
+    resident = tuple(i for i, count in enumerate(counts) if count and cached[i])
+    pending = sorted((i for i, count in enumerate(counts) if count and not cached[i]),
+                     key=lambda i: (-counts[i], i))
+    remaining = sum(counts[i] for i in pending)
+    gpu_kernels = sum(_interpolate(profile.gpu_curve, counts[i]) for i in resident)
+    read_time = profile.expert_bytes / profile.cpu_read_bytes_per_second
+    transfer_time = profile.expert_bytes / profile.h2d_bytes_per_second
+    best = math.inf
+    best_prefix = 0
+    for prefix in range(len(pending) + 1):
+        cpu_groups = len(pending) - prefix
+        cpu = 0.0 if not cpu_groups else profile.cpu_overhead_seconds + max(
+            read_time * (cpu_groups + profile.transfer_cpu_fraction * prefix),
+            _interpolate(profile.cpu_curve, remaining),
+        )
+        last_kernel = _interpolate(profile.gpu_curve, counts[pending[prefix - 1]]) if prefix else 0.0
+        gpu = (profile.gpu_overhead_seconds + max(transfer_time * prefix + last_kernel, gpu_kernels)
+               if resident or prefix else 0.0)
+        cost = max(cpu, gpu)
+        if cost < best:
+            best, best_prefix = cost, prefix
+        if prefix < len(pending):
+            count = counts[pending[prefix]]
+            remaining -= count
+            gpu_kernels += _interpolate(profile.gpu_curve, count)
+    return HeteroPlacement(tuple(pending[best_prefix:]), resident,
+                           tuple(pending[:best_prefix]), best)
+
+
+def canonical_slot_reduce(features: Any, scores: Any) -> Any:
+    """Reduce [..., top-k, width] in FP32, in the original slot order."""
+    import torch
+
+    if features.ndim != scores.ndim + 1 or features.shape[:-1] != scores.shape:
+        raise ValueError("Feature and score dimensions do not describe the same routed slots.")
+    result = features.new_zeros((*scores.shape[:-1], features.shape[-1]), dtype=torch.float32)
+    for slot in range(scores.shape[-1]):
+        result = result + features[..., slot, :].float() * scores[..., slot, None].float()
+    return result.to(features.dtype)

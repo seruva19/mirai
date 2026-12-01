@@ -239,6 +239,9 @@ class MoEOptimizationPolicy:
     expert_dequant_chunk_size: int = 0
     expert_device_cache_gib: float = 0.0
     expert_device_cache_policy: str = "lru"
+    expert_cpu_offload_policy: str = "static_tokens"
+    expert_cpu_roofline_profile_path: str = ""
+    expert_cpu_fp8_library_path: str = ""
     expert_transfer_profile_path: str = ""
     device_residency_budget_gib: float = 0.0
     quantize_experts_on_load: bool = False
@@ -306,6 +309,15 @@ class MoEOptimizationPolicy:
         chunk = int(self.expert_dequant_chunk_size)
         device_cache_gib = float(self.expert_device_cache_gib)
         device_cache_policy = str(self.expert_device_cache_policy).strip().lower()
+        cpu_offload_policy = str(self.expert_cpu_offload_policy).strip().lower()
+        cpu_roofline_path = str(self.expert_cpu_roofline_profile_path).strip()
+        cpu_fp8_path = str(self.expert_cpu_fp8_library_path).strip()
+        if cpu_offload_policy not in {"static_tokens", "roofline"}:
+            raise ValueError("memory.expert_cpu_offload_policy must be static_tokens or roofline.")
+        if bool(cpu_roofline_path) != (cpu_offload_policy == "roofline"):
+            raise ValueError("roofline requires a profile path; static_tokens requires an empty profile path.")
+        if cpu_fp8_path and cpu_offload_policy != "roofline":
+            raise ValueError("memory.expert_cpu_fp8_library_path requires roofline scheduling.")
         transfer_profile_path = str(self.expert_transfer_profile_path).strip()
         residency_budget_gib = float(self.device_residency_budget_gib)
         shard_mb = int(self.packed_shard_size_mb)
@@ -378,6 +390,9 @@ class MoEOptimizationPolicy:
         object.__setattr__(self, "expert_dequant_chunk_size", chunk)
         object.__setattr__(self, "expert_device_cache_gib", device_cache_gib)
         object.__setattr__(self, "expert_device_cache_policy", device_cache_policy)
+        object.__setattr__(self, "expert_cpu_offload_policy", cpu_offload_policy)
+        object.__setattr__(self, "expert_cpu_roofline_profile_path", cpu_roofline_path)
+        object.__setattr__(self, "expert_cpu_fp8_library_path", cpu_fp8_path)
         object.__setattr__(self, "expert_transfer_profile_path", transfer_profile_path)
         object.__setattr__(
             self, "device_residency_budget_gib", residency_budget_gib
@@ -435,6 +450,9 @@ class MoEOptimizationPolicy:
             expert_device_cache_policy=getattr(
                 memory, "expert_device_cache_policy", "lru"
             ),
+            expert_cpu_offload_policy=getattr(memory, "expert_cpu_offload_policy", "static_tokens"),
+            expert_cpu_roofline_profile_path=getattr(memory, "expert_cpu_roofline_profile_path", ""),
+            expert_cpu_fp8_library_path=getattr(memory, "expert_cpu_fp8_library_path", ""),
             expert_transfer_profile_path=profile_path,
             device_residency_budget_gib=float(
                 getattr(memory, "device_residency_budget_gib", 0.0)
@@ -485,6 +503,7 @@ class MoEOptimizationPolicy:
         return (
             self.expert_weight_access not in {"", "auto", "disabled"}
             or self.expert_device_cache_gib > 0.0
+            or self.expert_cpu_offload_policy != "static_tokens"
             or bool(self.expert_transfer_profile_path)
             or self.device_residency_budget_gib > 0.0
             or self.quantize_experts_on_load

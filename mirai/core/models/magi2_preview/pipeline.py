@@ -1174,6 +1174,25 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         return list(validate_expert_tensor_specs(specs))
 
     def configure_moe_optimization_policy(self, policy: Any) -> None:
+        profile = None
+        cpu_fp8 = None
+        if getattr(policy, "expert_cpu_offload_policy", "static_tokens") == "roofline":
+            if self._cpu_expert_max_tokens:
+                raise ValueError("MAGI-2 roofline scheduling requires expert_cpu_max_tokens=0.")
+            if (
+                not self._stream_expert_artifact or not self._packed_expert_state_path
+                or self._packed_stream_backend not in {"staged", "direct_io", "io_uring"}
+            ):
+                raise ValueError("MAGI-2 roofline scheduling requires a host-backed packed stream.")
+            from mirai.core.moe.runtime.hetero_cpu_gpu_balance import load_hetero_expert_profile
+
+            profile = load_hetero_expert_profile(policy.expert_cpu_roofline_profile_path)
+            if getattr(policy, "expert_cpu_fp8_library_path", ""):
+                if profile.expert_format != "fp8":
+                    raise ValueError("The FP8 CPU lane requires an FP8 expert profile.")
+                from mirai.core.models.compressed_weights.execution.fp8_cpu import NativeCpuFp8
+
+                cpu_fp8 = NativeCpuFp8(policy.expert_cpu_fp8_library_path)
         router_mode = str(getattr(policy, "router_quantization", "disabled"))
         if self._router_int8_enabled and router_mode != "int8_per_channel":
             raise ValueError("Changing MAGI-2 router storage requires reloading the source model.")
@@ -1183,6 +1202,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 raise ValueError("MAGI-2 INT8 router storage is incompatible with an FP32 router master.")
             if str(getattr(params, "expert_precision_calibration", "off")).strip().lower() in {"imatrix", "alphaq"}:
                 raise ValueError("MAGI-2 precision calibration requires the original router weights.")
+        self._cpu_roofline_profile = profile
+        self._cpu_fp8 = cpu_fp8
         self._moe_optimization_policy = policy
         self._attach_moe_execution()
 
@@ -1246,6 +1267,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     getattr(policy, "moe_activation_backend", "torch")
                 ),
                 cpu_expert_max_tokens=getattr(self, "_cpu_expert_max_tokens", 0),
+                cpu_roofline_profile=getattr(self, "_cpu_roofline_profile", None),
+                cpu_fp8=getattr(self, "_cpu_fp8", None),
                 int8_expert_checkpoint=getattr(self, "_int8_expert_checkpoint", False),
                 int8_expert_checkpoint_offload=getattr(self, "_int8_expert_checkpoint_offload", False),
                 int8_expert_checkpoint_lz4=getattr(self, "_int8_expert_checkpoint_lz4", False),

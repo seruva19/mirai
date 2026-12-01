@@ -858,7 +858,7 @@ class Magi2GroupedMoEBackend:
         expert_output = self._grouped_branch_features(
             module, x_heads, sorted_rows, flat_experts, order, offsets, forward_backend, dx_backend,
         )
-        if torch.are_deterministic_algorithms_enabled():
+        if torch.are_deterministic_algorithms_enabled() or getattr(self, "cpu_roofline_profile", None) is not None:
             # Each slot has one grouped row. Accumulate in canonical slot
             # order without having multiple routes write to the same row.
             inverse = torch.empty_like(order)
@@ -987,6 +987,11 @@ class Magi2ExpertBranchPlan:
 
     def combine_branch_features(self, features: torch.Tensor) -> torch.Tensor:
         """Routing-weighted combine of canonical branch features."""
+        if getattr(self.backend, "cpu_roofline_profile", None) is not None:
+            from mirai.core.moe.runtime.hetero_cpu_gpu_balance import canonical_slot_reduce
+
+            shaped = features.reshape(*self.topk_probs.shape, features.shape[-1])
+            return canonical_slot_reduce(shaped, self.topk_probs).transpose(0, 1).contiguous()
         order = self.flat_experts.argsort(stable=True)
         sorted_rows = self.rows.index_select(0, order)
         sorted_probs = self.topk_probs.reshape(-1).index_select(0, order)
@@ -1232,12 +1237,23 @@ def _cold_expert_executor() -> ThreadPoolExecutor:
 
 def _hybrid_expert_features(
     x_sorted, offsets, store, *, cpu_max_tokens, forward_backend, dx_backend, activation_backend,
+    roofline_profile=None, cpu_fp8=None,
 ):
+    if cpu_fp8 is not None and torch.is_grad_enabled():
+        raise Magi2GroupedMoEPolicyError("The FP8 CPU native lane is inference-only.")
     boundaries = [0, *_grouped_boundaries(offsets)]
     cold, hot = [], []
+    cpu_groups = None
+    if roofline_profile is not None:
+        from mirai.core.moe.runtime.hetero_cpu_gpu_balance import plan_hetero_experts
+
+        counts = tuple(stop - start for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True))
+        # This store has a host cache, but does not expose a GPU expert cache.
+        cpu_groups = set(plan_hetero_experts(counts, (False,) * len(counts), roofline_profile).cpu)
     for group, (start, stop) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
         if start < stop:
-            selected = cold if stop - start <= cpu_max_tokens else hot
+            use_cpu = group in cpu_groups if cpu_groups is not None else stop - start <= cpu_max_tokens
+            selected = cold if use_cpu else hot
             selected.append((group, start, stop))
     if not cold:
         active_store, active_offsets = _packed_expert_layout(store, offsets)
@@ -1265,6 +1281,25 @@ def _hybrid_expert_features(
         if copy_ready is not None:
             copy_ready.synchronize()
         with torch.no_grad():
+            if cpu_fp8 is not None:
+                if not isinstance(store, Magi2PackedExpertStore) or store.quant_format != "fp8":
+                    raise Magi2GroupedMoEPolicyError("The FP8 CPU native lane requires uniformly packed FP8 experts.")
+                outputs = []
+                cursor = 0
+                for group, start, stop in cold:
+                    rows = cold_rows[cursor:cursor + stop - start]
+                    cursor += stop - start
+                    def project(key, values, group_id=group):
+                        with ExitStack() as leases:
+                            codes, scales = store._packed_segment(
+                                key, group_id, group_id + 1, device=torch.device("cpu"), leases=leases,
+                            )
+                            return cpu_fp8.matmul(values, codes[0], scales[0])
+
+                    gate, up = project("W_gate", rows), project("W_up", rows)
+                    hidden = _swiglu7_forward(gate, up, output_dtype=rows.dtype, backend="torch")
+                    outputs.append(project("W_down", hidden))
+                return torch.cat(outputs, dim=0)
             return _SegmentedQuantizedExpertMlp.apply(cold_rows, cold_offsets, cold_store, "bmm", "bmm", "torch")
 
     pending = _cold_expert_executor().submit(execute_cold)
@@ -1794,6 +1829,8 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         expert_autograd: str = "standard",
         activation_backend: str = "torch",
         cpu_expert_max_tokens: int = 0,
+        cpu_roofline_profile: Any = None,
+        cpu_fp8: Any = None,
         int8_expert_checkpoint: bool = False,
         int8_expert_checkpoint_offload: bool = False,
         int8_expert_checkpoint_lz4: bool = False,
@@ -1813,7 +1850,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         if self.expert_autograd not in {"standard", "segmented_recompute", "relay_per_expert"}:
             raise Magi2GroupedMoEPolicyError("Unsupported MAGI-2 expert autograd mode.")
         if self.expert_autograd == "relay_per_expert" and (
-            plan.routed_gemm != "disabled" or cpu_expert_max_tokens
+            plan.routed_gemm != "disabled" or cpu_expert_max_tokens or cpu_roofline_profile is not None
             or int8_expert_checkpoint or plan.forward_backend not in {"auto", "bmm", "torch_grouped"}
             or plan.dx_backend not in {"auto", "bmm", "torch_grouped"}
         ):
@@ -1821,6 +1858,8 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 "Relay requires grouped resident packed experts without routed kernels or expert checkpoint compression."
             )
         self.cpu_expert_max_tokens = cpu_expert_max_tokens
+        self.cpu_roofline_profile = cpu_roofline_profile
+        self.cpu_fp8 = cpu_fp8
         self.int8_expert_checkpoint = int8_expert_checkpoint
         self.int8_expert_checkpoint_offload = int8_expert_checkpoint_offload
         self.int8_expert_checkpoint_lz4 = int8_expert_checkpoint_lz4
@@ -1844,7 +1883,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             self._packed_graph_cache = PackedMlpGraphCache(packed_graph_cache_size)
         if self.fused_formats and (
             self.expert_autograd != "standard" or plan.routed_gemm != "disabled"
-            or cpu_expert_max_tokens or plan.forward_backend == "scaled_mm_fp4"
+            or cpu_expert_max_tokens or cpu_roofline_profile is not None or plan.forward_backend == "scaled_mm_fp4"
         ):
             raise Magi2GroupedMoEPolicyError(
                 "Fused packed GEMM requires standard autograd, CUDA experts, and grouped execution without another packed kernel."
@@ -1853,11 +1892,13 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             raise Magi2GroupedMoEPolicyError("LZ4 expert checkpoints require int8 checkpoint offload.")
         if int8_expert_checkpoint_offload and not int8_expert_checkpoint:
             raise Magi2GroupedMoEPolicyError("Int8 expert checkpoint offload requires int8 checkpointing.")
-        if int8_expert_checkpoint and (self.expert_autograd != "segmented_recompute" or cpu_expert_max_tokens):
+        if int8_expert_checkpoint and (
+            self.expert_autograd != "segmented_recompute" or cpu_expert_max_tokens or cpu_roofline_profile is not None
+        ):
             raise Magi2GroupedMoEPolicyError(
                 "MAGI-2 INT8 expert checkpointing requires segmented_recompute with CUDA expert execution."
             )
-        if cpu_expert_max_tokens and (
+        if (cpu_expert_max_tokens or cpu_roofline_profile is not None) and (
             plan.routed_gemm != "disabled" or plan.forward_backend == "scaled_mm_fp4"
             or self.expert_autograd != "segmented_recompute"
         ):
@@ -2039,7 +2080,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         if self.expert_autograd == "relay_per_expert":
             return self._relay_routed_chunk(module, x_heads, topk_probs, topk_indices)
         if getattr(module, "_mirai_expert_lora", None) is not None and (
-            self.plan.routed_gemm != "disabled" or self.cpu_expert_max_tokens
+            self.plan.routed_gemm != "disabled" or self.cpu_expert_max_tokens or self.cpu_roofline_profile is not None
         ):
             raise Magi2GroupedMoEPolicyError("MAGI-2 expert LoRA requires the grouped device execution path.")
         if self.plan.routed_gemm != "disabled" and not torch.is_grad_enabled():
@@ -2172,10 +2213,38 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         d_head = int(x_heads.shape[2])
         x_rows = x_heads.reshape(tokens * num_heads, d_head)
         x_sorted = x_rows.index_select(0, sorted_rows)
-        if self.cpu_expert_max_tokens and x_heads.device.type == "cuda":
+        if self.cpu_roofline_profile is not None and x_heads.device.type != "cuda":
+            raise Magi2GroupedMoEPolicyError("Heterogeneous expert scheduling requires CUDA execution.")
+        if (self.cpu_expert_max_tokens or self.cpu_roofline_profile is not None) and x_heads.device.type == "cuda":
+            store = self._store(module)
+            if self.cpu_roofline_profile is not None:
+                import platform
+
+                profile = self.cpu_roofline_profile
+                if type(store) not in {Magi2Nf4ExpertStore, Magi2PackedExpertStore}:
+                    raise Magi2GroupedMoEPolicyError("Heterogeneous expert scheduling requires a uniform packed store.")
+                if x_heads.dtype != torch.bfloat16 or forward_backend != "bmm":
+                    raise Magi2GroupedMoEPolicyError("Heterogeneous expert profiles require BF16 inputs and the bmm backend.")
+                identity = (torch.cuda.get_device_name(x_heads.device), platform.processor() or platform.machine(),
+                            store.quant_format, "avx512_fp8" if self.cpu_fp8 is not None and self.cpu_fp8.available
+                            else "torch_bf16", torch.get_num_threads(),
+                            tuple(store.expert_weight_shape(key)[1:] for key in ("W_gate", "W_up", "W_down")))
+                expected = (profile.gpu_name, profile.cpu_name, profile.expert_format,
+                            profile.cpu_backend, profile.cpu_threads, profile.projection_shapes)
+                if identity != expected:
+                    raise Magi2GroupedMoEPolicyError("Heterogeneous expert profile does not match the execution hardware or expert layout.")
+                if profile.expert_format == "fp8":
+                    expected_bytes = sum(
+                        rows * columns + ((rows + 127) // 128) * ((columns + 127) // 128) * 4
+                        for rows, columns in profile.projection_shapes
+                    )
+                    if profile.expert_bytes != expected_bytes:
+                        raise Magi2GroupedMoEPolicyError("Heterogeneous FP8 profile packed byte count does not match the expert layout.")
             return _hybrid_expert_features(
-                x_sorted, offsets, self._store(module), cpu_max_tokens=self.cpu_expert_max_tokens,
+                x_sorted, offsets, store, cpu_max_tokens=self.cpu_expert_max_tokens,
                 forward_backend=forward_backend, dx_backend=dx_backend, activation_backend=self.activation_backend,
+                roofline_profile=self.cpu_roofline_profile,
+                cpu_fp8=self.cpu_fp8,
             )
         store, offsets = _packed_expert_layout(self._store(module), offsets)
         if torch.is_grad_enabled():
@@ -2220,7 +2289,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
 
         from mirai.core.training.residency.activation_compression import int8_saved_rows_context
 
-        if self.plan.routed_gemm != "disabled" or self.cpu_expert_max_tokens:
+        if self.plan.routed_gemm != "disabled" or self.cpu_expert_max_tokens or self.cpu_roofline_profile is not None:
             raise Magi2GroupedMoEPolicyError("MAGI-2 expert LoRA requires the grouped device execution path.")
         store = self._store(module)
         selected = {key: set(adapter.active_expert_ids()) for key, adapter in adapters.items()}
@@ -2361,6 +2430,9 @@ def _reject_unconsumed_policy_fields(
             "packed_stream_cache_gib",
             "packed_stream_backend",
             "packed_stream_prefetch_depth",
+            "expert_cpu_offload_policy",
+            "expert_cpu_roofline_profile_path",
+            "expert_cpu_fp8_library_path",
         }
     defaults = MoEOptimizationPolicy()
     for field in fields(MoEOptimizationPolicy):

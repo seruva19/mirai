@@ -665,6 +665,9 @@ class MemoryConfig:
     expert_dequant_chunk_size: int = 0
     expert_device_cache_gib: float = 0.0
     expert_device_cache_policy: str = "lru"
+    expert_cpu_offload_policy: str = "static_tokens"
+    expert_cpu_roofline_profile_path: str = ""
+    expert_cpu_fp8_library_path: str = ""
     microbatch_weight_cache: bool = False
     microbatch_weight_cache_gib: float = 0.0
     expert_transfer_profile_path: str = ""
@@ -1557,6 +1560,9 @@ class TrainingConfig:
             "expert_dequant_chunk_size",
             "expert_device_cache_gib",
             "expert_device_cache_policy",
+            "expert_cpu_offload_policy",
+            "expert_cpu_roofline_profile_path",
+            "expert_cpu_fp8_library_path",
             "microbatch_weight_cache",
             "microbatch_weight_cache_gib",
             "expert_transfer_profile_path",
@@ -3551,6 +3557,14 @@ class TrainingConfig:
             expert_device_cache_policy=str(
                 memory_table.get("expert_device_cache_policy", "lru")
             ),
+            expert_cpu_offload_policy=str(memory_table.get("expert_cpu_offload_policy", "static_tokens")),
+            expert_cpu_roofline_profile_path=_validate_no_control_path(
+                "memory.expert_cpu_roofline_profile_path",
+                str(memory_table.get("expert_cpu_roofline_profile_path", "")),
+            ),
+            expert_cpu_fp8_library_path=_validate_no_control_path(
+                "memory.expert_cpu_fp8_library_path", str(memory_table.get("expert_cpu_fp8_library_path", "")),
+            ),
             microbatch_weight_cache=bool(memory_table.get("microbatch_weight_cache", False)),
             microbatch_weight_cache_gib=float(memory_table.get("microbatch_weight_cache_gib", 0.0)),
             expert_transfer_profile_path=_validate_no_control_path(
@@ -3656,6 +3670,15 @@ class TrainingConfig:
                 memory_table.get("block_swap_transfer_strategy", "per_tensor")
             ),
         )
+        memory_cfg.expert_cpu_offload_policy = memory_cfg.expert_cpu_offload_policy.strip().lower()
+        if memory_cfg.expert_cpu_offload_policy not in {"static_tokens", "roofline"}:
+            raise ConfigError("memory.expert_cpu_offload_policy must be static_tokens or roofline.")
+        if bool(memory_cfg.expert_cpu_roofline_profile_path.strip()) != (
+            memory_cfg.expert_cpu_offload_policy == "roofline"
+        ):
+            raise ConfigError("roofline requires a profile path; static_tokens requires an empty profile path.")
+        if memory_cfg.expert_cpu_fp8_library_path.strip() and memory_cfg.expert_cpu_offload_policy != "roofline":
+            raise ConfigError("memory.expert_cpu_fp8_library_path requires roofline scheduling.")
         temporal_device_policy = memory_cfg.expert_device_cache_policy.strip().lower()
         if temporal_feature_cache or temporal_device_policy == "oled_temporal":
             if temporal_feature_cache and temporal_device_policy != "lru":
