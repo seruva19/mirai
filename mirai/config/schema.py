@@ -713,6 +713,7 @@ class MemoryConfig:
     # bounded host path; "gds" is explicit and fails when true GDS is unavailable.
     packed_stream_backend: str = "staged"
     packed_stream_prefetch_depth: int = 0
+    packed_bitplane_streaming: bool = False
     # MoE kernel and dispatch selection. Config values are the public control
     # surface; execution owners validate backend availability.
     moe_dispatch: str = "vectorized"  # vectorized|legacy|triton|triton_persistent
@@ -1617,6 +1618,8 @@ class TrainingConfig:
         memory_table = _expect_table("memory", payload.get("memory", {}))
         if not isinstance(memory_table.get("sharq_activation_decomp", False), bool):
             raise ConfigError("memory.sharq_activation_decomp must be a boolean.")
+        if not isinstance(memory_table.get("packed_bitplane_streaming", False), bool):
+            raise ConfigError("memory.packed_bitplane_streaming must be a boolean.")
         memory_allowed = {
             "hardware_policy",
             "activation_checkpointing_policy",
@@ -1656,6 +1659,7 @@ class TrainingConfig:
             "packed_stream_cache_gib",
             "packed_stream_backend",
             "packed_stream_prefetch_depth",
+            "packed_bitplane_streaming",
             "moe_dispatch",
             "moe_dispatch_preprocess",
             "moe_dispatch_counting_sort",
@@ -2802,11 +2806,12 @@ class TrainingConfig:
             "mixture_basis",
             "shared_basis",
             "stun_sparse24",
+            "paged_bitplane",
         }:
             raise ConfigError(
                 "model.params.expert_weight_compression must be 'off' (default) "
                 "'flexmoe_nested', 'mixture_basis', 'shared_basis', or "
-                "'stun_sparse24'."
+                "'stun_sparse24', or 'paged_bitplane'."
             )
         if str(_mp.flexmoe_calibration).strip().lower() not in {
             "off",
@@ -3697,6 +3702,7 @@ class TrainingConfig:
                 memory_table.get("packed_stream_backend", "staged")
             ),
             packed_stream_prefetch_depth=int(memory_table.get("packed_stream_prefetch_depth", 0)),
+            packed_bitplane_streaming=memory_table.get("packed_bitplane_streaming", False),
             moe_dispatch=str(memory_table.get("moe_dispatch", "vectorized")),
             moe_dispatch_preprocess=str(
                 memory_table.get("moe_dispatch_preprocess", "host")
@@ -3810,6 +3816,30 @@ class TrainingConfig:
             raise ConfigError("memory.moe_expert_autograd must be one of: " + ", ".join(MOE_EXPERT_AUTOGRAD_MODES) + ".")
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
+        bitplane_provider = str(model.params.expert_weight_compression).strip().lower() == "paged_bitplane"
+        if memory_cfg.packed_bitplane_streaming != bitplane_provider:
+            raise ConfigError("Paged bitplane requires both memory.packed_bitplane_streaming=true and model.params.expert_weight_compression='paged_bitplane'.")
+        if memory_cfg.packed_bitplane_streaming and (
+            memory_cfg.frozen_weight_quantization_strategy != "compressed_weights"
+            or memory_cfg.frozen_weight_quantization != "int8"
+            or not memory_cfg.frozen_weight_packed_state_path.strip()
+            or memory_cfg.packed_state_preload.strip().lower() != "off"
+            or memory_cfg.packed_stream_backend.strip().lower() == "gds"
+            or memory_cfg.packed_stream_prefetch_depth != 0
+            or memory_cfg.expert_weight_access.strip().lower() != "active_dequant"
+            or memory_cfg.moe_kernel_backend.strip().lower() not in {"auto", "torch"}
+            or memory_cfg.moe_expert_autograd != "standard"
+            or memory_cfg.moe_gemm_backend.strip().lower() != "auto"
+            or any(str(getattr(memory_cfg, f"moe_gemm_backend_{role}")).strip() not in {"", "auto"} for role in ("forward", "dx", "dw"))
+            or memory_cfg.moe_dispatch_counting_sort or memory_cfg.moe_fused_gated_mlp
+            or memory_cfg.sharq_activation_decomp or memory_cfg.quant_grid_rotation_mode != "off"
+            or memory_cfg.expert_device_cache_gib > 0 or adapter.pact_nvfp4_dataflow
+            or str(adapter.type).strip().lower() == "selected_expert"
+            or str(model.params.moe_routing_mode).strip().lower() != "token_choice"
+            or temporal_feature_cache or temporal_device_policy == "oled_temporal"
+            or optimizer.in_backward_expert_step or bool(memory_cfg.expert_precision_plan_path.strip())
+        ):
+            raise ConfigError("Paged bitplane requires explicit disk-backed INT8 packed-state token-choice experts with active dequant, standard autograd, and no competing execution or cache policy.")
         if memory_cfg.sharq_selector not in {"element24", "pair48"}:
             raise ConfigError("memory.sharq_selector must be element24 or pair48.")
         if memory_cfg.sharq_activation_decomp and (

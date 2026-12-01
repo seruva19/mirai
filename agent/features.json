@@ -4951,6 +4951,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "paged_bitplane_and_hyperquant_stream",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/bitplane_streaming.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "PagedBitplanePhysicalWeightProvider",
+        "pack_prefix_weights",
+        "transform_packed_state_paged_bitplane"
+      ],
+      "config_keys": [
+        "memory.packed_bitplane_streaming"
+      ],
+      "disabled_config": {
+        "memory.packed_bitplane_streaming": false
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming.py",
+        "mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming_gpu.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/models/compressed_weights/execution/bitplane_gemm_triton.py",
+      "readme_claim": "Paged expert prefixes and HyperQuant cold reference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.03173; https://arxiv.org/abs/2606.23406",
+      "promotion_evidence": ""
+    },
+    {
       "name": "pairwise_expert_combination_balancing",
       "kind": "routing_objective",
       "owner": "mirai/core/moe/adaptation/losses.py",

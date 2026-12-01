@@ -24,6 +24,7 @@ _MAX_HEADER_BYTES = 128 * 1024 * 1024
 class PackedStorageAlignment:
     alignment_bytes: int
     file_size: int
+    metadata_read_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ def read_safetensors_storage_alignment(
     required = _normalize_alignment(required_alignment)
     if required == 0:
         raise ValueError("A positive required storage alignment is required.")
-    size, _header_size, header = _read_header(path)
+    size, header_size, header = _read_header(path)
     metadata = header.get("__metadata__", {})
     if not isinstance(metadata, dict):
         raise ValueError(f"Packed safetensors shard {path.name!r} has invalid metadata.")
@@ -87,7 +88,7 @@ def read_safetensors_storage_alignment(
             f"Packed shard {path.name!r} is not a validated {required}-byte-aligned "
             "artifact. Re-export it with memory.packed_stream_backend='gds'."
         )
-    return PackedStorageAlignment(alignment_bytes=recorded, file_size=size)
+    return PackedStorageAlignment(alignment_bytes=recorded, file_size=size, metadata_read_bytes=8 + header_size)
 
 
 def plan_aligned_read(

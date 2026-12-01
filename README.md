@@ -710,6 +710,12 @@ configuration and compatibility rules are documented in
   [(SHq)](https://arxiv.org/abs/2611.02966)
   [(PrismQuant)](https://arxiv.org/abs/2609.32429)
   [(integer-exact microscaling)](https://arxiv.org/abs/2611.00486)
+- **Paged expert prefixes and HyperQuant cold reference** — Experimental,
+  default-off authenticated bitplanes and scalar-lattice cold coding. See
+  [`packed_bitplane_streaming`](CONFIG_REFERENCE.md#packed_bitplane_streaming)
+  for supported execution and evaluation paths.
+  [(PagedMoE)](https://arxiv.org/abs/2611.03173)
+  [(HyperQuant)](https://arxiv.org/abs/2606.23406)
 - **Fixed-support sparse high-rank deltas** — Persistent indices expose a
   small fraction of dense projection entries as a trainable full-rank update.
   [(paper)](https://arxiv.org/abs/2406.13175)

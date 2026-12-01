@@ -401,6 +401,10 @@ def run_native_denoise_loop(
             return sampled, []
 
     native_sampler = getattr(pipeline, "sample_native_preview", None)
+    from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+    bitplane_streaming = get_active_moe_optimization_policy().packed_bitplane_streaming
+    if bitplane_streaming and callable(native_sampler) and request.task == TEXT_TO_VIDEO:
+        raise ValueError("Paged bitplane requires a denoising step scope from the native sampler.")
     if block_sparse_run is not None and callable(native_sampler):
         raise ValueError("Block-sparse reference requires the native denoising step/branch boundary.")
     if callable(native_sampler) and request.task == TEXT_TO_VIDEO:
@@ -529,18 +533,25 @@ def run_native_denoise_loop(
     binding = (pipeline.sparse_cache_coupling(sparse_cache_coupling)
                if sparse_cache_coupling is not None else contextlib.nullcontext())
 
+    def scoped_fwd(*args, **kwargs):
+        if not bitplane_streaming:
+            return fwd(*args, **kwargs)
+        from mirai.core.models.compressed_weights.packed.bitplane_streaming import bitplane_denoising_step
+        with bitplane_denoising_step(idx, len(solver.timesteps)):
+            return fwd(*args, **kwargs)
+
     def branch_forward(branch, sample, timestep, text, **kwargs):
         if block_sparse_run is not None:
             block_sparse_run.begin_branch(idx, branch)
         try:
             if temporal_expert_run is not None:
                 temporal_expert_run.begin_branch(idx, branch)
-                result = fwd(sample, timestep, text, **kwargs)
+                result = scoped_fwd(sample, timestep, text, **kwargs)
                 temporal_expert_run.end_branch()
                 return result
             if sparse_cache_coupling is None:
-                return fwd(sample, timestep, text, **kwargs)
-            return sparse_cache_coupling.predict(branch, lambda: fwd(sample, timestep, text, **kwargs))
+                return scoped_fwd(sample, timestep, text, **kwargs)
+            return sparse_cache_coupling.predict(branch, lambda: scoped_fwd(sample, timestep, text, **kwargs))
         finally:
             if block_sparse_run is not None:
                 block_sparse_run.end_branch()
@@ -604,7 +615,7 @@ def run_native_denoise_loop(
                             unconditional=context_null,
                         )
                         v_uncond, v_cond = split_batched_cfg_output(
-                            fwd(
+                            scoped_fwd(
                                 batch.sample,
                                 batch.timestep,
                                 batch.text_embeds,

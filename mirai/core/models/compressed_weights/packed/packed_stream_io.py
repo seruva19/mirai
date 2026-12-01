@@ -19,6 +19,12 @@ class PackedShardReader:
         self.file, self.noatime = open_read_only(path)
         self.lock = threading.Lock()
         self.random_advice = advise_random(self.file.fileno())
+        self._count_lock = threading.Lock()
+        self.read_bytes = 0
+
+    def _record_read(self, count: int) -> None:
+        with self._count_lock:
+            self.read_bytes += max(0, int(count))
 
     def readinto(self, buffer: memoryview, offset: int) -> None:
         target = buffer.cast("B")
@@ -28,6 +34,7 @@ class PackedShardReader:
                 count = os.preadv(
                     self.file.fileno(), [target[position:]], int(offset) + position
                 )
+                self._record_read(count)
                 if count <= 0:
                     raise EOFError(
                         f"Packed tensor read ended at {position} of {len(target)} bytes."
@@ -39,6 +46,7 @@ class PackedShardReader:
             position = 0
             while position < len(target):
                 count = self.file.readinto(target[position:])
+                self._record_read(count or 0)
                 if count is None or count <= 0:
                     raise EOFError(
                         f"Packed tensor read ended at {position} of {len(target)} bytes."
@@ -69,7 +77,14 @@ class DirectPackedShardReader:
         if sys.platform != "linux" or not hasattr(os, "O_DIRECT") or not hasattr(os, "preadv"):
             raise RuntimeError("Packed direct_io requires Linux with O_DIRECT and preadv.")
         self.alignment = read_safetensors_storage_alignment(path)
+        self.metadata_read_bytes = self.alignment.metadata_read_bytes
         self.fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        self._count_lock = threading.Lock()
+        self.read_bytes = 0
+
+    def _record_read(self, count: int) -> None:
+        with self._count_lock:
+            self.read_bytes += max(0, int(count))
 
     def readinto(self, buffer: memoryview, offset: int) -> int:
         from .packed_storage_alignment import plan_aligned_read
@@ -83,6 +98,7 @@ class DirectPackedShardReader:
         )
         with mmap.mmap(-1, window.read_bytes) as scratch, memoryview(scratch) as aligned:
             count = self._read_aligned(aligned, window.file_offset)
+            self._record_read(count)
             if count != window.read_bytes:
                 raise EOFError(f"Packed O_DIRECT read returned {count} of {window.read_bytes} bytes.")
             start = window.payload_offset
@@ -189,6 +205,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                 count = self._bridge.mirai_uring_read_fixed(
                     self._handle, self.fd, length, window.file_offset + start,
                 )
+                self._record_read(count)
                 if count < 0:
                     raise OSError(-count, f"io_uring fixed read failed: {os.strerror(-count)}")
                 if count != length:

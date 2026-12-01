@@ -2052,6 +2052,26 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
 
         policy = get_active_moe_optimization_policy()
+        provider_name = getattr(self._physical_weight_provider, "name", "")
+        if provider_name == "paged_bitplane":
+            if not policy.packed_bitplane_streaming or _force_reference:
+                raise RuntimeError("Paged bitplane artifacts require the explicit streaming policy.")
+            if (
+                policy.moe_expert_autograd != "standard" or policy.moe_fused_gated_mlp
+                or policy.pact_nvfp4_dataflow or policy.sharq_activation_decomp
+                or policy.quant_grid_rotation_mode != "off"
+                or self.flexmoe_channel_mask_active or self._whitening_calibration_observer is not None
+                or self._flexmoe_taylor_observer is not None or self._prototype_calibration_observer is not None
+                or getattr(self, "_temporal_expert_run", None) is not None
+                or self._expert_device_cache.enabled or getattr(self, "_microbatch_weight_cache", None) is not None
+                or self.active_routed_output_observer() is not None
+                or self.active_routed_intermediate_observer() is not None
+            ):
+                raise RuntimeError("Paged bitplane does not support expert overrides, observers, or device caches.")
+            from .bitplane_gemm_triton import routed_prefix_mlp
+            return routed_prefix_mlp(self, tokens, top_scores, top_indices)
+        if policy.packed_bitplane_streaming:
+            raise RuntimeError("The bitplane streaming policy requires a paged bitplane artifact.")
         if policy.quant_grid_rotation_mode != "off" and (
             _force_reference or policy.pact_nvfp4_dataflow or policy.moe_fused_gated_mlp
             or policy.sharq_activation_decomp or policy.moe_gemm_backend_forward != "grouped_fp8_fp4_ref"

@@ -71,6 +71,7 @@ class KvikioGdsReader:
         self._async_ops = 0
         self._read_ops = 0
         self._read_bytes = 0
+        self._metadata_read_bytes = 0
         self._requested_bytes = 0
         self._overread_bytes = 0
         self._read_seconds = 0.0
@@ -116,6 +117,7 @@ class KvikioGdsReader:
                     "on its current filesystem/mount."
                 )
             self._file_sizes[str(name)] = storage.file_size
+            self._metadata_read_bytes += storage.metadata_read_bytes
 
     def read_device(
         self,
@@ -182,6 +184,8 @@ class KvikioGdsReader:
                         size=window.read_bytes, file_offset=window.file_offset,
                     )
                     count = int(pending.check_bytes_done())
+                    with self._stats_lock:
+                        self._read_bytes += max(count, 0)
                 except BaseException:
                     stream.synchronize()
                     raise
@@ -208,7 +212,6 @@ class KvikioGdsReader:
         with self._stats_lock:
             self._read_ops += 1
             self._async_ops += 1
-            self._read_bytes += window.read_bytes
             self._requested_bytes += window.payload_bytes
             self._overread_bytes += window.overread_bytes
             self._read_seconds += float(elapsed)
@@ -264,6 +267,7 @@ class KvikioGdsReader:
                 "gds_read_ops": int(self._read_ops),
                 "gds_async_read_ops": int(self._async_ops),
                 "gds_read_bytes": int(self._read_bytes),
+                "gds_metadata_read_bytes": int(self._metadata_read_bytes),
                 "gds_requested_bytes": int(self._requested_bytes),
                 "gds_overread_bytes": int(self._overread_bytes),
                 "gds_read_seconds": float(self._read_seconds),

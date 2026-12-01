@@ -819,6 +819,8 @@ def load_compressed_weights_packed_state(
                         f"compressed_weights packed module {module_name!r} has an invalid "
                         "physical_weight_provider declaration."
                     )
+                if provider_spec.get("name") == "paged_bitplane":
+                    from . import bitplane_streaming  # noqa: F401
                 provider = build_physical_weight_provider(
                     str(provider_spec.get("name", "")),
                     PhysicalWeightProviderContext(

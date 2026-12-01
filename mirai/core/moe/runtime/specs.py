@@ -254,6 +254,7 @@ class MoEOptimizationPolicy:
     packed_stream_cache_gib: float = 0.0
     packed_stream_backend: str = "staged"
     packed_stream_prefetch_depth: int = 0
+    packed_bitplane_streaming: bool = False
     # Kernel and dispatch behavior is controlled only by the typed memory config.
     moe_dispatch: str = "vectorized"
     moe_dispatch_preprocess: str = "host"
@@ -423,6 +424,7 @@ class MoEOptimizationPolicy:
         object.__setattr__(
             self, "packed_stream_prefetch_depth", stream_prefetch_depth
         )
+        object.__setattr__(self, "packed_bitplane_streaming", bool(self.packed_bitplane_streaming))
         object.__setattr__(self, "quantize_experts_on_load", bool(self.quantize_experts_on_load))
         object.__setattr__(self, "moe_dispatch", dispatch)
         object.__setattr__(self, "moe_dispatch_preprocess", dispatch_preprocess)
@@ -491,6 +493,7 @@ class MoEOptimizationPolicy:
                 memory, "packed_stream_backend", "staged"
             ),
             packed_stream_prefetch_depth=prefetch_depth,
+            packed_bitplane_streaming=bool(getattr(memory, "packed_bitplane_streaming", False)),
             moe_dispatch=getattr(memory, "moe_dispatch", "vectorized"),
             moe_dispatch_preprocess=getattr(
                 memory, "moe_dispatch_preprocess", "host"
@@ -537,6 +540,7 @@ class MoEOptimizationPolicy:
             or self.moe_fused_gated_mlp
             or self.sharq_activation_decomp
             or self.quant_grid_rotation_mode != "off"
+            or self.packed_bitplane_streaming
             or self.pact_nvfp4_dataflow
         )
 

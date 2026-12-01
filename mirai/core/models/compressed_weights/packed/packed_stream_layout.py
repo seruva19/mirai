@@ -6,7 +6,7 @@ import json
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 try:
     import torch
@@ -29,6 +29,7 @@ class PackedTensorRegion:
 def load_packed_regions(
     path: Path,
     *, tensor_aliases: Mapping[str, tuple[str, str]] | None = None,
+    metadata_read: Callable[[int], None] | None = None,
 ) -> tuple[dict[str, PackedTensorRegion], dict[str, Path]]:
     if not path.is_file():
         raise FileNotFoundError(f"Packed-state artifact {str(path)!r} was not found.")
@@ -37,7 +38,12 @@ def load_packed_regions(
             raise ValueError("Packed tensor alias map cannot be empty.")
         weight_map = {alias: shard for alias, (shard, _) in tensor_aliases.items()}
     elif path.name.endswith(".index.json"):
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        if path.stat().st_size > _MAX_HEADER_BYTES:
+            raise ValueError("Packed-state index exceeds the metadata size limit.")
+        raw_index = path.read_bytes()
+        if metadata_read is not None:
+            metadata_read(len(raw_index))
+        payload = json.loads(raw_index.decode("utf-8"))
         raw_map = payload.get("weight_map", {})
         if not isinstance(raw_map, dict) or not raw_map:
             raise ValueError("Packed compressed_weights index has no weight_map.")
@@ -46,9 +52,11 @@ def load_packed_regions(
         weight_map = {}
 
     shard_names = sorted(set(weight_map.values())) if weight_map else [path.name]
+    if any(Path(name).name != name or name in {".", ".."} for name in shard_names):
+        raise ValueError("Packed-state shard names must be local filenames.")
     shard_paths = {name: path.parent / name for name in shard_names}
     shard_regions = {
-        name: _parse_safetensors_header(shard_path, name)
+        name: _parse_safetensors_header(shard_path, name, metadata_read=metadata_read)
         for name, shard_path in shard_paths.items()
     }
     if not weight_map:
@@ -96,11 +104,13 @@ def torch_dtype(name: str) -> Any:
 
 
 def _parse_safetensors_header(
-    path: Path, shard_name: str
+    path: Path, shard_name: str, *, metadata_read: Callable[[int], None] | None = None,
 ) -> dict[str, PackedTensorRegion]:
     size = path.stat().st_size
     with path.open("rb") as handle:
         prefix = handle.read(8)
+        if metadata_read is not None:
+            metadata_read(len(prefix))
         if len(prefix) != 8:
             raise ValueError(f"Packed safetensors shard {path.name!r} has no header.")
         header_size = int(struct.unpack("<Q", prefix)[0])
@@ -108,7 +118,14 @@ def _parse_safetensors_header(
             raise ValueError(
                 f"Packed safetensors shard {path.name!r} has an invalid header size."
             )
-        header = json.loads(handle.read(header_size).decode("utf-8"))
+        raw_header = handle.read(header_size)
+        if metadata_read is not None:
+            metadata_read(len(raw_header))
+        if len(raw_header) != header_size:
+            raise EOFError(f"Packed safetensors shard {path.name!r} has a short header.")
+        header = json.loads(raw_header.decode("utf-8"))
+        if not isinstance(header, dict):
+            raise ValueError(f"Packed safetensors shard {path.name!r} has an invalid header.")
     data_start = 8 + header_size
     regions: dict[str, PackedTensorRegion] = {}
     for key, raw in header.items():
@@ -140,6 +157,9 @@ def _parse_safetensors_header(
             offset=data_start + start,
             nbytes=nbytes,
         )
+    intervals = sorted((region.offset, region.offset + region.nbytes) for region in regions.values() if region.nbytes)
+    if any(left[1] > right[0] for left, right in zip(intervals, intervals[1:])):
+        raise ValueError("Packed safetensors tensor regions overlap.")
     return regions
 
 

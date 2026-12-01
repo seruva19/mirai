@@ -56,7 +56,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for packed tensor streaming.")
         self._path = Path(path)
-        self._regions, shard_paths = load_packed_regions(self._path, tensor_aliases=tensor_aliases)
+        metadata_counts: list[int] = []
+        self._regions, shard_paths = load_packed_regions(
+            self._path, tensor_aliases=tensor_aliases, metadata_read=metadata_counts.append,
+        )
+        self._metadata_read_bytes = sum(metadata_counts)
         self._backend = _normalize_backend(backend)
         if staging_capacity_bytes is not None and (staging_capacity_bytes < 0 or self._backend == "gds"):
             raise ValueError("Packed staging capacity requires a nonnegative host-backed buffer budget.")
@@ -84,6 +88,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 else:
                     reader = shard_reader(shard_path)
                 self._shards[name] = reader
+                self._metadata_read_bytes += int(getattr(reader, "metadata_read_bytes", 0))
         except Exception:
             for shard in self._shards.values():
                 shard.close()
@@ -198,6 +203,14 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     def tensor_nbytes(self, key: str) -> int:
         return int(self._region(key).nbytes)
+
+    def tensor_shape_dtype(self, key: str) -> tuple[tuple[int, ...], str]:
+        region = self._region(key)
+        return region.shape, region.dtype_name
+
+    def invalidate_cache(self) -> None:
+        """Discard all cached ranges after an integrity or lineage failure."""
+        self._cache.clear()
 
     @property
     def prefetch_enabled(self) -> bool:
@@ -526,6 +539,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 "backend": "direct_range" if self._backend == "staged" else self._backend,
                 "read_ops": int(self._read_ops),
                 "read_bytes": int(self._read_bytes),
+                "metadata_read_bytes": int(self._metadata_read_bytes),
+                "storage_read_bytes": int(self._metadata_read_bytes + sum(
+                    shard.read_bytes for shard in self._shards.values()
+                )),
                 "read_seconds": float(self._read_seconds),
                 "h2d_ops": int(self._h2d_ops),
                 "h2d_bytes": int(self._h2d_bytes),
@@ -560,7 +577,15 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 )
         snapshot.update(self._cache.snapshot())
         if self._gds is not None:
-            snapshot.update(self._gds.snapshot())
+            gds_snapshot = self._gds.snapshot()
+            gds_metadata = int(gds_snapshot.get("gds_metadata_read_bytes", 0))
+            snapshot["metadata_read_bytes"] = int(snapshot["metadata_read_bytes"]) + int(
+                gds_metadata
+            )
+            snapshot["storage_read_bytes"] = int(snapshot["storage_read_bytes"]) + int(
+                gds_snapshot.get("gds_read_bytes", 0) + gds_metadata
+            )
+            snapshot.update(gds_snapshot)
         if self._prefetch is not None:
             snapshot.update(self._prefetch.snapshot())
         with self._warm_lock:
