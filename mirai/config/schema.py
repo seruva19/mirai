@@ -639,6 +639,7 @@ class MemoryConfig:
     refiner_frozen_weight_quantization: str = ""
     frozen_weight_packed_state_path: str = ""
     expert_precision_plan_path: str = ""
+    expert_input_scale_path: str = ""
     expert_structured_sparsity: str = "disabled"
     quantization_block_size: int = 64
     weight_residency_strategy: str = "disabled"
@@ -1410,6 +1411,7 @@ class TrainingConfig:
             "refiner_frozen_weight_quantization",
             "frozen_weight_packed_state_path",
             "expert_precision_plan_path",
+            "expert_input_scale_path",
             "expert_structured_sparsity",
             "quantization_block_size",
             "weight_residency_strategy",
@@ -1490,6 +1492,10 @@ class TrainingConfig:
         expert_precision_plan_path = _validate_no_control_path(
             "memory.expert_precision_plan_path",
             str(memory_table.get("expert_precision_plan_path", "")),
+        )
+        expert_input_scale_path = _validate_no_control_path(
+            "memory.expert_input_scale_path",
+            str(memory_table.get("expert_input_scale_path", "")),
         )
         model = ModelConfig(
             type=model_type,
@@ -3383,6 +3389,7 @@ class TrainingConfig:
             refiner_frozen_weight_quantization=_refiner_fwq_raw,
             frozen_weight_packed_state_path=frozen_weight_packed_state_path,
             expert_precision_plan_path=expert_precision_plan_path,
+            expert_input_scale_path=expert_input_scale_path,
             expert_structured_sparsity=str(
                 memory_table.get("expert_structured_sparsity", "disabled")
             ),
@@ -3542,6 +3549,17 @@ class TrainingConfig:
         _frozen_quantization = str(
             memory_cfg.frozen_weight_quantization
         ).strip().lower()
+        if expert_input_scale_path and (
+            not _expert_precision_path
+            or bool(str(memory_cfg.frozen_weight_packed_state_path).strip())
+            or memory_cfg.quantize_experts_on_load
+            or str(memory_cfg.router_quantization).strip().lower() not in {"", "disabled", "off", "none"}
+        ):
+            raise ConfigError(
+                "memory.expert_input_scale_path requires a precision plan and "
+                "floating source loading without a packed state, quantize_experts_on_load, "
+                "or router quantization."
+            )
         if _expert_precision_path and _frozen_quantization in {
             "",
             "none",

@@ -20,6 +20,7 @@ from mirai.core.moe.calibration.contrast_precision import (
     frequency_sensitivity_agreement,
     measure_joint_candidates,
     precision_plan_from_blocks,
+    target_projection_workspace_bytes,
 )
 from mirai.core.moe.calibration.router_repair import router_tensor_fingerprint
 from mirai.core.training.lifecycle.training_step_pre import (
@@ -251,7 +252,13 @@ def run_contrast_precision_calibration_session(
                     for expert in block.experts:
                         for projection, quant_format in zip(PROJECTIONS, expert.formats, strict=True):
                             destination = torch.as_tensor(target.weights[projection])[expert.expert_id]
-                            source = snapshots[(block.module_name, projection)][expert.expert_id].to(destination.device)
+                            source_cpu = snapshots[(block.module_name, projection)][expert.expert_id]
+                            if target_projection_workspace_bytes(target, source_cpu.numel(), quant_format) > available - frontier_bytes:
+                                raise ValueError("Contrast replay projection packing exceeds --max-accumulator-gib.")
+                            source = (
+                                source_cpu if target.reconstruct_projection is None
+                                else source_cpu.to(destination.device)
+                            )
                             restored, _size = reconstruct_projection_format(
                                 source, quant_format=quant_format, projection=projection,
                                 reconstruct_projection=target.reconstruct_projection,

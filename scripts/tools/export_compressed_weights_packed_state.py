@@ -86,6 +86,8 @@ def export_compressed_weights_packed_state_from_config(
     rotation_device: str = "auto",
     rotation_max_workspace_gib: float = 2.0,
 ) -> dict[str, Any]:
+    if str(getattr(config.memory, "expert_input_scale_path", "")).strip():
+        raise ValueError("Packed-state export does not support expert input scale artifacts.")
     _ensure_compressed_weights_config(config)
     validate_cli_model_contract(config, entrypoint="export-compressed-weights")
     load_configured_model_provider_module(config)

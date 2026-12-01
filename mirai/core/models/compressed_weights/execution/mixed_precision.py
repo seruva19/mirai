@@ -107,6 +107,7 @@ class MixedPrecisionGroupedExperts(nn.Module):
         formats: Sequence[str] | Mapping[str, Sequence[str]],
         group_sizes: str | int | Sequence[int] | None = None,
         nvfp4_scale_rule: str = "standard",
+        pack_device: Any | None = None,
     ) -> None:
         if torch is None:  # pragma: no cover
             raise RuntimeError("MixedPrecisionGroupedExperts requires torch.")
@@ -170,6 +171,8 @@ class MixedPrecisionGroupedExperts(nn.Module):
                 projections = nn.ModuleDict()
                 for key in ("w1", "w2", "w3"):
                     source = getattr(base, key)[expert_id].detach()
+                    if pack_device is not None:
+                        source = source.to(device=pack_device)
                     quant_format = resolved_by_projection[key][expert_id]
                     if quant_format == "bf16":
                         projections[key] = _FrozenBf16Projection(source)
@@ -205,6 +208,8 @@ class MixedPrecisionGroupedExperts(nn.Module):
                 )
                 for key in ("w1", "w2", "w3"):
                     source = getattr(base, key)[expert_id : expert_id + 1]
+                    if pack_device is not None:
+                        source = source.to(device=pack_device)
                     host.load_dense_weight(key, source)
                 self.hosts.append(host)
 

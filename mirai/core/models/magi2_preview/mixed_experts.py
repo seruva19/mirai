@@ -79,6 +79,7 @@ def build_magi2_precision_calibration_targets(
     transformer, *, blocksize, audio_noise_generator=None, rotation_group_size=0,
 ):
     from mirai.core.moe.calibration.imatrix import ExpertImportanceCalibrationTarget
+    from mirai.core.models.compressed_weights.quantization.sensitivity import projection_pack_workspace_bytes
 
     targets = {}
     for name, layer in iter_magi2_moe_layers(transformer):
@@ -96,6 +97,7 @@ def build_magi2_precision_calibration_targets(
             reconstruct_projection=partial(
                 _reconstruct_projection, blocksize=blocksize, rotation_group_size=rotation_group_size,
             ),
+            reconstruct_workspace_bytes=projection_pack_workspace_bytes,
             supported_formats=frozenset(_SUPPORTED_FORMATS),
             replay_generators=(audio_noise_generator,) if audio_noise_generator is not None else (),
             joint_expert_reference=_joint_expert_reference,

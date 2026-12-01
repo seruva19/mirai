@@ -26,6 +26,21 @@ EXPERT_TENSOR_PRECISION_FORMATS = (
 )
 
 
+def projection_pack_workspace_bytes(numel: int, quant_format: str) -> int:
+    """Conservative tensor workspace for one runtime projection encoder.
+
+    IQ2/IQ3 compare each weight group against a codebook and materialize the
+    broadcast difference and reduction. The bound includes both temporaries.
+    It excludes source weights, packed outputs and model forward activations.
+    """
+    count = int(numel)
+    fmt = str(quant_format).strip().lower()
+    if count <= 0 or fmt not in EXPERT_TENSOR_PRECISION_FORMATS:
+        raise ValueError("Projection workspace requires a positive size and supported format.")
+    bytes_per_element = 4096 if fmt in {"gguf_iq2", "gguf_iq3"} else 64
+    return count * bytes_per_element + 64 * 1024 * 1024
+
+
 @dataclass(frozen=True)
 class ProjectionFormatMeasurement:
     quant_format: str
@@ -149,5 +164,6 @@ __all__ = [
     "EXPERT_TENSOR_PRECISION_FORMATS",
     "ProjectionFormatMeasurement",
     "measure_projection_format",
+    "projection_pack_workspace_bytes",
     "reconstruct_projection_format",
 ]

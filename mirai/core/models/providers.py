@@ -164,6 +164,7 @@ class ModelFamilyProvider:
     router_quantization_calibration: bool = False
     expert_whitening_calibration: bool = False
     expert_precision_calibration: bool = False
+    expert_input_scale: bool = False
     routing_mode_agreement_evidence: bool = False
     post_compression_router_repair: bool = False
     config_defaults_name: str = ""
@@ -595,6 +596,11 @@ class ModelFamilyProvider:
 
     def expert_precision_candidate_formats(self) -> tuple[str, ...] | None:
         return None
+
+    def build_expert_input_scale_targets(self, pipeline: Any) -> dict[str, Any]:
+        """Return family-owned routed-input scale and packed replay targets."""
+        _ = pipeline
+        return {}
 
     def supports_routing_mode_agreement_evidence(
         self, cfg: "TrainingConfig | None" = None

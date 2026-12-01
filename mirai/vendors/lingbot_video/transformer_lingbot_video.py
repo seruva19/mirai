@@ -1265,6 +1265,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         self._mirai_expert_output_observer = None
         self._mirai_expert_intermediate_observer = None
         self._mirai_importance_calibration_observer = None
+        self._mirai_expert_input_scale = None
         self._sglang_w13_cache: Optional[torch.Tensor] = None
         self._sglang_w13_cache_key = None
         self._sglang_fp8_cache = None
@@ -1283,6 +1284,11 @@ class LingBotVideoSparseMoeBlock(nn.Module):
 
     def set_token_chunk_policy(self, policy):
         self._mirai_token_chunk_policy = policy
+
+    def set_expert_input_scale(self, scale):
+        if scale is not None and not isinstance(scale, nn.Module):
+            raise TypeError("Expert input scale must be a torch module.")
+        self._mirai_expert_input_scale = scale
 
     def set_chain_of_experts_extension(self, extension):
         """Attach an optional model-agnostic two-step MoE extension."""
@@ -2474,6 +2480,10 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             top_scores = top_scores * self.router.route_scale
 
         drop_slots = bool(self.router._expert_choice_extension is not None)
+        expert_tokens = (
+            tokens if self._mirai_expert_input_scale is None
+            else self._mirai_expert_input_scale(tokens)
+        )
         chunk_policy = self._mirai_token_chunk_policy
         if chunk_policy is not None and bool(getattr(chunk_policy, "enabled", False)):
             observer = self._mirai_expert_output_observer
@@ -2525,7 +2535,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                 )
 
             out = chunk_policy.execute(
-                tokens,
+                expert_tokens,
                 top_scores,
                 top_indices,
                 runner=run_chunk,
@@ -2533,7 +2543,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             )
         else:
             out = self._run_selected_experts(
-                tokens,
+                expert_tokens,
                 top_scores,
                 top_indices,
                 drop_slots=drop_slots,

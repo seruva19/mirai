@@ -858,6 +858,7 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
             router_quantization_calibration=True,
             expert_whitening_calibration=True,
             expert_precision_calibration=True,
+            expert_input_scale=True,
             routing_mode_agreement_evidence=True,
             post_compression_router_repair=True,
             config_defaults_name="lingbot_video",
@@ -1235,6 +1236,61 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
             raise ValueError(
                 "LingBot expert precision calibration found no grouped experts."
             )
+        return targets
+
+    def build_expert_input_scale_targets(self, pipeline: Any) -> dict[str, Any]:
+        from mirai.core.moe.calibration.expert_input_scale import ExpertInputScaleTarget
+
+        model = pipeline.get_training_model()
+        if model is None:
+            raise ValueError("Expert input scale requires an exposed training model.")
+        targets = {}
+        for module_name, block in model.named_modules():
+            if not isinstance(block, LingBotVideoSparseMoeBlock):
+                continue
+            experts = block.experts
+            if not all(isinstance(getattr(experts, key, None), torch.Tensor) for key in ("w1", "w2", "w3")):
+                raise ValueError("Expert input scale requires floating source experts.")
+            parametrizations = getattr(experts, "parametrizations", None)
+            if parametrizations is not None and any(hasattr(parametrizations, key) for key in ("w1", "w2", "w3")):
+                raise ValueError("Expert input scale does not support parametrized expert sources.")
+            if block._mirai_expert_input_scale is not None:
+                raise ValueError("Expert input scale is already installed.")
+            router = block.router
+            name = f"{module_name}.experts"
+
+            def begin_replay(formats, *, owner=block, source=experts):
+                if owner.experts is not source:
+                    raise ValueError("Expert input scale replay source changed.")
+                replacement = MixedPrecisionGroupedExperts(
+                    source, formats=formats, group_sizes="auto", nvfp4_scale_rule="standard", pack_device="cpu",
+                ).to(device=source.w1.device)
+                backend = owner._mirai_moe_kernel_backend
+                replay_backend = build_moe_kernel_backend("torch_chunked", direct_routed=True)
+                owner.experts = replacement
+                owner._mirai_moe_kernel_backend = replay_backend
+
+                def restore():
+                    owner.experts = source
+                    owner._mirai_moe_kernel_backend = backend
+
+                return restore
+
+            targets[name] = ExpertInputScaleTarget(
+                name=name, host=block,
+                weights={key: getattr(experts, key) for key in ("w1", "w2", "w3")},
+                router_tensors={"router": router.weight, "router_bias": router.e_score_correction_bias},
+                topology={key: getattr(router, key) for key in (
+                    "num_experts", "top_k", "score_func", "norm_topk_prob", "n_group", "topk_group", "route_scale",
+                )},
+                begin_replay=begin_replay,
+                replay_bytes=lambda owner=block: sum(
+                    int(value.numel()) * int(value.element_size())
+                    for value in owner.experts.buffers()
+                ),
+            ).validate()
+        if not targets:
+            raise ValueError("Expert input scale found no routed experts.")
         return targets
 
     def build_routing_mode_agreement_targets(
@@ -4759,6 +4815,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         block_size = int(kwargs.pop("block_size", self._nf4_blocksize))
         group_sizes = kwargs.pop("group_sizes", "auto")
         precision_plan_path = str(kwargs.pop("precision_plan_path", "")).strip()
+        expert_input_scale_path = str(kwargs.pop("expert_input_scale_path", "")).strip()
         learn_expert_rotations = bool(
             kwargs.pop("learn_expert_rotations", False)
         )
@@ -4792,10 +4849,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         if kwargs:
             unsupported = ", ".join(sorted(kwargs))
             raise ValueError(f"Unsupported LingBot-Video compressed_weights options: {unsupported}.")
+        if self.has_quantized_frozen_weights() and expert_input_scale_path:
+            raise ValueError("Expert input scales require the floating-source precision-plan path.")
         if self.has_quantized_frozen_weights():
             return
         expert_formats = None
         expert_tensor_formats = None
+        scale_targets = None
+        scale_artifact = None
         if precision_plan_path:
             precision_plan = load_precision_plan(precision_plan_path)
             if isinstance(precision_plan, ExpertPrecisionPlan):
@@ -4838,6 +4899,20 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 }
             else:  # pragma: no cover - load_precision_plan is exhaustive
                 raise TypeError("Unsupported expert precision plan type.")
+            if expert_input_scale_path:
+                from mirai.core.moe.calibration.expert_input_scale import ExpertInputScaleArtifact
+                from mirai.core.moe.calibration.expert_input_scale import validate_scale_lineage
+
+                if not isinstance(precision_plan, TensorPrecisionPlan):
+                    raise ValueError("Expert input scales require a schema-v2 tensor precision plan.")
+                if group_sizes != "auto" or self._nvfp4_scale_rule != "standard":
+                    raise ValueError("Expert input scales require auto group sizes and standard NVFP4 scaling.")
+                provider = get_model_family_provider("lingbot-video")
+                scale_targets = provider.build_expert_input_scale_targets(self)
+                scale_artifact = ExpertInputScaleArtifact.load(expert_input_scale_path)
+                validate_scale_lineage(scale_artifact, precision_plan, scale_targets)
+        elif expert_input_scale_path:
+            raise ValueError("Expert input scales require a tensor precision plan.")
         report = quantize_compressed_weights_modules(
             self.transformer,
             group_sizes=group_sizes,
@@ -4879,6 +4954,15 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             )
             for transformer_block in self.transformer.blocks:
                 transformer_block.ffn._mirai_moe_kernel_backend = mixed_backend
+        if scale_targets is not None and scale_artifact is not None:
+            from mirai.core.moe.calibration.expert_input_scale import ExpertInputScale
+
+            for name, target in scale_targets.items():
+                if not isinstance(target.host.experts, MixedPrecisionGroupedExperts):
+                    raise ValueError("Expert input scale requires mixed packed expert projections.")
+            for name, target in scale_targets.items():
+                scale = ExpertInputScale(scale_artifact.scales[name]).to(target.host.router.weight.device)
+                target.host.set_expert_input_scale(scale)
         # Frozen-weight quantization exposes ActiveExpertLoRA hosts. Attach any
         # configured shared condenser factors idempotently.
         if self._condenser_rank > 0 and self._lora_report is not None:

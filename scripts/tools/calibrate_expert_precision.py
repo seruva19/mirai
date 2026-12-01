@@ -93,6 +93,7 @@ def calibrate_expert_precision(
                     config_path=str(config_path),
                     runtime_policy_notes=[],
                     output_dir=config.logging.output_dir,
+                    preserve_native_parameter_dtypes=True,
                 )
                 report = run_expert_precision_calibration_session(
                     session,

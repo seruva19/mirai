@@ -244,6 +244,7 @@ def place_pipeline_on_device(
     device: "torch.device",
     dtype: "torch.dtype",
     residency_strategy: str,
+    preserve_native_parameter_dtypes: bool = False,
 ) -> None:
     """Place a pipeline's model and precision for training.
 
@@ -271,7 +272,9 @@ def place_pipeline_on_device(
     # The quantized linears dequantize to the activation dtype on the fly, and
     # the forward runs under a bf16 autocast, so a dtype cast is unnecessary.
     quantized = bool(pipeline.has_quantized_frozen_weights())
-    preserve_native_dtypes = bool(pipeline.preserves_native_parameter_dtypes())
+    preserve_native_dtypes = bool(preserve_native_parameter_dtypes) or bool(
+        pipeline.preserves_native_parameter_dtypes()
+    )
     if not quantized and not preserve_native_dtypes:
         # Cast precision first (cheap on CPU, avoids a transient fp32 copy on GPU).
         model.to(dtype=dtype)

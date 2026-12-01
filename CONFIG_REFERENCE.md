@@ -3301,6 +3301,58 @@ Prebuilt packed compressed-weight state path; requires the matching `frozen_weig
 
 Optional mixed-precision expert plan. Schema v1 preserves one format per physical expert across w1/w2/w3. Schema v2 assigns each `(module, expert, projection)` independently from measured imatrix-weighted reconstruction error and exact packed byte cost; it verifies complete topology and the exact floating source-weight fingerprint before quantization. Heterogeneous projections retain native packed buffers, BF16 candidates use frozen buffers, and backward re-materializes frozen weights instead of retaining a dense copy in autograd ([`precision.py`](mirai/core/models/compressed_weights/execution/mixed_precision.py), [`mixed_precision.py`](mirai/core/models/compressed_weights/execution/mixed_precision.py)).
 
+### `expert_input_scale_path`
+
+- **Type:** str
+- **Default:** `""`
+- **Allowed / range:** versioned expert-input-scale JSON; requires a schema-v2 precision plan containing at least one sub-4-bit projection
+
+Experimental LingBot routed-expert correction. Empty disables the feature. The
+artifact supplies one positive channel scale per MoE block; it acts on the
+post-AdaLN tokens only after the router selects experts. Router, shared-expert,
+and adjugate-expert inputs retain their original values. The configured plan,
+expert and router source tensors, and router/module topology must match the
+artifact fingerprints. It requires floating source loading, standard NVFP4
+scaling, an unquantized router, and plan-driven mixed packed projections;
+prepacked-state loading, on-load quantization, parametrized expert sources, and packed-state export are not
+supported. The scale is loaded from this sidecar on each construction and is
+not embedded in adapter checkpoints; retain the exact plan and scale files for
+resume and inference. Checkpoint config lineage records their paths, not a
+digest of their file contents.
+
+Fit an artifact with a resident, floating-source training config that leaves
+both `expert_precision_plan_path` and `expert_input_scale_path` empty. Use an
+adapter target preset that does not parametrize the expert tensors, such as
+`attn_only`. The `imatrix`, `alphaq`, and `contrast` expert precision CLI modes
+and input-scale calibration preserve native source dtypes during placement so
+plan fingerprints match the runtime source. Input-scale fitting requires no
+active training policies because it replays captured forward inputs:
+
+```bash
+python scripts/tools/calibrate_expert_input_scale.py --config <floating-config.toml> \
+  --plan <tensor-precision-plan.json> --output <input-scale.json> \
+  --train-examples 8 --holdout-examples 4 --iterations 16 \
+  --max-evaluations 36 --max-workspace-gib 8
+```
+
+The graph-free fit preflights encoder workspace and bounds retained example and packed-expert bytes; it scores
+selected packed expert projections against paired floating-model predictions.
+Its held-out MSE retains floating non-expert layers; it does not measure the
+additional error of runtime dense-layer quantization. A proposed correction
+that increases held-out MSE reverts to identity. For deployment evaluation,
+run paired inference with and without the artifact using the same inputs,
+precision plan and complete quantization configuration; report output quality,
+latency, peak VRAM and peak host RAM. This end-to-end GPU evaluation is separate
+from the calibration MSE.
+
+```toml
+[memory]
+frozen_weight_quantization = "int8"
+expert_precision_plan_path = "./tensor-precision-plan.json"
+expert_input_scale_path = "./input-scale.json"
+quantize_experts_on_load = false
+```
+
 ### `expert_structured_sparsity`
 
 - **Type:** str

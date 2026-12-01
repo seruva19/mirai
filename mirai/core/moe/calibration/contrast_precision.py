@@ -169,6 +169,20 @@ def reference_expert_output(inputs: object, weights: Mapping[str, object], spec:
     return F.linear(primary * F.linear(inputs, weights[up]), weights[down])
 
 
+def target_projection_workspace_bytes(target: object, numel: int, quant_format: str) -> int:
+    from mirai.core.models.compressed_weights.quantization.sensitivity import projection_pack_workspace_bytes
+
+    if target.reconstruct_projection is None:
+        return projection_pack_workspace_bytes(numel, quant_format)
+    estimate = getattr(target, "reconstruct_workspace_bytes", None)
+    if not callable(estimate):
+        raise ValueError("Custom projection reconstruction must declare a workspace estimate.")
+    result = int(estimate(numel, quant_format))
+    if result <= 0:
+        raise ValueError("Projection reconstruction workspace estimate must be positive.")
+    return result
+
+
 def measure_joint_candidates(
     target: object, samples: RoutedExpertSamples, *, formats: Sequence[str],
     execution_spec: object, max_workspace_bytes: int,
@@ -192,6 +206,10 @@ def measure_joint_candidates(
         source = {key: torch.as_tensor(target.weights[key]).detach()[expert_id] for key in PROJECTIONS}
         workspace = sum(int(value.numel()) * 4 * (len(candidate_formats) + 1) for value in source.values())
         workspace += int(inputs.numel()) * 4
+        workspace += max(
+            target_projection_workspace_bytes(target, value.numel(), fmt)
+            for value in source.values() for fmt in candidate_formats
+        )
         if workspace > max_workspace_bytes:
             raise ValueError("Joint expert measurement exceeds the workspace bound.")
         original = {key: value.to(device="cpu", dtype=torch.float32) for key, value in source.items()}
@@ -205,8 +223,13 @@ def measure_joint_candidates(
                 decoded[projection] = {}
                 sizes[projection] = {}
                 for quant_format in candidate_formats:
+                    packing_source = (
+                        source[projection].to(device="cpu")
+                        if target.reconstruct_projection is None
+                        else source[projection]
+                    )
                     restored, stored = reconstruct_projection_format(
-                        source[projection], quant_format=quant_format, projection=projection,
+                        packing_source, quant_format=quant_format, projection=projection,
                         reconstruct_projection=target.reconstruct_projection,
                     )
                     decoded[projection][quant_format] = restored.to(device="cpu", dtype=torch.float32)

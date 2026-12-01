@@ -92,6 +92,7 @@ class ExpertImportanceCalibrationTarget:
     router_weight: Any | None = None
     source_weights: Mapping[str, Any] | None = None
     reconstruct_projection: Callable[[Any, str, str], tuple[Any, int]] | None = None
+    reconstruct_workspace_bytes: Callable[[int, str], int] | None = None
     supported_formats: frozenset[str] | None = None
     replay_generators: tuple[Any, ...] = ()
     joint_expert_reference: Callable[[Any, Mapping[str, Any]], Any] | None = None

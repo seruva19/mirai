@@ -332,6 +332,9 @@ configuration and compatibility rules are documented in
   joint expert projection distortion, compares routing frequency with sensitivity,
   and scores byte-constrained block allocations against full model predictions.
   [(papers)](https://arxiv.org/abs/2610.20353)
+- **Routing-consistent expert input scale** — Experimental, default-off LingBot
+  per-channel correction fitted to a sub-4-bit expert precision plan and applied
+  after router selection. [(paper)](https://arxiv.org/abs/2610.30779)
 - **2:4 semi-structured frozen-expert execution** — Frozen projections retain
   exactly two values per contiguous group of four and use native
   semi-structured CUDA linear when supported, with dense reference math.

@@ -62,6 +62,7 @@
     {"path": "scripts/tools/calibrate_expert_consolidation.py", "checks": ["static", "training_lifecycle"]},
     {"path": "scripts/tools/calibrate_expert_pruning.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
     {"path": "scripts/tools/calibrate_expert_precision.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
+    {"path": "scripts/tools/calibrate_expert_input_scale.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
     {"path": "scripts/tools/calibrate_expert_whitening.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
     {"path": "scripts/tools/calibrate_flexmoe.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
     {"path": "scripts/tools/calibrate_moe_quantization.py", "checks": ["static", "training_lifecycle"]},
@@ -71,6 +72,9 @@
     {"path": "mirai/core/moe/calibration/imatrix.py", "checks": ["compressed_weights", "moe_routing", "static", "training_lifecycle"]},
     {"path": "mirai/core/training/calibration/contracts/expert_precision.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
     {"path": "mirai/core/training/calibration/contracts/contrast_precision.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
+    {"path": "mirai/core/moe/calibration/expert_input_scale.py", "checks": ["compressed_weights", "moe_routing", "static"]},
+    {"path": "mirai/core/training/calibration/expert_input_scale.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
+    {"path": "mirai/core/training/calibration/contracts/expert_input_scale.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
     {"path": "scripts/tools/calibrate_routing_agreement.py", "checks": ["moe_routing", "static", "training_lifecycle"]},
     {"path": "scripts/tools/evaluate_domain_routing.py", "checks": ["moe_routing", "static"]},
     {"path": "scripts/tools/factorize_experts_mixture_basis.py", "checks": ["compressed_weights", "static"]},
@@ -262,6 +266,10 @@
         "scripts/tools/plan_expert_consolidation.py",
         "scripts/tools/calibrate_expert_pruning.py",
         "scripts/tools/calibrate_expert_precision.py",
+        "scripts/tools/calibrate_expert_input_scale.py",
+        "mirai/core/moe/calibration/expert_input_scale.py",
+        "mirai/core/training/calibration/expert_input_scale.py",
+        "mirai/core/training/calibration/contracts/expert_input_scale.py",
         "scripts/tools/calibrate_expert_whitening.py",
         "scripts/tools/calibrate_flexmoe.py",
         "scripts/tools/calibrate_router_quantization.py",
@@ -274,6 +282,7 @@
       ],
       "commands": [
         "python -m pytest tests/test_microbatch_weight_cache.py -q",
+        "python -m pytest mirai/core/training/calibration/contracts/expert_input_scale.py -q",
         "python -m pytest tests/test_compressed_weights_quantization.py tests/test_nf4_compressed_weights_quantization.py tests/test_moe_expert_optimizations.py tests/test_magi2_nf4_experts.py tests/test_magi2_preview_contract.py tests/test_sparse_moe_contract.py mirai/core/moe/contracts/routed_gemm.py mirai/core/moe/contracts/routed_gemm_autotune.py mirai/core/moe/contracts/routed_gemm_compile.py mirai/core/persistence/contracts/routed_gemm_autotune.py mirai/core/moe/contracts/artifact_transforms.py mirai/core/moe/contracts/hierarchical_consolidation.py mirai/core/moe/contracts/parity.py mirai/core/training/calibration/contracts/expert_precision.py mirai/core/training/calibration/contracts/contrast_precision.py mirai/core/training/calibration/contracts/expert_whitening.py mirai/core/training/calibration/contracts/router_quantization.py mirai/core/training/calibration/contracts/flexmoe.py mirai/core/moe/contracts/diet.py mirai/core/moe/contracts/diet_runtime.py mirai/core/training/calibration/contracts/diet_capture.py tests/test_diet_cli.py tests/test_w4a8_quantization.py tests/test_w4a8_runtime.py tests/test_w4a8_policy.py -q"
       ],
       "invariants": [

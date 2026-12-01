@@ -116,6 +116,7 @@ def create_training_session(
     runtime_policy_notes: list[str],
     output_dir: str | Path,
     resume_path: str = "",
+    preserve_native_parameter_dtypes: bool = False,
 ) -> TrainingSession:
     try:
         ensure_cache_artifacts_for_training(config)
@@ -149,6 +150,7 @@ def create_training_session(
         device=compute_device,
         dtype=compute_dtype,
         residency_strategy=str(getattr(trainer, "weight_residency_strategy", "disabled")),
+        **({"preserve_native_parameter_dtypes": True} if preserve_native_parameter_dtypes else {}),
     )
     if config.adapter.init_from and not resume_path:
         init_payload = load_adapter_payload(config.adapter.init_from)

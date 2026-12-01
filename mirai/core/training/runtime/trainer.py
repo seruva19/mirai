@@ -493,6 +493,16 @@ def _configure_pipeline_runtime(
             ).strip()
             if precision_plan_path:
                 quant_kwargs["precision_plan_path"] = precision_plan_path
+            expert_input_scale_path = str(
+                getattr(config.memory, "expert_input_scale_path", "")
+            ).strip()
+            if expert_input_scale_path:
+                from mirai.core.models.providers import get_model_family_provider
+
+                provider = get_model_family_provider(str(config.model.type))
+                if provider is None or not provider.expert_input_scale:
+                    raise ValueError("The model provider does not support expert input scales.")
+                quant_kwargs["expert_input_scale_path"] = expert_input_scale_path
             pipeline.enable_quantized_frozen_weights(
                 frozen_weight_quantization,
                 **quant_kwargs,

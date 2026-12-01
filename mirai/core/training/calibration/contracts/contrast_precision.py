@@ -62,6 +62,26 @@ def test_routed_samples_count_w1_once_and_reject_missing_experts() -> None:
         samples.inputs(1)
 
 
+def test_joint_measurement_rejects_encoder_workspace_before_pack(monkeypatch) -> None:
+    import mirai.core.models.compressed_weights.quantization.sensitivity as sensitivity
+
+    model = torch.nn.Module()
+    for name in ("w1", "w2", "w3"):
+        model.register_parameter(name, torch.nn.Parameter(torch.ones(2, 16, 16), requires_grad=False))
+    host = SimpleNamespace(
+        set_importance_calibration_observer=lambda _observer: None,
+        clear_importance_calibration_observer=lambda: None,
+    )
+    target = ExpertImportanceCalibrationTarget(
+        name="moe.experts", host=host, weights={key: getattr(model, key) for key in ("w1", "w2", "w3")},
+    ).validate()
+    samples = RoutedExpertSamples(num_experts=2, input_dim=16, rows_per_expert=1)
+    samples.record(0, ("w1", "w3"), torch.ones(1, 16))
+    monkeypatch.setattr(sensitivity, "reconstruct_projection_format", lambda *_args, **_kwargs: pytest.fail("packing began before preflight"))
+    with pytest.raises(ValueError, match="workspace bound"):
+        measure_joint_candidates(target, samples, formats=("gguf_iq2",), execution_spec=CANONICAL_PACKED_EXPERT_MLP_SPEC, max_workspace_bytes=1024 * 1024)
+
+
 def test_adaln_shift_prevents_naive_router_scale_cancellation() -> None:
     audit = audit_adaln_router_cancellation(
         torch.tensor([[1.0, 1.5]]), torch.ones(2), torch.tensor([1.0, 0.0]),
@@ -137,6 +157,7 @@ def _fixture(monkeypatch, *, fail_on_prediction=0):
     target = ExpertImportanceCalibrationTarget(
         name="block.experts", host=host, weights={key: getattr(model, key) for key in ("w1", "w2", "w3")},
         router_weight=model.router, reconstruct_projection=_reconstruct,
+        reconstruct_workspace_bytes=lambda numel, _fmt: int(numel) * 16 + 1024,
     )
 
     class Trainer:
