@@ -104,7 +104,9 @@ if torch is not None:
 
         @staticmethod
         def forward(ctx, x, owner, key, expert_indices):
-            weight = owner._dequant_expert_stack(
+            cache = getattr(owner, "_microbatch_weight_cache", None)
+            ctx.weight_guard = cache.guard(owner, (key,)) if cache is not None else None
+            weight = owner._cached_expert_stack(
                 key, expert_indices, dtype=x.dtype, device=x.device
             )
             output = torch.bmm(x, weight.transpose(-2, -1))
@@ -116,7 +118,12 @@ if torch is not None:
 
         @staticmethod
         def backward(ctx, grad_output):
-            weight = ctx.owner._dequant_expert_stack(
+            if ctx.weight_guard is not None:
+                cache = getattr(ctx.owner, "_microbatch_weight_cache", None)
+                if cache is None:
+                    raise RuntimeError("Microbatch cache scope ended before backward.")
+                cache.validate_guard(ctx.owner, (ctx.key,), ctx.weight_guard)
+            weight = ctx.owner._cached_expert_stack(
                 ctx.key,
                 ctx.expert_indices,
                 dtype=ctx.weight_dtype,
@@ -194,7 +201,9 @@ if torch is not None:
 
         @staticmethod
         def forward(ctx, x, owner, key_a, key_b, expert_indices):
-            weight_a, weight_b = owner._dequant_expert_pair(
+            cache = getattr(owner, "_microbatch_weight_cache", None)
+            ctx.weight_guard = cache.guard(owner, (key_a, key_b)) if cache is not None else None
+            weight_a, weight_b = owner._cached_expert_pair(
                 key_a, key_b, expert_indices, dtype=x.dtype, device=x.device
             )
             out_a = torch.bmm(x, weight_a.transpose(-2, -1))
@@ -208,7 +217,12 @@ if torch is not None:
 
         @staticmethod
         def backward(ctx, grad_out_a, grad_out_b):
-            weight_a, weight_b = ctx.owner._dequant_expert_pair(
+            if ctx.weight_guard is not None:
+                cache = getattr(ctx.owner, "_microbatch_weight_cache", None)
+                if cache is None:
+                    raise RuntimeError("Microbatch cache scope ended before backward.")
+                cache.validate_guard(ctx.owner, (ctx.key_a, ctx.key_b), ctx.weight_guard)
+            weight_a, weight_b = ctx.owner._cached_expert_pair(
                 ctx.key_a,
                 ctx.key_b,
                 ctx.expert_indices,
@@ -219,6 +233,31 @@ if torch is not None:
                 grad_out_a.to(dtype=ctx.weight_dtype), weight_a
             ) + torch.bmm(grad_out_b.to(dtype=ctx.weight_dtype), weight_b)
             return grad_input, None, None, None, None
+
+    class _FrozenCachedFP8BatchedLinear(torch.autograd.Function):
+        """Preserve W8A8 forward and reuse frozen FP32 weights for Dgrad."""
+
+        @staticmethod
+        def forward(ctx, x, owner, key, expert_indices):
+            ctx.weight_guard = owner._microbatch_weight_cache.guard(owner, (key,))
+            output = owner._blockwise_fp8_linear(key, x, expert_indices)
+            ctx.owner = owner
+            ctx.key = key
+            ctx.expert_indices = expert_indices
+            ctx.input_dtype = x.dtype
+            return output
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            cache = getattr(ctx.owner, "_microbatch_weight_cache", None)
+            if cache is None:
+                raise RuntimeError("Microbatch cache scope ended before backward.")
+            cache.validate_guard(ctx.owner, (ctx.key,), ctx.weight_guard)
+            rows = []
+            for index, expert in enumerate(ctx.expert_indices):
+                weight = ctx.owner._cached_fp8_expert(ctx.key, expert, device=grad_output.device)
+                rows.append((grad_output[index].float() @ weight).to(dtype=ctx.input_dtype))
+            return torch.stack(rows, dim=0), None, None, None
 
     class _FrozenTritonGroupedLinear(torch.autograd.Function):
         """Frozen batched linear via the triton count-aware grouped GEMM.

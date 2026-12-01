@@ -463,6 +463,10 @@ class BasePipeline(ABC):
     def get_block_swap_unit_count(self) -> int:
         return int(len(self.get_block_swap_units()))
 
+    def get_device_residency_planner(self) -> Any | None:
+        """Return the planner shared by device-resident runtime caches, if supported."""
+        return None
+
     def get_adapter_quantization_modules(self) -> list[Any]:
         """Return adapter wrappers that can quantize their frozen base."""
         return []

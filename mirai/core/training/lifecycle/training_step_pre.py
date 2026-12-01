@@ -154,6 +154,10 @@ def run_pre_postprocessed_training_step(
         ),
         params=session.params,
         gradient_cpu_offload=bool(config.training.gradient_cpu_offload),
+        microbatch_weight_cache_bytes=(
+            int(config.memory.microbatch_weight_cache_gib * 1024**3)
+            if config.memory.microbatch_weight_cache else 0
+        ),
         gradient_cpu_offload_bitpack=bool(config.training.gradient_cpu_offload_bitpack),
         expert_touch_guard_mode=str(config.training.moe_expert_touch_guard),
         expert_touch_max_fraction=float(

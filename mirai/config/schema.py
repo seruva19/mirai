@@ -646,6 +646,8 @@ class MemoryConfig:
     expert_dequant_chunk_size: int = 0
     expert_device_cache_gib: float = 0.0
     expert_device_cache_policy: str = "lru"
+    microbatch_weight_cache: bool = False
+    microbatch_weight_cache_gib: float = 0.0
     expert_transfer_profile_path: str = ""
     device_residency_budget_gib: float = 0.0
     quantize_experts_on_load: bool = False
@@ -1415,6 +1417,8 @@ class TrainingConfig:
             "expert_dequant_chunk_size",
             "expert_device_cache_gib",
             "expert_device_cache_policy",
+            "microbatch_weight_cache",
+            "microbatch_weight_cache_gib",
             "expert_transfer_profile_path",
             "device_residency_budget_gib",
             "quantize_experts_on_load",
@@ -3395,6 +3399,8 @@ class TrainingConfig:
             expert_device_cache_policy=str(
                 memory_table.get("expert_device_cache_policy", "lru")
             ),
+            microbatch_weight_cache=bool(memory_table.get("microbatch_weight_cache", False)),
+            microbatch_weight_cache_gib=float(memory_table.get("microbatch_weight_cache_gib", 0.0)),
             expert_transfer_profile_path=_validate_no_control_path(
                 "memory.expert_transfer_profile_path",
                 str(memory_table.get("expert_transfer_profile_path", "")),

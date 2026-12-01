@@ -743,6 +743,41 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "memory.weight_residency_strategy must be one of: disabled, block_swap, "
         "stream_disk.",
     )
+    cache_gib = float(config.memory.microbatch_weight_cache_gib)
+    _check(math.isfinite(cache_gib) and 0.0 <= cache_gib <= 1024.0,
+           "memory.microbatch_weight_cache_gib must be finite and in [0, 1024].")
+    if config.memory.microbatch_weight_cache:
+        _check(math.isfinite(cache_gib) and 0.0 < cache_gib <= 1024.0
+               and int(cache_gib * 1024**3) > 0,
+               "memory.microbatch_weight_cache requires a positive byte capacity.")
+        _check(int(config.training.gradient_accumulation) > 1,
+               "memory.microbatch_weight_cache requires gradient_accumulation > 1.")
+        _check(str(config.adapter.type).strip().lower() == "lora",
+               "memory.microbatch_weight_cache requires frozen expert LoRA training.")
+        _check(str(config.memory.frozen_weight_quantization).strip().lower()
+               in {"int8", "nf4", "fp8", "mxfp4", "nvfp4"},
+               "memory.microbatch_weight_cache requires int8, nf4, fp8, mxfp4 or nvfp4.")
+        _check(str(config.memory.weight_residency_strategy).strip().lower() == "disabled"
+               and int(config.training.blocks_to_swap) == 0,
+               "memory.microbatch_weight_cache requires resident weights without block swap.")
+        _check(str(config.memory.expert_weight_access).strip().lower() == "chunked_dequant",
+               "memory.microbatch_weight_cache requires expert_weight_access='chunked_dequant'.")
+        _check(int(config.memory.expert_dequant_chunk_size) > 1,
+               "memory.microbatch_weight_cache requires expert_dequant_chunk_size > 1.")
+        _check(str(config.memory.moe_kernel_backend).strip().lower() in {"auto", "torch"}
+               and str(config.memory.moe_dispatch).strip().lower() == "vectorized"
+               and str(config.memory.moe_routed_gemm).strip().lower() == "disabled",
+               "memory.microbatch_weight_cache requires the vectorized torch expert path.")
+        _check(str(config.memory.moe_gemm_backend).strip().lower() in {"auto", "bmm"}
+               and str(config.memory.moe_gemm_backend_forward).strip().lower() in {"", "auto", "bmm"},
+               "memory.microbatch_weight_cache requires the BMM reference backend.")
+        _check(not bool(config.training.compile),
+               "memory.microbatch_weight_cache requires training.compile=false.")
+        _check(str(config.memory.frozen_weight_quantization).strip().lower() not in {"mxfp4", "nvfp4"}
+               or not bool(config.memory.moe_batched_dequant),
+               "microbatch FP4 reuse requires memory.moe_batched_dequant=false.")
+        _check(not str(config.memory.expert_precision_plan_path).strip(),
+               "memory.microbatch_weight_cache does not support mixed-precision expert pools.")
     try:
         resolved_moe_kernel = normalize_moe_kernel_backend(config.memory.moe_kernel_backend)
         expert_access = str(config.memory.expert_weight_access).strip().lower()

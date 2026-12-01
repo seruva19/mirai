@@ -258,6 +258,9 @@ configuration and compatibility rules are documented in
   names, projection roles, activation, and combiner. Shared compressed execution
   supports gated three-projection and activated two-projection MLPs; specialized
   canonical-only transforms reject incompatible layouts explicitly.
+- **Microbatch weight quantization cache** — Experimental, default-off reuse of
+  frozen expert representations within an accumulation step, bounded by a
+  configured device residency reservation.
 - **Grouped adjugate experts** — Opt-in Grove MoE capacity expansion assigns
   one smaller trainable FFN to each explicit disjoint expert group without
   changing the native router. For a token, routes that land in the same group

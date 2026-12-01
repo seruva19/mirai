@@ -3345,6 +3345,42 @@ Experts dequantized per chunk (for MAGI-2 Preview, groups of the flattened `head
 
 Global byte-bounded LRU of immutable INT8 expert operands on the compute device. Zero creates no resident entries and preserves demand transfer. Positive values are shared across every compressed MoE layer, cache only routed physical experts and their scales, evict before crossing the exact ceiling, and never retain BF16 weights. Other quantization formats fail explicitly. MAGI-2 Preview rejects any positive value: its packed experts are layer-resident state moved by the block-residency subsystem, so device residency for them is chosen with `training.blocks_to_swap`.
 
+### `microbatch_weight_cache`
+
+Default `false`. Experimental step-scoped reuse of frozen expert representations
+during gradient accumulation. Requires LoRA, accumulation greater than one,
+resident compressed grouped experts, `expert_weight_access="chunked_dequant"`,
+`expert_dequant_chunk_size > 1`, vectorized torch/BMM execution, and a provider
+with a shared device residency planner. INT8, NF4, FP8, MXFP4 and NVFP4 are
+supported; MXFP4/NVFP4 require `moe_batched_dequant=false`. FP8 retains W8A8
+forward math and caches FP32 weights used for input gradients. Specialized
+kernels, compiled training, mixed-precision pools, direct selected-expert updates, disk-backed or
+physical providers, and block swapping are rejected. The cache is cleared on
+every accumulation exit, before the optimizer update, including skipped and
+exceptional steps. In-place versioned writes and buffer rebinding invalidate
+entries; source changes between forward and backward raise an error. Mutating a
+buffer through `.data` without rebinding bypasses PyTorch version tracking and
+is unsupported; explicitly invalidate the active cache before such a mutation.
+The cache is ephemeral and does not enter checkpoints.
+
+### `microbatch_weight_cache_gib`
+
+Default `0.0`. Positive capacity in GiB is required when the cache is enabled;
+the accepted range is 0–1024 GiB. The capacity is reserved in the provider's
+device residency planner. Accounting includes the complete underlying storage
+of retained source buffers and materialized representations, deduplicated across
+entries. Oversize entries use the uncached path. This limit covers the cache's
+retained storage, not transient operations or total device memory.
+For a CUDA parity and peak-allocation probe, run
+`python -m pytest tests/test_microbatch_weight_cache.py::MicrobatchWeightCacheTests::test_gpu_formats_and_peak_memory_probe -q -s`
+in the configured GPU validation environment with bitsandbytes available.
+That synthetic probe reports whole-fixture elapsed time, not a performance
+claim. For evaluation, compare paired native training runs using
+`scripts/train.py` with the same model, dataset snapshot, seed, accumulation,
+and routing settings, toggling only this cache and its capacity. Record
+steady-step latency, peak VRAM and host RAM together with loss and adapter
+gradient agreement.
+
 ### `expert_device_cache_policy`
 
 - **Type:** string

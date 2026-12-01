@@ -3872,6 +3872,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "microbatch_weight_quant_cache",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/execution/microbatch_weight_cache.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "MicrobatchWeightCache"
+      ],
+      "config_keys": [
+        "memory.microbatch_weight_cache",
+        "memory.microbatch_weight_cache_gib"
+      ],
+      "disabled_config": {
+        "memory.microbatch_weight_cache": false
+      },
+      "contract_paths": [
+        "tests/test_microbatch_weight_cache.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/execution/experts.py",
+      "readme_claim": "Microbatch weight quantization cache",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "mixed_precision_expert_storage",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/execution/mixed_precision.py",

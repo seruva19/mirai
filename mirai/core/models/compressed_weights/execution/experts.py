@@ -89,6 +89,7 @@ from .linear import (
     _FrozenDequantExpertLinear,
     _FrozenDequantBatchedLinear,
     _FrozenDequantBatchedLinearPair,
+    _FrozenCachedFP8BatchedLinear,
     _FrozenDequantMegaBlocksLinear,
     _FrozenTritonGroupedLinear,
     _FrozenTritonGroupedLinearPair,
@@ -1654,6 +1655,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         self._packed_source = None
 
     def _set_buffer(self, name: str, value: torch.Tensor) -> None:
+        cache = getattr(self, "_microbatch_weight_cache", None)
+        if cache is not None:
+            cache.invalidate(self)
+            self._nf4_pair_codebook_cache.clear()
         if name in self._buffers:
             self._buffers[name] = value
         else:
@@ -3307,6 +3312,29 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             dim=0,
         )
 
+    def _cached_expert_stack(self, key, expert_indices, *, dtype, device):
+        cache = getattr(self, "_microbatch_weight_cache", None)
+        build = lambda: self._dequant_expert_stack(key, expert_indices, dtype=dtype, device=device)
+        return build() if cache is None else cache.materialize(
+            self, (key,), expert_indices, dtype, device, build
+        )
+
+    def _cached_expert_pair(self, key_a, key_b, expert_indices, *, dtype, device):
+        cache = getattr(self, "_microbatch_weight_cache", None)
+        build = lambda: self._dequant_expert_pair(
+            key_a, key_b, expert_indices, dtype=dtype, device=device
+        )
+        return build() if cache is None else cache.materialize(
+            self, (key_a, key_b), expert_indices, dtype, device, build
+        )
+
+    def _cached_fp8_expert(self, key, expert_idx, *, device):
+        cache = self._microbatch_weight_cache
+        build = lambda: self._dequantize_expert(
+            key, expert_idx, dtype=torch.float32, device=device
+        )
+        return cache.materialize(self, (key,), (expert_idx,), torch.float32, device, build)
+
     def _nf4_batched_preconditions_ok(self, key: str, meta: "_Nf4Meta") -> bool:
         """Shape divisibility guards for the concatenated blockwise dequant."""
         if key not in self._nf4_shapes:
@@ -3649,7 +3677,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         elif self._quant_format in {"nvfp4", "mxfp4"} and forward_backend == "scaled_mm_fp4":
             output = self._native_fp4_batched(key, x, active)
         elif self._quant_format in BLOCKWISE_FP8_FORMATS:
-            output = self._blockwise_fp8_linear(key, x, tuple(active))
+            output = (
+                _FrozenCachedFP8BatchedLinear.apply(x, self, key, tuple(active))
+                if getattr(self, "_microbatch_weight_cache", None) is not None
+                else self._blockwise_fp8_linear(key, x, tuple(active))
+            )
         else:
             output = _FrozenDequantBatchedLinear.apply(x, self, key, tuple(active))
         adapter = self.expert_lora[key] if key in self.expert_lora else None
@@ -3679,8 +3711,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             out_a = self._native_fp4_batched(key_a, x, active)
             out_b = self._native_fp4_batched(key_b, x, active)
         elif self._quant_format in BLOCKWISE_FP8_FORMATS:
-            out_a = self._blockwise_fp8_linear(key_a, x, tuple(active))
-            out_b = self._blockwise_fp8_linear(key_b, x, tuple(active))
+            if getattr(self, "_microbatch_weight_cache", None) is not None:
+                out_a = _FrozenCachedFP8BatchedLinear.apply(x, self, key_a, tuple(active))
+                out_b = _FrozenCachedFP8BatchedLinear.apply(x, self, key_b, tuple(active))
+            else:
+                out_a = self._blockwise_fp8_linear(key_a, x, tuple(active))
+                out_b = self._blockwise_fp8_linear(key_b, x, tuple(active))
         else:
             out_a, out_b = _FrozenDequantBatchedLinearPair.apply(
                 x, self, key_a, key_b, tuple(active)

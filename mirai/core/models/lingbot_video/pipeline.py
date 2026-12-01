@@ -5204,6 +5204,9 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
     def get_block_swap_units(self) -> list[tuple[int, Any]]:
         return [(idx, block) for idx, block in enumerate(self.transformer.blocks)]
 
+    def get_device_residency_planner(self) -> DeviceResidencyPlanner:
+        return self._device_residency_planner
+
     def get_compilation_regions(self) -> list[CompilationRegion]:
         return [
             CompilationRegion(

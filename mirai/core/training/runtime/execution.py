@@ -101,12 +101,22 @@ def accumulate_training_gradients(
     finish_backward_offloads: Callable[[], None] | None = None,
     expert_touch_guard_mode: str = "off",
     expert_touch_max_fraction: float = 1.0,
+    microbatch_weight_cache_bytes: int = 0,
 ) -> GradientAccumulationResult:
     gradient_offload_ops = 0
     last_metrics: dict[str, Any] = {}
     if gradient_cpu_offload_bitpack and not gradient_cpu_offload:
         raise ValueError("gradient_cpu_offload_bitpack requires gradient_cpu_offload.")
     gradient_transfers = PendingGradientOffload(bitpack=gradient_cpu_offload_bitpack) if gradient_cpu_offload else None
+    weight_cache = None
+    if microbatch_weight_cache_bytes:
+        from mirai.core.models.compressed_weights.execution.microbatch_weight_cache import (
+            MicrobatchWeightCache,
+        )
+
+        planner = trainer.pipeline.get_device_residency_planner()
+        weight_cache = MicrobatchWeightCache(microbatch_weight_cache_bytes, planner)
+        weight_cache.bind_pipeline(trainer.pipeline)
     try:
         for micro_batch_index in range(int(grad_accum)):
             batch = build_batch(micro_batch_index)
@@ -170,8 +180,12 @@ def accumulate_training_gradients(
             raise SystemExit(oom_guidance_message(original_error=str(exc))) from exc
         raise
     finally:
-        if gradient_transfers is not None:
-            gradient_transfers.finish()
+        try:
+            if gradient_transfers is not None:
+                gradient_transfers.finish()
+        finally:
+            if weight_cache is not None:
+                weight_cache.close()
     return GradientAccumulationResult(
         last_metrics=last_metrics,
         gradient_offload_ops=int(gradient_offload_ops),
