@@ -377,6 +377,11 @@ class LingBotVideoAttention(nn.Module):
         parallel_config=None,
     ):
         B, S, _ = x.shape
+        if self.backend == "flashinfer_nvfp4_sm120":
+            if attention_mask is not None:
+                raise ValueError("FlashInfer NVFP4 attention does not support attention masks.")
+            if self._mirai_capture_received_attention:
+                raise ValueError("FlashInfer NVFP4 attention does not support attention score capture.")
         if _runtime_options(self).fused_qkv_linear:
             weight = torch.cat(
                 (self.to_q.weight, self.to_k.weight, self.to_v.weight),
@@ -472,6 +477,7 @@ class LingBotVideoAttention(nn.Module):
                     max_seqlen_q=packed_indices["max_seqlen_in_batch_kv"],
                     max_seqlen_k=packed_indices["max_seqlen_in_batch_kv"],
                     backend=self.backend,
+                    self_attention=True,
                 )
                 out = out.reshape(B, S, self.num_heads, self.head_dim)
             else:
@@ -508,6 +514,7 @@ class LingBotVideoAttention(nn.Module):
                     max_seqlen_q=packed_indices["max_seqlen_in_batch_kv"],
                     max_seqlen_k=packed_indices["max_seqlen_in_batch_kv"],
                     backend=self.backend,
+                    self_attention=True,
                 )
                 out_global = out_global.reshape(B, S * world_size, local_heads * self.head_dim)
                 out = _all_to_all_split_cat(

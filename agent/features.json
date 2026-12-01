@@ -2146,6 +2146,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "flashinfer_dit_ops_sm120",
+      "kind": "inference",
+      "owner": "mirai/core/models/flashinfer_dit_ops.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "ResidualAdaLN",
+        "QKRopeLayout",
+        "H3MLPInputs",
+        "packed_attention_flashinfer"
+      ],
+      "config_keys": [
+        "model.attention_backend"
+      ],
+      "disabled_config": {
+        "model.attention_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/models/contracts/flashinfer_dit_ops.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/flashinfer_dit_ops.py",
+      "readme_claim": "FlashInfer NVFP4 attention",
+      "readme_claims": [],
+      "provenance": "https://docs.flashinfer.ai/api/diffusion_ops.html",
+      "promotion_evidence": ""
+    },
+    {
       "name": "flashinfer_fused_moe_lora_backend",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/execution/flashinfer_moe.py",

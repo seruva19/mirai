@@ -78,6 +78,9 @@ ATTENTION_BACKEND_SPECS = {
         modules=("sageattention",),
         function="sageattn",
     ),
+    "flashinfer_nvfp4_sm120": AttentionBackendSpec(
+        "flashinfer_nvfp4_sm120", "flashinfer_dit", minimum_cuda_capability=(12, 0),
+    ),
     "flex": AttentionBackendSpec(
         "flex",
         "flex",
@@ -196,6 +199,17 @@ def attention_backend_status(
         )
     if capability is None:
         return AttentionBackendStatus(resolved, False, "CUDA device required", None)
+    if spec.engine == "flashinfer_dit":
+        if capability != (12, 0):
+            return AttentionBackendStatus(resolved, False, "requires SM120 (compute capability 12.0)", capability)
+        try:
+            from mirai.core.models.flashinfer_dit_ops import _api
+            api = _api(torch.device(device), sm120=True)
+            if not callable(getattr(api, "minimax_h3_sm120_varlen_attention_nvfp4", None)):
+                raise RuntimeError("FlashInfer NVFP4 varlen attention is unavailable")
+        except Exception as exc:
+            return AttentionBackendStatus(resolved, False, str(exc), capability)
+        return AttentionBackendStatus(resolved, True, "FlashInfer NVFP4 varlen attention", capability)
     minimum = spec.minimum_cuda_capability
     if minimum is not None and capability < minimum:
         return AttentionBackendStatus(
@@ -310,6 +324,8 @@ def varlen_attention_backward_status(
         return status
     if status.name in _SAGE_CAPABILITIES:
         return AttentionBackendStatus(status.name, False, "SageAttention is inference-only", status.cuda_capability)
+    if status.name == "flashinfer_nvfp4_sm120":
+        return AttentionBackendStatus(status.name, False, "FlashInfer NVFP4 attention is inference-only", status.cuda_capability)
     if ATTENTION_BACKEND_SPECS[status.name].engine != "external":
         return status
     resolved = torch.device(device)
@@ -480,6 +496,7 @@ def dispatch_attention(
     *,
     attn_mask: torch.Tensor | None = None,
     backend: str = "auto",
+    self_attention: bool = False,
 ) -> torch.Tensor:
     """Execute attention for BSHD tensors through one explicit backend contract."""
     name = normalize_attention_backend(backend)
@@ -488,6 +505,19 @@ def dispatch_attention(
             "Explicit attention backends require maskless input; use 'auto' for "
             "masked attention."
         )
+    if name == "flashinfer_nvfp4_sm120":
+        if not self_attention:
+            raise ValueError("FlashInfer NVFP4 requires an explicit self-attention layout declaration.")
+        if query.ndim != 4 or query.shape != key.shape or query.shape != value.shape:
+            raise ValueError("FlashInfer NVFP4 requires equal BSHD self-attention tensors; GQA and cross-attention are unsupported.")
+        batch, length, heads, dim = query.shape
+        offsets = torch.arange(batch + 1, device=query.device, dtype=torch.int32) * length
+        result = dispatch_varlen_attention(
+            query.reshape(-1, heads, dim), key.reshape(-1, heads, dim), value.reshape(-1, heads, dim),
+            cu_seqlens_q=offsets, cu_seqlens_k=offsets, max_seqlen_q=length,
+            max_seqlen_k=length, backend=name, self_attention=True,
+        )
+        return result.reshape(batch, length, heads, dim)
     if name in _SAGE_CAPABILITIES:
         _require_backend(name, device=query.device)
         _validate_sage_inputs(query, key, value, ndim=4)
@@ -560,9 +590,18 @@ def dispatch_varlen_attention(
     max_seqlen_q: int,
     max_seqlen_k: int,
     backend: str,
+    self_attention: bool = False,
 ) -> torch.Tensor:
     """Execute packed THD attention through the selected backend."""
     name = normalize_attention_backend(backend)
+    if name == "flashinfer_nvfp4_sm120":
+        from mirai.core.models.flashinfer_dit_ops import packed_attention_flashinfer
+        if not self_attention:
+            raise ValueError("FlashInfer NVFP4 requires an explicit self-attention layout declaration.")
+        return packed_attention_flashinfer(
+            query.contiguous(), key.contiguous(), value.contiguous(),
+            cu_seqlens_q, cu_seqlens_k, max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
+        )
     if name in _SAGE_CAPABILITIES:
         _require_backend(name, device=query.device, varlen=True)
         _validate_sage_inputs(query, key, value, ndim=3)

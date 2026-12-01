@@ -123,4 +123,5 @@ def dispatch_attention_fn(
         value,
         attn_mask=attn_mask,
         backend=backend,
+        self_attention=True,
     )

@@ -98,6 +98,9 @@ configuration and compatibility rules are documented in
   [(FA3 repo)](https://github.com/Dao-AILab/flash-attention/tree/main/hopper)
   [(FA4 paper)](https://arxiv.org/abs/2603.05451)
   [(FA4 repo)](https://github.com/Dao-AILab/flash-attention)
+- **FlashInfer NVFP4 attention** — Experimental, default-off SM120 inference
+  for compatible BF16 packed self-attention; unsupported layouts fail closed.
+  [(FlashInfer)](https://docs.flashinfer.ai/api/diffusion_ops.html)
 - **Shifted-window attention** — Experimental, default-off local attention for
   supported native denoisers, with sample-local conditioning visibility.
   [(BASA paper)](https://arxiv.org/abs/2610.08772)

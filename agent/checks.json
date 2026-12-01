@@ -60,6 +60,8 @@
     {"path": "mirai/core/models/quantization.py", "checks": ["compressed_weights", "static"]},
     {"path": "mirai/core/models/attention_backends.py", "checks": ["model_family", "static"]},
     {"path": "mirai/core/models/contracts/attention_backends.py", "checks": ["model_family", "static"]},
+    {"path": "mirai/core/models/flashinfer_dit_ops.py", "checks": ["model_family", "static"]},
+    {"path": "mirai/core/models/contracts/flashinfer_dit_ops.py", "checks": ["model_family", "static"]},
     {"path": "mirai/core/models/compressed_weights/nf4.py", "checks": ["compressed_weights", "static"]},
     {"path": "mirai/core/models/compressed_weights/packed/packed_stream.py", "checks": ["compressed_weights", "residency", "static"]},
     {"path": "mirai/core/training/residency/block_swap.py", "checks": ["residency", "static", "training_lifecycle"]},
@@ -458,6 +460,8 @@
       "name": "model_family",
       "paths": [
         "mirai/core/models/base.py",
+        "mirai/core/models/flashinfer_dit_ops.py",
+        "mirai/core/models/contracts/flashinfer_dit_ops.py",
         "mirai/core/models/native_video.py",
         "mirai/core/models/attention_backends.py",
         "mirai/core/models/contracts/attention_backends.py",
@@ -471,6 +475,7 @@
         "inference/lingbot_video/"
       ],
       "commands": [
+        "python -m pytest mirai/core/models/contracts/flashinfer_dit_ops.py -q",
         "python -m pytest tests/test_sparse_moe_contract.py tests/test_lingbot_native_inference.py tests/test_lingbot_lora_residency.py tests/test_magi2_preview_contract.py tests/test_magi2_attention_training.py tests/test_magi2_refiner_attention.py tests/test_magi2_nf4_experts.py tests/test_grouped_mm_chunking.py tests/test_snapshot_verification.py mirai/core/models/contracts/attention_backends.py mirai/core/models/lingbot_video/contracts/dynamic_flow_shift.py mirai/core/models/lingbot_video/contracts/refiner_stage.py -q",
         "python -m pytest tests/test_agnes_pipeline.py tests/test_agnes_sampler.py tests/test_agnes_packing.py tests/test_agnes_native_model.py tests/test_agnes_checkpoint.py tests/test_agnes_conditioning.py tests/test_agnes_adapter_lineage.py tests/test_agnes_e2e_contract.py tests/test_agnes_policy.py tests/test_agnes_precision.py mirai/core/models/agnes_video/contracts/_runtime.py mirai/core/models/agnes_video/contracts/report.py mirai/core/models/agnes_video/contracts/native_train_step.py mirai/core/models/agnes_video/contracts/native_inference.py -q",
         "python -m pytest tests/test_agnes_residency.py -q",

@@ -132,7 +132,7 @@ Compute/param dtype ([`base.py`](mirai/core/models/base.py), models/*).
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`
+- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`
 
 Model-agnostic attention kernel policy. `auto` uses PyTorch SDPA for
 dense/masked attention; for packed variable-length attention it selects an
@@ -156,6 +156,20 @@ SM80, SM86, SM89, and SM90. `sage2` uses upstream hardware dispatch on SM89,
 SM90, SM120, and SM121 and evaluates packed documents separately. Its
 SageAttention build must include the CUDA kernels for the requested device. These
 backends require maskless attention and reject execution during CUDA graph capture.
+
+`flashinfer_nvfp4_sm120` is an experimental inference-only option for shared
+attention dispatch. It requires FlashInfer 0.7.6 and SM120 (compute capability
+12.0), BF16 Q/K/V, equal head counts and token boundaries, and head dimension
+128. It performs approximate NVFP4 non-causal self-attention. Masks, sinks,
+softcaps, cross-attention and GQA are unsupported and fail explicitly. MAGI-2
+requires sinks and rejects this selection. The current packed validation runs
+outside CUDA graph capture. Evaluate denoising quality and latency against the
+default backend for each model and workload before use.
+The CPU reference contract is `python -m pytest
+mirai/core/models/contracts/flashinfer_dit_ops.py -q`. With an exclusive SM120
+device, set `MIRAI_RUN_FLASHINFER_DIT_GPU=1` for the norm, RoPE, and attention
+checks; `MIRAI_RUN_FLASHINFER_H3_MLP_GPU=1` additionally selects the full-size
+MiniMax-H3 MLP packing and execution check.
 
 ### `hash_snapshot_contents`
 

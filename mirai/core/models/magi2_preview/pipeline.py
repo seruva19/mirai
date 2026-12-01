@@ -785,8 +785,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         )
 
         requested = str(getattr(self.model_config, "attention_backend", "auto")).strip().lower()
-        if requested in {"sage", "sage2"}:
-            raise ValueError("MAGI-2 attention requires sink logits, which SageAttention does not support.")
+        if requested in {"sage", "sage2", "flashinfer_nvfp4_sm120"}:
+            raise ValueError("MAGI-2 attention requires sink logits, which the selected backend does not support.")
         backend = resolve_magi2_flex_attention(self.model_config)
         if requested == "flex":
             validate_flex_attention_support()

@@ -252,7 +252,7 @@ class Attention(nn.Module):
                     if status_for(candidate).available:
                         selected = candidate
                         break
-            elif backend in {"flash3", "flash4", "flex", "sage", "sage2"} and needs_backward:
+            elif backend in {"flash3", "flash4", "flex", "sage", "sage2", "flashinfer_nvfp4_sm120"} and needs_backward:
                 status = status_for(backend)
                 if not status.available:
                     raise RuntimeError(f"attention backend {backend!r} cannot backpropagate: {status.reason}.")
@@ -283,12 +283,12 @@ class Attention(nn.Module):
                                                            is_causal=False).transpose(1, 2)
                 outputs.append(output.squeeze(0))
             return torch.cat(outputs)
-        if selected in {"flash3", "flash4", "flex", "sage", "sage2"}:
+        if selected in {"flash3", "flash4", "flex", "sage", "sage2", "flashinfer_nvfp4_sm120"}:
             lengths = cu_seqlens[1:] - cu_seqlens[:-1]
             maximum = int(lengths.max())
             return dispatch_varlen_attention(query, key, value,
                 cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens,
-                max_seqlen_q=maximum, max_seqlen_k=maximum, backend=selected)
+                max_seqlen_q=maximum, max_seqlen_k=maximum, backend=selected, self_attention=True)
         factor = query.shape[1] // key.shape[1]
         key, value = key.repeat_interleave(factor, 1), value.repeat_interleave(factor, 1)
         bounds = cu_seqlens.tolist()

@@ -17,6 +17,7 @@ def test_attention_backend_registry_and_cpu_probe_are_explicit() -> None:
         "flash4",
         "sage",
         "sage2",
+        "flashinfer_nvfp4_sm120",
         "flex",
     )
     statuses = {
@@ -24,7 +25,7 @@ def test_attention_backend_registry_and_cpu_probe_are_explicit() -> None:
         for status in attention.probe_attention_backends(device=torch.device("cpu"))
     }
     assert statuses["auto"].available
-    for name in ("cudnn", "flash", "flash3", "flash4", "sage", "sage2"):
+    for name in ("cudnn", "flash", "flash3", "flash4", "sage", "sage2", "flashinfer_nvfp4_sm120"):
         assert not statuses[name].available
         assert statuses[name].reason == "CUDA device required"
     # FlexAttention carries an eager lowering, so it is device-portable.
