@@ -633,6 +633,7 @@ class ComplianceConfig:
 class MemoryConfig:
     hardware_policy: str = "disabled"
     frozen_weight_quantization: str = "none"
+    nvfp4_scale_rule: str = "standard"
     frozen_weight_quantization_strategy: str = "disabled"
     # Empty inherits frozen_weight_quantization for a separate refiner DiT.
     refiner_frozen_weight_quantization: str = ""
@@ -1401,6 +1402,7 @@ class TrainingConfig:
         memory_allowed = {
             "hardware_policy",
             "frozen_weight_quantization",
+            "nvfp4_scale_rule",
             "frozen_weight_quantization_strategy",
             "refiner_frozen_weight_quantization",
             "frozen_weight_packed_state_path",
@@ -3321,6 +3323,9 @@ class TrainingConfig:
         )
         # Resolve the canonical frozen-weight quantization selector.
         _fwq_raw = str(memory_table.get("frozen_weight_quantization", "none")).strip().lower()
+        _nvfp4_scale_rule = str(memory_table.get("nvfp4_scale_rule", "standard")).strip().lower()
+        if _nvfp4_scale_rule not in {"standard", "4over6_mse", "4over6_mae"}:
+            raise ValueError("memory.nvfp4_scale_rule must be standard, 4over6_mse, or 4over6_mae.")
         _fwq_allowed = {
             "",
             "none",
@@ -3353,12 +3358,20 @@ class TrainingConfig:
                 + ", ".join(sorted(v for v in _refiner_fwq_allowed if v))
                 + f"; got {_refiner_fwq_raw!r}."
             )
+        if (
+            _nvfp4_scale_rule != "standard"
+            and _fwq_raw != "nvfp4"
+            and _refiner_fwq_raw != "nvfp4"
+            and not expert_precision_plan_path
+        ):
+            raise ValueError("memory.nvfp4_scale_rule requires NVFP4 weights or an expert precision plan.")
         _fwq_strategy = str(
             memory_table.get("frozen_weight_quantization_strategy", "disabled")
         ).strip().lower()
         memory_cfg = MemoryConfig(
             hardware_policy=str(memory_table.get("hardware_policy", "disabled")),
             frozen_weight_quantization=_fwq_raw,
+            nvfp4_scale_rule=_nvfp4_scale_rule,
             frozen_weight_quantization_strategy=_fwq_strategy,
             refiner_frozen_weight_quantization=_refiner_fwq_raw,
             frozen_weight_packed_state_path=frozen_weight_packed_state_path,

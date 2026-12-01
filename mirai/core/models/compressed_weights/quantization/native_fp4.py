@@ -5,7 +5,9 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from .microscaling_quant import MicroscalingMeta, dequantize_microscaling, quantize_microscaling
+from .microscaling_quant import (
+    MicroscalingMeta, dequantize_microscaling, normalize_nvfp4_scale_rule, quantize_microscaling,
+)
 
 
 FP4_FORMATS = frozenset({"nvfp4", "mxfp4"})
@@ -38,7 +40,7 @@ def _native_payload(
 
 class _NativeFP4Linear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, codes, scales, global_scale, meta):
+    def forward(ctx, x, codes, scales, global_scale, meta, nvfp4_scale_rule):
         features, columns = meta.shape
         rows = x.numel() // columns
         ctx.save_for_backward(codes, scales, global_scale)
@@ -51,7 +53,7 @@ class _NativeFP4Linear(torch.autograd.Function):
         padded_features = features + (-features) % 32
         padded_columns = columns + (-columns) % 128
         a_codes, a_scales, a_global, _ = quantize_microscaling(
-            meta.format, x.reshape(rows, columns)
+            meta.format, x.reshape(rows, columns), nvfp4_scale_rule=nvfp4_scale_rule
         )
         if meta.format == "mxfp4" and torch.cuda.get_device_capability(x.device)[0] == 12:
             from .native_mxfp4_triton import native_mxfp4_matmul
@@ -88,14 +90,17 @@ class _NativeFP4Linear(torch.autograd.Function):
         weight = dequantize_microscaling(
             *ctx.saved_tensors, ctx.meta, dtype=torch.float32, device=grad_output.device
         )
-        return (grad_output.float() @ weight).to(ctx.dtype), None, None, None, None
+        return (grad_output.float() @ weight).to(ctx.dtype), None, None, None, None, None
 
 
-def native_fp4_linear(x, codes, scales, global_scale, meta: MicroscalingMeta):
+def native_fp4_linear(x, codes, scales, global_scale, meta: MicroscalingMeta, *, nvfp4_scale_rule: str = "standard"):
     from mirai.core.moe.runtime.gemm import probe_backend
 
     if meta.format not in FP4_FORMATS or len(meta.shape) != 2:
         raise ValueError("Native FP4 requires an NVFP4 or MXFP4 matrix.")
+    nvfp4_scale_rule = normalize_nvfp4_scale_rule(nvfp4_scale_rule)
+    if meta.format != "nvfp4" and nvfp4_scale_rule != "standard":
+        raise ValueError("An adaptive NVFP4 scale rule requires the nvfp4 format.")
     if x.shape[-1] != meta.shape[1] or meta.shape[1] % meta.block_size:
         raise ValueError("Native FP4 requires matching input width aligned to the stored scale block.")
     if meta.format == "mxfp4" and (not x.is_cuda or torch.cuda.get_device_capability(x.device)[0] != 12) and not (
@@ -105,4 +110,4 @@ def native_fp4_linear(x, codes, scales, global_scale, meta: MicroscalingMeta):
     status = probe_backend("scaled_mm_fp4", device=x.device)
     if not status.available:
         raise RuntimeError(status.reason)
-    return _NativeFP4Linear.apply(x, codes, scales, global_scale, meta)
+    return _NativeFP4Linear.apply(x, codes, scales, global_scale, meta, nvfp4_scale_rule)

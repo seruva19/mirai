@@ -62,6 +62,7 @@ from ..quantization.microscaling_quant import (
     MICROSCALING_FORMATS,
     MicroscalingMeta,
     dequantize_microscaling,
+    normalize_nvfp4_scale_rule,
     quantize_microscaling,
     validate_microscaling_payload,
 )
@@ -112,6 +113,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         expert_dequant_chunk_size: int = 0,
         quant_format: str = "int8",
         nf4_blocksize: int = NF4_BLOCKSIZE,
+        nvfp4_scale_rule: str = "standard",
         execution_spec: ExpertMLPExecutionSpec | None = None,
     ):
         super().__init__()
@@ -132,6 +134,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             expert_dequant_chunk_size=expert_dequant_chunk_size,
             quant_format=quant_format,
             nf4_blocksize=nf4_blocksize,
+            nvfp4_scale_rule=nvfp4_scale_rule,
             execution_spec=resolved_spec,
         )
         for key in resolved_spec.tensor_names:
@@ -147,6 +150,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         expert_dequant_chunk_size: int = 0,
         quant_format: str = "int8",
         nf4_blocksize: int = NF4_BLOCKSIZE,
+        nvfp4_scale_rule: str = "standard",
         execution_spec: ExpertMLPExecutionSpec = CANONICAL_PACKED_EXPERT_MLP_SPEC,
     ) -> CompressedGroupedExperts:
         module = cls.__new__(cls)
@@ -158,6 +162,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             expert_dequant_chunk_size=expert_dequant_chunk_size,
             quant_format=quant_format,
             nf4_blocksize=nf4_blocksize,
+            nvfp4_scale_rule=nvfp4_scale_rule,
             execution_spec=execution_spec,
         )
         return module
@@ -171,6 +176,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         expert_dequant_chunk_size: int,
         quant_format: str = "int8",
         nf4_blocksize: int = NF4_BLOCKSIZE,
+        nvfp4_scale_rule: str = "standard",
         execution_spec: ExpertMLPExecutionSpec,
     ) -> None:
         self.num_experts = int(num_experts)
@@ -179,6 +185,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         self.mirai_expert_mlp_spec = execution_spec
         self._group_sizes = group_sizes
         self._quant_format = normalize_quant_format(quant_format)
+        self._nvfp4_scale_rule = normalize_nvfp4_scale_rule(nvfp4_scale_rule)
         self._nf4_blocksize = int(nf4_blocksize)
         self._nf4_meta: _Nf4Meta | None = None
         self._nf4_shapes: dict[str, tuple[int, ...]] = {}
@@ -876,6 +883,14 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             "fused_kernel",
         }
 
+    def _require_native_activation_support(self) -> None:
+        if (
+            self._quant_format == "nvfp4"
+            and self._nvfp4_scale_rule != "standard"
+            and resolve_moe_gemm_backend("forward") == "scaled_mm_fp4"
+        ):
+            raise RuntimeError("This grouped execution path cannot apply adaptive NVFP4 activation scaling.")
+
     def grouped_linear(
         self,
         key: str,
@@ -883,6 +898,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         *,
         offsets: torch.Tensor,
     ) -> torch.Tensor:
+        self._require_native_activation_support()
         if self.prefers_for_loop():
             raise RuntimeError(
                 "Grouped compressed_weights execution requires resident full_dequant expert weights."
@@ -903,6 +919,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         return output
 
     def batched_linear(self, key: str, x: torch.Tensor) -> torch.Tensor:
+        self._require_native_activation_support()
         if self.prefers_for_loop():
             raise RuntimeError(
                 "Batched compressed_weights execution requires resident full_dequant expert weights."
@@ -926,6 +943,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         counts: torch.Tensor,
         grouped_gemm_ops: Any,
     ) -> torch.Tensor:
+        self._require_native_activation_support()
         if self.prefers_for_loop():
             raise RuntimeError(
                 "MegaBlocks grouped execution requires resident full_dequant experts."
@@ -1248,7 +1266,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         meta: MicroscalingMeta | None = None
         for expert_idx in range(num_experts):
             packed, scales, global_scale, current_meta = quantize_microscaling(
-                self._quant_format, source[expert_idx]
+                self._quant_format, source[expert_idx],
+                nvfp4_scale_rule=self._nvfp4_scale_rule if self._quant_format == "nvfp4" else "standard",
             )
             if meta is not None and current_meta != meta:
                 raise ValueError("microscaling experts use inconsistent metadata.")
@@ -3149,6 +3168,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         weight: torch.Tensor,
         expert_idx: int,
     ) -> torch.Tensor:
+        self._require_native_activation_support()
         output = (
             self._blockwise_fp8_linear(key, x, (int(expert_idx),))
             if self._quant_format in BLOCKWISE_FP8_FORMATS
@@ -3579,7 +3599,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         scales = getattr(self, f"{key}_mx_scale")
         global_scales = getattr(self, f"{key}_mx_global")
         return torch.stack([
-            native_fp4_linear(x[row], codes[index], scales[index], global_scales[index], self._microscaling_meta[key])
+            native_fp4_linear(
+                x[row], codes[index], scales[index], global_scales[index], self._microscaling_meta[key],
+                nvfp4_scale_rule=self._nvfp4_scale_rule if self._quant_format == "nvfp4" else "standard",
+            )
             for row, index in enumerate(active)
         ])
 

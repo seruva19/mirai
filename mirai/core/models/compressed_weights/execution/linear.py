@@ -31,6 +31,7 @@ from ..quantization.microscaling_quant import (
     MICROSCALING_FORMATS,
     MicroscalingMeta,
     dequantize_microscaling,
+    normalize_nvfp4_scale_rule,
     quantize_microscaling,
     validate_microscaling_payload,
 )
@@ -415,6 +416,7 @@ class CompressedLinear(nn.Module):
         group_sizes: str | int | Iterable[int] | None = None,
         quant_format: str = "int8",
         nf4_blocksize: int = NF4_BLOCKSIZE,
+        nvfp4_scale_rule: str = "standard",
     ):
         super().__init__()
         if torch is None:  # pragma: no cover
@@ -422,6 +424,7 @@ class CompressedLinear(nn.Module):
         self.in_features = int(base.in_features)
         self.out_features = int(base.out_features)
         self._quant_format = normalize_quant_format(quant_format)
+        self._nvfp4_scale_rule = normalize_nvfp4_scale_rule(nvfp4_scale_rule)
         self._nf4_blocksize = int(nf4_blocksize)
         self._nf4_meta: _Nf4Meta | None = None
         self._microscaling_meta: MicroscalingMeta | None = None
@@ -454,6 +457,7 @@ class CompressedLinear(nn.Module):
         has_bias: bool,
         quant_format: str = "int8",
         nf4_blocksize: int = NF4_BLOCKSIZE,
+        nvfp4_scale_rule: str = "standard",
     ) -> CompressedLinear:
         module = cls.__new__(cls)
         nn.Module.__init__(module)
@@ -461,6 +465,7 @@ class CompressedLinear(nn.Module):
         module.out_features = int(out_features)
         module.quantization_group_size = int(group_size)
         module._quant_format = normalize_quant_format(quant_format)
+        module._nvfp4_scale_rule = normalize_nvfp4_scale_rule(nvfp4_scale_rule)
         module._nf4_blocksize = int(nf4_blocksize)
         module._nf4_meta = None
         module._microscaling_meta = None
@@ -679,7 +684,8 @@ class CompressedLinear(nn.Module):
             return
         if self._quant_format in MICROSCALING_FORMATS:
             packed, scales, global_scale, meta = quantize_microscaling(
-                self._quant_format, source
+                self._quant_format, source,
+                nvfp4_scale_rule=self._nvfp4_scale_rule if self._quant_format == "nvfp4" else "standard",
             )
             self._microscaling_meta = meta
             self._set_buffer("weight_mx", packed)
@@ -788,6 +794,7 @@ class CompressedLinear(nn.Module):
                 output = native_fp4_linear(
                     x, self.weight_mx, self.weight_mx_scale, self.weight_mx_global,
                     self._microscaling_meta,
+                    nvfp4_scale_rule=self._nvfp4_scale_rule if self._quant_format == "nvfp4" else "standard",
                 )
                 bias = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
                 return output if bias is None else output + bias

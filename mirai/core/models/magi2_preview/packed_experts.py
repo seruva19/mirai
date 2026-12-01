@@ -97,6 +97,7 @@ def save_magi2_nf4_packed_state(
     mixed = None
     mixed_lineage = None
     native_nvfp4_layout = False
+    nvfp4_scale_rule = "standard"
     rotation_group_size = 0
     for layer_index, (module_name, module) in enumerate(
         iter_magi2_moe_layers(transformer)
@@ -111,10 +112,12 @@ def save_magi2_nf4_packed_state(
             mixed = isinstance(store, Magi2MixedExpertStore)
             mixed_lineage = store.lineage if mixed else None
             native_nvfp4_layout = bool(getattr(store, "native_nvfp4_layout", False))
+            nvfp4_scale_rule = getattr(store, "nvfp4_scale_rule", "standard")
             rotation_group_size = store.rotation_group_size if mixed else 0
         if (
             quant_format != store.quant_format or mixed != isinstance(store, Magi2MixedExpertStore)
             or native_nvfp4_layout != bool(getattr(store, "native_nvfp4_layout", False))
+            or nvfp4_scale_rule != getattr(store, "nvfp4_scale_rule", "standard")
             or (fuse_gate_up and (mixed or quant_format != "nf4"))
         ):
             raise Magi2PackedExpertStateError("Incompatible gate/up or packed format across expert layers.")
@@ -163,6 +166,8 @@ def save_magi2_nf4_packed_state(
         "layers": layers,
         "metadata": dict(metadata or {}),
     }
+    if quant_format == "nvfp4" and nvfp4_scale_rule != "standard":
+        manifest["nvfp4_scale_rule"] = nvfp4_scale_rule
     if pruning_digest is not None:
         manifest[_PRUNING_DIGEST_KEY] = pruning_digest.hex()
     if consolidation_hex is not None:
@@ -192,6 +197,7 @@ def load_magi2_nf4_packed_state(
     stream_staging_bytes: int | None = None,
     stream_prefetch_depth: int = 0,
     require_native_nvfp4_layout: bool = False,
+    nvfp4_scale_rule: str | None = None,
 ) -> dict[str, Magi2Nf4ExpertStore]:
     """Restore NF4 stores directly and reject topology or schema mismatches."""
 
@@ -206,6 +212,13 @@ def load_magi2_nf4_packed_state(
             "Packed MAGI-2 expert state has no versioned manifest."
         )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import normalize_nvfp4_scale_rule
+
+    artifact_rule = normalize_nvfp4_scale_rule(manifest.get("nvfp4_scale_rule", "standard"))
+    if quant_format != "nvfp4" and artifact_rule != "standard":
+        raise Magi2PackedExpertStateError("NVFP4 scale rule is invalid for this packed format.")
+    if quant_format == "nvfp4" and nvfp4_scale_rule is not None and artifact_rule != normalize_nvfp4_scale_rule(nvfp4_scale_rule):
+        raise Magi2PackedExpertStateError("Packed MAGI-2 NVFP4 scale rule does not match the requested rule.")
     version = manifest.get("schema_version")
     alignment = manifest.get("storage_alignment_bytes", 0)
     if type(alignment) is not int or alignment not in {0, GDS_STORAGE_ALIGNMENT_BYTES}:
@@ -301,6 +314,7 @@ def load_magi2_nf4_packed_state(
             store = _new_expert_store(
                 num_groups=groups, blocksize=blocksize, quant_format=quant_format,
                 native_nvfp4_layout=native_nvfp4_layout,
+                nvfp4_scale_rule=artifact_rule,
             )
         fused = spec.get("fused_gate_up", False)
         if not isinstance(fused, bool) or (version != MAGI2_PACKED_EXPERT_SCHEMA_VERSION and fused):

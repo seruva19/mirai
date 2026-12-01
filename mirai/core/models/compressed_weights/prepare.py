@@ -127,6 +127,7 @@ def _quantize_grouped_expert_module(
     expert_dequant_chunk_size: int,
     quant_format: str = "int8",
     nf4_blocksize: int = NF4_BLOCKSIZE,
+    nvfp4_scale_rule: str = "standard",
     learn_rotations: bool = False,
     rotation_optimization_steps: int = 200,
     rotation_learning_rate: float = 0.01,
@@ -143,6 +144,7 @@ def _quantize_grouped_expert_module(
         expert_dequant_chunk_size=expert_dequant_chunk_size,
         quant_format=quant_format,
         nf4_blocksize=nf4_blocksize,
+        nvfp4_scale_rule=nvfp4_scale_rule,
         execution_spec=execution_spec,
     )
     parametrizations = getattr(module, "parametrizations", None)
@@ -305,6 +307,7 @@ def prepare_compressed_weights_modules_for_checkpoint_load(
     replace_grouped_experts: bool = True,
     quant_format: str = "int8",
     nf4_blocksize: int = NF4_BLOCKSIZE,
+    nvfp4_scale_rule: str = "standard",
     expert_mlp_execution_spec: ExpertMLPExecutionSpec | None = None,
 ) -> tuple[CompressedWeightReport, dict[str, Callable[[torch.Tensor], None]]]:
     if torch is None:  # pragma: no cover
@@ -343,6 +346,7 @@ def prepare_compressed_weights_modules_for_checkpoint_load(
                     has_bias=child.bias is not None,
                     quant_format=quant_format,
                     nf4_blocksize=nf4_blocksize,
+                    nvfp4_scale_rule=nvfp4_scale_rule,
                 )
                 setattr(parent, child_name, replacement)
                 linear_count += 1
@@ -369,6 +373,7 @@ def prepare_compressed_weights_modules_for_checkpoint_load(
                         expert_dequant_chunk_size=expert_dequant_chunk_size,
                         quant_format=quant_format,
                         nf4_blocksize=nf4_blocksize,
+                        nvfp4_scale_rule=nvfp4_scale_rule,
                         execution_spec=execution_spec,
                     )
                 else:
@@ -379,6 +384,7 @@ def prepare_compressed_weights_modules_for_checkpoint_load(
                         expert_dequant_chunk_size=expert_dequant_chunk_size,
                         quant_format=quant_format,
                         nf4_blocksize=nf4_blocksize,
+                        nvfp4_scale_rule=nvfp4_scale_rule,
                         execution_spec=execution_spec,
                     )
                 setattr(parent, child_name, replacement)
@@ -415,6 +421,7 @@ def quantize_compressed_weights_modules(
     expert_dequant_chunk_size: int = 0,
     quant_format: str = "int8",
     nf4_blocksize: int = NF4_BLOCKSIZE,
+    nvfp4_scale_rule: str = "standard",
     replace_linear: bool = True,
     expert_formats: Iterable[str] | None = None,
     expert_tensor_formats: Mapping[str, Mapping[str, Iterable[str]]] | None = None,
@@ -470,6 +477,7 @@ def quantize_compressed_weights_modules(
                     group_sizes=group_sizes,
                     quant_format=quant_format,
                     nf4_blocksize=nf4_blocksize,
+                    nvfp4_scale_rule=nvfp4_scale_rule,
                 )
                 setattr(parent, child_name, replacement)
                 initialize_from_quantized_base = getattr(
@@ -508,6 +516,7 @@ def quantize_compressed_weights_modules(
                             for key in ("w1", "w2", "w3")
                         },
                         group_sizes=group_sizes,
+                        nvfp4_scale_rule=nvfp4_scale_rule,
                     )
                     used_tensor_plans.add(child_prefix)
                 elif expert_formats is None:
@@ -519,6 +528,7 @@ def quantize_compressed_weights_modules(
                         expert_dequant_chunk_size=expert_dequant_chunk_size,
                         quant_format=quant_format,
                         nf4_blocksize=nf4_blocksize,
+                        nvfp4_scale_rule=nvfp4_scale_rule,
                         learn_rotations=learn_expert_rotations,
                         rotation_optimization_steps=rotation_optimization_steps,
                         rotation_learning_rate=rotation_learning_rate,
@@ -537,6 +547,7 @@ def quantize_compressed_weights_modules(
                         child,
                         formats=tuple(expert_formats),
                         group_sizes=group_sizes,
+                        nvfp4_scale_rule=nvfp4_scale_rule,
                     )
                 setattr(parent, child_name, replacement)
                 expert_count += 1

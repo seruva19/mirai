@@ -3237,6 +3237,27 @@ A8 arithmetic. Validation: `tests/test_w4a8_quantization.py`,
 and efficiency evaluation requires paired native LingBot generations and
 latency, peak VRAM, host RAM, and artifact-size measurements.
 
+### `nvfp4_scale_rule`
+
+- **Type:** str
+- **Default:** `"standard"`
+- **Allowed / range:** `standard`, `4over6_mse`, `4over6_mae`
+
+Experimental NVFP4 block-scale selection for frozen weight packing and native
+FP4 activation quantization. Adaptive modes compare the E2M1 reconstructions
+using block maxima divided by 6 and 4, choosing per block by squared or absolute
+error at a common tensor scale. They retain the existing payload layout; their
+error is no greater than the divide-by-6 candidate at that same scale, which is
+not necessarily the error of the standard encoder. Existing packed artifacts
+without a rule are standard; adaptive artifacts must match the configured rule.
+Requires NVFP4 weights or an expert precision plan containing them. MAGI-2
+adaptive scaling requires uniform expert packing without precision plans,
+pruning, consolidation, or basis transforms. With `scaled_mm_fp4`, grouped
+paths that cannot quantize activations using the selected rule reject execution.
+Validation uses `tests/test_compressed_weights_quantization.py` and
+`tests/test_magi2_nf4_experts.py`; evaluate quality and cost with paired native
+generations plus latency, peak VRAM, host RAM, and artifact-size measurements.
+
 ### `refiner_frozen_weight_quantization`
 
 - **Type:** str

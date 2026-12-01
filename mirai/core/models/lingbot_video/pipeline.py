@@ -1647,6 +1647,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             if memory_config is not None
             else NF4_BLOCKSIZE
         )
+        self._nvfp4_scale_rule = str(getattr(memory_config, "nvfp4_scale_rule", "standard"))
         packed_state_path = (
             str(getattr(memory_config, "frozen_weight_packed_state_path", "") or "").strip()
             if memory_config is not None
@@ -1821,6 +1822,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             replace_grouped_experts=True,
             quant_format=quant_format,
             nf4_blocksize=self._nf4_blocksize,
+            nvfp4_scale_rule=self._nvfp4_scale_rule,
             expert_mlp_execution_spec=get_model_family_provider(
                 "lingbot-video"
             ).expert_mlp_execution_spec,
@@ -1905,7 +1907,9 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 "LingBot-Video packed-state quantization mismatch: config requests "
                 f"{expected_format!r}, artifact contains {sorted(artifact_formats)!r}."
             )
-        prepared = prepare_compressed_weights_modules_from_manifest(self.transformer, manifest)
+        prepared = prepare_compressed_weights_modules_from_manifest(
+            self.transformer, manifest, nvfp4_scale_rule=self._nvfp4_scale_rule,
+        )
         report = load_compressed_weights_packed_state_file(
             packed_state_path,
             self.transformer,
@@ -2097,6 +2101,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             replace_grouped_experts=True,
             quant_format=quant_format,
             nf4_blocksize=self._nf4_blocksize,
+            nvfp4_scale_rule=self._nvfp4_scale_rule,
             expert_mlp_execution_spec=get_model_family_provider(
                 "lingbot-video"
             ).expert_mlp_execution_spec,
@@ -4823,6 +4828,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             expert_dequant_chunk_size=policy.expert_dequant_chunk_size,
             quant_format=quant_format,
             nf4_blocksize=block_size,
+            nvfp4_scale_rule=self._nvfp4_scale_rule,
             replace_linear=quant_format != "w4a8",
             expert_formats=expert_formats,
             expert_tensor_formats=expert_tensor_formats,

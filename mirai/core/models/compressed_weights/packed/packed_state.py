@@ -32,7 +32,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 from ..quantization.quant import CompressedWeightReport, normalize_quant_format
 from ..quantization.gguf_quant import GGUF_FORMATS
-from ..quantization.microscaling_quant import MICROSCALING_FORMATS
+from ..quantization.microscaling_quant import MICROSCALING_FORMATS, normalize_nvfp4_scale_rule
 from ..quantization.blockwise_fp8 import BLOCKWISE_FP8_FORMATS
 from .packed_contract import (
     COMPRESSED_WEIGHT_PACKED_MANIFEST_METADATA_KEY,
@@ -65,6 +65,8 @@ from .packed_graph import assign_packed_state_tensor, replace_packed_child_modul
 def prepare_compressed_weights_modules_from_manifest(
     root: nn.Module,
     manifest: Mapping[str, Any],
+    *,
+    nvfp4_scale_rule: str | None = None,
 ) -> CompressedWeightReport:
     """Replace target modules with empty compressed_weights wrappers from a packed manifest."""
     schema_version = _validate_manifest_header(manifest)
@@ -83,6 +85,11 @@ def prepare_compressed_weights_modules_from_manifest(
             raise ValueError(f"compressed_weights packed module {module_name!r} must be an object.")
         kind = str(raw_spec.get("kind") or "")
         quant_format = _module_quant_format(raw_spec, schema_version=schema_version)
+        artifact_rule = normalize_nvfp4_scale_rule(raw_spec.get("nvfp4_scale_rule", "standard"))
+        if quant_format != "nvfp4" and artifact_rule != "standard":
+            raise ValueError("An NVFP4 scale rule is invalid for this packed format.")
+        if quant_format == "nvfp4" and nvfp4_scale_rule is not None and artifact_rule != normalize_nvfp4_scale_rule(nvfp4_scale_rule):
+            raise ValueError("Packed NVFP4 scale rule does not match the requested rule.")
         module = root.get_submodule(str(module_name)) if str(module_name) else root
         if kind == "linear":
             if not isinstance(module, (nn.Linear, CompressedLinear)):
@@ -93,6 +100,7 @@ def prepare_compressed_weights_modules_from_manifest(
                 group_size=int(raw_spec.get("group_size", 0)),
                 has_bias=bool(raw_spec.get("has_bias")),
                 quant_format=quant_format,
+                nvfp4_scale_rule=artifact_rule,
                 nf4_blocksize=int(
                     (raw_spec.get("nf4_meta") or {}).get("blocksize", 64)
                 ),
@@ -119,6 +127,7 @@ def prepare_compressed_weights_modules_from_manifest(
                 expert_weight_access=access,
                 expert_dequant_chunk_size=chunk,
                 quant_format=quant_format,
+                nvfp4_scale_rule=artifact_rule,
                 nf4_blocksize=int(
                     (raw_spec.get("nf4_meta") or {}).get("blocksize", 64)
                 ),
@@ -248,6 +257,8 @@ def _packed_state_inventory(
                     ),
                     "tensors": tensor_names,
                 }
+                if quant_format == "nvfp4" and module._nvfp4_scale_rule != "standard":
+                    modules[module_name]["nvfp4_scale_rule"] = module._nvfp4_scale_rule
                 linear_modules += 1
                 quantized_tensors += 1
                 quantized_numel += int(module.in_features * module.out_features)
@@ -524,6 +535,8 @@ def _packed_state_inventory(
                     key: _microscaling_meta_to_spec(module._microscaling_meta[key])
                     for key in ("w1", "w2", "w3")
                 }
+                if quant_format == "nvfp4" and module._nvfp4_scale_rule != "standard":
+                    modules[module_name]["nvfp4_scale_rule"] = module._nvfp4_scale_rule
             elif quant_format in BLOCKWISE_FP8_FORMATS:
                 modules[module_name]["blockwise_fp8_meta"] = {
                     key: _blockwise_fp8_meta_to_spec(
@@ -642,6 +655,11 @@ def load_compressed_weights_packed_state(
             raise ValueError(f"compressed_weights packed module {module_name!r} has no tensor map.")
         kind = str(raw_spec.get("kind") or "")
         quant_format = _module_quant_format(raw_spec, schema_version=schema_version)
+        artifact_rule = normalize_nvfp4_scale_rule(raw_spec.get("nvfp4_scale_rule", "standard"))
+        if quant_format != "nvfp4" and artifact_rule != "standard":
+            raise ValueError("An NVFP4 scale rule is invalid for this packed format.")
+        if quant_format == "nvfp4" and artifact_rule != getattr(module, "_nvfp4_scale_rule", "standard"):
+            raise ValueError("Packed NVFP4 scale rule does not match the target module.")
         if kind == "linear":
             if not isinstance(module, CompressedLinear):
                 raise ValueError(f"Target module {module_name!r} is not CompressedLinear.")

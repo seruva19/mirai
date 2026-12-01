@@ -707,6 +707,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
     def __init__(
         self, *, num_groups: int, quant_format: str, blocksize: int = NF4_BLOCKSIZE,
         native_nvfp4_layout: bool = False,
+        nvfp4_scale_rule: str = "standard",
     ) -> None:
         super().__init__(num_groups=num_groups, blocksize=blocksize)
         if quant_format not in MAGI2_PACKED_EXPERT_FORMATS[1:]:
@@ -715,6 +716,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         if native_nvfp4_layout and quant_format != "nvfp4":
             raise Magi2QuantizedExpertError("The native NVFP4 layout requires NVFP4 expert weights.")
         self.native_nvfp4_layout = native_nvfp4_layout
+        from mirai.core.models.compressed_weights.quantization.microscaling_quant import normalize_nvfp4_scale_rule
+
+        self.nvfp4_scale_rule = normalize_nvfp4_scale_rule(nvfp4_scale_rule)
         self.expected_shapes: dict[str, tuple[int, ...]] = {}
 
     @property
@@ -763,7 +767,10 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             elif self.quant_format == "int4":
                 values = quantize_int4(group)
             elif self.quant_format in {"nvfp4", "mxfp4"}:
-                values = quantize_microscaling(self.quant_format, group.t() if self.has_native_fp4_layout else group)[:3]
+                values = quantize_microscaling(
+                    self.quant_format, group.t() if self.has_native_fp4_layout else group,
+                    nvfp4_scale_rule=self.nvfp4_scale_rule if self.quant_format == "nvfp4" else "standard",
+                )[:3]
             else:
                 values = (quantize_gguf(self.quant_format, group),)
             if payload is None:
@@ -894,7 +901,10 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         if not self.has_native_fp4_layout:
             raise Magi2QuantizedExpertError("Native MAGI-2 FP4 GEMM requires contraction-major FP4 weights.")
         fields = self._packed_segment(key, group, group + 1, device=x.device)
-        return native_fp4_linear(x, *(field[0] for field in fields), self._fp4_meta(self._shapes[key][1:]))
+        return native_fp4_linear(
+            x, *(field[0] for field in fields), self._fp4_meta(self._shapes[key][1:]),
+            nvfp4_scale_rule=self.nvfp4_scale_rule if self.quant_format == "nvfp4" else "standard",
+        )
 
     def fused_packed_projection(self, key, start, stop, x, ends, *, max_group_rows, transposed, group_ids=None, persistent=False):
         from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import (
@@ -954,6 +964,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
 
 def _new_expert_store(
     *, num_groups: int, blocksize: int, quant_format: str, native_nvfp4_layout: bool = False,
+    nvfp4_scale_rule: str = "standard",
 ) -> Magi2Nf4ExpertStore:
     if quant_format == "nf4":
         if native_nvfp4_layout:
@@ -961,6 +972,7 @@ def _new_expert_store(
         return Magi2Nf4ExpertStore(num_groups=num_groups, blocksize=blocksize)
     return Magi2PackedExpertStore(
         num_groups=num_groups, blocksize=blocksize, quant_format=quant_format, native_nvfp4_layout=native_nvfp4_layout,
+        nvfp4_scale_rule=nvfp4_scale_rule,
     )
 
 
@@ -985,6 +997,7 @@ def install_magi2_nf4_expert_stores(
     blocksize: int = NF4_BLOCKSIZE,
     quant_format: str = "nf4",
     native_nvfp4_layout: bool = False,
+    nvfp4_scale_rule: str = "standard",
 ) -> dict[str, Magi2Nf4ExpertStore]:
     """Replace every MoE layer's dense expert parameters with an NF4 store.
 
@@ -998,6 +1011,8 @@ def install_magi2_nf4_expert_stores(
         if existing is not None:
             if existing.quant_format != quant_format or (
                 bool(getattr(existing, "native_nvfp4_layout", False)) != native_nvfp4_layout
+            ) or (
+                quant_format == "nvfp4" and getattr(existing, "nvfp4_scale_rule", "standard") != nvfp4_scale_rule
             ):
                 raise Magi2QuantizedExpertError("MAGI-2 layer already carries a different packed format.")
             stores[name] = existing
@@ -1005,6 +1020,7 @@ def install_magi2_nf4_expert_stores(
         store = _new_expert_store(
             num_groups=int(module.local_flatten_num_experts), blocksize=blocksize, quant_format=quant_format,
             native_nvfp4_layout=native_nvfp4_layout,
+            nvfp4_scale_rule=nvfp4_scale_rule,
         )
         if isinstance(store, Magi2PackedExpertStore):
             store.expected_shapes = {
@@ -1029,6 +1045,7 @@ def quantize_magi2_experts_in_place(
     blocksize: int = NF4_BLOCKSIZE,
     quant_format: str = "nf4",
     native_nvfp4_layout: bool = False,
+    nvfp4_scale_rule: str = "standard",
 ) -> dict[str, Magi2Nf4ExpertStore]:
     """Quantize already-materialized dense expert parameters, layer by layer.
 
@@ -1048,6 +1065,7 @@ def quantize_magi2_experts_in_place(
         store = _new_expert_store(
             num_groups=int(module.local_flatten_num_experts), blocksize=blocksize, quant_format=quant_format,
             native_nvfp4_layout=native_nvfp4_layout,
+            nvfp4_scale_rule=nvfp4_scale_rule,
         )
         for tensor_name in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
             parameter = module._parameters.get(tensor_name)
@@ -1078,6 +1096,7 @@ def stream_quantize_magi2_experts(
     blocksize: int = NF4_BLOCKSIZE,
     quant_format: str = "nf4",
     native_nvfp4_layout: bool = False,
+    nvfp4_scale_rule: str = "standard",
 ) -> dict[str, Magi2Nf4ExpertStore]:
     """Read the released expert shards one tensor at a time and pack them.
 
@@ -1096,6 +1115,7 @@ def stream_quantize_magi2_experts(
     weight_map = read_safetensors_weight_map(str(checkpoint_dir))
     stores = install_magi2_nf4_expert_stores(
         transformer, blocksize=blocksize, quant_format=quant_format, native_nvfp4_layout=native_nvfp4_layout,
+        nvfp4_scale_rule=nvfp4_scale_rule,
     )
     pending = []
     for module_name, store in stores.items():

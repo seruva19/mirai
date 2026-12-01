@@ -59,6 +59,7 @@ if torch is not None:
             projection: str,
             quant_format: str,
             group_sizes: str | int | Sequence[int] | None,
+            nvfp4_scale_rule: str,
         ) -> None:
             super().__init__()
             self.projection = str(projection)
@@ -67,6 +68,7 @@ if torch is not None:
                 group_sizes=group_sizes,
                 expert_weight_access="active_dequant",
                 quant_format=str(quant_format),
+                nvfp4_scale_rule=nvfp4_scale_rule,
             )
             self.host.load_dense_weight(self.projection, weight.unsqueeze(0))
 
@@ -104,6 +106,7 @@ class MixedPrecisionGroupedExperts(nn.Module):
         *,
         formats: Sequence[str] | Mapping[str, Sequence[str]],
         group_sizes: str | int | Sequence[int] | None = None,
+        nvfp4_scale_rule: str = "standard",
     ) -> None:
         if torch is None:  # pragma: no cover
             raise RuntimeError("MixedPrecisionGroupedExperts requires torch.")
@@ -176,6 +179,7 @@ class MixedPrecisionGroupedExperts(nn.Module):
                             projection=key,
                             quant_format=quant_format,
                             group_sizes=group_sizes,
+                            nvfp4_scale_rule=nvfp4_scale_rule,
                         )
                 self.projection_hosts.append(projections)
             self.formats_by_projection = resolved_by_projection
@@ -197,6 +201,7 @@ class MixedPrecisionGroupedExperts(nn.Module):
                     group_sizes=group_sizes,
                     expert_weight_access="active_dequant",
                     quant_format=quant_format,
+                    nvfp4_scale_rule=nvfp4_scale_rule,
                 )
                 for key in ("w1", "w2", "w3"):
                     source = getattr(base, key)[expert_id : expert_id + 1]

@@ -21,6 +21,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 
 MICROSCALING_FORMATS = ("mxfp8_e4m3", "mxfp4", "nvfp4")
+NVFP4_SCALE_RULES = ("standard", "4over6_mse", "4over6_mae")
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E4M3_MAX = 448.0
 
@@ -42,6 +43,13 @@ def normalize_microscaling_format(value: str) -> str:
             + "."
         )
     return fmt
+
+
+def normalize_nvfp4_scale_rule(value: str) -> str:
+    rule = str(value).strip().lower()
+    if rule not in NVFP4_SCALE_RULES:
+        raise ValueError("NVFP4 scale rule must be one of: " + ", ".join(NVFP4_SCALE_RULES) + ".")
+    return rule
 
 
 def _require_torch() -> None:
@@ -187,10 +195,15 @@ def validate_microscaling_payload(
 def quantize_microscaling(
     fmt: str,
     weight: "torch.Tensor",
+    *,
+    nvfp4_scale_rule: str = "standard",
 ) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor", MicroscalingMeta]:
     """Return encoded elements, block scales, global scale, and static metadata."""
     _require_torch()
     fmt = normalize_microscaling_format(fmt)
+    scale_rule = normalize_nvfp4_scale_rule(nvfp4_scale_rule)
+    if fmt != "nvfp4" and scale_rule != "standard":
+        raise ValueError("An adaptive NVFP4 scale rule requires the nvfp4 format.")
     block_size = 16 if fmt == "nvfp4" else 32
     shape = tuple(int(dim) for dim in weight.shape)
     if not shape:
@@ -209,11 +222,38 @@ def quantize_microscaling(
         scale_codes = _encode_e8m0(decode_scale)
         decoded_scale = _decode_e8m0(scale_codes)
         global_scale = torch.ones((), dtype=torch.float32, device=weight.device)
-    else:
+    elif scale_rule == "standard":
         global_scale = (flat.abs().amax() / (448.0 * 6.0)).clamp(min=1e-30)
         local_scale = (amax / 6.0) / global_scale
         scale_codes = _encode_e4m3(local_scale)
         decoded_scale = _decode_e4m3(scale_codes) * global_scale
+    else:
+        # 4over6 selects the lower-error E2M1 encoding for each 16-value
+        # block at a common E4M3/FP32 scale:
+        # https://docs.flashinfer.ai/api/quantization.html
+        global_scale = (flat.abs().amax() / (256.0 * 6.0)).clamp(min=1e-30)
+        scale_6 = _encode_e4m3((amax / 6.0) / global_scale)
+        scale_4 = _encode_e4m3((amax / 4.0) / global_scale)
+        decoded_6 = _decode_e4m3(scale_6) * global_scale
+        decoded_4 = _decode_e4m3(scale_4) * global_scale
+        safe_6 = torch.where(decoded_6 > 0, decoded_6, torch.ones_like(decoded_6))
+        safe_4 = torch.where(decoded_4 > 0, decoded_4, torch.ones_like(decoded_4))
+        codes_6 = _encode_e2m1(blocks / safe_6.unsqueeze(-1))
+        codes_4 = _encode_e2m1(blocks / safe_4.unsqueeze(-1))
+        # Normalize before computing residuals to avoid FP32 score overflow
+        # and underflow for otherwise representable tensors.
+        safe_amax = torch.where(amax > 0, amax, torch.ones_like(amax))
+        reference = blocks / safe_amax.unsqueeze(-1)
+        residual_6 = (reference - _decode_e2m1(codes_6) * (decoded_6 / safe_amax).unsqueeze(-1)).abs()
+        residual_4 = (reference - _decode_e2m1(codes_4) * (decoded_4 / safe_amax).unsqueeze(-1)).abs()
+        if scale_rule == "4over6_mse":
+            residual_6 = residual_6.square()
+            residual_4 = residual_4.square()
+        choose_4 = residual_4.sum(dim=-1) < residual_6.sum(dim=-1)
+        scale_codes = torch.where(choose_4, scale_4, scale_6)
+        codes = torch.where(choose_4.unsqueeze(-1), codes_4, codes_6)
+        meta = MicroscalingMeta(fmt, block_size, shape, padding)
+        return _pack_nibbles(codes), scale_codes, global_scale, meta
     safe_scale = decoded_scale.clamp(min=1e-30).unsqueeze(-1)
     normalized = blocks / safe_scale
     codes = (

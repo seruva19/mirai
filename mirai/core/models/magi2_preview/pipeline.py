@@ -300,6 +300,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._nf4_blocksize = int(
             getattr(memory_config, "quantization_block_size", MAGI2_NF4_BLOCKSIZE)
         )
+        self._nvfp4_scale_rule = str(getattr(memory_config, "nvfp4_scale_rule", "standard"))
+        if self._nvfp4_scale_rule != "standard" and self._frozen_weight_quantization != "nvfp4":
+            raise ValueError("MAGI-2 adaptive NVFP4 scaling requires NVFP4 expert weights.")
         self._expert_stores: dict[str, Magi2Nf4ExpertStore] = {}
         self._packed_companion_linears: tuple[nn.Module, ...] = ()
         self._applied_expert_precision_plan = ""
@@ -309,6 +312,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         # exactly as the memory policy resolved it.
         self._expert_feature_cache: Any = None
         family = dict(getattr(model_config.params, "family_params", {}) or {})
+        if self._nvfp4_scale_rule != "standard" and (
+            self._expert_precision_plan_path
+            or any(family.get(key) for key in (
+                "expert_pruning_plan_path", "expert_consolidation_plan_path",
+                "expert_shared_basis_rank", "expert_mixture_basis_rank",
+            ))
+        ):
+            raise ValueError("MAGI-2 adaptive NVFP4 scaling requires uniform expert packing without transforms.")
         self._expert_router_backend = family.get("expert_router_backend", "torch")
         if self._expert_router_backend not in ("torch", "triton"):
             raise ValueError("MAGI-2 expert_router_backend must be 'torch' or 'triton'.")
@@ -695,6 +706,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 transformer, blocksize=self._nf4_blocksize,
                 quant_format=self._frozen_weight_quantization,
                 native_nvfp4_layout=self._native_nvfp4_layout,
+                nvfp4_scale_rule=self._nvfp4_scale_rule,
             )
         if pruning_plan is not None:
             self._expert_pruning_digest = pruning_plan.topology_digest()
@@ -731,6 +743,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     blocksize=self._nf4_blocksize,
                     quant_format=self._frozen_weight_quantization,
                     native_nvfp4_layout=self._native_nvfp4_layout,
+                    nvfp4_scale_rule=self._nvfp4_scale_rule,
                 )
         elif getattr(self, "_expert_pruning_adapter_source_plan_path", ""):
             from mirai.core.models.magi2_preview.expert_pruning import (
@@ -1050,6 +1063,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             stream_staging_bytes=getattr(self, "_packed_stream_staging_bytes", None),
             stream_prefetch_depth=getattr(self, "_packed_stream_prefetch_depth", 0),
             require_native_nvfp4_layout=getattr(self, "_native_nvfp4_layout", False),
+            nvfp4_scale_rule=getattr(self, "_nvfp4_scale_rule", "standard"),
             expected_pruning_digest=pruning_digest, expected_consolidation_digest=consolidation_digest,
             expected_metadata=expected_metadata,
         )
@@ -1347,6 +1361,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._frozen_weight_quantization = scheme
         self._nf4_blocksize = block_size
         if precision_plan_path:
+            if getattr(self, "_nvfp4_scale_rule", "standard") != "standard":
+                raise ValueError("MAGI-2 adaptive NVFP4 scaling does not support precision plans.")
             from mirai.core.models.magi2_preview.mixed_experts import (
                 Magi2MixedExpertStore,
                 quantize_magi2_mixed_experts,
@@ -1372,6 +1388,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             self._expert_stores = quantize_magi2_experts_in_place(
                 self.transformer, blocksize=block_size, quant_format=scheme,
                 native_nvfp4_layout=getattr(self, "_native_nvfp4_layout", False),
+                nvfp4_scale_rule=getattr(self, "_nvfp4_scale_rule", "standard"),
             )
         self._attach_moe_execution()
 

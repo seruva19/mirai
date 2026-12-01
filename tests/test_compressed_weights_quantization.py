@@ -107,6 +107,158 @@ except ModuleNotFoundError:  # pragma: no cover
 
 @unittest.skipIf(torch is None, "torch not installed")
 class CompressedWeightQuantizationTests(unittest.TestCase):
+    def test_nvfp4_adaptive_block_choices_and_legacy_bits(self) -> None:
+        block = torch.tensor([6.0, 3.875, 2.25, 2.25, 2.25] + [0.0] * 11)
+        default = quantize_microscaling("nvfp4", block)
+        standard = quantize_microscaling("nvfp4", block, nvfp4_scale_rule="standard")
+        for actual, expected in zip(default[:3], standard[:3], strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        self.assertEqual(default[3], standard[3])
+        anchor = torch.zeros(16)
+        anchor[0] = 6
+        encoded, scales, scale, _ = quantize_microscaling("nvfp4", anchor)
+        self.assertEqual(encoded[0, 0].item(), 7)
+        self.assertEqual(scales[0].item(), 0x7E)
+        self.assertEqual(scale.item(), torch.tensor(6.0 / (448.0 * 6.0)).item())
+
+        reconstructions = {}
+        for rule in ("4over6_mse", "4over6_mae"):
+            payload = quantize_microscaling("nvfp4", block, nvfp4_scale_rule=rule)
+            validate_microscaling_payload(*payload)
+            reconstructions[rule] = dequantize_microscaling(
+                *payload, dtype=torch.float32, device=block.device,
+            )
+        mse = reconstructions["4over6_mse"]
+        mae = reconstructions["4over6_mae"]
+        self.assertAlmostEqual((mse - block).square().sum().item(), 0.203125)
+        self.assertAlmostEqual((mae - block).square().sum().item(), 0.390625)
+        self.assertAlmostEqual((mse - block).abs().sum().item(), 0.875)
+        self.assertAlmostEqual((mae - block).abs().sum().item(), 0.625)
+
+        for multiplier in (2.0**80, 1.0, 2.0**-75):
+            scaled = torch.tensor([6.0, 2.21875] + [0.0] * 14) * multiplier
+            payload = quantize_microscaling("nvfp4", scaled, nvfp4_scale_rule="4over6_mse")
+            restored = dequantize_microscaling(*payload, dtype=torch.float32, device=scaled.device)
+            self.assertEqual(restored[0].item() / multiplier, 6.0)
+            self.assertEqual(restored[1].item() / multiplier, 2.25)
+
+        outlier = torch.tensor([6.0, 2.21875] + [0.0] * 14)
+        legacy = dequantize_microscaling(
+            *quantize_microscaling("nvfp4", outlier), dtype=outlier.dtype, device=outlier.device,
+        )
+        adaptive = dequantize_microscaling(
+            *quantize_microscaling("nvfp4", outlier, nvfp4_scale_rule="4over6_mse"),
+            dtype=outlier.dtype, device=outlier.device,
+        )
+        self.assertLess((adaptive - outlier).square().sum().item(), (legacy - outlier).square().sum().item())
+
+        with self.assertRaisesRegex(ValueError, "requires the nvfp4 format"):
+            quantize_microscaling("mxfp4", block, nvfp4_scale_rule="4over6_mse")
+        with self.assertRaisesRegex(ValueError, "scale rule"):
+            quantize_microscaling("nvfp4", block, nvfp4_scale_rule="unknown")
+
+    def test_nvfp4_adaptive_packed_state_roundtrip_and_lineage(self) -> None:
+        base = nn.Linear(16, 16, bias=False)
+        source = nn.Sequential(CompressedLinear(base, quant_format="nvfp4", nvfp4_scale_rule="4over6_mae"))
+        tensors, manifest = export_compressed_weights_packed_state(source)
+        self.assertEqual(manifest["modules"]["0"]["nvfp4_scale_rule"], "4over6_mae")
+        target = nn.Sequential(nn.Linear(16, 16, bias=False))
+        prepare_compressed_weights_modules_from_manifest(target, manifest, nvfp4_scale_rule="4over6_mae")
+        load_compressed_weights_packed_state(target, tensors, manifest)
+        x = torch.randn(4, 16, requires_grad=True)
+        y = x.detach().clone().requires_grad_()
+        expected, actual = source(x), target(y)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        expected.square().sum().backward()
+        actual.square().sum().backward()
+        torch.testing.assert_close(x.grad, y.grad, rtol=0, atol=0)
+        x = torch.randn(4, 16, requires_grad=True)
+        reference_x = x.detach().clone().requires_grad_()
+        adapter = torch.randn(16, 16, requires_grad=True)
+        reference_adapter = adapter.detach().clone().requires_grad_()
+        layer = source[0]
+        decoded = dequantize_microscaling(
+            layer.weight_mx, layer.weight_mx_scale, layer.weight_mx_global,
+            layer._microscaling_meta, dtype=x.dtype, device=x.device,
+        )
+        actual = source(x) + x @ adapter
+        expected = reference_x @ decoded.t() + reference_x @ reference_adapter
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        loss, reference_loss = actual.square().mean(), expected.square().mean()
+        torch.testing.assert_close(loss, reference_loss, rtol=0, atol=0)
+        loss.backward()
+        reference_loss.backward()
+        torch.testing.assert_close(x.grad, reference_x.grad, rtol=0, atol=0)
+        torch.testing.assert_close(adapter.grad, reference_adapter.grad, rtol=0, atol=0)
+        with self.assertRaisesRegex(ValueError, "scale rule"):
+            prepare_compressed_weights_modules_from_manifest(
+                nn.Sequential(nn.Linear(16, 16, bias=False)), manifest, nvfp4_scale_rule="standard",
+            )
+
+    def test_nvfp4_adaptive_scale_rule_config_and_grouped_gate(self) -> None:
+        cfg = TrainingConfig.from_dict({"memory": {
+            "frozen_weight_quantization": "nvfp4", "nvfp4_scale_rule": "4over6_mse",
+        }})
+        self.assertEqual(cfg.memory.nvfp4_scale_rule, "4over6_mse")
+        self.assertEqual(MemoryConfig().nvfp4_scale_rule, "standard")
+        with self.assertRaisesRegex(ValueError, "nvfp4_scale_rule"):
+            TrainingConfig.from_dict({"memory": {"nvfp4_scale_rule": "4over6_mse"}})
+        with self.assertRaisesRegex(ValueError, "nvfp4_scale_rule"):
+            TrainingConfig.from_dict({"memory": {"nvfp4_scale_rule": "invalid"}})
+        host = CompressedGroupedExperts.from_empty(
+            num_experts=1, quant_format="nvfp4", nvfp4_scale_rule="4over6_mse",
+        )
+        with patch("mirai.core.models.compressed_weights.execution.experts.resolve_moe_gemm_backend", return_value="scaled_mm_fp4"):
+            with self.assertRaisesRegex(RuntimeError, "adaptive NVFP4 activation"):
+                host.batched_linear("w1", torch.zeros(1, 1, 16))
+
+    def test_nvfp4_adaptive_rule_reaches_native_dense_and_grouped(self) -> None:
+        from mirai.core.models.compressed_weights.quantization import native_fp4
+
+        dense = CompressedLinear(nn.Linear(16, 16), quant_format="nvfp4", nvfp4_scale_rule="4over6_mae")
+        host = CompressedGroupedExperts.from_empty(
+            num_experts=1, quant_format="nvfp4", nvfp4_scale_rule="4over6_mse",
+        )
+        host.load_dense_weight("w1", torch.randn(1, 16, 16))
+        with patch("mirai.core.moe.runtime.gemm.resolve_moe_gemm_backend", return_value="scaled_mm_fp4"), patch.object(
+            native_fp4, "native_fp4_linear", side_effect=lambda x, *args, **kwargs: x,
+        ) as native:
+            dense(torch.randn(2, 16))
+            self.assertEqual(native.call_args.kwargs["nvfp4_scale_rule"], "4over6_mae")
+            host._native_fp4_batched("w1", torch.randn(1, 2, 16), [0])
+            self.assertEqual(native.call_args.kwargs["nvfp4_scale_rule"], "4over6_mse")
+
+    def test_native_nvfp4_adaptive_cuda_output_loss_and_gradients(self) -> None:
+        from mirai.core.models.compressed_weights.quantization.native_fp4 import native_fp4_linear
+        from mirai.core.moe.runtime.gemm import probe_backend
+
+        device = torch.device("cuda")
+        status = probe_backend("scaled_mm_fp4", device=device)
+        if not status.available:
+            self.skipTest(status.reason)
+        for rule in ("4over6_mse", "4over6_mae"):
+            with self.subTest(rule=rule):
+                torch.manual_seed(187)
+                x = torch.randn(7, 128, device=device, requires_grad=True)
+                x_ref = x.detach().clone().requires_grad_()
+                adapter = torch.randn(128, 35, device=device, requires_grad=True)
+                adapter_ref = adapter.detach().clone().requires_grad_()
+                w = torch.randn(35, 128, device=device)
+                w_payload = quantize_microscaling("nvfp4", w, nvfp4_scale_rule=rule)
+                x_payload = quantize_microscaling("nvfp4", x_ref, nvfp4_scale_rule=rule)
+                w_decoded = dequantize_microscaling(*w_payload, dtype=x.dtype, device=device)
+                x_decoded = dequantize_microscaling(*x_payload, dtype=x.dtype, device=device)
+                straight_through = x_ref + (x_decoded - x_ref).detach()
+                expected = straight_through @ w_decoded.t() + x_ref @ adapter_ref
+                actual = native_fp4_linear(x, *w_payload, nvfp4_scale_rule=rule) + x @ adapter
+                torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-3)
+                loss, reference_loss = actual.square().mean(), expected.square().mean()
+                torch.testing.assert_close(loss, reference_loss, rtol=1e-4, atol=1e-3)
+                loss.backward()
+                reference_loss.backward()
+                torch.testing.assert_close(x.grad, x_ref.grad, rtol=2e-4, atol=2e-4)
+                torch.testing.assert_close(adapter.grad, adapter_ref.grad, rtol=2e-4, atol=2e-4)
+
     def test_iq1_m_layout_and_reference_decode(self) -> None:
         self.assertEqual(gguf_stored_bytes("iq1_m", 256), 56)
         block = torch.zeros((1, 56), dtype=torch.uint8)

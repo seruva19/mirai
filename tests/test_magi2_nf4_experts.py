@@ -2040,6 +2040,54 @@ def test_magi2_fp4_packs_contiguous_contraction_blocks(fmt) -> None:
     )
 
 
+@pytest.mark.parametrize("rule", ["4over6_mse", "4over6_mae"])
+def test_magi2_adaptive_nvfp4_packing_and_native_rule(rule, monkeypatch) -> None:
+    from mirai.core.models.compressed_weights.quantization import native_fp4
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import quantize_microscaling
+
+    weights = torch.randn(2, 32, 64)
+    store = quantized_experts.Magi2PackedExpertStore(
+        num_groups=2, quant_format="nvfp4", native_nvfp4_layout=True,
+        nvfp4_scale_rule=rule,
+    )
+    store.quantize_dense("W_gate", weights)
+    expected = quantize_microscaling("nvfp4", weights[1].t(), nvfp4_scale_rule=rule)
+    for actual, reference in zip(
+        (store.W_gate_codes[1], store.W_gate_scales[1], store.W_gate_global_scale[1]),
+        expected[:3], strict=True,
+    ):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    calls = []
+    monkeypatch.setattr(native_fp4, "native_fp4_linear", lambda x, *args, **kwargs: calls.append(kwargs) or x)
+    store.native_fp4_projection("W_gate", 1, torch.randn(2, 32))
+    assert calls == [{"nvfp4_scale_rule": rule}]
+
+
+@pytest.mark.parametrize("rule", ["4over6_mse", "4over6_mae"])
+def test_magi2_adaptive_nvfp4_artifact_roundtrip_and_rule_mismatch(rule, tmp_path) -> None:
+    def model():
+        return _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32))
+
+    source = model()
+    stores = quantize_magi2_experts_in_place(
+        source, quant_format="nvfp4", native_nvfp4_layout=True, nvfp4_scale_rule=rule,
+    )
+    artifact = save_magi2_nf4_packed_state(tmp_path / rule, source)
+    restored = load_magi2_nf4_packed_state(
+        artifact, model(), blocksize=64, quant_format="nvfp4", nvfp4_scale_rule=rule,
+        require_native_nvfp4_layout=True,
+    )
+    expected, actual = stores["mlp.moe_mlp"], restored["mlp.moe_mlp"]
+    assert actual.nvfp4_scale_rule == rule
+    for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+        for name in expected._buffer_names(key):
+            torch.testing.assert_close(getattr(actual, name), getattr(expected, name), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="scale rule"):
+        load_magi2_nf4_packed_state(
+            artifact, model(), blocksize=64, quant_format="nvfp4", nvfp4_scale_rule="standard",
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Pinned activation transfer requires CUDA")
 def test_int8_checkpoint_offload_preserves_reconstructed_rows() -> None:
     from mirai.core.training.residency.activation_compression import (
@@ -2351,7 +2399,8 @@ def test_magi2_native_fp4_dispatches_active_groups_and_preserves_input_gradient(
     monkeypatch.setattr(native, "_resolve", lambda *_: ("scaled_mm_fp4", "bmm"))
     calls = []
 
-    def emulate(x, codes, scales, global_scale, meta):
+    def emulate(x, codes, scales, global_scale, meta, *, nvfp4_scale_rule="standard"):
+        assert nvfp4_scale_rule == "standard"
         calls.append(meta.shape)
         weight = native_fp4.dequantize_microscaling(
             codes, scales, global_scale, meta, dtype=x.dtype, device=x.device,
