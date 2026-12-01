@@ -2640,6 +2640,13 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         )
         return rectified_flow_target(noise=noise_tensor.reshape(clean.shape), clean_latents=clean)
 
+    def sage_alignment_layers(self) -> tuple[tuple[str, Any], ...]:
+        return tuple(
+            (name, module)
+            for name, module in self.transformer.named_modules()
+            if isinstance(module, LingBotVideoSparseMoeBlock)
+        )
+
     def forward(
         self,
         noisy_latents: Any,

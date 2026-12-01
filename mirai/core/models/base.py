@@ -243,6 +243,17 @@ class BasePipeline(ABC):
         """Return sparse-MoE capabilities for true routed expert denoisers."""
         return SparseMoECapabilities()
 
+    def sage_alignment_layers(self) -> tuple[tuple[str, Any], ...]:
+        """Return named modules whose outputs are complete MoE layer writes."""
+        return ()
+
+    def build_rhymeflow_evaluator(
+        self, *, context: Any, unconditional_context: Any, guidance_scale: float
+    ) -> Any:
+        """Build a full-context selected-frame evaluator, if the family supports it."""
+        _ = context, unconditional_context, guidance_scale
+        return None
+
     def get_expert_tensor_specs(self) -> list[ExpertTensorSpec]:
         """Return model-owned concrete routed/shared expert tensor declarations."""
         return []

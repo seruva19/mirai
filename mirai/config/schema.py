@@ -341,6 +341,7 @@ class StrategyConfig:
 @dataclass
 class InferenceConfig:
     task: str = "text_to_video"
+    rhymeflow_keyframe_density: float = 1.0
     esea_schedule_path: str = ""
     allot_plan_path: str = ""
     input_audio: str = ""
@@ -821,6 +822,7 @@ class TrainingConfig:
             inference_table,
             {
                 "task",
+                "rhymeflow_keyframe_density",
                 "esea_schedule_path",
                 "allot_plan_path",
                 "input_audio",
@@ -1063,6 +1065,11 @@ class TrainingConfig:
             raise ValueError("inference.cfg_interval must be [start, end] within [0, 1].")
         reuse_stride = inference_table.get("uncond_reuse_stride", 1)
         diffusion_threshold = inference_table.get("diffusion_cache_threshold", 0.0)
+        rhymeflow_density = inference_table.get("rhymeflow_keyframe_density", 1.0)
+        if (type(rhymeflow_density) not in {int, float}
+                or not math.isfinite(float(rhymeflow_density))
+                or not 0 < float(rhymeflow_density) <= 1):
+            raise ConfigError("inference.rhymeflow_keyframe_density must be in (0, 1].")
         diffusion_max_reuse = inference_table.get("diffusion_cache_max_reuse", 1)
         if type(diffusion_threshold) not in {int, float} or not 0 <= diffusion_threshold < float("inf"):
             raise ValueError("inference.diffusion_cache_threshold must be finite and nonnegative.")
@@ -4105,6 +4112,7 @@ class TrainingConfig:
             strategy=strategy,
             inference=InferenceConfig(
                 task=inference_task,
+                rhymeflow_keyframe_density=float(rhymeflow_density),
                 esea_schedule_path=esea_schedule_path,
                 allot_plan_path=allot_plan_path,
                 input_audio=inference_input_audio,

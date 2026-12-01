@@ -1590,6 +1590,29 @@ Optional audio source path used by `audio_to_video`, or as an additional source 
 
 `none`, or a rewriter explicitly supported by the selected model-family provider. `lingbot_json` resolves the LingBot prompt to the caption body the encoder consumes: a structured JSON object is unwrapped from its `caption` envelope and stripped of runtime-only keys (`duration`, `fps`, `height`, `width`, `num_frames`, `resolution`, `ratio`), plain language is wrapped into the minimal `comprehensive_description` body, and an empty prompt stays empty. The resolved caption is checked against the family caption schema: a declared field carrying the wrong type fails the call naming the field, and a caption missing declared fields warns and proceeds. The negative prompt is conditioning text, not a caption, and is forwarded byte-for-byte ([`prompt_rewriter.py`](mirai/core/inference/prompt_rewriter.py), provider-owned prompt-rewriter hook).
 
+### `rhymeflow_keyframe_density`
+
+- **Type:** float in `(0, 1]`
+- **Default:** `1.0`
+
+Experimental RhymeFlow-style asynchronous Euler reference for providers that
+implement full-context selected-frame evaluation. `1.0` uses the ordinary
+native solver unchanged, including its random-number consumption and state.
+For a value below `1`, uniform keyframes include the first and last latent
+frames; all frames update during two warm-up steps and at rhythmic points.
+Non-keyframes advance with Euler velocity over a progressively chosen stride
+and are linearly projected in solver sigma between endpoints. Evaluations of
+selected queries must still attend to the complete projected video context.
+The reference accepts `[B,C,T,H,W]` video latents, leaves frame order and
+duration unchanged, and requires text-to-video, the built-in Euler solver,
+sequential unscheduled CFG, eager execution, and caches off. It rejects audio,
+joint A/V, conditioned media, and stateful or stochastic solvers. No bundled
+model provider currently exposes the required evaluator, so partial density
+fails explicitly. Compare paired videos and wall time under identical prompts,
+seeds, geometry, model and adapter after a provider implements the contract.
+([RhymeFlow](https://arxiv.org/abs/2606.06309),
+[`rhymeflow_scheduler.py`](mirai/core/inference/rhymeflow_scheduler.py)).
+
 ### `cfg_mode`
 
 - **Type:** str
@@ -2511,6 +2534,28 @@ Explicit out-of-tree training-policy plugins. Modules register factories through
 - **Allowed / range:** keys must name registered policies
 
 Plugin-owned configuration namespaces. A plugin reads only `training.policy_options.<policy_name>` and validates its own values; unknown policy names fail before training.
+
+Built-in `training.policy_options.sage_cfg_alignment` enables experimental
+[SAGE](https://arxiv.org/abs/2609.34525) training with `enabled=true` and a
+finite positive `weight`. It defaults off. `split_factor` is an integer at least
+2 (default 4), and `epsilon` is finite and positive (default `1e-12`). LingBot
+exposes complete named MoE writes. Paired conditional and unconditional passes
+share the identical noisy sample and timestep; the unconditional text uses
+`strategy.params.empty_text_embed` and the same mask as the training strategy.
+For each layer, SAGE samples `min(B*T, hidden/split_factor)` conditional token
+columns, detaches them, computes a thin QR, and adds `weight` times the sum of
+normalized squared unconditional projection residuals. The unconditional
+operand and its norm remain differentiable; rank-deficient sampled columns fail.
+The conditional pass also supplies the normal flow-matching loss.
+
+This reference requires `text_to_video`, `conditioning_dropout_p=0`, flow
+matching, no compilation or activation checkpointing, resident weights,
+microbatch routing balance, zero router bias update rate, backward compaction
+off, no token chunking, routing-health monitor, dataset routing or custom policy,
+and no LoRA activation, rank or parameter dropout. Other model families must expose the
+same named MoE-write contract. It does not run during inference or validation.
+Compare adapter baseline and candidate on held-out prompts, guidance scales,
+training cost, and peak device/host memory before adopting it.
 
 Built-in `training.policy_options.representation_preservation` enables a
 default-off frozen-reference cosine objective inspired by

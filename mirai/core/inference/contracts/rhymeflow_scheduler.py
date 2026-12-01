@@ -1,0 +1,135 @@
+"""CPU contracts for full-context asynchronous denoising."""
+
+import pytest
+import torch
+
+from mirai.config.schema import TrainingConfig
+from mirai.core.inference.conditioning import PreparedInferenceConditioning
+from mirai.core.inference.rhymeflow_scheduler import (
+    RhymeFlowSchedule, project_trajectory, run_rhymeflow_euler, uniform_keyframes,
+)
+from mirai.core.inference.solvers.flow import SolverOutput
+from mirai.core.training.preview.preview import run_native_denoise_loop
+
+
+def test_projection_uses_solver_time_and_preserves_endpoints():
+    a, b = torch.tensor([2.]), torch.tensor([10.])
+    assert project_trajectory(a, b, start_sigma=.9, end_sigma=.1, sigma=.9) is a
+    assert project_trajectory(a, b, start_sigma=.9, end_sigma=.1, sigma=.1) is b
+    torch.testing.assert_close(project_trajectory(a, b, start_sigma=.9, end_sigma=.1,
+                                                   sigma=.3), torch.tensor([8.]))
+    with pytest.raises(ValueError):
+        project_trajectory(a, b, start_sigma=.9, end_sigma=.1, sigma=.0)
+
+
+def test_partial_euler_passes_all_frames_as_context_and_updates_every_frame():
+    initial = torch.arange(5., dtype=torch.float32).reshape(1, 1, 5, 1, 1)
+    calls = []
+    def evaluator(context, sigma, queries):
+        calls.append((context.clone(), sigma, queries))
+        return torch.ones_like(context[:, :, list(queries)]) * 2
+    observed = run_rhymeflow_euler(sample=initial, sigmas=(1., .8, .5, .2, 0.),
+        evaluator=evaluator, schedule=RhymeFlowSchedule((0, 4), warmup_steps=0,
+                                                        early_stride=2, late_stride=2))
+    torch.testing.assert_close(observed, initial - 2)
+    assert [query for _, _, query in calls] == [(0, 1, 2, 3, 4), (0, 4), (0, 1, 2, 3, 4), (0, 4)]
+    assert all(context.shape == initial.shape for context, _, _ in calls)
+    torch.testing.assert_close(calls[1][0], initial - .4)
+    assert uniform_keyframes(5, .4) == (0, 4)
+
+
+def test_invalid_boundaries_layout_schedule_and_query_output_fail():
+    sample = torch.zeros(1, 1, 4, 1, 1)
+    with pytest.raises(ValueError, match="boundaries"):
+        run_rhymeflow_euler(sample=sample, sigmas=(1., 0.), evaluator=lambda *a: sample,
+                            schedule=RhymeFlowSchedule((1, 3), warmup_steps=0))
+    with pytest.raises(ValueError, match="descending"):
+        run_rhymeflow_euler(sample=sample, sigmas=(1., .5, .5, 0.), evaluator=lambda *a: sample,
+                            schedule=RhymeFlowSchedule((0, 3), warmup_steps=0))
+    with pytest.raises(ValueError, match="velocities"):
+        run_rhymeflow_euler(sample=sample, sigmas=(1., .5, 0.),
+                            evaluator=lambda x, t, q: torch.zeros(1),
+                            schedule=RhymeFlowSchedule((0, 3), warmup_steps=0))
+    with pytest.raises(ValueError, match="density"):
+        TrainingConfig.from_dict({"inference": {"rhymeflow_keyframe_density": float("nan")}})
+
+
+class _Pipeline:
+    def __init__(self):
+        self.model = torch.nn.Linear(1, 1)
+        self.calls = []
+
+    def get_training_model(self):
+        return self.model
+
+    def preview_latent_geometry(self, **kwargs):
+        return (1, 5, 1, 1)
+
+    def prepare_inference_conditioning(self, request, **kwargs):
+        return PreparedInferenceConditioning.unconditioned(request)
+
+    def resolve_flow_shift_for_latent_shape(self, shape):
+        return 1.
+
+    def forward(self, sample, timestep, text):
+        self.calls.append((sample.clone(), timestep.clone()))
+        return sample * .25
+
+
+def _run(pipeline, **kwargs):
+    return run_native_denoise_loop(pipeline=pipeline, prompt="p", negative_prompt="",
+        cfg_scale=1., seed=123, step=0, denoise_steps=5, scheduler="euler",
+        frame_count=17, height=16, width=16, solver_name="euler",
+        encoded_context=(torch.zeros(1, 1, 1), torch.zeros(1, 1, 1)), **kwargs)
+
+
+def test_full_density_preserves_solver_state_rng_and_exact_output(monkeypatch):
+    import mirai.core.training.preview.preview_solvers as registry
+    created = []
+    class StochasticSolver:
+        def __init__(self):
+            self.timesteps = torch.tensor([1., .5, .25])
+            self.index = 0
+            self.rng = None
+        def step(self, prediction, timestep, sample, *, generator):
+            self.index += 1
+            out = sample - prediction * .1 + torch.randn(sample.shape, generator=generator) * .01
+            self.rng = generator.get_state().clone()
+            return SolverOutput(out)
+    def build(*args, **kwargs):
+        solver = StochasticSolver()
+        created.append(solver)
+        return solver
+    monkeypatch.setattr(registry, "resolve_preview_solver", build)
+    reference_pipeline, actual_pipeline = _Pipeline(), _Pipeline()
+    before = torch.random.get_rng_state()
+    reference, reference_stats = _run(reference_pipeline)
+    actual, stats = _run(actual_pipeline, rhymeflow_keyframe_density=1.)
+    assert torch.equal(actual, reference) and stats == reference_stats
+    assert created[0].index == created[1].index == 3
+    assert torch.equal(created[0].rng, created[1].rng)
+    assert torch.equal(before, torch.random.get_rng_state())
+
+
+def test_stock_provider_rejects_partial_mode_before_denoising():
+    pipeline = _Pipeline()
+    with pytest.raises(ValueError, match="full-context selected-frame"):
+        _run(pipeline, rhymeflow_keyframe_density=.4)
+    assert not pipeline.calls
+
+
+def test_supported_provider_is_called_with_full_context_and_cfg_inputs():
+    class Provider(_Pipeline):
+        supports_rhymeflow_subset = True
+        def build_rhymeflow_evaluator(self, *, context, unconditional_context, guidance_scale):
+            assert context.shape == unconditional_context.shape
+            assert guidance_scale == 1.
+            def evaluate(full, sigma, frames):
+                self.calls.append((tuple(full.shape), frames))
+                return torch.zeros_like(full[:, :, list(frames)])
+            return evaluate
+    pipeline = Provider()
+    result, _ = _run(pipeline, rhymeflow_keyframe_density=.4)
+    assert result.shape == (1, 5, 1, 1)
+    assert all(shape == (1, 1, 5, 1, 1) for shape, _ in pipeline.calls)
+    assert any(frames == (0, 4) for _, frames in pipeline.calls)

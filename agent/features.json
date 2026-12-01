@@ -5610,6 +5610,39 @@
       "promotion_evidence": ""
     },
     {
+      "name": "rhymeflow_async_euler",
+      "kind": "inference",
+      "owner": "mirai/core/inference/rhymeflow_scheduler.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "run_rhymeflow_euler"
+      ],
+      "config_keys": [
+        "inference.rhymeflow_keyframe_density"
+      ],
+      "disabled_config": {
+        "inference.rhymeflow_keyframe_density": 1.0
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/rhymeflow_scheduler.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "mirai/core/inference/rhymeflow_scheduler.py",
+      "readme_claim": "RhymeFlow Euler reference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2606.06309",
+      "promotion_evidence": ""
+    },
+    {
       "name": "role_specific_grouped_gemm",
       "kind": "compressed_weight",
       "owner": "mirai/core/moe/runtime/gemm.py",
@@ -6197,6 +6230,39 @@
       "readme_claim": "Routing quantization agreement reports",
       "readme_claims": [],
       "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "sage_cfg_alignment",
+      "kind": "training_policy",
+      "owner": "mirai/core/training/policies/sage_cfg_alignment.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "documentation"
+      ],
+      "symbols": [
+        "SageCfgAlignmentPolicy",
+        "sage_alignment_loss"
+      ],
+      "config_keys": [
+        "training.policy_options"
+      ],
+      "disabled_config": {
+        "training.policy_options": {}
+      },
+      "contract_paths": [
+        "mirai/core/training/policies/contracts/sage_cfg_alignment.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "mirai/core/training/policies/sage_cfg_alignment.py",
+      "readme_claim": "SAGE CFG alignment",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.34525",
       "promotion_evidence": ""
     },
     {

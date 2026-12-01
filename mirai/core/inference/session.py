@@ -735,6 +735,11 @@ class InferenceSession:
             getattr(self.cfg.inference, "uncond_reuse_stride", 1),
         )
         schedule_kwargs = {"cfg_schedule": cfg_schedule} if cfg_schedule.enabled else {}
+        rhymeflow_density = float(getattr(self.cfg.inference, "rhymeflow_keyframe_density", 1.0))
+        if rhymeflow_density != 1.0:
+            if not self.use_native:
+                raise ValueError("RhymeFlow requires a native selected-frame evaluator.")
+            schedule_kwargs["rhymeflow_keyframe_density"] = rhymeflow_density
         decode_latent_path = str(decode_latent or "").strip()
         diffusion_cache = None
         cache_threshold = getattr(self.cfg.inference, "diffusion_cache_threshold", 0.0)

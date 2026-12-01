@@ -214,6 +214,7 @@ def run_native_denoise_loop(
     forward_fn: Any = None,
     conditioning: Any | None = None,
     encoded_context: tuple[torch.Tensor, torch.Tensor] | None = None,
+    rhymeflow_keyframe_density: float = 1.0,
 ) -> tuple[torch.Tensor, list[dict[str, float]]]:
     """Real denoise loop using native T5 encoding and flow matching solver.
 
@@ -272,6 +273,25 @@ def run_native_denoise_loop(
     )
     request.validate()
 
+    rhymeflow_enabled = float(rhymeflow_keyframe_density) != 1.0
+    if rhymeflow_enabled:
+        if (not 0 < float(rhymeflow_keyframe_density) < 1
+                or request.task != TEXT_TO_VIDEO or cfg_mode_key != "sequential"
+                or solver_name != "euler" or forward_fn is not None
+                or diffusion_cache is not None or sparse_cache_coupling is not None
+                or temporal_expert_run is not None or block_sparse_run is not None
+                or esea_schedule is not None or esea_calibration is not None
+                or allot_plan is not None or allot_probe is not None
+                or cfg_schedule is not None and cfg_schedule.enabled
+                or getattr(pipeline, "_expert_feature_cache", None) is not None
+                or getattr(pipeline, "owns_native_conditioned_sampling", False)
+                or callable(getattr(pipeline, "sample_native_preview", None))
+                or getattr(pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
+                or getattr(pipeline, "high_noise_model", None) is not None):
+            raise ValueError("Partial RhymeFlow requires independent Euler text-to-video sampling with unscheduled sequential CFG and caches off.")
+        if not getattr(pipeline, "supports_rhymeflow_subset", False):
+            raise ValueError("The model provider does not implement full-context selected-frame evaluation for RhymeFlow.")
+
     if allot_measurement is not None and allot_plan is None and allot_probe is None:
         raise ValueError("ALLOT timing requires a bound plan or calibration probe.")
 
@@ -328,6 +348,10 @@ def run_native_denoise_loop(
             "prepare_inference_conditioning() must return "
             "PreparedInferenceConditioning."
         )
+    if rhymeflow_enabled and (prepared.prompt_media is not None
+            or prepared.condition_latent is not None or prepared.source_latent is not None
+            or prepared.forward_media):
+        raise ValueError("Partial RhymeFlow does not support provider-supplied media conditioning.")
 
     # Encode prompts via the native text encoder. Different families may return
     # different tensor/list shapes, so normalise to a single (1, S, D) tensor.
@@ -376,7 +400,7 @@ def run_native_denoise_loop(
     conditioned_sampler = getattr(pipeline, "sample_native_conditioned_media", None)
     if block_sparse_run is not None and callable(conditioned_sampler) and getattr(pipeline, "owns_native_conditioned_sampling", False):
         raise ValueError("Block-sparse reference requires the native denoising step/branch boundary.")
-    if callable(conditioned_sampler):
+    if callable(conditioned_sampler) and not rhymeflow_enabled:
         if getattr(pipeline, "owns_native_conditioned_sampling", False) and diffusion_cache is not None and not cache_kwargs:
             raise ValueError("This native conditioned sampler does not support diffusion caching.")
         if getattr(pipeline, "owns_native_conditioned_sampling", False) and cfg_schedule is not None and cfg_schedule.enabled and not schedule_kwargs:
@@ -509,6 +533,30 @@ def run_native_denoise_loop(
     else:
         latents = [noise]
     prepared.pin_condition(latents[0])
+
+    if rhymeflow_enabled:
+        from mirai.core.inference.rhymeflow_scheduler import (
+            RhymeFlowSchedule, run_rhymeflow_euler, uniform_keyframes,
+        )
+        from mirai.core.inference.solvers.flow import EulerFlowSolver
+        if type(solver) is not EulerFlowSolver:
+            raise ValueError("Partial RhymeFlow requires the built-in Euler solver.")
+        evaluator = pipeline.build_rhymeflow_evaluator(
+            context=context, unconditional_context=context_null, guidance_scale=scale,
+        )
+        if not callable(evaluator):
+            raise ValueError("The model provider did not supply a RhymeFlow evaluator.")
+        sigmas = tuple(float(value) for value in solver.timesteps.detach().cpu().tolist()) + (0.0,)
+        keys = uniform_keyframes(int(latents[0].shape[1]), float(rhymeflow_keyframe_density))
+        autocast = (torch.amp.autocast("cuda", dtype=model_dtype)
+                    if device.type == "cuda" and model_dtype in {torch.float16, torch.bfloat16}
+                    else contextlib.nullcontext())
+        with autocast:
+            result = run_rhymeflow_euler(
+                sample=latents[0].unsqueeze(0), sigmas=sigmas, evaluator=evaluator,
+                schedule=RhymeFlowSchedule(keyframes=keys, warmup_steps=min(2, len(sigmas) - 1)),
+            )
+        return result.squeeze(0), []
 
     # Accumulate scalar statistics on device and transfer them together after
     # denoising to avoid synchronizing the device inside every step.
