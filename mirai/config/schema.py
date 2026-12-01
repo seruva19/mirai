@@ -3455,6 +3455,11 @@ class TrainingConfig:
         _fwq_strategy = str(
             memory_table.get("frozen_weight_quantization_strategy", "disabled")
         ).strip().lower()
+        if str(memory_table.get("expert_device_cache_policy", "lru")).strip().lower() == "oled_temporal":
+            raise ConfigError(
+                "memory.expert_device_cache_policy='oled_temporal' requires a native "
+                "temporal route-history and prefetch integration, which is not available."
+            )
         memory_cfg = MemoryConfig(
             hardware_policy=str(memory_table.get("hardware_policy", "disabled")),
             activation_checkpointing_policy=str(memory_table.get("activation_checkpointing_policy", "none")).strip().lower(),

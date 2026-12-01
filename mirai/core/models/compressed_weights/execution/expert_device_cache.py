@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable
 
 
 ExpertDeviceCacheKey = tuple[str, int, str]
@@ -29,10 +29,10 @@ class ExpertDeviceCache:
         if capacity < 0:
             raise ValueError("Expert device cache capacity must be >= 0 bytes.")
         policy = str(admission_policy).strip().lower()
-        if policy not in {"lru", "routing_frequency"}:
+        if policy not in {"lru", "routing_frequency", "oled_temporal"}:
             raise ValueError(
                 "Expert device cache admission policy must be lru or "
-                "routing_frequency."
+                "routing_frequency or oled_temporal."
             )
         frequency_capacity = int(frequency_capacity)
         if frequency_capacity <= 0:
@@ -44,6 +44,9 @@ class ExpertDeviceCache:
             ExpertDeviceCacheKey, tuple[ExpertDeviceCacheValue, int]
         ] = OrderedDict()
         self._frequencies: OrderedDict[ExpertDeviceCacheKey, int] = OrderedDict()
+        self._temporal_demand: dict[ExpertDeviceCacheKey, int] = {}
+        self._pending: dict[ExpertDeviceCacheKey, tuple[Any, ExpertDeviceCacheValue]] = {}
+        self._async_entries: set[ExpertDeviceCacheKey] = set()
         self._resident_bytes = 0
         self._peak_bytes = 0
         self._hits = 0
@@ -85,8 +88,102 @@ class ExpertDeviceCache:
             self._misses += 1
             return None
         self._entries[key] = entry
+        pending = self._pending.get(key)
+        if key in self._async_entries:
+            import torch
+
+            stream = torch.cuda.current_stream(device=entry[0][0].device)
+            if pending is not None:
+                stream.wait_event(pending[0])
+            for tensor in entry[0]:
+                tensor.record_stream(stream)
         self._hits += 1
         return entry[0]
+
+    def contains(self, key: ExpertDeviceCacheKey) -> bool:
+        """Include transfers still in flight without waiting or updating recency."""
+        return key in self._entries
+
+    def set_temporal_demand(self, scores: dict[ExpertDeviceCacheKey, int]) -> None:
+        """Replace predicted next-visit load; the caller owns route lineage."""
+        if self._admission_policy != "oled_temporal":
+            raise RuntimeError("Temporal demand requires oled_temporal admission.")
+        if len(scores) > self._frequency_capacity or any(type(v) is not int or v < 0 for v in scores.values()):
+            raise ValueError("Temporal demand must be non-negative and metadata-bounded.")
+        self._temporal_demand = {key: int(value) for key, value in scores.items()}
+
+    def _reap_pending(self) -> None:
+        for key, (event, _source) in tuple(self._pending.items()):
+            if event.query():
+                del self._pending[key]
+
+    def _temporal_room(self, key: ExpertDeviceCacheKey, size: int) -> bool:
+        """Reserve capacity without evicting an unfinished H2D transfer."""
+        self._reap_pending()
+        prior_size = self._entries[key][1] if key in self._entries else 0
+        needed = self._resident_bytes - prior_size + size - self._capacity_bytes
+        if needed <= 0:
+            return True
+        candidate = self._temporal_demand.get(key, 0)
+        victims = sorted(
+            (resident for resident in self._entries if resident != key and resident not in self._pending),
+            key=lambda resident: self._temporal_demand.get(resident, 0),
+        )
+        selected: list[ExpertDeviceCacheKey] = []
+        for victim in victims:
+            if self._temporal_demand.get(victim, 0) >= candidate:
+                break
+            selected.append(victim)
+            needed -= self._entries[victim][1]
+            if needed <= 0:
+                break
+        if needed > 0:
+            self._admission_rejections += 1
+            return False
+        for victim in selected:
+            _value, old_size = self._entries.pop(victim)
+            self._resident_bytes -= old_size
+            self._async_entries.discard(victim)
+            self._evictions += 1
+        return True
+
+    def prefetch(
+        self,
+        key: ExpertDeviceCacheKey,
+        source: Callable[[], ExpertDeviceCacheValue],
+        *,
+        device: Any,
+        stream: Any,
+    ) -> bool:
+        """Queue one pinned-host pair on a CUDA stream, deduplicating in-flight work."""
+        if self._admission_policy != "oled_temporal":
+            raise RuntimeError("Temporal prefetch requires oled_temporal admission.")
+        if not self.enabled or self.contains(key):
+            return False
+        import torch
+
+        target = torch.device(device)
+        if target.type != "cuda" or torch.device(stream.device) != target or torch.device(key[2]) != target:
+            raise ValueError("Temporal prefetch requires a stream on the target CUDA device.")
+        host = source()
+        if len(host) != 2 or any(t.device.type != "cpu" or not t.is_pinned() for t in host):
+            raise ValueError("Temporal prefetch requires pinned CPU tensor pairs.")
+        size = sum(_tensor_bytes(tensor) for tensor in host)
+        if size > self._capacity_bytes:
+            self._oversize_rejections += 1
+            return False
+        if not self._temporal_room(key, size):
+            return False
+        with torch.cuda.stream(stream):
+            value = tuple(tensor.detach().to(device=target, non_blocking=True) for tensor in host)
+            event = torch.cuda.Event()
+            event.record(stream)
+        self._entries[key] = (value, size)
+        self._pending[key] = (event, host)
+        self._async_entries.add(key)
+        self._resident_bytes += size
+        self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
+        return True
 
     def put(
         self,
@@ -102,6 +199,18 @@ class ExpertDeviceCache:
         if size > self._capacity_bytes:
             self._oversize_rejections += 1
             return False
+        if self._admission_policy == "oled_temporal":
+            self._reap_pending()
+            if key in self._pending or not self._temporal_room(key, size):
+                return False
+            prior = self._entries.pop(key, None)
+            if prior is not None:
+                self._resident_bytes -= prior[1]
+            self._async_entries.discard(key)
+            self._entries[key] = (immutable_value, size)
+            self._resident_bytes += size
+            self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
+            return True
         prior = self._entries.pop(key, None)
         if prior is not None:
             self._resident_bytes -= prior[1]
@@ -136,8 +245,13 @@ class ExpertDeviceCache:
         return True
 
     def clear(self) -> None:
+        for event, _source in self._pending.values():
+            event.synchronize()
         self._entries.clear()
         self._frequencies.clear()
+        self._pending.clear()
+        self._async_entries.clear()
+        self._temporal_demand.clear()
         self._resident_bytes = 0
 
     def record_transfer_request(
@@ -177,7 +291,7 @@ class ExpertDeviceCache:
         self._transfer_fallback_requests += int(bool(fallback))
 
     def snapshot(self) -> dict[str, object]:
-        return {
+        result = {
             "enabled": self.enabled,
             "admission_policy": self._admission_policy,
             "capacity_bytes": self._capacity_bytes,
@@ -201,6 +315,9 @@ class ExpertDeviceCache:
             "transfer_coalesced_requests": self._coalesced_requests,
             "transfer_fallback_requests": self._transfer_fallback_requests,
         }
+        if self._admission_policy == "oled_temporal":
+            result["temporal_pending_transfers"] = len(self._pending)
+        return result
 
 
 __all__ = ["ExpertDeviceCache", "ExpertDeviceCacheKey", "ExpertDeviceCacheValue"]

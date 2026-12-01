@@ -52,9 +52,15 @@ path and allocates no cache state.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+import math
+from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 
 import torch
+import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from mirai.core.moe.runtime.temporal_expert_cache import TemporalExpertLineage
+    from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
 
 EXPERT_FEATURE_CACHE_MODES = ("off", "branch")
 
@@ -499,8 +505,167 @@ class CachedExpertExecution:
         )
 
 
+class MaskedExpertExecutor(Protocol):
+    """Return fixed-shape outputs while skipping every row whose miss mask is false."""
+
+    supports_device_masked_skip: bool
+
+    def compute_misses(self, inputs: torch.Tensor, expert_ids: torch.Tensor,
+                       miss_mask: torch.Tensor) -> torch.Tensor: ...
+
+
+class ReferenceMaskedExpertExecutor:
+    """CPU reference implementation of the selective execution contract."""
+
+    supports_device_masked_skip = False
+
+    def __init__(self, expert: Callable[[int, torch.Tensor], torch.Tensor], output_width: int) -> None:
+        if output_width < 1:
+            raise ValueError("Expert output width must be positive.")
+        self.expert = expert
+        self.output_width = int(output_width)
+
+    def compute_misses(self, inputs: torch.Tensor, expert_ids: torch.Tensor,
+                       miss_mask: torch.Tensor) -> torch.Tensor:
+        if inputs.device.type != "cpu":
+            raise RuntimeError("The reference masked expert executor is CPU-only.")
+        groups: dict[int, list[int]] = {}
+        for row, (expert, miss) in enumerate(zip(expert_ids.tolist(), miss_mask.tolist())):
+            if miss:
+                groups.setdefault(int(expert), []).append(row)
+        result = inputs.new_zeros((inputs.shape[0], self.output_width))
+        for expert, rows in groups.items():
+            indices = torch.tensor(rows, dtype=torch.long, device=inputs.device)
+            values = self.expert(expert, inputs.index_select(0, indices))
+            if values.shape != (len(rows), self.output_width):
+                raise ValueError("Masked expert output has the wrong shape.")
+            result.index_copy_(0, indices, values)
+        return result
+
+
+@dataclass
+class _FeatureEntry:
+    inputs: torch.Tensor
+    expert_ids: torch.Tensor
+    outputs: torch.Tensor
+    ages: torch.Tensor
+    step: int
+    stream: object | None
+
+    @property
+    def nbytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in (self.inputs, self.expert_ids, self.outputs, self.ages))
+
+
+class TemporalExpertFeatureCache:
+    """Cosine-based per-slot reuse with bounded state and fixed-shape device masks."""
+
+    def __init__(self, *, threshold: float, max_reuse_span: int, max_entries: int,
+                 max_bytes: int, planner: DeviceResidencyPlanner) -> None:
+        if not math.isfinite(threshold) or not 0 <= threshold <= 1:
+            raise ValueError("Temporal cosine threshold must be between 0 and 1.")
+        if (type(max_reuse_span) is not int or type(max_entries) is not int or type(max_bytes) is not int
+                or not 0 <= max_reuse_span <= (1 << 31) - 1 or max_entries < 1 or max_bytes < 1):
+            raise ValueError("Temporal feature cache bounds are invalid.")
+        self.threshold = float(threshold)
+        self.max_reuse_span = int(max_reuse_span)
+        self.max_entries = int(max_entries)
+        self.max_bytes = int(max_bytes)
+        self.planner = planner
+        self._owner = f"temporal_expert_features:{id(self)}"
+        self._clip = ""
+        self._entries: dict[TemporalExpertLineage, _FeatureEntry] = {}
+
+    def reset(self, clip: str) -> None:
+        if not str(clip).strip():
+            raise ValueError("A non-empty clip identity is required.")
+        self._entries.clear()
+        self.planner.release(self._owner)
+        self._clip = str(clip)
+
+    def execute(self, lineage: TemporalExpertLineage, *, step: int, inputs: torch.Tensor,
+                expert_ids: torch.Tensor, executor: MaskedExpertExecutor) -> torch.Tensor:
+        if torch.is_grad_enabled():
+            raise RuntimeError("Temporal expert feature caching is inference-only.")
+        if lineage.clip != self._clip or str(inputs.device) != lineage.device:
+            raise ValueError("Temporal feature cache lineage does not match the clip or device.")
+        if type(step) is not int or step < 0:
+            raise ValueError("Temporal step must be a non-negative integer.")
+        if (inputs.ndim != 2 or inputs.shape[1] == 0 or not inputs.is_floating_point()
+                or expert_ids.ndim != 1 or inputs.shape[0] != expert_ids.shape[0]):
+            raise ValueError("Temporal cache requires one expert id per input row.")
+        if expert_ids.device != inputs.device or expert_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Expert ids must be integer tensors on the input device.")
+        if inputs.device.type == "cuda" and not executor.supports_device_masked_skip:
+            raise RuntimeError("CUDA temporal reuse requires a native device-masked skipping backend.")
+        if inputs.device.type not in {"cpu", "cuda"}:
+            raise RuntimeError("Temporal feature cache supports only CPU and CUDA.")
+        entry = self._entries.get(lineage)
+        if entry is None and len(self._entries) >= self.max_entries:
+            raise MemoryError("Temporal feature cache exceeds its entry bound.")
+        stream = torch.cuda.current_stream(inputs.device) if inputs.device.type == "cuda" else None
+        if entry is not None and entry.stream != stream:
+            raise RuntimeError("Temporal feature cache requires one compute stream per lineage.")
+        if entry is not None and step <= entry.step:
+            raise ValueError("Temporal feature visits must advance strictly by step.")
+        compatible = (entry is not None and entry.step == step - 1 and
+                      entry.inputs.shape == inputs.shape and entry.inputs.dtype == inputs.dtype and
+                      entry.expert_ids.shape == expert_ids.shape and entry.expert_ids.dtype == expert_ids.dtype)
+        previous_total = sum(value.nbytes for value in self._entries.values())
+        retained = previous_total - (entry.nbytes if entry is not None else 0)
+        minimum = (inputs.numel() * inputs.element_size() + expert_ids.numel() * expert_ids.element_size()
+                   + expert_ids.numel() * 4)
+        if compatible:
+            assert entry is not None
+            minimum += entry.outputs.numel() * entry.outputs.element_size()
+        if retained + minimum > self.max_bytes:
+            raise MemoryError("Temporal feature cache exceeds its byte bound.")
+        if self.planner.enabled:
+            reservations = self.planner.snapshot()
+            other = int(reservations["reserved_bytes"]) - int(reservations["reservations"].get(self._owner, 0))
+            if other + retained + minimum > self.planner.capacity_bytes:
+                raise MemoryError("Temporal feature cache exceeds the shared device residency ceiling.")
+        if not compatible:
+            misses = torch.ones_like(expert_ids, dtype=torch.bool)
+        else:
+            assert entry is not None
+            cosine = F.cosine_similarity(inputs.float(), entry.inputs.float(), dim=-1, eps=1e-12)
+            hits = ((expert_ids == entry.expert_ids) & torch.isfinite(cosine) &
+                    (cosine >= self.threshold) & (entry.ages < self.max_reuse_span))
+            misses = ~hits
+        computed = executor.compute_misses(inputs, expert_ids, misses)
+        if computed.ndim != 2 or computed.shape[0] != inputs.shape[0] or computed.device != inputs.device:
+            raise ValueError("Masked expert backend returned an invalid output buffer.")
+        if compatible:
+            assert entry is not None
+            if computed.shape != entry.outputs.shape or computed.dtype != entry.outputs.dtype:
+                raise ValueError("Masked expert output signature changed within a lineage.")
+            outputs = torch.where(misses[:, None], computed, entry.outputs)
+            anchors = torch.where(misses[:, None], inputs, entry.inputs)
+            ages = torch.where(misses, torch.zeros_like(entry.ages), entry.ages + 1)
+        else:
+            outputs, anchors = computed, inputs
+            ages = torch.zeros_like(expert_ids, dtype=torch.int32)
+        size = sum(t.numel() * t.element_size() for t in (anchors, expert_ids, outputs, ages))
+        total = previous_total - (entry.nbytes if entry is not None else 0) + size
+        if total > self.max_bytes:
+            raise MemoryError("Temporal feature cache exceeds its byte bound.")
+        self.planner.replace(self._owner, total)
+        try:
+            new = _FeatureEntry(anchors.detach().clone(), expert_ids.detach().clone(),
+                                outputs.detach().clone(), ages.detach().clone(), step, stream)
+        except Exception:
+            self.planner.replace(self._owner, previous_total)
+            raise
+        self._entries[lineage] = new
+        return outputs
+
+
 __all__ = [
     "EXPERT_FEATURE_CACHE_MODES",
+    "MaskedExpertExecutor",
+    "ReferenceMaskedExpertExecutor",
+    "TemporalExpertFeatureCache",
     "CachedExpertExecution",
     "ExpertBranchExecutor",
     "ExpertBranchPlan",

@@ -3740,6 +3740,17 @@ frequency exceeds the least-frequent resident. Frequency metadata is capped at
 4096 identities and is cleared with the cache. Inert when
 `expert_device_cache_gib=0`
 ([`expert_device_cache.py`](mirai/core/models/compressed_weights/execution/expert_device_cache.py)).
+The reserved `oled_temporal` value is rejected: native inference has no integrated
+temporal route-history and prefetch provider. The bounded reference interfaces
+are available for backend development; CUDA output reuse additionally requires a
+native fixed-shape masked executor that skips hit rows. CPU miss offload is not
+provided by this interface. The reference cache bounds its entry count and
+retained bytes and accepts a cosine threshold in `[0,1]` and a non-negative
+reuse span. Route history and per-step prefetch count have explicit limits;
+asynchronous H2D transfers require pinned CPU sources and share the existing
+expert-cache reservation. Compare paired runs at the same seed and geometry,
+including a 40%-capacity expert cache, and record output quality, hit rate,
+latency, peak VRAM and host RAM when a provider supports the integration.
 
 ### `expert_transfer_profile_path`
 

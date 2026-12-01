@@ -429,6 +429,10 @@ configuration and compatibility rules are documented in
   INT8 experts while preserving explicit host/device ownership. Its optional
   bounded routing-frequency admission policy protects repeatedly used experts
   from one-off misses while allowing recurrent candidates to enter.
+- **Temporal expert cache reference contracts** — Bounded, clip-scoped route
+  history, selective CPU reference execution, and pinned asynchronous transfer
+  primitives for native backend development. Temporal inference integration
+  and a CUDA masked expert executor are not available.
 - **Cache-aware expert miss coalescing** — Batched gather resolves device-cache
   hits without transfer, deduplicates repeated routed misses, and moves the
   supported unique miss set as one exact batch with a per-expert fallback. Its
