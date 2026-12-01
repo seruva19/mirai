@@ -382,6 +382,10 @@ configuration and compatibility rules are documented in
 - **Microscaling formats** — MXFP4 and NVFP4 reference formats expose
   block-scaled quantization experiments behind explicit configuration.
   [(paper)](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
+- **FlashInfer MXFP4 expert inference** — An experimental, default-off SM120/SM121
+  backend converts resident MXFP4 weights to FlashInfer's routed layout. Training
+  and gradient-bearing calls use the differentiable reference.
+  [(documentation)](https://docs.flashinfer.ai/api/fused_moe.html)
 - **Optional NVFP4 4over6 block scaling** — Select per-block MSE or MAE
   scaling for NVFP4 packing and native FP4 activation quantization.
 - **MXFP8-E4M3 round-up microscaling** — Frozen linears and routed-expert

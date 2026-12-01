@@ -170,6 +170,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         for key in resolved_spec.tensor_names:
             self.load_dense_weight(key, getattr(base, key))
 
+    def _apply(self, fn, recurse: bool = True):
+        # A cached device workspace must not keep an old device resident after .to().
+        self.__dict__.pop("_flashinfer_mxfp4_runtime", None)
+        return super()._apply(fn, recurse=recurse)
+
     @classmethod
     def from_empty(
         cls,
@@ -1979,6 +1984,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         tokens: torch.Tensor,
         top_scores: torch.Tensor,
         top_indices: torch.Tensor,
+        *,
+        _force_reference: bool = False,
     ) -> torch.Tensor:
         if not self.prefers_for_loop():
             raise RuntimeError(
@@ -2002,6 +2009,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
 
         if get_active_moe_optimization_policy().moe_expert_autograd == "relay_per_expert":
+            if _force_reference:
+                raise RuntimeError("FlashInfer training reference does not support relay autograd.")
             return self._run_relay_routed(tokens, top_scores, top_indices)
         top_scores, top_indices = self._coalesce_logical_routes(top_scores, top_indices)
         self._record_all_expert_output_prototypes(tokens)
@@ -2046,8 +2055,13 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             chunk_size = 1
         if self._flexmoe_taylor_observer is not None:
             chunk_size = 1
-        forward_backend = resolve_moe_gemm_backend("forward", device=tokens.device)
-        native_quantized = forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16"}
+        if _force_reference:
+            chunk_size = 1
+        forward_backend = (
+            "auto" if _force_reference
+            else resolve_moe_gemm_backend("forward", device=tokens.device)
+        )
+        native_quantized = not _force_reference and forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16"}
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
         if get_active_moe_optimization_policy().moe_dispatch_counting_sort and (
             chunk_size <= 1 or self._whitening_calibration_observer is not None
@@ -2198,6 +2212,55 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             trainable=adapters.parameters,
             frozen_state=packed + adapters.frozen_parameters + adapters.buffers, accumulate_float32=True,
         )
+
+    def run_direct_routed_flashinfer(
+        self,
+        tokens: torch.Tensor,
+        top_scores: torch.Tensor,
+        top_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Use the differentiable reference for training and B12x for inference."""
+        if top_indices.ndim != 2 or top_scores.shape != top_indices.shape:
+            raise ValueError("FlashInfer routes require matching [tokens, top_k] tensors.")
+        if tokens.ndim != 2 or int(top_indices.shape[0]) != int(tokens.shape[0]):
+            raise ValueError("FlashInfer route indices do not match token activations.")
+        if top_indices.device != tokens.device or top_scores.device != tokens.device:
+            raise ValueError("FlashInfer routes and activations must be on the same device.")
+        if top_indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError("FlashInfer route IDs must be integer tensors.")
+        if self._quant_format != "mxfp4":
+            raise RuntimeError("FlashInfer currently supports only Mirai MXFP4 expert storage.")
+        if self.expert_mlp_spec.activation != "silu" or not self.expert_mlp_spec.uses_gated_product:
+            raise RuntimeError("FlashInfer requires SiLU gated experts; SwiGLU7 is unsupported.")
+        if self.has_logical_expert_aliases():
+            raise RuntimeError("FlashInfer does not support logical expert aliases.")
+        needs_grad = torch.is_grad_enabled() and (
+            tokens.requires_grad or top_scores.requires_grad
+            or any(parameter.requires_grad for parameter in self.parameters())
+        )
+        if self.training or needs_grad:
+            if bool(((top_indices < -1) | (top_indices >= self.num_experts)).any().item()):
+                raise ValueError("FlashInfer expert IDs must be -1 or a valid expert index.")
+            if not bool((top_indices >= 0).any().item()):
+                result = torch.where(torch.zeros_like(tokens, dtype=torch.bool), tokens, 0)
+                if torch.is_grad_enabled():
+                    result = result + torch.where(
+                        torch.zeros_like(top_scores, dtype=torch.bool), top_scores, 0
+                    ).sum().to(dtype=result.dtype)
+                    for parameter in self.parameters():
+                        if parameter.requires_grad and parameter.numel():
+                            value = parameter.reshape(-1)[0]
+                            zero = torch.where(
+                                torch.zeros((), dtype=torch.bool, device=value.device), value, 0
+                            )
+                            result = result + zero.to(device=result.device, dtype=result.dtype)
+                return result
+            return self.run_direct_routed(
+                tokens, top_scores, top_indices, _force_reference=True
+            )
+        from .flashinfer_moe import execute_mxfp4_experts
+
+        return execute_mxfp4_experts(self, tokens, top_scores, top_indices)
 
     def run_direct_routed_rotated_int8(
         self,

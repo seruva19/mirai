@@ -4004,7 +4004,7 @@ Optional EAQuant calibration artifact consumed while frozen router INT8 storage 
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `torch`, `rotated_int8`, `w4a8_int8`, `compiled_packed`, `megablocks`, `grouped` ([`kernels.py`](mirai/core/moe/runtime/kernels.py))
+- **Allowed / range:** `auto`, `torch`, `rotated_int8`, `w4a8_int8`, `compiled_packed`, `megablocks`, `grouped`, `flashinfer` ([`kernels.py`](mirai/core/moe/runtime/kernels.py))
 
 MoE execution backend. `rotated_int8` requires INT8 frozen weights with chunked access and moves the stored-weight rotation onto activations before batched multiplication. `compiled_packed` uses shape-specialized TorchInductor decode kernels for GGUF IQ4/IQ3 or microscaling storage (`mxfp8_e4m3`, MXFP4, NVFP4) before grouped GEMM and fails if compilation is unavailable. `megablocks` requires `megablocks.ops` and `grouped_gemm`. `grouped` selects a model-family-owned grouped-GEMM expert seam and has no generic implementation; MAGI-2 Preview implements it for training with frozen experts ([`grouped_moe.py`](mirai/core/models/magi2_preview/grouped_moe.py)) and other families reject it. With MAGI-2 NF4 experts, `auto` resolves to that seam and `torch` is rejected, because the vendored per-expert reference loop reads the dense expert tensors packed storage replaces.
 
@@ -4016,6 +4016,20 @@ Backward uses high-precision decoded weights with a straight-through
 activation-quantization gradient. A8 forward arithmetic is approximate
 relative to the weight-only reference. Explicit backend selection never
 falls back when the integer kernel is unavailable.
+
+`flashinfer` is experimental and requires FlashInfer 0.7.6, its CuTe DSL
+dependencies and CUDA 13 toolkit, an SM120 or SM121 device, resident MXFP4
+frozen experts, `active_dequant` or `chunked_dequant` access, BF16 input,
+and SiLU gated MLPs with hidden width divisible by 128 and intermediate width
+divisible by 32. Inference reorders existing weight codes and converts their
+scales to FlashInfer's layout without requantizing the weights; FlashInfer also
+quantizes activations, so its result is approximate relative to the weight-only
+reference. Fused inference rejects expert LoRA, SwiGLU7, streamed weights,
+expert remapping and active observers. Training and any gradient-bearing call
+use the differentiable per-expert reference; relay autograd is unsupported.
+Each layer owns a device- and stream-bound workspace, and returns an independent
+output. CUDA graph capture is currently unsupported. The default `auto` path
+does not import or select FlashInfer.
 
 ### `cuda_memory_fraction`
 

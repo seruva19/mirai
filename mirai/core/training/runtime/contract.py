@@ -931,6 +931,16 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                 "memory.moe_kernel_backend='compiled_packed' requires "
                 "active_dequant or chunked_dequant expert access.",
             )
+        if resolved_moe_kernel == "flashinfer":
+            _check(
+                frozen_quantization == "mxfp4",
+                "memory.moe_kernel_backend='flashinfer' requires MXFP4 frozen experts.",
+            )
+            _check(
+                expert_access in {"active_dequant", "chunked_dequant"},
+                "memory.moe_kernel_backend='flashinfer' requires active_dequant "
+                "or chunked_dequant expert access.",
+            )
         if resolved_moe_kernel == "megablocks" and not megablocks_runtime_available():
             errors.append(
                 "memory.moe_kernel_backend='megablocks' requires importable "
