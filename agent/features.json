@@ -6396,10 +6396,18 @@
         "TemporalWeightPrefetcher"
       ],
       "config_keys": [
-        "memory.expert_device_cache_policy"
+        "memory.expert_device_cache_policy",
+        "inference.temporal_expert_feature_cache",
+        "inference.temporal_expert_feature_cache_cosine_threshold",
+        "inference.temporal_expert_feature_cache_max_reuse_span",
+        "inference.temporal_expert_feature_cache_capacity_gib"
       ],
       "disabled_config": {
-        "memory.expert_device_cache_policy": "lru"
+        "memory.expert_device_cache_policy": "lru",
+        "inference.temporal_expert_feature_cache": false,
+        "inference.temporal_expert_feature_cache_cosine_threshold": 0.99,
+        "inference.temporal_expert_feature_cache_max_reuse_span": 2,
+        "inference.temporal_expert_feature_cache_capacity_gib": 0.0
       },
       "contract_paths": [
         "mirai/core/moe/contracts/temporal_expert_cache.py"
@@ -6408,7 +6416,7 @@
       "stateful": false,
       "optimized": true,
       "reference_path": "mirai/core/moe/runtime/expert_feature_cache.py",
-      "readme_claim": "Temporal expert cache reference contracts",
+      "readme_claim": "Temporal expert caching",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2611.36634; https://arxiv.org/abs/2609.33385",
       "promotion_evidence": ""

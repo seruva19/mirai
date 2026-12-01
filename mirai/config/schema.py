@@ -369,6 +369,10 @@ class InferenceConfig:
     expert_feature_cache_drift_threshold: float = 0.05
     expert_feature_cache_max_reuse_span: int = 2
     expert_feature_cache_slots: int = 2
+    temporal_expert_feature_cache: bool = False
+    temporal_expert_feature_cache_cosine_threshold: float = 0.99
+    temporal_expert_feature_cache_max_reuse_span: int = 2
+    temporal_expert_feature_cache_capacity_gib: float = 0.0
     # Bound routed-expert activation workspace without changing routing.
     moe_token_chunk_size: int = 0
     # Inference-entrypoint frozen-weight block residency. 0 keeps the denoiser
@@ -811,6 +815,10 @@ class TrainingConfig:
                 "expert_feature_cache_drift_threshold",
                 "expert_feature_cache_max_reuse_span",
                 "expert_feature_cache_slots",
+                "temporal_expert_feature_cache",
+                "temporal_expert_feature_cache_cosine_threshold",
+                "temporal_expert_feature_cache_max_reuse_span",
+                "temporal_expert_feature_cache_capacity_gib",
                 "moe_token_chunk_size",
                 "blocks_to_swap",
                 "block_swap_mode",
@@ -866,6 +874,61 @@ class TrainingConfig:
         )
         if inference_moe_token_chunk_size < 0:
             raise ConfigError("inference.moe_token_chunk_size must be >= 0.")
+        temporal_feature_cache = inference_table.get("temporal_expert_feature_cache", False)
+        if not isinstance(temporal_feature_cache, bool):
+            raise ConfigError("inference.temporal_expert_feature_cache must be a boolean.")
+        temporal_threshold_raw = inference_table.get(
+            "temporal_expert_feature_cache_cosine_threshold", 0.99
+        )
+        temporal_capacity_raw = inference_table.get(
+            "temporal_expert_feature_cache_capacity_gib", 0.0
+        )
+        if type(temporal_threshold_raw) not in {int, float}:
+            raise ConfigError(
+                "inference.temporal_expert_feature_cache_cosine_threshold "
+                "must be finite and in [0, 1]."
+            )
+        if type(temporal_capacity_raw) not in {int, float}:
+            raise ConfigError(
+                "inference.temporal_expert_feature_cache_capacity_gib "
+                "must be finite and >= 0."
+            )
+        try:
+            temporal_threshold = float(temporal_threshold_raw)
+            temporal_capacity = float(temporal_capacity_raw)
+        except OverflowError as exc:
+            raise ConfigError("Temporal expert feature cache numeric bounds must be finite.") from exc
+        if not math.isfinite(temporal_threshold) or not 0 <= temporal_threshold <= 1:
+            raise ConfigError(
+                "inference.temporal_expert_feature_cache_cosine_threshold "
+                "must be finite and in [0, 1]."
+            )
+        if not math.isfinite(temporal_capacity) or temporal_capacity < 0:
+            raise ConfigError(
+                "inference.temporal_expert_feature_cache_capacity_gib "
+                "must be finite and >= 0."
+            )
+        temporal_max_reuse_span = inference_table.get(
+            "temporal_expert_feature_cache_max_reuse_span", 2
+        )
+        if (
+            type(temporal_max_reuse_span) is not int
+            or not 0 <= temporal_max_reuse_span <= (1 << 31) - 1
+        ):
+            raise ConfigError(
+                "inference.temporal_expert_feature_cache_max_reuse_span "
+                "must be an integer in [0, 2147483647]."
+            )
+        if temporal_feature_cache and temporal_capacity <= 0:
+            raise ConfigError(
+                "inference.temporal_expert_feature_cache requires a positive "
+                "inference.temporal_expert_feature_cache_capacity_gib."
+            )
+        if temporal_feature_cache and inference_moe_token_chunk_size > 0:
+            raise ConfigError(
+                "inference.temporal_expert_feature_cache is incompatible with "
+                "positive inference.moe_token_chunk_size."
+            )
         inference_block_swap_mode = str(
             inference_table.get("block_swap_mode", "sync")
         ).strip().lower()
@@ -1022,6 +1085,11 @@ class TrainingConfig:
             )
         except ExpertFeatureCacheError as exc:
             raise ConfigError(str(exc)) from exc
+        if temporal_feature_cache and expert_feature_cache_policy.enabled:
+            raise ConfigError(
+                "inference.temporal_expert_feature_cache requires "
+                "inference.expert_feature_cache='off'."
+            )
         if expert_feature_cache_policy.enabled:
             # Branch-level reuse needs the grouped expert-execution seam: the
             # per-expert reference loop and the fused kernel both produce only a
@@ -3455,11 +3523,6 @@ class TrainingConfig:
         _fwq_strategy = str(
             memory_table.get("frozen_weight_quantization_strategy", "disabled")
         ).strip().lower()
-        if str(memory_table.get("expert_device_cache_policy", "lru")).strip().lower() == "oled_temporal":
-            raise ConfigError(
-                "memory.expert_device_cache_policy='oled_temporal' requires a native "
-                "temporal route-history and prefetch integration, which is not available."
-            )
         memory_cfg = MemoryConfig(
             hardware_policy=str(memory_table.get("hardware_policy", "disabled")),
             activation_checkpointing_policy=str(memory_table.get("activation_checkpointing_policy", "none")).strip().lower(),
@@ -3593,6 +3656,40 @@ class TrainingConfig:
                 memory_table.get("block_swap_transfer_strategy", "per_tensor")
             ),
         )
+        temporal_device_policy = memory_cfg.expert_device_cache_policy.strip().lower()
+        if temporal_feature_cache or temporal_device_policy == "oled_temporal":
+            if temporal_feature_cache and temporal_device_policy != "lru":
+                raise ConfigError(
+                    "inference.temporal_expert_feature_cache requires "
+                    "memory.expert_device_cache_policy='lru'."
+                )
+            if (
+                not math.isfinite(memory_cfg.expert_device_cache_gib)
+                or memory_cfg.expert_device_cache_gib < 0
+                or (temporal_device_policy == "oled_temporal" and memory_cfg.expert_device_cache_gib <= 0)
+            ):
+                raise ConfigError(
+                    "memory.expert_device_cache_gib must be finite and nonnegative; "
+                    "'oled_temporal' requires a positive capacity."
+                )
+            if temporal_feature_cache and memory_cfg.expert_device_cache_gib != 0:
+                raise ConfigError(
+                    "inference.temporal_expert_feature_cache requires "
+                    "memory.expert_device_cache_gib=0."
+                )
+            if (
+                memory_cfg.frozen_weight_quantization != "int8"
+                or memory_cfg.expert_weight_access.strip().lower() != "chunked_dequant"
+                or memory_cfg.expert_dequant_chunk_size < 2
+                or memory_cfg.moe_kernel_backend.strip().lower() not in {"auto", "torch"}
+                or bool(memory_cfg.expert_precision_plan_path.strip())
+            ):
+                raise ConfigError(
+                    "Temporal expert caching requires memory.frozen_weight_quantization='int8', "
+                    "memory.expert_weight_access='chunked_dequant', "
+                    "memory.expert_dequant_chunk_size >= 2, memory.moe_kernel_backend "
+                    "'auto' or 'torch', and an empty memory.expert_precision_plan_path."
+                )
         from mirai.core.moe.runtime.specs import MOE_EXPERT_AUTOGRAD_MODES
 
         memory_cfg.moe_expert_autograd = memory_cfg.moe_expert_autograd.strip().lower()
@@ -3762,6 +3859,10 @@ class TrainingConfig:
                     expert_feature_cache_policy.max_reuse_span
                 ),
                 expert_feature_cache_slots=expert_feature_cache_policy.slots,
+                temporal_expert_feature_cache=temporal_feature_cache,
+                temporal_expert_feature_cache_cosine_threshold=temporal_threshold,
+                temporal_expert_feature_cache_max_reuse_span=temporal_max_reuse_span,
+                temporal_expert_feature_cache_capacity_gib=temporal_capacity,
                 moe_token_chunk_size=inference_moe_token_chunk_size,
                 blocks_to_swap=inference_blocks_to_swap,
                 block_swap_mode=inference_block_swap_mode,

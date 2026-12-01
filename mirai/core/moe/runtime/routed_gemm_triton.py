@@ -69,6 +69,59 @@ def _active_autotuner(activation: torch.Tensor, n_size: int) -> RoutedGemmAutotu
 
 
 @cache
+def _masked_row_grouped_mm_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def masked_row_grouped_mm_kernel(
+        x, w, boundaries, row_mask, y,
+        rows: tl.constexpr, groups: tl.constexpr, local_groups: tl.constexpr,
+        expert_start: tl.constexpr, k_size: tl.constexpr, n_size: tl.constexpr,
+        n_tiles: tl.constexpr, SEARCH_STEPS: tl.constexpr,
+        BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        program = tl.program_id(0)
+        row = program // n_tiles
+        if tl.load(row_mask + row):
+            lo = tl.zeros((), tl.int32)
+            hi = tl.full((), groups, tl.int32)
+            for _ in range(SEARCH_STEPS):
+                mid = lo + (hi - lo) // 2
+                active = lo < hi
+                boundary = tl.load(
+                    boundaries + tl.minimum(mid, groups - 1), mask=active, other=rows
+                )
+                take_left = row < boundary
+                hi = tl.where(active & take_left, mid, hi)
+                lo = tl.where(active & ~take_left, mid + 1, lo)
+            group = lo
+            if (group >= expert_start) & (group < expert_start + local_groups):
+                block_n = program % n_tiles
+                ns = block_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+                acc = tl.zeros((BLOCK_N,), tl.float32)
+                for k0 in range(0, k_size, BLOCK_K):
+                    ks = k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+                    xv = tl.load(
+                        x + row.to(tl.int64) * k_size + ks,
+                        mask=ks < k_size, other=0.0,
+                    ).to(tl.float32)
+                    wv = tl.load(
+                        w + (group - expert_start).to(tl.int64) * n_size * k_size
+                        + ns[:, None] * k_size + ks[None, :],
+                        mask=(ns[:, None] < n_size) & (ks[None, :] < k_size),
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc += tl.sum(wv * xv[None, :], axis=1)
+                tl.store(
+                    y + row.to(tl.int64) * n_size + ns,
+                    acc.to(tl.bfloat16), mask=ns < n_size,
+                )
+
+    return masked_row_grouped_mm_kernel, triton
+
+
+@cache
 def _kernel():
     import triton
     import triton.language as tl
@@ -421,6 +474,77 @@ def _weighted_reduce(
         BLOCK_N=block_n, num_warps=4,
     )
     return output_fp32.to(grouped.dtype)
+
+
+def masked_row_grouped_mm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    boundaries: torch.Tensor,
+    mask: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    expert_start: int,
+) -> torch.Tensor:
+    """Project selected sorted rows for one expert slice into ``output`` in place.
+
+    Boundaries are non-decreasing inclusive cumulative row counts, with the last
+    count equal to the number of rows. Their values are a caller precondition;
+    validating them on the host would synchronize CUDA. Weight layout is
+    ``[local_experts, output_width, input_width]``. Rows outside the slice or
+    with a false mask retain their existing output values.
+    """
+    if activation.ndim != 2 or weight.ndim != 3:
+        raise ValueError("masked projection requires rank-2 activation and rank-3 weight")
+    if activation.device.type != "cuda" or any(
+        tensor.device != activation.device for tensor in (weight, boundaries, mask, output)
+    ):
+        raise ValueError("masked projection requires all tensors on one CUDA device")
+    if any(tensor.dtype != torch.bfloat16 for tensor in (activation, weight, output)):
+        raise TypeError("masked projection requires BF16 activation, weight, and output")
+    if not all(tensor.is_contiguous() for tensor in (activation, weight, boundaries, mask, output)):
+        raise ValueError("masked projection requires contiguous tensors")
+    if boundaries.ndim != 1:
+        raise ValueError("masked projection boundaries must be rank-1")
+    if boundaries.dtype not in (torch.int32, torch.int64):
+        raise TypeError("masked projection boundaries must have int32 or int64 dtype")
+    if mask.ndim != 1 or mask.shape[0] != activation.shape[0]:
+        raise ValueError("masked projection mask must have one entry per row")
+    if mask.dtype != torch.bool:
+        raise TypeError("masked projection mask must have bool dtype")
+
+    rows, k_size = map(int, activation.shape)
+    local_groups, n_size, weight_k = map(int, weight.shape)
+    groups = int(boundaries.shape[0])
+    if weight_k != k_size:
+        raise ValueError("masked projection reduction widths must match")
+    if output.ndim != 2 or tuple(output.shape) != (rows, n_size):
+        raise ValueError("masked projection output shape must be [rows, output_width]")
+    if isinstance(expert_start, bool) or not isinstance(expert_start, int):
+        raise TypeError("expert_start must be an integer")
+    if expert_start < 0 or expert_start + local_groups > groups:
+        raise ValueError("masked projection expert slice must fit within global groups")
+    if rows and not groups:
+        raise ValueError("non-empty masked projection requires at least one group")
+    index_limit = 2**31 - 1
+    if max(rows, groups, k_size, n_size) > index_limit:
+        raise ValueError("masked projection dimensions exceed the supported index range")
+    if not rows or not n_size or not local_groups:
+        return output
+
+    block_n, block_k = 16, 128
+    n_tiles = (n_size + block_n - 1) // block_n
+    programs = rows * n_tiles
+    if programs > index_limit:
+        raise ValueError("masked projection launch exceeds the supported grid range")
+    kernel, _ = _masked_row_grouped_mm_kernel()
+    kernel[(programs,)](
+        activation, weight, boundaries, mask, output,
+        rows=rows, groups=groups, local_groups=local_groups, expert_start=expert_start,
+        k_size=k_size, n_size=n_size, n_tiles=n_tiles,
+        SEARCH_STEPS=groups.bit_length(), BLOCK_N=block_n, BLOCK_K=block_k,
+        num_warps=4,
+    )
+    return output
 
 
 def triton_routed_grouped_mm(

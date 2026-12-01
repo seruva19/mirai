@@ -802,3 +802,159 @@ def test_cuda_trainable_grouped_projection_output_loss_and_gradients() -> None:
     reference_loss.backward()
     torch.testing.assert_close(x.grad, xr.grad, rtol=3e-2, atol=3e-2)
     torch.testing.assert_close(weight.grad, wr.grad, rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1",
+    reason="configured remote CUDA validation required",
+)
+@pytest.mark.parametrize("boundary_dtype", (torch.int32, torch.int64))
+@pytest.mark.parametrize(
+    "selected",
+    (
+        (False,) * 11,
+        (True, False, False, True, True, False, False, False, True, True, False),
+        (True,) * 11,
+    ),
+    ids=("all-skipped", "partial", "all-selected"),
+)
+def test_masked_row_grouped_mm_slices_and_canonical_order(
+    boundary_dtype: torch.dtype, selected: tuple[bool, ...],
+) -> None:
+    pytest.importorskip("triton")
+    from mirai.core.moe.runtime.routed_gemm_triton import masked_row_grouped_mm
+
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(812)
+    experts = (3, 0, 4, 2, 0, 4, 3, 2, 0, 3, 4)
+    source = torch.randn(
+        len(experts), 135, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    weights = torch.randn(
+        5, 19, 135, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    for row, enabled in enumerate(selected):
+        if not enabled:
+            source[row].fill_(float("nan"))
+    for expert in range(5):
+        if not any(enabled and owner == expert for owner, enabled in zip(experts, selected)):
+            weights[expert].fill_(float("nan"))
+
+    expert_ids = torch.tensor(experts, device=device)
+    sorted_to_canonical = torch.argsort(expert_ids, stable=True)
+    sorted_source = source.index_select(0, sorted_to_canonical)
+    sorted_mask = torch.tensor(selected, device=device).index_select(0, sorted_to_canonical)
+    boundaries = torch.tensor([3, 3, 5, 8, 11], device=device, dtype=boundary_dtype)
+    output = torch.zeros(len(experts), 19, device=device, dtype=torch.bfloat16)
+    reference = torch.zeros_like(output)
+    for row, (expert, enabled) in enumerate(zip(experts, selected)):
+        if enabled:
+            reference[row] = (source[row : row + 1] @ weights[expert].T).squeeze(0)
+    sorted_reference = reference.index_select(0, sorted_to_canonical)
+
+    for start, stop in ((0, 2), (2, 4), (4, 5)):
+        previous = output.clone()
+        returned = masked_row_grouped_mm(
+            sorted_source, weights[start:stop], boundaries, sorted_mask, output,
+            expert_start=start,
+        )
+        assert returned is output
+        owned = torch.tensor(
+            [enabled and start <= expert < stop for expert, enabled in zip(experts, selected)],
+            device=device,
+        ).index_select(0, sorted_to_canonical)
+        assert torch.equal(output[~owned], previous[~owned])
+        torch.testing.assert_close(output[owned], sorted_reference[owned], rtol=2e-2, atol=2e-2)
+
+    canonical_output = torch.empty_like(output).index_copy_(0, sorted_to_canonical, output)
+    torch.testing.assert_close(canonical_output, reference, rtol=2e-2, atol=2e-2)
+    assert torch.isfinite(canonical_output).all()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1",
+    reason="configured remote CUDA validation required",
+)
+def test_masked_row_grouped_mm_preserves_existing_skipped_values() -> None:
+    pytest.importorskip("triton")
+    from mirai.core.moe.runtime.routed_gemm_triton import masked_row_grouped_mm
+
+    device = torch.device("cuda")
+    activation = torch.randn(4, 7, device=device, dtype=torch.bfloat16)
+    activation[[0, 3]] = float("nan")
+    weight = torch.randn(1, 17, 7, device=device, dtype=torch.bfloat16)
+    boundaries = torch.tensor([2, 4], device=device, dtype=torch.int32)
+    mask = torch.tensor([False, True, True, False], device=device)
+    output = torch.full((4, 17), 7.25, device=device, dtype=torch.bfloat16)
+    before = output.clone()
+    masked_row_grouped_mm(activation, weight, boundaries, mask, output, expert_start=1)
+    assert torch.equal(output[[0, 1, 3]], before[[0, 1, 3]])
+    expected = activation[2:3] @ weight[0].T
+    torch.testing.assert_close(output[2:3], expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1",
+    reason="configured remote CUDA validation required",
+)
+@pytest.mark.parametrize(
+    "case,match",
+    (
+        ("activation_rank", "rank-2"),
+        ("weight_rank", "rank-3"),
+        ("weight_reduction", "reduction widths"),
+        ("weight_noncontiguous", "contiguous"),
+        ("boundary_rank", "rank-1"),
+        ("boundary_dtype", "int32 or int64"),
+        ("mask_shape", "one entry per row"),
+        ("mask_dtype", "bool"),
+        ("mask_device", "one CUDA device"),
+        ("output_shape", "output shape"),
+        ("output_dtype", "BF16"),
+        ("slice_negative", "expert slice"),
+        ("slice_end", "expert slice"),
+        ("slice_type", "integer"),
+    ),
+)
+def test_masked_row_grouped_mm_rejects_invalid_static_metadata(case: str, match: str) -> None:
+    from mirai.core.moe.runtime.routed_gemm_triton import masked_row_grouped_mm
+
+    device = torch.device("cuda")
+    activation = torch.empty(3, 7, device=device, dtype=torch.bfloat16)
+    weight = torch.empty(2, 5, 7, device=device, dtype=torch.bfloat16)
+    boundaries = torch.tensor([1, 3], device=device, dtype=torch.int32)
+    mask = torch.ones(3, device=device, dtype=torch.bool)
+    output = torch.empty(3, 5, device=device, dtype=torch.bfloat16)
+    expert_start = 0
+    if case == "activation_rank":
+        activation = activation.unsqueeze(0)
+    elif case == "weight_rank":
+        weight = weight[0]
+    elif case == "weight_reduction":
+        weight = torch.empty(2, 5, 6, device=device, dtype=torch.bfloat16)
+    elif case == "weight_noncontiguous":
+        weight = weight.transpose(1, 2)
+    elif case == "boundary_rank":
+        boundaries = boundaries.reshape(1, 2)
+    elif case == "boundary_dtype":
+        boundaries = boundaries.float()
+    elif case == "mask_shape":
+        mask = mask.reshape(1, 3)
+    elif case == "mask_dtype":
+        mask = mask.float()
+    elif case == "mask_device":
+        mask = mask.cpu()
+    elif case == "output_shape":
+        output = torch.empty(3, 4, device=device, dtype=torch.bfloat16)
+    elif case == "output_dtype":
+        output = output.float()
+    elif case == "slice_negative":
+        expert_start = -1
+    elif case == "slice_end":
+        expert_start = 1
+    elif case == "slice_type":
+        expert_start = True
+    with pytest.raises((TypeError, ValueError), match=match):
+        masked_row_grouped_mm(
+            activation, weight, boundaries, mask, output, expert_start=expert_start
+        )

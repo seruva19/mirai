@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import time
 import wave
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -814,7 +815,25 @@ class InferenceSession:
         cfg_mode_key = str(
             cfg_mode if cfg_mode is not None else self.cfg.inference.cfg_mode
         ).strip().lower() or "sequential"
+        temporal_requested = (
+            bool(getattr(self.cfg.inference, "temporal_expert_feature_cache", False))
+            or str(getattr(getattr(self.cfg, "memory", None), "expert_device_cache_policy", "lru"))
+            .strip().lower() == "oled_temporal"
+        ) and not decode_latent_path
+        if temporal_requested:
+            if (not self.use_native or cfg_mode_key != "sequential" or cfg_schedule.enabled
+                    or diffusion_cache is not None or coupling_mode != "off"
+                    or self._expert_feature_cache is not None or self._forward_fn is not None
+                    or refine is not None or task_key != TEXT_TO_VIDEO
+                    or self._compute_dtype != torch.bfloat16
+                    or self._residency_strategy not in {"", "disabled"}
+                    or getattr(self.pipeline, "high_noise_model", None) is not None
+                    or getattr(self.pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
+                    or not callable(getattr(self.pipeline, "temporal_expert_execution", None))):
+                raise ValueError("Temporal expert execution requires BF16 eager native text-to-video inference with sequential unscheduled CFG and competing caches off.")
         esea_path = str(getattr(self.cfg.inference, "esea_schedule_path", "") or "").strip()
+        if temporal_requested and esea_path:
+            raise ValueError("Temporal expert execution is incompatible with ESEA.")
         if esea_path:
             if (not self.use_native or not provider.esea_schedule or decode_latent_path
                     or refine is not None or cfg_mode_key != "sequential" or cfg_schedule.enabled
@@ -946,25 +965,31 @@ class InferenceSession:
                     height=int(height),
                     width=int(width),
                 ).validate()
-                pred, _denoise_stats = run_native_denoise_loop(
-                    pipeline=self.pipeline,
-                    prompt=prompt,
-                    negative_prompt=str(negative_prompt),
-                    cfg_scale=float(cfg_scale),
-                    seed=int(seed),
-                    step=0,
-                    denoise_steps=int(steps),
-                    scheduler=str(scheduler),
-                    frame_count=effective_frames,
-                    height=int(height),
-                    width=int(width),
-                    solver_name=str(scheduler),
-                    cfg_mode=cfg_mode_key,
-                    forward_fn=self._forward_fn,
-                    conditioning=conditioning,
-                    encoded_context=encoded_context,
-                    **schedule_kwargs,
+                temporal_binding = (
+                    self.pipeline.temporal_expert_execution(self.cfg.inference, self._compute_device)
+                    if temporal_requested else nullcontext(None)
                 )
+                with temporal_binding as temporal_run:
+                    pred, _denoise_stats = run_native_denoise_loop(
+                        pipeline=self.pipeline,
+                        prompt=prompt,
+                        negative_prompt=str(negative_prompt),
+                        cfg_scale=float(cfg_scale),
+                        seed=int(seed),
+                        step=0,
+                        denoise_steps=int(steps),
+                        scheduler=str(scheduler),
+                        frame_count=effective_frames,
+                        height=int(height),
+                        width=int(width),
+                        solver_name=str(scheduler),
+                        cfg_mode=cfg_mode_key,
+                        forward_fn=self._forward_fn,
+                        conditioning=conditioning,
+                        encoded_context=encoded_context,
+                        **({"temporal_expert_run": temporal_run} if temporal_run is not None else {}),
+                        **schedule_kwargs,
+                    )
             else:
                 if task_key != TEXT_TO_VIDEO:
                     raise ValueError(

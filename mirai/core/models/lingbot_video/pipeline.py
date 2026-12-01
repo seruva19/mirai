@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
@@ -4308,6 +4309,113 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     "LingBot-Video MoE block does not expose token chunking."
                 )
             setter(policy)
+
+    @contextmanager
+    def temporal_expert_execution(self, inference: Any, device: Any):
+        """Bind one generation to the supported packed expert execution seam."""
+        from mirai.core.moe.runtime.temporal_expert_cache import TemporalExpertLayer, TemporalExpertRun
+
+        target = torch.device(device)
+        if target.type != "cuda":
+            raise ValueError("Temporal expert execution requires CUDA.")
+        if target.index is None:
+            target = torch.device("cuda", torch.cuda.current_device())
+        use_features = bool(inference.temporal_expert_feature_cache)
+        use_prefetch = self._moe_optimization_policy.expert_device_cache_policy == "oled_temporal"
+        if not (use_features or use_prefetch):
+            raise ValueError("Temporal expert execution requires an enabled temporal policy.")
+        if use_features and use_prefetch:
+            raise ValueError("Temporal feature reuse and pinned expert prefetch cannot be combined.")
+        if torch.cuda.get_device_capability(target) < (8, 0):
+            raise ValueError("Temporal expert execution requires CUDA SM80+.")
+        if use_features:
+            import importlib.util
+
+            if importlib.util.find_spec("triton") is None:
+                raise ValueError("Temporal feature reuse requires Triton.")
+        policy = self._moe_optimization_policy
+        if (self._moe_routing_mode != "token_choice"
+                or policy.moe_routed_gemm != "disabled"
+                or policy.moe_expert_autograd != "standard"
+                or policy.moe_activation_backend != "torch"
+                or (policy.moe_gemm_backend_forward or policy.moe_gemm_backend) not in {"auto", "bmm"}):
+            raise ValueError("Temporal expert execution requires the standard direct token-choice backend.")
+        layers = []
+        projection_names = None
+        cache_namespaces: set[str] = set()
+        for index, block in enumerate(self.transformer.blocks):
+            ffn = block.ffn
+            if not isinstance(ffn, LingBotVideoSparseMoeBlock):
+                continue
+            owner = ffn.experts
+            if (type(owner) is not CompressedGroupedExperts
+                    or owner._quant_format != "int8"
+                    or owner.expert_weight_access != "chunked_dequant"
+                    or int(owner.expert_dequant_chunk_size) < 2
+                    or getattr(ffn._mirai_moe_kernel_backend, "name", "") != "torch_chunked"
+                    or owner.expert_lora or owner._routed_adapter_gate is not None
+                    or owner._physical_weight_provider is not None
+                    or owner.has_logical_expert_aliases() or owner._expert_deletion_plan is not None
+                    or owner._expert_rotation_keys or owner.has_ragged_intermediate_widths()
+                    or owner._flexmoe_channel_mask is not None
+                    or owner._prototype_calibration_observer is not None
+                    or owner._whitening_calibration_observer is not None
+                    or owner._flexmoe_taylor_observer is not None
+                    or owner.active_routed_output_observer() is not None
+                    or owner.active_routed_intermediate_observer() is not None
+                    or ffn.chain_of_experts is not None or ffn._mirai_token_chunk_policy is not None
+                    or ffn.router._expert_choice_extension is not None
+                    or ffn.router._lightweight_expert_extension is not None
+                    or ffn.adjugate_experts is not None
+                    or ffn._mirai_adjugate_expert_extension is not None
+                    or ffn._mirai_expert_input_scale is not None
+                    or any(getattr(ffn, name, None) is not None for name in (
+                        "_mirai_importance_calibration_observer", "_mirai_expert_output_observer",
+                        "_mirai_expert_intermediate_observer"))
+                    or not owner.expert_mlp_spec.uses_gated_product
+                    or owner.expert_mlp_spec.activation != "silu"):
+                raise ValueError("Temporal expert execution requires unmodified direct packed INT8 SwiGLU experts.")
+            names = tuple(owner.expert_mlp_spec.tensor_names)
+            if projection_names is not None and names != projection_names:
+                raise ValueError("Temporal expert layers must share projection identities.")
+            projection_names = names
+            if use_prefetch:
+                namespace = owner._expert_device_cache_namespace
+                if (owner._expert_device_cache is not self._expert_device_cache
+                        or not namespace or namespace in cache_namespaces):
+                    raise ValueError("Temporal prefetch requires unique bindings to the shared expert cache.")
+                cache_namespaces.add(namespace)
+            if use_features:
+                if owner._expert_device_cache.enabled:
+                    raise ValueError("Temporal feature reuse requires an inactive expert weight cache.")
+                for key in names:
+                    for suffix in ("int8", "scale"):
+                        tensor = getattr(owner, f"{key}_{suffix}", None)
+                        if not isinstance(tensor, torch.Tensor) or tensor.device != target:
+                            raise ValueError("Temporal feature reuse requires CUDA-resident packed expert tensors.")
+            layers.append(TemporalExpertLayer(f"blocks.{index}.ffn.experts", owner))
+        if any(getattr(layer.owner, "_temporal_expert_run", None) is not None for layer in layers):
+            raise RuntimeError("Temporal expert execution is already active.")
+        run = TemporalExpertRun(
+            tuple(layers), model=str(id(self.transformer)), device=target,
+            planner=self._device_residency_planner,
+            feature_threshold=(float(inference.temporal_expert_feature_cache_cosine_threshold)
+                               if use_features else None),
+            feature_span=int(inference.temporal_expert_feature_cache_max_reuse_span),
+            feature_capacity_bytes=int(inference.temporal_expert_feature_cache_capacity_gib * (1024 ** 3)),
+            prefetch_cache=self._expert_device_cache if use_prefetch else None,
+        )
+        try:
+            for layer in layers:
+                if getattr(layer.owner, "_temporal_expert_run", None) is not None:
+                    raise RuntimeError("Temporal expert execution is already active.")
+                layer.owner._temporal_expert_run = run
+            yield run
+        finally:
+            for layer in layers:
+                if getattr(layer.owner, "_temporal_expert_run", None) is run:
+                    del layer.owner._temporal_expert_run
+            run.close()
 
     def configure_domain_expert_specialization(
         self, policy: DomainExpertSpecializationController

@@ -1992,6 +1992,13 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             )
         if int(top_indices.shape[0]) != int(tokens.shape[0]):
             raise ValueError("Direct routed expert indices do not match token count.")
+        temporal = getattr(self, "_temporal_expert_run", None)
+        if temporal is not None:
+            result = temporal.execute(self, tokens, top_scores, top_indices)
+            if result is not None:
+                return result
+        elif self._expert_device_cache.admission_policy == "oled_temporal":
+            raise RuntimeError("oled_temporal requires an active native inference generation.")
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
 
         if get_active_moe_optimization_policy().moe_expert_autograd == "relay_per_expert":

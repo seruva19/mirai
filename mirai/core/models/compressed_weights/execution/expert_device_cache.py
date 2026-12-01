@@ -75,6 +75,10 @@ class ExpertDeviceCache:
     def enabled(self) -> bool:
         return self._capacity_bytes > 0
 
+    @property
+    def admission_policy(self) -> str:
+        return self._admission_policy
+
     @staticmethod
     def key(namespace: str, expert: int, device: Any) -> ExpertDeviceCacheKey:
         return str(namespace), int(expert), str(device)

@@ -335,15 +335,12 @@ class MoEOptimizationPolicy:
             raise ValueError("memory.expert_dequant_chunk_size must be >= 0.")
         if device_cache_gib < 0.0:
             raise ValueError("memory.expert_device_cache_gib must be >= 0.")
-        if device_cache_policy == "oled_temporal":
-            raise ValueError(
-                "memory.expert_device_cache_policy='oled_temporal' requires a native "
-                "temporal route-history and prefetch integration, which is not available."
-            )
-        if device_cache_policy not in {"lru", "routing_frequency"}:
+        if device_cache_policy == "oled_temporal" and device_cache_gib <= 0:
+            raise ValueError("oled_temporal requires a positive expert device cache capacity.")
+        if device_cache_policy not in {"lru", "routing_frequency", "oled_temporal"}:
             raise ValueError(
                 "memory.expert_device_cache_policy must be one of: lru, "
-                "routing_frequency."
+                "routing_frequency, oled_temporal."
             )
         if residency_budget_gib < 0.0:
             raise ValueError("memory.device_residency_budget_gib must be >= 0.")

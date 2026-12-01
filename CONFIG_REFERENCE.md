@@ -1419,13 +1419,66 @@ It is consumed only when `vae_tiling=true`.
 
 `>= 1`. Cache entries held per MoE layer. Sequential classifier-free guidance visits each layer twice per timestep along two unrelated trajectories, so the default of `2` keeps them in separate entries; `1` halves cache residency and makes those visits evict each other ([`expert_feature_cache.py`](mirai/core/moe/runtime/expert_feature_cache.py)).
 
+### `temporal_expert_feature_cache`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables experimental per-routed-slot temporal expert output reuse during native
+inference. It requires eager execution with sequential CFG, BF16 activations and
+the supported direct packed INT8 expert model. Each CFG branch has separate
+clip-scoped cache state. Unsupported models, execution modes and runtime
+combinations fail explicitly. The option requires
+`temporal_expert_feature_cache_capacity_gib > 0`, `expert_feature_cache="off"`,
+`moe_token_chunk_size=0`, `memory.frozen_weight_quantization="int8"`,
+`memory.expert_weight_access="chunked_dequant"`,
+`memory.expert_dequant_chunk_size >= 2`, `memory.moe_kernel_backend="auto"` or
+`"torch"`, an empty `memory.expert_precision_plan_path`,
+`memory.expert_device_cache_policy="lru"`, and
+`memory.expert_device_cache_gib=0`. All packed expert tensors must be
+CUDA-resident. This lossy feature makes no performance or quality claim. Evaluate it
+with paired native runs at the same seed and geometry, recording output quality,
+cache hit rate, latency, peak VRAM and peak host RAM
+([`expert_feature_cache.py`](mirai/core/moe/runtime/expert_feature_cache.py),
+[`temporal_expert_cache.py`](mirai/core/moe/runtime/temporal_expert_cache.py)).
+
+### `temporal_expert_feature_cache_cosine_threshold`
+
+- **Type:** float
+- **Default:** `0.99`
+- **Allowed / range:** finite `[0, 1]`
+
+Minimum cosine similarity between a routed slot's input and its cached anchor
+for reuse. The routed expert identity and other cache lineage must also match.
+Inert when `temporal_expert_feature_cache=false`.
+
+### `temporal_expert_feature_cache_max_reuse_span`
+
+- **Type:** int
+- **Default:** `2`
+- **Allowed / range:** `0` to `2147483647`
+
+Maximum consecutive reuses of a cached slot before recomputation. Zero disables
+reuse while leaving the cache armed. The upper bound fits the runtime age
+counter. Inert when `temporal_expert_feature_cache=false`.
+
+### `temporal_expert_feature_cache_capacity_gib`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** finite `>= 0`; positive when enabled
+
+Explicit GiB bound for retained temporal feature cache storage. A zero value
+keeps the default disabled configuration valid. Runtime residency checks also
+enforce the shared device budget; this bound does not describe total VRAM use.
+
 ### `moe_token_chunk_size`
 
 - **Type:** int
 - **Default:** `0`
 - **Allowed / range:** `>= 0`
 
-Maximum number of tokens whose routed expert branches are evaluated at once during inference. `0` preserves the unchunked path. A positive value computes routing once for the complete layer input, then executes and combines contiguous token ranges independently, bounding the large gate/up/hidden activation workspace without changing selected experts or weights. It requires a model family that implements the sparse-MoE token-chunk capability and is incompatible with `inference.expert_feature_cache`, whose cache owns the complete routed-slot layout ([`token_chunking.py`](mirai/core/moe/runtime/token_chunking.py), family grouped-MoE backend).
+Maximum number of tokens whose routed expert branches are evaluated at once during inference. `0` preserves the unchunked path. A positive value computes routing once for the complete layer input, then executes and combines contiguous token ranges independently, bounding the large gate/up/hidden activation workspace without changing selected experts or weights. It requires a model family that implements the sparse-MoE token-chunk capability and is incompatible with `inference.expert_feature_cache` and `inference.temporal_expert_feature_cache`, whose caches own the complete routed-slot layout ([`token_chunking.py`](mirai/core/moe/runtime/token_chunking.py), family grouped-MoE backend).
 
 ### `blocks_to_swap`
 
@@ -3688,7 +3741,7 @@ Experts dequantized per chunk (for MAGI-2 Preview, groups of the flattened `head
 - **Default:** `0.0`
 - **Allowed / range:** >=0
 
-Global byte-bounded LRU of immutable INT8 expert operands on the compute device. Zero creates no resident entries and preserves demand transfer. Positive values are shared across every compressed MoE layer, cache only routed physical experts and their scales, evict before crossing the exact ceiling, and never retain BF16 weights. Other quantization formats fail explicitly. MAGI-2 Preview rejects any positive value: its packed experts are layer-resident state moved by the block-residency subsystem, so device residency for them is chosen with `training.blocks_to_swap`.
+Global byte-bounded cache of immutable INT8 expert operands on the compute device. Zero creates no resident entries and preserves demand transfer. Positive values are shared across every compressed MoE layer, cache only routed physical experts and their scales, evict before crossing the exact ceiling, and never retain BF16 weights. Other quantization formats fail explicitly. MAGI-2 Preview rejects any positive value: its packed experts are layer-resident state moved by the block-residency subsystem, so device residency for them is chosen with `training.blocks_to_swap`.
 
 ### `microbatch_weight_cache`
 
@@ -3730,7 +3783,7 @@ gradient agreement.
 
 - **Type:** string
 - **Default:** `"lru"`
-- **Allowed / range:** `lru`, `routing_frequency`
+- **Allowed / range:** `lru`, `routing_frequency`, `oled_temporal`
 
 Admission and eviction policy for the global INT8 expert-device cache. `lru`
 preserves recency eviction. `routing_frequency` tracks a bounded recent set of
@@ -3738,19 +3791,19 @@ expert identities, rejects a cold candidate when it would displace a more
 frequently routed resident, and admits a recurrent candidate once its observed
 frequency exceeds the least-frequent resident. Frequency metadata is capped at
 4096 identities and is cleared with the cache. Inert when
-`expert_device_cache_gib=0`
-([`expert_device_cache.py`](mirai/core/models/compressed_weights/execution/expert_device_cache.py)).
-The reserved `oled_temporal` value is rejected: native inference has no integrated
-temporal route-history and prefetch provider. The bounded reference interfaces
-are available for backend development; CUDA output reuse additionally requires a
-native fixed-shape masked executor that skips hit rows. CPU miss offload is not
-provided by this interface. The reference cache bounds its entry count and
-retained bytes and accepts a cosine threshold in `[0,1]` and a non-negative
-reuse span. Route history and per-step prefetch count have explicit limits;
-asynchronous H2D transfers require pinned CPU sources and share the existing
-expert-cache reservation. Compare paired runs at the same seed and geometry,
-including a 40%-capacity expert cache, and record output quality, hit rate,
-latency, peak VRAM and host RAM when a provider supports the integration.
+`expert_device_cache_gib=0`. The experimental `oled_temporal` policy uses bounded
+previous-visit route history for optional asynchronous weight prefetch from
+pinned CPU sources into the shared expert-cache reservation. It requires a
+positive device-cache capacity, INT8 frozen weights, direct `chunked_dequant`
+with chunk size at least 2, backend `auto` or `torch`, and an empty expert
+precision plan. It is supported only in eager native inference with sequential
+CFG and a compatible BF16/direct packed INT8 expert model; strict runtime guards
+reject unsupported combinations. It requires temporal feature reuse to be
+disabled. Compare paired runs at the same seed and geometry, including a
+40%-capacity expert cache, and record output quality, hit rate, latency, peak
+VRAM and host RAM. No performance claim is made
+([`expert_device_cache.py`](mirai/core/models/compressed_weights/execution/expert_device_cache.py),
+[`temporal_expert_cache.py`](mirai/core/moe/runtime/temporal_expert_cache.py)).
 
 ### `expert_transfer_profile_path`
 

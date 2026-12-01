@@ -202,6 +202,7 @@ def run_native_denoise_loop(
     cfg_schedule: CfgSchedule | None = None,
     diffusion_cache: DiffusionPredictionCache | None = None,
     sparse_cache_coupling: Any = None,
+    temporal_expert_run: Any = None,
     esea_schedule: Any = None,
     esea_provider: Any = None,
     esea_calibration: Any = None,
@@ -229,6 +230,14 @@ def run_native_denoise_loop(
     cfg_mode_key = requested_cfg_mode or "sequential"
     if cfg_mode_key not in {"sequential", "batched", "paired"}:
         raise ValueError(f"Unknown CFG mode '{cfg_mode}'.")
+    if temporal_expert_run is not None and (
+        cfg_mode_key != "sequential" or (cfg_schedule is not None and cfg_schedule.enabled)
+        or diffusion_cache is not None or sparse_cache_coupling is not None
+        or esea_schedule is not None or esea_calibration is not None
+        or forward_fn is not None or getattr(pipeline, "owns_native_conditioned_sampling", False)
+        or callable(getattr(pipeline, "sample_native_preview", None))
+    ):
+        raise ValueError("Temporal expert execution requires eager, sequential, unscheduled native CFG.")
     if sparse_cache_coupling is not None:
         if (not getattr(pipeline, "supports_sparse_cache_coupling", False)
                 or cfg_mode_key != "sequential" or (cfg_schedule is not None and cfg_schedule.enabled)
@@ -468,6 +477,11 @@ def run_native_denoise_loop(
                if sparse_cache_coupling is not None else contextlib.nullcontext())
 
     def branch_forward(branch, sample, timestep, text, **kwargs):
+        if temporal_expert_run is not None:
+            temporal_expert_run.begin_branch(idx, branch)
+            result = fwd(sample, timestep, text, **kwargs)
+            temporal_expert_run.end_branch()
+            return result
         if sparse_cache_coupling is None:
             return fwd(sample, timestep, text, **kwargs)
         return sparse_cache_coupling.predict(branch, lambda: fwd(sample, timestep, text, **kwargs))

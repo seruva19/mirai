@@ -9,7 +9,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-from typing import Callable
+from typing import Any, Callable
+import uuid
+
+import torch
 
 from mirai.core.models.compressed_weights.execution.expert_device_cache import (
     ExpertDeviceCache,
@@ -143,14 +146,13 @@ class TemporalWeightPrefetcher:
                     prior = candidates.get(key)
                     if prior is None or score > prior[0]:
                         candidates[key] = (score, lineage, expert, projection)
-        self.cache.set_temporal_demand({key: value[0] for key, value in candidates.items()})
-        for key in candidates:
+        selected = sorted(candidates.items(), key=lambda item: -item[1][0])[:self.max_prefetch]
+        self.cache.set_temporal_demand({key: value[0] for key, value in selected})
+        for key, _value in selected:
             if self.cache.contains(key):
                 self._weight_lineage[key] = candidate_lineage[key]
         queued = 0
-        for key, (_score, lineage, expert, projection) in sorted(
-            candidates.items(), key=lambda item: -item[1][0]
-        ):
+        for key, (_score, lineage, expert, projection) in selected:
             if queued >= self.max_prefetch:
                 break
             if self.cache.prefetch(key, partial(source, lineage, expert, projection),
@@ -161,4 +163,226 @@ class TemporalWeightPrefetcher:
         return queued
 
 
-__all__ = ["TemporalExpertLineage", "TemporalRouteHistory", "TemporalWeightPrefetcher"]
+@dataclass(frozen=True)
+class TemporalExpertLayer:
+    """One fixed expert host and its stable model-local identity."""
+
+    name: str
+    owner: Any
+
+
+class TemporalExpertRun:
+    """Per-generation owner of branch feature state and route-count transfers."""
+
+    def __init__(
+        self,
+        layers: tuple[TemporalExpertLayer, ...],
+        *,
+        model: str,
+        device: torch.device,
+        planner: DeviceResidencyPlanner,
+        feature_threshold: float | None,
+        feature_span: int,
+        feature_capacity_bytes: int,
+        prefetch_cache: ExpertDeviceCache | None,
+    ) -> None:
+        if not layers or len({layer.name for layer in layers}) != len(layers):
+            raise ValueError("Temporal execution requires uniquely named expert layers.")
+        self.layers = layers
+        self._planner = planner
+        self._route_reservation = f"temporal_route_tables:{id(self)}"
+        self.device = torch.device(device)
+        if self.device.type != "cuda" or self.device.index is None:
+            raise ValueError("Temporal expert execution requires a concrete CUDA device.")
+        self._compute_stream = torch.cuda.current_stream(self.device)
+        self.clip = uuid.uuid4().hex
+        self.model = str(model)
+        self._indices = {id(layer.owner): index for index, layer in enumerate(layers)}
+        if len(self._indices) != len(layers):
+            raise ValueError("Temporal expert layers may not share a host.")
+        self._layer_by_name = {layer.name: layer for layer in layers}
+        self._step = -1
+        self._branch = ""
+        self._visited: set[int] = set()
+        self._feature_cache = None
+        if feature_threshold is not None:
+            from .expert_feature_cache import TemporalExpertFeatureCache
+
+            self._feature_cache = TemporalExpertFeatureCache(
+                threshold=feature_threshold,
+                max_reuse_span=feature_span,
+                max_entries=2 * len(layers),
+                max_bytes=feature_capacity_bytes,
+                planner=planner,
+            )
+            self._feature_cache.reset(self.clip)
+        self._history = None
+        self._prefetcher = None
+        self._host_sources: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._pending: dict[str, tuple[int, torch.Tensor, torch.cuda.Event]] = {}
+        self._tables: dict[str, torch.Tensor] = {}
+        self._hosts: dict[str, torch.Tensor] = {}
+        self._prefetch_stream = None
+        if prefetch_cache is not None:
+            max_experts = max(int(layer.owner.num_experts) for layer in layers)
+            self._history = TemporalRouteHistory(max_layers=2 * len(layers), max_experts=max_experts)
+            self._history.begin_clip(self.clip)
+            self._prefetcher = TemporalWeightPrefetcher(
+                prefetch_cache, planner, max_prefetch=64
+            )
+            self._prefetcher.begin_clip(self.clip)
+            for layer in layers:
+                owner = layer.owner
+                for projection in owner.expert_mlp_spec.tensor_names:
+                    source = owner._packed_source
+                    cached = getattr(source, "cached_tensor", None)
+                    pair = []
+                    for suffix in ("int8", "scale"):
+                        name = f"{projection}_{suffix}"
+                        value = (
+                            cached(owner._packed_tensor_names[name])
+                            if callable(cached) and name in owner._packed_tensor_names
+                            else getattr(owner, name, None)
+                        )
+                        if not isinstance(value, torch.Tensor) or value.device.type != "cpu" or not value.is_pinned():
+                            raise ValueError("Temporal weight prefetch requires pinned CPU expert tensors.")
+                        pair.append(value)
+                    self._host_sources[(layer.name, projection)] = (pair[0], pair[1])
+            planner.replace(self._route_reservation, 2 * len(layers) * max_experts * 8)
+            try:
+                self._prefetch_stream = torch.cuda.Stream(device=self.device)
+                for branch in ("cond", "uncond"):
+                    self._tables[branch] = torch.zeros(
+                        (len(layers), max_experts), dtype=torch.int64, device=self.device
+                    )
+                    self._hosts[branch] = torch.empty(
+                        (len(layers), max_experts), dtype=torch.int64, pin_memory=True
+                    )
+            except BaseException:
+                planner.release(self._route_reservation)
+                raise
+
+    def _lineage(self, layer: TemporalExpertLayer, branch: str) -> TemporalExpertLineage:
+        return TemporalExpertLineage(
+            clip=self.clip,
+            model=self.model,
+            layer=layer.name,
+            branch=branch,
+            device=str(self.device),
+            weight_version=str(id(layer.owner)),
+            route_identity="token-major-top-k",
+        )
+
+    def _consume_counts(self, branch: str) -> None:
+        pending = self._pending.pop(branch, None)
+        if pending is None:
+            return
+        step, host, event = pending
+        event.synchronize()
+        assert self._history is not None
+        for index, layer in enumerate(self.layers):
+            counts = tuple(int(value) for value in host[index, :int(layer.owner.num_experts)].tolist())
+            self._history.observe(self._lineage(layer, branch), step, counts)
+
+    def begin_branch(self, step: int, branch: str) -> None:
+        if self._branch or branch not in {"cond", "uncond"} or type(step) is not int or step < 0:
+            raise ValueError("Temporal branch boundaries are invalid or nested.")
+        if torch.cuda.current_stream(self.device) != self._compute_stream:
+            raise RuntimeError("Temporal expert execution requires one compute stream per generation.")
+        if self._history is not None:
+            self._consume_counts(branch)
+            assert self._prefetcher is not None and self._prefetch_stream is not None
+            predictions = self._history.predict(step=step, branch=branch)
+            if predictions:
+                projections = tuple(self.layers[0].owner.expert_mlp_spec.tensor_names)
+
+                def key_for(lineage: TemporalExpertLineage, expert: int, projection: str):
+                    owner = self._layer_by_name[lineage.layer].owner
+                    return self._prefetcher.cache.key(
+                        f"{owner._expert_device_cache_namespace}:{projection}", expert, self.device
+                    )
+
+                def source(lineage: TemporalExpertLineage, expert: int, projection: str):
+                    pair = self._host_sources[(lineage.layer, projection)]
+                    return pair[0][expert], pair[1][expert]
+
+                self._prefetcher.schedule(
+                    predictions, projections=projections, key_for=key_for,
+                    source=source, stream=self._prefetch_stream,
+                )
+            self._tables[branch].zero_()
+        self._step, self._branch = step, branch
+        self._visited.clear()
+
+    def end_branch(self) -> None:
+        if not self._branch:
+            raise RuntimeError("No temporal branch is active.")
+        if torch.cuda.current_stream(self.device) != self._compute_stream:
+            raise RuntimeError("Temporal expert execution changed compute streams.")
+        if len(self._visited) != len(self.layers):
+            raise RuntimeError("Temporal execution requires exactly one visit per expert layer and branch.")
+        if self._history is not None:
+            branch = self._branch
+            host = self._hosts[branch]
+            host.copy_(self._tables[branch], non_blocking=True)
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(self.device))
+            self._pending[branch] = (self._step, host, event)
+        self._branch = ""
+
+    def execute(self, owner: Any, tokens: torch.Tensor, scores: torch.Tensor,
+                indices: torch.Tensor) -> torch.Tensor | None:
+        index = self._indices.get(id(owner))
+        if index is None or not self._branch or index in self._visited:
+            raise RuntimeError("Unexpected temporal expert visit outside the active branch.")
+        if torch.is_grad_enabled():
+            raise RuntimeError("Temporal expert execution is inference-only.")
+        if torch.cuda.current_stream(self.device) != self._compute_stream:
+            raise RuntimeError("Temporal expert execution changed compute streams.")
+        if tokens.device != self.device or tokens.dtype != torch.bfloat16:
+            raise ValueError("Temporal expert execution requires BF16 tokens on its configured CUDA device.")
+        if (tokens.ndim != 2 or indices.ndim != 2 or scores.shape != indices.shape
+                or indices.shape[0] != tokens.shape[0] or indices.shape[1] < 1):
+            raise ValueError("Temporal execution requires matching token-major route tensors.")
+        self._visited.add(index)
+        plan = None
+        if self._feature_cache is not None:
+            from mirai.core.models.compressed_weights.execution.dispatch_preprocess import build_dispatch_plan
+
+            plan = build_dispatch_plan(indices, scores, int(owner.num_experts), backend="counting_sort")
+        if self._history is not None:
+            counts = self._tables[self._branch][index, :int(owner.num_experts)]
+            if plan is not None:
+                counts.copy_(plan.counts)
+            else:
+                flat = indices.reshape(-1).to(torch.int64)
+                counts.scatter_add_(0, flat, torch.ones_like(flat, dtype=counts.dtype))
+        if self._feature_cache is None:
+            return None
+        assert plan is not None
+        from mirai.core.models.compressed_weights.execution.temporal import PackedTemporalExpertExecutor
+
+        top_k = int(indices.shape[1])
+        canonical_inputs = tokens.repeat_interleave(top_k, dim=0)
+        features = self._feature_cache.execute(
+            self._lineage(self.layers[index], self._branch), step=self._step,
+            inputs=canonical_inputs, expert_ids=indices.reshape(-1),
+            executor=PackedTemporalExpertExecutor(owner, plan),
+        )
+        return (features.reshape(tokens.shape[0], top_k, features.shape[1]).float()
+                * scores.float().unsqueeze(-1)).sum(dim=1).to(tokens.dtype)
+
+    def close(self) -> None:
+        try:
+            for _step, _host, event in self._pending.values():
+                event.synchronize()
+            self._pending.clear()
+            if self._prefetcher is not None:
+                self._prefetcher.cache.clear()
+        finally:
+            if self._feature_cache is not None:
+                self._feature_cache.reset(self.clip)
+            self._planner.release(self._route_reservation)
+
+
+__all__ = ["TemporalExpertLayer", "TemporalExpertLineage", "TemporalExpertRun", "TemporalRouteHistory", "TemporalWeightPrefetcher"]
