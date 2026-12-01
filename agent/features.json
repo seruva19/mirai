@@ -6229,6 +6229,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "sm120_native_grouped_fp8_fp4_mma",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "grouped_fp8_fp4_native"
+      ],
+      "config_keys": [
+        "memory.moe_gemm_backend_forward"
+      ],
+      "disabled_config": {
+        "memory.moe_gemm_backend_forward": ""
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/contracts/sm120_grouped_fp4.py",
+        "mirai/core/models/compressed_weights/contracts/sm120_grouped_fp4_gpu.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/microscaling_quant.py",
+      "readme_claim": "Routed FP8/FP4 reference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.16219",
+      "promotion_evidence": ""
+    },
+    {
       "name": "solo_4_2bit_selected_expert_optimizer_state",
       "kind": "adapter",
       "owner": "mirai/core/training/optim/low_bit_state.py",

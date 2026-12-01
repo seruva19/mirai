@@ -2061,7 +2061,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             "auto" if _force_reference
             else resolve_moe_gemm_backend("forward", device=tokens.device)
         )
-        native_quantized = not _force_reference and forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16"}
+        native_quantized = not _force_reference and forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4"}
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
         if get_active_moe_optimization_policy().moe_dispatch_counting_sort and (
             chunk_size <= 1 or self._whitening_calibration_observer is not None
@@ -2408,6 +2408,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             runner = self._run_direct_routed_batched_torch_grouped
         elif forward_backend == "deepgemm_fp8":
             runner = self._run_direct_routed_deepgemm_fp8
+        elif forward_backend in {"grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4"}:
+            runner = self._run_direct_routed_fp8_fp4
         else:  # auto or a format-owned primitive -> dispatch selects token layout
             mode = resolve_moe_dispatch_mode()
             if mode == "legacy":
@@ -2467,6 +2469,84 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             output=output,
             rotated=rotated,
         )
+
+    def _run_direct_routed_fp8_fp4(
+        self,
+        tokens: torch.Tensor,
+        top_scores: torch.Tensor,
+        top_indices: torch.Tensor,
+        *,
+        chunk_size: int,
+        output: torch.Tensor,
+        rotated: bool = False,
+    ) -> torch.Tensor:
+        """Evaluate sorted expert projections with MXFP8 activation quantization."""
+        del chunk_size, output
+        if rotated or self._quant_format not in {"mxfp4", "nvfp4"}:
+            raise RuntimeError("grouped FP8/FP4 reference requires uniform FP4 experts")
+        if self.has_external_weight_storage() or self.has_logical_expert_aliases():
+            raise RuntimeError("grouped FP8/FP4 reference requires resident unaliased expert payloads")
+        if self.has_ragged_intermediate_widths() or self._routed_adapter_gate is not None:
+            raise RuntimeError("grouped FP8/FP4 reference does not support ragged or gated experts")
+
+        from mirai.core.moe.runtime.routed_gemm import RoutedGroupLayout
+        from ..quantization.deepgemm_fp8 import routed_weighted_combine
+        from ..quantization.sm120_grouped_fp4 import (
+            GroupedFP4Payload, grouped_fp8_fp4_native, grouped_fp8_fp4_reference,
+        )
+
+        implementation = (
+            grouped_fp8_fp4_native
+            if resolve_moe_gemm_backend("forward", device=tokens.device) == "sm120_grouped_fp8_fp4"
+            else grouped_fp8_fp4_reference
+        )
+
+        sorted_assignment = torch.argsort(top_indices.reshape(-1), stable=True)
+        counts = torch.bincount(top_indices.reshape(-1), minlength=self.num_experts)
+        boundaries = counts.cumsum(0).to(torch.int32)
+        layout = RoutedGroupLayout(
+            boundaries=boundaries,
+            assignment_rows=sorted_assignment.to(torch.int64).contiguous(),
+            token_count=int(tokens.shape[0]), top_k=int(top_indices.shape[1]),
+            group_count=self.num_experts,
+        )
+        layout.validate(device=tokens.device)
+        source = torch.div(layout.assignment_rows, layout.top_k, rounding_mode="floor")
+        grouped_input = tokens.index_select(0, source)
+        ends = tuple(int(value) for value in boundaries.detach().cpu().tolist())
+
+        def project(key: str, inputs: torch.Tensor) -> torch.Tensor:
+            payload = GroupedFP4Payload(
+                getattr(self, f"{key}_mx").to(tokens.device),
+                getattr(self, f"{key}_mx_scale").to(tokens.device),
+                getattr(self, f"{key}_mx_global").to(tokens.device),
+                self._microscaling_meta[key],
+                self._nvfp4_scale_rule if self._quant_format == "nvfp4" else "standard",
+            )
+            result = implementation(inputs, payload, boundaries)
+            adapter = self.expert_lora[key] if key in self.expert_lora else None
+            if adapter is not None:
+                pieces = []
+                start = 0
+                for expert, stop in enumerate(ends):
+                    if stop > start:
+                        pieces.append(adapter(inputs[start:stop], expert_idx=expert))
+                    start = stop
+                if pieces:
+                    result = result + torch.cat(pieces)
+            return result
+
+        role = "gate" if self.expert_mlp_spec.uses_gated_product else "input"
+        primary = project(self.projection_for_role(role), grouped_input)
+        secondary = (
+            project(self.projection_for_role("up"), grouped_input)
+            if self.expert_mlp_spec.uses_gated_product else None
+        )
+        hidden = self._combine_expert_inputs(primary, secondary)
+        self._capture_routed_intermediates(hidden, layout.assignment_rows)
+        projected = project(self.projection_for_role("down"), hidden)
+        self._capture_routed_outputs(projected, layout.assignment_rows)
+        return routed_weighted_combine(projected, layout, top_scores).to(tokens.dtype)
 
     def _run_direct_routed_deepgemm_fp8(
         self,

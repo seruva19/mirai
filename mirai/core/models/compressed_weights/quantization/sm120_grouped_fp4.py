@@ -1,0 +1,267 @@
+"""Routed MXFP8-by-FP4 reference and optional SM120 operator discovery.
+
+MX formats use UE8M0 scales per 32 values. NVFP4 uses E4M3 scales per
+16 values and one FP32 decode multiplier per expert. The 4over6 quantizer
+selects existing payload values and does not change this decoding convention.
+The SM120 mixed-MMA design is described in https://arxiv.org/abs/2611.16219.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+from .microscaling_quant import (
+    MicroscalingMeta,
+    dequantize_microscaling,
+    normalize_nvfp4_scale_rule,
+    quantize_microscaling,
+    validate_microscaling_payload,
+)
+
+
+@dataclass(frozen=True)
+class GroupedFP4Payload:
+    """One fixed [N,K] FP4 matrix per group in Mirai's canonical layout."""
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+    global_scales: torch.Tensor
+    meta: MicroscalingMeta
+    nvfp4_scale_rule: str = "standard"
+
+    def validate(self) -> None:
+        if self.meta.format not in {"mxfp4", "nvfp4"} or len(self.meta.shape) != 2:
+            raise ValueError("grouped FP4 requires MXFP4 or NVFP4 matrix metadata")
+        if any(int(size) <= 0 for size in self.meta.shape):
+            raise ValueError("grouped FP4 matrix dimensions must be positive")
+        if self.codes.ndim != 3 or self.scales.ndim != 2 or self.global_scales.ndim != 1:
+            raise ValueError("grouped FP4 payload must have one leading expert axis")
+        if not (self.codes.device == self.scales.device == self.global_scales.device):
+            raise ValueError("grouped FP4 payload tensors must share a device")
+        if self.global_scales.dtype != torch.float32:
+            raise ValueError("grouped FP4 global scales must use FP32 decode multipliers")
+        if any(t.requires_grad for t in (self.codes, self.scales, self.global_scales)):
+            raise ValueError("grouped FP4 payload must be frozen")
+        rule = normalize_nvfp4_scale_rule(self.nvfp4_scale_rule)
+        if self.meta.format != "nvfp4" and rule != "standard":
+            raise ValueError("adaptive scale rules require NVFP4")
+        validate_microscaling_payload(self.codes, self.scales, self.global_scales, self.meta)
+
+
+@dataclass(frozen=True)
+class GroupedFP4Layout:
+    """Data-row endpoints and truthful CUTLASS offset-divisibility promise."""
+
+    ends: tuple[int, ...]
+    rows: int
+    columns: int
+    weight_format: str
+
+    def validate(self) -> None:
+        if self.rows < 0 or self.columns <= 0:
+            raise ValueError("routed rows must be nonnegative and K positive")
+        if self.weight_format not in {"mxfp4", "nvfp4"}:
+            raise ValueError("unsupported grouped FP4 format")
+        if any(v < 0 for v in self.ends) or any(b < a for a, b in zip(self.ends, self.ends[1:])):
+            raise ValueError("group boundaries must be nonnegative and nondecreasing")
+        if (self.ends[-1] if self.ends else 0) != self.rows:
+            raise ValueError("last group boundary must equal routed rows")
+
+    @property
+    def offset_divisibility(self) -> int:
+        self.validate()
+        for divisor in (128, 64):
+            if all(end % divisor == 0 for end in self.ends):
+                return divisor
+        return 1
+
+    @property
+    def row_aligned_payload(self) -> bool:
+        # MXFP8 activation blocks are 32 values; FP4 bytes pack two values.
+        block = 16 if self.weight_format == "nvfp4" else 32
+        return self.columns % 2 == 0 and self.columns % block == 0 and self.columns % 32 == 0
+
+
+def grouped_scale_atoms(blocks: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, tuple[int, ...]]:
+    """Pad each [rows, K-blocks] scale matrix independently to 128x4 atoms.
+
+    The swizzle and per-group padding follow the CUTLASS grouped operator
+    documentation: https://docs.nvidia.com/cutlass/latest/media/docs/operators/tutorials/010_moe_grouped_gemm.html
+    Returned offsets are byte offsets only for one-byte scale tensors.
+    """
+    if not blocks:
+        raise ValueError("at least one scale block is required")
+    first = blocks[0]
+    if first.ndim != 2 or first.element_size() != 1:
+        raise ValueError("scale blocks must be rank-2 and use one-byte elements")
+    chunks = []
+    offsets = [0]
+    for block in blocks:
+        if block.ndim != 2 or block.dtype != first.dtype or block.device != first.device:
+            raise ValueError("scale blocks must share rank, dtype, and device")
+        rows, columns = block.shape
+        if rows == 0 or columns == 0:
+            chunk = block.new_empty((0,))
+        else:
+            padded = torch.nn.functional.pad(block, (0, (-columns) % 4, 0, (-rows) % 128))
+            chunk = padded.reshape(-1, 4, 32, padded.shape[1] // 4, 4).permute(0, 3, 2, 1, 4).contiguous().view(-1)
+        chunks.append(chunk)
+        offsets.append(offsets[-1] + int(chunk.numel()))
+    return torch.cat(chunks), tuple(offsets)
+
+
+def _ends(boundaries: torch.Tensor, *, rows: int, columns: int, fmt: str) -> GroupedFP4Layout:
+    if boundaries.ndim != 1 or boundaries.dtype not in (torch.int32, torch.int64):
+        raise ValueError("group boundaries must be an int32 or int64 vector")
+    layout = GroupedFP4Layout(tuple(int(v) for v in boundaries.detach().cpu().tolist()), rows, columns, fmt)
+    layout.validate()
+    return layout
+
+
+def _native_forward(inputs, codes, scales, global_scales, meta, ends):
+    """Discover and run only a provider-declared SM120 mixed-operand operator."""
+    if inputs.device.type != "cuda" or torch.cuda.get_device_capability(inputs.device) != (12, 0):
+        raise RuntimeError("native grouped FP8/FP4 requires CUDA SM120")
+    if inputs.dtype != torch.bfloat16:
+        raise RuntimeError("native grouped FP8/FP4 requires BF16 activations and output")
+    k = int(meta.shape[1])
+    layout = GroupedFP4Layout(ends, int(inputs.shape[0]), k, meta.format)
+    if not layout.row_aligned_payload:
+        raise RuntimeError("native grouped FP8/FP4 requires row-aligned K divisible by 32")
+    if not all(hasattr(torch, name) for name in ("float8_e4m3fn", "float8_e8m0fnu", "float4_e2m1fn_x2")):
+        raise RuntimeError("native grouped FP8/FP4 requires PyTorch FP8, E8M0, and packed FP4 dtypes")
+    try:
+        import cutlass.operators as ops
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("native grouped FP8/FP4 requires CUTLASS Operator API") from exc
+    if not inputs.shape[0]:
+        return inputs.new_empty((0, meta.shape[0]))
+    groups, n = int(codes.shape[0]), int(meta.shape[0])
+    x_codes, x_scales, _, _ = quantize_microscaling("mxfp8_e4m3", inputs)
+    x_matrix = x_codes.reshape(-1, k).contiguous().view(torch.float8_e4m3fn)
+    w_matrix = codes.reshape(groups, n, k // 2).contiguous().view(torch.float4_e2m1fn_x2).transpose(1, 2)
+    x_scale_matrix = x_scales.reshape(-1, k // 32)
+    weight_block = int(meta.block_size)
+    w_scale_matrix = scales.reshape(groups, n, k // weight_block)
+    starts = (0, *ends[:-1])
+    x_atoms, _ = grouped_scale_atoms(tuple(x_scale_matrix[a:b] for a, b in zip(starts, ends)))
+    w_atoms, _ = grouped_scale_atoms(tuple(w_scale_matrix[g] for g in range(groups)))
+    x_rows = sum(((b - a + 127) // 128) * 128 for a, b in zip(starts, ends))
+    x_columns = ((k // 32 + 3) // 4) * 4
+    x_atoms = x_atoms.view(x_rows, x_columns).view(torch.float8_e8m0fnu)
+    w_scale_dtype = torch.float8_e4m3fn if meta.format == "nvfp4" else torch.float8_e8m0fnu
+    w_atoms = w_atoms.view(groups, -1).view(w_scale_dtype)
+    output = torch.empty((inputs.shape[0], n), dtype=torch.bfloat16, device=inputs.device)
+    boundaries = torch.tensor(ends, dtype=torch.int32, device=inputs.device)
+    try:
+        epilogue = None
+        weight_mode = ops.ScaleMode.Blockwise1x32
+        if meta.format == "nvfp4":
+            weight_mode = ops.ScaleMode.Blockwise1x16
+            epilogue = ops.PerGroupScaleEpilogueArguments(
+                global_scale_a=torch.ones(groups, dtype=torch.float32, device=inputs.device),
+                global_scale_b=global_scales,
+            )
+        args = ops.IndexPtrGroupedGemmArguments(
+            A=ops.ScaledOperand(x_matrix, x_atoms, ops.ScaleMode.Blockwise1x32, ops.ScaleSwizzleMode.Swizzle32x4x4),
+            B=ops.ScaledOperand(w_matrix, w_atoms, weight_mode, ops.ScaleSwizzleMode.Swizzle32x4x4),
+            out=output, accumulator_type=torch.float32, offsets=boundaries, offsets_along="m",
+            epilogue=epilogue, offsets_value_divisibility=layout.offset_divisibility,
+        )
+        candidates = [
+            operator for operator in ops.get_operators(args)
+            if operator.metadata.supports(args, target_sm="120a")
+        ]
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise RuntimeError("CUTLASS Operator API does not support this mixed FP8/FP4 contract") from exc
+    if not candidates:
+        raise RuntimeError("no SM120 CUTLASS grouped operator supports these mixed FP8/FP4 operands and layout")
+    operator = candidates[0]
+    requirement = operator.get_workspace_size(args)
+    workspace = None
+    if requirement.size_bytes:
+        workspace = ops.workspace.Workspace(
+            torch.empty(requirement.size_bytes, dtype=torch.uint8, device=inputs.device),
+            alignment_bytes=requirement.ptr_alignment,
+        )
+        operator.initialize_workspace(args, workspace)
+    operator.run(args, workspace=workspace)
+    return output.to(inputs.dtype)
+
+
+class _GroupedFP8FP4Reference(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inputs, codes, scales, global_scales, meta, ends, native):
+        ctx.save_for_backward(codes, scales, global_scales)
+        ctx.meta, ctx.ends, ctx.input_dtype = meta, ends, inputs.dtype
+        if native:
+            return _native_forward(inputs, codes, scales, global_scales, meta, ends)
+        pieces = []
+        start = 0
+        for group, stop in enumerate(ends):
+            if stop > start:
+                rows = inputs[start:stop]
+                k = int(rows.shape[1])
+                padded = torch.nn.functional.pad(rows, (0, (-k) % 32))
+                x_codes = quantize_microscaling("mxfp8_e4m3", padded)
+                x = dequantize_microscaling(*x_codes, dtype=torch.float32, device=inputs.device)[:, :k]
+                weight = dequantize_microscaling(
+                    codes[group], scales[group], global_scales[group], meta,
+                    dtype=torch.float32, device=inputs.device,
+                )
+                with torch.autocast(device_type=inputs.device.type, enabled=False):
+                    pieces.append(x @ weight.t())
+            start = stop
+        result = torch.cat(pieces) if pieces else inputs.new_empty((0, meta.shape[0]), dtype=torch.float32)
+        return result.to(inputs.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        codes, scales, global_scales = ctx.saved_tensors
+        pieces = []
+        start = 0
+        for group, stop in enumerate(ctx.ends):
+            if stop > start:
+                weight = dequantize_microscaling(
+                    codes[group], scales[group], global_scales[group], ctx.meta,
+                    dtype=torch.float32, device=grad_output.device,
+                )
+                with torch.autocast(device_type=grad_output.device.type, enabled=False):
+                    pieces.append(grad_output[start:stop].float() @ weight)
+            start = stop
+        dx = torch.cat(pieces) if pieces else grad_output.new_empty((0, ctx.meta.shape[1]), dtype=torch.float32)
+        return dx.to(ctx.input_dtype), None, None, None, None, None, None
+
+
+def grouped_fp8_fp4_reference(
+    inputs: torch.Tensor, payload: GroupedFP4Payload, boundaries: torch.Tensor,
+) -> torch.Tensor:
+    """Quantized forward with straight-through activation gradient and frozen weights."""
+    return _grouped_fp8_fp4(inputs, payload, boundaries, native=False)
+
+
+def grouped_fp8_fp4_native(
+    inputs: torch.Tensor, payload: GroupedFP4Payload, boundaries: torch.Tensor,
+) -> torch.Tensor:
+    """Run an exact matching SM120 CUTLASS candidate or raise without fallback."""
+    return _grouped_fp8_fp4(inputs, payload, boundaries, native=True)
+
+
+def _grouped_fp8_fp4(inputs, payload, boundaries, *, native: bool):
+    payload.validate()
+    if inputs.ndim != 2 or not inputs.is_floating_point():
+        raise ValueError("grouped input must be a floating-point matrix")
+    if boundaries.device != inputs.device:
+        raise ValueError("group boundaries and inputs must share a device")
+    if int(inputs.shape[1]) != payload.meta.shape[1]:
+        raise ValueError("grouped input and weight K must agree")
+    if payload.codes.device != inputs.device:
+        raise ValueError("grouped FP4 weights and inputs must share a device")
+    layout = _ends(boundaries, rows=int(inputs.shape[0]), columns=int(inputs.shape[1]), fmt=payload.meta.format)
+    if len(layout.ends) != int(payload.codes.shape[0]):
+        raise ValueError("group count must match packed expert weights")
+    return _GroupedFP8FP4Reference.apply(
+        inputs, payload.codes, payload.scales, payload.global_scales, payload.meta, layout.ends, native,
+    )

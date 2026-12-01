@@ -1,0 +1,165 @@
+"""Contracts for routed MXFP8 activation and frozen FP4 weight reference math."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+    dequantize_microscaling,
+    quantize_microscaling,
+)
+from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import (
+    GroupedFP4Layout,
+    GroupedFP4Payload,
+    grouped_fp8_fp4_reference,
+    grouped_scale_atoms,
+)
+
+
+def _payload(fmt, rule, *, device, k=33, n=7):
+    weights = torch.randn(3, n, k, device=device)
+    weights[1] *= 3
+    items = [quantize_microscaling(fmt, w, nvfp4_scale_rule=rule) for w in weights]
+    return GroupedFP4Payload(
+        torch.stack([p[0] for p in items]), torch.stack([p[1] for p in items]),
+        torch.stack([p[2] for p in items]), items[0][3], rule,
+    )
+
+
+def _manual(x, payload, ends, a, b):
+    pieces = []
+    start = 0
+    for group, end in enumerate(ends):
+        if end > start:
+            part = x[start:end]
+            padded = torch.nn.functional.pad(part, (0, (-part.shape[1]) % 32))
+            quantized = quantize_microscaling("mxfp8_e4m3", padded)
+            decoded = dequantize_microscaling(*quantized, dtype=torch.float32, device=x.device)[:, :part.shape[1]]
+            ste = part + (decoded - part).detach()
+            weight = dequantize_microscaling(
+                payload.codes[group], payload.scales[group], payload.global_scales[group], payload.meta,
+                dtype=torch.float32, device=x.device,
+            )
+            pieces.append(ste @ weight.t() + part @ a[group] @ b[group])
+        start = end
+    return torch.cat(pieces) if pieces else x.new_empty((0, payload.meta.shape[0])) + x.sum() * 0
+
+
+@pytest.mark.parametrize("fmt,rule", [("mxfp4", "standard"), ("nvfp4", "standard"), ("nvfp4", "4over6_mse"), ("nvfp4", "4over6_mae")])
+def test_reference_output_loss_input_and_adapter_gradients(fmt, rule):
+    torch.manual_seed(42)
+    payload = _payload(fmt, rule, device="cpu")
+    x = torch.randn(7, 33, requires_grad=True)
+    xr = x.detach().clone().requires_grad_()
+    a = torch.randn(3, 33, 2, requires_grad=True)
+    b = torch.randn(3, 2, 7, requires_grad=True)
+    ar = a.detach().clone().requires_grad_()
+    br = b.detach().clone().requires_grad_()
+    ends = (3, 3, 7)
+    boundaries = torch.tensor(ends, dtype=torch.int32)
+    actual = grouped_fp8_fp4_reference(x, payload, boundaries)
+    adapter = torch.cat([x[:3] @ a[0] @ b[0], x[3:] @ a[2] @ b[2]])
+    actual = actual + adapter
+    expected = _manual(xr, payload, ends, ar, br)
+    loss = actual.square().mean()
+    expected_loss = expected.square().mean()
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(loss, expected_loss, rtol=1e-5, atol=1e-5)
+    gradients = torch.autograd.grad(loss, (x, a, b))
+    expected_gradients = torch.autograd.grad(expected_loss, (xr, ar, br))
+    for actual_grad, expected_grad in zip(gradients, expected_gradients):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-5, atol=1e-5)
+    assert torch.count_nonzero(gradients[1][1]) == 0
+    assert torch.count_nonzero(gradients[2][1]) == 0
+
+
+def test_empty_groups_and_no_saved_dense_bf16_weight():
+    payload = _payload("nvfp4", "4over6_mse", device="cpu", k=32, n=11)
+    empty = torch.empty(0, 32, requires_grad=True)
+    output = grouped_fp8_fp4_reference(empty, payload, torch.tensor([0, 0, 0]))
+    assert output.shape == (0, 11)
+    output.sum().backward()
+    assert empty.grad.shape == empty.shape
+    x = torch.randn(3, 32, dtype=torch.bfloat16, requires_grad=True)
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t) or t, lambda t: t):
+        y = grouped_fp8_fp4_reference(x, payload, torch.tensor([1, 1, 3]))
+    assert not any(t.dtype == torch.bfloat16 and tuple(t.shape) == (11, 32) for t in saved)
+    y.float().sum().backward()
+    assert x.grad is not None
+
+
+def test_layout_and_scale_atoms_preserve_per_group_boundaries():
+    assert GroupedFP4Layout((3, 3, 7), 7, 33, "nvfp4").offset_divisibility == 1
+    assert not GroupedFP4Layout((3, 3, 7), 7, 33, "nvfp4").row_aligned_payload
+    assert GroupedFP4Layout((64, 64, 128), 128, 128, "mxfp4").offset_divisibility == 64
+    assert GroupedFP4Layout((128, 128, 256), 256, 128, "mxfp4").offset_divisibility == 128
+    source = (torch.arange(6, dtype=torch.uint8).reshape(2, 3), torch.empty((0, 3), dtype=torch.uint8), torch.arange(5, dtype=torch.uint8).reshape(1, 5))
+    packed, offsets = grouped_scale_atoms(source)
+    assert offsets == (0, 512, 512, 1536)
+    for group, block in enumerate(source):
+        if not block.numel():
+            continue
+        padded_cols = (block.shape[1] + 3) // 4 * 4
+        restored = packed[offsets[group]:offsets[group + 1]].reshape(1, padded_cols // 4, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(128, padded_cols)
+        assert torch.equal(restored[:block.shape[0], :block.shape[1]], block)
+    with pytest.raises(ValueError, match="nondecreasing"):
+        GroupedFP4Layout((3, 2, 7), 7, 32, "mxfp4").validate()
+
+
+def test_unaligned_activation_blocks_are_row_local():
+    payload = _payload("mxfp4", "standard", device="cpu", k=33, n=7)
+    rows = torch.randn(2, 33)
+    baseline = grouped_fp8_fp4_reference(rows, payload, torch.tensor([2, 2, 2]))
+    changed = rows.clone()
+    changed[1].mul_(1000)
+    result = grouped_fp8_fp4_reference(changed, payload, torch.tensor([2, 2, 2]))
+    torch.testing.assert_close(result[0], baseline[0], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("fmt,rule", [("mxfp4", "standard"), ("nvfp4", "standard"), ("nvfp4", "4over6_mse"), ("nvfp4", "4over6_mae")])
+def test_weight_quantization_stays_within_reference_tolerance(fmt, rule):
+    torch.manual_seed(74)
+    weight = torch.randn(64, 128)
+    data = quantize_microscaling(fmt, weight, nvfp4_scale_rule=rule)
+    decoded = dequantize_microscaling(*data, dtype=torch.float32, device=weight.device)
+    cosine = torch.nn.functional.cosine_similarity(weight.flatten(), decoded.flatten(), dim=0)
+    relative_rmse = (weight - decoded).square().mean().sqrt() / weight.square().mean().sqrt()
+    assert cosine.item() >= 0.97
+    assert relative_rmse.item() <= 0.3
+
+
+def test_reference_autocast_does_not_change_fp32_matmul():
+    torch.manual_seed(51)
+    payload = _payload("mxfp4", "standard", device="cpu", k=32, n=7)
+    x = torch.randn(7, 32, requires_grad=True)
+    expected = grouped_fp8_fp4_reference(x, payload, torch.tensor([3, 3, 7]))
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        actual = grouped_fp8_fp4_reference(x, payload, torch.tensor([3, 3, 7]))
+        gradient = torch.autograd.grad(actual.sum(), x)[0]
+    reference_gradient = torch.autograd.grad(expected.sum(), x)[0]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(gradient, reference_gradient, rtol=0, atol=0)
+
+
+def test_opt_in_executes_direct_routed_mlp_and_gradients():
+    from mirai.core.models.compressed_weights import CompressedGroupedExperts
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
+
+    torch.manual_seed(55)
+    host = CompressedGroupedExperts.from_empty(
+        num_experts=3, quant_format="nvfp4", nvfp4_scale_rule="4over6_mae",
+        expert_weight_access="active_dequant",
+    )
+    for key in ("w1", "w2", "w3"):
+        host.load_dense_weight(key, torch.randn(3, 32, 32) / 8)
+    adapter = host.attach_expert_lora(tensor_name="w1", adapter_name="default", rank=2, alpha=2)
+    x = torch.randn(5, 32, requires_grad=True)
+    scores = torch.randn(5, 1, requires_grad=True)
+    indices = torch.tensor([[0], [2], [0], [2], [2]])
+    with active_moe_optimization_policy(MoEOptimizationPolicy(moe_gemm_backend_forward="grouped_fp8_fp4_ref")):
+        output = host.run_direct_routed(x, scores, indices)
+    assert output.shape == x.shape
+    grads = torch.autograd.grad(output.square().sum(), (x, scores, *adapter.parameters()))
+    assert all(grad is not None and torch.isfinite(grad).all() for grad in grads)

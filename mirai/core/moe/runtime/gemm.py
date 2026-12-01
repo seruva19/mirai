@@ -50,7 +50,7 @@ except ModuleNotFoundError:  # pragma: no cover - torch-less static analysis
 
 MOE_GEMM_BACKENDS = (
     "auto", "bmm", "persistent", "torch_grouped", "deepgemm_fp8",
-    "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16",
+    "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4",
 )
 MOE_GEMM_ROLES = ("forward", "dx", "dw")
 
@@ -208,6 +208,16 @@ def probe_backend(name: str, *, device=None) -> BackendProbe:
         )
     if name == "bmm":
         return BackendProbe("bmm", True, "torch.bmm padded primitive (device-agnostic)")
+    if name == "grouped_fp8_fp4_ref":
+        return BackendProbe(name, True, "routed MXFP8-by-FP4 reference")
+    if name == "sm120_grouped_fp8_fp4":
+        if device is not None and getattr(device, "type", None) != "cuda":
+            return BackendProbe(name, False, "sm120_grouped_fp8_fp4 requires a CUDA device")
+        if _cuda_capability(device) != (12, 0):
+            return BackendProbe(name, False, "sm120_grouped_fp8_fp4 requires CUDA SM120")
+        if importlib.util.find_spec("cutlass") is None:
+            return BackendProbe(name, False, "sm120_grouped_fp8_fp4 requires CUTLASS Operator API")
+        return BackendProbe(name, True, "SM120 detected; the exact operator is discovered at execution")
     if name in {"persistent", "triton_nf4_w4a16"}:
         probe = _requires_cuda_sm80(
             name, device, label=(
@@ -577,7 +587,7 @@ def resolve_moe_gemm_backend(role: str, *, device=None) -> str:
     backend = _role_backend(role)
     if backend == "":
         backend = _main_backend()
-    if backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16"} and role != "forward":
+    if backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4"} and role != "forward":
         raise RuntimeError(
             f"{backend} is a forward-only backend; frozen-weight Dgrad remains "
             "high precision and adapter gradients remain in the adapter path."

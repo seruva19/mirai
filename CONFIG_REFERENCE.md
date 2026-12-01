@@ -4396,7 +4396,7 @@ Grouped-GEMM primitive below `moe_dispatch`. `auto` inherits dispatch selection;
 
 - **Type:** str
 - **Default:** `""`
-- **Allowed / range:** `""` (inherit), `auto`, `bmm`, `persistent`, `torch_grouped`, `deepgemm_fp8`, `scaled_mm_fp8`, `scaled_mm_fp4`, `triton_nf4_w4a16`
+- **Allowed / range:** `""` (inherit), `auto`, `bmm`, `persistent`, `torch_grouped`, `deepgemm_fp8`, `scaled_mm_fp8`, `scaled_mm_fp4`, `triton_nf4_w4a16`, `grouped_fp8_fp4_ref`, `sm120_grouped_fp8_fp4`
 
 Forward matmul override. `deepgemm_fp8` uses stored 128×128 FP8 weights and online 1×128 activation scales; it requires `frozen_weight_quantization="fp8"`, DeepGEMM, CUDA SM90, and expert widths divisible by 128. Routed execution accepts stable unequal group boundaries, including empty groups, gathers token rows before the role-specific FP8 projection, and combines grouped output rows directly into weighted token results without an assignment-order output buffer. Input gradients remain high precision, and routing-coefficient and adapter gradients remain differentiable through the adjacent combine and adapter seams.
 
@@ -4411,6 +4411,23 @@ weights, Blackwell CUDA, and PyTorch support for the requested scale recipe.
 It quantizes activations to the matching FP4 format at execution time,
 reorders block scales for the native kernel, and retains reference input
 gradients. Input channels must align to the stored scale block.
+
+`grouped_fp8_fp4_ref` is an experimental, device-independent reference for
+routed compressed experts. It quantizes each group's activations to MXFP8,
+decodes the stored MXFP4 or NVFP4 weight with its own global scale, and uses
+FP32 accumulation. The input gradient uses the decoded frozen weight; LoRA and
+routing coefficients remain differentiable. It requires resident unaliased
+uniform FP4 weights, `expert_weight_access="active_dequant"` or
+`"chunked_dequant"`, the torch expert backend, host routing, standard expert
+autograd, and disabled routed-GEMM fusion. It does not select a native SM120
+grouped mixed-precision kernel.
+
+`sm120_grouped_fp8_fp4` requests the same routed operation from a CUTLASS
+Operator API provider on CUDA SM120. It requires BF16 activations and output,
+row-aligned input channels divisible by 32, and a provider that advertises the
+exact mixed operand types, scale layouts, epilogue, boundaries, and SM120 target. NVFP4 uses the stored
+per-expert global scale as a decode multiplier. Missing operators or unsupported
+layouts fail explicitly. The optional CUTLASS package is imported on use.
 
 `triton_nf4_w4a16` is experimental for double-quantized NF4 compressed
 linear layers and routed experts. It requires Triton, CUDA SM80 or newer, and

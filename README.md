@@ -554,6 +554,8 @@ configuration and compatibility rules are documented in
   Export and import reject other provider-declared layouts.
 - **Role-specific grouped backward selection** — Forward and input-gradient
   grouped GEMMs may select different capability-checked backends.
+- **Routed FP8/FP4 reference** — An opt-in path evaluates MXFP8 activations
+  against frozen MXFP4 or NVFP4 experts with differentiable adapters.
 - **Experimental PyTorch GEMM and graph options** — Optional public grouped
   weight gradients, FP8 residual accumulation, and compiler budget settings
   are selected through configuration and checked against runtime capabilities.
