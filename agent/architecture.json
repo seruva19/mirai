@@ -42,7 +42,7 @@
         "name": "lingbot_video",
         "root": "mirai/core/models/lingbot_video",
         "authority": "mirai/core/models/lingbot_video/pipeline.py",
-        "search_terms": ["LingBotVideoPipeline", "LingBotVideoModelFamilyProvider", "LearnedExpertPrefetchRun"]
+        "search_terms": ["LingBotVideoPipeline", "LingBotVideoModelFamilyProvider", "LearnedExpertPrefetchRun", "LingBotTheseusTeacher"]
       },
       {
         "name": "magi2_preview",
@@ -138,7 +138,7 @@
       "name": "training",
       "root": "mirai/core/training",
       "authority": "mirai/core/training/lifecycle/training_session.py",
-      "search_terms": ["TrainingSession", "TrainingPolicy", "DispersiveLossController", "RuntimeContract"]
+      "search_terms": ["TrainingSession", "TrainingPolicy", "DispersiveLossController", "RuntimeContract", "TheseusTrainingPolicy"]
     },
     {
       "name": "training_runtime",
@@ -162,7 +162,7 @@
       "name": "training_objectives",
       "root": "mirai/core/training/objectives",
       "authority": "mirai/core/training/objectives/engine.py",
-      "search_terms": ["TrainingObjective", "TrainingLossResult", "SharpMoETrajectoryObjective", "loss weighting", "timestep sampling"]
+      "search_terms": ["TrainingObjective", "TrainingLossResult", "SharpMoETrajectoryObjective", "TheseusQAD", "PlainInt4ExpertExecutor", "loss weighting", "timestep sampling"]
     },
     {
       "name": "training_observability",

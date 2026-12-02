@@ -170,6 +170,7 @@ class ModelFamilyProvider:
     expert_input_scale: bool = False
     routing_mode_agreement_evidence: bool = False
     post_compression_router_repair: bool = False
+    theseus_qad: bool = False
     config_defaults_name: str = ""
     # Release-evidence contract: whether this family may appear in release
     # evidence and whether it is eligible for release promotion. Family-specific rules live in
@@ -191,6 +192,11 @@ class ModelFamilyProvider:
                 f"Model family '{self.model_type}' registered no pipeline type."
             )
         return self.pipeline_type
+
+    def build_theseus_qad_teacher(self, pipeline: Any, *, max_bytes: int) -> Any:
+        """Capture the provider's deliberately selected immutable base teacher."""
+        _ = (pipeline, max_bytes)
+        raise ValueError(f"Model family '{self.model_type}' does not support Theseus QAD.")
 
     def is_native_model(self) -> bool:
         return bool(self.native)

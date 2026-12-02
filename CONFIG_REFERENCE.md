@@ -2294,8 +2294,8 @@ acceptable numerical and held-out quality changes for the intended workload.
 Such model and GPU evidence is not established by the CPU reference contracts.
 
 The Python reference also exposes transpose-invariant FP4 weight tiles,
-Hadamard/MS-EDEN, and teacher-forced Theseus QAD. Theseus QAD remains a
-standalone reference without an integrated model-family trainer stage.
+Hadamard/MS-EDEN, and teacher-forced Theseus QAD. The native Theseus policy is
+described under [`policy_options`](#policy_options).
 
 ### `backward_compaction_mode`
 
@@ -2948,6 +2948,62 @@ work to positive element chunks (default `1048576`). Applied-step and
 projection counters are checkpointed. Quantized, paged, stochastic-rounding,
 CPU-offloaded, sparse-gradient, and multi-device optimizer states are rejected
 rather than approximating the momentum anchor.
+
+Built-in `training.policy_options.theseus_qad` is experimental and default-off.
+Select the original model as the teacher explicitly and provide a teacher
+memory limit:
+
+```toml
+[training.policy_options.theseus_qad]
+enabled = true
+teacher = "base"
+warmup_steps = 100
+gamma = 1.0
+max_teacher_mib = 65536
+```
+
+`warmup_steps` must be positive and smaller than `training.max_steps`; `gamma`
+is finite and non-negative. The binary-merge schedule distributes exactly that
+many successful optimizer updates among widths 1, 2, 4, and so on through the
+full native transformer depth. Each segment starts at its corresponding frozen
+teacher activation and minimizes the sum of segment L1 losses. A skipped update
+does not advance the schedule. The remaining updates use the configured task
+objective. Gradient accumulation is supported, with physical `batch_size=1`.
+
+This provider covers resident LingBot token-choice native loop experts with
+`adapter.type="selected_expert"`, `adapter.expert_selection="all"`, explicit
+`optimizer.selected_expert_ids`, and a deferred selected-expert optimizer. All
+routed expert projections use a symmetric signed INT4 weight and activation
+reference with per-row groups of 32 and straight-through gradients; only selected
+expert rows are updated. Attention, router and shared-expert projections retain
+their ordinary precision. The materialized reference decodes its operands and
+does not provide an INT4 GEMM or a resource-improvement claim. Exported expert
+rows do not install this training-time execution policy in inference.
+
+The teacher is a separate, frozen copy of the complete base transformer before
+adapter setup or checkpoint restore. `max_teacher_mib` must cover all its
+parameters and buffers, counting at least four bytes per floating element; it
+does not cover the student, activation tensors, quantization scratch or transient
+allocation overhead. The teacher occupies host RAM, and also the compute device
+during warm-up. It returns to host RAM when warm-up ends. Checkpoints bind a
+SHA-256 fingerprint of the original teacher tensors, model block layout,
+schedule, configuration and selected-expert state. A changed teacher, schedule,
+or completed-step count is rejected on resume.
+
+The policy requires unmasked, unweighted text-to-video flow matching and excludes
+regularization records, non-unit source weights, other active training policies,
+mutable routing, auxiliary expert objectives, low-bit recipes, compression,
+block swapping, train-state or activation offload, activation checkpointing,
+automatic hardware tiers, compilation and token chunking. Set `model.params.moe_balance_mode="off"` or
+`model.params.moe_aux_loss_weight=0`. Standard expert autograd and disabled
+routed GEMM are required. No other family or runtime is implied.
+
+CPU and CUDA contract sources are `mirai/core/training/policies/contracts/theseus_qad.py`
+and `mirai/core/training/policies/contracts/theseus_qad_gpu.py`. For evaluation,
+compare paired runs with and without warm-up on identical batches, noise and
+selected-expert plans. Measure output and gradient agreement against the INT4
+reference, held-out video quality, step latency, peak VRAM and host RAM; no
+Mirai-specific quality or resource improvement is established.
 
 Built-in `training.policy_options.alto_deoscillation` is experimental and
 default-off. Set `enabled=true` with `training.fp4_training_recipe` set to

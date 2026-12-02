@@ -408,6 +408,7 @@ class Trainer:
             prediction_auxiliary_losses=(
                 self.training_policies.prediction_auxiliary_losses
             ),
+            prepared_loss=self.training_policies.prepared_loss,
         )
 
     def compute_loss(

@@ -60,6 +60,10 @@ def apply_resume_checkpoint(
         rng=rng,
         config=config,
     )
+    policies = getattr(trainer, "training_policies", None)
+    validate_steps = getattr(policies, "validate_completed_steps", None)
+    if callable(validate_steps):
+        validate_steps(int(restored_state.global_step))
     if runtime_overrides is not None:
         from mirai.core.training.control.live_control_actions import (
             load_training_runtime_overrides_state,

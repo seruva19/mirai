@@ -764,6 +764,12 @@ configuration and compatibility rules are documented in
   See [`fp4_training_recipe`](CONFIG_REFERENCE.md#fp4_training_recipe)
   for supported execution and evaluation requirements.
   [(papers)](https://arxiv.org/abs/2607.24953)
+- **Theseus QAD for routed experts** — Experimental, default-off progressive
+  teacher-forced distillation for resident LingBot selected-expert training,
+  with a plain INT4 projection reference. See
+  [`policy_options`](CONFIG_REFERENCE.md#policy_options) for teacher memory,
+  supported scope, checkpoint lineage and evaluation.
+  [(paper)](https://arxiv.org/abs/2609.33601)
 - **ALTO selected-expert de-oscillation** — An experimental, default-off
   post-update policy for the resident hybrid FP4 training reference. See
   [`policy_options`](CONFIG_REFERENCE.md#policy_options) for selected-row

@@ -163,6 +163,7 @@ def compute_training_loss(
     training: bool = True,
     gradient_accumulation: int | None = None,
     prediction_auxiliary_losses: Callable[..., Mapping[str, Any]] | None = None,
+    prepared_loss: Callable[..., TrainingLossResult | None] | None = None,
 ) -> TrainingLossResult:
     prepare_kwargs: dict[str, Any] = {
         "batch": batch,
@@ -196,6 +197,15 @@ def compute_training_loss(
             noise=inputs.noise,
             timesteps=objective_timesteps,
         )
+    if training and prepared_loss is not None:
+        override = prepared_loss(
+            pipeline=pipeline, inputs=inputs,
+            gradient_accumulation=max(int(accumulation), 1),
+        )
+        if override is not None:
+            if not isinstance(override, TrainingLossResult):
+                raise TypeError("A prepared training loss must be a TrainingLossResult.")
+            return override
     prediction = objective.predict(
         inputs=inputs,
         predict=predict,

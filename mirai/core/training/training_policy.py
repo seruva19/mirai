@@ -66,6 +66,12 @@ class TrainingPolicy:
     def configure_pipeline(self, pipeline: Any) -> None:
         _ = pipeline
 
+    def validate_peers(self, names: tuple[str, ...]) -> None:
+        _ = names
+
+    def validate_completed_steps(self, completed_steps: int) -> None:
+        _ = completed_steps
+
     def validate_records(self, records: Sequence[Any]) -> list[str]:
         _ = records
         return []
@@ -98,6 +104,13 @@ class TrainingPolicy:
         training: bool,
     ) -> None:
         _ = (pipeline, batch, training)
+
+    def prepared_loss(
+        self, *, pipeline: Any, inputs: Any, gradient_accumulation: int
+    ) -> Any | None:
+        """Optionally replace the task loss for a prepared training input."""
+        _ = (pipeline, inputs, gradient_accumulation)
+        return None
 
     def prediction_auxiliary_losses(
         self, context: PredictionContext
@@ -240,7 +253,13 @@ class TrainingPolicySet:
 
     def configure_pipeline(self, pipeline: Any) -> None:
         for policy in self._policies:
+            policy.validate_peers(self.active_names)
+        for policy in self._policies:
             policy.configure_pipeline(pipeline)
+
+    def validate_completed_steps(self, completed_steps: int) -> None:
+        for policy in self._policies:
+            policy.validate_completed_steps(completed_steps)
 
     def validation_errors(self, records: Sequence[Any]) -> list[str]:
         errors: list[str] = []
@@ -334,6 +353,22 @@ class TrainingPolicySet:
     def bind_optimizer(self, optimizer: Any) -> None:
         for policy in self._policies:
             policy.bind_optimizer(optimizer)
+
+    def prepared_loss(
+        self, *, pipeline: Any, inputs: Any, gradient_accumulation: int
+    ) -> Any | None:
+        claims = [
+            (policy.name, result)
+            for policy in self._policies
+            if (result := policy.prepared_loss(
+                pipeline=pipeline, inputs=inputs,
+                gradient_accumulation=gradient_accumulation,
+            )) is not None
+        ]
+        if len(claims) > 1:
+            raise ValueError("Multiple training policies claimed the prepared loss: "
+                             + ", ".join(str(name) for name, _ in claims))
+        return claims[0][1] if claims else None
 
     def prediction_auxiliary_losses(
         self,

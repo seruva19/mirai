@@ -864,6 +864,7 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
             expert_input_scale=True,
             routing_mode_agreement_evidence=True,
             post_compression_router_repair=True,
+            theseus_qad=True,
             config_defaults_name="lingbot_video",
             release_supported=True,
             release_eligible=True,
@@ -878,6 +879,11 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
             dataset_caption_formats=("raw", "lingbot_json"),
             expert_mlp_execution_spec=LINGBOT_EXPERT_MLP_EXECUTION_SPEC,
         )
+
+    def build_theseus_qad_teacher(self, pipeline: Any, *, max_bytes: int) -> Any:
+        from mirai.core.models.lingbot_video.theseus_qad import LingBotTheseusTeacher
+
+        return LingBotTheseusTeacher(pipeline, max_bytes=max_bytes)
 
     def generation_defaults(self) -> FamilyGenerationDefaults:
         return FamilyGenerationDefaults(

@@ -25,6 +25,7 @@ BUILTIN_COMPONENT_MODULES: tuple[tuple[str, str], ...] = (
     ("scheduler", "mirai.core.training.optim.scheduler"),
     ("training_policy", "mirai.core.training.policies.dataset_routing"),
     ("training_policy", "mirai.core.training.policies.alto_deoscillation"),
+    ("training_policy", "mirai.core.training.policies.theseus_qad"),
     ("training_policy", "mirai.core.training.policies.dispersive_loss"),
     ("training_policy", "mirai.core.training.policies.domain_expert_specialization"),
     ("training_policy", "mirai.core.training.policies.diversity_routing"),
