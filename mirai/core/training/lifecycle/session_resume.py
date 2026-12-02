@@ -49,6 +49,11 @@ def apply_resume_checkpoint(
         model_component_id=str(model_component_id),
         optimizer_result=optimizer_result,
     )
+    validate_attention_step = getattr(trainer.pipeline, "validate_vsqa_resume_step", None)
+    if callable(validate_attention_step):
+        trainer_state = payload.get("trainer_state", {})
+        pipeline_state = trainer_state.get("pipeline", {}) if isinstance(trainer_state, dict) else {}
+        validate_attention_step(pipeline_state, int(payload.get("global_step", 0)))
     trainer.load_state_dict(payload.get("trainer_state", {}))
     optimizer.load_state_dict(payload.get("optimizer_state", {}))
     scheduler_state = payload.get("scheduler_state")

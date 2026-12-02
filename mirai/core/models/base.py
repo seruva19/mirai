@@ -409,6 +409,9 @@ class BasePipeline(ABC):
     def supports_balance_loss_schedule_progress(self) -> bool:
         return False
 
+    def supports_vsqa_training_progress(self) -> bool:
+        return False
+
     def supports_preview_latent_decode(self) -> bool:
         return bool(self.get_model_extension_capabilities().preview_latent_decode)
 
@@ -600,6 +603,9 @@ class BasePipeline(ABC):
 
     def set_balance_loss_schedule_progress(self, *, step: int) -> None:
         """Update auxiliary MoE balance-loss pressure when supported."""
+
+    def set_vsqa_training_progress(self, *, step: int) -> None:
+        """Update the committed attention-curriculum step when supported."""
 
     def merge_adapter(self) -> bool:
         """Merge adapter weights into the frozen base when supported."""

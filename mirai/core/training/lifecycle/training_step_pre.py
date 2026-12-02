@@ -108,6 +108,9 @@ def _run_pre_postprocessed_training_step(
     run_state = session.run_state
     in_backward_experts = getattr(optimizer, "_mirai_in_backward_experts", None)
 
+    if getattr(trainer.pipeline, "supports_vsqa_training_progress", lambda: False)():
+        trainer.pipeline.set_vsqa_training_progress(step=int(run_state.global_step))
+
     if bool(trainer.pipeline.supports_rank_schedule_progress()):
         trainer.pipeline.set_rank_schedule_progress(
             step=int(run_state.global_step),
@@ -323,6 +326,8 @@ def _run_pre_postprocessed_training_step(
     run_state.consecutive_skipped_steps = optimizer_update_result.consecutive_skipped_steps
     run_state.skipped_steps = optimizer_update_result.skipped_steps
     run_state.global_step = optimizer_update_result.global_step
+    if getattr(trainer.pipeline, "supports_vsqa_training_progress", lambda: False)():
+        trainer.pipeline.set_vsqa_training_progress(step=int(run_state.global_step))
     grad_norm_value = float(optimizer_update_result.grad_norm or 0.0)
     emit_event(
         session.event_bus,

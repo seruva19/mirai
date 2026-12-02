@@ -199,10 +199,10 @@ and a finite model-produced gate of shape `[batch, tokens, query_heads, value_di
 not currently supply that information and fail explicitly. Sparse requests
 reject masks, sinks, softcap, causal and window semantics because the coarse
 branch cannot preserve those semantics. Full-budget requests retain them. No
-VSQA gate training, straight-through gradient, ODE/DMD or staged LoRA recipe is
-provided; the low-bit paths reject training. Quality evaluation requires a
-trained gate and paired held-out video generation; synthetic timing does not
-establish quality.
+training is provided through these inference backend names; the separate
+`model.params.vsqa_training` path provides bounded LoRA adaptation. Quality
+evaluation requires paired held-out video generation; synthetic timing does
+not establish quality.
 
 `nvfp4_vsqa_cuda` and `qk4v8_mpfa_cuda` use the explicitly registered low-bit
 kernel provider. The provider must advertise the exact mode, actual CUDA device
@@ -294,6 +294,84 @@ configuration. Shipped LingBot values are `lingbot-video-moe-30b-a3b` for the
 teacher/training release and `lingbot-video-moe-dmd-30b-a3b` for the eight-step
 DMD inference checkpoint. The DMD variant is inference-only and requires its
 checkpoint-bound sampler recipe.
+
+### `vsqa_training`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** LingBot LoRA with `model.attention_backend="auto"`
+
+Enables an experimental eager attention curriculum. It retains native dense
+attention before the quantization boundary, uses exact FP32 softmax and
+straight-through fake NVFP4 Q/K/V and probability operands after it, and adds
+video-cube top-k selection and a zero-initialized trainable elementwise coarse
+gate at the sparsity boundary. The gate is a per-head, per-channel affine
+function of the current query, applied to pooled video attention. Joint LingBot
+text keys remain visible to video queries and text queries remain dense. This is
+an adaptation for joint video/text attention. Packed samples are isolated.
+
+This reference materializes dense scores and is not a native sparse kernel;
+its score limit is an element bound, not a byte or peak-memory guarantee. It
+does not implement JetDiffusion's layer-reconstruction, ODE or DMD objectives.
+LoRA and gate weights, policy lineage, and the committed stage step are saved in
+native adapters and the Mirai extension of Kohya safetensors; other software
+may not consume that extension. Restore requires the same VSQA policy. EMA,
+compilation, fused QKV, alternate sparse/backward policies, FlashInfer QK/RoPE,
+RhymeFlow and the separate refiner are unsupported. The trained gate remains
+available during ordinary inference and is applied at the saved sparse stage.
+
+Correctness contracts: `python -m pytest
+mirai/core/models/adapters/contracts/vsqa_training.py -q`. After obtaining an
+exclusive GPU lease, run `python -m pytest
+mirai/core/models/adapters/contracts/vsqa_training_gpu.py -q` for CUDA
+autocast, output, loss, input and trainable gradient parity, and checkpoint
+recompute. A representative evaluation compares matched held-out prompts and
+seeds, with dataset/model/adapter fingerprints, against dense LoRA training;
+record quality plus attention and whole-model latency, peak VRAM and host RAM.
+
+### `vsqa_cube`
+
+- **Type:** list[int]
+- **Default:** `[1, 4, 4]`
+- **Allowed / range:** three positive integers in temporal, height, width order
+
+Video-token cube dimensions for coarse pooling and block selection.
+
+### `vsqa_sparsity`
+
+- **Type:** float
+- **Default:** `0.9`
+- **Allowed / range:** finite value in `(0, 1)`
+
+Fraction of video cubes excluded per video query cube, subject to rounding and
+at least one retained cube. Text keys remain globally visible.
+
+### `vsqa_quant_start_step`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `0 <= vsqa_quant_start_step <= vsqa_sparse_start_step`
+
+Committed optimizer step at which fake quantization begins.
+
+### `vsqa_sparse_start_step`
+
+- **Type:** int
+- **Default:** `100`
+- **Allowed / range:** `>= vsqa_quant_start_step`
+
+Committed optimizer step at which sparse video selection and the coarse gate
+begin. Skipped optimizer updates do not advance either boundary.
+
+### `vsqa_max_score_elements`
+
+- **Type:** int
+- **Default:** `1048576`
+- **Allowed / range:** `>= 1`
+
+Maximum sum of `heads * sequence_length ** 2` over packed samples, or
+`batch * heads * sequence_length ** 2` for fixed input, checked before score
+allocation. Actual memory includes multiple score, mask and gradient tensors.
 
 ### `flow_shift`
 

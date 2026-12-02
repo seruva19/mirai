@@ -8139,6 +8139,42 @@
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2611.31869",
       "promotion_evidence": ""
+    },
+    {
+      "name": "trainable_vsqa_attention_curriculum",
+      "kind": "adapter",
+      "owner": "mirai/core/models/nvfp4_sparse_attention.py",
+      "check": "adapters",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "VSQATrainingPolicy",
+        "VSQACoarseGate",
+        "vsqa_training_attention"
+      ],
+      "config_keys": [
+        "model.params.vsqa_training"
+      ],
+      "disabled_config": {
+        "model.params.vsqa_training": false
+      },
+      "contract_paths": [
+        "mirai/core/models/adapters/contracts/vsqa_training.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/models/nvfp4_sparse_attention.py",
+      "readme_claim": "Trainable VSQA attention curriculum",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.33268",
+      "promotion_evidence": ""
     }
   ]
 }

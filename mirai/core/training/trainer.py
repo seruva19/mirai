@@ -172,6 +172,9 @@ class Trainer:
             self.routing_batch_profile = RoutingBatchProfile.load(config.training.routing_batch_profile)
 
         model_errors = self.pipeline.validate_config(config)
+        if (getattr(config.model.params, "vsqa_training", False)
+                and not getattr(self.pipeline, "supports_vsqa_training_progress", lambda: False)()):
+            model_errors.append("The model provider does not support trainable VSQA.")
         strategy_errors = self.strategy.validate_config()
         strategy_param_errors = self.strategy.validate_params()
         all_errors = [*model_errors, *strategy_errors, *strategy_param_errors]

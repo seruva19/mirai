@@ -289,3 +289,140 @@ def nvfp4_attention_reference(query: torch.Tensor, key: torch.Tensor, value: tor
             query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
             softcap=softcap, causal=causal, window=window, quantized=quantized,
         )
+
+
+@dataclass(frozen=True)
+class VSQATrainingPolicy:
+    """Bounded reference curriculum; step counts are committed optimizer updates."""
+
+    cube: tuple[int, int, int]
+    sparsity: float
+    quant_start_step: int
+    sparse_start_step: int
+    max_score_elements: int
+
+    def __post_init__(self) -> None:
+        if len(self.cube) != 3 or any(type(x) is not int or x < 1 for x in self.cube):
+            raise ValueError("VSQA training cube must contain three positive integers")
+        if not math.isfinite(self.sparsity) or not 0 < self.sparsity < 1:
+            raise ValueError("VSQA training sparsity must be in (0, 1)")
+        if (type(self.quant_start_step) is not int or type(self.sparse_start_step) is not int
+                or not 0 <= self.quant_start_step <= self.sparse_start_step):
+            raise ValueError("VSQA stage steps must satisfy 0 <= quant <= sparse")
+        if type(self.max_score_elements) is not int or self.max_score_elements < 1:
+            raise ValueError("VSQA score element limit must be positive")
+
+    def stage(self, step: int) -> str:
+        if type(step) is not int or step < 0:
+            raise ValueError("VSQA step must be a nonnegative integer")
+        if step < self.quant_start_step:
+            return "dense"
+        return "quantized" if step < self.sparse_start_step else "sparse_quantized"
+
+
+@dataclass(frozen=True)
+class VSQATrainingContext:
+    policy: VSQATrainingPolicy
+    grid: tuple[int, int, int]
+    stage: str
+    packed_lengths: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if len(self.grid) != 3 or any(type(x) is not int or x < 1 for x in self.grid):
+            raise ValueError("VSQA training grid must contain three positive integers")
+        if self.stage not in {"dense", "quantized", "sparse_quantized"}:
+            raise ValueError("unsupported VSQA training stage")
+        if any(type(x) is not int or x < math.prod(self.grid) for x in self.packed_lengths):
+            raise ValueError("VSQA packed segments must contain the complete video grid")
+
+
+class VSQACoarseGate(torch.nn.Module):
+    """Learn an input-dependent elementwise gate without sequence-sized state."""
+
+    def __init__(self, heads: int, width: int, *, device: torch.device | None = None):
+        super().__init__()
+        if heads < 1 or width < 1:
+            raise ValueError("VSQA gate dimensions must be positive")
+        self.scale = torch.nn.Parameter(torch.zeros(heads, width, device=device))
+        self.bias = torch.nn.Parameter(torch.zeros(heads, width, device=device))
+
+    def forward(self, query: torch.Tensor) -> torch.Tensor:
+        if tuple(query.shape[-2:]) != tuple(self.scale.shape):
+            raise ValueError("VSQA gate dimensions do not match query heads")
+        return query.float() * self.scale.float() + self.bias.float()
+
+
+def vsqa_fake_nvfp4(value: torch.Tensor) -> torch.Tensor:
+    """Reference NVFP4 dequantization with the identity straight-through derivative."""
+    decoded = _nvfp4(value.detach())
+    return value + (decoded - value).detach()
+
+
+def _vsqa_training_attention_impl(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+                                  context: VSQATrainingContext, gate: VSQACoarseGate,
+                                  attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+    """JetDiffusion-style QAT with a joint video/text attention adaptation.
+
+    Video queries retain all valid text keys; text queries remain dense. The
+    pooled coarse branch covers video cubes and is added only to video queries.
+    This eager implementation materializes scores and is not a sparse kernel.
+    """
+    if context.stage == "dense":
+        raise ValueError("dense VSQA curriculum uses the native attention path")
+    if (query.ndim != 4 or query.shape != key.shape or query.shape != value.shape
+            or query.device != key.device or query.device != value.device
+            or not all(t.is_floating_point() for t in (query, key, value))):
+        raise ValueError("VSQA training requires equal floating-point BSHD Q/K/V")
+    batch, length, heads, width = query.shape
+    video_tokens = math.prod(context.grid)
+    if min(batch, length, heads, width) < 1 or video_tokens > length:
+        raise ValueError("VSQA grid exceeds the joint token sequence")
+    if batch * heads * length * length > context.policy.max_score_elements:
+        raise ValueError("VSQA training reference score element limit exceeded")
+    if attn_mask is not None:
+        if (attn_mask.dtype != torch.bool or attn_mask.device != query.device
+                or tuple(attn_mask.shape) != (batch, 1, 1, length)
+                or not bool(attn_mask[..., :video_tokens].all())):
+            raise ValueError("VSQA training supports only a boolean joint key padding mask")
+    q, k, v = (t.float().transpose(1, 2) for t in (query, key, value))
+    mask = None
+    coarse = None
+    if context.stage == "sparse_quantized":
+        cube_count = math.prod((g + c - 1) // c for g, c in zip(context.grid, context.policy.cube))
+        layout = VSQALayout(context.grid, context.policy.cube, "training", cube_count)
+        ids, count = _cube_ids(layout, query.device)
+
+        def pool(x: torch.Tensor) -> torch.Tensor:
+            return torch.stack([x[..., :video_tokens, :][..., ids == i, :].mean(dim=-2)
+                                for i in range(count)], dim=-2)
+
+        qp, kp, vp = (pool(t) for t in (q, k, v))
+        cube_scores = qp @ kp.transpose(-1, -2) / math.sqrt(width)
+        keep = max(1, math.ceil((1.0 - context.policy.sparsity) * count))
+        selected = torch.argsort(cube_scores, dim=-1, descending=True, stable=True)[..., :keep]
+        cube_mask = torch.zeros_like(cube_scores, dtype=torch.bool).scatter(-1, selected, True)
+        video_mask = cube_mask.index_select(-2, ids).index_select(-1, ids)
+        mask = torch.ones((batch, heads, length, length), dtype=torch.bool, device=query.device)
+        mask[..., :video_tokens, :video_tokens] = video_mask
+        coarse = (torch.softmax(cube_scores, dim=-1) @ vp).index_select(-2, ids)
+    qhat, khat, vhat = (vsqa_fake_nvfp4(t) for t in (q, k, v))
+    scores = qhat @ khat.transpose(-1, -2) / math.sqrt(width)
+    if mask is not None:
+        scores = scores.masked_fill(~mask, -torch.inf)
+    if attn_mask is not None:
+        scores = scores.masked_fill(~attn_mask, -torch.inf)
+    probabilities = torch.softmax(scores, dim=-1)
+    output = vsqa_fake_nvfp4(probabilities) @ vhat
+    if coarse is not None:
+        gated = gate(query[:, :video_tokens]).transpose(1, 2) * coarse
+        output = torch.cat((output[..., :video_tokens, :] + gated,
+                            output[..., video_tokens:, :]), dim=-2)
+    return output.transpose(1, 2).to(query.dtype)
+
+
+def vsqa_training_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+                            context: VSQATrainingContext, gate: VSQACoarseGate,
+                            attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _vsqa_training_attention_impl(query, key, value, context=context,
+                                              gate=gate, attn_mask=attn_mask)

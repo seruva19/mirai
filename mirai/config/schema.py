@@ -177,6 +177,12 @@ def _parse_progressive_sparsification_policy(
 @dataclass
 class ModelParams:
     variant: str = "lingbot-video-moe-30b-a3b"
+    vsqa_training: bool = False
+    vsqa_cube: list[int] = field(default_factory=lambda: [1, 4, 4])
+    vsqa_sparsity: float = 0.9
+    vsqa_quant_start_step: int = 0
+    vsqa_sparse_start_step: int = 100
+    vsqa_max_score_elements: int = 1048576
     flow_shift: float = 3.0
     flow_shift_mode: str = "constant"
     flow_shift_base_seq_len: int = 256
@@ -1314,8 +1320,22 @@ class TrainingConfig:
                     "the complete routed-slot layout."
                 )
         model_params_table = _expect_table("model.params", model_table.get("params", {}))
+        vsqa_cube = model_params_table.get("vsqa_cube", [1, 4, 4])
+        if (type(model_params_table.get("vsqa_training", False)) is not bool
+                or not isinstance(vsqa_cube, (list, tuple)) or len(vsqa_cube) != 3
+                or any(type(value) is not int or value < 1 for value in vsqa_cube)
+                or any(type(model_params_table.get(key, default)) is not int for key, default in (
+                    ("vsqa_quant_start_step", 0), ("vsqa_sparse_start_step", 100),
+                    ("vsqa_max_score_elements", 1048576)))):
+            raise ConfigError("VSQA training flag, cube, stage boundaries, and score limit have invalid types.")
         model_params_allowed = {
             "variant",
+            "vsqa_training",
+            "vsqa_cube",
+            "vsqa_sparsity",
+            "vsqa_quant_start_step",
+            "vsqa_sparse_start_step",
+            "vsqa_max_score_elements",
             "flow_shift",
             "flow_shift_mode",
             "flow_shift_base_seq_len",
@@ -1890,6 +1910,12 @@ class TrainingConfig:
                         "lingbot-video-moe-30b-a3b" if product_model_defaults else "",
                     )
                 ),
+                vsqa_training=bool(model_params_table.get("vsqa_training", False)),
+                vsqa_cube=list(vsqa_cube),
+                vsqa_sparsity=float(model_params_table.get("vsqa_sparsity", 0.9)),
+                vsqa_quant_start_step=int(model_params_table.get("vsqa_quant_start_step", 0)),
+                vsqa_sparse_start_step=int(model_params_table.get("vsqa_sparse_start_step", 100)),
+                vsqa_max_score_elements=int(model_params_table.get("vsqa_max_score_elements", 1048576)),
                 flow_shift=float(model_params_table.get("flow_shift", 3.0)),
                 flow_shift_mode=str(
                     model_params_table.get("flow_shift_mode", "constant")
@@ -2244,6 +2270,11 @@ class TrainingConfig:
             ),
         )
         _mp = model.params
+        if (len(_mp.vsqa_cube) != 3 or any(type(x) is not int or x < 1 for x in _mp.vsqa_cube)
+                or not math.isfinite(_mp.vsqa_sparsity) or not 0 < _mp.vsqa_sparsity < 1
+                or not 0 <= _mp.vsqa_quant_start_step <= _mp.vsqa_sparse_start_step
+                or _mp.vsqa_max_score_elements < 1):
+            raise ConfigError("Invalid VSQA cube, sparsity, stage boundaries, or score element limit.")
         _runtime_choices = {
             "moe_expert_backend": {
                 "grouped_mm",
@@ -4089,6 +4120,16 @@ class TrainingConfig:
             raise ConfigError("token_hypothesis requires flow_matching MSE without contrastive or latent-wavelet loss.")
         validate_lrmoe_settings(model=model, memory=memory_cfg, training=training,
                                 adapter=adapter, optimizer=optimizer)
+        if model.params.vsqa_training and (
+            str(adapter.type).strip().lower() != "lora"
+            or str(model.attention_backend).strip().lower() != "auto"
+            or bool(training.compile)
+            or bool(model.params.moe_fused_qkv_linear)
+            or str(training.backward_compaction_mode).strip().lower() != "off"
+            or bool(training.lazy_sparse_attention_backward)
+            or bool(training.ema_enabled) or bool(training.posthoc_ema_enabled)
+        ):
+            raise ConfigError("VSQA training requires LoRA, auto attention, unfused QKV, no compilation, EMA, lazy attention, or backward compaction.")
         bitplane_provider = str(model.params.expert_weight_compression).strip().lower() == "paged_bitplane"
         if memory_cfg.packed_bitplane_streaming != bitplane_provider:
             raise ConfigError("Paged bitplane requires both memory.packed_bitplane_streaming=true and model.params.expert_weight_compression='paged_bitplane'.")

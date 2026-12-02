@@ -118,11 +118,14 @@ configuration and compatibility rules are documented in
 - **NVFP4 sparse video attention reference** — Experimental, default-off
   MpFA and VSQA/Zen/EFQ inference references with explicit provider and video
   layout contracts. VSQA needs a model-supplied coarse gate; no native kernel
-  or VSQA adaptation trainer is bundled.
+  is bundled.
   [(JetDiffusion)](https://arxiv.org/abs/2611.33268)
   [(ZenAttention)](https://arxiv.org/abs/2611.35314)
   [(MpFA)](https://arxiv.org/abs/2609.33135)
   [(EFQ-Softmax)](https://arxiv.org/abs/2609.09721)
+- **Trainable VSQA attention curriculum** — Experimental, default-off
+  LingBot LoRA adaptation with an elementwise coarse gate and a bounded
+  fake-NVFP4 sparse-attention reference. [(JetDiffusion)](https://arxiv.org/abs/2611.33268)
 - **Selected-query attention backward** — Experimental, default-off training
   policy for fixed LingBot attention, with a CPU reference and fused CUDA
   selected-query replay. [(LazyFlash)](https://arxiv.org/abs/2610.31911)

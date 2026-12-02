@@ -87,7 +87,9 @@
     {"path": "mirai/core/models/attention_backends.py", "checks": ["model_family", "static"]},
     {"path": "mirai/core/models/lowbit_dit_attention.py", "checks": ["inference", "static"]},
     {"path": "mirai/core/inference/contracts/lowbit_dit_attention.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/models/nvfp4_sparse_attention.py", "checks": ["inference", "static"]},
+    {"path": "mirai/core/models/nvfp4_sparse_attention.py", "checks": ["adapters", "inference", "static"]},
+    {"path": "mirai/core/models/adapters/contracts/vsqa_training.py", "checks": ["adapters", "static"]},
+    {"path": "mirai/core/models/adapters/contracts/vsqa_training_gpu.py", "checks": ["adapters", "model_family", "static"]},
     {"path": "mirai/core/inference/contracts/nvfp4_sparse_attention.py", "checks": ["inference", "static"]},
     {"path": "scripts/agent/probe_lowbit_dit_attention.py", "checks": ["inference", "static"]},
     {"path": "mirai/core/models/lazy_sparse_backward_attention.py", "checks": ["model_family", "static", "training_lifecycle"]},
@@ -403,7 +405,8 @@
       "name": "adapters",
       "paths": ["mirai/core/models/adapters/", "scripts/export_adapter.py", "scripts/tools/compress_adapter_para.py"],
       "commands": [
-        "python -m pytest mirai/core/models/adapters/contracts/allocation.py mirai/core/models/adapters/contracts/dropout.py mirai/core/models/adapters/contracts/expert_tensor.py mirai/core/models/adapters/contracts/gora.py mirai/core/models/adapters/contracts/para.py mirai/core/models/adapters/contracts/timestep.py mirai/core/models/adapters/contracts/interchange.py mirai/core/models/adapters/contracts/host.py mirai/core/models/adapters/contracts/pact_nvfp4.py -q"
+        "python -m pytest mirai/core/models/adapters/contracts/allocation.py mirai/core/models/adapters/contracts/dropout.py mirai/core/models/adapters/contracts/expert_tensor.py mirai/core/models/adapters/contracts/gora.py mirai/core/models/adapters/contracts/para.py mirai/core/models/adapters/contracts/timestep.py mirai/core/models/adapters/contracts/interchange.py mirai/core/models/adapters/contracts/host.py mirai/core/models/adapters/contracts/pact_nvfp4.py -q",
+        "python -m pytest mirai/core/models/adapters/contracts/vsqa_training.py -q"
       ],
       "invariants": [
         "only adapter parameters train",
@@ -547,6 +550,7 @@
       "name": "model_family",
       "paths": [
         "mirai/core/models/base.py",
+        "mirai/core/models/adapters/contracts/vsqa_training_gpu.py",
         "mirai/core/training/policies/contracts/alto_deoscillation_gpu.py",
         "mirai/core/training/policies/contracts/theseus_qad_gpu.py",
         "mirai/core/training/optim/contracts/selected_expert_mesh_gpu.py",
@@ -568,6 +572,7 @@
         "inference/lingbot_video/"
       ],
       "commands": [
+        "python -m pytest mirai/core/models/adapters/contracts/vsqa_training_gpu.py -q",
         "python -m pytest mirai/core/training/policies/contracts/alto_deoscillation_gpu.py -q",
         "python -m pytest mirai/core/training/policies/contracts/theseus_qad_gpu.py -q",
         "python -m pytest mirai/core/training/optim/contracts/selected_expert_mesh_gpu.py -q",

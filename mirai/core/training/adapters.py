@@ -138,6 +138,8 @@ def _multi_lora_prefixes(payload: dict[str, Any]) -> list[str]:
 def adapter_state_to_kohya(
     adapter_state: dict[str, Any], *, default_alpha: float = 1.0,
 ) -> dict[str, Any]:
+    if "vsqa_training" in adapter_state:
+        raise ValueError("VSQA adapter state requires the Mirai safetensors extension.")
     prefixes = _multi_lora_prefixes(adapter_state)
     if prefixes:
         out: dict[str, Any] = {}
@@ -175,6 +177,8 @@ def adapter_state_to_kohya(
 def adapter_state_to_diffusers(
     adapter_state: dict[str, Any], *, default_alpha: float = 1.0,
 ) -> dict[str, Any]:
+    if "vsqa_training" in adapter_state:
+        raise ValueError("VSQA adapter state requires the Mirai safetensors extension.")
     prefixes = _multi_lora_prefixes(adapter_state)
     if prefixes:
         out: dict[str, Any] = {}
@@ -213,6 +217,8 @@ def adapter_state_to_lycoris(
     *,
     adapter_type: str,
 ) -> dict[str, Any]:
+    if "vsqa_training" in adapter_state:
+        raise ValueError("VSQA adapter state cannot be exported as LyCORIS.")
     a = _to_scalar_tensor(adapter_state.get("lora_a", 0.0))
     b = _to_scalar_tensor(adapter_state.get("lora_b", 0.0))
     alpha = _to_scalar_tensor(adapter_state.get("lora_alpha", 1.0))
@@ -266,7 +272,10 @@ def save_kohya_adapter_safetensors(
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     portable_state = _portable_adapter_state(adapter_state)
-    tensors = adapter_state_to_kohya(portable_state, default_alpha=alpha)
+    tensors = adapter_state_to_kohya(
+        {key: value for key, value in portable_state.items() if key != "vsqa_training"},
+        default_alpha=alpha,
+    )
     metadata = {
         "format": "kohya",
         "rank": str(int(rank)),
@@ -301,7 +310,10 @@ def save_diffusers_adapter_safetensors(
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     portable_state = _portable_adapter_state(adapter_state)
-    tensors = adapter_state_to_diffusers(portable_state, default_alpha=alpha)
+    tensors = adapter_state_to_diffusers(
+        {key: value for key, value in portable_state.items() if key != "vsqa_training"},
+        default_alpha=alpha,
+    )
     metadata = {
         "format": "diffusers",
         "rank": str(int(rank)),
@@ -400,7 +412,7 @@ def normalize_adapter_state(
         out = {"lora_a": _to_scalar_tensor(payload["lora_a"]), "lora_b": _to_scalar_tensor(payload["lora_b"])}
         if "lora_alpha" in payload:
             out["lora_alpha"] = _to_scalar_tensor(payload["lora_alpha"])
-        return out
+        return _restore_mirai_scaling_metadata(out, payload)
 
     # Native multi-layer LoRA format.
     prefixes = _multi_lora_prefixes(payload)
@@ -466,7 +478,7 @@ def normalize_adapter_state(
         }
         if KOHYA_ALPHA_KEY in payload:
             out["lora_alpha"] = _to_scalar_tensor(payload[KOHYA_ALPHA_KEY])
-        return out
+        return _restore_mirai_scaling_metadata(out, payload)
 
     # Single-layer Diffusers payload.
     if fmt in {"auto", "diffusers"} and DIFFUSERS_A_KEY in payload and DIFFUSERS_B_KEY in payload:
@@ -476,7 +488,7 @@ def normalize_adapter_state(
         }
         if DIFFUSERS_ALPHA_KEY in payload:
             out["lora_alpha"] = _to_scalar_tensor(payload[DIFFUSERS_ALPHA_KEY])
-        return out
+        return _restore_mirai_scaling_metadata(out, payload)
 
     if fmt in {"auto", "lycoris"}:
         if (
@@ -550,6 +562,31 @@ def _restore_mirai_scaling_metadata(
 ) -> dict[str, Any]:
     metadata = payload.get("_metadata")
     restored = dict(state)
+    if "vsqa_training" in payload:
+        restored["vsqa_training"] = payload["vsqa_training"]
+    vsqa_prefix = "mirai_vsqa_gate."
+    vsqa_tensors = {str(key): value for key, value in payload.items()
+                    if str(key).startswith(vsqa_prefix)}
+    encoded_vsqa = metadata.get("mirai_vsqa_training") if isinstance(metadata, dict) else None
+    if encoded_vsqa is not None or vsqa_tensors:
+        try:
+            description = json.loads(encoded_vsqa)
+            names = description["gates"]
+            if (not isinstance(names, list) or not names
+                    or any(not isinstance(name, str) or not name for name in names)
+                    or len(set(names)) != len(names)):
+                raise ValueError("invalid VSQA gate names")
+            expected = {f"{vsqa_prefix}{name}.{field}" for name in names for field in ("scale", "bias")}
+            if set(vsqa_tensors) != expected:
+                raise ValueError("incomplete VSQA gate tensors")
+            restored["vsqa_training"] = {
+                "version": description["version"], "policy": description["policy"],
+                "step": description["step"],
+                "gates": {name: {field: vsqa_tensors[f"{vsqa_prefix}{name}.{field}"]
+                                 for field in ("scale", "bias")} for name in names},
+            }
+        except (TypeError, KeyError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError("Incomplete or invalid VSQA safetensors extension.") from exc
     lineage = payload.get("__mirai_adapter_lineage__")
     if lineage is not None:
         restored["__mirai_adapter_lineage__"] = lineage
@@ -615,6 +652,27 @@ def _append_structural_adapter_safetensors_state(
     metadata: dict[str, str],
     adapter_state: dict[str, Any],
 ) -> None:
+    vsqa = adapter_state.get("vsqa_training")
+    if vsqa is not None:
+        if not isinstance(vsqa, dict) or not isinstance(vsqa.get("gates"), dict) or not vsqa["gates"]:
+            raise ValueError("VSQA adapter state has no gates.")
+        names = sorted(vsqa["gates"])
+        for name in names:
+            values = vsqa["gates"][name]
+            if (not isinstance(name, str) or not name or not isinstance(values, dict)
+                    or set(values) != {"scale", "bias"}
+                    or not all(_is_tensor(value) for value in values.values())):
+                raise ValueError("VSQA adapter gate state is incomplete.")
+            for field, value in values.items():
+                tensors[f"mirai_vsqa_gate.{name}.{field}"] = value.detach().cpu().contiguous()
+        try:
+            metadata["mirai_vsqa_training"] = json.dumps(
+                {"version": vsqa["version"], "policy": vsqa["policy"],
+                 "step": vsqa["step"], "gates": names},
+                sort_keys=True, separators=(",", ":"),
+            )
+        except (TypeError, KeyError, ValueError) as exc:
+            raise ValueError("VSQA adapter lineage is invalid.") from exc
     lineage = adapter_state.get("__mirai_adapter_lineage__")
     if lineage is not None:
         if not _is_tensor(lineage) or lineage.dtype != torch.uint8 or lineage.ndim != 1:

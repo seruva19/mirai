@@ -411,6 +411,7 @@ class LingBotVideoAttention(nn.Module):
         packed_indices: Optional[dict[str, torch.Tensor]] = None,
         parallel_config=None,
         qk_rope_grid: Optional[LingBotVideoQKRopeGrid] = None,
+        vsqa_context=None,
     ):
         B, S, _ = x.shape
         if self.backend in {"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "qk4v8_mpfa", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
@@ -489,6 +490,13 @@ class LingBotVideoAttention(nn.Module):
         block_sparse_policy = getattr(self, "_mirai_block_sparse_policy", None)
         sparse_cache = getattr(self, "_mirai_sparse_cache", None)
         lazy_policy = getattr(self, "_mirai_lazy_sparse_backward_policy", None)
+        if vsqa_context is not None and (
+            parallel_config is not None or self.backend != "auto"
+            or self._mirai_capture_received_attention or sparse_cache is not None
+            or block_sparse_policy is not None or basa_policy is not None
+            or lazy_policy is not None
+        ):
+            raise ValueError("Trainable VSQA requires unsharded automatic attention without competing policies.")
         if lazy_policy is not None and self.training:
             if (packed_indices is not None or parallel_config is not None
                     or self._mirai_capture_received_attention
@@ -513,6 +521,31 @@ class LingBotVideoAttention(nn.Module):
             )
         if sparse_out is not None:
             out = sparse_out.reshape(B, S, self.num_heads, self.head_dim)
+        elif vsqa_context is not None and vsqa_context.stage != "dense":
+            from mirai.core.models.nvfp4_sparse_attention import vsqa_training_attention
+
+            gate = getattr(self, "_mirai_vsqa_gate", None)
+            if gate is None:
+                raise RuntimeError("Trainable VSQA gate is not installed.")
+            lengths = vsqa_context.packed_lengths
+            if lengths:
+                if B != 1 or sum(lengths) != S or packed_indices is None or attention_mask is not None:
+                    raise ValueError("VSQA packed segment lengths do not match the joint sequence.")
+                if self.num_heads * sum(length * length for length in lengths) > vsqa_context.policy.max_score_elements:
+                    raise ValueError("VSQA training reference score element limit exceeded")
+                parts = []
+                start = 0
+                for length in lengths:
+                    stop = start + length
+                    parts.append(vsqa_training_attention(q[:, start:stop], k[:, start:stop], v[:, start:stop],
+                                                         context=vsqa_context, gate=gate))
+                    start = stop
+                out = torch.cat(parts, dim=1)
+            else:
+                if packed_indices is not None:
+                    raise ValueError("VSQA requires explicit packed segment lengths.")
+                out = vsqa_training_attention(q, k, v, context=vsqa_context, gate=gate,
+                                              attn_mask=attention_mask)
         elif block_sparse_policy is not None:
             if self.training or parallel_config is not None or self._mirai_capture_received_attention or self.backend != "auto":
                 raise ValueError("Block-sparse attention requires single-device inference with automatic backend and no score capture.")
@@ -2841,6 +2874,7 @@ class LingBotVideoBlock(nn.Module):
         mixture_of_depths_cu_seqlens=None,
         mixture_of_depths_valid_mask=None,
         qk_rope_grid: Optional[LingBotVideoQKRopeGrid] = None,
+        vsqa_context=None,
     ):
         if mixture_of_depths_scores is not None:
             if parallel_config is not None:
@@ -2945,6 +2979,7 @@ class LingBotVideoBlock(nn.Module):
             packed_indices=packed_indices,
             parallel_config=parallel_config,
             **({"qk_rope_grid": qk_rope_grid} if qk_rope_grid is not None else {}),
+            **({"vsqa_context": vsqa_context} if vsqa_context is not None else {}),
         )
         x = x + (gate_msa * self.norm_post_attn(attn_out)).to(x.dtype)
 
@@ -3697,6 +3732,17 @@ class LingBotVideoTransformer3DModel(nn.Module):
         if (_runtime_options(self).inference_flashinfer_qk_rope and not self.training
                 and not torch.is_grad_enabled() and not packed_batch and parallel_config is None):
             qk_rope_grid = LingBotVideoQKRopeGrid((gt, gh, gw), self.rope.axes_dims, self.rope.theta)
+        vsqa_context = None
+        vsqa_policy = getattr(self, "_mirai_vsqa_policy", None)
+        if vsqa_policy is not None:
+            from mirai.core.models.nvfp4_sparse_attention import VSQATrainingContext
+
+            if parallel_config is not None or self._mirai_mixture_of_depths_spec is not None:
+                raise ValueError("Trainable VSQA requires the original unsharded video layout.")
+            vsqa_context = VSQATrainingContext(
+                vsqa_policy, (gt, gh, gw), vsqa_policy.stage(self._mirai_vsqa_step),
+                tuple(n_video + length for length in text_lens_list) if packed_batch else (),
+            )
         for block_idx, block in enumerate(self.blocks):
             mixture_of_depths_scores = None
             if block_idx in mixture_of_depths_layers:
@@ -3771,6 +3817,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
                     current_moe_padding_mask=moe_padding_mask,
                     current_route_scope_mask=moe_route_scope_mask,
                     current_depth_scores=mixture_of_depths_scores,
+                    current_vsqa_context=vsqa_context,
                 ):
                     if block_swap_manager is not None:
                         block_swap_manager.before_block(current_idx)
@@ -3788,6 +3835,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
                         mixture_of_depths_scores=current_depth_scores,
                         mixture_of_depths_cu_seqlens=mixture_of_depths_cu_seqlens,
                         mixture_of_depths_valid_mask=mixture_of_depths_valid_mask,
+                        **({"vsqa_context": current_vsqa_context} if current_vsqa_context is not None else {}),
                     )
                     observer = getattr(
                         getattr(current_block, "ffn", None),
@@ -3994,6 +4042,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
                         mixture_of_depths_cu_seqlens=mixture_of_depths_cu_seqlens,
                         mixture_of_depths_valid_mask=mixture_of_depths_valid_mask,
                         **({"qk_rope_grid": qk_rope_grid} if qk_rope_grid is not None else {}),
+                        **({"vsqa_context": vsqa_context} if vsqa_context is not None else {}),
                     )
                 finally:
                     if block_swap_manager is not None:
