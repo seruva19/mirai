@@ -176,9 +176,8 @@ def test_cuda_provider_fallback_preserves_external_abi_and_errors(monkeypatch):
     monkeypatch.setattr(importlib, "import_module", missing_module)
     monkeypatch.setattr(bitplane_cuda_triton, "supports", lambda **_kwargs: True)
     assert require_bitplane_cuda_provider(**request) is bitplane_cuda_triton
-    assert _device_payload_contract(bitplane_cuda_triton, **request, required=False) == (True, None)
-    with pytest.raises(RuntimeError, match="SHA-256 verifier"):
-        _device_payload_contract(bitplane_cuda_triton, **request, required=True)
+    accepted, verifier = _device_payload_contract(bitplane_cuda_triton, **request, required=True)
+    assert accepted and verifier is bitplane_cuda_triton.sha256_device
 
     def missing_dependency(_name):
         raise ModuleNotFoundError("missing provider dependency", name="provider_dependency")
@@ -186,6 +185,25 @@ def test_cuda_provider_fallback_preserves_external_abi_and_errors(monkeypatch):
     monkeypatch.setattr(importlib, "import_module", missing_dependency)
     with pytest.raises(ModuleNotFoundError, match="provider dependency"):
         require_bitplane_cuda_provider(**request)
+
+
+def test_bundled_device_payload_size_is_checked_before_gds_read(monkeypatch):
+    monkeypatch.setattr(bitplane_cuda_triton, "supports", lambda **_kwargs: True)
+    device = torch.device("cuda:0")
+    plane = PrefixGeometry(experts=1, rows=1, columns=8192, group_size=8192)
+    book = PrefixGeometry(experts=1, rows=1, columns=8, group_size=1)
+    monkeypatch.setattr(bitplane_cuda_triton, "MAX_SHA256_BYTES", 100)
+    assert not bitplane_cuda_triton.supports_device_payload(device=device, geometry=plane, depth=1)
+    monkeypatch.setattr(bitplane_cuda_triton, "MAX_SHA256_BYTES", 32)
+    assert not bitplane_cuda_triton.supports_device_payload(device=device, geometry=book, depth=1)
+    with pytest.raises(RuntimeError, match="does not accept"):
+        _device_payload_contract(bitplane_cuda_triton, device=device, geometry=book, depth=1, required=True)
+
+
+def test_bundled_sha256_rejects_host_and_invalid_byte_layouts():
+    for value in (torch.zeros(4, dtype=torch.uint8), torch.zeros(4), torch.zeros(2, 2, dtype=torch.uint8)):
+        with pytest.raises(ValueError, match="contiguous one-dimensional CUDA byte tensor"):
+            bitplane_cuda_triton.sha256_device(value)
 
 
 @pytest.mark.parametrize("backend", ("staged", "direct_io", "io_uring", "gds"))

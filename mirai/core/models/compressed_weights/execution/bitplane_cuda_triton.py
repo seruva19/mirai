@@ -8,6 +8,10 @@ import math
 
 import torch
 
+from mirai.core.models.compressed_weights.execution.bitplane_sha256_triton import (
+    MAX_SHA256_BYTES,
+    sha256_device as sha256_device,
+)
 from mirai.core.models.compressed_weights.packed.bitplane_streaming import PrefixGeometry, PrefixSlice
 
 
@@ -29,7 +33,11 @@ def supports(*, device: torch.device, geometry: PrefixGeometry, depth: int) -> b
 
 
 def supports_device_payload(*, device: torch.device, geometry: PrefixGeometry, depth: int) -> bool:
-    return supports(device=device, geometry=geometry, depth=depth)
+    return (
+        supports(device=device, geometry=geometry, depth=depth)
+        and geometry.plane_bytes <= MAX_SHA256_BYTES
+        and geometry.groups * (1 << depth) * 4 <= MAX_SHA256_BYTES
+    )
 
 
 def _validate_payload_layout(payload: PrefixSlice, device: torch.device) -> None:

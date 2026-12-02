@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from mirai.core.models.compressed_weights.execution import bitplane_cuda_triton
+from mirai.core.models.compressed_weights.execution import bitplane_cuda_triton, bitplane_sha256_triton
 from mirai.core.models.compressed_weights.execution.bitplane_gemm_triton import (
     _device_payload_contract,
     require_bitplane_cuda_provider,
@@ -119,6 +119,135 @@ def test_bundled_cuda_device_payload_contract_and_input_layouts(monkeypatch):
         bitplane_cuda_triton.linear(x, payload)
 
 
+# NIST SHA-256 examples and the empty message, checked against hashlib and CUDA:
+# https://csrc.nist.gov/files/pubs/fips/180-2/final/docs/fips180-2.pdf
+_SHA256_VECTORS = (
+    (b"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+    (b"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+    (b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+     "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+    (b"a" * 1000000, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"),
+)
+
+
+def test_sha256_cpu_oracle_matches_standard_vectors():
+    for raw, expected in _SHA256_VECTORS:
+        assert hashlib.sha256(raw).hexdigest() == expected
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_CUDA_PROBE") != "1", reason="requires an exclusive CUDA lease")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_bundled_sha256_standard_vectors_and_boundaries():
+    device = torch.device("cuda", torch.cuda.current_device())
+    for raw, expected in _SHA256_VECTORS:
+        value = torch.tensor(list(raw), dtype=torch.uint8, device=device)
+        digest = bitplane_cuda_triton.sha256_device(value)
+        assert digest.device == device and digest.dtype == torch.uint8 and digest.shape == (32,)
+        assert digest.is_contiguous()
+        assert bytes(digest.cpu().tolist()).hex() == expected
+
+    for length in (0, 1, 55, 56, 63, 64, 65, 8183, 8184, 8191, 8192, 8193, 16375, 16376):
+        raw = bytes(index % 251 for index in range(length))
+        value = torch.tensor(list(raw), dtype=torch.uint8, device=device)
+        digest = bitplane_cuda_triton.sha256_device(value)
+        assert bytes(digest.cpu().tolist()) == hashlib.sha256(raw).digest()
+        if length:
+            value[length // 2] ^= 1
+            altered = bytearray(raw)
+            altered[length // 2] ^= 1
+            corrupt = bitplane_cuda_triton.sha256_device(value)
+            assert bytes(corrupt.cpu().tolist()) == hashlib.sha256(altered).digest()
+            assert not torch.equal(digest, corrupt)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_CUDA_PROBE") != "1", reason="requires an exclusive CUDA lease")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_bundled_sha256_uses_current_stream_and_rejects_invalid_layouts(monkeypatch):
+    device = torch.device("cuda", torch.cuda.current_device())
+    length = 8193
+    value = torch.zeros(length, dtype=torch.uint8, device=device)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+
+    def reject_cpu(*_args, **_kwargs):
+        raise AssertionError("the SHA-256 provider must not copy payload tensors to the host")
+
+    with monkeypatch.context() as patch, torch.cuda.stream(stream):
+        patch.setattr(torch.Tensor, "cpu", reject_cpu)
+        patch.setattr(torch.Tensor, "numpy", reject_cpu)
+        value.fill_(0x61)
+        digest = bitplane_cuda_triton.sha256_device(value)
+        del value
+    unrelated = [torch.empty(length, dtype=torch.uint8, device=device).fill_(0x62) for _ in range(4)]
+    torch.cuda.current_stream(device).wait_stream(stream)
+    assert bytes(digest.cpu().tolist()) == hashlib.sha256(b"a" * length).digest()
+    assert len(unrelated) == 4
+
+    for invalid in (
+        torch.empty((2, 2), dtype=torch.uint8, device=device),
+        torch.empty(8, dtype=torch.uint8, device=device)[::2],
+        torch.empty(4, dtype=torch.float32, device=device),
+    ):
+        with pytest.raises(ValueError, match="contiguous one-dimensional CUDA byte tensor"):
+            bitplane_cuda_triton.sha256_device(invalid)
+    with monkeypatch.context() as patch:
+        patch.setattr(bitplane_sha256_triton, "MAX_SHA256_BYTES", 3)
+        with pytest.raises(ValueError, match="exceeds"):
+            bitplane_cuda_triton.sha256_device(torch.zeros(4, dtype=torch.uint8, device=device))
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "get_device_capability", lambda _device: (7, 5))
+        with pytest.raises(RuntimeError, match="SM80"):
+            bitplane_cuda_triton.sha256_device(torch.zeros(4, dtype=torch.uint8, device=device))
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_CUDA_PROBE") != "1", reason="requires an exclusive CUDA lease")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_bundled_sha256_launches_have_bounded_block_count_and_duration(monkeypatch):
+    device = torch.device("cuda", torch.cuda.current_device())
+    per_launch = bitplane_sha256_triton.SHA256_BLOCKS_PER_LAUNCH
+    raw = bytes(index % 251 for index in range(2 * per_launch * 64 + 19))
+    value = torch.tensor(list(raw), dtype=torch.uint8, device=device)
+    bitplane_cuda_triton.sha256_device(value)
+    torch.cuda.synchronize(device)
+    triton, kernel = bitplane_sha256_triton._kernel()
+    launches = []
+
+    class TimedKernel:
+        def __getitem__(self, grid):
+            launch = kernel[grid]
+
+            def timed(*args, **kwargs):
+                before, after = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                before.record(torch.cuda.current_stream(device))
+                launch(*args, **kwargs)
+                after.record(torch.cuda.current_stream(device))
+                launches.append((args[7], before, after))
+
+            return timed
+
+    monkeypatch.setattr(bitplane_sha256_triton, "_kernel", lambda: (triton, TimedKernel()))
+    digest = bitplane_cuda_triton.sha256_device(value)
+    torch.cuda.synchronize(device)
+    assert bytes(digest.cpu().tolist()) == hashlib.sha256(raw).digest()
+    assert [count for count, _, _ in launches] == [per_launch, per_launch, 1]
+    assert all(before.elapsed_time(after) < 1000 for _, before, after in launches)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_CUDA_PROBE") != "1", reason="requires an exclusive CUDA lease")
+@pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_LARGE_CUDA_SHA256_PROBE") != "1", reason="requires a large CUDA allocation")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_bundled_sha256_encodes_length_above_32_bits():
+    length = (1 << 29) + 1
+    oracle = hashlib.sha256()
+    chunk = b"a" * (1 << 20)
+    for _ in range(length // len(chunk)):
+        oracle.update(chunk)
+    oracle.update(b"a" * (length % len(chunk)))
+    value = torch.full((length,), 0x61, dtype=torch.uint8, device="cuda")
+    digest = bitplane_cuda_triton.sha256_device(value)
+    assert bytes(digest.cpu().tolist()) == oracle.digest()
+
+
 @pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_GDS_PROBE") != "1", reason="requires an explicitly enabled GDS mount")
 def test_gds_prefix_ranges_authenticate_and_match_reference(tmp_path, monkeypatch):
     from safetensors.torch import save_file
@@ -189,6 +318,15 @@ def test_gds_prefix_ranges_authenticate_and_match_reference(tmp_path, monkeypatc
             bad["sha256"]["planes"][0][1] = "0" * 64
             with pytest.raises(ValueError, match="corrupt or mismatched"):
                 read_prefix_device(source, bad, 1, depth, device=device, sha256_device=verifier)
+            with monkeypatch.context() as patch:
+                def corrupt_device(*args, _get_device=get_device, **kwargs):
+                    result = _get_device(*args, **kwargs)
+                    result.view(torch.uint8).reshape(-1)[0] ^= 1
+                    return result
+
+                patch.setattr(source, "get_slices_to_device", corrupt_device)
+                with pytest.raises(ValueError, match="corrupt or mismatched"):
+                    read_prefix_device(source, spec, 1, depth, device=device, sha256_device=verifier)
     assert totals[0] < totals[1]
 
 
