@@ -2178,8 +2178,27 @@ python scripts/tools/capture_spec_prefetch.py --config config.toml --manifest re
 Capture uses the native denoising loop and stores sampled valid-token rows for
 every adjacent pair in each sequential CFG branch and step. It enforces trajectory,
 pair and tensor-byte bounds, validates the completed trace and does not overwrite
-existing files. Artifacts use `mirai.spec_prefetch` version 1. Fit them on CPU
-from the weights-only trace and a measured transfer-window profile:
+existing files. Profile the same requests, model, adapter, execution settings and
+device before fitting, with the same rank for both commands:
+
+```sh
+python scripts/tools/profile_spec_prefetch.py --config config.toml --manifest requests.json --trace trace.pt --profile profile.json --measurements profile-measurements.json --rank 16
+```
+
+The profiler runs native denoising with a same-shape synthetic predictor and
+records CUDA events after prediction and before the next router. It copies one
+actual pinned-host expert's projection pairs on the OLED prefetch stream in
+each observed interval, and separately times repeated projection-sized copies.
+It emits a profile only if every observed copy meets that earlier router deadline
+and conservative transfer costs fit the shortest recorded interval. It limits
+each pair to one whole expert. The measurements file retains per-branch and
+per-step event timings, transfer trials and failure reasons; an insufficient
+measurement produces that file without a profile. These estimates do not
+guarantee completion in other runs or include all runtime cache-management costs.
+Probe memory and observation counts are bounded, and output files are exclusive.
+
+Artifacts use `mirai.spec_prefetch` version 1. Fit them on CPU from the
+weights-only trace and the measured transfer-window profile:
 
 ```sh
 python scripts/tools/calibrate_spec_prefetch.py --trace trace.pt --profile profile.json --output spec-prefetch.pt --rank 16
@@ -2211,6 +2230,8 @@ The measured values are estimates, not timing guarantees. The profile is a JSON
 object with `format="mirai.spec_prefetch.profile"`, `version=1`, the same
 `lineage` as the trace and `windows`, an ordered array of objects containing
 `source`, `target` and `window`. Each `window` contains the five fields above.
+Native profiles also contain `predictor_rank`, which must match the fit rank;
+profiles without this optional field remain supported.
 The artifact records the SHA-256 of the actual trace and profile bytes; retaining
 those files is necessary to reproduce the fit.
 

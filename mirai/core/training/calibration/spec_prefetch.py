@@ -135,6 +135,7 @@ class SpecPrefetchProfile:
     lineage: dict[str, Any]
     windows: tuple[SpecPrefetchProfilePair, ...]
     sha256: str
+    predictor_rank: int | None = None
 
 
 def load_spec_prefetch_trace(path: str | Path) -> SpecPrefetchTrace:
@@ -219,9 +220,14 @@ def load_spec_prefetch_profile(path: str | Path, *, expected_lineage: dict[str, 
         payload = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("Invalid speculative prefetch profile JSON.") from exc
-    if (not isinstance(payload, dict) or set(payload) != {"format", "version", "lineage", "windows"}
+    if (not isinstance(payload, dict)
+            or set(payload) not in ({"format", "version", "lineage", "windows"},
+                                    {"format", "version", "lineage", "windows", "predictor_rank"})
             or payload["format"] != "mirai.spec_prefetch.profile" or payload["version"] != 1):
         raise ValueError("Invalid speculative prefetch profile schema.")
+    predictor_rank = payload.get("predictor_rank")
+    if "predictor_rank" in payload and (type(predictor_rank) is not int or not 1 <= predictor_rank <= 1024):
+        raise ValueError("Invalid speculative prefetch profile predictor rank.")
     layers = _topology(payload["lineage"])
     if _canonical(payload["lineage"]) != _canonical(expected_lineage):
         raise ValueError("Speculative prefetch trace and profile lineage mismatch.")
@@ -239,7 +245,7 @@ def load_spec_prefetch_profile(path: str | Path, *, expected_lineage: dict[str, 
         if window.max_experts > layers[index + 1]["num_experts"]:
             raise ValueError("Speculative prefetch window exceeds the target expert count.")
         pairs.append(SpecPrefetchProfilePair(row["source"], row["target"], window))
-    return SpecPrefetchProfile(payload["lineage"], tuple(pairs), digest)
+    return SpecPrefetchProfile(payload["lineage"], tuple(pairs), digest, predictor_rank)
 
 
 def _fit_pair(rows: list[SpecPrefetchTraceRow], *, rank: int, steps: int, learning_rate: float,
@@ -323,6 +329,8 @@ def fit_spec_prefetch(trace_path: str | Path, profile_path: str | Path, output_p
         raise FileExistsError(f"Speculative prefetch output already exists: {output}.")
     trace = load_spec_prefetch_trace(trace_path)
     profile = load_spec_prefetch_profile(profile_path, expected_lineage=trace.lineage)
+    if profile.predictor_rank is not None and profile.predictor_rank != rank:
+        raise ValueError("Speculative profile predictor rank does not match the requested fit rank.")
     layers = _topology(trace.lineage)
     if (any(rank > min(layer["input_dim"], target["num_experts"])
             for layer, target in zip(layers, layers[1:]))

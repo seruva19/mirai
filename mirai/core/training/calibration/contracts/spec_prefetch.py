@@ -111,3 +111,19 @@ def test_profile_lineage_and_rank_fail_before_export(tmp_path):
     with pytest.raises(ValueError, match="rank"):
         fit_spec_prefetch(trace_path, profile_path, output, rank=3, steps=1)
     assert not output.exists()
+
+
+def test_native_profile_rank_is_enforced_and_legacy_profiles_remain_valid(tmp_path):
+    _, profile, trace_path, profile_path = _fixture(tmp_path)
+    profile["predictor_rank"] = 1
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    with pytest.raises(ValueError, match="profile predictor rank"):
+        fit_spec_prefetch(trace_path, profile_path, tmp_path / "wrong.pt", rank=2, steps=1)
+    assert not (tmp_path / "wrong.pt").exists()
+    report = fit_spec_prefetch(trace_path, profile_path, tmp_path / "matching.pt", rank=1, steps=1)
+    assert report["held_out_rows"] > 0
+    for invalid in (None, True, 0, 1025):
+        profile["predictor_rank"] = invalid
+        profile_path.write_text(json.dumps(profile), encoding="utf-8")
+        with pytest.raises(ValueError, match="profile predictor rank"):
+            fit_spec_prefetch(trace_path, profile_path, tmp_path / "invalid.pt", rank=1, steps=1)
