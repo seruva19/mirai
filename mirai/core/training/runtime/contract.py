@@ -1010,14 +1010,17 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                 "memory.moe_kernel_backend='compiled_packed' requires "
                 "active_dequant or chunked_dequant expert access.",
             )
-        if resolved_moe_kernel == "flashinfer":
+        if resolved_moe_kernel in {"flashinfer", "flashinfer_grouped"}:
+            allowed_formats = {"mxfp4"} if resolved_moe_kernel == "flashinfer" else {"fp8", "mxfp8_e4m3"}
             _check(
-                frozen_quantization == "mxfp4",
-                "memory.moe_kernel_backend='flashinfer' requires MXFP4 frozen experts.",
+                frozen_quantization in allowed_formats,
+                ("memory.moe_kernel_backend='flashinfer' requires MXFP4 frozen experts."
+                 if resolved_moe_kernel == "flashinfer" else
+                 "memory.moe_kernel_backend='flashinfer_grouped' requires FP8 or MXFP8 frozen experts."),
             )
             _check(
                 expert_access in {"active_dequant", "chunked_dequant"},
-                "memory.moe_kernel_backend='flashinfer' requires active_dequant "
+                f"memory.moe_kernel_backend='{resolved_moe_kernel}' requires active_dequant "
                 "or chunked_dequant expert access.",
             )
             _check(
@@ -1026,16 +1029,23 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                     str(getattr(config.memory, f"moe_gemm_backend_{role}")).strip().lower() in {"", "auto"}
                     for role in ("forward", "dx", "dw")
                 ),
-                "memory.moe_kernel_backend='flashinfer' cannot be combined with an explicit grouped GEMM backend.",
+                f"memory.moe_kernel_backend='{resolved_moe_kernel}' cannot be combined with an explicit grouped GEMM backend.",
             )
             _check(
                 str(config.memory.moe_expert_autograd).strip().lower() == "standard"
                 and str(config.memory.moe_routed_gemm).strip().lower() == "disabled"
                 and str(config.memory.moe_dispatch_preprocess).strip().lower() == "host"
                 and not bool(config.memory.moe_dispatch_counting_sort),
-                "memory.moe_kernel_backend='flashinfer' requires standard expert autograd, disabled routed GEMM, "
+                f"memory.moe_kernel_backend='{resolved_moe_kernel}' requires standard expert autograd, disabled routed GEMM, "
                 "and host dispatch without counting sort.",
             )
+            if resolved_moe_kernel == "flashinfer_grouped":
+                _check(
+                    not bool(str(config.memory.expert_precision_plan_path).strip())
+                    and str(config.memory.weight_residency_strategy).strip().lower() != "stream_disk",
+                    "memory.moe_kernel_backend='flashinfer_grouped' requires resident, "
+                    "uniform-format expert weights.",
+                )
         if resolved_moe_kernel == "megablocks" and not megablocks_runtime_available():
             errors.append(
                 "memory.moe_kernel_backend='megablocks' requires importable "

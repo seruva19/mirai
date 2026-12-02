@@ -2409,6 +2409,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "flashinfer_grouped_fp8_experts",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/execution/flashinfer_grouped_moe.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "FlashinferGroupedMoePolicy"
+      ],
+      "config_keys": [
+        "memory.moe_kernel_backend"
+      ],
+      "disabled_config": {
+        "memory.moe_kernel_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/contracts/flashinfer_grouped_moe.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/execution/experts.py",
+      "readme_claim": "FlashInfer grouped FP8 expert inference",
+      "readme_claims": [],
+      "provenance": "https://docs.flashinfer.ai/generated/flashinfer.grouped_mm.moe_gemm_fp8_nt_groupwise.html; https://docs.flashinfer.ai/generated/flashinfer.grouped_mm.moe_gemm_mxfp8_nt_groupwise.html",
+      "promotion_evidence": ""
+    },
+    {
       "name": "fp32_router_master_parameters",
       "kind": "moe_policy",
       "owner": "mirai/core/training/optim/router_fp32_master.py",

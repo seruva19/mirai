@@ -16,6 +16,7 @@ MOE_KERNEL_BACKENDS = {
     "compiled_packed",
     "megablocks",
     "flashinfer",
+    "flashinfer_grouped",
     # Selects a model-family-owned grouped-GEMM expert execution seam; it has no
     # generic direct-routed implementation in this registry.
     "grouped",
@@ -222,6 +223,23 @@ class FlashinferKernelBackend:
         return runner(tokens, top_scores, top_indices)
 
 
+class FlashinferGroupedKernelBackend:
+    """Direct-routed FlashInfer grouped FP8 expert adapter."""
+
+    name = "flashinfer_grouped"
+
+    def execute_direct(
+        self, experts: Any, tokens: Any, top_scores: Any, top_indices: Any
+    ) -> Any:
+        runner = getattr(experts, "run_direct_routed_flashinfer_grouped", None)
+        if not callable(runner):
+            raise RuntimeError(
+                "flashinfer_grouped requires a provider implementing "
+                "run_direct_routed_flashinfer_grouped(tokens, top_scores, top_indices)."
+            )
+        return runner(tokens, top_scores, top_indices)
+
+
 def build_moe_kernel_backend(
     value: str | None,
     *,
@@ -233,6 +251,7 @@ def build_moe_kernel_backend(
     | W4A8Int8KernelBackend
     | CompiledPackedKernelBackend
     | FlashinferKernelBackend
+    | FlashinferGroupedKernelBackend
     | None
 ):
     backend = normalize_moe_kernel_backend(value)
@@ -260,6 +279,10 @@ def build_moe_kernel_backend(
         if not direct_routed:
             raise ValueError("flashinfer requires direct-routed compressed experts.")
         return FlashinferKernelBackend()
+    if backend == "flashinfer_grouped":
+        if not direct_routed:
+            raise ValueError("flashinfer_grouped requires direct-routed compressed experts.")
+        return FlashinferGroupedKernelBackend()
     return MegaBlocksKernelBackend()
 
 

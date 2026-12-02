@@ -2476,6 +2476,25 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         top_indices: torch.Tensor,
     ) -> torch.Tensor:
         """Use the differentiable reference for training and B12x for inference."""
+        return self._run_direct_routed_flashinfer(tokens, top_scores, top_indices, grouped=False)
+
+    def run_direct_routed_flashinfer_grouped(
+        self,
+        tokens: torch.Tensor,
+        top_scores: torch.Tensor,
+        top_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Use grouped FP8 inference or the differentiable training reference."""
+        return self._run_direct_routed_flashinfer(tokens, top_scores, top_indices, grouped=True)
+
+    def _run_direct_routed_flashinfer(
+        self,
+        tokens: torch.Tensor,
+        top_scores: torch.Tensor,
+        top_indices: torch.Tensor,
+        *,
+        grouped: bool,
+    ) -> torch.Tensor:
         _reject_gated_mlp_other_entry()
         if top_indices.ndim != 2 or top_scores.shape != top_indices.shape:
             raise ValueError("FlashInfer routes require matching [tokens, top_k] tensors.")
@@ -2485,7 +2504,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise ValueError("FlashInfer routes and activations must be on the same device.")
         if top_indices.dtype not in (torch.int32, torch.int64):
             raise ValueError("FlashInfer route IDs must be integer tensors.")
-        if self._quant_format != "mxfp4":
+        if grouped:
+            if self._quant_format not in {"fp8", "mxfp8_e4m3"}:
+                raise RuntimeError("FlashInfer grouped requires Mirai FP8 or MXFP8 expert storage.")
+        elif self._quant_format != "mxfp4":
             raise RuntimeError("FlashInfer currently supports only Mirai MXFP4 expert storage.")
         if self.expert_mlp_spec.activation != "silu" or not self.expert_mlp_spec.uses_gated_product:
             raise RuntimeError("FlashInfer requires SiLU gated experts; SwiGLU7 is unsupported.")
@@ -2515,6 +2537,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             return self.run_direct_routed(
                 tokens, top_scores, top_indices, _force_reference=True
             )
+        if grouped:
+            from .flashinfer_grouped_moe import execute_grouped_experts
+
+            return execute_grouped_experts(self, tokens, top_scores, top_indices)
         from .flashinfer_moe import execute_mxfp4_experts
 
         return execute_mxfp4_experts(self, tokens, top_scores, top_indices)

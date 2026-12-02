@@ -445,6 +445,10 @@ configuration and compatibility rules are documented in
   SM90/SM100/SM103/SM107. Training and gradient-bearing calls use the
   differentiable reference.
   [(documentation)](https://docs.flashinfer.ai/api/fused_moe.html)
+- **FlashInfer grouped FP8 expert inference** — Experimental, default-off
+  SM120 execution for resident blockwise FP8 or MXFP8 SiLU-gated experts.
+  Training and gradient-bearing calls use the differentiable reference.
+  [(documentation)](https://docs.flashinfer.ai/generated/flashinfer.grouped_mm.moe_gemm_fp8_nt_groupwise.html)
 - **Optional NVFP4 4over6 block scaling** — Select per-block MSE or MAE
   scaling for NVFP4 packing and native FP4 activation quantization.
 - **MXFP8-E4M3 round-up microscaling** — Frozen linears and routed-expert

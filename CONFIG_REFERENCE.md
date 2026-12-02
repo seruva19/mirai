@@ -4841,7 +4841,7 @@ Optional EAQuant calibration artifact consumed while frozen router INT8 storage 
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `torch`, `rotated_int8`, `w4a8_int8`, `compiled_packed`, `megablocks`, `grouped`, `flashinfer` ([`kernels.py`](mirai/core/moe/runtime/kernels.py))
+- **Allowed / range:** `auto`, `torch`, `rotated_int8`, `w4a8_int8`, `compiled_packed`, `megablocks`, `grouped`, `flashinfer`, `flashinfer_grouped` ([`kernels.py`](mirai/core/moe/runtime/kernels.py))
 
 MoE execution backend. `rotated_int8` requires INT8 frozen weights with chunked access and moves the stored-weight rotation onto activations before batched multiplication. `compiled_packed` uses shape-specialized TorchInductor decode kernels for GGUF IQ4/IQ3 or microscaling storage (`mxfp8_e4m3`, MXFP4, NVFP4) before grouped GEMM and fails if compilation is unavailable. `megablocks` requires `megablocks.ops` and `grouped_gemm`. `grouped` selects a model-family-owned grouped-GEMM expert seam and has no generic implementation; MAGI-2 Preview implements it for training with frozen experts ([`grouped_moe.py`](mirai/core/models/magi2_preview/grouped_moe.py)) and other families reject it. With MAGI-2 NF4 experts, `auto` resolves to that seam and `torch` is rejected, because the vendored per-expert reference loop reads the dense expert tensors packed storage replaces.
 
@@ -4887,6 +4887,31 @@ from the per-expert reference. SM120/SM121 with expert LoRA, grouped FP8 and
 grouped MXFP8 are not supported by this option. On an exclusive supported GPU,
 run `MIRAI_REMOTE_GPU_TESTS=1 python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_moe.py -k real_bgmv_lora -q`
 for the BGMV/reference parity probe.
+
+`flashinfer_grouped` is an experimental, explicit option for native routed
+SiLU-gated experts stored as `fp8` or `mxfp8_e4m3`. It requires
+`active_dequant` or `chunked_dequant` access, standard expert autograd,
+host dispatch without counting sort, disabled routed GEMM fusion, no explicit
+grouped GEMM backend, resident uniform-format weights, and no precision plan.
+Training and gradient-bearing calls use the differentiable reference. Inference
+requires FlashInfer 0.7.6, CuTe DSL, CUDA 12.8 or newer, SM120, BF16 inputs,
+and hidden and intermediate widths divisible by 128. It rejects expert LoRA,
+expert remapping, channel masks, routed adapter gates, observers, streaming, and
+CUDA graph capture. The default `auto` path does not import FlashInfer.
+
+The grouped path preserves stored FP8 codes and 128×128 FP32 weight scales or
+MXFP8 codes and rowwise 32-value UE8M0 scales. It packs the first projection as
+`[up, gate]`, quantizes activations at both projections, and retains signed route
+scores and masked slots. Results are approximate relative to a weight-only
+reference. Each call rebuilds temporary weight layouts; a conservative estimate
+of PyTorch weight-packing and route-expanded activation preparation is capped at
+4 GiB before allocation. Stored weights, final outputs, allocator overhead, and
+FlashInfer's own workspace are additional.
+
+CPU layout and gradient contracts: `python -m pytest
+mirai/core/models/compressed_weights/contracts/flashinfer_grouped_moe.py -q`.
+On an exclusive SM120 device with FlashInfer 0.7.6, set
+`MIRAI_REMOTE_GPU_TESTS=1` for the two-stage FP8 and MXFP8 reference probes.
 
 ### `cuda_memory_fraction`
 
