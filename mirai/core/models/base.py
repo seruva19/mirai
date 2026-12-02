@@ -70,6 +70,7 @@ class ModelExtensionCapabilities:
     adapter_training_policy: bool = False
     preview_latent_decode: bool = False
     validation_inference: bool = False
+    hybrid_fp4_selected_experts: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,6 +203,12 @@ class BasePipeline(ABC):
     def get_model_extension_capabilities(self) -> ModelExtensionCapabilities:
         """Return optional model-extension surfaces implemented by this pipeline."""
         return ModelExtensionCapabilities()
+
+    def configure_hybrid_fp4_selected_experts(self, format: str) -> None:
+        raise ValueError(f"{type(self).__name__} does not support hybrid FP4 selected experts.")
+
+    def set_hybrid_fp4_microbatch_seed(self, seed: int | None, microbatch: int | None = None) -> None:
+        raise ValueError(f"{type(self).__name__} does not support hybrid FP4 selected experts.")
 
     def validate_adapter_artifact_lineage(
         self,

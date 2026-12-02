@@ -2188,9 +2188,9 @@ Per-step batch (training_step*.py).
 ### `fp4_training_recipe`
 
 - **Type / default:** str / `"off"`
-- **Allowed:** `off`, `mxfp4_grad`, `nvfp4_grad`
+- **Allowed:** `off`, `mxfp4_grad`, `nvfp4_grad`, `mxfp4_hybrid`, `nvfp4_hybrid`
 
-Experimental per-microbatch parameter-gradient approximation. After each
+The experimental `*_grad` modes approximate per-microbatch parameter gradients. After each
 backward, gradients are quantized with stochastic E2M1 rounding in 32-element
 MXFP4 or 16-element NVFP4 blocks, reconstructed, and accumulated in a separate
 FP32 buffer. The buffer is converted once to the parameter dtype when handed to
@@ -2207,10 +2207,50 @@ optimizer updates, device-resident gradients and optimizer state, and excludes
 against BF16 with paired seeds, including gradient accumulation and resume;
 no model-quality or resource improvement is established.
 
-The associated Python reference also exposes transpose-invariant FP4 weight
-tiles, Hadamard/MS-EDEN, ALTO de-oscillation, and teacher-forced Theseus QAD.
-These are standalone building blocks: model-family block adapters, native
-FP4 producers/GEMMs, and trainer-stage integration are not provided.
+The experimental `*_hybrid` modes run a materialized PyTorch FP4 reference in
+resident LingBot routed-expert projections. Every routed physical expert uses
+the hybrid forward and input-gradient approximation, including experts outside
+the optimizer selection; only the configured expert IDs receive weight
+gradients and updates. Shared experts and router projections are unchanged.
+Weights and activations are quantized for the reference projection, and the
+backward uses stochastic FP4 output gradients and a shared Hadamard rotation
+for weight gradients. The usual parameter-gradient accumulation remains in use;
+the `*_grad` FP32 buffer is not combined with this mode. Evaluation uses the
+ordinary dense expert projections and requires autograd to be disabled.
+
+Hybrid execution requires `adapter.type="selected_expert"`,
+`adapter.expert_selection="all"` with explicit `optimizer.selected_expert_ids`,
+`model.params.moe_routing_mode="token_choice"`,
+`model.params.moe_expert_backend="loop"`, resident unquantized expert weights,
+standard expert autograd, and disabled routed GEMM. It excludes ESFT selection,
+token chunking, block swapping, CPU train-state or activation offload, activation
+compression, compilation, backward compaction, expert deletion and competing
+expert executors or intermediate observers. Activation checkpointing is
+supported: a seed derived from the configured training seed, completed and
+skipped optimizer steps, microbatch index, layer name, projection and expert ID
+is held through backward recomputation. Whole-step resume also requires the same
+configuration and selected-expert plan.
+
+The reference materializes its operands; it has no fused FP4 producer, FP4 GEMM,
+register-local accumulator, or measured resource advantage. Its CPU contracts
+can be run with `python -m pytest mirai/core/training/objectives/contracts/fp4_training_recipe.py -k hybrid -q`.
+For model evaluation, compare paired BF16 and hybrid runs using the same batches,
+noise, routing configuration and optimizer plan; record route IDs and weights,
+loss, input and selected-weight gradients, untouched expert rows, checkpoint
+resume, step time, peak VRAM and host RAM, and held-out task quality. Exercise
+both checkpoint modes and at least two accumulation microbatches. On the target
+GPU, first compare a three-expert, top-2 routed fixture against the corresponding
+materialized FP4 oracle with selected and frozen experts both active, then run
+paired native model steps with identical saved inputs and RNG states. Measure
+20 warmed-up steps and 100 timed steps per configuration, resetting peak memory
+statistics before each timed run; save the hardware, software, dtype, token
+shapes, expert counts and checkpoint settings alongside observations. Predeclare
+acceptable numerical and held-out quality changes for the intended workload.
+Such model and GPU evidence is not established by the CPU reference contracts.
+
+The Python reference also exposes transpose-invariant FP4 weight tiles,
+Hadamard/MS-EDEN, ALTO de-oscillation, and teacher-forced Theseus QAD. ALTO and
+QAD remain standalone and have no integrated model-family trainer stages.
 
 ### `backward_compaction_mode`
 

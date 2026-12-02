@@ -3974,14 +3974,39 @@ class TrainingConfig:
             raise ConfigError("memory.moe_expert_autograd must be one of: " + ", ".join(MOE_EXPERT_AUTOGRAD_MODES) + ".")
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
-        if training.fp4_training_recipe not in {"off", "mxfp4_grad", "nvfp4_grad"}:
-            raise ConfigError("training.fp4_training_recipe must be off, mxfp4_grad, or nvfp4_grad.")
+        if training.fp4_training_recipe not in {"off", "mxfp4_grad", "nvfp4_grad", "mxfp4_hybrid", "nvfp4_hybrid"}:
+            raise ConfigError("training.fp4_training_recipe must be off, mxfp4_grad, nvfp4_grad, mxfp4_hybrid, or nvfp4_hybrid.")
         if training.fp4_training_recipe != "off" and (
             training.gradient_cpu_offload or training.optimizer_cpu_offload
             or optimizer.in_backward_expert_step
             or memory_cfg.moe_expert_autograd == "relay_per_expert"
         ):
             raise ConfigError("FP4 gradient reference requires deferred updates and no CPU gradient/optimizer offload or relay_per_expert autograd.")
+        if training.fp4_training_recipe.endswith("_hybrid") and (
+            str(adapter.type).strip().lower() != "selected_expert"
+            or str(adapter.expert_selection).strip().lower() != "all"
+            or str(model.params.moe_expert_backend).strip().lower() != "loop"
+            or str(model.params.moe_routing_mode).strip().lower() != "token_choice"
+            or str(memory_cfg.moe_kernel_backend).strip().lower() not in {"auto", "torch"}
+            or str(memory_cfg.moe_routed_gemm).strip().lower() != "disabled"
+            or str(memory_cfg.moe_expert_autograd).strip().lower() != "standard"
+            or str(memory_cfg.frozen_weight_quantization).strip().lower() != "none"
+            or str(memory_cfg.expert_structured_sparsity).strip().lower() not in {"", "disabled", "none"}
+            or str(memory_cfg.weight_residency_strategy).strip().lower() not in {"disabled", "auto"}
+            or int(training.blocks_to_swap) != 0
+            or int(training.moe_token_chunk_size) != 0
+            or bool(memory_cfg.trainable_parameter_offload)
+            or bool(memory_cfg.microbatch_weight_cache)
+            or bool(training.compile)
+            or bool(training.activation_cpu_offload)
+            or bool(training.activation_compression)
+            or str(training.backward_compaction_mode).strip().lower() != "off"
+            or bool(model.params.moe_chain_of_experts)
+            or bool(model.params.moe_adjugate_experts)
+            or any(int(value) != 0 for value in (model.params.moe_zero_experts,
+                   model.params.moe_copy_experts, model.params.moe_constant_experts))
+        ):
+            raise ConfigError("Hybrid FP4 requires manual selected-expert training, resident dense experts, token-choice loop dispatch, standard autograd, and no competing execution or offload policy.")
         compaction_mode = training.backward_compaction_mode
         if compaction_mode not in {"off", "lrmoe", "token_hypothesis"}:
             raise ConfigError("training.backward_compaction_mode must be off, lrmoe, or token_hypothesis.")

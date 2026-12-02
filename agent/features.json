@@ -2455,7 +2455,8 @@
         "documentation"
       ],
       "symbols": [
-        "FP32GradientAccumulator"
+        "FP32GradientAccumulator",
+        "HybridFP4ExpertExecutor"
       ],
       "config_keys": [
         "training.fp4_training_recipe"

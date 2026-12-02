@@ -115,15 +115,17 @@ def accumulate_training_gradients(
     fp4_mode = str(getattr(config_training, "fp4_training_recipe", "off"))
     fp4_accumulators = None
     fp4_overflow = False
+    hybrid_fp4 = fp4_mode in {"mxfp4_hybrid", "nvfp4_hybrid"}
     if fp4_mode != "off":
-        if fp4_mode not in {"mxfp4_grad", "nvfp4_grad"}:
-            raise ValueError("unsupported FP4 gradient reference")
+        if fp4_mode not in {"mxfp4_grad", "nvfp4_grad", "mxfp4_hybrid", "nvfp4_hybrid"}:
+            raise ValueError("unsupported FP4 training reference")
         if gradient_cpu_offload or in_backward_experts is not None:
             raise ValueError("FP4 gradient reference requires deferred, device-resident gradients")
         if any(parameter.grad is not None for parameter in params):
             raise ValueError("FP4 gradient reference requires empty gradients at step start")
         if fp4_seed is None:
-            raise ValueError("FP4 gradient reference requires an explicit optimizer-step seed")
+            raise ValueError("FP4 training reference requires an explicit optimizer-step seed")
+    if fp4_mode in {"mxfp4_grad", "nvfp4_grad"}:
         from mirai.core.training.objectives.fp4_training_recipe import FP32GradientAccumulator, RandomStreams
 
         streams = RandomStreams(fp4_seed)
@@ -142,6 +144,8 @@ def accumulate_training_gradients(
     try:
         for micro_batch_index in range(int(grad_accum)):
             batch = build_batch(micro_batch_index)
+            if hybrid_fp4:
+                trainer.pipeline.set_hybrid_fp4_microbatch_seed(fp4_seed, micro_batch_index)
             if callable(on_forward_started):
                 on_forward_started(int(micro_batch_index) + 1, int(grad_accum))
             compaction = None
@@ -229,11 +233,15 @@ def accumulate_training_gradients(
         raise
     finally:
         try:
-            if gradient_transfers is not None:
-                gradient_transfers.finish()
+            if hybrid_fp4:
+                trainer.pipeline.set_hybrid_fp4_microbatch_seed(None)
         finally:
-            if weight_cache is not None:
-                weight_cache.close()
+            try:
+                if gradient_transfers is not None:
+                    gradient_transfers.finish()
+            finally:
+                if weight_cache is not None:
+                    weight_cache.close()
     if fp4_accumulators is not None:
         if not fp4_overflow:
             try:

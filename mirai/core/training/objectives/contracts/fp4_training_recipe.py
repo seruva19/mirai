@@ -15,9 +15,11 @@ from mirai.core.training.objectives.engine import TrainingLossResult
 from mirai.core.training.objectives.fp4_training_recipe import (
     AltoDeoscillation,
     FP32GradientAccumulator,
+    HybridFP4ExpertExecutor,
     RandomStreams,
     TheseusQAD,
     hybrid_fp4_linear,
+    hybrid_expert_seed,
     ms_eden_rotated,
     quantize_gradient,
     quantize_tiles,
@@ -251,3 +253,269 @@ def test_fp4_config_is_default_off_and_rejects_unsupported_combinations():
                                                "gradient_cpu_offload": True}})
     with pytest.raises(ConfigError, match="must be off"):
         TrainingConfig.from_dict({"training": {"fp4_training_recipe": "unknown"}})
+
+
+def _hybrid_block(format: str):
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import (
+        LingBotVideoRuntimeOptions, LingBotVideoSparseMoeBlock, set_lingbot_video_runtime_options,
+    )
+
+    block = LingBotVideoSparseMoeBlock(
+        hidden_size=4, intermediate_size=8, num_experts=3, top_k=2,
+        moe_intermediate_size=6, score_func="softmax", norm_topk_prob=True,
+        n_group=None, topk_group=None, routed_scaling_factor=1.0, n_shared_experts=0,
+    )
+    set_lingbot_video_runtime_options(block, LingBotVideoRuntimeOptions(moe_expert_backend="loop"))
+    with torch.no_grad():
+        block.router.weight.copy_(torch.tensor([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]))
+        for weight in (block.experts.w1, block.experts.w2, block.experts.w3):
+            weight.copy_(torch.linspace(-0.4, 0.6, weight.numel()).reshape_as(weight))
+    extension = HybridFP4ExpertExecutor(format=format, layer="blocks.0.experts", selected_ids=(1,))
+    block.experts.set_linear_extension(extension)
+    return block.train(), extension
+
+
+def _hybrid_composed_reference(block, x, scores, indices, *, format, step_seed, microbatch):
+    tokens, counts, positions, sorted_scores, num_tokens, top_k = block._reorder_tokens(
+        x, scores, indices, 3, drop_slots=False,
+    )
+    rows_by_expert = torch.split(tokens, counts.tolist(), dim=0)
+    outputs = []
+    for expert, rows in enumerate(rows_by_expert):
+        if not rows.numel():
+            continue
+        def linear(projection, value, expert=expert):
+            weight = getattr(block.experts, projection)[expert]
+            if expert != 1:
+                weight = weight.detach()
+            seed = hybrid_expert_seed(step_seed, microbatch, "blocks.0.experts", projection, expert)
+            return hybrid_fp4_linear(value, weight, format=format, seed=seed)
+        gate = linear("w1", rows)
+        up = linear("w3", rows)
+        outputs.append(linear("w2", torch.nn.functional.silu(gate) * up))
+    return block._restore_tokens(torch.cat(outputs), positions, sorted_scores, num_tokens, top_k)
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+def test_hybrid_native_forward_preserves_router_decisions(format):
+    actual, extension = _hybrid_block(format)
+    reference, _ = _hybrid_block(format)
+    extension.set_microbatch(902, 3)
+    x = torch.tensor([[[1., 0., -1., 0.], [0., 1., -1., 0.],
+                       [-1., 0., 1., 0.], [0., -1., 1., 0.]]], requires_grad=True)
+    y = x.detach().clone().requires_grad_()
+    output = actual(x)
+    indices, scores, _, _, _ = reference.router(y.reshape(-1, 4))
+    expected = _hybrid_composed_reference(reference, y.reshape(-1, 4), scores, indices,
+                                          format=format, step_seed=902, microbatch=3).reshape_as(y)
+    assert torch.equal(actual.router.last_top_indices, indices)
+    torch.testing.assert_close(actual.router.last_top_scores, scores)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    output.square().sum().backward()
+    expected.square().sum().backward()
+    torch.testing.assert_close(x.grad, y.grad, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+def test_hybrid_resident_dispatch_matches_composed_reference_and_selected_rows(format):
+    actual, extension = _hybrid_block(format)
+    reference, _ = _hybrid_block(format)
+    x = torch.linspace(-1, 1, 20).reshape(5, 4).requires_grad_()
+    y = x.detach().clone().requires_grad_()
+    indices = torch.tensor([[2, 1], [0, 1], [1, 2], [0, 2], [1, 0]])
+    scores = torch.tensor([[0.7, 0.3], [0.2, 0.8], [0.6, 0.4], [0.1, 0.9], [0.3, 0.7]])
+    extension.set_microbatch(902, 3)
+    output = actual._run_selected_experts(x, scores, indices, drop_slots=False)
+    expected = _hybrid_composed_reference(reference, y, scores, indices,
+                                          format=format, step_seed=902, microbatch=3)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    torch.testing.assert_close(output.square().sum(), expected.square().sum(), rtol=0, atol=0)
+    output.square().sum().backward()
+    expected.square().sum().backward()
+    torch.testing.assert_close(x.grad, y.grad, rtol=0, atol=0)
+    for key in ("w1", "w2", "w3"):
+        grad = getattr(actual.experts, key).grad
+        torch.testing.assert_close(grad, getattr(reference.experts, key).grad, rtol=0, atol=0)
+        assert torch.count_nonzero(grad[1]) > 0
+        assert torch.count_nonzero(grad[[0, 2]]) == 0
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("reentrant", [False, True])
+def test_hybrid_microbatch_seed_replays_checkpoint_and_distinguishes_coordinates(format, reentrant):
+    indices = torch.tensor([[0, 1], [1, 2], [2, 1]])
+    scores = torch.tensor([[0.3, 0.7], [0.5, 0.5], [0.8, 0.2]])
+    def run(checkpointed):
+        block, extension = _hybrid_block(format)
+        gradients = []
+        for microbatch in range(2):
+            extension.set_microbatch(1204, microbatch)
+            x = torch.linspace(-1, 1, 12).reshape(3, 4).requires_grad_()
+            fn = lambda value: block._run_selected_experts(value, scores, indices, drop_slots=False)
+            output = checkpoint(fn, x, use_reentrant=reentrant) if checkpointed else fn(x)
+            output.square().sum().backward()
+            gradients.append((x.grad.clone(), block.experts.w1.grad.clone()))
+            block.zero_grad(set_to_none=True)
+        extension.set_microbatch(None)
+        return gradients
+    direct, recomputed = run(False), run(True)
+    for left, right in zip(direct, recomputed):
+        for observed, expected in zip(left, right):
+            torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+    keys = {hybrid_expert_seed(step, microbatch, layer, projection, expert)
+            for step in (1, 2) for microbatch in (0, 1) for layer in ("a", "b")
+            for projection in ("w1", "w2", "w3") for expert in (0, 1)}
+    assert len(keys) == 48
+    assert not torch.equal(direct[0][1], direct[1][1])
+
+
+def test_hybrid_frozen_rows_do_not_retain_bf16_expert_storage():
+    block, extension = _hybrid_block("mxfp4")
+    block.to(dtype=torch.bfloat16)
+    extension.set_microbatch(2, 0)
+    weight_storage = {getattr(block.experts, key).untyped_storage().data_ptr() for key in ("w1", "w2", "w3")}
+    saved_storage = []
+    def save(tensor):
+        saved_storage.append(tensor.untyped_storage().data_ptr())
+        return tensor
+    x = torch.ones(3, 4, dtype=torch.bfloat16, requires_grad=True)
+    indices = torch.tensor([[0], [2], [0]])
+    scores = torch.ones(3, 1)
+    with torch.autograd.graph.saved_tensors_hooks(save, lambda tensor: tensor):
+        output = block._run_selected_experts(x, scores, indices, drop_slots=False)
+        output.float().sum().backward()
+    assert not weight_storage.intersection(saved_storage)
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert all(torch.count_nonzero(getattr(block.experts, key).grad) == 0 for key in ("w1", "w2", "w3"))
+
+
+def test_hybrid_frozen_only_routes_preserve_selected_optimizer_step():
+    from mirai.core.training.optim.selected_expert_adamw import SelectedExpertAdamW
+
+    hybrid, extension = _hybrid_block("mxfp4")
+    dense, _ = _hybrid_block("mxfp4")
+    dense.experts.set_linear_extension(None)
+    extension.set_microbatch(22, 0)
+    hybrid_weights = [getattr(hybrid.experts, key) for key in ("w1", "w2", "w3")]
+    dense_weights = [getattr(dense.experts, key) for key in ("w1", "w2", "w3")]
+    hybrid_optimizer = SelectedExpertAdamW(hybrid_weights, expert_ids=(1,), lr=0.1, weight_decay=0.2)
+    dense_optimizer = SelectedExpertAdamW(dense_weights, expert_ids=(1,), lr=0.1, weight_decay=0.2)
+    x, scores = torch.ones(3, 4), torch.ones(3, 1)
+    indices = torch.tensor([[0], [2], [0]])
+    hybrid._run_selected_experts(x, scores, indices, drop_slots=False).sum().backward()
+    dense._run_selected_experts(x, scores, indices, drop_slots=False).sum().backward()
+    hybrid_optimizer.step()
+    dense_optimizer.step()
+    for left, right in zip(hybrid_weights, dense_weights):
+        torch.testing.assert_close(left[1], right[1], rtol=0, atol=0)
+        assert hybrid_optimizer.state[left]["step"] == dense_optimizer.state[right]["step"]
+
+
+def test_hybrid_frozen_only_routes_do_not_read_unrouted_selected_values():
+    block, extension = _hybrid_block("mxfp4")
+    with torch.no_grad():
+        block.experts.w1[1, 0, 0] = float("nan")
+    extension.set_microbatch(3, 0)
+    output = block._run_selected_experts(torch.ones(2, 4), torch.ones(2, 1),
+                                         torch.tensor([[0], [2]]), drop_slots=False)
+    assert torch.isfinite(output).all()
+    output.sum().backward()
+    assert torch.count_nonzero(block.experts.w1.grad) == 0
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+def test_hybrid_selected_optimizer_frozen_rows_and_toy_convergence(format):
+    from mirai.core.training.optim.selected_expert_adamw import SelectedExpertAdamW
+
+    block, extension = _hybrid_block(format)
+    with torch.no_grad():
+        for key in ("w1", "w2", "w3"):
+            getattr(block.experts, key)[1].fill_(0.4)
+    weights = [getattr(block.experts, key) for key in ("w1", "w2", "w3")]
+    frozen = [weight.detach().clone() for weight in weights]
+    optimizer = SelectedExpertAdamW(weights, expert_ids=(1,), lr=0.03)
+    indices, scores = torch.ones(4, 1, dtype=torch.long), torch.ones(4, 1)
+    losses = []
+    for step in range(24):
+        extension.set_microbatch(step, 0)
+        loss = block._run_selected_experts(torch.ones(4, 4), scores, indices, drop_slots=False).square().mean()
+        assert torch.isfinite(loss)
+        losses.append(float(loss.detach()))
+        loss.backward()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+    assert losses[-1] < losses[0] * 0.5
+    assert any(not torch.equal(weight[1], original[1]) for weight, original in zip(weights, frozen))
+    assert all(torch.equal(weight[[0, 2]], original[[0, 2]]) for weight, original in zip(weights, frozen))
+
+
+def test_hybrid_fails_closed_for_bypassing_backend_and_missing_seed():
+    block, extension = _hybrid_block("mxfp4")
+    x, scores, indices = torch.ones(1, 4), torch.ones(1, 1), torch.ones(1, 1, dtype=torch.long)
+    with pytest.raises(RuntimeError, match="microbatch seed"):
+        block._run_selected_experts(x, scores, indices, drop_slots=False)
+    extension.set_microbatch(1, 0)
+    block._mirai_moe_kernel_backend = object()
+    with pytest.raises(RuntimeError, match="native loop dispatch"):
+        block._run_selected_experts(x, scores, indices, drop_slots=False)
+    block._mirai_moe_kernel_backend = None
+    block.eval()
+    with pytest.raises(RuntimeError, match="disabled autograd"):
+        block._run_selected_experts(x, scores, indices, drop_slots=False)
+    with torch.no_grad():
+        assert torch.isfinite(block._run_selected_experts(x, scores, indices, drop_slots=False)).all()
+
+
+def test_hybrid_accumulation_scopes_seed_through_each_backward_and_clears_on_failure():
+    block, extension = _hybrid_block("mxfp4")
+    calls = []
+    class Pipeline:
+        def set_hybrid_fp4_microbatch_seed(self, seed, microbatch=None):
+            calls.append((seed, microbatch))
+            extension.set_microbatch(seed, microbatch)
+    def compute(batch):
+        output = block._run_selected_experts(batch["x"], torch.ones(2, 1),
+                                             torch.ones(2, 1, dtype=torch.long), drop_slots=False)
+        loss = output.square().mean()
+        return TrainingLossResult(loss, loss.detach(), [], [], [], [], [], diagnostics={})
+    trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(fp4_training_recipe="mxfp4_hybrid")),
+                              pipeline=Pipeline(), compute_loss_result=compute)
+    params = [block.experts.w1, block.experts.w2, block.experts.w3]
+    result = accumulate_training_gradients(
+        trainer=trainer, grad_accum=2, build_batch=lambda _: {"x": torch.ones(2, 4, requires_grad=True)},
+        params=params, gradient_cpu_offload=False, fp4_seed=55,
+    )
+    assert not result.non_finite_loss and not result.non_finite_gradient
+    assert calls == [(55, 0), (55, 1), (None, None)]
+    assert all(parameter.grad is not None for parameter in params)
+    block.zero_grad(set_to_none=True)
+    def fail(_batch):
+        raise ValueError("failure during forward")
+    trainer.compute_loss_result = fail
+    with pytest.raises(ValueError, match="failure during forward"):
+        accumulate_training_gradients(trainer=trainer, grad_accum=1, build_batch=lambda _: {},
+                                      params=params, gradient_cpu_offload=False, fp4_seed=55)
+    assert calls[-1] == (None, None)
+    assert extension._step_seed is None and extension._microbatch is None
+
+
+@pytest.mark.parametrize("override", [
+    {"model": {"params": {"moe_expert_backend": "grouped_mm"}}},
+    {"adapter": {"expert_selection": "esft_gate"}},
+    {"memory": {"moe_routed_gemm": "triton"}},
+    {"training": {"moe_token_chunk_size": 4}},
+    {"training": {"compile": True}},
+])
+def test_hybrid_config_rejects_unsupported_compositions(override):
+    config = {"model": {"params": {"moe_expert_backend": "loop"}},
+              "adapter": {"type": "selected_expert"},
+              "optimizer": {"type": "selected_expert_adamw", "selected_expert_ids": [1]},
+              "training": {"fp4_training_recipe": "mxfp4_hybrid"}}
+    for section, values in override.items():
+        for key, value in values.items():
+            if key == "params":
+                config[section][key].update(value)
+            else:
+                config[section][key] = value
+    with pytest.raises(ConfigError, match="Hybrid FP4"):
+        TrainingConfig.from_dict(config)

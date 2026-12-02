@@ -2007,6 +2007,24 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         drop_slots: Optional[bool] = None,
         token_offset: int = 0,
     ) -> torch.Tensor:
+        extension_getter = getattr(self.experts, "linear_extension", None)
+        extension = extension_getter() if callable(extension_getter) else None
+        if extension is not None and bool(getattr(extension, "requires_native_loop", False)):
+            intermediate = self._mirai_expert_intermediate_observer
+            chunk = self._mirai_token_chunk_policy
+            if (self._mirai_moe_kernel_backend is not None
+                    or _moe_expert_backend(self) != "loop"
+                    or (chunk is not None and bool(getattr(chunk, "enabled", False)))
+                    or self._mirai_importance_calibration_observer is not None
+                    or (intermediate is not None and bool(getattr(intermediate, "is_enabled", True)))
+                    or getattr(self.experts, "_expert_deletion_plan", None) is not None
+                    or getattr(self, "_mirai_scalar_folding", None) is not None
+                    or self._mirai_expert_input_scale is not None
+                    or self._mirai_adjugate_expert_extension is not None
+                    or self.chain_of_experts is not None
+                    or self.router._expert_choice_extension is not None
+                    or self.router._lightweight_expert_extension is not None):
+                raise RuntimeError("Hybrid FP4 requires native loop dispatch without competing expert execution or observers.")
         folding = getattr(self, "_mirai_scalar_folding", None)
         if folding is not None:
             run, name = folding

@@ -133,6 +133,11 @@ def initialize_trainer_runtime(*, config: TrainingConfig, pipeline: Any) -> Trai
         moe_optimization_policy=moe_optimization_policy,
         trainable_parameter_offload=trainable_parameter_offload,
     )
+    fp4_mode = str(config.training.fp4_training_recipe)
+    if fp4_mode.endswith("_hybrid"):
+        if not pipeline.get_model_extension_capabilities().hybrid_fp4_selected_experts:
+            raise ValueError("The model provider does not support hybrid FP4 selected experts.")
+        pipeline.configure_hybrid_fp4_selected_experts(fp4_mode.removesuffix("_hybrid"))
     _warmup_moe_autotune(config=config, pipeline=pipeline)
     pipeline.train()
     compilation_session = prepare_training_compilation(

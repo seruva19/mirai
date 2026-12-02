@@ -740,8 +740,9 @@ configuration and compatibility rules are documented in
   [(paper)](https://arxiv.org/abs/2610.25048)
 - **FP4 training references** — Experimental, default-off stochastic
   per-microbatch parameter-gradient approximation with FP32 accumulation;
-  standalone tile quantization and teacher-forced distillation primitives are
-  also available. See [`fp4_training_recipe`](CONFIG_REFERENCE.md#fp4_training_recipe)
+  a materialized hybrid FP4 reference for resident selected-expert training,
+  and standalone teacher-forced distillation primitives are also available.
+  See [`fp4_training_recipe`](CONFIG_REFERENCE.md#fp4_training_recipe)
   for supported execution and evaluation requirements.
   [(papers)](https://arxiv.org/abs/2607.24953)
 - **SharQ sparse and residual FP4 activations** — Experimental, default-off

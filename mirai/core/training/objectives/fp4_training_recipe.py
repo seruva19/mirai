@@ -381,6 +381,79 @@ def hybrid_fp4_linear(activation: torch.Tensor, weight: torch.Tensor, *, format:
     return _HybridLinear.apply(activation, weight, format, int(seed))
 
 
+def hybrid_expert_seed(step_seed: int, microbatch: int, layer: str,
+                       projection: str, expert: int) -> int:
+    """Derive a stable operation key without consuming the model RNG."""
+    if not 0 <= int(step_seed) < 2**64 or microbatch < 0 or expert < 0:
+        raise ValueError("invalid hybrid expert seed coordinates")
+    if not layer or projection not in {"w1", "w2", "w3"}:
+        raise ValueError("invalid hybrid expert operation")
+    stream = f"hybrid.microbatch.{microbatch}.layer.{layer}.projection.{projection}.expert.{expert}"
+    return RandomStreams(int(step_seed)).reserve_seed(stream)
+
+
+class HybridFP4ExpertExecutor:
+    """Materialized PyTorch reference for a resident, routed expert bank."""
+
+    requires_native_loop = True
+
+    def __init__(self, *, format: str, layer: str, selected_ids: Sequence[int]) -> None:
+        if format not in {"mxfp4", "nvfp4"} or not layer:
+            raise ValueError("invalid hybrid expert format or layer")
+        ids = tuple(int(value) for value in selected_ids)
+        if not ids or min(ids) < 0 or len(set(ids)) != len(ids):
+            raise ValueError("hybrid experts require unique non-negative selected ids")
+        self.format, self.layer, self.selected_ids = format, layer, frozenset(ids)
+        self._step_seed: int | None = None
+        self._microbatch: int | None = None
+
+    def set_microbatch(self, step_seed: int | None, microbatch: int | None = None) -> None:
+        if step_seed is None:
+            self._step_seed = self._microbatch = None
+            return
+        if not 0 <= int(step_seed) < 2**64 or microbatch is None or int(microbatch) < 0:
+            raise ValueError("hybrid experts require a step seed and microbatch index")
+        self._step_seed, self._microbatch = int(step_seed), int(microbatch)
+
+    def linear(self, owner: Any, key: str, tokens: torch.Tensor, expert: int) -> torch.Tensor:
+        weight = getattr(owner, key)[expert]
+        if not owner.training:
+            if torch.is_grad_enabled():
+                raise RuntimeError("hybrid expert evaluation requires disabled autograd")
+            return F.linear(tokens, weight)
+        if self._step_seed is None or self._microbatch is None:
+            raise RuntimeError("hybrid expert execution requires a training microbatch seed")
+        if expert not in self.selected_ids:
+            weight = weight.detach()
+        seed = hybrid_expert_seed(self._step_seed, self._microbatch, self.layer, key, expert)
+        return hybrid_fp4_linear(tokens, weight, format=self.format, seed=seed)
+
+    def run_for_loop(self, owner: Any, tokens: torch.Tensor, counts: torch.Tensor, *,
+                     route_token_indices: torch.Tensor | None = None) -> torch.Tensor:
+        del route_token_indices
+        if counts.ndim != 1 or counts.numel() != int(owner.num_experts):
+            raise ValueError("hybrid expert counts do not match the expert bank")
+        if max(self.selected_ids) >= int(owner.num_experts):
+            raise ValueError("hybrid selected expert is outside the expert bank")
+        splits = torch.split(tokens, counts.tolist(), dim=0)
+        outputs = []
+        for expert, rows in enumerate(splits):
+            if rows.numel() == 0:
+                continue
+            gate = self.linear(owner, "w1", rows, expert)
+            up = self.linear(owner, "w3", rows, expert)
+            outputs.append(self.linear(owner, "w2", F.silu(gate) * up, expert))
+        if not outputs:
+            return tokens.new_zeros(tokens.shape)
+        result = torch.cat(outputs, dim=0)
+        if owner.training and not any(splits[index].numel() for index in self.selected_ids):
+            # A routed frozen-only batch still gives each optimizer parameter a
+            # zero selected-row gradient, preserving its deferred step semantics.
+            zero = sum(getattr(owner, key).reshape(-1)[:0].sum() for key in ("w1", "w2", "w3"))
+            result = result + zero.to(result.dtype)
+        return result
+
+
 def ms_eden_rotated(value: torch.Tensor, streams: RandomStreams, *, stream: str) -> tuple[PactTensor, torch.Tensor]:
     """Return MS-EDEN values in rotated coordinates and their RHT signs.
 

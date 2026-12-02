@@ -3473,6 +3473,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             adapter_allocation_policy=True,
             adapter_initialization=True,
             adapter_training_policy=True,
+            hybrid_fp4_selected_experts=True,
         )
 
     def uses_previous_clean_routing_guidance(self) -> bool:
@@ -3883,6 +3884,43 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         }
         self.set_selected_expert_plan({name: ids for name in modules})
 
+    def configure_hybrid_fp4_selected_experts(self, format: str) -> None:
+        from mirai.core.training.objectives.fp4_training_recipe import HybridFP4ExpertExecutor
+
+        if not self._direct_expert_tuning or not self._selected_expert_plan:
+            raise ValueError("Hybrid FP4 requires a complete selected-expert plan.")
+        if getattr(self, "_hybrid_fp4_executors", None):
+            raise ValueError("Hybrid FP4 expert execution is already configured.")
+        blocks = [module for module in self.transformer.modules()
+                  if isinstance(module, LingBotVideoSparseMoeBlock)]
+        if (not blocks or self._runtime_options.moe_expert_backend != "loop"
+                or any(block._mirai_moe_kernel_backend is not None for block in blocks)):
+            raise ValueError("Hybrid FP4 requires native loop dispatch without a kernel override.")
+        modules = dict(self.transformer.named_modules())
+        if {id(block.experts) for block in blocks} != {
+                id(modules.get(name)) for name in self._selected_expert_plan}:
+            raise ValueError("Hybrid FP4 selection must cover every native routed expert bank.")
+        pending = []
+        for name, ids in sorted(self._selected_expert_plan.items()):
+            experts = modules.get(name)
+            if (not _is_lingbot_grouped_experts(experts)
+                    or not callable(getattr(experts, "set_linear_extension", None))
+                    or experts.linear_extension() is not None
+                    or any(not isinstance(getattr(experts, key, None), torch.nn.Parameter)
+                           for key in ("w1", "w2", "w3"))):
+                raise ValueError(f"Hybrid FP4 requires an unmodified resident expert bank at {name!r}.")
+            pending.append((experts, HybridFP4ExpertExecutor(format=format, layer=name, selected_ids=ids)))
+        for experts, executor in pending:
+            experts.set_linear_extension(executor)
+        self._hybrid_fp4_executors = tuple(executor for _, executor in pending)
+
+    def set_hybrid_fp4_microbatch_seed(self, seed: int | None, microbatch: int | None = None) -> None:
+        executors = getattr(self, "_hybrid_fp4_executors", ())
+        if not executors:
+            raise RuntimeError("Hybrid FP4 expert execution has not been configured.")
+        for executor in executors:
+            executor.set_microbatch(seed, microbatch)
+
     def set_selected_expert_plan(self, plan: Any) -> None:
         """Bind a complete per-layer direct-update plan.
 
@@ -3917,6 +3955,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     f"the [0, {num_experts}) expert axis."
                 )
             normalized[str(name)] = ids
+        if getattr(self, "_hybrid_fp4_executors", ()) and normalized != self._selected_expert_plan:
+            raise ValueError("Cannot change the selected-expert plan after hybrid FP4 is configured.")
         self._selected_expert_plan = normalized
 
     def get_selected_expert_parameter_plan(self) -> dict[str, tuple[int, ...]]:
