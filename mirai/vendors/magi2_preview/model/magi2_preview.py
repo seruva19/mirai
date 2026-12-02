@@ -778,7 +778,7 @@ class ElementWiseFourierEmbed(nn.Module):
         else:
             self.register_buffer("bands", bands)
 
-    def forward(self, coords: torch.Tensor) -> torch.Tensor:
+    def forward(self, coords: torch.Tensor, *, validate: bool = True) -> torch.Tensor:
         """
         Args:
             coords: [L,9], column order is (time, row, col, T, H, W, ref_T, ref_H, ref_W)
@@ -794,9 +794,12 @@ class ElementWiseFourierEmbed(nn.Module):
         scales = (refs - 1) / (sizes - 1)  # [L,3]
 
         # NOTE: for points where both ref and size are 1 the scale is fixed to 1; anything else errors out
-        scales[(refs == 1) & (sizes == 1)] = 1
-        assert not scales.isnan().any(), "scales has nan"
-        assert not scales.isinf().any(), "scales has inf"
+        if validate:
+            scales[(refs == 1) & (sizes == 1)] = 1
+            assert not scales.isnan().any(), "scales has nan"
+            assert not scales.isinf().any(), "scales has inf"
+        else:
+            scales = torch.where((refs == 1) & (sizes == 1), 1, scales)
 
         # center alignment, only for the h, w dims, not for the t dim
         centers = (sizes - 1) / 2  # [L,3]
@@ -2113,6 +2116,13 @@ class VarlenHandler:
     max_seqlen_k: int
 
 
+@dataclass
+class _PreparedVarlenHandler(VarlenHandler):
+    q_offsets: tuple[int, ...]
+    k_offsets: tuple[int, ...]
+    cp_split_sizes: tuple[int, ...]
+
+
 def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
     position = position.to(torch.float32) * 1000.0
     half = dim // 2
@@ -2298,13 +2308,17 @@ def _torch_varlen_attention_with_sink(
     cu_seqlens_k: torch.Tensor,
     softcap: float,
     sink: Optional[torch.Tensor],
+    q_offsets: Optional[tuple[int, ...]] = None,
+    k_offsets: Optional[tuple[int, ...]] = None,
 ) -> torch.Tensor:
     """Differentiable reference path for training and non-FA3 devices."""
     q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
     outputs: list[torch.Tensor] = []
-    for index in range(int(cu_seqlens_q.numel()) - 1):
-        q0, q1 = int(cu_seqlens_q[index]), int(cu_seqlens_q[index + 1])
-        k0, k1 = int(cu_seqlens_k[index]), int(cu_seqlens_k[index + 1])
+    q_bounds = cu_seqlens_q if q_offsets is None else q_offsets
+    k_bounds = cu_seqlens_k if k_offsets is None else k_offsets
+    for index in range(len(q_bounds) - 1):
+        q0, q1 = int(q_bounds[index]), int(q_bounds[index + 1])
+        k0, k1 = int(k_bounds[index]), int(k_bounds[index + 1])
         query = q[q0:q1].transpose(0, 1)
         key = k[k0:k1].transpose(0, 1)
         value = v[k0:k1].transpose(0, 1)
@@ -2431,6 +2445,10 @@ def flash_attn_with_sink(
         # This bundled FA3 entry point targets Hopper (SM90a).
         or torch.cuda.get_device_capability(q.device) != (9, 0)
     ):
+        fixed_offsets = (
+            {"q_offsets": varlen_handler.q_offsets, "k_offsets": varlen_handler.k_offsets}
+            if isinstance(varlen_handler, _PreparedVarlenHandler) else {}
+        )
         return _torch_varlen_attention_with_sink(
             q,
             k,
@@ -2439,10 +2457,22 @@ def flash_attn_with_sink(
             cu_seqlens_k=varlen_handler.cu_seqlens_k,
             softcap=attn_softcap,
             sink=attn_sinks,
+            **fixed_offsets,
         )
     sinks_tensor = (
         attn_sinks if attn_sinks is not None else torch.empty(0, device=q.device)
     )
+    if isinstance(varlen_handler, _PreparedVarlenHandler):
+        return _flash_attn_with_sink_impl(
+            q, k, v,
+            cu_seqlens_q=varlen_handler.cu_seqlens_q,
+            cu_seqlens_k=varlen_handler.cu_seqlens_k,
+            max_seqlen_q=varlen_handler.max_seqlen_q,
+            max_seqlen_k=varlen_handler.max_seqlen_k,
+            cp_split_sizes=list(varlen_handler.cp_split_sizes),
+            attn_softcap=attn_softcap,
+            attn_sinks=sinks_tensor,
+        )
     return magi2_fa3_with_sink_cp(
         q,
         k,
@@ -3126,8 +3156,11 @@ class PreAdapter(nn.Module):
         audio_idx: torch.Tensor,
         text_idx: torch.Tensor,
         time_idx: torch.Tensor,
+        *,
+        validate_coords: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        rope = self.rope(coords_mapping)
+        rope = (self.rope(coords_mapping) if validate_coords
+                else self.rope(coords_mapping, validate=False))
         output_x = torch.zeros(
             x.shape[0],
             self.adapter_dim,
@@ -3505,6 +3538,29 @@ def _validate_inference_model_config(model_config: ModelConfig) -> None:
         raise ValueError("MAGI-2 inference expects sh-layout attention sinks.")
 
 
+@dataclass(frozen=True)
+class _ForwardTopology:
+    coords: torch.Tensor
+    varlen: VarlenHandler
+    dispatcher: ModalityDispatcher
+    cp_split_sizes: torch.Tensor
+    video_idx: torch.Tensor
+    audio_idx: torch.Tensor
+    text_idx: torch.Tensor
+    time_idx: torch.Tensor
+
+
+@dataclass(frozen=True)
+class _PreparedForward:
+    owner: Transformer
+    topology: _ForwardTopology
+    input_shape: tuple[int, ...]
+    input_dtype: torch.dtype
+    device: torch.device
+    time_shape: Optional[tuple[int, ...]]
+    time_dtype: Optional[torch.dtype]
+
+
 class Transformer(nn.Module):
     def __init__(self, model_config: ModelConfig, ep_size: int = 1, *, routed_weight_device=None) -> None:
         super().__init__()
@@ -3557,11 +3613,21 @@ class Transformer(nn.Module):
         modality_mapping = scheduler.dispatch(modality_mapping)
         if time_token_sequence is not None:
             time_token_sequence = scheduler.dispatch(time_token_sequence)
-        cp_split_sizes = scheduler.cp_split_sizes
         cp_split_sizes_t = torch.tensor(
-            cp_split_sizes, device=x.device, dtype=torch.long
+            scheduler.cp_split_sizes, device=x.device, dtype=torch.long
         )
+        topology = self._build_forward_topology(
+            coords_mapping, modality_mapping, varlen_handler, cp_split_sizes_t
+        )
+        return self._apply_forward_topology(x, time_token_sequence, topology)
 
+    def _build_forward_topology(
+        self,
+        coords_mapping: torch.Tensor,
+        modality_mapping: torch.Tensor,
+        varlen_handler: VarlenHandler,
+        cp_split_sizes: torch.Tensor,
+    ) -> _ForwardTopology:
         time_mask = modality_mapping == Modality.TIME
         modality_mapping = modality_mapping.clone()
         modality_mapping[time_mask] = Modality.TEXT
@@ -3579,14 +3645,172 @@ class Transformer(nn.Module):
         audio_idx = (modality_mapping == Modality.AUDIO).nonzero().flatten()
         text_idx = (modality_mapping == Modality.TEXT).nonzero().flatten()
         time_idx = time_mask.nonzero().flatten()
+        return _ForwardTopology(
+            coords_mapping, varlen_handler, modality_dispatcher, cp_split_sizes,
+            video_idx, audio_idx, text_idx, time_idx,
+        )
 
+    def _apply_forward_topology(
+        self,
+        x: torch.Tensor,
+        time_token_sequence: Optional[torch.Tensor],
+        topology: _ForwardTopology,
+        *,
+        fixed: bool = False,
+    ):
+        adapter_options = {"validate_coords": False} if fixed else {}
         x, rope = self.pre_adapter(
-            x, coords_mapping, video_idx, audio_idx, text_idx, time_idx
+            x, topology.coords, topology.video_idx, topology.audio_idx,
+            topology.text_idx, topology.time_idx, **adapter_options,
         )
         if time_token_sequence is not None and time_token_sequence.shape[-1] > 0:
             x[:, : time_token_sequence.shape[-1]] = time_token_sequence.to(x.dtype)
 
-        return (x, rope, varlen_handler, modality_dispatcher, cp_split_sizes_t), video_idx, audio_idx
+        return (
+            (x, rope, topology.varlen, topology.dispatcher, topology.cp_split_sizes),
+            topology.video_idx,
+            topology.audio_idx,
+        )
+
+    def _validate_fixed_forward_support(self) -> None:
+        if self.training or torch.is_grad_enabled():
+            raise RuntimeError("Prepared MAGI-2 execution requires eval mode and no gradients.")
+        if psm.get_world_size("cp") != 1 or psm.get_world_size("ep") != 1:
+            raise RuntimeError("Prepared MAGI-2 execution requires a single device.")
+        if type(self.pre_adapter) is not PreAdapter or type(self.post_adapter) is not PostAdapter:
+            raise RuntimeError("Prepared MAGI-2 execution requires native adapters.")
+        if (type(self.pre_adapter.rope) is not ElementWiseFourierEmbed
+                or any(type(embedder) is not nn.Linear for embedder in (
+                    self.pre_adapter.video_embedder, self.pre_adapter.audio_embedder,
+                    self.pre_adapter.text_embedder, self.post_adapter.final_linear_video,
+                    self.post_adapter.final_linear_audio,
+                ))):
+            raise RuntimeError("Prepared MAGI-2 execution requires native adapter components.")
+        if type(self.block) is not TransformerBlock or self.block.gradient_checkpointing:
+            raise RuntimeError("Prepared MAGI-2 execution requires the native inference block.")
+        if any(type(layer) is not TransformerLayer or type(layer.attention) is not Attention
+               or type(layer.mlp) not in (MLP, MultiHeadMoELayer) for layer in self.block.layers):
+            raise RuntimeError("Prepared MAGI-2 execution requires native transformer layers.")
+        unsupported = (
+            "_mirai_basa_layout_factory", "_mirai_basa_execute", "_mirai_attention_backend",
+            "_mirai_expert_lookahead", "_mirai_moe_kernel_backend", "_mirai_lora_executor",
+            "_mirai_router_lora_executor", "_mirai_int8_router_executor", "_mirai_inference_router",
+            "_mirai_importance_observer", "_mirai_pruning_observer", "_mirai_expert_selection_observer",
+            "_mirai_prototype_callbacks", "_mirai_diet_callbacks", "_mirai_expert_aliases",
+            "_mirai_expert_alias_indices", "_mirai_norm_weight_int8",
+        )
+        for module in self.modules():
+            if (module.training or module._forward_hooks or module._forward_pre_hooks
+                    or getattr(module, "_mirai_experts_pruned", False)
+                    or any(getattr(module, name, None) is not None for name in unsupported)):
+                raise RuntimeError("Prepared MAGI-2 execution does not support active extensions or hooks.")
+            if isinstance(module, CoreMultiHeadMoE) and module.ep_size != 1:
+                raise RuntimeError("Prepared MAGI-2 execution requires a single-device MoE.")
+
+    def _prepare_fixed_forward(
+        self,
+        x: torch.Tensor,
+        coords_mapping: torch.Tensor,
+        modality_mapping: torch.Tensor,
+        varlen_handler: VarlenHandler,
+        time_token_sequence: Optional[torch.Tensor] = None,
+    ) -> _PreparedForward:
+        """Snapshot a validated layout before capture; activation values remain dynamic."""
+        self._validate_fixed_forward_support()
+        if x.device.type == "cuda":
+            with torch.cuda.device(x.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("Prepare the MAGI-2 layout outside CUDA capture.")
+        if x.ndim != 2 or x.shape[0] == 0:
+            raise ValueError("Prepared MAGI-2 activations must be nonempty and two-dimensional.")
+        tokens = x.shape[0]
+        if (coords_mapping.shape != (tokens, 9) or not coords_mapping.is_floating_point()
+                or coords_mapping.device != x.device):
+            raise ValueError("Prepared MAGI-2 coordinates must be floating [tokens, 9] on the input device.")
+        if (modality_mapping.shape != (tokens,) or modality_mapping.device != x.device
+                or modality_mapping.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("Prepared MAGI-2 modalities must be integer [tokens] on the input device.")
+        if self.pre_adapter.text_embedder.weight.device != x.device:
+            raise ValueError("Prepared MAGI-2 input and adapters must share a device.")
+        if x.dtype != self.pre_adapter.text_embedder.weight.dtype:
+            raise ValueError("Prepared MAGI-2 activations must match the adapter dtype.")
+        if not bool(torch.isfinite(coords_mapping).all()):
+            raise ValueError("Prepared MAGI-2 coordinates must be finite.")
+        modalities = modality_mapping.detach().cpu().tolist()
+        if any(value not in (Modality.VIDEO, Modality.AUDIO, Modality.TEXT, Modality.TIME)
+               for value in modalities):
+            raise ValueError("Prepared MAGI-2 modalities contain an unknown ID.")
+        channels = self.pre_adapter.config
+        needed_width = max(
+            (channels.video_in_channels if Modality.VIDEO in modalities else 0),
+            (channels.audio_in_channels if Modality.AUDIO in modalities else 0),
+            (channels.text_in_channels if any(value in (Modality.TEXT, Modality.TIME)
+                                              for value in modalities) else 0),
+        )
+        if x.shape[1] < needed_width:
+            raise ValueError("Prepared MAGI-2 activation width is too small for its modalities.")
+        if time_token_sequence is not None and (
+            time_token_sequence.ndim != 2 or time_token_sequence.shape[0] != tokens
+            or time_token_sequence.shape[1] > self.pre_adapter.adapter_dim
+            or time_token_sequence.device != x.device
+        ):
+            raise ValueError("Prepared MAGI-2 time values must be [tokens, width] on the input device.")
+        offsets = []
+        for name, tensor, maximum in (
+            ("query", varlen_handler.cu_seqlens_q, varlen_handler.max_seqlen_q),
+            ("key", varlen_handler.cu_seqlens_k, varlen_handler.max_seqlen_k),
+        ):
+            if tensor.ndim != 1 or tensor.dtype != torch.int32 or tensor.device != x.device:
+                raise ValueError(f"Prepared MAGI-2 {name} boundaries must be int32 on the input device.")
+            values = tuple(tensor.detach().cpu().tolist())
+            if (len(values) < 2 or values[0] != 0 or values[-1] != tokens
+                    or any(end <= start for start, end in zip(values, values[1:]))
+                    or not isinstance(maximum, int) or isinstance(maximum, bool)
+                    or maximum < max(end - start for start, end in zip(values, values[1:]))):
+                raise ValueError(f"Invalid prepared MAGI-2 {name} boundaries or maximum length.")
+            offsets.append(values)
+        if len(offsets[0]) != len(offsets[1]):
+            raise ValueError("Prepared MAGI-2 query and key sample counts must match.")
+        coords = coords_mapping.detach().clone()
+        sizes, refs = coords[:, 3:6], coords[:, 6:9]
+        scales = (refs - 1) / (sizes - 1)
+        if not bool((torch.isfinite(scales) | ((refs == 1) & (sizes == 1))).all()):
+            raise ValueError("Invalid prepared MAGI-2 coordinate scales.")
+        fixed_varlen = _PreparedVarlenHandler(
+            varlen_handler.cu_seqlens_q.detach().clone(),
+            varlen_handler.cu_seqlens_k.detach().clone(),
+            varlen_handler.max_seqlen_q, varlen_handler.max_seqlen_k,
+            offsets[0], offsets[1], (tokens,),
+        )
+        topology = self._build_forward_topology(
+            coords, modality_mapping.detach().clone(), fixed_varlen,
+            torch.tensor([tokens], dtype=torch.long, device=x.device),
+        )
+        return _PreparedForward(
+            self, topology, tuple(x.shape), x.dtype, x.device,
+            None if time_token_sequence is None else tuple(time_token_sequence.shape),
+            None if time_token_sequence is None else time_token_sequence.dtype,
+        )
+
+    def _forward_prepared(
+        self, prepared: _PreparedForward, x: torch.Tensor,
+        time_token_sequence: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        self._validate_fixed_forward_support()
+        if not isinstance(prepared, _PreparedForward) or prepared.owner is not self:
+            raise ValueError("Prepared MAGI-2 layout belongs to a different transformer.")
+        if tuple(x.shape) != prepared.input_shape or x.dtype != prepared.input_dtype or x.device != prepared.device:
+            raise ValueError("Prepared MAGI-2 activation shape, dtype or device changed.")
+        if ((time_token_sequence is None) != (prepared.time_shape is None)
+                or (time_token_sequence is not None and (
+                    tuple(time_token_sequence.shape) != prepared.time_shape
+                    or time_token_sequence.dtype != prepared.time_dtype
+                    or time_token_sequence.device != prepared.device))):
+            raise ValueError("Prepared MAGI-2 time shape, dtype or device changed.")
+        branch, video_idx, audio_idx = self._apply_forward_topology(
+            x, time_token_sequence, prepared.topology, fixed=True
+        )
+        return self.post_adapter(self.block(*branch), video_idx, audio_idx)
 
     def _finish_forward(self, scheduler, x, video_idx, audio_idx) -> torch.Tensor:
         return scheduler.undispatch(self.post_adapter(x, video_idx, audio_idx))

@@ -41,6 +41,206 @@ from mirai.core.models.providers import (
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
 
 
+def _fixed_layout_model_and_inputs(monkeypatch):
+    from mirai.vendors.magi2_preview.common.magi2_config import MHCConfig, ModelConfig, MoEConfig
+    from mirai.vendors.magi2_preview.model.magi2_preview import (
+        Modality, MultiModalityRMSNorm, Transformer, VarlenHandler,
+    )
+
+    monkeypatch.setenv("MAGI2_MHC_BACKEND", "torch")
+    for name in ("_forward_single_expert_torch_impl", "_forward_multi_experts_torch_impl"):
+        method = getattr(MultiModalityRMSNorm, name)
+        monkeypatch.setattr(MultiModalityRMSNorm, name, getattr(method, "__wrapped__", method))
+    torch.manual_seed(251)
+    model = Transformer(ModelConfig(
+        num_layers=1, hidden_size=64, head_dim=16, num_heads_q=4, num_heads_kv=1,
+        num_query_groups=1, video_in_channels=8, audio_in_channels=6, text_in_channels=7,
+        mm_layers=[0], mhc_config=MHCConfig(num_stream=2), moe_config=MoEConfig(moe_layers=[]),
+    ))
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.normal_(std=0.06)
+    layer = model.block.layers[0]
+    monkeypatch.setattr(layer.mlp, "activation_func", layer.mlp.activation_func.__wrapped__)
+    model.eval()
+    x = torch.randn(6, 8)
+    coords = torch.ones(6, 9)
+    coords[:, 0] = torch.arange(6)
+    modalities = torch.tensor([
+        Modality.VIDEO, Modality.TEXT, Modality.TIME,
+        Modality.AUDIO, Modality.VIDEO, Modality.TEXT,
+    ], dtype=torch.int32)
+    offsets = torch.tensor([0, 3, 6], dtype=torch.int32)
+    varlen = VarlenHandler(offsets, offsets.clone(), 3, 3)
+    time_values = torch.randn(6, 2)
+    return model, x, coords, modalities, varlen, time_values
+
+
+def test_magi2_fixed_layout_reuses_native_adapters_and_block(monkeypatch) -> None:
+    from mirai.vendors.magi2_preview.model.magi2_preview import (
+        PostAdapter, PreAdapter, Transformer, TransformerBlock,
+    )
+
+    model, x, coords, modalities, varlen, time_values = _fixed_layout_model_and_inputs(monkeypatch)
+    x_next, time_next = x * 2, time_values + 3
+    with torch.no_grad():
+        prepared = model._prepare_fixed_forward(x, coords, modalities, varlen, time_values)
+        expected = model(x, coords, modalities, varlen, time_values)
+        expected_next = model(x_next, coords, modalities, varlen, time_next)
+        branch, _, _ = model._apply_forward_topology(x_next, time_next, prepared.topology, fixed=True)
+        torch.testing.assert_close(branch[0][:, :2], time_next)
+        assert prepared.topology.dispatcher.group_size_cpu == [2, 1, 3]
+        assert prepared.topology.varlen.q_offsets == (0, 3, 6)
+        assert prepared.topology.cp_split_sizes.tolist() == [6]
+
+        coords.zero_()
+        modalities.zero_()
+        varlen.cu_seqlens_q.zero_()
+        varlen.cu_seqlens_k.zero_()
+        visits = []
+        with monkeypatch.context() as guarded:
+            for cls in (PreAdapter, TransformerBlock, PostAdapter):
+                original = cls.forward
+
+                def tracked(self, *args, _original=original, _name=cls.__name__, **kwargs):
+                    visits.append(_name)
+                    return _original(self, *args, **kwargs)
+
+                guarded.setattr(cls, "forward", tracked)
+            guarded.setattr(
+                Transformer, "_build_forward_topology",
+                lambda *args, **kwargs: pytest.fail("prepared execution rebuilt topology"),
+            )
+            guarded.setattr(
+                torch.Tensor, "nonzero",
+                lambda *args, **kwargs: pytest.fail("prepared execution selected dynamic indices"),
+            )
+            guarded.setattr(
+                torch.Tensor, "cpu",
+                lambda *args, **kwargs: pytest.fail("prepared execution copied data to CPU"),
+            )
+            guarded.setattr(
+                torch.Tensor, "item",
+                lambda *args, **kwargs: pytest.fail("prepared execution read a tensor scalar"),
+            )
+            guarded.setattr(
+                torch.Tensor, "tolist",
+                lambda *args, **kwargs: pytest.fail("prepared execution read a tensor list"),
+            )
+            actual = model._forward_prepared(prepared, x, time_values)
+            actual_next = model._forward_prepared(prepared, x_next, time_next)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_next, expected_next)
+    assert visits == ["PreAdapter", "TransformerBlock", "PostAdapter"] * 2
+    assert not torch.equal(actual, actual_next)
+
+
+@pytest.mark.parametrize("empty_time", [False, True])
+def test_magi2_fixed_layout_preserves_absent_or_empty_time(monkeypatch, empty_time) -> None:
+    model, x, coords, modalities, varlen, _ = _fixed_layout_model_and_inputs(monkeypatch)
+    time_values = x.new_empty((x.shape[0], 0)) if empty_time else None
+    with torch.no_grad():
+        prepared = model._prepare_fixed_forward(x, coords, modalities, varlen, time_values)
+        expected = model(x, coords, modalities, varlen, time_values)
+        actual = model._forward_prepared(prepared, x, time_values)
+        other_time = None if empty_time else x.new_empty((x.shape[0], 0))
+        with pytest.raises(ValueError, match="time"):
+            model._forward_prepared(prepared, x, other_time)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_magi2_fixed_varlen_uses_precomputed_fa3_metadata(monkeypatch) -> None:
+    from mirai.vendors.magi2_preview.model import magi2_preview as model
+
+    offsets = torch.tensor([0, 3, 6], dtype=torch.int32)
+    varlen = model._PreparedVarlenHandler(offsets, offsets, 3, 4, (0, 3, 6), (0, 3, 6), (6,))
+    query = types.SimpleNamespace(device=torch.device("cuda:0"))
+    seen = {}
+    sentinel = object()
+
+    def fake_attention(*args, **kwargs):
+        seen.update(kwargs)
+        return sentinel
+
+    monkeypatch.setattr(model, "_HAS_MAGI2_FAST_ATTENTION", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setattr(model, "_flash_attn_with_sink_impl", fake_attention)
+    monkeypatch.setattr(
+        model, "magi2_fa3_with_sink_cp",
+        lambda *args, **kwargs: pytest.fail("prepared attention recomputed host metadata"),
+    )
+    with torch.no_grad():
+        result = model.flash_attn_with_sink(query, query, query, varlen, offsets, -1.0, offsets)
+    assert result is sentinel
+    assert (seen["max_seqlen_q"], seen["max_seqlen_k"], seen["cp_split_sizes"]) == (3, 4, [6])
+    assert seen["cu_seqlens_q"] is offsets
+
+
+@pytest.mark.parametrize("invalid", [
+    "coordinate_shape", "coordinate_scale", "coordinate_nan", "modality", "activation_width",
+    "activation_dtype", "time_shape",
+    "boundary_start", "boundary_end", "boundary_order", "boundary_dtype", "boundary_count", "maximum",
+])
+def test_magi2_fixed_layout_rejects_invalid_topology(monkeypatch, invalid) -> None:
+    from mirai.vendors.magi2_preview.model.magi2_preview import VarlenHandler
+
+    model, x, coords, modalities, varlen, time_values = _fixed_layout_model_and_inputs(monkeypatch)
+    if invalid == "coordinate_shape":
+        coords = coords[:, :8]
+    elif invalid == "coordinate_scale":
+        coords[0, 3], coords[0, 6] = 1, 2
+    elif invalid == "coordinate_nan":
+        coords[0, 0] = float("nan")
+    elif invalid == "modality":
+        modalities[0] = 4
+    elif invalid == "activation_width":
+        x = x[:, :5]
+    elif invalid == "activation_dtype":
+        x = x.double()
+    elif invalid == "time_shape":
+        time_values = time_values[:-1]
+    elif invalid == "boundary_start":
+        varlen.cu_seqlens_q[0] = 1
+    elif invalid == "boundary_end":
+        varlen.cu_seqlens_q[-1] = 5
+    elif invalid == "boundary_order":
+        varlen.cu_seqlens_q[1] = 0
+    elif invalid == "boundary_dtype":
+        varlen.cu_seqlens_q = varlen.cu_seqlens_q.long()
+    elif invalid == "boundary_count":
+        varlen.cu_seqlens_k = torch.tensor([0, 6], dtype=torch.int32)
+        varlen.max_seqlen_k = 6
+    elif invalid == "maximum":
+        varlen.max_seqlen_q = 2
+    assert isinstance(varlen, VarlenHandler)
+    with torch.no_grad(), pytest.raises(ValueError):
+        model._prepare_fixed_forward(x, coords, modalities, varlen, time_values)
+
+
+def test_magi2_fixed_layout_rejects_changed_inputs_and_extensions(monkeypatch) -> None:
+    from mirai.vendors.magi2_preview.model import magi2_preview as model_module
+
+    model, x, coords, modalities, varlen, time_values = _fixed_layout_model_and_inputs(monkeypatch)
+    with pytest.raises(RuntimeError, match="no gradients"):
+        model._prepare_fixed_forward(x, coords, modalities, varlen, time_values)
+    with torch.no_grad():
+        prepared = model._prepare_fixed_forward(x, coords, modalities, varlen, time_values)
+        with pytest.raises(ValueError, match="activation"):
+            model._forward_prepared(prepared, x[:-1], time_values)
+        with pytest.raises(ValueError, match="time"):
+            model._forward_prepared(prepared, x, time_values[:, :1])
+        other, *_ = _fixed_layout_model_and_inputs(monkeypatch)
+        with pytest.raises(ValueError, match="different transformer"):
+            other._forward_prepared(prepared, x, time_values)
+        model.block.layers[0].attention._mirai_attention_backend = object()
+        with pytest.raises(RuntimeError, match="extensions"):
+            model._forward_prepared(prepared, x, time_values)
+        model.block.layers[0].attention._mirai_attention_backend = None
+        monkeypatch.setattr(model_module.psm, "get_world_size", lambda dim: 2 if dim == "cp" else 1)
+        with pytest.raises(RuntimeError, match="single device"):
+            model._forward_prepared(prepared, x, time_values)
+
+
 def test_magi2_fa3_inference_does_not_require_sink_extension(monkeypatch) -> None:
     from mirai.vendors.magi2_preview.model import magi2_preview as model
 
