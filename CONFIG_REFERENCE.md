@@ -515,13 +515,15 @@ Selects the native token-choice router or config-driven Expert-Choice routing. T
 
 - **Type:** str
 - **Default:** `"off"`
-- **Allowed / range:** `off`, `maskcoft`, `joint_aux`
+- **Allowed / range:** `off`, `maskcoft`, `joint_aux`, `joint_spatiotemporal`
 
 Experimental LingBot-Video MaskCoFT adaptation ([paper](https://arxiv.org/abs/2609.34077)). During training one sampled working-set mask is shared by the routed tokens in a forward, with a straight-through gradient to its learned logits. Evaluation uses the learned soft prior for expert selection and retains the native selected gate weights. This adaptation ranks the native gate scores without the provider's group restriction or correction bias. It does not read or modify the device cache, and does not implement joint cache retention or reuse-distance routing. Training requires `moe_balance_mode="off"`, `moe_routing_mode="token_choice"`, an `attn_router_routed_experts` LoRA preset with `adapter.train_router=true`, `training.gradient_checkpointing="off"` and `training.compile=false`. It rejects conflicting selectors, dataset affinity, expert subsets, lightweight experts and dynamic top-k. Native adapter checkpoints retain the mask; portable LoRA-only formats do not carry it. Validate held-out video quality and transfer traffic before use.
 
 `joint_aux` adds a training-only soft cache-coverage objective ([paper](https://arxiv.org/abs/2609.04895)) to the native router and expert-adapter loss while preserving native Top-K selection. It scores pairs at the same spatial patch in consecutive video frames; packed samples, text tokens and padding do not form pairs. A separate scorer per router is initialized from its native weight and trained alongside the adapters. This objective does not inspect or control the physical cache. It uses the same adapter, checkpointing, compile and competing-selector restrictions as MaskCoFT, and also excludes Mixture-of-Depths, SharpMoE and progressive top-k schedules. Native adapter checkpoints preserve the scorer and require matching configuration on resume; portable LoRA exports carry the inference adapters but not the training scorer and cannot resume this objective. Validate held-out video quality and transfer traffic before use.
 
-A video with fewer than two temporal patches contributes zero to this objective.
+`joint_spatiotemporal` uses the same temporal pairs and restrictions, with separate temporal and spatial scorers. For each target MoE layer the spatial scorer reads the previous MoE layer's input for the target token; for the first MoE layer it reads the last MoE layer's input for the previous-frame token at the same patch. It initializes from the target layer's native router. The objective combines this prediction with the temporal scores and supervises the target token's native router distribution. It does not change native Top-K or operate a physical cache. Native checkpoints include both scorer sets; a temporal-only checkpoint remains resumable with `joint_aux` and is rejected with `joint_spatiotemporal`. Portable LoRA exports cannot resume either objective. Validate held-out video quality and transfer traffic before use.
+
+A video with fewer than two temporal patches contributes zero to either objective.
 
 ### `cache_aware_working_set`
 
@@ -529,15 +531,15 @@ A video with fewer than two temporal patches contributes zero to this objective.
 - **Default:** `0`
 - **Allowed / range:** `0` with routing off; otherwise between each router's top-k and its expert count
 
-Number of distinct logical experts sampled for each MaskCoFT training forward, or the soft coverage capacity for `joint_aux`. Aliased logical experts occupy separate positions.
+Number of distinct logical experts sampled for each MaskCoFT training forward, or the soft coverage capacity for either joint objective. Aliased logical experts occupy separate positions.
 
 ### `cache_aware_aux_weight`
 
 - **Type:** float
 - **Default:** `0.0`
-- **Allowed / range:** positive for `joint_aux`; `0` otherwise
+- **Allowed / range:** positive for `joint_aux` or `joint_spatiotemporal`; `0` otherwise
 
-Weight of the per-router mean temporal cache-coverage auxiliary loss.
+Weight of the per-router mean cache-coverage auxiliary loss.
 
 ### `cache_aware_aux_temperature`
 
@@ -545,7 +547,7 @@ Weight of the per-router mean temporal cache-coverage auxiliary loss.
 - **Default:** `0.1`
 - **Allowed / range:** finite and positive
 
-Temperature of the soft working-set membership used by `joint_aux`.
+Temperature of the soft working-set membership used by either joint objective.
 
 ### `moe_chain_of_experts`
 

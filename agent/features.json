@@ -862,6 +862,7 @@
       "symbols": [
         "MaskCoFT",
         "TemporalCacheRouter",
+        "SpatialCacheRouter",
         "ReusePredictorArtifact"
       ],
       "config_keys": [
@@ -884,7 +885,7 @@
       "optimized": false,
       "reference_path": "",
       "readme_claim": "Masked co-adaptive routing",
-      "readme_claims": [],
+      "readme_claims": ["Cache-coverage auxiliary training"],
       "provenance": "https://arxiv.org/abs/2609.34077; https://arxiv.org/abs/2609.04895; https://arxiv.org/abs/2611.20119",
       "promotion_evidence": ""
     },

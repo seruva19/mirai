@@ -147,7 +147,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
 
     routing_mode = str(config.model.params.moe_routing_mode).strip().lower()
     cache_aware_mode = str(config.model.params.cache_aware_routing_mode).strip().lower()
-    if cache_aware_mode in {"maskcoft", "joint_aux"}:
+    if cache_aware_mode in {"maskcoft", "joint_aux", "joint_spatiotemporal"}:
         _check(normalize_checkpointing_mode(config.training.gradient_checkpointing) == "off",
                "Cache-aware training requires training.gradient_checkpointing='off'.")
         _check(not bool(config.training.compile), "Cache-aware training requires training.compile=false.")
@@ -163,7 +163,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                    f"Cache-aware training cannot compose with training policy '{policy}'.")
         _check(str(config.optimizer.type).strip().lower() not in _PAIRED_LORA_OPTIMIZER_TYPES,
                "Cache-aware training requires an optimizer that updates its auxiliary parameters.")
-        if cache_aware_mode == "joint_aux":
+        if cache_aware_mode in {"joint_aux", "joint_spatiotemporal"}:
             for policy in ("mixture_of_depths", "sharp_moe"):
                 _check(not bool(config.training.policy_options.get(policy, {}).get("enabled", False)),
                        f"Joint auxiliary training cannot compose with '{policy}'.")

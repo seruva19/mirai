@@ -312,6 +312,10 @@ configuration and compatibility rules are documented in
   training mode learns a shared expert working-set mask and uses its soft prior
   for inference selection. Native adapter checkpoints retain the mask. Its
   held-out video quality and transfer traffic need evaluation.
+- **Cache-coverage auxiliary training** — Experimental, default-off temporal or
+  spatial-temporal scorers train with native LingBot-Video routing; native Top-K
+  selection is preserved. Held-out video quality and transfer traffic need
+  evaluation.
 
 - **Experimental sparse backward** — Opt-in expert LoRA parameter-gradient
   compaction and velocity-loss position selection preserve the full forward;

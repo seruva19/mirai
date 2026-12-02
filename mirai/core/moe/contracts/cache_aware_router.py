@@ -14,12 +14,15 @@ from mirai.core.moe.adaptation.cache_aware_router import (
     ReuseDistanceScorer,
     ReuseHistory,
     ReusePredictorArtifact,
+    SpatialCacheRouter,
     TemporalCacheRouter,
     capture_cache_availability,
     cecar_logit_selection,
     export_maskcoft_state,
+    export_spatial_cache_state,
     export_temporal_cache_state,
     load_maskcoft_state,
+    load_spatial_cache_state,
     load_temporal_cache_state,
     post_access_retention,
     train_reuse_predictor,
@@ -154,6 +157,138 @@ def test_temporal_scorer_checkpoint_requires_matching_topology_and_complete_stat
         load_temporal_cache_state(wrong, state)
     with pytest.raises(ValueError, match="disabled"):
         load_temporal_cache_state(torch.nn.Module(), state)
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+def test_spatiotemporal_coverage_uses_packed_video_pairs_and_causal_layer(wrap):
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import _lingbot_video_temporal_pairs
+
+    torch.manual_seed(138)
+    previous, following = _lingbot_video_temporal_pairs(
+        grid=(2, 1, 2), text_lengths=[1, 3], packed_batch=True, device="cpu",
+    )
+    assert previous.tolist() == [0, 1, 5, 6]
+    assert following.tolist() == [2, 3, 7, 8]
+    temporal = TemporalCacheRouter(torch.randn(4, 3), capacity=2, temperature=0.7, loss_weight=0.5)
+    spatial = SpatialCacheRouter(torch.randn(4, 3), target_layer="target")
+    target_tokens = torch.randn(14, 3, requires_grad=True)
+    target_logits = torch.randn(14, 4, requires_grad=True)
+    source_tokens = torch.randn(14, 3, requires_grad=True)
+    loss = spatial.packed_coverage_loss(
+        temporal, target_tokens, target_logits, source_tokens, previous, following, wrap=wrap,
+    )
+    source_ids = previous if wrap else following
+    priority = (target_logits[previous].softmax(-1)
+                + torch.nn.functional.linear(target_tokens[previous], temporal.weight).softmax(-1)
+                + torch.nn.functional.linear(source_tokens[source_ids], spatial.weight).softmax(-1))
+    threshold = priority.sort(dim=-1, descending=True).values[:, 1:2]
+    reference = (target_logits[following].softmax(-1)
+                 * (1 - torch.sigmoid((priority - threshold) / 0.7))).sum(-1).mean() * 0.5
+    torch.testing.assert_close(loss, reference)
+    loss.backward()
+    assert temporal.weight.grad is not None and temporal.weight.grad.abs().sum() > 0
+    assert spatial.weight.grad is not None and spatial.weight.grad.abs().sum() > 0
+    assert target_logits.grad is not None and target_logits.grad.abs().sum() > 0
+    assert target_tokens.grad is not None and target_tokens.grad[previous].abs().sum() > 0
+    assert source_tokens.grad is not None and source_tokens.grad[source_ids].abs().sum() > 0
+    inactive_source = following if wrap else previous
+    assert source_tokens.grad[inactive_source].count_nonzero() == 0
+    for grad in (target_tokens.grad, target_logits.grad, source_tokens.grad):
+        assert grad[[4, 9, 10, 11, 12, 13]].count_nonzero() == 0
+
+
+def test_spatiotemporal_layer_order_and_wrap_use_source_router_inputs():
+    from mirai.core.models.lingbot_video.router_runtime import _joint_cache_auxiliary_terms
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import LingBotVideoSparseMoeBlock
+
+    torch.manual_seed(139)
+    model = torch.nn.Module()
+    model.blocks = torch.nn.ModuleList()
+    for _ in range(3):
+        block = torch.nn.Module()
+        block.ffn = LingBotVideoSparseMoeBlock(3, 4, 4, 2, 4, "softmax", True, None, None, 1.0, 0)
+        model.blocks.append(block)
+    routers = [block.ffn.router for block in model.blocks]
+    for index, router in enumerate(routers):
+        router.training_joint_aux_tokens = torch.randn(6, 3, requires_grad=True)
+        router.training_logits = torch.randn(6, 4, requires_grad=True)
+        router.cache_aware_joint_aux = TemporalCacheRouter(torch.randn(4, 3), capacity=2, temperature=0.5)
+        router.cache_aware_joint_spatial = SpatialCacheRouter(
+            torch.randn(4, 3), target_layer=f"blocks.{(index + 1) % 3}.ffn.router",
+        )
+    previous, following = torch.tensor([0, 1]), torch.tensor([2, 3])
+    model._mirai_joint_aux_token_pairs = (6, previous, following)
+    model._mirai_joint_aux_spatial_enabled = True
+    terms = _joint_cache_auxiliary_terms(model)
+    assert len(terms) == 3
+    for index, target in enumerate(routers):
+        source = routers[(index - 1) % 3]
+        temporal = target.cache_aware_joint_aux
+        spatial = source.cache_aware_joint_spatial
+        source_ids = previous if index == 0 else following
+        priority = (target.training_logits[previous].softmax(-1)
+                    + torch.nn.functional.linear(target.training_joint_aux_tokens[previous], temporal.weight).softmax(-1)
+                    + torch.nn.functional.linear(source.training_joint_aux_tokens[source_ids], spatial.weight).softmax(-1))
+        threshold = priority.sort(dim=-1, descending=True).values[:, 1:2]
+        expected = (target.training_logits[following].softmax(-1)
+                    * (1 - torch.sigmoid((priority - threshold) / 0.5))).sum(-1).mean()
+        torch.testing.assert_close(terms[index], expected)
+    sum(terms).backward()
+    assert all(router.cache_aware_joint_aux.weight.grad is not None for router in routers)
+    assert all(router.cache_aware_joint_spatial.weight.grad is not None for router in routers)
+
+
+def test_spatiotemporal_single_frame_contributes_zero():
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import _lingbot_video_temporal_pairs
+
+    previous, following = _lingbot_video_temporal_pairs(
+        grid=(1, 2, 2), text_lengths=[1, 2], packed_batch=True, device="cpu",
+    )
+    temporal = TemporalCacheRouter(torch.randn(4, 3), capacity=2)
+    spatial = SpatialCacheRouter(torch.randn(4, 3), target_layer="target")
+    tokens = torch.randn(11, 3, requires_grad=True)
+    logits = torch.randn(11, 4, requires_grad=True)
+    source = torch.randn(11, 3, requires_grad=True)
+    loss = spatial.packed_coverage_loss(temporal, tokens, logits, source, previous, following, wrap=True)
+    assert loss.item() == 0.0
+    loss.backward()
+    assert all(value.grad is not None and value.grad.count_nonzero() == 0
+               for value in (tokens, logits, source, temporal.weight, spatial.weight))
+
+
+def test_spatial_auxiliary_preserves_native_topk_and_requires_complete_checkpoint():
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import LingBotVideoRouter
+
+    torch.manual_seed(140)
+    router = LingBotVideoRouter(3, 4, 2, "softmax", True, None, None, 1.0)
+    torch.nn.init.normal_(router.weight)
+    baseline = copy.deepcopy(router)
+    router.cache_aware_joint_aux = TemporalCacheRouter(router.weight, capacity=2)
+    router.cache_aware_joint_spatial = SpatialCacheRouter(router.weight, target_layer="router")
+    x = torch.randn(4, 3)
+    indices, weights, *_ = router(x)
+    baseline_indices, baseline_weights, *_ = baseline(x)
+    assert torch.equal(indices, baseline_indices)
+    assert torch.equal(weights, baseline_weights)
+
+    state = export_spatial_cache_state(router)
+    restored = copy.deepcopy(router)
+    with torch.no_grad():
+        restored.cache_aware_joint_spatial.weight.zero_()
+    load_spatial_cache_state(restored, state)
+    assert torch.equal(restored.cache_aware_joint_spatial.weight, router.cache_aware_joint_spatial.weight)
+    with pytest.raises(ValueError, match="temporal-only"):
+        load_spatial_cache_state(restored, export_temporal_cache_state(router))
+    with pytest.raises(ValueError, match="disabled"):
+        load_spatial_cache_state(baseline, state)
+    wrong = copy.deepcopy(restored)
+    wrong.cache_aware_joint_spatial.target_layer = "different"
+    with pytest.raises(ValueError, match="schema or topology"):
+        load_spatial_cache_state(wrong, state)
+    legacy = copy.deepcopy(baseline)
+    legacy.cache_aware_joint_aux = TemporalCacheRouter(legacy.weight, capacity=2)
+    load_temporal_cache_state(legacy, export_temporal_cache_state(router))
+    assert torch.equal(legacy.cache_aware_joint_aux.weight, router.cache_aware_joint_aux.weight)
 
 
 def test_cecar_zero_empty_and_stable_ties_with_physical_aliases():

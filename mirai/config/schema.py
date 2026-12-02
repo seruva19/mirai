@@ -2232,18 +2232,20 @@ class TrainingConfig:
                 "'expert_choice'."
             )
         _cache_aware_mode = str(_mp.cache_aware_routing_mode).strip().lower()
-        if _cache_aware_mode not in {"off", "maskcoft", "joint_aux"}:
-            raise ConfigError("model.params.cache_aware_routing_mode must be 'off', 'maskcoft' or 'joint_aux'.")
+        if _cache_aware_mode not in {"off", "maskcoft", "joint_aux", "joint_spatiotemporal"}:
+            raise ConfigError("model.params.cache_aware_routing_mode must be 'off', 'maskcoft', "
+                              "'joint_aux' or 'joint_spatiotemporal'.")
         if (not math.isfinite(float(_mp.cache_aware_aux_temperature))
                 or float(_mp.cache_aware_aux_temperature) <= 0
                 or not math.isfinite(float(_mp.cache_aware_aux_weight))
                 or float(_mp.cache_aware_aux_weight) < 0):
             raise ConfigError("Cache-aware auxiliary weight and temperature are invalid.")
-        if ((_cache_aware_mode == "joint_aux") != (float(_mp.cache_aware_aux_weight) > 0)):
-            raise ConfigError("cache_aware_aux_weight must be positive only for joint_aux.")
+        if ((_cache_aware_mode in {"joint_aux", "joint_spatiotemporal"})
+                != (float(_mp.cache_aware_aux_weight) > 0)):
+            raise ConfigError("cache_aware_aux_weight must be positive only for joint auxiliary training.")
         if _cache_aware_mode == "off" and int(_mp.cache_aware_working_set) != 0:
             raise ConfigError("cache_aware_working_set must be zero when cache-aware routing is off.")
-        if _cache_aware_mode in {"maskcoft", "joint_aux"}:
+        if _cache_aware_mode in {"maskcoft", "joint_aux", "joint_spatiotemporal"}:
             if model.type not in {"lingbot-video", "lingbot_video"}:
                 raise ConfigError("Cache-aware training currently requires the LingBot-Video provider.")
             if int(_mp.cache_aware_working_set) < 1:
@@ -2255,7 +2257,7 @@ class TrainingConfig:
                     or float(_mp.expert_subset_fraction) != 1.0
                     or str(_mp.moe_balance_mode).strip().lower() != "off"):
                 raise ConfigError("Cache-aware training requires token-choice routing, balance off, and no competing route policy.")
-            if (_cache_aware_mode == "joint_aux"
+            if (_cache_aware_mode in {"joint_aux", "joint_spatiotemporal"}
                     and (int(_mp.moe_progressive_sparsification_transition_step) != 0
                          or bool(_mp.moe_progressive_sparsification_policy))):
                 raise ConfigError("Joint auxiliary training cannot change native top-k.")

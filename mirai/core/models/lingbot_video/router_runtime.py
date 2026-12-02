@@ -185,25 +185,42 @@ def _clear_router_runtime_state(model: nn.Module) -> None:
 
 def _joint_cache_auxiliary_terms(model: nn.Module) -> list[Any]:
     """Collect the explicitly packed native video pairs once per router."""
-    from mirai.core.moe.adaptation.cache_aware_router import TemporalCacheRouter
+    from mirai.core.moe.adaptation.cache_aware_router import SpatialCacheRouter, TemporalCacheRouter
 
     pairs = getattr(model, "_mirai_joint_aux_token_pairs", None)
     if pairs is None:
         raise RuntimeError("Joint auxiliary training requires native video token offsets.")
     token_count, predecessors, successors = pairs
+    named_routers = [(name, module) for name, module in model.named_modules()
+                     if isinstance(module, LingBotVideoRouter)]
+    if not named_routers:
+        raise RuntimeError("Joint auxiliary training requires at least one sparse router.")
+    spatial_enabled = bool(getattr(model, "_mirai_joint_aux_spatial_enabled", False))
+    if spatial_enabled:
+        ordered = [block.ffn.router for block in model.blocks
+                   if isinstance(getattr(block, "ffn", None), LingBotVideoSparseMoeBlock)]
+        if [id(router) for _, router in named_routers] != [id(router) for router in ordered]:
+            raise RuntimeError("Spatial auxiliary training requires native sparse-layer execution order.")
     terms = []
-    for router in model.modules():
-        if not isinstance(router, LingBotVideoRouter):
-            continue
+    for index, (name, router) in enumerate(named_routers):
         scorer = getattr(router, "cache_aware_joint_aux", None)
         tokens = getattr(router, "training_joint_aux_tokens", None)
         logits = getattr(router, "training_logits", None)
         if (not isinstance(scorer, TemporalCacheRouter) or tokens is None or logits is None
                 or tokens.shape[0] != token_count or logits.shape[0] != token_count):
             raise RuntimeError("Joint auxiliary scorer or native router token layout is missing.")
-        terms.append(scorer.packed_coverage_loss(tokens, logits, predecessors, successors))
-    if not terms:
-        raise RuntimeError("Joint auxiliary training requires at least one sparse router.")
+        if spatial_enabled:
+            source = named_routers[index - 1][1]
+            spatial = getattr(source, "cache_aware_joint_spatial", None)
+            source_tokens = getattr(source, "training_joint_aux_tokens", None)
+            if (not isinstance(spatial, SpatialCacheRouter) or spatial.target_layer != name
+                    or source_tokens is None or source_tokens.shape[0] != token_count):
+                raise RuntimeError("Spatial auxiliary scorer or source-layer token layout is missing.")
+            terms.append(spatial.packed_coverage_loss(
+                scorer, tokens, logits, source_tokens, predecessors, successors, wrap=index == 0,
+            ))
+        else:
+            terms.append(scorer.packed_coverage_loss(tokens, logits, predecessors, successors))
     return terms
 
 

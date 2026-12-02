@@ -1,7 +1,7 @@
 """Cache-aware routing primitives and their explicit state boundaries.
 
 MaskCoFT's sampled straight-through mask and evaluation prior follow
-https://arxiv.org/abs/2609.34077. The temporal coverage objective follows
+https://arxiv.org/abs/2609.34077. The cache coverage objectives follow
 https://arxiv.org/abs/2609.04895. The cache-resident, reuse-weighted logit
 bonus follows https://arxiv.org/abs/2611.20119; route pruning and the paper's
 learned cache replacement policy are not implied by this selection primitive.
@@ -239,7 +239,63 @@ class TemporalCacheRouter(nn.Module):
         return loss[mask].mean() * float(weight)
 
 
+class SpatialCacheRouter(nn.Module):
+    """Predict the next MoE layer's expert distribution from this layer's input."""
+
+    def __init__(self, target_weight: torch.Tensor, *, target_layer: str) -> None:
+        super().__init__()
+        if (target_weight.ndim != 2 or not target_weight.is_floating_point()
+                or not isinstance(target_layer, str) or not target_layer):
+            raise ValueError("Spatial router requires a target layer and floating router weight.")
+        self.target_layer = target_layer
+        self.weight = nn.Parameter(target_weight.detach().float().clone())
+
+    def packed_coverage_loss(
+        self, temporal: TemporalCacheRouter, target_tokens: torch.Tensor,
+        target_logits: torch.Tensor, source_tokens: torch.Tensor,
+        predecessors: torch.Tensor, successors: torch.Tensor, *, wrap: bool,
+    ) -> torch.Tensor:
+        """Train on previous-frame carryover and the causal source-layer state."""
+        if (not isinstance(temporal, TemporalCacheRouter)
+                or target_tokens.ndim != 2 or target_logits.ndim != 2
+                or source_tokens.ndim != 2 or target_tokens.shape[0] != target_logits.shape[0]
+                or source_tokens.shape[0] != target_tokens.shape[0]
+                or target_tokens.shape[1] != temporal.weight.shape[1]
+                or target_logits.shape[1] != temporal.weight.shape[0]
+                or source_tokens.shape[1] != self.weight.shape[1]
+                or self.weight.shape[0] != target_logits.shape[1]
+                or predecessors.ndim != 1 or successors.shape != predecessors.shape
+                or predecessors.dtype != torch.long or successors.dtype != torch.long
+                or target_logits.device != target_tokens.device
+                or source_tokens.device != target_tokens.device
+                or predecessors.device != target_tokens.device
+                or successors.device != target_tokens.device or type(wrap) is not bool):
+            raise ValueError("Spatiotemporal coverage tensors and pair offsets do not match.")
+        zero = (target_tokens.float().sum() * 0.0 + target_logits.float().sum() * 0.0
+                + source_tokens.float().sum() * 0.0 + temporal.weight.sum() * 0.0
+                + self.weight.sum() * 0.0)
+        if temporal.loss_weight == 0.0 or predecessors.numel() == 0:
+            return zero
+        with torch.amp.autocast(target_tokens.device.type, enabled=False):
+            previous = target_logits.index_select(0, predecessors).float().softmax(dim=-1)
+            following = target_logits.index_select(0, successors).float().softmax(dim=-1)
+            temporal_scores = F.linear(
+                target_tokens.index_select(0, predecessors).float(), temporal.weight.float()
+            ).softmax(dim=-1)
+            source_indices = predecessors if wrap else successors
+            spatial_scores = F.linear(
+                source_tokens.index_select(0, source_indices).float(), self.weight.float()
+            ).softmax(dim=-1)
+            priority = previous + temporal_scores + spatial_scores
+            threshold = torch.sort(priority, dim=-1, descending=True, stable=True).values[
+                ..., temporal.capacity - 1:temporal.capacity
+            ]
+            membership = torch.sigmoid((priority - threshold) / temporal.temperature)
+            return (following * (1.0 - membership)).sum(dim=-1).mean() * temporal.loss_weight
+
+
 TEMPORAL_CACHE_STATE_PREFIX = "cache_aware_joint_aux."
+SPATIAL_CACHE_STATE_PREFIX = "cache_aware_joint_spatial."
 
 
 def _temporal_cache_topology(modules: Mapping[str, TemporalCacheRouter]) -> dict[str, Any]:
@@ -288,6 +344,53 @@ def load_temporal_cache_state(root: nn.Module, state: Mapping[str, Any]) -> None
     with torch.no_grad():
         for name, module in sorted(modules.items()):
             module.weight.copy_(supplied[f"{TEMPORAL_CACHE_STATE_PREFIX}modules.{name}.weight"])
+
+
+def _spatial_cache_topology(modules: Mapping[str, SpatialCacheRouter]) -> dict[str, Any]:
+    return {name: (tuple(module.weight.shape), module.target_layer)
+            for name, module in sorted(modules.items())}
+
+
+def export_spatial_cache_state(root: nn.Module) -> dict[str, Any]:
+    modules = {name: module for name, module in root.named_modules()
+               if isinstance(module, SpatialCacheRouter)}
+    if not modules:
+        return {}
+    result: dict[str, Any] = {
+        SPATIAL_CACHE_STATE_PREFIX + "schema_version": 1,
+        SPATIAL_CACHE_STATE_PREFIX + "topology": _spatial_cache_topology(modules),
+    }
+    for name, module in sorted(modules.items()):
+        result[f"{SPATIAL_CACHE_STATE_PREFIX}modules.{name}.weight"] = module.weight.detach().cpu().clone()
+    return result
+
+
+def load_spatial_cache_state(root: nn.Module, state: Mapping[str, Any]) -> None:
+    supplied = {str(key): value for key, value in state.items()
+                if str(key).startswith(SPATIAL_CACHE_STATE_PREFIX)}
+    modules = {name: module for name, module in root.named_modules()
+               if isinstance(module, SpatialCacheRouter)}
+    if not modules:
+        if supplied:
+            raise ValueError("Adapter contains spatial auxiliary state but the feature is disabled.")
+        return
+    if (supplied.get(SPATIAL_CACHE_STATE_PREFIX + "schema_version") != 1
+            or supplied.get(SPATIAL_CACHE_STATE_PREFIX + "topology") != _spatial_cache_topology(modules)):
+        raise ValueError("Spatial auxiliary checkpoint schema or topology does not match the model; "
+                         "a temporal-only checkpoint requires joint_aux mode.")
+    expected = {SPATIAL_CACHE_STATE_PREFIX + "schema_version", SPATIAL_CACHE_STATE_PREFIX + "topology"}
+    for name, module in sorted(modules.items()):
+        key = f"{SPATIAL_CACHE_STATE_PREFIX}modules.{name}.weight"
+        value = supplied.get(key)
+        if (not isinstance(value, torch.Tensor) or value.shape != module.weight.shape
+                or not value.is_floating_point() or not bool(torch.isfinite(value).all())):
+            raise ValueError(f"Invalid spatial auxiliary checkpoint weight for '{name}'.")
+        expected.add(key)
+    if set(supplied) != expected:
+        raise ValueError("Spatial auxiliary checkpoint contains unknown keys.")
+    with torch.no_grad():
+        for name, module in sorted(modules.items()):
+            module.weight.copy_(supplied[f"{SPATIAL_CACHE_STATE_PREFIX}modules.{name}.weight"])
 
 
 def cecar_logit_selection(logits: torch.Tensor, gate_scores: torch.Tensor,

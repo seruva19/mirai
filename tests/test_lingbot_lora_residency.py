@@ -526,6 +526,50 @@ class LingBotLoRAResidencyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mixture_of_depths"):
             validate_training_runtime_config(config)
 
+    def test_spatiotemporal_cache_auxiliary_trains_and_round_trips(self) -> None:
+        config = self._config(target_preset="attn_router_routed_experts")
+        config.model.params.num_layers = 2
+        config.adapter.train_router = True
+        config.model.params.moe_balance_mode = "off"
+        config.model.params.cache_aware_routing_mode = "joint_spatiotemporal"
+        config.model.params.cache_aware_working_set = 2
+        config.model.params.cache_aware_aux_weight = 0.4
+        config.model.params.cache_aware_aux_temperature = 0.5
+        trainer = Trainer(config)
+        routers = [block.ffn.router for block in trainer.pipeline.transformer.blocks]
+        self.assertEqual(len(routers), 2)
+        for index, router in enumerate(routers):
+            target = routers[(index + 1) % len(routers)]
+            self.assertTrue(torch.equal(router.cache_aware_joint_spatial.weight, target.weight.float()))
+        batch = self._batch()
+        batch["latents"] = torch.randn(1, 2, 2, 1, 1)
+        loss, raw = trainer.compute_loss(batch)
+        self.assertIn("moe_cache_aware_joint_aux", raw["auxiliary_losses"])
+        loss.backward()
+        parameters = dict(trainer.pipeline.get_named_trainable_parameters())
+        for suffix in ("cache_aware_joint_aux.weight", "cache_aware_joint_spatial.weight"):
+            scorers = [parameter for name, parameter in parameters.items() if name.endswith(suffix)]
+            self.assertEqual(len(scorers), 2)
+            self.assertTrue(all(parameter.grad is not None and torch.isfinite(parameter.grad).all()
+                                and parameter.grad.abs().sum() > 0 for parameter in scorers))
+        state = trainer.pipeline.state_dict()
+        restored = Trainer(copy.deepcopy(config))
+        restored.pipeline.load_adapter_state(state)
+        round_trip = restored.pipeline.state_dict()
+        for key in state:
+            if str(key).startswith(("cache_aware_joint_aux.modules.",
+                                    "cache_aware_joint_spatial.modules.")):
+                self.assertTrue(torch.equal(state[key], round_trip[key]))
+        temporal_config = copy.deepcopy(config)
+        temporal_config.model.params.cache_aware_routing_mode = "joint_aux"
+        temporal = Trainer(temporal_config)
+        legacy = temporal.pipeline.state_dict()
+        temporal.pipeline.load_adapter_state(legacy)
+        with self.assertRaisesRegex(ValueError, "temporal-only"):
+            restored.pipeline.load_adapter_state(legacy)
+        with self.assertRaisesRegex(ValueError, "spatial auxiliary state"):
+            temporal.pipeline.load_adapter_state(state)
+
     def test_scale_zero_restores_base_and_optimizer_changes_only_adapters(self) -> None:
         config = self._config(target_preset="attn_router_routed_experts")
         config.adapter.expert_tensor_lora_backend = "activation"
