@@ -301,9 +301,12 @@ class DevicePagedGraphExecutor:
             with torch.cuda.stream(stream):
                 # Warm-up is explicit; capture and replay below are mandatory.
                 torch.index_select(source, 0, self._device_table, out=output)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                torch.index_select(source, 0, self._device_table, out=output)
+                graph = torch.cuda.CUDAGraph()
+                graph.capture_begin()
+                try:
+                    torch.index_select(source, 0, self._device_table, out=output)
+                finally:
+                    graph.capture_end()
             result = _CapturedPages(self, graph, workspace, workspace_lease,
                                     output.view(self.spec.max_handles, self.spec.max_pages_per_handle,
                                                 self.pool.page_bytes),

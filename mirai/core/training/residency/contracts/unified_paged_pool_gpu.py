@@ -42,7 +42,8 @@ def test_device_executor_captures_and_replays_remapped_multipage_weights():
     executor.queue(first, (torch.full((70,), 11, dtype=torch.uint8, pin_memory=True),), stream=producer)
     executor.queue(second, (torch.full((48,), 21, dtype=torch.uint8, pin_memory=True),), stream=producer)
     executor.publish((first, second), stream=consumer)
-    graph = executor.capture((first, second), workspace, stream=consumer)
+    with mock.patch("torch.cuda.synchronize", side_effect=AssertionError("unexpected device synchronization")):
+        graph = executor.capture((first, second), workspace, stream=consumer)
     assert isinstance(graph.graph, torch.cuda.CUDAGraph)
     pointers = (pool._storage.data_ptr(), executor._device_table.data_ptr(), graph.output.data_ptr())
     first_output = executor.replay(graph, (first, second), stream=consumer)
@@ -112,6 +113,47 @@ def test_failed_transfer_without_fence_is_quarantined_until_recovery():
     fence.synchronize()
     pool.reap()
     assert pool.current_handle("weight") is None
+    executor.close()
+    pool.close()
+
+
+def test_capture_failure_ends_stream_capture_and_fences_workspace():
+    device = torch.device("cuda", torch.cuda.current_device())
+    planner = DeviceResidencyPlanner(8 * 64)
+    pool = UnifiedPagedPool(planner=planner, owner="capture_failure", capacity_bytes=8 * 64,
+                            page_bytes=64, device=device)
+    executor = require_paged_graph_executor(pool, GraphPageSpec(1, 1, 64))
+    workspace, _ = pool.request_contiguous_workspace("gather", 64, suffix=True)
+    handle, _ = pool.request("weight", 64, kind=PageKind.WEIGHT)
+    producer, consumer = torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)
+    executor.queue(handle, (torch.ones(64, dtype=torch.uint8, pin_memory=True),), stream=producer)
+    executor.publish((handle,), stream=consumer)
+    index_select = torch.index_select
+    calls = []
+
+    def fail_inside_capture(*args, **kwargs):
+        result = index_select(*args, **kwargs)
+        calls.append(None)
+        if len(calls) == 2:
+            raise RuntimeError("injected capture failure")
+        return result
+
+    with mock.patch("torch.index_select", side_effect=fail_inside_capture):
+        with pytest.raises(RuntimeError, match="injected capture failure"):
+            executor.capture((handle,), workspace, stream=consumer)
+    with torch.cuda.stream(consumer):
+        assert not torch.cuda.is_current_stream_capturing()
+    consumer.synchronize()
+    pool.reap()
+    assert pool.snapshot()["writer_leases"] == 1
+    graph = executor.capture((handle,), workspace, stream=consumer)
+    output = executor.replay(graph, (handle,), stream=consumer)
+    with torch.cuda.stream(consumer):
+        result = output.bytes_for(0).clone()
+    output.release()
+    consumer.synchronize()
+    assert torch.equal(result.cpu(), torch.ones(64, dtype=torch.uint8))
+    executor.invalidate(graph, stream=consumer)
     executor.close()
     pool.close()
 
