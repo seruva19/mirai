@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+from typing import ContextManager, Iterable, Protocol
 import uuid
 
 import torch
@@ -23,8 +24,9 @@ from mirai.core.models.block_sparse_video_attention import (
 )
 from mirai.core.models.bsa_selector_names import SELECTORS
 
-_MAX_PRIOR_BYTES = 16 * 1024 * 1024
-_MAX_PRIOR_VALUES = 1_000_000
+_MAX_PRIOR_BYTES = 256 * 1024 * 1024
+_MAX_PRIOR_VALUES = 8_000_000
+_MAX_PRIOR_CELLS = 65_536
 
 
 def _digest(data: object) -> str:
@@ -70,6 +72,11 @@ class WestPrior:
     block_size: int
     sigmas: tuple[float, ...]
     maps: dict[str, list]
+    branches: tuple[str, ...] = ()
+    sampler: str = ""
+    geometry: tuple[int, ...] = ()
+    cfg_scale: float | None = None
+    adapter_sha256: str = ""
 
     def validate(self) -> None:
         if (not _sha(self.model_sha256) or not _sha(self.calibration_sha256)
@@ -80,19 +87,37 @@ class WestPrior:
                 or any(type(s) not in (int, float) or not 0 < s <= 1 or not math.isfinite(s)
                                           for s in self.sigmas)
                 or any(a <= b for a, b in zip(self.sigmas, self.sigmas[1:]))
-                or not isinstance(self.maps, dict) or not self.maps or len(self.maps) > 1024):
+                or not isinstance(self.maps, dict) or not self.maps or len(self.maps) > _MAX_PRIOR_CELLS):
             raise ValueError("Invalid WEST prior lineage or geometry.")
+        native = bool(self.branches)
+        if native:
+            if (self.branches not in (("cond",), ("cond", "uncond"))
+                    or self.sampler not in {"euler", "unipc"} or len(self.geometry) != 3
+                    or any(type(x) is not int or x < 1 for x in self.geometry)
+                    or type(self.cfg_scale) not in (int, float) or not math.isfinite(self.cfg_scale)
+                    or self.cfg_scale <= 0 or (self.cfg_scale > 1) != (len(self.branches) == 2)
+                    or not _sha(self.adapter_sha256)):
+                raise ValueError("Invalid WEST native sampling lineage.")
+        elif self.sampler or self.geometry or self.cfg_scale is not None or self.adapter_sha256:
+            raise ValueError("Invalid legacy WEST lineage.")
         count = (math.prod(self.grid) + self.block_size - 1) // self.block_size
         total = 0
         covered = set()
+        layer_heads: dict[int, int] = {}
         for key, heads in self.maps.items():
             parts = key.split(":") if isinstance(key, str) else []
-            if (len(parts) != 2 or any(len(part) > 10 or not part.isascii() or not part.isdecimal()
-                                       or str(int(part)) != part for part in parts)
+            branch = parts.pop(0) if native and len(parts) == 3 else None
+            if (len(parts) != 2 or (native and branch not in self.branches)
+                    or any(len(part) > 10 or not part.isascii() or not part.isdecimal()
+                           or str(int(part)) != part for part in parts)
                     or int(parts[1]) >= len(self.sigmas) or not isinstance(heads, list)
                     or not 1 <= len(heads) <= 256):
                 raise ValueError("Invalid WEST layer, step, or heads.")
-            covered.add((int(parts[0]), int(parts[1])))
+            covered.add((branch, int(parts[0]), int(parts[1])))
+            layer = int(parts[0])
+            if native and layer in layer_heads and layer_heads[layer] != len(heads):
+                raise ValueError("WEST head topology differs between branches or steps.")
+            layer_heads[layer] = len(heads)
             total += len(heads) * count * count
             if total > _MAX_PRIOR_VALUES:
                 raise ValueError("WEST threshold map exceeds the value limit.")
@@ -103,8 +128,9 @@ class WestPrior:
                 if any(type(x) not in (int, float) or not 0 < x <= 1 or not math.isfinite(x)
                        for row in matrix for x in row):
                     raise ValueError("Invalid WEST threshold value.")
-        layers = {layer for layer, _ in covered}
-        if len(covered) != len(layers) * len(self.sigmas):
+        layers = {layer for _, layer, _ in covered}
+        if (len(covered) != len(layers) * len(self.sigmas) * (len(self.branches) if native else 1)
+                or native and layers != set(range(len(layers)))):
             raise ValueError("WEST prior must cover every calibrated step for each layer.")
 
     def save(self, path: str | Path) -> None:
@@ -112,7 +138,12 @@ class WestPrior:
         data = {"model_sha256": self.model_sha256, "calibration_sha256": self.calibration_sha256,
                 "grid": list(self.grid), "block_size": self.block_size,
                 "sigmas": list(self.sigmas), "maps": self.maps}
-        encoded = json.dumps({"format": "mirai.west", "version": 1, "data": data,
+        version = 1
+        if self.branches:
+            version = 2
+            data.update(branches=list(self.branches), sampler=self.sampler, geometry=list(self.geometry),
+                        cfg_scale=self.cfg_scale, adapter_sha256=self.adapter_sha256)
+        encoded = json.dumps({"format": "mirai.west", "version": version, "data": data,
                               "sha256": _digest(data)}, sort_keys=True, allow_nan=False).encode()
         if len(encoded) > _MAX_PRIOR_BYTES:
             raise ValueError("WEST prior exceeds the file size limit.")
@@ -149,14 +180,18 @@ class WestPrior:
             raw = json.loads(encoded, object_pairs_hook=unique, parse_int=bounded_integer, parse_float=bounded_float)
             if (not isinstance(raw, dict) or set(raw) != {"format", "version", "data", "sha256"}
                     or raw["format"] != "mirai.west" or type(raw["version"]) is not int
-                    or raw["version"] != 1 or _digest(raw["data"]) != raw["sha256"]):
+                    or raw["version"] not in (1, 2) or _digest(raw["data"]) != raw["sha256"]):
                 raise ValueError("WEST prior envelope or checksum mismatch.")
             data = raw["data"]
-            if (not isinstance(data, dict)
-                    or set(data) != {"model_sha256", "calibration_sha256", "grid", "block_size", "sigmas", "maps"}):
+            fields = {"model_sha256", "calibration_sha256", "grid", "block_size", "sigmas", "maps"}
+            if raw["version"] == 2:
+                fields |= {"branches", "sampler", "geometry", "cfg_scale", "adapter_sha256"}
+            if not isinstance(data, dict) or set(data) != fields:
                 raise ValueError("Invalid WEST prior fields.")
             prior = cls(data["model_sha256"], data["calibration_sha256"], tuple(data["grid"]),
-                        data["block_size"], tuple(data["sigmas"]), data["maps"])
+                        data["block_size"], tuple(data["sigmas"]), data["maps"],
+                        tuple(data.get("branches", ())), data.get("sampler", ""),
+                        tuple(data.get("geometry", ())), data.get("cfg_scale"), data.get("adapter_sha256", ""))
             prior.validate()
             if prior.model_sha256 != model_sha256:
                 raise ValueError("WEST prior model fingerprint mismatch.")
@@ -165,30 +200,97 @@ class WestPrior:
             raise ValueError("Cannot load WEST prior.") from exc
 
 
-def build_west_prior(observations: list[BlockSparseRequest], *, model_sha256: str,
-                     calibration_sha256: str, sigmas: tuple[float, ...], block_size: int = 16) -> WestPrior:
-    """Aggregate dense calibration attention into per-row union threshold maps.
+class WestCalibrationAccumulator:
+    """Accumulate bounded threshold tensors without retaining Q/K observations."""
 
-    Observations must cover each calibrated layer, and the caller fingerprints the
-    loaded model and disjoint calibration set. Only one video sample is accepted.
-    """
-    if not observations or len(observations) > 256 or type(block_size) is not int or block_size < 1:
-        raise ValueError("WEST calibration needs observations and a positive block size.")
-    observations[0].validate()
-    if len(observations[0].layout.samples) != 1:
-        raise ValueError("WEST calibration requires a single video sample.")
-    grid = observations[0].layout.samples[0].grid
-    maps: dict[str, torch.Tensor] = {}
-    for request in observations:
+    def __init__(self, *, model_sha256: str, calibration_sha256: str, sigmas: tuple[float, ...],
+                 block_size: int = 16, branches: tuple[str, ...] = (), sampler: str = "",
+                 geometry: tuple[int, ...] = (), cfg_scale: float | None = None,
+                 adapter_sha256: str = "", max_map_bytes: int = 256 * 1024 * 1024,
+                 max_observations: int = 1_000_000):
+        if (type(block_size) is not int or block_size < 1 or type(max_map_bytes) is not int
+                or not 1 <= max_map_bytes <= 2 * 1024 * 1024 * 1024
+                or type(max_observations) is not int or max_observations < 1
+                or not _sha(model_sha256) or not _sha(calibration_sha256)
+                or not 1 <= len(sigmas) <= 1024
+                or any(type(s) not in (int, float) or not math.isfinite(s) or not 0 < s <= 1 for s in sigmas)
+                or any(a <= b for a, b in zip(sigmas, sigmas[1:]))):
+            raise ValueError("Invalid WEST calibration resource bound.")
+        if branches and (branches not in (("cond",), ("cond", "uncond"))
+                         or sampler not in {"euler", "unipc"} or len(geometry) != 3
+                         or any(type(x) is not int or x < 1 for x in geometry)
+                         or type(cfg_scale) not in (int, float) or not math.isfinite(cfg_scale)
+                         or cfg_scale <= 0 or (cfg_scale > 1) != (len(branches) == 2)
+                         or not _sha(adapter_sha256)):
+            raise ValueError("Invalid WEST native sampling lineage.")
+        if not branches and (sampler or geometry or cfg_scale is not None or adapter_sha256):
+            raise ValueError("Invalid legacy WEST lineage.")
+        self.model_sha256, self.calibration_sha256 = model_sha256, calibration_sha256
+        self.sigmas, self.block_size = tuple(sigmas), block_size
+        self.branches, self.sampler, self.geometry = branches, sampler, geometry
+        self.cfg_scale, self.adapter_sha256 = cfg_scale, adapter_sha256
+        self.max_map_bytes, self.max_observations = max_map_bytes, max_observations
+        self.grid = None
+        self.maps: dict[str, torch.Tensor] = {}
+        self.map_bytes = 0
+        self.working_bytes = 0
+        self.serialized_bytes_bound = 0
+        self.observations = 0
+        self.expected_grid: tuple[int, int, int] | None = None
+        self.expected_heads: tuple[int, ...] = ()
+
+    @staticmethod
+    def _cost(heads: int, groups: int) -> tuple[int, int, int]:
+        values = heads * groups ** 2
+        rows = heads * groups
+        # Include tensors, nested Python lists and repeated JSON buffers.
+        return (values * 8, values * 160 + rows * 64 + heads * 64 + 1024,
+                values * 32 + rows * 2 + heads * 2 + 1024)
+
+    def preflight(self, grid: tuple[int, int, int], heads: tuple[int, ...]) -> None:
+        if (self.observations or self.expected_heads or len(grid) != 3
+                or any(type(v) is not int or v < 1 for v in grid) or math.prod(grid) > 1024
+                or not heads or any(type(v) is not int or not 1 <= v <= 256 for v in heads)):
+            raise ValueError("Invalid WEST expected grid or head topology.")
+        groups = (math.prod(grid) + self.block_size - 1) // self.block_size
+        cells = len(self.sigmas) * max(1, len(self.branches))
+        costs = [self._cost(head, groups) for head in heads]
+        totals = tuple(sum(cost[i] for cost in costs) * cells for i in range(3))
+        if (len(heads) * cells > _MAX_PRIOR_CELLS or totals[0] > _MAX_PRIOR_VALUES * 8
+                or totals[1] > self.max_map_bytes or totals[2] > _MAX_PRIOR_BYTES):
+            raise ValueError("WEST calibration map byte limit exceeded before capture.")
+        self.expected_grid, self.expected_heads = tuple(grid), tuple(heads)
+
+    def observe(self, request: BlockSparseRequest) -> None:
+        if self.observations >= self.max_observations:
+            raise ValueError("WEST calibration observation limit exceeded.")
         request.validate()
-        if len(request.layout.samples) != 1 or request.layout.samples[0].grid != grid:
+        if len(request.layout.samples) != 1:
+            raise ValueError("WEST calibration requires a single video sample.")
+        if self.grid is None:
+            self.grid = tuple(request.layout.samples[0].grid)
+        if request.layout.samples[0].grid != self.grid:
             raise ValueError("WEST calibration requires a single consistent video grid.")
+        if self.expected_heads and (self.grid != self.expected_grid or request.layer >= len(self.expected_heads)
+                                    or request.query.shape[1] != self.expected_heads[request.layer]):
+            raise ValueError("WEST capture does not match the preflight grid or head topology.")
+        if request.step >= len(self.sigmas) or self.branches and request.branch not in self.branches:
+            raise ValueError("WEST calibration branch or step exceeds its schedule.")
         sample = request.layout.samples[0]
         if request.layout.tokens > 1024:
             raise ValueError("WEST calibration is limited to 1024 packed tokens.")
-        groups = list(sample.video.split(block_size))
-        if request.query.shape[1] * len(groups) ** 2 > _MAX_PRIOR_VALUES:
-            raise ValueError("WEST calibration threshold map exceeds the value limit.")
+        if not bool(torch.isfinite(request.query).all() and torch.isfinite(request.key).all()):
+            raise ValueError("WEST calibration requires finite attention inputs.")
+        groups = list(sample.video.split(self.block_size))
+        key = f"{request.layer}:{request.step}"
+        if self.branches:
+            key = f"{request.branch}:{key}"
+        required, working, serialized = self._cost(request.query.shape[1], len(groups))
+        if key not in self.maps and (len(self.maps) >= _MAX_PRIOR_CELLS
+                                     or self.map_bytes + required > _MAX_PRIOR_VALUES * 8
+                                     or self.working_bytes + working > self.max_map_bytes
+                                     or self.serialized_bytes_bound + serialized > _MAX_PRIOR_BYTES):
+            raise ValueError("WEST calibration map byte limit exceeded.")
         thresholds = torch.empty((request.query.shape[1], len(groups), len(groups)), dtype=torch.float64)
         for head in range(request.query.shape[1]):
             kh = head // (request.query.shape[1] // request.key.shape[1])
@@ -199,18 +301,45 @@ def build_west_prior(observations: list[BlockSparseRequest], *, model_sha256: st
             ranks = torch.empty(len(groups) ** 2, dtype=torch.float64)
             ranks[order] = torch.arange(1, ranks.numel() + 1, dtype=torch.float64) / ranks.numel()
             thresholds[head] = ranks.reshape(len(groups), len(groups))
-        if request.step >= len(sigmas):
-            raise ValueError("WEST calibration step exceeds its schedule.")
-        key = f"{request.layer}:{request.step}"
-        if key in maps and maps[key].shape != thresholds.shape:
+        if key in self.maps and self.maps[key].shape != thresholds.shape:
             raise ValueError("WEST calibration head topology changed.")
-        if key not in maps and sum(matrix.numel() for matrix in maps.values()) + thresholds.numel() > _MAX_PRIOR_VALUES:
-            raise ValueError("WEST calibration threshold maps exceed the value limit.")
-        maps[key] = torch.minimum(maps[key], thresholds) if key in maps else thresholds
-    prior = WestPrior(model_sha256, calibration_sha256, tuple(grid), block_size, tuple(sigmas),
-                      {layer: matrix.tolist() for layer, matrix in maps.items()})
-    prior.validate()
-    return prior
+        if key in self.maps:
+            torch.minimum(self.maps[key], thresholds, out=self.maps[key])
+        else:
+            self.maps[key] = thresholds
+            self.map_bytes += required
+            self.working_bytes += working
+            self.serialized_bytes_bound += serialized
+        self.observations += 1
+
+    def finish(self) -> WestPrior:
+        if self.grid is None or not self.observations:
+            raise ValueError("WEST calibration needs observations.")
+        prior = WestPrior(self.model_sha256, self.calibration_sha256, self.grid, self.block_size,
+                          self.sigmas, {key: value.tolist() for key, value in self.maps.items()},
+                          self.branches, self.sampler, self.geometry, self.cfg_scale, self.adapter_sha256)
+        prior.validate()
+        return prior
+
+
+class WestCaptureConsumer(Protocol):
+    """A provider supplies model lineage and a scoped native capture run."""
+
+    def source_fingerprint(self) -> str: ...
+    def adapter_signature(self) -> str: ...
+    def layer_count(self) -> int: ...
+    def capture_shape(self, geometry: tuple[int, int, int]) -> tuple[tuple[int, int, int], tuple[int, ...]]: ...
+    def bind(self, accumulator: WestCalibrationAccumulator, seed: int) -> ContextManager: ...
+
+
+def build_west_prior(observations: Iterable[BlockSparseRequest], *, model_sha256: str,
+                     calibration_sha256: str, sigmas: tuple[float, ...], block_size: int = 16) -> WestPrior:
+    """Stream caller-supplied dense observations into a legacy shared-branch prior."""
+    accumulator = WestCalibrationAccumulator(model_sha256=model_sha256, calibration_sha256=calibration_sha256,
+                                             sigmas=sigmas, block_size=block_size)
+    for request in observations:
+        accumulator.observe(request)
+    return accumulator.finish()
 
 
 def _scale(request: BlockSparseRequest) -> float:
@@ -392,6 +521,8 @@ class SelectorRun:
             fixed = list(sample.video.split(self.block_size))
             if self.selector == "west":
                 prior_key = f"{request.layer}:{request.step}"
+                if self.prior.branches:
+                    prior_key = f"{request.branch}:{prior_key}"
                 if sample.grid != self.prior.grid or prior_key not in self.prior.maps:
                     raise ValueError("WEST grid, layer, or step is absent from the calibrated prior.")
                 if len(self.prior.maps[prior_key]) != request.query.shape[1]:

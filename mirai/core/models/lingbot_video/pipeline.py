@@ -1114,6 +1114,11 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
 
         return LingBotBasaDensityConsumer(pipeline, self.model_type)
 
+    def west_capture_consumer(self, pipeline: Any):
+        from mirai.core.models.lingbot_video.basa import LingBotWestCaptureConsumer
+
+        return LingBotWestCaptureConsumer(pipeline)
+
     def bind_esea_schedule(self, pipeline: Any, schedule: Any, **sampling: Any) -> Any:
         from mirai.core.moe.routing.esea_schedule import ESEABinding, fingerprint_model
         from mirai.core.moe.routing.layer_policy import LayerRouterBand

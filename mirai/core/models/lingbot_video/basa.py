@@ -344,6 +344,16 @@ class LingBotBlockSparseRun:
         if self.selector is not None:
             self.selector.configure_schedule(tuple(float(value) for value in timesteps.detach().cpu().tolist()))
 
+    def configure_sampling(self, *, sampler, geometry, cfg_scale, solver):
+        prior = self.selector.prior if self.selector is not None else None
+        if prior is not None and prior.branches:
+            from mirai.core.inference.solvers.flow import EulerFlowSolver, FlowUniPCMultistepSolver
+
+            if (sampler, tuple(geometry), float(cfg_scale)) != (prior.sampler, prior.geometry, prior.cfg_scale):
+                raise ValueError("WEST sampler, geometry or CFG scale differs from calibration.")
+            if type(solver) is not {"euler": EulerFlowSolver, "unipc": FlowUniPCMultistepSolver}[prior.sampler]:
+                raise ValueError("WEST requires the calibrated built-in sampler implementation.")
+
     def begin_branch(self, step, branch):
         if self.branch is not None or type(step) is not int or step < 0 or branch not in {"cond", "uncond"}:
             raise ValueError("Block-sparse inference requires a non-overlapping step and CFG branch.")
@@ -417,6 +427,14 @@ def bind_lingbot_block_sparse_run(transformer, seed):
         if policy.selector == "west":
             prior = WestPrior.load(policy.west_prior_path, model_sha256=fingerprint_west_model(transformer))
             adapter_signature = west_adapter_signature(transformer)
+            if prior.branches:
+                expected_keys = {f"{branch}:{layer}:{step}" for branch in prior.branches
+                                 for layer in range(len(transformer.blocks)) for step in range(len(prior.sigmas))}
+                if (prior.adapter_sha256 != adapter_signature or set(prior.maps) != expected_keys
+                        or any(len(prior.maps[f"{branch}:{layer}:{step}"]) != block.attn.num_heads
+                               for branch in prior.branches for step in range(len(prior.sigmas))
+                               for layer, block in enumerate(transformer.blocks))):
+                    raise ValueError("WEST adapter or attention layer topology differs from calibration.")
 
             def guard_west_adapters():
                 if west_adapter_signature(transformer) != adapter_signature:
@@ -442,6 +460,147 @@ def bind_lingbot_block_sparse_run(transformer, seed):
             run.scheduler.clear()
         run.west_adapter_guard = None
         run.generators.clear()
+
+
+class LingBotWestCaptureRun:
+    """Capture one complete sequential-CFG trajectory at native attention calls."""
+
+    def __init__(self, transformer, accumulator, seed):
+        self.transformer, self.accumulator = transformer, accumulator
+        self.clip = f"west-{int(seed)}-{uuid.uuid4().hex}"
+        self.adapter_signature = accumulator.adapter_sha256
+        self.branch = None
+        self.step = None
+        self.next_call = 0
+        self.next_layer = 0
+        self.invalid = False
+        self.schedule_ready = False
+        self.sampling_ready = False
+
+    def configure_sampling(self, *, sampler, geometry, cfg_scale, solver):
+        from mirai.core.inference.solvers.flow import EulerFlowSolver, FlowUniPCMultistepSolver
+
+        expected = (self.accumulator.sampler, self.accumulator.geometry, self.accumulator.cfg_scale)
+        if (self.sampling_ready or (sampler, tuple(geometry), float(cfg_scale)) != expected
+                or type(solver) is not {"euler": EulerFlowSolver, "unipc": FlowUniPCMultistepSolver}[sampler]):
+            raise ValueError("WEST capture sampler, geometry or CFG scale changed.")
+        self.sampling_ready = True
+
+    def configure_timesteps(self, timesteps):
+        schedule = tuple(float(value) for value in timesteps.detach().cpu().tolist())
+        if self.schedule_ready or schedule != self.accumulator.sigmas:
+            raise ValueError("WEST capture schedule changed.")
+        self.schedule_ready = True
+
+    def begin_branch(self, step, branch):
+        branches = self.accumulator.branches
+        expected = (self.next_call // len(branches), branches[self.next_call % len(branches)])
+        if (self.invalid or not self.schedule_ready or not self.sampling_ready or self.branch is not None
+                or (step, branch) != expected or step >= len(self.accumulator.sigmas)):
+            raise ValueError("WEST capture requires every step and CFG branch in order.")
+        self.step, self.branch, self.next_layer = step, branch, 0
+
+    def end_branch(self):
+        if self.branch is None or self.next_layer != len(self.transformer.blocks):
+            self.invalid = True
+        else:
+            self.next_call += 1
+        self.branch, self.step = None, None
+
+    def attention(self, query, key, value, *, layout, layer):
+        from mirai.core.models.block_sparse_video_attention import BlockSparseRequest, block_sparse_attention
+        from mirai.core.models.bsa_selectors import _dense_plan, west_adapter_signature
+
+        if (self.branch is None or layer != self.next_layer or self.transformer.training
+                or west_adapter_signature(self.transformer) != self.adapter_signature):
+            raise ValueError("WEST capture layer order or model adapter settings changed.")
+        request = BlockSparseRequest(query, key, layout, step=self.step, branch=self.branch,
+                                     layer=layer, clip=self.clip)
+        self.accumulator.observe(request)
+        result = block_sparse_attention(request, value, _dense_plan)
+        self.next_layer += 1
+        return result
+
+    def finish(self):
+        expected = len(self.accumulator.sigmas) * len(self.accumulator.branches)
+        if self.invalid or self.branch is not None or self.next_call != expected:
+            raise ValueError("WEST capture trajectory is incomplete.")
+
+
+class LingBotWestCaptureConsumer:
+    """Temporarily attach dense-reference capture to an unshared LingBot model."""
+
+    def __init__(self, pipeline):
+        self.pipeline = pipeline
+
+    def _model(self):
+        model = self.pipeline.get_training_model()
+        if model is None or model.training or not getattr(model, "blocks", None):
+            raise ValueError("WEST capture requires a loaded evaluation denoiser with attention layers.")
+        return model
+
+    def source_fingerprint(self):
+        from mirai.core.models.bsa_selectors import fingerprint_west_model
+
+        return fingerprint_west_model(self._model())
+
+    def adapter_signature(self):
+        from mirai.core.models.bsa_selectors import west_adapter_signature
+
+        return west_adapter_signature(self._model())
+
+    def layer_count(self):
+        return len(self._model().blocks)
+
+    def capture_shape(self, geometry):
+        model = self._model()
+        latent = self.pipeline.preview_latent_geometry(
+            frame_count=geometry[0], height=geometry[1], width=geometry[2])
+        dims = tuple(int(v) for v in latent[1:])
+        patch = tuple(int(v) for v in model.config.patch_size)
+        if len(patch) != 3 or any(p < 1 or d % p for d, p in zip(dims, patch)):
+            raise ValueError("WEST latent shape is not divisible by the model patch size.")
+        return tuple(d // p for d, p in zip(dims, patch)), tuple(int(b.attn.num_heads) for b in model.blocks)
+
+    @contextmanager
+    def bind(self, accumulator, seed):
+        from mirai.core.models.block_sparse_video_attention import BlockSparsePolicy
+
+        transformer = self._model()
+        blocks = tuple(transformer.blocks)
+        if (getattr(transformer, "_mirai_basa_layout_factory", None) is not None
+                or getattr(transformer, "_mirai_block_sparse_run", None) is not None
+                or any(block.attn.training or block.attn.backend != "auto"
+                       or getattr(block.attn, "_mirai_block_sparse_policy", None) is not None
+                       or getattr(block.attn, "_mirai_basa_policy", None) is not None
+                       or getattr(block.attn, "_mirai_sparse_cache", None) is not None
+                       or getattr(block.attn, "_mirai_capture_received_attention", False)
+                       for block in blocks)):
+            raise ValueError("WEST capture requires unshared dense automatic attention without score capture.")
+        run = LingBotWestCaptureRun(transformer, accumulator, seed)
+        policy = BlockSparsePolicy("spade", density=1.0)
+        absent = object()
+        originals = []
+
+        def bind(target, name, value):
+            originals.append((target, name, getattr(target, name, absent)))
+            setattr(target, name, value)
+
+        try:
+            bind(transformer, "_mirai_basa_layout_factory", lingbot_basa_layout)
+            bind(transformer, "_mirai_block_sparse_run", run)
+            for index, block in enumerate(blocks):
+                bind(block.attn, "_mirai_block_sparse_policy", policy)
+                bind(block.attn, "_mirai_block_sparse_layer", index)
+                bind(block.attn, "_mirai_block_sparse_run", run)
+                bind(block.attn, "_mirai_basa_layout", None)
+            yield run
+        finally:
+            for target, name, original in reversed(originals):
+                if original is absent:
+                    delattr(target, name)
+                else:
+                    setattr(target, name, original)
 
 
 @contextmanager

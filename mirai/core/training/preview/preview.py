@@ -467,6 +467,11 @@ def run_native_denoise_loop(
             num_train_timesteps=1000,
         ),
     )
+    configure_block_sampling = getattr(block_sparse_run, "configure_sampling", None)
+    if configure_block_sampling is not None:
+        configure_block_sampling(sampler=str(solver_name),
+                                 geometry=(int(frame_count), int(height), int(width)), cfg_scale=scale,
+                                 solver=solver)
     configure_block_timesteps = getattr(block_sparse_run, "configure_timesteps", None)
     if configure_block_timesteps is not None:
         configure_block_timesteps(solver.timesteps)

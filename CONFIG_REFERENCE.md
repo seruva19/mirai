@@ -1311,16 +1311,36 @@ overhead or quality claim follows from the reference implementation.
 - **Default:** `""`
 
 WEST requires a versioned offline threshold-map artifact and does no online
-search. Create it with `build_west_prior` in `mirai.core.models.bsa_selectors`
-from post-projection, post-position-encoding `BlockSparseRequest` observations
-covering every timestep and intended transformer layer for a disjoint calibration set; supply
-the loaded transformer's `fingerprint_west_model` SHA-256 and the calibration split's
-SHA-256 and the exact `sigmas` tuple, then call `WestPrior.save(path)`. The caller must collect these model
-activations; a model-driving calibration CLI is not provided. The artifact binds
-model tensors, adapter scaling, calibration split, grid, head count, layer, timestep schedule and block size, carries
-an integrity checksum, and is limited to 16 MiB. The producer accepts at most 256
-observations. Runtime rejects mismatches and
-rows with no block below the configured density. The path must be empty unless
+search. `scripts/tools/calibrate_west.py` captures post-projection,
+post-position-encoding attention from complete native LingBot denoising
+trajectories. Use a dense native inference configuration and a disjoint JSON
+calibration split; for example:
+
+```json
+[{"prompt":"a scene","negative_prompt":"blur","seed":42,"steps":20,
+  "cfg_scale":3.0,"frames":17,"height":128,"width":128,"scheduler":"euler"}]
+```
+
+```bash
+python scripts/tools/calibrate_west.py --config dense.toml --manifest calibration.json \
+  --output west.json --block-size 16 --max-trajectories 64 --max-map-mib 256
+```
+
+Use the same `--checkpoint`, `--adapter`, `--lora-scale`, `--lora-format`, and
+`--merge` settings as inference, when applicable. The native producer requires
+resident eager inference, sequential CFG, one denoiser and caches off. It uses
+the dense eager block-attention reference and is limited to 1,024 packed
+video-and-text tokens. It streams observations rather than retaining Q/K, and
+checks a configurable budget for the estimated map-materialization working set
+before capture. Its report gives retained CPU map tensor bytes and the estimate;
+neither is a measurement of total process or GPU memory. File and map value
+limits also apply. The artifact binds model tensors, adapter settings, the
+calibration split, grid, layer and head topology, sampler, exact timestep
+schedule, geometry, CFG scale, branch and block size. Version 1 artifacts with
+shared branch maps remain readable. The lower-level `build_west_prior` accepts
+an iterable of `BlockSparseRequest` observations and produces that shared-map
+format. Runtime rejects lineage mismatches and rows with no block below the
+configured density. The path must be empty unless
 `sparse_attention_selector="west"`. Dynamic adapter gates are unsupported.
 
 ### `bsa_execution_planner`

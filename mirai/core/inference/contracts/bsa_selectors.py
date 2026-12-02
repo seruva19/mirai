@@ -3,6 +3,8 @@
 import json
 import os
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -165,6 +167,146 @@ def test_west_prior_roundtrip_lineage_union_and_no_runtime_search(tmp_path):
     path.write_text('{"format":"mirai.west","format":"mirai.west"}', encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate"):
         WestPrior.load(path, model_sha256="a" * 64)
+
+
+def test_west_streaming_limits_and_branch_specific_maps(tmp_path):
+    from mirai.core.models.bsa_selectors import WestCalibrationAccumulator
+
+    original = _request()
+    streamed = (replace(original, step=i % 3) for i in range(300))
+    prior = build_west_prior(streamed, model_sha256="a" * 64, calibration_sha256="b" * 64,
+                             sigmas=(1., .6, .2), block_size=2)
+    assert prior == _prior(original)
+    bounded = WestCalibrationAccumulator(model_sha256="a" * 64, calibration_sha256="b" * 64,
+                                         sigmas=(1.,), block_size=1, max_map_bytes=1)
+    with pytest.raises(ValueError, match="before capture"):
+        bounded.preflight((1, 1, 2), (1,))
+    assert bounded.map_bytes == 0 and bounded.observations == 0
+
+    maps = {"cond:0:0": [[[.1, .9], [.1, .9]]],
+            "uncond:0:0": [[[.9, .1], [.9, .1]]]}
+    native = WestPrior("a" * 64, "b" * 64, (1, 1, 2), 1, (1.,), maps,
+                       ("cond", "uncond"), "euler", (1, 8, 8), 3., "c" * 64)
+    path = tmp_path / "branch-prior.json"
+    native.save(path)
+    assert WestPrior.load(path, model_sha256="a" * 64) == native
+    sample = BasaSample(torch.tensor([0, 1]), torch.tensor([2]), torch.tensor([2]), (1, 1, 2))
+    query = torch.ones(3, 1, 2)
+    run = SelectorRun("west", "clip", prior=native, block_size=1)
+    run.configure_schedule((1.,))
+    request = BlockSparseRequest(query, query, BasaLayout((sample,), 3), density=.5, clip="clip")
+    cond, _ = run._plan(request, query, None)
+    uncond, _ = run._plan(replace(request, branch="uncond"), query, None)
+    assert cond.rows[0].keys.tolist() == [0, 2]
+    assert uncond.rows[0].keys.tolist() == [1, 2]
+    with pytest.raises(ValueError, match="absent"):
+        run._plan(replace(request, branch="other"), query, None)
+    from mirai.core.inference.solvers.flow import EulerFlowSolver
+    from mirai.core.models.block_sparse_video_attention import BlockSparsePolicy
+    from mirai.core.models.lingbot_video.basa import LingBotBlockSparseRun
+
+    bound = LingBotBlockSparseRun(BlockSparsePolicy("spade"), 1)
+    bound.selector = run
+    bound.configure_sampling(sampler="euler", geometry=(1, 8, 8), cfg_scale=3., solver=EulerFlowSolver())
+    with pytest.raises(ValueError, match="sampler, geometry or CFG"):
+        bound.configure_sampling(sampler="euler", geometry=(1, 8, 8), cfg_scale=2., solver=EulerFlowSolver())
+
+
+@pytest.fixture
+def west_device_lease(device):
+    if device != "cuda":
+        yield
+        return
+    if os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available():
+        pytest.skip("CUDA contract is opt-in in the leased GPU environment")
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0):
+        yield
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_west_native_capture_complete_scoped_and_incomplete_not_published(
+        device, tmp_path, monkeypatch, west_device_lease):
+    from mirai.core.models.lingbot_video.basa import LingBotWestCaptureConsumer
+    from mirai.core.training.calibration.west import WestCalibrationRequest, calibrate_native_west
+    from mirai.core.training.preview.preview import run_native_denoise_loop
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import LingBotVideoAttention
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = LingBotVideoAttention(16, 2, 1e-6, False, True).eval()
+
+    class Transformer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            self.config = SimpleNamespace(patch_size=(1, 1, 1))
+
+    class Pipeline:
+        def __init__(self):
+            self.model = Transformer().eval().to(device)
+            self.skip_layer = False
+            self.calls = 0
+
+        def get_training_model(self): return self.model
+        def preview_latent_geometry(self, **kwargs): return (1, 1, 1, 4)
+        def resolve_flow_shift_for_latent_shape(self, shape): return 1.0
+        def load_text_encoder(self, *, device): pass
+        def offload_text_encoder(self): pass
+        def encode_prompt(self, prompt, *, device):
+            return torch.full((1, 1, 16), 1. if prompt == "a" else -1., device=device)
+
+        def forward(self, sample, timestep, text):
+            self.calls += 1
+            hidden = sample.reshape(1, 4, 1).expand(-1, -1, 16)
+            hidden = torch.cat((hidden, text["t5"]), dim=1)
+            for block in self.model.blocks[:1] if self.skip_layer else self.model.blocks:
+                factory = getattr(self.model, "_mirai_basa_layout_factory", None)
+                if factory is not None:
+                    block.attn._mirai_basa_layout = factory((1, 1, 4), [1], 1, None, device=sample.device)
+                rotary = torch.ones(1, 5, 4, dtype=torch.complex64, device=sample.device)
+                hidden = block.attn(hidden, rotary)
+            return hidden[:, :4, 0].reshape_as(sample)
+
+    torch.manual_seed(937)
+    pipeline = Pipeline()
+    consumer = LingBotWestCaptureConsumer(pipeline)
+    monkeypatch.setattr("mirai.core.training.calibration.west.get_model_family_provider",
+                        lambda _: SimpleNamespace(west_capture_consumer=lambda _: consumer))
+    cfg = SimpleNamespace(inference=SimpleNamespace(), model=SimpleNamespace(type="lingbot-video", path=""),
+                          memory=SimpleNamespace(frozen_weight_packed_state_path=""))
+    session = SimpleNamespace(cfg=cfg, use_native=True, pipeline=pipeline)
+    request = WestCalibrationRequest("a", "b", 5, 2, 3., 1, 1, 4)
+    kwargs = dict(pipeline=pipeline, prompt="a", negative_prompt="b", cfg_scale=3., seed=5, step=0,
+                  denoise_steps=2, scheduler="euler", solver_name="euler", frame_count=1, height=1,
+                  width=4, cfg_mode="sequential")
+    before, _ = run_native_denoise_loop(**kwargs)
+    path = tmp_path / "native-west.json"
+    result = calibrate_native_west(session, requests=[request, replace(request, seed=7)],
+                                   output_path=path, block_size=2)
+    assert result.observations == 16 and result.retained_map_bytes > 0
+    assert result.estimated_map_working_bytes >= result.retained_map_bytes
+    assert set(result.prior.maps) == {f"{b}:{layer}:{step}" for b in ("cond", "uncond")
+                                      for layer in range(2) for step in range(2)}
+    assert WestPrior.load(path, model_sha256=consumer.source_fingerprint()) == result.prior
+    assert not hasattr(pipeline.model, "_mirai_basa_layout_factory")
+    assert not hasattr(pipeline.model, "_mirai_block_sparse_run")
+    assert all(not hasattr(block.attn, "_mirai_block_sparse_run") for block in pipeline.model.blocks)
+    after, _ = run_native_denoise_loop(**kwargs)
+    torch.testing.assert_close(after, before)
+    calls = pipeline.calls
+    with pytest.raises(ValueError, match="before capture"):
+        calibrate_native_west(session, requests=[request], output_path=tmp_path / "bounded.json",
+                              block_size=2, max_map_bytes=1)
+    assert pipeline.calls == calls and not (tmp_path / "bounded.json").exists()
+    pipeline.skip_layer = True
+    with pytest.raises(ValueError, match="complete|order"):
+        calibrate_native_west(session, requests=[request], output_path=tmp_path / "incomplete.json", block_size=2)
+    assert not (tmp_path / "incomplete.json").exists()
+    assert not hasattr(pipeline.model, "_mirai_block_sparse_run")
 
 
 def test_mc_sparse_anchor_and_reuse_include_residual_and_are_bounded():
