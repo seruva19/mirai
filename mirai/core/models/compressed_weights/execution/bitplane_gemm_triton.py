@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import importlib
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol
 
 import torch
 import torch.nn.functional as F
 
 from mirai.core.models.compressed_weights.packed.bitplane_streaming import (
+    PrefixGeometry,
     PrefixSlice,
     decode_prefix,
     precision_for_route,
     read_prefix,
 )
+
+
+class BitplaneCudaProvider(Protocol):
+    """Required external and bundled CUDA provider operations."""
+
+    def supports(self, *, device: torch.device, geometry: PrefixGeometry, depth: int) -> bool: ...
+
+    def linear(self, inputs: torch.Tensor, payload: PrefixSlice) -> torch.Tensor: ...
 
 
 class _FrozenPrefixLinear(torch.autograd.Function):
@@ -95,8 +104,10 @@ def routed_prefix_linear(
     return output
 
 
-def require_bitplane_cuda_provider(*, device: torch.device, geometry: Any, depth: int) -> Any:
-    """Require an explicitly installed provider that accepts the exact request."""
+def require_bitplane_cuda_provider(
+    *, device: torch.device, geometry: PrefixGeometry, depth: int,
+) -> BitplaneCudaProvider:
+    """Use an installed provider or the bundled provider for the exact request."""
     if device.type != "cuda" or not torch.cuda.is_available():
         raise RuntimeError("Bitplane CUDA execution requires an available CUDA device.")
     try:
@@ -104,7 +115,7 @@ def require_bitplane_cuda_provider(*, device: torch.device, geometry: Any, depth
     except ModuleNotFoundError as exc:
         if exc.name != "mirai_bitplane_cuda":
             raise
-        raise RuntimeError("The optional bitplane CUDA provider is not installed.") from exc
+        from . import bitplane_cuda_triton as provider
     supports = getattr(provider, "supports", None)
     linear = getattr(provider, "linear", None)
     if not callable(supports) or not callable(linear) or not supports(device=device, geometry=geometry, depth=depth):

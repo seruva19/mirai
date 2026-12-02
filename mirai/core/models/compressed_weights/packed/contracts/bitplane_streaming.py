@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import importlib
 import json
 import os
 import sys
@@ -13,12 +14,15 @@ import torch
 import torch.nn.functional as F
 
 from mirai.config.schema import TrainingConfig
+from mirai.core.models.compressed_weights.execution import bitplane_cuda_triton
 from mirai.core.models.compressed_weights.execution.bitplane_gemm_triton import (
     _device_payload_contract,
     prefix_linear,
+    require_bitplane_cuda_provider,
     routed_prefix_linear,
 )
 from mirai.core.models.compressed_weights.packed.bitplane_streaming import (
+    PrefixGeometry,
     PrefixSlice,
     active_bitplane_step,
     bitplane_denoising_step,
@@ -124,6 +128,64 @@ def test_cuda_provider_device_payload_capability_is_explicit_and_fail_closed():
         _device_payload_contract(accepts, **request, required=True)
     accepts.sha256_device = lambda value: value
     assert _device_payload_contract(accepts, **request, required=True) == (True, accepts.sha256_device)
+
+
+def test_prefix_bit_order_and_group_lookup_match_hand_computed_oracle():
+    geometry = PrefixGeometry(experts=2, rows=3, columns=5, group_size=5)
+    planes = tuple(torch.tensor(values, dtype=torch.uint8) for values in (
+        (0xA6, 0x15), (0x5B, 0x36), (0xE2, 0x49),
+    ))
+    book = torch.arange(8, dtype=torch.float32)[None, :] + 100 * torch.arange(3, dtype=torch.float32)[:, None]
+    payload = PrefixSlice(geometry, 3, planes, book)
+    expected = torch.tensor([[2, 7, 4, 2, 2], [105, 103, 105, 105, 102],
+                             [206, 201, 206, 202, 201]], dtype=torch.float32)
+    torch.testing.assert_close(decode_prefix(payload), expected, rtol=0, atol=0)
+    torch.testing.assert_close(prefix_linear(torch.ones(1, 5), payload),
+                               torch.tensor([[17.0, 520.0, 1016.0]]), rtol=0, atol=0)
+    bitplane_cuda_triton._validate_payload_layout(payload, torch.device("cpu"))
+    bitplane_cuda_triton._validate_payload_values(payload)
+    with pytest.raises(ValueError, match="precisely"):
+        bitplane_cuda_triton._validate_payload_layout(PrefixSlice(geometry, 3, planes[:2], book), torch.device("cpu"))
+    with pytest.raises(ValueError, match="codebook"):
+        bitplane_cuda_triton._validate_payload_layout(PrefixSlice(geometry, 3, planes, book[:, ::2]), torch.device("cpu"))
+    bad_plane = planes[-1].clone()
+    bad_plane[-1] |= 0x80
+    with pytest.raises(ValueError, match="padding"):
+        bitplane_cuda_triton._validate_payload_values(PrefixSlice(geometry, 3, (*planes[:2], bad_plane), book))
+    bad_book = book.clone()
+    bad_book[-1, -1] = float("nan")
+    with pytest.raises(ValueError, match="nonfinite"):
+        bitplane_cuda_triton._validate_payload_values(PrefixSlice(geometry, 3, planes, bad_book))
+
+
+def test_cuda_provider_fallback_preserves_external_abi_and_errors(monkeypatch):
+    device = torch.device("cuda:0")
+    geometry = PrefixGeometry(experts=1, rows=1, columns=1, group_size=1)
+    request = dict(device=device, geometry=geometry, depth=3)
+    external = SimpleNamespace(supports=lambda **_kwargs: True, linear=lambda *_args: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(importlib, "import_module", lambda _name: external)
+    assert require_bitplane_cuda_provider(**request) is external
+    external.supports = lambda **_kwargs: False
+    with pytest.raises(RuntimeError, match="exact device and layout"):
+        require_bitplane_cuda_provider(**request)
+
+    def missing_module(_name):
+        raise ModuleNotFoundError("missing external provider", name="mirai_bitplane_cuda")
+
+    monkeypatch.setattr(importlib, "import_module", missing_module)
+    monkeypatch.setattr(bitplane_cuda_triton, "supports", lambda **_kwargs: True)
+    assert require_bitplane_cuda_provider(**request) is bitplane_cuda_triton
+    assert _device_payload_contract(bitplane_cuda_triton, **request, required=False) == (True, None)
+    with pytest.raises(RuntimeError, match="SHA-256 verifier"):
+        _device_payload_contract(bitplane_cuda_triton, **request, required=True)
+
+    def missing_dependency(_name):
+        raise ModuleNotFoundError("missing provider dependency", name="provider_dependency")
+
+    monkeypatch.setattr(importlib, "import_module", missing_dependency)
+    with pytest.raises(ModuleNotFoundError, match="provider dependency"):
+        require_bitplane_cuda_provider(**request)
 
 
 @pytest.mark.parametrize("backend", ("staged", "direct_io", "io_uring", "gds"))

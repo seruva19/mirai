@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.util
 import os
 from types import SimpleNamespace
 
@@ -12,6 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from mirai.core.models.compressed_weights.execution import bitplane_cuda_triton
 from mirai.core.models.compressed_weights.execution.bitplane_gemm_triton import (
     _device_payload_contract,
     require_bitplane_cuda_provider,
@@ -19,6 +19,7 @@ from mirai.core.models.compressed_weights.execution.bitplane_gemm_triton import 
 )
 from mirai.core.models.compressed_weights.packed.bitplane_streaming import (
     PagedBitplanePhysicalWeightProvider,
+    PrefixGeometry,
     PrefixSlice,
     bitplane_denoising_step,
     decode_prefix,
@@ -29,10 +30,9 @@ from mirai.core.models.compressed_weights.packed.bitplane_streaming import (
 )
 
 
+@pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_CUDA_PROBE") != "1", reason="requires an exclusive CUDA lease")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and a prefix-aware provider")
 def test_cuda_provider_depths_match_reference():
-    if importlib.util.find_spec("mirai_bitplane_cuda") is None:
-        pytest.skip("requires the optional mirai_bitplane_cuda provider")
     torch.manual_seed(321)
     spec, tensors = pack_prefix_weights(torch.randn(1, 128, 128), group_size=128, prefix="gpu", iterations=2)
     x = torch.randn(16, 128, device="cuda", dtype=torch.bfloat16)
@@ -49,6 +49,74 @@ def test_cuda_provider_depths_match_reference():
             actual = native.linear(x, payload)
             expected = F.linear(x, decode_prefix(payload, device=x.device, dtype=x.dtype))
         torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.05)
+
+
+def _synthetic_prefix(geometry, expert, depth):
+    generator = torch.Generator().manual_seed(8131 + expert * 97 + depth)
+    planes = []
+    for _ in range(depth):
+        plane = torch.randint(0, 256, (geometry.plane_bytes,), generator=generator, dtype=torch.uint8)
+        if geometry.elements % 8:
+            plane[-1] &= (1 << (geometry.elements % 8)) - 1
+        planes.append(plane)
+    book = torch.randn(geometry.groups, 1 << depth, generator=generator)
+    return PrefixSlice(geometry, depth, tuple(planes), book)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_CUDA_PROBE") != "1", reason="requires an exclusive CUDA lease")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("token_count,rows,columns,group_size", (
+    (1, 1, 1, 1), (3, 17, 15, 3), (17, 33, 35, 7), (33, 65, 65, 13),
+))
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16, torch.float32))
+def test_bundled_cuda_prefix_tiles_match_cpu_oracle(token_count, rows, columns, group_size, dtype, monkeypatch):
+    device = torch.device("cuda", torch.cuda.current_device())
+    geometry = PrefixGeometry(experts=2, rows=rows, columns=columns, group_size=group_size)
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    x = torch.randn(token_count, 2 * columns, device=device, dtype=dtype)[:, ::2]
+    for depth in range(1, 9):
+        assert bitplane_cuda_triton.supports(device=device, geometry=geometry, depth=depth)
+        for expert in range(geometry.experts):
+            host = _synthetic_prefix(geometry, expert, depth)
+            payload = PrefixSlice(geometry, depth, tuple(p.to(device) for p in host.planes), host.codebook.to(device))
+            with torch.no_grad(), torch.autocast(device_type="cuda", enabled=False):
+                actual = bitplane_cuda_triton.linear(x, payload)
+                reference = F.linear(x, decode_prefix(host, dtype=dtype).to(device))
+            tolerance = {torch.float16: (0.01, 0.02), torch.bfloat16: (0.03, 0.05),
+                         torch.float32: (1e-4, 1e-4)}[dtype]
+            assert actual.dtype == dtype and actual.shape == (token_count, rows)
+            torch.testing.assert_close(actual, reference, rtol=tolerance[0], atol=tolerance[1])
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_CUDA_PROBE") != "1", reason="requires an exclusive CUDA lease")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_bundled_cuda_device_payload_contract_and_input_layouts(monkeypatch):
+    device = torch.device("cuda", torch.cuda.current_device())
+    geometry = PrefixGeometry(experts=2, rows=7, columns=15, group_size=3)
+    host = _synthetic_prefix(geometry, expert=1, depth=5)
+    payload = PrefixSlice(geometry, host.depth, tuple(p.to(device) for p in host.planes), host.codebook.to(device))
+    x = torch.randn(2, 3, 15, device=device, dtype=torch.float16)
+    with torch.no_grad():
+        reference = F.linear(x, decode_prefix(host, dtype=x.dtype).to(device))
+
+    def reject_cpu(*_args, **_kwargs):
+        raise AssertionError("the provider must not copy payload tensors to the host")
+
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with monkeypatch.context() as patch, torch.cuda.stream(stream), torch.no_grad():
+        patch.setattr(torch.Tensor, "cpu", reject_cpu)
+        actual = bitplane_cuda_triton.linear(x, payload)
+        empty = bitplane_cuda_triton.linear(x[:0], payload)
+    torch.cuda.current_stream(device).wait_stream(stream)
+    torch.testing.assert_close(actual, reference, rtol=0.01, atol=0.02)
+    assert empty.shape == (0, 3, geometry.rows)
+    with torch.no_grad(), pytest.raises(ValueError, match="supports float16"):
+        bitplane_cuda_triton.linear(x.double(), payload)
+    with torch.no_grad(), pytest.raises(ValueError, match="width"):
+        bitplane_cuda_triton.linear(x[..., :-1], payload)
+    with torch.enable_grad(), pytest.raises(RuntimeError, match="backward contract"):
+        bitplane_cuda_triton.linear(x, payload)
 
 
 @pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_GDS_PROBE") != "1", reason="requires an explicitly enabled GDS mount")
