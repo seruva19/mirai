@@ -1683,6 +1683,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         self._cache_aware_routing_mode = str(
             getattr(model_config.params, "cache_aware_routing_mode", "off")
         ).strip().lower()
+        self._joint_cache_checkpoint_loaded = False
         self._cache_aware_working_set = int(
             getattr(model_config.params, "cache_aware_working_set", 0)
         )
@@ -4460,6 +4461,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         return state
 
     def _load_cache_aware_state(self, state: dict[str, Any]) -> None:
+        self._joint_cache_checkpoint_loaded = False
         if (self._cache_aware_routing_mode == "off"
                 and not any(str(key).startswith(("cache_aware_maskcoft.", "cache_aware_joint_aux.",
                                                  "cache_aware_joint_spatial."))
@@ -4471,6 +4473,9 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         load_maskcoft_state(self.transformer, state)
         load_temporal_cache_state(self.transformer, state)
         load_spatial_cache_state(self.transformer, state)
+        self._joint_cache_checkpoint_loaded = self._cache_aware_routing_mode in {
+            "joint_aux", "joint_spatiotemporal"
+        }
 
     def _enable_sharp_moe_training(self) -> None:
         for module in self.transformer.modules():
@@ -4529,10 +4534,17 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             target = torch.device("cuda", torch.cuda.current_device())
         use_features = bool(inference.temporal_expert_feature_cache)
         use_prefetch = self._moe_optimization_policy.expert_device_cache_policy == "oled_temporal"
+        use_learned = bool(getattr(inference, "learned_expert_prefetch", False))
         folding_mode = str(getattr(inference, "expert_folding_mode", "off")).strip().lower()
         if folding_mode not in {"off", "video_warmup_pruning"}:
             raise ValueError("Unsupported expert folding mode.")
         use_pruning = folding_mode == "video_warmup_pruning"
+        if use_learned and (
+            not use_prefetch or use_features or use_pruning
+            or self._cache_aware_routing_mode not in {"joint_aux", "joint_spatiotemporal"}
+            or not self._joint_cache_checkpoint_loaded
+        ):
+            raise ValueError("Learned prefetch requires matching loaded joint scorer state and temporal weights without feature reuse or pruning.")
         if not (use_features or use_prefetch or use_pruning):
             raise ValueError("Temporal expert execution requires an enabled temporal policy.")
         if use_features and use_pruning:
@@ -4564,7 +4576,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     or owner.expert_weight_access != "chunked_dequant"
                     or int(owner.expert_dequant_chunk_size) < 2
                     or getattr(ffn._mirai_moe_kernel_backend, "name", "") != "torch_chunked"
-                    or owner.expert_lora or owner._routed_adapter_gate is not None
+                    or (owner.expert_lora and not use_learned) or owner._routed_adapter_gate is not None
                     or owner._physical_weight_provider is not None
                     or owner.has_logical_expert_aliases() or owner._expert_deletion_plan is not None
                     or owner._expert_rotation_keys or owner.has_ragged_intermediate_widths()
@@ -4624,18 +4636,31 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             cpu_max_misses=int(getattr(inference, "temporal_expert_cpu_max_misses", 0)),
             warmup_pruning=use_pruning,
             version_module=self.transformer if use_pruning else None,
+            route_history=not use_learned,
         )
+        learned_run = None
         try:
             for layer in layers:
                 if getattr(layer.owner, "_temporal_expert_run", None) is not None:
                     raise RuntimeError("Temporal expert execution is already active.")
                 layer.owner._temporal_expert_run = run
-            yield run
+            if use_learned:
+                from mirai.core.models.lingbot_video.learned_expert_prefetch import LearnedExpertPrefetchRun
+
+                learned_run = LearnedExpertPrefetchRun(self.transformer, run)
+                learned_run.attach()
+            yield learned_run if learned_run is not None else run
         finally:
-            for layer in layers:
-                if getattr(layer.owner, "_temporal_expert_run", None) is run:
-                    del layer.owner._temporal_expert_run
-            run.close()
+            try:
+                if learned_run is not None:
+                    learned_run.close()
+            finally:
+                try:
+                    for layer in layers:
+                        if getattr(layer.owner, "_temporal_expert_run", None) is run:
+                            del layer.owner._temporal_expert_run
+                finally:
+                    run.close()
 
     def configure_domain_expert_specialization(
         self, policy: DomainExpertSpecializationController

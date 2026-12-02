@@ -31,6 +31,8 @@
     {"path": "mirai/core/moe/runtime/expert_feature_cache.py", "checks": ["inference", "residency", "static"]},
     {"path": "mirai/core/moe/runtime/temporal_expert_cache.py", "checks": ["residency", "static"]},
     {"path": "mirai/core/moe/contracts/temporal_expert_cache.py", "checks": ["residency", "static"]},
+    {"path": "mirai/core/models/lingbot_video/learned_expert_prefetch.py", "checks": ["model_family", "residency", "static"]},
+    {"path": "mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py", "checks": ["model_family", "residency", "static"]},
     {"path": "mirai/core/moe/runtime/dynamic_expert_folding.py", "checks": ["moe_routing", "residency", "static"]},
     {"path": "mirai/core/moe/contracts/dynamic_expert_folding.py", "checks": ["moe_routing", "residency", "static"]},
     {"path": "mirai/core/moe/contracts/dynamic_expert_folding_gpu.py", "checks": ["residency", "static"]},
@@ -357,6 +359,7 @@
         "python -m pytest mirai/core/moe/contracts/relay_recompute.py mirai/core/moe/contracts/relay_recompute_gpu.py -q -s",
         "python -m pytest mirai/core/moe/contracts/fused_gated_moe_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/temporal_expert_cache.py -q",
+        "python -m pytest mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py -q",
         "python -m pytest mirai/core/moe/contracts/dynamic_expert_folding.py mirai/core/moe/contracts/dynamic_expert_folding_gpu.py -q",
         "python -m pytest mirai/core/training/residency/contracts/unified_paged_pool.py mirai/core/training/residency/contracts/unified_paged_pool_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/hetero_cpu_gpu_balance.py mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py -q"

@@ -499,6 +499,9 @@ configuration and compatibility rules are documented in
   feature reuse is off. Strict runtime guards reject unsupported combinations.
   Evaluate output quality, hit rate, latency, and peak device and host memory
   against paired reference runs.
+- **Learned expert prefetch** — Experimental, default-off LingBot inference uses
+  checkpointed joint cache scorers to prefetch pinned expert weights without
+  changing native routes. Evaluate traffic and resource cost with paired runs.
 - **Cache-aware expert miss coalescing** — Batched gather resolves device-cache
   hits without transfer, deduplicates repeated routed misses, and moves the
   supported unique miss set as one exact batch with a per-expert fallback. Its

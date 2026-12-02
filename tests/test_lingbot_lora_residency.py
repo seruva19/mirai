@@ -499,7 +499,9 @@ class LingBotLoRAResidencyTests(unittest.TestCase):
         self.assertTrue(expert_adapters and any(p.grad is not None and p.grad.abs().sum() > 0 for p in expert_adapters))
         state = trainer.pipeline.state_dict()
         restored = Trainer(copy.deepcopy(config))
+        self.assertFalse(restored.pipeline._joint_cache_checkpoint_loaded)
         restored.pipeline.load_adapter_state(state)
+        self.assertTrue(restored.pipeline._joint_cache_checkpoint_loaded)
         restored_state = restored.pipeline.state_dict()
         for key in state:
             if str(key).startswith("cache_aware_joint_aux.modules."):
@@ -508,6 +510,7 @@ class LingBotLoRAResidencyTests(unittest.TestCase):
                       if not str(key).startswith("cache_aware_joint_aux.")}
         with self.assertRaisesRegex(ValueError, "schema or topology"):
             restored.pipeline.load_adapter_state(incomplete)
+        self.assertFalse(restored.pipeline._joint_cache_checkpoint_loaded)
 
     def test_joint_cache_auxiliary_rejects_recomputation_and_token_reselection(self) -> None:
         from mirai.core.training.runtime.contract import validate_training_runtime_config
@@ -554,7 +557,9 @@ class LingBotLoRAResidencyTests(unittest.TestCase):
                                 and parameter.grad.abs().sum() > 0 for parameter in scorers))
         state = trainer.pipeline.state_dict()
         restored = Trainer(copy.deepcopy(config))
+        self.assertFalse(restored.pipeline._joint_cache_checkpoint_loaded)
         restored.pipeline.load_adapter_state(state)
+        self.assertTrue(restored.pipeline._joint_cache_checkpoint_loaded)
         round_trip = restored.pipeline.state_dict()
         for key in state:
             if str(key).startswith(("cache_aware_joint_aux.modules.",
@@ -567,6 +572,7 @@ class LingBotLoRAResidencyTests(unittest.TestCase):
         temporal.pipeline.load_adapter_state(legacy)
         with self.assertRaisesRegex(ValueError, "temporal-only"):
             restored.pipeline.load_adapter_state(legacy)
+        self.assertFalse(restored.pipeline._joint_cache_checkpoint_loaded)
         with self.assertRaisesRegex(ValueError, "spatial auxiliary state"):
             temporal.pipeline.load_adapter_state(state)
 

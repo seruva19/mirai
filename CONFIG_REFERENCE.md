@@ -1822,6 +1822,39 @@ It is consumed only when `vae_tiling=true`.
 
 `>= 1`. Cache entries held per MoE layer. Sequential classifier-free guidance visits each layer twice per timestep along two unrelated trajectories, so the default of `2` keeps them in separate entries; `1` halves cache residency and makes those visits evict each other ([`expert_feature_cache.py`](mirai/core/moe/runtime/expert_feature_cache.py)).
 
+### `learned_expert_prefetch`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables experimental learned prefetch for native LingBot text-to-video inference.
+It requires a native adapter checkpoint containing the matching `joint_aux` or
+`joint_spatiotemporal` scorer state, the same joint model settings used for that
+checkpoint, and `memory.expert_device_cache_policy="oled_temporal"` with pinned
+CPU INT8 expert tensors and a positive device-cache capacity. The checkpoint
+loader validates scorer topology and tensors; it does not attest training or
+the identity of the source model. Portable LoRA exports omit these scorers.
+Sequential unscheduled CFG, eager BF16 execution and the original dense token
+layout are required; feature reuse, pruning, token chunking and competing
+schedules or caches are excluded.
+
+For each branch and denoising forward, the previous MoE layer's input predicts
+the next layer's same-sample video successor tokens before the previous layer's
+experts run. After the target router runs and before its experts execute,
+the target's previous-frame native logits and temporal scorer refine that
+layer's request. The first layer uses temporal scores only; a last-to-first
+spatial prediction is unavailable in the same forward. Single-frame video,
+text and padding do not form prediction pairs. This is within-forward
+prediction, with no cross-step prediction or reuse of CFG activations. It does
+not alter native Top-K. Each scheduling call considers at most 64 projection
+identities, subject to the existing byte-bounded cache; scoring processes at most
+1024 token pairs per chunk. Ranking copies small score vectors to the CPU and
+synchronizes before issuing pinned-host transfers on the cache's side stream.
+Generation cleanup removes hooks, waits for in-flight transfers and clears the
+cache even after a failed forward. Compare paired runs for output parity,
+transferred bytes, latency, peak VRAM and peak host RAM; no benefit is claimed
+([`learned_expert_prefetch.py`](mirai/core/models/lingbot_video/learned_expert_prefetch.py)).
+
 ### `temporal_expert_feature_cache`
 
 - **Type:** bool

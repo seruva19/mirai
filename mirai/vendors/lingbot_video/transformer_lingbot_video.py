@@ -3381,6 +3381,18 @@ class LingBotVideoTransformer3DModel(nn.Module):
         elif hasattr(self, "_mirai_joint_aux_token_pairs"):
             self._mirai_joint_aux_token_pairs = None
 
+        learned_prefetch = getattr(self, "_mirai_learned_prefetch_run", None)
+        if learned_prefetch is not None:
+            if self.training or parallel_config is not None or self._mirai_mixture_of_depths_spec is not None:
+                raise ValueError("Learned expert prefetch requires the original single-device token layout.")
+            learned_prefetch.set_layout(
+                int(joint.shape[0] * joint.shape[1]),
+                *_lingbot_video_temporal_pairs(
+                    grid=(gt, gh, gw), text_lengths=text_lens_list,
+                    packed_batch=packed_batch, device=device,
+                ),
+            )
+
         attention_mask = None
         moe_padding_mask = None
         packed_indices = None

@@ -211,6 +211,7 @@ class TemporalExpertRun:
         cpu_max_misses: int = 0,
         warmup_pruning: bool = False,
         version_module: torch.nn.Module | None = None,
+        route_history: bool = True,
     ) -> None:
         if not layers or len({layer.name for layer in layers}) != len(layers):
             raise ValueError("Temporal execution requires uniquely named expert layers.")
@@ -266,8 +267,9 @@ class TemporalExpertRun:
             self._version_signature = module_version_signature(version_module)
         if prefetch_cache is not None:
             max_experts = max(int(layer.owner.num_experts) for layer in layers)
-            self._history = TemporalRouteHistory(max_layers=2 * len(layers), max_experts=max_experts)
-            self._history.begin_clip(self.clip)
+            if route_history:
+                self._history = TemporalRouteHistory(max_layers=2 * len(layers), max_experts=max_experts)
+                self._history.begin_clip(self.clip)
             self._prefetcher = TemporalWeightPrefetcher(
                 prefetch_cache, planner, max_prefetch=64
             )
@@ -289,16 +291,17 @@ class TemporalExpertRun:
                             raise ValueError("Temporal weight prefetch requires pinned CPU expert tensors.")
                         pair.append(value)
                     self._host_sources[(layer.name, projection)] = (pair[0], pair[1])
-            planner.replace(self._route_reservation, 2 * len(layers) * max_experts * 8)
             try:
                 self._prefetch_stream = torch.cuda.Stream(device=self.device)
-                for branch in ("cond", "uncond"):
-                    self._tables[branch] = torch.zeros(
-                        (len(layers), max_experts), dtype=torch.int64, device=self.device
-                    )
-                    self._hosts[branch] = torch.empty(
-                        (len(layers), max_experts), dtype=torch.int64, pin_memory=True
-                    )
+                if route_history:
+                    planner.replace(self._route_reservation, 2 * len(layers) * max_experts * 8)
+                    for branch in ("cond", "uncond"):
+                        self._tables[branch] = torch.zeros(
+                            (len(layers), max_experts), dtype=torch.int64, device=self.device
+                        )
+                        self._hosts[branch] = torch.empty(
+                            (len(layers), max_experts), dtype=torch.int64, pin_memory=True
+                        )
             except BaseException:
                 planner.release(self._route_reservation)
                 raise
@@ -328,6 +331,15 @@ class TemporalExpertRun:
             route_identity="token-major-top-k",
         )
 
+    @property
+    def prefetch_limit(self) -> int:
+        return 0 if self._prefetcher is None else self._prefetcher.max_prefetch
+
+    def active_lineage(self, layer_name: str) -> TemporalExpertLineage:
+        if not self._branch or layer_name not in self._layer_by_name:
+            raise RuntimeError("Expert prediction requires an active branch and known layer.")
+        return self._lineage(self._layer_by_name[layer_name], self._branch)
+
     def _consume_counts(self, branch: str) -> None:
         pending = self._pending.pop(branch, None)
         if pending is None:
@@ -338,6 +350,40 @@ class TemporalExpertRun:
         for index, layer in enumerate(self.layers):
             counts = tuple(int(value) for value in host[index, :int(layer.owner.num_experts)].tolist())
             self._history.observe(self._lineage(layer, branch), step, counts)
+
+    def schedule_predictions(
+        self, predictions: dict[TemporalExpertLineage, tuple[tuple[int, int], ...]],
+    ) -> int:
+        """Schedule physical projections for the active generation and branch."""
+        if self._prefetcher is None or self._prefetch_stream is None:
+            raise RuntimeError("Expert weight prefetch is not active.")
+        if any(lineage.clip != self.clip or lineage.model != self.model
+               or lineage.layer not in self._layer_by_name or lineage.device != str(self.device)
+               or lineage.branch not in {"cond", "uncond"}
+               or (self._branch and lineage.branch != self._branch)
+               or lineage != self._lineage(self._layer_by_name[lineage.layer], lineage.branch)
+               for lineage in predictions):
+            raise ValueError("Expert prediction lineage does not match the active generation.")
+        if any(type(expert) is not int or not 0 <= expert < int(self._layer_by_name[lineage.layer].owner.num_experts)
+               or type(score) is not int or score < 0
+               for lineage, values in predictions.items() for expert, score in values):
+            raise ValueError("Expert predictions contain an invalid id or score.")
+        projections = tuple(self.layers[0].owner.expert_mlp_spec.tensor_names)
+
+        def key_for(lineage: TemporalExpertLineage, expert: int, projection: str):
+            owner = self._layer_by_name[lineage.layer].owner
+            return self._prefetcher.cache.key(
+                f"{owner._expert_device_cache_namespace}:{projection}", expert, self.device
+            )
+
+        def source(lineage: TemporalExpertLineage, expert: int, projection: str):
+            pair = self._host_sources[(lineage.layer, projection)]
+            return pair[0][expert], pair[1][expert]
+
+        return self._prefetcher.schedule(
+            predictions, projections=projections, key_for=key_for,
+            source=source, stream=self._prefetch_stream,
+        )
 
     def begin_branch(self, step: int, branch: str) -> None:
         if self._branch or branch not in {"cond", "uncond"} or type(step) is not int or step < 0:
@@ -350,22 +396,7 @@ class TemporalExpertRun:
             assert self._prefetcher is not None and self._prefetch_stream is not None
             predictions = self._history.predict(step=step, branch=branch)
             if predictions:
-                projections = tuple(self.layers[0].owner.expert_mlp_spec.tensor_names)
-
-                def key_for(lineage: TemporalExpertLineage, expert: int, projection: str):
-                    owner = self._layer_by_name[lineage.layer].owner
-                    return self._prefetcher.cache.key(
-                        f"{owner._expert_device_cache_namespace}:{projection}", expert, self.device
-                    )
-
-                def source(lineage: TemporalExpertLineage, expert: int, projection: str):
-                    pair = self._host_sources[(lineage.layer, projection)]
-                    return pair[0][expert], pair[1][expert]
-
-                self._prefetcher.schedule(
-                    predictions, projections=projections, key_for=key_for,
-                    source=source, stream=self._prefetch_stream,
-                )
+                self.schedule_predictions(predictions)
             self._tables[branch].zero_()
         self._step, self._branch = step, branch
         self._visited.clear()

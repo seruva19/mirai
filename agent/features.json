@@ -3453,6 +3453,40 @@
       "promotion_evidence": ""
     },
     {
+      "name": "learned_expert_prefetch",
+      "kind": "residency",
+      "owner": "mirai/core/models/lingbot_video/learned_expert_prefetch.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "LearnedExpertPrefetchRun"
+      ],
+      "config_keys": [
+        "inference.learned_expert_prefetch"
+      ],
+      "disabled_config": {
+        "inference.learned_expert_prefetch": false
+      },
+      "contract_paths": [
+        "mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/temporal_expert_cache.py",
+      "readme_claim": "Learned expert prefetch",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.04895",
+      "promotion_evidence": ""
+    },
+    {
       "name": "learned_orthogonal_expert_quantization_rotation",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/quantization/learned_rotation.py",

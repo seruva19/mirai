@@ -845,6 +845,15 @@ class InferenceSession:
                     or getattr(self.pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
                     or not callable(getattr(self.pipeline, "temporal_expert_execution", None))):
                 raise ValueError("Temporal expert execution requires BF16 eager native text-to-video inference with sequential unscheduled CFG and competing caches off.")
+        if bool(getattr(self.cfg.inference, "learned_expert_prefetch", False)) and (
+            not temporal_requested or decode_latent_path
+            or str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense"
+            or str(getattr(self.cfg.inference, "esea_schedule_path", "") or "").strip()
+            or str(getattr(self.cfg.inference, "allot_plan_path", "") or "").strip()
+            or float(getattr(self.cfg.inference, "rhymeflow_keyframe_density", 1.0)) != 1.0
+            or int(getattr(self.cfg.inference, "moe_token_chunk_size", 0)) != 0
+        ):
+            raise ValueError("Learned expert prefetch requires the original dense token layout and temporal weight cache.")
         esea_path = str(getattr(self.cfg.inference, "esea_schedule_path", "") or "").strip()
         allot_path = str(getattr(self.cfg.inference, "allot_plan_path", "") or "").strip()
         block_sparse_requested = str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) in {

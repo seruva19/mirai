@@ -344,6 +344,7 @@ class StrategyConfig:
 class InferenceConfig:
     task: str = "text_to_video"
     cecar_predictor_path: str = ""
+    learned_expert_prefetch: bool = False
     rhymeflow_keyframe_density: float = 1.0
     esea_schedule_path: str = ""
     allot_plan_path: str = ""
@@ -827,6 +828,7 @@ class TrainingConfig:
             {
                 "task",
                 "cecar_predictor_path",
+                "learned_expert_prefetch",
                 "rhymeflow_keyframe_density",
                 "esea_schedule_path",
                 "allot_plan_path",
@@ -931,6 +933,14 @@ class TrainingConfig:
         temporal_feature_cache = inference_table.get("temporal_expert_feature_cache", False)
         if not isinstance(temporal_feature_cache, bool):
             raise ConfigError("inference.temporal_expert_feature_cache must be a boolean.")
+        learned_expert_prefetch = inference_table.get("learned_expert_prefetch", False)
+        if type(learned_expert_prefetch) is not bool:
+            raise ConfigError("inference.learned_expert_prefetch must be a boolean.")
+        if learned_expert_prefetch and (
+            temporal_feature_cache or expert_folding_mode != "off"
+            or inference_moe_token_chunk_size > 0
+        ):
+            raise ConfigError("Learned expert prefetch excludes feature reuse, pruning and token chunking.")
         temporal_cpu_max_misses = inference_table.get("temporal_expert_cpu_max_misses", 0)
         if type(temporal_cpu_max_misses) is not int or not 0 <= temporal_cpu_max_misses <= 10:
             raise ConfigError("inference.temporal_expert_cpu_max_misses must be an integer in [0, 10].")
@@ -3876,6 +3886,11 @@ class TrainingConfig:
         if memory_cfg.expert_cpu_fp8_library_path.strip() and memory_cfg.expert_cpu_offload_policy != "roofline":
             raise ConfigError("memory.expert_cpu_fp8_library_path requires roofline scheduling.")
         temporal_device_policy = memory_cfg.expert_device_cache_policy.strip().lower()
+        if learned_expert_prefetch and (
+            temporal_device_policy != "oled_temporal"
+            or _cache_aware_mode not in {"joint_aux", "joint_spatiotemporal"}
+        ):
+            raise ConfigError("Learned expert prefetch requires oled_temporal and a joint auxiliary model configuration.")
         if temporal_cpu_max_misses and temporal_device_policy != "oled_temporal":
             raise ConfigError("inference.temporal_expert_cpu_max_misses requires oled_temporal weights.")
         if temporal_feature_cache or temporal_device_policy == "oled_temporal":
@@ -4208,6 +4223,7 @@ class TrainingConfig:
                 ),
                 expert_feature_cache_slots=expert_feature_cache_policy.slots,
                 temporal_expert_feature_cache=temporal_feature_cache,
+                learned_expert_prefetch=learned_expert_prefetch,
                 temporal_expert_feature_cache_cosine_threshold=temporal_threshold,
                 temporal_expert_feature_cache_max_reuse_span=temporal_max_reuse_span,
                 temporal_expert_feature_cache_capacity_gib=temporal_capacity,

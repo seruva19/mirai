@@ -42,7 +42,7 @@
         "name": "lingbot_video",
         "root": "mirai/core/models/lingbot_video",
         "authority": "mirai/core/models/lingbot_video/pipeline.py",
-        "search_terms": ["LingBotVideoPipeline", "LingBotVideoModelFamilyProvider"]
+        "search_terms": ["LingBotVideoPipeline", "LingBotVideoModelFamilyProvider", "LearnedExpertPrefetchRun"]
       },
       {
         "name": "magi2_preview",
