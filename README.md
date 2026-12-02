@@ -133,7 +133,7 @@ configuration and compatibility rules are documented in
   [(HVA)](https://arxiv.org/abs/2607.03012),
   [(SPADE)](https://arxiv.org/abs/2608.03335)
 - **Block-sparse execution planning reference** — Experimental row ordering and
-  physical-plan metadata for the bounded LingBot attention path.
+  profile-selected PyTorch tiled execution for the bounded LingBot attention path.
   [(WaveAlign)](https://arxiv.org/abs/2609.34814),
   [(Tessera)](https://arxiv.org/abs/2609.25869)
 - **Output-guided attention allocation** — Experimental, default-off measured

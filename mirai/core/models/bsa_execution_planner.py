@@ -2,22 +2,24 @@
 
 Row ordering follows https://arxiv.org/abs/2609.34814. The separation of
 logical connectivity, physical tiles and tasks follows
-https://arxiv.org/abs/2609.25869. No tiled GPU executor is provided here.
+https://arxiv.org/abs/2609.25869.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import torch
 
-from mirai.core.models.block_sparse_video_attention import BlockSparsePlan
+from mirai.core.models.block_sparse_video_attention import (
+    BlockSparsePlan, BlockSparseRequest, _block_sparse_scores, block_sparse_attention,
+)
 
 
 @dataclass(frozen=True)
@@ -107,12 +109,18 @@ class CalibrationMeasurement:
     queries: int
     keys: int
     latency_ms: float
+    signature: str | None = None
+    baseline_ms: float | None = None
 
     def __post_init__(self) -> None:
         if (not isinstance(self.spec, PhysicalSpec)
                 or any(type(v) is not int or v < 1 for v in (self.rows, self.queries, self.keys))
                 or type(self.latency_ms) not in (int, float)
-                or not math.isfinite(self.latency_ms) or self.latency_ms <= 0):
+                or not math.isfinite(self.latency_ms) or self.latency_ms <= 0
+                or self.signature is not None and (not isinstance(self.signature, str)
+                    or len(self.signature) != 64 or any(c not in "0123456789abcdef" for c in self.signature))
+                or self.baseline_ms is not None and (type(self.baseline_ms) not in (int, float)
+                    or not math.isfinite(self.baseline_ms) or self.baseline_ms <= 0)):
             raise ValueError("Invalid block-sparse calibration measurement.")
 
 
@@ -124,11 +132,23 @@ class CalibrationProfile:
 
     def __post_init__(self) -> None:
         if (not isinstance(self.architecture, str) or not self.architecture.strip()
-                or self.executor != "eager_rows" or not isinstance(self.measurements, tuple)
+                or self.executor not in ("eager_rows", "torch_tiles") or not isinstance(self.measurements, tuple)
                 or len(self.measurements) > 100
                 or any(not isinstance(item, CalibrationMeasurement) for item in self.measurements)):
             raise ValueError("Invalid block-sparse calibration profile.")
-        identities = [(m.spec, m.rows, m.queries, m.keys) for m in self.measurements]
+        if self.executor == "eager_rows":
+            if any(m.signature is not None or m.baseline_ms is not None for m in self.measurements):
+                raise ValueError("Eager-row profiles cannot contain tiled workload measurements.")
+        elif any(m.signature is None or m.baseline_ms is None or m.spec.query_tile is None
+                 or m.spec.key_tile is None for m in self.measurements):
+            raise ValueError("Tiled profiles require a workload signature, baseline and tile dimensions.")
+        baselines: dict[str, float] = {}
+        for item in self.measurements:
+            if item.signature is not None:
+                previous = baselines.setdefault(item.signature, item.baseline_ms)
+                if previous != item.baseline_ms:
+                    raise ValueError("Tiled measurements for one workload require the same baseline.")
+        identities = [(m.spec, m.rows, m.queries, m.keys, m.signature) for m in self.measurements]
         if len(set(identities)) != len(identities):
             raise ValueError("Duplicate block-sparse calibration measurement.")
 
@@ -142,19 +162,38 @@ class CalibrationProfile:
         data = json.loads(payload.decode("utf-8"))
         if not isinstance(data, dict) or set(data) != {"version", "architecture", "executor", "measurements"}:
             raise ValueError("Invalid block-sparse calibration profile schema.")
-        if (type(data["version"]) is not int or data["version"] != 1
+        if (type(data["version"]) is not int or data["version"] not in (1, 2)
                 or not isinstance(data["measurements"], list) or len(data["measurements"]) > 100):
             raise ValueError("Unsupported or oversized block-sparse calibration profile.")
+        if (data["version"], data["executor"]) not in ((1, "eager_rows"), (2, "torch_tiles")):
+            raise ValueError("Block-sparse profile version and executor do not match.")
         measurements = []
         for item in data["measurements"]:
-            if not isinstance(item, dict) or set(item) != {"spec", "rows", "queries", "keys", "latency_ms"}:
+            expected = {"spec", "rows", "queries", "keys", "latency_ms"}
+            if data["version"] == 2:
+                expected |= {"signature", "baseline_ms"}
+            if not isinstance(item, dict) or set(item) != expected:
                 raise ValueError("Invalid block-sparse calibration measurement schema.")
             spec = item["spec"]
             if not isinstance(spec, dict) or set(spec) != {"query_tile", "key_tile", "tiles_per_task", "row_order"}:
                 raise ValueError("Invalid block-sparse calibration plan schema.")
             measurements.append(CalibrationMeasurement(PhysicalSpec(**spec), item["rows"], item["queries"],
-                                                       item["keys"], item["latency_ms"]))
+                                                       item["keys"], item["latency_ms"],
+                                                       item.get("signature"), item.get("baseline_ms")))
         return cls(data["architecture"], data["executor"], tuple(measurements))
+
+    def save(self, path: str) -> None:
+        measurements = [asdict(item) for item in self.measurements]
+        if self.executor == "eager_rows":
+            for item in measurements:
+                del item["signature"], item["baseline_ms"]
+        payload = json.dumps({"version": 1 if self.executor == "eager_rows" else 2,
+                              "architecture": self.architecture, "executor": self.executor,
+                              "measurements": measurements}, indent=2, allow_nan=False) + "\n"
+        if len(payload.encode("utf-8")) > 65536:
+            raise ValueError("Block-sparse calibration profile exceeds 64 KiB.")
+        with Path(path).open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
 
 
 def execution_architecture(device: torch.device) -> str:
@@ -181,8 +220,46 @@ def _logical_signature(plan: BlockSparsePlan) -> tuple[str, tuple[int, int, int]
         keys += row.keys.numel()
         if queries > 1048576 or keys > 1048576:
             raise _PlanCapacityError("Block-sparse planner token-index limit exceeded.")
-        digest.update(repr((row.sample, row.head, row.queries.tolist(), row.keys.tolist())).encode("ascii"))
+        digest.update(repr((row.sample, row.head, row.queries.tolist(), str(row.queries.dtype), row.queries.stride(),
+                            row.keys.tolist(), str(row.keys.dtype), row.keys.stride(),
+                            str(row.log_weights.dtype), row.log_weights.stride(),
+                            row.log_weights.requires_grad)).encode("ascii"))
     return digest.hexdigest(), (len(plan.rows), queries, keys)
+
+
+def _tensor_signature(tensor: torch.Tensor | None) -> tuple | None:
+    if tensor is None:
+        return None
+    return tuple(tensor.shape), tuple(tensor.stride()), str(tensor.dtype), tensor.requires_grad
+
+
+def _workload_signature(
+    logical: str, request: BlockSparseRequest, value: torch.Tensor, *,
+    attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None,
+    softcap: float, query_chunk: int,
+) -> str:
+    device_type = request.query.device.type
+    details = (
+        logical, _tensor_signature(request.query), _tensor_signature(request.key), _tensor_signature(value),
+        _tensor_signature(attn_mask), _tensor_signature(sink_logits), request.scale, is_causal, softcap,
+        query_chunk, torch.is_grad_enabled(), torch.is_inference_mode_enabled(), torch.is_autocast_enabled(device_type),
+        str(torch.get_autocast_dtype(device_type)), torch.get_float32_matmul_precision(),
+        torch.are_deterministic_algorithms_enabled(), torch.get_num_threads(), torch.get_num_interop_threads(),
+        torch.__version__, torch.version.cuda,
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+    )
+    return hashlib.sha256(repr(details).encode("ascii")).hexdigest()
+
+
+def tiled_workload_signature(
+    request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, *,
+    attn_mask: torch.Tensor | None = None, is_causal: bool = False,
+    sink_logits: torch.Tensor | None = None, softcap: float = 0.0, query_chunk: int = 128,
+) -> str:
+    logical, _ = _logical_signature(plan)
+    return _workload_signature(logical, request, value, attn_mask=attn_mask, is_causal=is_causal,
+                               sink_logits=sink_logits, softcap=softcap, query_chunk=query_chunk)
 
 
 def _wave_order(plan: BlockSparsePlan, wave_size: int) -> tuple[int, ...]:
@@ -243,6 +320,74 @@ def _locality(order: Sequence[int], accesses: Sequence[set[int]], wave_size: int
                for b in order[start + offset + 1:start + wave_size])
 
 
+def _merge_softmax_tile(
+    maximum: torch.Tensor, denominator: torch.Tensor, numerator: torch.Tensor, active: torch.Tensor,
+    scores: torch.Tensor, values: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    tile_max = scores.amax(dim=-1, keepdim=True)
+    tile_active = ~torch.isneginf(tile_max)
+    safe_tile_max = torch.where(tile_active, tile_max, torch.zeros_like(tile_max))
+    next_max = torch.where(active & tile_active, torch.maximum(maximum, safe_tile_max),
+                           torch.where(active, maximum, safe_tile_max))
+    old_delta = torch.where(active, maximum - next_max, torch.zeros_like(next_max))
+    tile_delta = torch.where(tile_active, safe_tile_max - next_max, torch.zeros_like(next_max))
+    old_scale = torch.exp(old_delta).masked_fill(~active, 0)
+    tile_scale = torch.exp(tile_delta).masked_fill(~tile_active, 0)
+    weights = torch.exp(scores - safe_tile_max)
+    denominator = denominator * old_scale + weights.sum(dim=-1, keepdim=True) * tile_scale
+    numerator = numerator * old_scale
+    if values is not None:
+        numerator = numerator + (weights @ values) * tile_scale
+    return next_max, denominator, numerator, active | tile_active
+
+
+def _execute_physical(
+    request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, physical: PhysicalPlan, *,
+    attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None, softcap: float,
+) -> torch.Tensor:
+    q, k = request.query, request.key
+    dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    result = torch.empty_like(q)
+    group = None
+    maximum = denominator = numerator = active = queries = row = None
+
+    def finish() -> None:
+        nonlocal maximum, denominator, numerator, active
+        if sink_logits is not None and sink_logits.numel():
+            sinks = sink_logits[:, row.head].to(dtype).expand(queries.numel(), -1)
+            maximum, denominator, numerator, active = _merge_softmax_tile(
+                maximum, denominator, numerator, active, sinks, None,
+            )
+        safe_denominator = torch.where(active, denominator, torch.ones_like(denominator))
+        result[queries, row.head] = (numerator / safe_denominator).to(q.dtype)
+
+    for task in physical.tasks:
+        for index in task.tiles:
+            tile = physical.tiles[index]
+            next_group = (tile.row, tile.query_start, tile.query_stop)
+            if next_group != group:
+                if group is not None:
+                    finish()
+                group = next_group
+                row = plan.rows[tile.row]
+                queries = row.queries[tile.query_start:tile.query_stop]
+                maximum = torch.zeros((queries.numel(), 1), device=q.device, dtype=dtype)
+                denominator = torch.zeros_like(maximum)
+                numerator = torch.zeros((queries.numel(), value.shape[-1]), device=q.device, dtype=dtype)
+                active = torch.zeros_like(maximum, dtype=torch.bool)
+            keys = row.keys[tile.key_start:tile.key_stop]
+            weights = row.log_weights[tile.key_start:tile.key_stop]
+            scores = _block_sparse_scores(request, row, queries, keys, weights, dtype=dtype,
+                                          attn_mask=attn_mask, is_causal=is_causal, softcap=softcap)
+            kh = row.head // (q.shape[1] // k.shape[1])
+            maximum, denominator, numerator, active = _merge_softmax_tile(
+                maximum, denominator, numerator, active, scores, value[keys, kh].to(scores.dtype),
+            )
+    if group is not None:
+        finish()
+    return result
+
+
 class BSAExecutionPlanner:
     """Clip-local scheduler and architecture-bound, bounded physical-plan cache."""
 
@@ -258,10 +403,56 @@ class BSAExecutionPlanner:
         self.mode, self.architecture, self.profile = mode, architecture, profile
         self.wave_size, self.max_cache = wave_size, max_cache
         self._cache: OrderedDict[tuple[str, str, PhysicalSpec], tuple[int, ...]] = OrderedDict()
+        self._physical_cache: OrderedDict[tuple, PhysicalPlan] = OrderedDict()
 
     def select(self, plan: BlockSparsePlan, candidates: Sequence[PhysicalSpec]) -> PhysicalPlan:
         _, shape = _logical_signature(plan)
         return map_physical_plan(plan, self._select_spec(shape, candidates), wave_size=self.wave_size)
+
+    def select_tiles(
+        self, request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, *,
+        attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None,
+        softcap: float, query_chunk: int,
+    ) -> PhysicalPlan | None:
+        if self.profile is None or self.profile.executor != "torch_tiles":
+            return None
+        try:
+            logical, shape = _logical_signature(plan)
+        except _PlanCapacityError:
+            return None
+        signature = _workload_signature(logical, request, value, attn_mask=attn_mask, is_causal=is_causal,
+                                        sink_logits=sink_logits, softcap=softcap, query_chunk=query_chunk)
+        candidates = [item for item in self.profile.measurements
+                      if (item.rows, item.queries, item.keys) == shape and item.signature == signature
+                      and item.spec.query_tile <= query_chunk and item.latency_ms < item.baseline_ms]
+        if not candidates:
+            return None
+        if len(candidates) > 32:
+            raise ValueError("Too many measured physical plans for one block-sparse shape.")
+        spec = min(candidates, key=lambda item: item.latency_ms).spec
+        required = sum(math.ceil(row.queries.numel() / spec.query_tile)
+                       * math.ceil(row.keys.numel() / spec.key_tile) for row in plan.rows)
+        if required > 65536:
+            return None
+        key = (self.architecture, logical, signature, self.profile, spec)
+        if key not in self._physical_cache:
+            self._physical_cache[key] = map_physical_plan(plan, spec, wave_size=self.wave_size)
+            if len(self._physical_cache) > self.max_cache:
+                self._physical_cache.popitem(last=False)
+        self._physical_cache.move_to_end(key)
+        return self._physical_cache[key]
+
+    def execute_tiles(
+        self, request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, *,
+        attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None,
+        softcap: float, query_chunk: int,
+    ) -> torch.Tensor | None:
+        physical = self.select_tiles(request, value, plan, attn_mask=attn_mask, is_causal=is_causal,
+                                     sink_logits=sink_logits, softcap=softcap, query_chunk=query_chunk)
+        if physical is None:
+            return None
+        return _execute_physical(request, value, plan, physical, attn_mask=attn_mask,
+                                 is_causal=is_causal, sink_logits=sink_logits, softcap=softcap)
 
     def _select_spec(self, shape: tuple[int, int, int], candidates: Sequence[PhysicalSpec]) -> PhysicalSpec:
         if not candidates or len(candidates) > 32 or any(not isinstance(c, PhysicalSpec) for c in candidates):
@@ -270,7 +461,7 @@ class BSAExecutionPlanner:
         if not compatible:
             raise ValueError("No candidate is supported by the eager row executor.")
         measured = []
-        if self.profile is not None:
+        if self.profile is not None and self.profile.executor == "eager_rows":
             for candidate in compatible:
                 for item in self.profile.measurements:
                     if item.spec == candidate and (item.rows, item.queries, item.keys) == shape:
@@ -299,6 +490,75 @@ class BSAExecutionPlanner:
 
     def clear(self) -> None:
         self._cache.clear()
+        self._physical_cache.clear()
 
     def __getstate__(self):
         raise TypeError("Block-sparse planner state is transient.")
+
+
+def capture_tiled_profile(
+    request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan,
+    candidates: Sequence[PhysicalSpec], measure: Callable[[Callable[[], torch.Tensor]], float], *,
+    attn_mask: torch.Tensor | None = None, is_causal: bool = False,
+    sink_logits: torch.Tensor | None = None, softcap: float = 0.0, query_chunk: int = 128,
+    cold: bool = False,
+) -> CalibrationProfile:
+    """Measure an exact selected plan; the caller owns synchronization and any GPU lease.
+
+    The callback must invoke its supplied operation at least once and return a
+    positive finite latency in milliseconds. Call this under the same grad and
+    autocast settings as the intended execution; changing them inside the
+    callback rejects the candidate instead of timing a row fallback. Output
+    parity is checked before timing; gradient parity requires separate checks.
+    """
+    if (not callable(measure) or type(query_chunk) is not int or query_chunk < 1 or type(cold) is not bool
+            or not candidates or len(candidates) > 32 or any(not isinstance(spec, PhysicalSpec)
+                or spec.query_tile is None or spec.key_tile is None or spec.query_tile > query_chunk
+                for spec in candidates) or len(set(candidates)) != len(candidates)):
+        raise ValueError("Profile capture requires 1-32 unique supported tiled candidates.")
+    logical, shape = _logical_signature(plan)
+    signature = _workload_signature(logical, request, value, attn_mask=attn_mask, is_causal=is_causal,
+                                    sink_logits=sink_logits, softcap=softcap, query_chunk=query_chunk)
+    architecture = execution_architecture(request.query.device)
+
+    class CapturePlanner(BSAExecutionPlanner):
+        def execute_tiles(self, *args, **kwargs):
+            output = super().execute_tiles(*args, **kwargs)
+            if output is None:
+                raise ValueError("Profile capture candidate did not match the measured workload.")
+            return output
+
+    def timing(planner: BSAExecutionPlanner | None) -> float:
+        calls = 0
+
+        def operation() -> torch.Tensor:
+            nonlocal calls
+            calls += 1
+            if cold and planner is not None:
+                planner.clear()
+            return block_sparse_attention(request, value, lambda _: plan, attn_mask=attn_mask,
+                                          is_causal=is_causal, sink_logits=sink_logits, softcap=softcap,
+                                          scheduler=planner, query_chunk=query_chunk)
+
+        elapsed = measure(operation)
+        if not calls or type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0:
+            raise ValueError("Profile evaluator must execute the operation and return positive finite milliseconds.")
+        return float(elapsed)
+
+    baseline_output = block_sparse_attention(request, value, lambda _: plan, attn_mask=attn_mask,
+                                             is_causal=is_causal, sink_logits=sink_logits, softcap=softcap,
+                                             query_chunk=query_chunk).detach()
+    baseline = timing(None)
+    measurements = []
+    for spec in candidates:
+        forced = CalibrationMeasurement(spec, *shape, .001, signature, 1e30)
+        planner = CapturePlanner("tessera", architecture,
+                                 profile=CalibrationProfile(architecture, "torch_tiles", (forced,)))
+        candidate = block_sparse_attention(request, value, lambda _: plan, attn_mask=attn_mask,
+                                           is_causal=is_causal, sink_logits=sink_logits, softcap=softcap,
+                                           scheduler=planner, query_chunk=query_chunk).detach()
+        tolerance = {torch.bfloat16: .03, torch.float16: .005, torch.float64: 1e-10}.get(request.query.dtype, 1e-5)
+        torch.testing.assert_close(candidate, baseline_output, rtol=tolerance, atol=tolerance)
+        latency = timing(planner)
+        measurements.append(CalibrationMeasurement(spec, *shape, latency, signature, baseline))
+    return CalibrationProfile(architecture, "torch_tiles", tuple(measurements))

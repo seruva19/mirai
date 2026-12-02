@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import torch
 import torch.nn.functional as F
@@ -113,6 +113,15 @@ class BlockSparsePicker(Protocol):
 
 class BlockSparseScheduler(Protocol):
     def __call__(self, plan: BlockSparsePlan) -> tuple[int, ...]: ...
+
+
+@runtime_checkable
+class BlockSparsePhysicalExecutor(Protocol):
+    def execute_tiles(
+        self, request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, *,
+        attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None,
+        softcap: float, query_chunk: int,
+    ) -> torch.Tensor | None: ...
 
 
 def _validate_plan(request: BlockSparseRequest, plan: BlockSparsePlan) -> None:
@@ -476,6 +485,27 @@ class HVAPicker:
         return BlockSparsePlan(tuple(rows))
 
 
+def _block_sparse_scores(
+    request: BlockSparseRequest, row: BlockSparseRow, queries: torch.Tensor,
+    keys: torch.Tensor, log_weights: torch.Tensor, *, dtype: torch.dtype,
+    attn_mask: torch.Tensor | None, is_causal: bool, softcap: float,
+) -> torch.Tensor:
+    q, k = request.query, request.key
+    kh = row.head // (q.shape[1] // k.shape[1])
+    scale = request.scale if request.scale is not None else q.shape[-1] ** -0.5
+    scores = q[queries, row.head].to(dtype) @ k[keys, kh].to(dtype).T * scale
+    if softcap:
+        scores = softcap * torch.tanh(scores / softcap)
+    scores = scores + log_weights.to(dtype)[None, :]
+    if attn_mask is not None:
+        mask = attn_mask if attn_mask.ndim == 2 else attn_mask[0 if attn_mask.shape[0] == 1 else row.head]
+        selected = mask[queries[:, None], keys[None, :]]
+        scores = scores.masked_fill(~selected, float("-inf")) if selected.dtype == torch.bool else scores + selected
+    if is_causal:
+        scores = scores.masked_fill(keys[None, :] > queries[:, None], float("-inf"))
+    return scores
+
+
 def block_sparse_attention(
     request: BlockSparseRequest, value: torch.Tensor, picker: BlockSparsePicker, *,
     attn_mask: torch.Tensor | None = None, is_causal: bool = False,
@@ -505,26 +535,22 @@ def block_sparse_attention(
         raise ValueError("Attention mask must be bool or additive [tokens, tokens] or [heads, tokens, tokens].")
     plan = picker(request)
     _validate_plan(request, plan)
+    if isinstance(scheduler, BlockSparsePhysicalExecutor):
+        tiled = scheduler.execute_tiles(request, value, plan, attn_mask=attn_mask, is_causal=is_causal,
+                                        sink_logits=sink_logits, softcap=softcap, query_chunk=query_chunk)
+        if tiled is not None:
+            return tiled
     order = tuple(range(len(plan.rows))) if scheduler is None else scheduler(plan)
     if tuple(sorted(order)) != tuple(range(len(plan.rows))):
         raise ValueError("Block-sparse scheduler must return a permutation of all row indices.")
     dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
     result = torch.empty_like(q)
-    scale = request.scale if request.scale is not None else q.shape[-1] ** -0.5
     for row_index in order:
         row = plan.rows[row_index]
         kh = row.head // (q.shape[1] // k.shape[1])
         for queries in row.queries.split(query_chunk):
-            scores = q[queries, row.head].to(dtype) @ k[row.keys, kh].to(dtype).T * scale
-            if softcap:
-                scores = softcap * torch.tanh(scores / softcap)
-            scores = scores + row.log_weights.to(dtype)[None, :]
-            if attn_mask is not None:
-                mask = attn_mask if attn_mask.ndim == 2 else attn_mask[0 if attn_mask.shape[0] == 1 else row.head]
-                selected = mask[queries[:, None], row.keys[None, :]]
-                scores = scores.masked_fill(~selected, float("-inf")) if selected.dtype == torch.bool else scores + selected
-            if is_causal:
-                scores = scores.masked_fill(row.keys[None, :] > queries[:, None], float("-inf"))
+            scores = _block_sparse_scores(request, row, queries, row.keys, row.log_weights, dtype=dtype,
+                                          attn_mask=attn_mask, is_causal=is_causal, softcap=softcap)
             key_count = scores.shape[1]
             if sink_logits is not None and sink_logits.numel():
                 sinks = sink_logits[:, row.head].to(dtype).expand(scores.shape[0], -1)
@@ -532,5 +558,5 @@ def block_sparse_attention(
             fully_masked = torch.isneginf(scores).all(dim=-1, keepdim=True)
             safe_scores = torch.where(fully_masked, torch.zeros_like(scores), scores)
             probabilities = torch.softmax(safe_scores, dim=-1).masked_fill(fully_masked, 0)[:, :key_count]
-            result[queries, row.head] = (probabilities @ value[row.keys, kh].to(dtype)).to(q.dtype)
+            result[queries, row.head] = (probabilities @ value[row.keys, kh].to(probabilities.dtype)).to(q.dtype)
     return result

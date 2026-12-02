@@ -7990,11 +7990,13 @@
         "config",
         "default_path",
         "native_execution",
-        "documentation"
+        "documentation",
+        "reference_parity"
       ],
       "symbols": [
         "BSAExecutionPlanner",
-        "PhysicalPlan"
+        "PhysicalPlan",
+        "capture_tiled_profile"
       ],
       "config_keys": [
         "inference.bsa_execution_planner",
@@ -8009,8 +8011,8 @@
       ],
       "default_off": true,
       "stateful": false,
-      "optimized": false,
-      "reference_path": "mirai/core/models/bsa_execution_planner.py",
+      "optimized": true,
+      "reference_path": "mirai/core/models/block_sparse_video_attention.py",
       "readme_claim": "Block-sparse execution planning reference",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2609.34814; https://arxiv.org/abs/2609.25869",

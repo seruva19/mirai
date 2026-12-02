@@ -1416,30 +1416,39 @@ executor; it does not provide WaveAlign's GPU kernel or promise cache benefits.
 It also keeps the original order when the plan exceeds 8192 rows or 1,048,576
 query or key indices; groups above 512 rows are left in their original order.
 
-`tessera` separates logical connectivity from physical tile and task metadata.
-The current executor supports only whole logical rows and one tile per task;
-unsupported subdivisions and grouped tasks are rejected. An optional calibrated
-profile can choose original or WaveAlign row order for a matching workload.
-Without paired measurements for both orders, it uses original order. This is a
-bounded planning reference, not the Tessera CUDA kernel catalog. Each clip's cache
-holds at most 64 architecture-bound plans and is cleared after the clip.
+`tessera` can execute a matching physical plan with PyTorch query/key tiles and
+grouped tasks. Each query chunk uses an online softmax across all its key tiles,
+including sampling corrections, masks and sink logits. A version 2 tiled profile
+is required to select this path; the fastest matching tile configuration must be
+strictly faster than its measured eager-row baseline. Otherwise execution falls
+back to the original row order. Version 1 eager-row profiles retain their row
+ordering selection behavior. The physical mapping is limited to 65,536 tiles;
+larger plans fall back to rows. The clip-scoped row and physical caches each hold
+at most 64 architecture-bound plans and are cleared after the clip. This is a
+bounded PyTorch implementation and makes no performance guarantee.
 
 For subsequent parity and synthetic latency/L2 inspection in the configured
 remote GPU environment after acquiring its exclusive lease:
 
 ```bash
-MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k cuda_scheduler_parity_with_lease -q
-python scripts/agent/probe_bsa_execution_planner.py --planner off --warmup 3 --iterations 10
-python scripts/agent/probe_bsa_execution_planner.py --planner wavealign --warmup 3 --iterations 10 --cold
-ncu --metrics gpu__time_duration.sum,lts__t_sector_hit_rate.pct python scripts/agent/probe_bsa_execution_planner.py --planner off --warmup 3 --iterations 10
-ncu --metrics gpu__time_duration.sum,lts__t_sector_hit_rate.pct python scripts/agent/probe_bsa_execution_planner.py --planner wavealign --warmup 3 --iterations 10 --cold
+MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k 'cuda_scheduler_parity_with_lease or cuda_tiled_attention_gradients_with_lease' -q
+python scripts/agent/probe_bsa_execution_planner.py --planner off --selector ab_sparse --warmup 3 --iterations 10
+python scripts/agent/probe_bsa_execution_planner.py --planner wavealign --selector ab_sparse --warmup 3 --iterations 10 --cold
+python scripts/agent/probe_bsa_execution_planner.py --planner tessera --selector ab_sparse --capture-profile bsa-profile.json --tile 16,32,1,original --tile 16,32,2,wavealign --warmup 3 --iterations 10
+python scripts/agent/probe_bsa_execution_planner.py --planner tessera --selector ab_sparse --profile bsa-profile.json --warmup 3 --iterations 10
+ncu --metrics gpu__time_duration.sum,lts__t_sector_hit_rate.pct python scripts/agent/probe_bsa_execution_planner.py --planner tessera --selector ab_sparse --profile bsa-profile.json --warmup 3 --iterations 10
 ```
 
 The probe reports total synchronized latency and peak device and host memory.
-`--cold` includes replanning each call; omit it to measure cache reuse. Nsight
-Compute reports individual eager kernels; metric availability and access depend
-on the GPU and profiler configuration. Compare identical cache conditions and
-workloads, and evaluate complete generation before drawing performance conclusions.
+Measurements report the selected executor and tile specification. Capture compares each
+candidate's output with the eager baseline before timing and writes a new file;
+it does not overwrite an existing profile. `--selector` also supports `spade`
+and `psa`. The fixed synthetic FP32 request is a smoke workload; its profile is
+not a calibration of a native model request. `--cold` includes replanning each
+call; omit it to measure cache reuse. Nsight Compute reports individual PyTorch
+kernels; metric availability and access depend on the GPU and profiler
+configuration. Compare identical cache conditions and workloads, and evaluate
+complete generation before drawing performance conclusions.
 
 ### `bsa_execution_profile_path`
 
@@ -1447,15 +1456,10 @@ workloads, and evaluate complete generation before drawing performance conclusio
 - **Default:** `""`
 
 Optional JSON calibration input for `bsa_execution_planner="tessera"`, limited
-to 64 KiB and 100 observations. The file identifies version `1`, the exact
-`architecture` string printed by the probe, `executor="eager_rows"`, and a
-`measurements` array. Each measurement contains `rows`, `queries`, `keys`,
-positive finite `latency_ms`, and a `spec` with `query_tile`, `key_tile`,
-`tiles_per_task`, and `row_order`. For the current executor those values are
-`null`, `null`, `1`, and either `"original"` or `"wavealign"`. Use paired
-median timings measured under the same conditions for both orders. Matching is
-by the aggregate row, query and key counts; masks with the same counts can still
-have different locality. Architecture mismatches fail explicitly.
+to 64 KiB and 100 observations. Architecture must exactly match the runtime
+device. A version `1` file uses `executor="eager_rows"` and paired original and
+WaveAlign row measurements; matching uses aggregate row, query and key counts.
+Those measurements use `query_tile=null`, `key_tile=null` and `tiles_per_task=1`.
 
 ```json
 {"version": 1, "architecture": "cpu", "executor": "eager_rows", "measurements": [
@@ -1467,8 +1471,58 @@ have different locality. Architecture mismatches fail explicitly.
 ```
 
 The example shows the schema only; its numbers are not calibration evidence.
-The caller supplies the profile; no calibration capture CLI is provided. The path
-must be empty for other planner modes.
+
+A version `2` file uses `executor="torch_tiles"`. Each measurement includes
+positive finite `latency_ms` and `baseline_ms`, a `spec` with positive integer
+`query_tile`, `key_tile` and `tiles_per_task`, `row_order` (`"original"` or
+`"wavealign"`), aggregate counts, and a 64-character workload `signature`.
+The signature binds the ordered sample/head/query/key connectivity, tensor
+shapes, strides, dtypes and gradient flags, attention options, mask/sink tensor
+metadata, grad/inference/autocast, thread and matmul settings, and PyTorch/CUDA
+runtime versions.
+It does not hash Q/K/V, mask, sink or log-weight values.
+Every candidate for a workload shares the same eager baseline, measured under
+the same conditions. A different selected plan or execution signature falls back
+to eager rows. A profile containing only slower candidates also falls back.
+
+For native workloads, `capture_tiled_profile` accepts an already selected
+`BlockSparseRequest`, value tensor and `BlockSparsePlan`, plus a timing callback.
+The caller supplies the exact mask, causal, sink, softcap and query-chunk options,
+acquires the exclusive GPU lease, and synchronizes its measurements. It must call
+capture under the same grad/autocast settings used by the target inference call.
+Capture checks output parity before timing (including dtype-specific tolerances);
+gradient parity requires separate verification. For example, with `request`,
+`value` and `plan` from the target selector and an exclusive lease already held:
+
+```python
+import statistics
+import time
+import torch
+from mirai.core.models.bsa_execution_planner import PhysicalSpec, capture_tiled_profile
+
+def median_cuda_ms(operation):
+    for _ in range(3):
+        operation()
+    torch.cuda.synchronize()
+    samples = []
+    for _ in range(10):
+        start = time.perf_counter()
+        operation()
+        torch.cuda.synchronize()
+        samples.append((time.perf_counter() - start) * 1000)
+    return statistics.median(samples)
+
+with torch.inference_mode():
+    profile = capture_tiled_profile(
+        request, value, plan,
+        (PhysicalSpec(16, 32, 1, "original"), PhysicalSpec(16, 32, 2, "wavealign")),
+        median_cuda_ms,
+    )
+profile.save("native-plan.json")
+```
+
+`save` creates a new file and refuses to overwrite an existing one. The profile
+path must be empty for other planner modes.
 
 ### `sparse_attention_layout`
 
