@@ -1198,8 +1198,8 @@ output geometry and CFG scale. A mismatch fails before denoising. Hashing the
 loaded model reads its persistent tensor values in bounded host-memory chunks.
 
 The supported path is eager, resident, text-to-video inference with dense
-attention, one denoiser, sequential unscheduled CFG, and the built-in Euler or
-UniPC sampler. Separate refiners, compiled execution, block swapping, expert
+attention or a matching jointly calibrated ALLOT plan, one denoiser, sequential
+unscheduled CFG, and the built-in Euler or UniPC sampler. Separate refiners, compiled execution, block swapping, expert
 feature and diffusion caches, sparse-cache coupling, token chunking, and
 alternate route-selection or expert-deletion policies are incompatible. The
 provider checks these constraints and restores the native selector after each
@@ -1502,7 +1502,7 @@ Visual token count per window for the `1d` layout.
 
 Load an experimental [ALLOT](https://arxiv.org/abs/2610.29441) attention
 allocation for LingBot's eager, resident, single-denoiser text-to-video path.
-It requires sequential unscheduled CFG, caches, ESEA, chunking, and refiner
+It requires sequential unscheduled CFG, caches, chunking, and refiner
 disabled, and either 1-D BASA or a 3-D `ab_sparse`, `hva`, or `spade` reference
 with `sparse_attention_selector="none"` and `bsa_execution_planner="off"`.
 The plan contains one candidate density per step and attention layer and binds
@@ -1513,8 +1513,11 @@ and unrepresentable BASA candidates fail. For BASA the candidate is the maximum
 visual-window size divided by the visual token count; partial windows and
 always-visible valid text mean it is not realized attention occupancy.
 Text queries, valid text keys, shifted windows, and sample boundaries retain
-the BASA semantics above. Existing ESEA schedules are calibrated with dense
-attention and cannot be combined with this independently calibrated plan.
+the BASA semantics above. A plan calibrated with `esea_schedule_path` records a
+fingerprint of the entire ESEA schedule and its effective expert widths,
+layer order, threshold and selector. Inference requires that exact schedule and
+policy; a standalone plan requires ESEA off. ESEA is calibrated with dense
+attention; ALLOT then calibrates attention against that fixed schedule.
 For block-sparse references, each candidate is passed unchanged to the built-in
 selector for that layer and step in every CFG branch. AB and SPADE round up the
 fraction of key blocks to retain; HVA rounds up the fraction of key clusters
@@ -1536,6 +1539,9 @@ per complete denoise. The optimizer fails rather than exceeding its exact
 frontier and expansion limits. Calibration requires a free exclusive GPU lease.
 
 Use a config with the requirements above and `keep_vae_resident=false`. The
+optional `esea_schedule_path` selects a fixed schedule for the all-full-density
+reference, every cell probe, and every measured trajectory. Keep `allot_plan_path`
+empty during calibration. The output cannot overwrite the ESEA schedule. The
 manifest is a nonempty JSON array; for example:
 
 ```json
@@ -1558,7 +1564,7 @@ and include `1.0`. Each evaluation starts a new clip-scoped selector run using
 the request's seed. The reference-video storage limit is controlled
 by `--max-reference-mib`; the decoded references stay in host memory only.
 Set `allot_plan_path="allot.json"` in the candidate config to use the result.
-Evaluate against the full-window BASA or full-density block-sparse baseline on separate held-out prompts,
+Evaluate against the full-window BASA or full-density block-sparse baseline with the same ESEA schedule, if used, on separate held-out prompts,
 with fixed seeds and the same sampler and shape. Record output-video quality,
 `scripts/infer.py --timings-out` latency and peak VRAM, host peak RAM, plan size,
 and workload fingerprints before considering a quality or performance claim.
@@ -1570,6 +1576,8 @@ lease free; it exercises native timing, decoding and calibration on a tiny model
 ```bash
 python -m pytest mirai/core/inference/contracts/allot_sparsity_plan.py -q
 MIRAI_RUN_ALLOT_GPU=1 python -m pytest mirai/core/inference/contracts/allot_sparsity_plan.py -q -k 'native_denoising_steps and cuda'
+python -m pytest mirai/core/inference/contracts/allot_esea.py -q -k 'not cuda'
+MIRAI_RUN_ALLOT_GPU=1 python -m pytest mirai/core/inference/contracts/allot_esea.py -q -k cuda
 ```
 
 ### `sparse_cache_coupling`

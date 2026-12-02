@@ -303,7 +303,7 @@ def run_native_denoise_loop(
 
     if allot_plan is not None or allot_probe is not None:
         if (allot_plan is not None and allot_probe is not None or allot_consumer is None
-                or esea_schedule is not None or esea_calibration is not None
+                or esea_calibration is not None
                 or expert_run is not None or request.task != TEXT_TO_VIDEO
                 or cfg_mode_key != "sequential" or forward_fn is not None
                 or diffusion_cache is not None or sparse_cache_coupling is not None
@@ -318,6 +318,7 @@ def run_native_denoise_loop(
     if esea_schedule is not None or esea_calibration is not None:
         if (esea_schedule is not None and esea_calibration is not None
                 or request.task != TEXT_TO_VIDEO or cfg_mode_key != "sequential"
+                or forward_fn is not None
                 or diffusion_cache is not None or sparse_cache_coupling is not None
                 or (cfg_schedule is not None and cfg_schedule.enabled)
                 or getattr(pipeline, "_expert_feature_cache", None) is not None
@@ -520,6 +521,10 @@ def run_native_denoise_loop(
             if esea_provider is None or not esea_provider.esea_schedule:
                 raise ValueError("ESEA requires a supporting model provider.")
             esea_binding = esea_provider.bind_esea_schedule(pipeline, esea_schedule, **sampling)
+    if allot_plan is not None or allot_probe is not None:
+        actual_policy = esea_binding.allot_policy() if esea_schedule is not None else None
+        if lineage.esea_policy != actual_policy:
+            raise ValueError("ALLOT ESEA schedule or effective policy lineage mismatch.")
     if request.task == VIDEO_TO_VIDEO:
         source = torch.as_tensor(prepared.source_latent)
         if source.ndim == 5 and int(source.shape[0]) == 1:

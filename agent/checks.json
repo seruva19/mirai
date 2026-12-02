@@ -502,7 +502,7 @@
         "python -m pytest mirai/core/inference/contracts/conditioning.py tests/test_inference_session.py tests/test_lingbot_native_inference.py tests/test_cfg_batching.py tests/test_preview_solvers.py tests/test_sampler_parity.py tests/test_expert_feature_cache.py -q",
         "python -m pytest mirai/core/inference/contracts/rhymeflow_scheduler.py mirai/core/models/lingbot_video/contracts/rhymeflow.py -q",
         "python -m pytest tests/test_joint_media_inference.py tests/test_joint_media_preview.py -q",
-        "python -m pytest mirai/core/inference/contracts/basa_attention.py mirai/core/inference/contracts/allot_sparsity_plan.py -q",
+        "python -m pytest mirai/core/inference/contracts/basa_attention.py mirai/core/inference/contracts/allot_sparsity_plan.py mirai/core/inference/contracts/allot_esea.py -q",
         "python -m pytest mirai/core/inference/contracts/block_sparse_video_attention.py -q",
         "python -m pytest mirai/core/inference/contracts/bsa_selectors.py -q",
         "python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -q",
@@ -518,7 +518,7 @@
         "block-sparse reference preserves sample boundaries, global keys, masks, and clip lineage",
         "selector plans preserve conditioning, clip isolation, calibration lineage, and dense parity",
         "block-sparse scheduling preserves logical connectivity and only selects executor-supported physical plans",
-        "ALLOT plans preserve lineage and apply only representable per-step densities within measured budgets",
+        "ALLOT plans preserve lineage and apply only representable per-step densities within measured budgets, including the exact ESEA policy when composed",
         "retained-mass masks preserve legal sample keys and RECAP refreshes corrected per-clip predictions",
         "a disabled expert-feature cache holds no state and changes no output",
         "an armed expert-feature cache that never reuses is bit-identical to uncached execution"

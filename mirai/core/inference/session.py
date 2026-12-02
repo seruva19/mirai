@@ -893,7 +893,7 @@ class InferenceSession:
             not self.use_native or decode_latent_path or task_key != TEXT_TO_VIDEO or refine is not None
             or cfg_mode_key != "sequential" or cfg_schedule.enabled or diffusion_cache is not None
             or coupling_mode != "off" or temporal_requested or self._expert_feature_cache is not None
-            or self._forward_fn is not None or esea_path
+            or self._forward_fn is not None or (esea_path and not allot_path)
             or self._residency_strategy not in {"", "disabled"}
             or getattr(self.pipeline, "high_noise_model", None) is not None
             or getattr(self.pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
@@ -903,7 +903,7 @@ class InferenceSession:
         if allot_path:
             consumer = provider.attention_density_consumer(self.pipeline)
             if (not self.use_native or consumer is None or decode_latent_path or refine is not None
-                    or temporal_requested or esea_path or task_key != TEXT_TO_VIDEO
+                    or temporal_requested or task_key != TEXT_TO_VIDEO
                     or cfg_mode_key != "sequential" or cfg_schedule.enabled or diffusion_cache is not None
                     or coupling_mode != "off" or self._expert_feature_cache is not None
                     or self._forward_fn is not None
@@ -915,7 +915,7 @@ class InferenceSession:
                             and str(getattr(self.cfg.inference, "bsa_execution_planner", "off")) == "off")
                     or int(getattr(self.cfg.inference, "moe_token_chunk_size", 0)) != 0
                     or self._residency_strategy not in {"", "disabled"}):
-                raise ValueError("ALLOT requires eager resident native text-to-video inference, 1-D BASA or a supported block-sparse strategy, sequential CFG and caches, ESEA and refiner off.")
+                raise ValueError("ALLOT requires eager resident native text-to-video inference, 1-D BASA or a supported block-sparse strategy, sequential CFG and caches and refiner off.")
             from mirai.core.inference.allot_sparsity_plan import AllotPlan
 
             schedule_kwargs["allot_plan"] = AllotPlan.load(allot_path)
@@ -927,10 +927,11 @@ class InferenceSession:
                     or refine is not None or cfg_mode_key != "sequential" or cfg_schedule.enabled
                     or diffusion_cache is not None or coupling_mode != "off"
                     or self._expert_feature_cache is not None or self._forward_fn is not None
-                    or str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense"
+                    or (str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense"
+                        and not allot_path)
                     or int(getattr(self.cfg.inference, "moe_token_chunk_size", 0)) != 0
                     or self._residency_strategy not in {"", "disabled"}):
-                raise ValueError("ESEA requires eager, resident native inference, dense attention, sequential CFG, and caches, chunking and refiner off.")
+                raise ValueError("ESEA requires eager, resident native inference, dense attention or a matching ALLOT plan, sequential CFG, and caches, chunking and refiner off.")
             from mirai.core.moe.routing.esea_schedule import ESEASchedule
 
             schedule_kwargs["esea_schedule"] = ESEASchedule.load(esea_path)

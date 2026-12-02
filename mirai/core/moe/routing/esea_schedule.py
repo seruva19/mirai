@@ -134,6 +134,10 @@ class ESEASchedule:
     alpha: float
     budget: int
 
+    def content_sha256(self) -> str:
+        """Fingerprint the complete validated schedule payload."""
+        return _sha(asdict(self.validate()))
+
     def validate(self) -> "ESEASchedule":
         self.lineage.validate()
         layers = self.lineage.topology
@@ -189,6 +193,8 @@ class ESEASchedule:
             raise ValueError("ESEA artifact version or fingerprint mismatch.")
         try:
             data = raw["schedule"]
+            if not isinstance(data, dict) or set(data) != set(cls.__dataclass_fields__):
+                raise ValueError("Malformed ESEA schedule fields.")
             line = dict(data["lineage"])
             line["topology"] = tuple(ESEALayerTopology(**item) for item in line["topology"])
             line["timesteps"] = tuple(line["timesteps"])
@@ -315,6 +321,21 @@ class ESEABinding:
             width=topology.top_k, similarity=torch.tensor(matrix, dtype=torch.float32),
             threshold=schedule.threshold,
         ) for topology, matrix in zip(schedule.lineage.topology, schedule.similarities))
+
+    def allot_policy(self) -> Any:
+        """Describe the policy used by this binding for attention calibration."""
+        from mirai.core.inference.allot_sparsity_plan import AllotESEAPolicy
+
+        if topology_from_targets(self.targets) != self.schedule.lineage.topology:
+            raise ValueError("ESEA artifact router topology does not match the loaded provider.")
+        widths = tuple(tuple(self.policy.resolve_scheduled_top_k(i, step, self.schedule.widths)
+                             for i in range(len(self.targets)))
+                       for step in range(len(self.schedule.widths)))
+        return AllotESEAPolicy(
+            schedule_sha256=self.schedule.content_sha256(),
+            layers=tuple(target.name for target in self.targets),
+            widths=widths, threshold=self.schedule.threshold,
+        ).validate(len(self.schedule.widths))
 
     def __enter__(self) -> "ESEABinding":
         if topology_from_targets(self.targets) != self.schedule.lineage.topology:

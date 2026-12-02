@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from contextlib import nullcontext
 import hashlib
 import json
@@ -82,7 +82,7 @@ def calibrate_native_allot(
     if (not session.use_native or getattr(session, "_forward_fn", None) is not None
             or getattr(session, "_residency_strategy", "disabled") not in {"", "disabled"}
             or getattr(session, "_resident_vae", False)
-            or getattr(inference, "allot_plan_path", "") or getattr(inference, "esea_schedule_path", "")
+            or getattr(inference, "allot_plan_path", "")
             or not (getattr(inference, "sparse_attention_mode", "dense") == "basa"
                     and getattr(inference, "sparse_attention_layout", "3d") == "1d"
                     or getattr(inference, "sparse_attention_mode", "dense") in {"ab_sparse", "hva", "spade"}
@@ -111,6 +111,9 @@ def calibrate_native_allot(
     if parameter is None or parameter.device.type != "cuda":
         raise ValueError("Native ALLOT latency calibration requires a CUDA denoiser.")
     output = Path(output_path).resolve()
+    esea_path = str(getattr(inference, "esea_schedule_path", "") or "").strip()
+    if esea_path and output == Path(esea_path).resolve():
+        raise ValueError("ALLOT output cannot replace its ESEA schedule.")
     for source in (getattr(cfg.model, "path", ""), getattr(cfg.memory, "frozen_weight_packed_state_path", "")):
         if source:
             source_path = Path(source).resolve()
@@ -135,6 +138,18 @@ def calibrate_native_allot(
     line = consumer.calibration_lineage(split_sha256=hashlib.sha256(split.encode()).hexdigest(),
                                        sampler=first.scheduler, timesteps=timesteps, geometry=geometry,
                                        cfg_scale=float(first.cfg_scale))
+    esea_schedule = None
+    if esea_path:
+        from mirai.core.moe.routing.esea_schedule import ESEASchedule
+
+        if not provider.esea_schedule:
+            raise ValueError("This provider has no ESEA schedule support.")
+        esea_schedule = ESEASchedule.load(esea_path)
+        binding = provider.bind_esea_schedule(
+            pipeline, esea_schedule, sampler=first.scheduler, timesteps=timesteps,
+            geometry=geometry, cfg_mode="sequential", cfg_scale=float(first.cfg_scale),
+        )
+        line = replace(line, esea_policy=binding.allot_policy()).validate()
     densities = consumer.candidates(line, window_sizes=window_sizes, densities=candidate_densities)
     cells = len(line.timesteps) * len(line.layers)
     required = 1 + cells * (len(densities) - 1) + 1 + correction_rounds
@@ -154,6 +169,7 @@ def calibrate_native_allot(
                 scheduler=request.scheduler, solver_name=request.scheduler, frame_count=request.frames,
                 height=request.height, width=request.width, cfg_mode="sequential", allot_probe=(line, matrix),
                 allot_consumer=consumer, allot_measurement=timer, block_sparse_run=block_run,
+                esea_schedule=esea_schedule, esea_provider=provider if esea_schedule is not None else None,
             )[0]
 
     for _ in range(warmup_runs):

@@ -17,6 +17,7 @@ from typing import Callable, ContextManager, Protocol, Sequence
 
 FORMAT = "mirai.inference.allot_sparsity_plan"
 VERSION = 1
+JOINT_VERSION = 2
 
 
 def _number(value: object, *, positive: bool = False) -> bool:
@@ -39,6 +40,29 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 @dataclass(frozen=True)
+class AllotESEAPolicy:
+    """Exact expert schedule and effective runtime routing policy."""
+
+    schedule_sha256: str
+    layers: tuple[str, ...]
+    widths: tuple[tuple[int, ...], ...]
+    threshold: float
+    selector: str = "esea.co_routed_similarity.v1"
+
+    def validate(self, steps: int) -> "AllotESEAPolicy":
+        if (not isinstance(self.schedule_sha256, str) or len(self.schedule_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in self.schedule_sha256)
+                or not self.layers or any(not isinstance(name, str) or not name for name in self.layers)
+                or len(set(self.layers)) != len(self.layers)
+                or len(self.widths) != steps or any(len(row) != len(self.layers) for row in self.widths)
+                or any(type(width) is not int or width < 1 for row in self.widths for width in row)
+                or not _number(self.threshold) or self.threshold > 1
+                or self.selector != "esea.co_routed_similarity.v1"):
+            raise ValueError("Invalid ALLOT ESEA schedule or effective policy lineage.")
+        return self
+
+
+@dataclass(frozen=True)
 class AllotLineage:
     model_sha256: str
     calibration_split_sha256: str
@@ -53,6 +77,7 @@ class AllotLineage:
     dtype: str
     device_profile: str
     cfg_scale: float
+    esea_policy: AllotESEAPolicy | None = None
 
     def validate(self) -> "AllotLineage":
         for value in (self.model_sha256, self.calibration_split_sha256):
@@ -69,6 +94,10 @@ class AllotLineage:
                 or not self.layers or any(not isinstance(v, str) or not v for v in self.layers)
                 or len(set(self.layers)) != len(self.layers) or not _number(self.cfg_scale, positive=True)):
             raise ValueError("Invalid ALLOT sampling, model, layer or measurement lineage.")
+        if self.esea_policy is not None:
+            if not isinstance(self.esea_policy, AllotESEAPolicy):
+                raise ValueError("Invalid ALLOT ESEA policy lineage.")
+            self.esea_policy.validate(len(self.timesteps))
         return self
 
 
@@ -107,7 +136,10 @@ class AllotPlan:
 
     def save(self, path: str | Path, *, overwrite: bool = False) -> None:
         data = asdict(self.validate())
-        envelope = {"format": FORMAT, "version": VERSION, "plan": data, "sha256": _digest(data)}
+        version = JOINT_VERSION if self.lineage.esea_policy is not None else VERSION
+        if version == VERSION:
+            del data["lineage"]["esea_policy"]
+        envelope = {"format": FORMAT, "version": version, "plan": data, "sha256": _digest(data)}
         with Path(path).open("w" if overwrite else "x", encoding="utf-8", newline="\n") as handle:
             json.dump(envelope, handle, sort_keys=True, indent=2, allow_nan=False)
             handle.write("\n")
@@ -122,14 +154,28 @@ class AllotPlan:
                              parse_constant=reject_constant)
             if (not isinstance(raw, dict) or set(raw) != {"format", "version", "plan", "sha256"}
                     or raw["format"] != FORMAT or type(raw["version"]) is not int
-                    or raw["version"] != VERSION or _digest(raw["plan"]) != raw["sha256"]):
+                    or raw["version"] not in {VERSION, JOINT_VERSION}
+                    or _digest(raw["plan"]) != raw["sha256"]):
                 raise ValueError("ALLOT artifact envelope, version or fingerprint mismatch.")
             if not isinstance(raw["plan"], dict) or set(raw["plan"]) != set(cls.__dataclass_fields__):
                 raise ValueError("Malformed ALLOT plan fields.")
             data = dict(raw["plan"])
-            if not isinstance(data["lineage"], dict) or set(data["lineage"]) != set(AllotLineage.__dataclass_fields__):
+            expected_lineage = set(AllotLineage.__dataclass_fields__)
+            if raw["version"] == VERSION:
+                expected_lineage.remove("esea_policy")
+            if not isinstance(data["lineage"], dict) or set(data["lineage"]) != expected_lineage:
                 raise ValueError("Malformed ALLOT lineage fields.")
             line = dict(data.pop("lineage"))
+            if raw["version"] == JOINT_VERSION:
+                policy = line["esea_policy"]
+                if (not isinstance(policy, dict) or set(policy) != set(AllotESEAPolicy.__dataclass_fields__)
+                        or not isinstance(policy["layers"], list) or not isinstance(policy["widths"], list)
+                        or any(not isinstance(row, list) for row in policy["widths"])):
+                    raise ValueError("Malformed ALLOT ESEA policy lineage.")
+                policy = dict(policy)
+                policy["layers"] = tuple(policy["layers"])
+                policy["widths"] = tuple(tuple(row) for row in policy["widths"])
+                line["esea_policy"] = AllotESEAPolicy(**policy)
             for key in ("timesteps", "geometry", "visual_grid", "layers"):
                 if not isinstance(line[key], list):
                     raise ValueError("Malformed ALLOT lineage array.")

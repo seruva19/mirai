@@ -36,7 +36,7 @@ def test_artifact_round_trip_and_strict_lineage(tmp_path):
     with pytest.raises(FileExistsError):
         plan().save(path)
     text = path.read_text(encoding="utf-8")
-    path.write_text(text.replace('"version": 1', '"version": 2'), encoding="utf-8")
+    path.write_text(text.replace('"version": 1', '"version": 3'), encoding="utf-8")
     with pytest.raises(ValueError, match="version"):
         AllotPlan.load(path)
     path.write_text('{"format":"a","format":"b"}', encoding="utf-8")
@@ -55,11 +55,11 @@ def test_configuration_disabled_and_unsupported_combinations():
     assert TrainingConfig.from_dict({}).inference.allot_plan_path == ""
     with pytest.raises(ConfigError, match="1-D BASA"):
         TrainingConfig.from_dict({"inference": {"allot_plan_path": "plan.json"}})
-    with pytest.raises(ConfigError, match="ESEA"):
-        TrainingConfig.from_dict({"inference": {
-            "allot_plan_path": "plan.json", "esea_schedule_path": "other.json",
-            "sparse_attention_mode": "basa", "sparse_attention_layout": "1d",
-        }})
+    cfg = TrainingConfig.from_dict({"inference": {
+        "allot_plan_path": "plan.json", "esea_schedule_path": "other.json",
+        "sparse_attention_mode": "basa", "sparse_attention_layout": "1d",
+    }})
+    assert cfg.inference.esea_schedule_path == "other.json"
     for mode in ("ab_sparse", "hva", "spade"):
         cfg = TrainingConfig.from_dict({"inference": {
             "allot_plan_path": "plan.json", "sparse_attention_mode": mode,

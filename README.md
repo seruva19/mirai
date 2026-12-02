@@ -137,7 +137,8 @@ configuration and compatibility rules are documented in
   [(WaveAlign)](https://arxiv.org/abs/2609.34814),
   [(Tessera)](https://arxiv.org/abs/2609.25869)
 - **Output-guided attention allocation** — Experimental, default-off measured
-  per-layer and per-step BASA window or block-sparse selector plans for sequential LingBot inference.
+  per-layer and per-step BASA window or block-sparse selector plans for sequential
+  LingBot inference, optionally calibrated against an exact ESEA schedule.
   [(ALLOT paper)](https://arxiv.org/abs/2610.29441)
 - **LoSA and RECAP attention caching** — Experimental, default-off retained-mass
   attention and prediction refinement for sequential LingBot inference.

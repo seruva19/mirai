@@ -348,7 +348,8 @@
         "inference.allot_plan_path": ""
       },
       "contract_paths": [
-        "mirai/core/inference/contracts/allot_sparsity_plan.py"
+        "mirai/core/inference/contracts/allot_sparsity_plan.py",
+        "mirai/core/inference/contracts/allot_esea.py"
       ],
       "default_off": true,
       "stateful": true,
