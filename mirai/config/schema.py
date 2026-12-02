@@ -378,6 +378,7 @@ class StrategyConfig:
 @dataclass
 class InferenceConfig:
     task: str = "text_to_video"
+    flashinfer_dit_ops: bool = False
     cecar_predictor_path: str = ""
     learned_expert_prefetch: bool = False
     learned_expert_prefetch_predictor_path: str = ""
@@ -874,6 +875,7 @@ class TrainingConfig:
             inference_table,
             {
                 "task",
+                "flashinfer_dit_ops",
                 "cecar_predictor_path",
                 "learned_expert_prefetch",
                 "learned_expert_prefetch_predictor_path",
@@ -929,6 +931,8 @@ class TrainingConfig:
                 "refiner_block_swap_mode",
             },
         )
+        if not isinstance(inference_table.get("flashinfer_dit_ops", False), bool):
+            raise ConfigError("inference.flashinfer_dit_ops must be a boolean.")
         inference_blocks_to_swap = int(inference_table.get("blocks_to_swap", 0))
         inference_refiner_blocks_to_swap = int(
             inference_table.get("refiner_blocks_to_swap", 0)
@@ -4288,6 +4292,7 @@ class TrainingConfig:
             strategy=strategy,
             inference=InferenceConfig(
                 task=inference_task,
+                flashinfer_dit_ops=bool(inference_table.get("flashinfer_dit_ops", False)),
                 cecar_predictor_path=cecar_predictor_path,
                 rhymeflow_keyframe_density=float(rhymeflow_density),
                 esea_schedule_path=esea_schedule_path,

@@ -2456,14 +2456,17 @@
       "symbols": [
         "ResidualAdaLN",
         "QKRopeLayout",
+        "headwise_qk_rope_flashinfer",
         "H3MLPInputs",
         "packed_attention_flashinfer"
       ],
       "config_keys": [
-        "model.attention_backend"
+        "model.attention_backend",
+        "inference.flashinfer_dit_ops"
       ],
       "disabled_config": {
-        "model.attention_backend": "auto"
+        "model.attention_backend": "auto",
+        "inference.flashinfer_dit_ops": false
       },
       "contract_paths": [
         "mirai/core/models/contracts/flashinfer_dit_ops.py"
@@ -2473,7 +2476,7 @@
       "optimized": true,
       "reference_path": "mirai/core/models/flashinfer_dit_ops.py",
       "readme_claim": "FlashInfer NVFP4 attention",
-      "readme_claims": [],
+      "readme_claims": ["FlashInfer QK RMSNorm/RoPE"],
       "provenance": "https://docs.flashinfer.ai/api/diffusion_ops.html",
       "promotion_evidence": ""
     },

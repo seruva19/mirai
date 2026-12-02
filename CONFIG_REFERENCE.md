@@ -1166,6 +1166,31 @@ Strategy-owned options; must be a table and unknown keys fail. `text_to_video` a
 
 ## `[inference]` — InferenceConfig
 
+### `flashinfer_dit_ops`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables experimental FlashInfer 0.7.6 QK RMSNorm and 3D RoPE for LingBot's
+complete single-sample video grids in inference. The attention backend is
+selected independently. Eligible activations are BF16 on CUDA SM80+, with head
+dimension 64, 128, or 256; the FlashInfer package is required for an eligible
+call. Each head is normalized independently, text retains native RoPE, and the
+video temporal offset is applied from the native position table. FP32 norm
+weights are rounded to BF16, and the extra temporal rotation rounds once more
+to BF16. CPU, training or enabled autograd, BF16 fast-math, packed or selected
+tokens, context parallelism, unsupported geometries and CUDA graph capture keep
+the native operation. Other model families reject this option. Batched CFG uses
+the native path; sequential CFG can use the fused path.
+
+The contract `python -m pytest mirai/core/models/contracts/flashinfer_dit_ops.py
+-q` includes an opt-in SM120 check when `MIRAI_RUN_FLASHINFER_DIT_GPU=1` is set.
+The synthetic GPU check compares Q/K against native FP32-weight math at
+`atol=0.06, rtol=0.04` and downstream output at `atol=0.1, rtol=0.05`; this is
+not a bound for arbitrary inputs or a quality claim. Compare held-out generated
+videos and end-to-end latency and peak memory against `false` for the target
+workload.
+
 ### `cecar_predictor_path`
 
 - **Type:** str

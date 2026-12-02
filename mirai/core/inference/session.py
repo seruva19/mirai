@@ -470,6 +470,11 @@ class InferenceSession:
         if isinstance(trainer.pipeline, NativeVideoPipeline):
             trainer.pipeline.prepare_inference_runtime()
 
+        if getattr(cfg.inference, "flashinfer_dit_ops", False):
+            if not isinstance(trainer.pipeline, NativeVideoPipeline):
+                raise ValueError("FlashInfer DiT operations require a supported native video pipeline.")
+            trainer.pipeline.configure_flashinfer_dit_ops()
+
         if cfg.inference.sparse_attention_mode != "dense":
             if str(compile_mode or "").strip():
                 raise ValueError("Sparse attention is incompatible with --compile-mode.")

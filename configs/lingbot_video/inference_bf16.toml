@@ -11,6 +11,7 @@ strict_native_assets = true
 task = "text_to_video"
 denoising_strength = 1.0
 cfg_mode = "batched"
+# flashinfer_dit_ops = true # Experimental; use sequential CFG for dense grids.
 # sparse_attention_mode = "basa" # Experimental shifted windows; default is "dense".
 # bsa_execution_planner = "wavealign" # Experimental; requires a block-sparse mode and sequential CFG.
 # sparse_attention_window = [0, 8, 8] # 0 keeps the full temporal axis.

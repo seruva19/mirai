@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from mirai.config.schema import ModelConfig
+from mirai.config.schema import ConfigError, InferenceConfig, ModelConfig, TrainingConfig
 from mirai.core.models import attention_backends as attention
 from mirai.core.models import flashinfer_dit_ops as dit
 
@@ -44,6 +44,100 @@ def test_qk_rope_reference_uses_across_head_norm_and_grid_positions():
     assert not torch.equal(q[0, 1, :, -2:], qkv[0, 1, :128].reshape(2, 64)[:, -2:])
     with pytest.raises(ValueError, match="geometry"):
         dit.QKRopeLayout((1, 1, 2), (24, 20, 18), 2, 1, 1, 64).validate(qkv, qw, kw)
+
+
+@pytest.mark.parametrize("text_count", [0, 3])
+def test_lingbot_headwise_grid_preserves_positions_and_fp32_weight_reference(text_count):
+    from mirai.vendors.lingbot_video import transformer_lingbot_video as lingbot
+
+    torch.manual_seed(17)
+    grid = lingbot.LingBotVideoQKRopeGrid((2, 3, 4), (16, 24, 24), 256.0)
+    count = 24 + text_count
+    q = torch.randn(1, count, 3, 64, dtype=torch.bfloat16)
+    q[:, :, 1] *= 3
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    norm_q, norm_k = lingbot.LingBotVideoRMSNorm(64), lingbot.LingBotVideoRMSNorm(64)
+    rope = lingbot.LingBotVideoRotaryEmbedding(grid.channels, (32, 32, 32), grid.base)
+    rotary = rope(lingbot.make_joint_position_ids(text_count, *grid.patches, q.device)).unsqueeze(0)
+    with torch.no_grad():
+        norm_q.weight.copy_(torch.linspace(0.85, 1.15, 64))
+        norm_k.weight.copy_(torch.linspace(1.13, 0.87, 64))
+        assert not torch.equal(norm_q.weight, norm_q.weight.bfloat16().float())
+        expected_q = lingbot.apply_rotary_emb(norm_q(q), rotary)
+        expected_k = lingbot.apply_rotary_emb(norm_k(k), rotary)
+        with mock.patch.object(dit, "qk_rope_flashinfer", wraps=dit.qk_rope_reference) as fused:
+            actual_q, actual_k = lingbot._flashinfer_grid_qk(q, k, v, rotary, grid, norm_q, norm_k)
+        packed, qw, kw, layout = fused.call_args.args
+        assert packed.shape == (3, 24, 3 * 64)
+        assert qw.dtype == kw.dtype == torch.bfloat16
+        assert (layout.heads_q, layout.heads_k, layout.heads_v) == (1, 1, 1)
+    torch.testing.assert_close(actual_q, expected_q, atol=0.05, rtol=0.03)
+    torch.testing.assert_close(actual_k, expected_k, atol=0.05, rtol=0.03)
+    if text_count:
+        assert torch.equal(actual_q[:, 24:], expected_q[:, 24:])
+        assert torch.equal(actual_k[:, 24:], expected_k[:, 24:])
+
+
+def test_lingbot_qk_rope_gate_defaults_off_and_cpu_falls_back():
+    from mirai.vendors.lingbot_video import transformer_lingbot_video as lingbot
+
+    assert InferenceConfig().flashinfer_dit_ops is False
+    assert TrainingConfig.from_dict({"inference": {"flashinfer_dit_ops": True}}).inference.flashinfer_dit_ops
+    with pytest.raises(ConfigError, match="boolean"):
+        TrainingConfig.from_dict({"inference": {"flashinfer_dit_ops": "false"}})
+    attn = lingbot.LingBotVideoAttention(128, 2, 1e-6, False, False).eval()
+    x = torch.randn(1, 5, 128)
+    grid = lingbot.LingBotVideoQKRopeGrid((1, 2, 2), (16, 24, 24), 256.0)
+    rope = lingbot.LingBotVideoRotaryEmbedding(grid.channels, (16, 16, 16), grid.base)
+    rotary = rope(lingbot.make_joint_position_ids(1, *grid.patches, x.device)).unsqueeze(0)
+    with torch.no_grad(), mock.patch.object(lingbot, "_flashinfer_grid_qk") as fused:
+        expected = attn(x, rotary, qk_rope_grid=grid)
+        lingbot.set_lingbot_video_runtime_options(attn, lingbot.LingBotVideoRuntimeOptions(
+            inference_flashinfer_qk_rope=True))
+        actual = attn(x, rotary, qk_rope_grid=grid)
+    fused.assert_not_called()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_inference_config_reaches_lingbot_attention(enabled):
+    import mirai.core.inference.session as session_module
+    from mirai.core.models.lingbot_video.pipeline import LingBotVideoPipeline
+    from mirai.vendors.lingbot_video import transformer_lingbot_video as lingbot
+
+    cfg = TrainingConfig.from_dict({"inference": {"flashinfer_dit_ops": enabled}})
+    attn = lingbot.LingBotVideoAttention(128, 2, 1e-6, False, False)
+    pipeline = mock.Mock(spec=LingBotVideoPipeline)
+    pipeline.transformer = attn
+    pipeline._runtime_options = lingbot.LingBotVideoRuntimeOptions()
+    pipeline._refiner = None
+    pipeline.configure_flashinfer_dit_ops.side_effect = lambda: LingBotVideoPipeline.configure_flashinfer_dit_ops(pipeline)
+    trainer = SimpleNamespace(pipeline=pipeline, weight_residency_strategy="disabled")
+    with mock.patch.object(session_module, "register_builtin_components"), \
+            mock.patch.object(session_module, "load_runtime_config", return_value=(cfg, [])), \
+            mock.patch.object(session_module, "emit_runtime_policy_notes"), \
+            mock.patch.object(session_module, "Trainer", return_value=trainer), \
+            mock.patch.object(session_module, "resolve_inference_mode", return_value="native"), \
+            mock.patch.object(session_module, "configure_inference_weight_residency", return_value=None), \
+            mock.patch.object(session_module, "configure_inference_refiner_weight_residency", return_value=False):
+        session_module.InferenceSession.from_config(
+            "unused", place_on_device=False, device_fn=lambda: torch.device("cpu"),
+            dtype_fn=lambda _: torch.float32,
+        )
+    assert lingbot._runtime_options(attn).inference_flashinfer_qk_rope is enabled
+    assert pipeline.configure_flashinfer_dit_ops.call_count == int(enabled)
+
+
+def test_other_native_families_reject_flashinfer_dit_ops():
+    from mirai.core.models.agnes_video.pipeline import AgnesVideoPipeline
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+    from mirai.core.models.native_video import NativeVideoPipeline
+
+    for family in (AgnesVideoPipeline, Magi2PreviewPipeline):
+        assert family.configure_flashinfer_dit_ops is NativeVideoPipeline.configure_flashinfer_dit_ops
+        with pytest.raises(ValueError, match="does not support"):
+            family.configure_flashinfer_dit_ops(SimpleNamespace())
 
 
 def test_packed_reference_is_segment_local_and_accepts_empty_segments():
@@ -135,6 +229,53 @@ def _sm120_gpu(selector: str) -> torch.device:
         pytest.skip("SM120 required")
     pytest.importorskip("flashinfer")
     return torch.device("cuda")
+
+
+@pytest.mark.parametrize("text_count", [0, 3])
+def test_sm120_lingbot_attention_qk_rope_matches_native_under_autocast(text_count):
+    from mirai.vendors.lingbot_video import transformer_lingbot_video as lingbot
+
+    device = _sm120_gpu("MIRAI_RUN_FLASHINFER_DIT_GPU")
+    torch.manual_seed(29)
+    attn = lingbot.LingBotVideoAttention(256, 2, 1e-6, False, False).to(
+        device=device, dtype=torch.bfloat16).eval()
+    attn.norm_q.float()
+    attn.norm_k.float()
+    grid = lingbot.LingBotVideoQKRopeGrid((2, 3, 4), (32, 48, 48), 256.0)
+    x = torch.randn(1, 24 + text_count, 256, device=device, dtype=torch.bfloat16)
+    rope = lingbot.LingBotVideoRotaryEmbedding(grid.channels, (32, 32, 32), grid.base)
+    rotary = rope(lingbot.make_joint_position_ids(text_count, *grid.patches, device)).unsqueeze(0)
+    captured = []
+
+    def capture(q, k, v, **kwargs):
+        captured.append((q.detach().clone(), k.detach().clone(), v.detach().clone()))
+        return q + k + v
+
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        attn.norm_q.weight.copy_(torch.linspace(0.85, 1.15, 128, device=device))
+        attn.norm_k.weight.copy_(torch.linspace(1.13, 0.87, 128, device=device))
+        assert not torch.equal(attn.norm_q.weight, attn.norm_q.weight.bfloat16().float())
+        with mock.patch.object(lingbot, "dispatch_attention_fn", side_effect=capture):
+            expected = attn(x, rotary, qk_rope_grid=grid)
+            lingbot.set_lingbot_video_runtime_options(attn, lingbot.LingBotVideoRuntimeOptions(
+                inference_flashinfer_qk_rope=True))
+            with mock.patch.object(lingbot, "_flashinfer_grid_qk", wraps=lingbot._flashinfer_grid_qk) as fused:
+                actual = attn(x, rotary, qk_rope_grid=grid)
+            assert fused.call_count == 1
+    native_q, native_k, native_v = captured[0]
+    actual_q, actual_k, actual_v = captured[1]
+    torch.testing.assert_close(actual_q, native_q, atol=0.06, rtol=0.04)
+    torch.testing.assert_close(actual_k, native_k, atol=0.06, rtol=0.04)
+    assert torch.equal(actual_v, native_v)
+    if text_count:
+        assert torch.equal(actual_q[:, 24:], native_q[:, 24:])
+        assert torch.equal(actual_k[:, 24:], native_k[:, 24:])
+    torch.testing.assert_close(actual, expected, atol=0.1, rtol=0.05)
+
+    with torch.enable_grad(), mock.patch.object(lingbot, "_flashinfer_grid_qk") as fused:
+        with mock.patch.object(lingbot, "dispatch_attention_fn", side_effect=capture):
+            attn(x, rotary, qk_rope_grid=grid)
+    fused.assert_not_called()
 
 
 def test_sm120_nvfp4_attention_and_bf16_norm_rope():

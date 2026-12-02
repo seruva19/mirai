@@ -107,6 +107,9 @@ configuration and compatibility rules are documented in
 - **FlashInfer NVFP4 attention** — Experimental, default-off SM120 inference
   for compatible BF16 packed self-attention; unsupported layouts fail closed.
   [(FlashInfer)](https://docs.flashinfer.ai/api/diffusion_ops.html)
+- **FlashInfer QK RMSNorm/RoPE** — Experimental, default-off LingBot inference
+  for compatible dense BF16 video grids, with FP32 norm weights rounded to BF16.
+  [(FlashInfer)](https://docs.flashinfer.ai/generated/flashinfer.norm.fused_qk_rmsnorm_rope.html)
 - **Low-bit video attention reference** — Experimental, default-off bounded
   PyTorch references for VC FP8 and MXFP4 inference, with an explicit kernel
   provider contract and no bundled CUDA kernel.

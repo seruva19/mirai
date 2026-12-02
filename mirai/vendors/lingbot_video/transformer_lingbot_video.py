@@ -119,6 +119,7 @@ class LingBotVideoRuntimeOptions:
     moe_restore_chunk_size: int = 128
     fused_qkv_linear: bool = False
     inference_bf16_fastmath: bool = False
+    inference_flashinfer_qk_rope: bool = False
 
 
 _DEFAULT_RUNTIME_OPTIONS = LingBotVideoRuntimeOptions()
@@ -338,6 +339,40 @@ def _cat_interleave(
     return torch.cat(blocks, dim=1)
 
 
+@dataclass(frozen=True)
+class LingBotVideoQKRopeGrid:
+    patches: Tuple[int, int, int]
+    channels: Tuple[int, int, int]
+    base: float
+
+
+def _flashinfer_grid_qk(q, k, v, rotary_emb, grid, norm_q, norm_k):
+    from mirai.core.models.flashinfer_dit_ops import QKRopeLayout, headwise_qk_rope_flashinfer
+
+    video_tokens = math.prod(grid.patches)
+    layout = QKRopeLayout(grid.patches, grid.channels, 1, 1, 1, q.shape[-1],
+                          eps=norm_q.variance_epsilon, base=grid.base)
+    video_q, video_k, _ = headwise_qk_rope_flashinfer(
+        q[:, :video_tokens], k[:, :video_tokens], v[:, :video_tokens],
+        norm_q.weight, norm_k.weight, layout,
+    )
+    # The first video position contains the temporal text offset;
+    # its spatial coordinates are zero for this dense grid.
+    phase = rotary_emb[:, :1]
+    video_q = apply_rotary_emb(video_q, phase)
+    video_k = apply_rotary_emb(video_k, phase)
+    if video_tokens == q.shape[1]:
+        return video_q, video_k
+    text_q = apply_rotary_emb(norm_q(q[:, video_tokens:]), rotary_emb[:, video_tokens:])
+    text_k = apply_rotary_emb(norm_k(k[:, video_tokens:]), rotary_emb[:, video_tokens:])
+    return torch.cat((video_q, text_q), dim=1), torch.cat((video_k, text_k), dim=1)
+
+
+def _cuda_graph_is_capturing(device: torch.device) -> bool:
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
+
+
 class LingBotVideoTextEmbedder(nn.Module):
     """Matches CondProjection: RMSNorm(text_dim, eps=1e-6 fixed) -> Linear-SiLU-Linear."""
 
@@ -375,6 +410,7 @@ class LingBotVideoAttention(nn.Module):
         attention_mask=None,
         packed_indices: Optional[dict[str, torch.Tensor]] = None,
         parallel_config=None,
+        qk_rope_grid: Optional[LingBotVideoQKRopeGrid] = None,
     ):
         B, S, _ = x.shape
         if self.backend in {"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "qk4v8_mpfa", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
@@ -410,12 +446,41 @@ class LingBotVideoAttention(nn.Module):
             k = self.to_k(x).unflatten(2, (self.num_heads, self.head_dim))
             v = self.to_v(x).unflatten(2, (self.num_heads, self.head_dim))
         fastmath = _infer_bf16_fastmath(self, self.training)
-        q = apply_rotary_emb(
-            self.norm_q(q, bf16_fastmath=fastmath), rotary_emb, bf16_fastmath=fastmath
+        video_tokens = math.prod(qk_rope_grid.patches) if qk_rope_grid is not None else 0
+        use_flashinfer = (
+            _runtime_options(self).inference_flashinfer_qk_rope
+            and qk_rope_grid is not None and not self.training and not torch.is_grad_enabled()
+            and not fastmath and parallel_config is None and packed_indices is None
+            and B == 1 and 0 < video_tokens <= S
+            and q.device.type == "cuda" and q.dtype == torch.bfloat16
+            and q.shape == k.shape == v.shape and k.dtype == v.dtype == q.dtype
+            and self.head_dim in (64, 128, 256)
+            and len(qk_rope_grid.patches) == 3
+            and len(qk_rope_grid.channels) == 3
+            and all(c >= 0 and c % 2 == 0 for c in qk_rope_grid.channels)
+            and sum(qk_rope_grid.channels) == self.head_dim
+            and all(p > 0 for p in qk_rope_grid.patches)
+            and math.isfinite(qk_rope_grid.base) and qk_rope_grid.base > 0
+            and self.norm_q.variance_epsilon == self.norm_k.variance_epsilon
+            and math.isfinite(self.norm_q.variance_epsilon) and self.norm_q.variance_epsilon > 0
+            and self.norm_q.weight.device == q.device and self.norm_k.weight.device == q.device
+            and self.norm_q.weight.dtype in (torch.float32, torch.bfloat16)
+            and self.norm_k.weight.dtype in (torch.float32, torch.bfloat16)
+            and rotary_emb.shape == (B, S, self.head_dim // 2)
+            and rotary_emb.dtype == torch.complex64 and rotary_emb.device == q.device
+            and not _cuda_graph_is_capturing(q.device)
         )
-        k = apply_rotary_emb(
-            self.norm_k(k, bf16_fastmath=fastmath), rotary_emb, bf16_fastmath=fastmath
-        )
+        if use_flashinfer:
+            with torch.cuda.device(q.device), torch.amp.autocast("cuda", enabled=False):
+                q, k = _flashinfer_grid_qk(q, k, v, rotary_emb, qk_rope_grid,
+                                           self.norm_q, self.norm_k)
+        else:
+            q = apply_rotary_emb(
+                self.norm_q(q, bf16_fastmath=fastmath), rotary_emb, bf16_fastmath=fastmath
+            )
+            k = apply_rotary_emb(
+                self.norm_k(k, bf16_fastmath=fastmath), rotary_emb, bf16_fastmath=fastmath
+            )
         # A-MoD consumes the previous block's mean received attention.  Its
         # exact striped path produces the ordinary output and routing statistic
         # together instead of materializing a second full attention matrix.
@@ -2775,6 +2840,7 @@ class LingBotVideoBlock(nn.Module):
         mixture_of_depths_scores=None,
         mixture_of_depths_cu_seqlens=None,
         mixture_of_depths_valid_mask=None,
+        qk_rope_grid: Optional[LingBotVideoQKRopeGrid] = None,
     ):
         if mixture_of_depths_scores is not None:
             if parallel_config is not None:
@@ -2878,6 +2944,7 @@ class LingBotVideoBlock(nn.Module):
             attention_mask,
             packed_indices=packed_indices,
             parallel_config=parallel_config,
+            **({"qk_rope_grid": qk_rope_grid} if qk_rope_grid is not None else {}),
         )
         x = x + (gate_msa * self.norm_post_attn(attn_out)).to(x.dtype)
 
@@ -3626,6 +3693,10 @@ class LingBotVideoTransformer3DModel(nn.Module):
             ).bool()
         for block in self.blocks:
             block._mirai_last_depth_selection = None
+        qk_rope_grid = None
+        if (_runtime_options(self).inference_flashinfer_qk_rope and not self.training
+                and not torch.is_grad_enabled() and not packed_batch and parallel_config is None):
+            qk_rope_grid = LingBotVideoQKRopeGrid((gt, gh, gw), self.rope.axes_dims, self.rope.theta)
         for block_idx, block in enumerate(self.blocks):
             mixture_of_depths_scores = None
             if block_idx in mixture_of_depths_layers:
@@ -3922,6 +3993,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
                         mixture_of_depths_scores=mixture_of_depths_scores,
                         mixture_of_depths_cu_seqlens=mixture_of_depths_cu_seqlens,
                         mixture_of_depths_valid_mask=mixture_of_depths_valid_mask,
+                        **({"qk_rope_grid": qk_rope_grid} if qk_rope_grid is not None else {}),
                     )
                 finally:
                     if block_swap_manager is not None:

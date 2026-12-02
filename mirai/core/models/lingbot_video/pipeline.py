@@ -1401,6 +1401,12 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             guidance_scale=guidance_scale,
         )
 
+    def configure_flashinfer_dit_ops(self) -> None:
+        self._runtime_options = replace(self._runtime_options, inference_flashinfer_qk_rope=True)
+        set_lingbot_video_runtime_options(self.transformer, self._runtime_options)
+        if self._refiner is not None and self._refiner.loaded:
+            set_lingbot_video_runtime_options(self._refiner.transformer, self._runtime_options)
+
     def configure_lazy_sparse_backward(self, policy) -> None:
         from mirai.core.models.lazy_sparse_backward_attention import LazySparseBackwardPolicy
         if not isinstance(policy, LazySparseBackwardPolicy):

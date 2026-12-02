@@ -196,6 +196,9 @@ class NativeVideoPipeline(BasePipeline):
     def prepare_inference_runtime(self) -> None:
         """Prepare family-owned inference math after loading weights/adapters."""
 
+    def configure_flashinfer_dit_ops(self) -> None:
+        raise ValueError(f"{type(self).__name__} does not support FlashInfer DiT operations.")
+
     def configure_sparse_attention(self, policy: Any) -> None:
         raise ValueError(f"{type(self).__name__} does not support sparse attention.")
 

@@ -160,6 +160,40 @@ def qk_rope_flashinfer(qkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torc
     )
 
 
+def headwise_qk_rope_flashinfer(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+    q_weight: torch.Tensor, k_weight: torch.Tensor, layout: QKRopeLayout,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Apply one grid per head when norm weights are shared across heads.
+
+    FlashInfer normalizes over every head in a row. Folding the head axis into
+    the batch gives each row a single head and resets the grid for each head.
+    FP32 norm weights are rounded to BF16 at this inference-only boundary.
+    """
+    _inference_only(q, k, v, q_weight, k_weight)
+    if (q.ndim != 4 or q.shape != k.shape or q.shape != v.shape
+            or q.shape[-1] != layout.head_dim
+            or q.shape[1] != math.prod(layout.patches)
+            or (layout.heads_q, layout.heads_k, layout.heads_v) != (1, 1, 1)
+            or q_weight.shape != (layout.head_dim,) or k_weight.shape != (layout.head_dim,)):
+        raise ValueError("Headwise QK RoPE requires equal BSHD tensors and a one-head grid.")
+    if (q.dtype != torch.bfloat16 or any(t.dtype != q.dtype or t.device != q.device for t in (k, v))
+            or any(t.device != q.device or t.dtype not in (torch.float32, torch.bfloat16)
+                   for t in (q_weight, k_weight))):
+        raise ValueError("Headwise QK RoPE requires BF16 activations and FP32 or BF16 weights.")
+    batch, seq, heads, dim = q.shape
+    packed = torch.cat(tuple(t.transpose(1, 2).reshape(batch * heads, seq, dim)
+                             for t in (q, k, v)), dim=-1).contiguous()
+    qw = q_weight.to(dtype=torch.bfloat16).contiguous()
+    kw = k_weight.to(dtype=torch.bfloat16).contiguous()
+    q_out, k_out, v_out = qk_rope_flashinfer(packed, qw, kw, layout)
+
+    def restore(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.reshape(batch, heads, seq, dim).transpose(1, 2)
+
+    return restore(q_out), restore(k_out), restore(v_out)
+
+
 def packed_attention_reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                                offsets: tuple[int, ...], *, scale: float | None = None) -> torch.Tensor:
     if q.ndim != 3 or q.shape != k.shape or q.shape != v.shape:
