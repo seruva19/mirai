@@ -1010,13 +1010,16 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                 "memory.moe_kernel_backend='compiled_packed' requires "
                 "active_dequant or chunked_dequant expert access.",
             )
-        if resolved_moe_kernel in {"flashinfer", "flashinfer_grouped"}:
-            allowed_formats = {"mxfp4"} if resolved_moe_kernel == "flashinfer" else {"fp8", "mxfp8_e4m3"}
+        if resolved_moe_kernel in {"flashinfer", "flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16"}:
+            allowed_formats = (
+                {"mxfp4"} if resolved_moe_kernel == "flashinfer"
+                else {"fp8", "mxfp8_e4m3"} if resolved_moe_kernel == "flashinfer_grouped"
+                else {"nvfp4"}
+            )
             _check(
                 frozen_quantization in allowed_formats,
-                ("memory.moe_kernel_backend='flashinfer' requires MXFP4 frozen experts."
-                 if resolved_moe_kernel == "flashinfer" else
-                 "memory.moe_kernel_backend='flashinfer_grouped' requires FP8 or MXFP8 frozen experts."),
+                f"memory.moe_kernel_backend='{resolved_moe_kernel}' requires frozen experts in "
+                + ", ".join(sorted(allowed_formats)) + " format.",
             )
             _check(
                 expert_access in {"active_dequant", "chunked_dequant"},
@@ -1039,11 +1042,11 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                 f"memory.moe_kernel_backend='{resolved_moe_kernel}' requires standard expert autograd, disabled routed GEMM, "
                 "and host dispatch without counting sort.",
             )
-            if resolved_moe_kernel == "flashinfer_grouped":
+            if resolved_moe_kernel in {"flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16"}:
                 _check(
                     not bool(str(config.memory.expert_precision_plan_path).strip())
                     and str(config.memory.weight_residency_strategy).strip().lower() != "stream_disk",
-                    "memory.moe_kernel_backend='flashinfer_grouped' requires resident, "
+                    f"memory.moe_kernel_backend='{resolved_moe_kernel}' requires resident, "
                     "uniform-format expert weights.",
                 )
         if resolved_moe_kernel == "megablocks" and not megablocks_runtime_available():

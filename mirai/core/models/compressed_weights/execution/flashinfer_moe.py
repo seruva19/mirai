@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit FlashInfer 0.7.6 MXFP4 routed-expert execution boundary.
+"""Explicit FlashInfer 0.7.6 FP4 routed-expert execution boundary.
 
 The upstream layouts and call contract are documented at
 https://docs.flashinfer.ai/api/fused_moe.html. Weight codes remain unchanged;
@@ -25,6 +25,7 @@ _BGMV_WIDTHS = frozenset({
     2880, 2944, 3072, 4096, 5120, 5888, 7168, 8192, 10240, 14336, 16384, 28672,
 })
 _BGMV_RANKS = frozenset({8, 16, 32, 64})
+_MAX_NVFP4_PREPARATION_BYTES = 4 * 1024**3
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,111 @@ class FlashinferMXFP4Pack:
     experts: int
     hidden: int
     intermediate: int
+
+
+@dataclass(frozen=True)
+class NVFP4Projection:
+    """Mirai E2M1 bytes, UE4M3 block scales and FP32 global scales."""
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+    global_scales: torch.Tensor
+    shape: tuple[int, int, int]
+    padding: int
+
+
+@dataclass(frozen=True)
+class FlashinferNVFP4Pack:
+    w1: torch.Tensor
+    w1_scales: torch.Tensor
+    w2: torch.Tensor
+    w2_scales: torch.Tensor
+    w1_alpha: torch.Tensor
+    w2_alpha: torch.Tensor
+    activation_scale: torch.Tensor
+    experts: int
+    hidden: int
+    intermediate: int
+
+
+def _nvfp4_projection_view(projection: NVFP4Projection, device: torch.device, *, mode: str):
+    experts, rows, columns = projection.shape
+    if min(experts, rows, columns) <= 0 or columns % 16 or projection.padding:
+        raise ValueError("FlashInfer NVFP4 requires unpadded 16-element rows.")
+    if any(t.device != device for t in (projection.codes, projection.scales, projection.global_scales)):
+        raise ValueError("FlashInfer NVFP4 requires resident weights on the input device.")
+    if projection.codes.dtype != torch.uint8 or projection.scales.dtype != torch.uint8:
+        raise ValueError("FlashInfer NVFP4 requires uint8 E2M1 codes and UE4M3 scales.")
+    if not all(t.is_contiguous() for t in (projection.codes, projection.scales, projection.global_scales)):
+        raise ValueError("FlashInfer NVFP4 source buffers must be contiguous.")
+    if tuple(projection.codes.shape) != (experts, rows * columns // 16, 8):
+        raise ValueError("FlashInfer NVFP4 code storage disagrees with its shape.")
+    if tuple(projection.scales.shape) != (experts, rows * columns // 16):
+        raise ValueError("FlashInfer NVFP4 scale storage disagrees with its shape.")
+    if tuple(projection.global_scales.shape) != (experts,) or projection.global_scales.dtype != torch.float32:
+        raise ValueError("FlashInfer NVFP4 requires one FP32 global scale per expert.")
+    if not bool((torch.isfinite(projection.global_scales) & (projection.global_scales > 0)).all().item()):
+        raise ValueError("FlashInfer NVFP4 global scales must be finite and positive.")
+    if bool((projection.scales >= 0x7f).any().item()):
+        raise ValueError("FlashInfer NVFP4 requires finite nonnegative UE4M3 block scales.")
+    # Upstream W4A16's BF16 scale repacker can flush E4M3 subnormals.
+    if mode == "w4a16" and bool(((projection.scales > 0) & (projection.scales < 8)).any().item()):
+        raise ValueError("FlashInfer W4A16 cannot preserve E4M3 subnormal block scales.")
+    if mode == "w4a16" and bool((projection.global_scales > torch.finfo(torch.float32).max / (2.0**119)).any().item()):
+        raise ValueError("FlashInfer W4A16 global scales exceed the FP32 repacking range.")
+    return (
+        projection.codes.view(experts, rows, columns // 2),
+        projection.scales.view(experts, rows, columns // 16),
+    )
+
+
+def nvfp4_preparation_bytes(shape: tuple[int, int, int], token_count: int, top_k: int) -> int:
+    """Conservative budget for Mirai packing and route-related temporaries."""
+    experts, intermediate, hidden = shape
+    return (8 * experts * intermediate * hidden
+            + token_count * top_k * (32 * max(hidden, intermediate) + 128)
+            + token_count * hidden * 8)
+
+
+def prepare_nvfp4_pack(
+    gate: NVFP4Projection,
+    up: NVFP4Projection,
+    down: NVFP4Projection,
+    *,
+    device: torch.device,
+    convert_scales: Any,
+    mode: str,
+) -> FlashinferNVFP4Pack:
+    """Swizzle existing UE4M3 bytes without changing FP4 or block-scale values."""
+    if mode not in {"nvfp4", "w4a16"}:
+        raise ValueError("FlashInfer NVFP4 mode must be nvfp4 or w4a16.")
+    if gate.shape != up.shape:
+        raise ValueError("FlashInfer NVFP4 gate and up projection shapes must match.")
+    experts, intermediate, hidden = gate.shape
+    if down.shape != (experts, hidden, intermediate):
+        raise ValueError("FlashInfer NVFP4 down projection shape does not match the MLP.")
+    if hidden % 128 or intermediate % 16:
+        raise ValueError("FlashInfer NVFP4 requires hidden % 128 == 0 and intermediate % 16 == 0.")
+    if mode == "w4a16" and intermediate % 32:
+        raise ValueError("FlashInfer W4A16 requires intermediate % 32 == 0.")
+    if nvfp4_preparation_bytes(gate.shape, 0, 0) > _MAX_NVFP4_PREPARATION_BYTES:
+        raise RuntimeError("FlashInfer NVFP4 preparation estimate exceeds 4 GiB.")
+    gate_codes, gate_scales = _nvfp4_projection_view(gate, device, mode=mode)
+    up_codes, up_scales = _nvfp4_projection_view(up, device, mode=mode)
+    down_codes, down_scales = _nvfp4_projection_view(down, device, mode=mode)
+    if not torch.equal(gate.global_scales, up.global_scales):
+        raise ValueError("FlashInfer NVFP4 requires identical gate/up global scales per expert.")
+    first = torch.cat((up_codes, gate_codes), dim=1).contiguous()
+    first_scales = torch.cat((up_scales, gate_scales), dim=1).contiguous()
+    w1_scales = convert_scales(first_scales, m=2 * intermediate, k=hidden,
+                               num_groups=experts, sf_vec_size=16)
+    w2_scales = convert_scales(down_scales, m=hidden, k=intermediate,
+                               num_groups=experts, sf_vec_size=16)
+    return FlashinferNVFP4Pack(
+        first, w1_scales, down_codes, w2_scales,
+        gate.global_scales.clone(), down.global_scales.clone(),
+        torch.ones(experts, dtype=torch.float32, device=device), experts, hidden, intermediate,
+    )
 
 
 def _projection_view(projection: MXFP4Projection, device: torch.device):
@@ -299,7 +405,7 @@ def _source_projection(experts: Any, role: str) -> MXFP4Projection:
         raise RuntimeError("FlashInfer does not support streamed or missing expert buffers.") from exc
 
 
-def _source_version(projections: tuple[MXFP4Projection, ...]):
+def _source_version(projections: tuple[MXFP4Projection | NVFP4Projection, ...]):
     versions = []
     for projection in projections:
         versions.append((projection.shape, projection.padding))
@@ -310,6 +416,110 @@ def _source_version(projections: tuple[MXFP4Projection, ...]):
                 return None
             versions.append((id(tensor), tensor.data_ptr(), version, tensor.device))
     return tuple(versions)
+
+
+def _source_nvfp4_projection(experts: Any, role: str) -> NVFP4Projection:
+    key = experts.projection_for_role(role)
+    meta = experts._microscaling_meta.get(key)
+    shape = experts._microscaling_shapes.get(key)
+    if (meta is None or shape is None or len(shape) != 3 or meta.format != "nvfp4"
+            or meta.block_size != 16 or tuple(meta.shape) != tuple(shape[1:])):
+        raise RuntimeError("FlashInfer NVFP4 requires matching resident expert metadata.")
+    try:
+        projection = NVFP4Projection(
+            getattr(experts, f"{key}_mx"), getattr(experts, f"{key}_mx_scale"),
+            getattr(experts, f"{key}_mx_global"), tuple(shape), int(meta.padding),
+        )
+    except AttributeError as exc:
+        raise RuntimeError("FlashInfer NVFP4 does not support streamed or missing expert buffers.") from exc
+    if not all(isinstance(t, torch.Tensor) for t in (projection.codes, projection.scales, projection.global_scales)):
+        raise RuntimeError("FlashInfer NVFP4 does not support streamed or missing expert buffers.")
+    return projection
+
+
+@dataclass
+class _NVFP4Runtime:
+    device: torch.device
+    stream: int
+    source_version: tuple[Any, ...] | None
+    top_k: int
+    capacity: int
+    mode: str
+    pack: FlashinferNVFP4Pack
+    wrapper: Any
+
+
+def execute_nvfp4_experts(experts: Any, tokens: torch.Tensor, scores: torch.Tensor,
+                          indices: torch.Tensor, *, mode: str) -> torch.Tensor:
+    """Execute a resident inference-only NVFP4 gated MLP using B12x."""
+    if mode not in {"nvfp4", "w4a16"} or experts._quant_format != "nvfp4":
+        raise RuntimeError("FlashInfer NVFP4 requires NVFP4 storage and a supported mode.")
+    spec = experts.expert_mlp_spec
+    if spec.activation != "silu" or not spec.uses_gated_product:
+        raise RuntimeError("FlashInfer NVFP4 requires canonical SiLU gated experts.")
+    if (experts.expert_lora or experts._routed_adapter_gate is not None
+            or experts.has_logical_expert_aliases() or experts.has_ragged_intermediate_widths()
+            or experts._physical_weight_provider is not None
+            or experts._prototype_calibration_observer is not None
+            or experts._whitening_calibration_observer is not None
+            or experts._flexmoe_taylor_observer is not None
+            or experts.flexmoe_channel_mask_active
+            or experts.active_routed_output_observer() is not None
+            or experts.active_routed_intermediate_observer() is not None
+            or getattr(experts, "_temporal_expert_run", None) is not None):
+        raise RuntimeError("FlashInfer NVFP4 does not support expert LoRA, remapping, masks, observers, or streaming.")
+    if tokens.ndim != 2 or tokens.dtype != torch.bfloat16 or tokens.device.type != "cuda":
+        raise ValueError("FlashInfer NVFP4 requires CUDA BF16 [tokens, hidden] activations.")
+    if indices.ndim != 2 or scores.shape != indices.shape or indices.shape[0] != tokens.shape[0]:
+        raise ValueError("FlashInfer NVFP4 routes require matching [tokens, top_k] tensors.")
+    if indices.device != tokens.device or scores.device != tokens.device:
+        raise ValueError("FlashInfer NVFP4 routes and activations must be on the same device.")
+    if indices.dtype not in (torch.int32, torch.int64) or not scores.is_floating_point():
+        raise ValueError("FlashInfer NVFP4 requires integer expert IDs and floating routing weights.")
+    if indices.shape[1] == 0 or tokens.shape[0] == 0:
+        raise ValueError("FlashInfer NVFP4 requires at least one token and one route slot.")
+    if experts.num_experts > 2**31 - 1 or indices.numel() > 2**31 - 1:
+        raise ValueError("FlashInfer NVFP4 expert and route counts must fit in int32.")
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("FlashInfer route validation is not supported during CUDA graph capture.")
+    if bool(((indices < -1) | (indices >= experts.num_experts)).any().item()):
+        raise ValueError("FlashInfer expert IDs must be -1 or a valid expert index.")
+    projections = tuple(_source_nvfp4_projection(experts, role) for role in ("gate", "up", "down"))
+    gate = projections[0]
+    if gate.shape[0] != experts.num_experts or gate.shape[2] != int(tokens.shape[1]):
+        raise ValueError("FlashInfer NVFP4 expert geometry does not match the input MLP.")
+    top_k = int(indices.shape[1])
+    if nvfp4_preparation_bytes(gate.shape, int(tokens.shape[0]), top_k) > _MAX_NVFP4_PREPARATION_BYTES:
+        raise RuntimeError("FlashInfer NVFP4 preparation estimate exceeds 4 GiB.")
+    wrapper_type, convert = _flashinfer_api(tokens.device)
+    version = _source_version(projections)
+    stream = int(torch.cuda.current_stream(tokens.device).cuda_stream)
+    runtime = getattr(experts, "_flashinfer_nvfp4_runtime", None)
+    if runtime is not None and runtime.device == tokens.device and runtime.stream != stream:
+        raise RuntimeError("FlashInfer NVFP4 workspace is bound to a different CUDA stream.")
+    if (runtime is None or runtime.device != tokens.device or version is None
+            or runtime.source_version != version or runtime.top_k != top_k or runtime.mode != mode
+            or runtime.capacity < int(tokens.shape[0])):
+        experts.__dict__.pop("_flashinfer_nvfp4_runtime", None)
+        runtime = None
+        pack = prepare_nvfp4_pack(*projections, device=tokens.device, convert_scales=convert, mode=mode)
+        wrapper = wrapper_type(
+            num_experts=pack.experts, top_k=top_k, hidden_size=pack.hidden,
+            intermediate_size=pack.intermediate, quant_mode=mode, source_format="modelopt",
+            use_cuda_graph=True, max_num_tokens=int(tokens.shape[0]), device=str(tokens.device),
+        )
+        runtime = _NVFP4Runtime(tokens.device, stream, version, top_k, int(tokens.shape[0]), mode, pack, wrapper)
+        experts._flashinfer_nvfp4_runtime = runtime
+    pack = runtime.pack
+    kwargs = {"w1_alpha": pack.w1_alpha, "w2_alpha": pack.w2_alpha}
+    if mode == "nvfp4":
+        # Unit input scales leave the stored dequantization alphas unchanged.
+        kwargs.update(input_global_scale=pack.activation_scale, fc2_input_scale=pack.activation_scale)
+    output = runtime.wrapper.run(
+        tokens.contiguous(), pack.w1, pack.w1_scales, pack.w2, pack.w2_scales,
+        indices.to(torch.int32).contiguous(), scores.float().contiguous(), **kwargs,
+    )
+    return output.clone()
 
 
 @dataclass

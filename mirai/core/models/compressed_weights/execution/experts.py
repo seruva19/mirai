@@ -212,6 +212,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
     def _apply(self, fn, recurse: bool = True):
         # A cached device workspace must not keep an old device resident after .to().
         self.__dict__.pop("_flashinfer_mxfp4_runtime", None)
+        self.__dict__.pop("_flashinfer_nvfp4_runtime", None)
         self.__dict__.pop("_pact_weight_layout_cache", None)
         return super()._apply(fn, recurse=recurse)
 
@@ -2487,6 +2488,17 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         """Use grouped FP8 inference or the differentiable training reference."""
         return self._run_direct_routed_flashinfer(tokens, top_scores, top_indices, grouped=True)
 
+    def run_direct_routed_flashinfer_nvfp4(
+        self, tokens: torch.Tensor, top_scores: torch.Tensor, top_indices: torch.Tensor,
+        *, mode: str,
+    ) -> torch.Tensor:
+        """Use the reference during training and B12x NVFP4 during inference."""
+        if mode not in {"nvfp4", "w4a16"}:
+            raise ValueError("FlashInfer NVFP4 mode must be nvfp4 or w4a16.")
+        return self._run_direct_routed_flashinfer(
+            tokens, top_scores, top_indices, grouped=False, nvfp4_mode=mode
+        )
+
     def _run_direct_routed_flashinfer(
         self,
         tokens: torch.Tensor,
@@ -2494,6 +2506,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         top_indices: torch.Tensor,
         *,
         grouped: bool,
+        nvfp4_mode: str | None = None,
     ) -> torch.Tensor:
         _reject_gated_mlp_other_entry()
         if top_indices.ndim != 2 or top_scores.shape != top_indices.shape:
@@ -2507,7 +2520,9 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         if grouped:
             if self._quant_format not in {"fp8", "mxfp8_e4m3"}:
                 raise RuntimeError("FlashInfer grouped requires Mirai FP8 or MXFP8 expert storage.")
-        elif self._quant_format != "mxfp4":
+        elif nvfp4_mode is not None and self._quant_format != "nvfp4":
+            raise RuntimeError("FlashInfer NVFP4 requires Mirai NVFP4 expert storage.")
+        elif nvfp4_mode is None and self._quant_format != "mxfp4":
             raise RuntimeError("FlashInfer currently supports only Mirai MXFP4 expert storage.")
         if self.expert_mlp_spec.activation != "silu" or not self.expert_mlp_spec.uses_gated_product:
             raise RuntimeError("FlashInfer requires SiLU gated experts; SwiGLU7 is unsupported.")
@@ -2541,6 +2556,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             from .flashinfer_grouped_moe import execute_grouped_experts
 
             return execute_grouped_experts(self, tokens, top_scores, top_indices)
+        if nvfp4_mode is not None:
+            from .flashinfer_moe import execute_nvfp4_experts
+
+            return execute_nvfp4_experts(self, tokens, top_scores, top_indices, mode=nvfp4_mode)
         from .flashinfer_moe import execute_mxfp4_experts
 
         return execute_mxfp4_experts(self, tokens, top_scores, top_indices)

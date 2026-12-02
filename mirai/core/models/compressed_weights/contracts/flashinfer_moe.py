@@ -16,16 +16,24 @@ from mirai.core.models.compressed_weights.execution.active_expert_lora import Ac
 from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
 from mirai.core.models.compressed_weights.execution.flashinfer_moe import (
     MXFP4Projection,
+    NVFP4Projection,
     _bgmv_api,
     _bgmv_width,
     _execute_bgmv_lora,
     _flashinfer_api,
     _source_version,
     _validate_bgmv_adapters,
+    nvfp4_preparation_bytes,
     prepare_mxfp4_pack,
+    prepare_nvfp4_pack,
+)
+from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+    MicroscalingMeta, dequantize_microscaling, quantize_microscaling,
 )
 from mirai.core.moe.runtime.kernels import build_moe_kernel_backend
 from mirai.core.moe.runtime.specs import ExpertMLPExecutionSpec
+from mirai.config.schema import TrainingConfig
+from mirai.core.training.runtime.contract import validate_training_runtime_config
 
 
 def _projection(experts: int, rows: int, columns: int) -> MXFP4Projection:
@@ -68,7 +76,7 @@ def test_mxfp4_producer_rejects_bad_global_scale_and_shape():
         prepare_mxfp4_pack(up, down, down, device=torch.device("cpu"), convert_scales=lambda *a, **k: None)
 
 
-def _experts(hidden=32, intermediate=32, *, adapter=True):
+def _experts(hidden=32, intermediate=32, *, adapter=True, fmt="mxfp4"):
     class Base(nn.Module):
         def __init__(self):
             super().__init__()
@@ -78,7 +86,7 @@ def _experts(hidden=32, intermediate=32, *, adapter=True):
             self.w2 = nn.Parameter(torch.randn(3, hidden, intermediate) / 8, requires_grad=False)
 
     result = CompressedGroupedExperts(
-        Base(), quant_format="mxfp4", expert_weight_access="chunked_dequant",
+        Base(), quant_format=fmt, expert_weight_access="chunked_dequant",
         expert_dequant_chunk_size=2,
     )
     if adapter:
@@ -196,6 +204,123 @@ def test_capability_probe_checks_architecture_and_version_before_backend_use():
             _flashinfer_api(device)
 
 
+def _nvfp4_projection(experts, rows, columns, scales=None):
+    return NVFP4Projection(
+        torch.randint(0, 256, (experts, rows * columns // 16, 8), dtype=torch.uint8),
+        torch.randint(8, 127, (experts, rows * columns // 16), dtype=torch.uint8),
+        torch.tensor([0.125, 0.5][:experts]) if scales is None else scales,
+        (experts, rows, columns), 0,
+    )
+
+
+@pytest.mark.parametrize("mode", ["nvfp4", "w4a16"])
+def test_nvfp4_pack_preserves_bytes_and_per_expert_globals(mode):
+    gate = _nvfp4_projection(2, 32, 128)
+    up = _nvfp4_projection(2, 32, 128, gate.global_scales.clone())
+    down = _nvfp4_projection(2, 128, 32, torch.tensor([0.25, 0.0625]))
+    calls = []
+
+    def convert(scales, *, m, k, num_groups, sf_vec_size):
+        calls.append((scales.clone(), m, k, num_groups, sf_vec_size))
+        return scales
+
+    pack = prepare_nvfp4_pack(gate, up, down, device=torch.device("cpu"),
+                               convert_scales=convert, mode=mode)
+    assert torch.equal(pack.w1[:, :32], up.codes.view(2, 32, 64))
+    assert torch.equal(pack.w1[:, 32:], gate.codes.view(2, 32, 64))
+    assert torch.equal(pack.w2, down.codes.view(2, 128, 16))
+    assert torch.equal(calls[0][0][:, :32], up.scales.view(2, 32, 8))
+    assert torch.equal(calls[0][0][:, 32:], gate.scales.view(2, 32, 8))
+    assert torch.equal(calls[1][0], down.scales.view(2, 128, 2))
+    assert calls[0][1:] == (64, 128, 2, 16)
+    assert calls[1][1:] == (128, 32, 2, 16)
+    assert torch.equal(pack.w1_alpha, gate.global_scales)
+    assert torch.equal(pack.w2_alpha, down.global_scales)
+    assert torch.equal(pack.activation_scale, torch.ones(2))
+    before = _source_version((gate, up, down))
+    gate.global_scales[0] *= 2
+    assert before != _source_version((gate, up, down))
+
+
+def test_nvfp4_pack_rejects_bad_lineage_and_w4a16_subnormals():
+    gate = _nvfp4_projection(2, 32, 128)
+    up = _nvfp4_projection(2, 32, 128, gate.global_scales.clone())
+    down = _nvfp4_projection(2, 128, 32)
+    convert = lambda scales, **kwargs: scales
+    up.global_scales[0] *= 2
+    with pytest.raises(ValueError, match="identical gate/up"):
+        prepare_nvfp4_pack(gate, up, down, device=torch.device("cpu"), convert_scales=convert, mode="nvfp4")
+    up.global_scales.copy_(gate.global_scales)
+    gate.scales[0, 0] = 0x7f
+    with pytest.raises(ValueError, match="UE4M3"):
+        prepare_nvfp4_pack(gate, up, down, device=torch.device("cpu"), convert_scales=convert, mode="nvfp4")
+    gate.scales[0, 0] = 1
+    prepare_nvfp4_pack(gate, up, down, device=torch.device("cpu"), convert_scales=convert, mode="nvfp4")
+    with pytest.raises(ValueError, match="subnormal"):
+        prepare_nvfp4_pack(gate, up, down, device=torch.device("cpu"), convert_scales=convert, mode="w4a16")
+    bad_gate = _nvfp4_projection(2, 16, 128)
+    bad_up = _nvfp4_projection(2, 16, 128, bad_gate.global_scales.clone())
+    bad_down = _nvfp4_projection(2, 128, 16)
+    with pytest.raises(ValueError, match="intermediate % 32"):
+        prepare_nvfp4_pack(bad_gate, bad_up, bad_down, device=torch.device("cpu"),
+                           convert_scales=convert, mode="w4a16")
+
+
+def test_nvfp4_joint_dense_pack_splits_without_changing_decoded_values():
+    torch.manual_seed(91)
+    up, gate = torch.randn(32, 128) / 5, torch.randn(32, 128) / 7
+    codes, scales, global_scale, joint_meta = quantize_microscaling("nvfp4", torch.cat((up, gate)))
+    blocks = up.numel() // 16
+    part_meta = MicroscalingMeta("nvfp4", 16, tuple(up.shape), 0)
+    joint = dequantize_microscaling(codes, scales, global_scale, joint_meta,
+                                    dtype=torch.float32, device=torch.device("cpu"))
+    for offset, expected in ((0, joint[:32]), (blocks, joint[32:])):
+        decoded = dequantize_microscaling(codes[offset:offset + blocks], scales[offset:offset + blocks],
+                                         global_scale, part_meta, dtype=torch.float32, device=torch.device("cpu"))
+        assert torch.equal(decoded, expected)
+
+
+def test_nvfp4_disabled_backend_keeps_reference_without_flashinfer():
+    model = _experts(adapter=False, fmt="nvfp4").eval()
+    x, scores = torch.randn(2, 32), torch.ones(2, 1)
+    indices = torch.tensor([[0], [1]])
+    with mock.patch("mirai.core.models.compressed_weights.execution.flashinfer_moe._flashinfer_api",
+                    side_effect=AssertionError("disabled backend must not import FlashInfer")):
+        actual = build_moe_kernel_backend("auto", direct_routed=True).execute_direct(model, x, scores, indices)
+        expected = model.run_direct_routed(x, scores, indices)
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("backend,mode", [("flashinfer_nvfp4", "nvfp4"), ("flashinfer_nvfp4_w4a16", "w4a16")])
+def test_nvfp4_backend_config_and_training_reference(backend, mode):
+    memory = {"frozen_weight_quantization": "nvfp4", "expert_weight_access": "active_dequant",
+              "moe_kernel_backend": backend}
+    validate_training_runtime_config(TrainingConfig.from_dict({"memory": memory}))
+    with pytest.raises(ValueError, match=backend):
+        validate_training_runtime_config(TrainingConfig.from_dict({"memory": {**memory, "frozen_weight_quantization": "mxfp4"}}))
+    with pytest.raises(ValueError, match=backend):
+        validate_training_runtime_config(TrainingConfig.from_dict({"memory": {**memory, "expert_precision_plan_path": "plan.json"}}))
+    model = _experts(adapter=True, fmt="nvfp4")
+    reference = copy.deepcopy(model)
+    x = torch.randn(2, 32, requires_grad=True)
+    xr = x.detach().clone().requires_grad_()
+    scores = torch.randn(2, 2, requires_grad=True)
+    sr = scores.detach().clone().requires_grad_()
+    indices = torch.tensor([[0, -1], [1, 0]])
+    with mock.patch("mirai.core.models.compressed_weights.execution.flashinfer_moe.execute_nvfp4_experts",
+                    side_effect=AssertionError("training must not call FlashInfer")):
+        actual = build_moe_kernel_backend(backend, direct_routed=True).execute_direct(model, x, scores, indices)
+    expected = _independent_reference(reference, xr, sr, indices)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-6)
+    actual_loss, reference_loss = actual.square().mean(), expected.square().mean()
+    torch.testing.assert_close(actual_loss, reference_loss, rtol=1e-4, atol=1e-6)
+    grads = torch.autograd.grad(actual_loss, (x, scores, *model.expert_lora["w1"].parameters()))
+    expected_grads = torch.autograd.grad(reference_loss, (xr, sr, *reference.expert_lora["w1"].parameters()))
+    for got, want in zip(grads, expected_grads):
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-6)
+    assert nvfp4_preparation_bytes((128, 4096, 4096), 4, 2) > 4 * 1024**3
+
+
 @torch.no_grad()
 def test_bgmv_route_slots_preserve_gated_algebra_and_expert_masks():
     torch.manual_seed(36)
@@ -306,3 +431,59 @@ def test_real_b12x_mxfp4_output_and_workspace_lifetime():
     torch.testing.assert_close(actual, saved, rtol=0, atol=0)
     assert torch.count_nonzero(actual[4]) == 0
     assert F.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0) > 0.97
+
+
+def _nvfp4_unit_activation_reference(x):
+    blocks = x.float().reshape(-1, 16)
+    scale = (blocks.abs().amax(dim=-1) / 6).clamp(max=448).to(torch.float8_e4m3fn).float()
+    safe = torch.where(scale > 0, scale, torch.ones_like(scale))
+    normalized = blocks / safe.unsqueeze(-1)
+    levels = torch.tensor([-6., -4., -3., -2., -1.5, -1., -0.5, 0.,
+                           0.5, 1., 1.5, 2., 3., 4., 6.], device=x.device)
+    nearest = (normalized.unsqueeze(-1) - levels).abs().argmin(dim=-1)
+    return (levels[nearest] * scale.unsqueeze(-1)).reshape_as(x)
+
+
+@pytest.mark.parametrize("mode", ["nvfp4", "w4a16"])
+def test_real_b12x_nvfp4_two_stage_reference(mode):
+    if os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1":
+        pytest.skip("configured remote CUDA validation required")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {(12, 0), (12, 1)}:
+        pytest.skip("SM120 or SM121 required")
+    pytest.importorskip("flashinfer")
+    torch.manual_seed(92)
+    model = _experts(hidden=128, intermediate=128, adapter=False, fmt="nvfp4")
+    with torch.no_grad():
+        model.w3_mx.copy_(torch.bitwise_xor(model.w1_mx, 0x88))
+        model.w3_mx_scale.copy_(model.w1_mx_scale)
+        model.w3_mx_global.copy_(model.w1_mx_global)
+    model = model.cuda().eval()
+    x = torch.randn(5, 128, device="cuda", dtype=torch.bfloat16) / 2
+    scores = torch.tensor([[0.7, -0.4], [1., 0.], [-0.5, 0.3], [0., 0.], [1., 1.]], device="cuda")
+    indices = torch.tensor([[2, 0], [0, -1], [2, 1], [-1, -1], [0, 1]], device="cuda")
+    expected = torch.zeros_like(x, dtype=torch.float32)
+    with torch.no_grad():
+        actual = model.run_direct_routed_flashinfer_nvfp4(x, scores, indices, mode=mode)
+        saved = actual.clone()
+        for token in range(x.shape[0]):
+            for slot in range(indices.shape[1]):
+                expert = int(indices[token, slot].item())
+                if expert < 0:
+                    continue
+                gate, up, down = [model._dequantize_expert(key, expert, dtype=torch.float32, device=x.device)
+                                  for key in ("w1", "w3", "w2")]
+                value = x[token:token + 1].float()
+                if mode == "nvfp4":
+                    value = _nvfp4_unit_activation_reference(value)
+                hidden = F.silu(F.linear(value, gate)) * F.linear(value, up)
+                if mode == "nvfp4":
+                    hidden = _nvfp4_unit_activation_reference(hidden)
+                else:
+                    hidden = hidden.to(torch.bfloat16).float()
+                result = F.linear(hidden, down)
+                expected[token] += result[0] * scores[token, slot]
+        model.run_direct_routed_flashinfer_nvfp4(x * 2, scores, indices, mode=mode)
+    assert torch.equal(actual, saved)
+    assert torch.count_nonzero(actual[3]) == 0
+    relative_error = (actual.float() - expected).norm() / expected.norm().clamp(min=1e-8)
+    assert relative_error < (0.15 if mode == "nvfp4" else 0.08)

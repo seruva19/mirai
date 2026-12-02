@@ -4841,7 +4841,7 @@ Optional EAQuant calibration artifact consumed while frozen router INT8 storage 
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `torch`, `rotated_int8`, `w4a8_int8`, `compiled_packed`, `megablocks`, `grouped`, `flashinfer`, `flashinfer_grouped` ([`kernels.py`](mirai/core/moe/runtime/kernels.py))
+- **Allowed / range:** `auto`, `torch`, `rotated_int8`, `w4a8_int8`, `compiled_packed`, `megablocks`, `grouped`, `flashinfer`, `flashinfer_nvfp4`, `flashinfer_nvfp4_w4a16`, `flashinfer_grouped` ([`kernels.py`](mirai/core/moe/runtime/kernels.py))
 
 MoE execution backend. `rotated_int8` requires INT8 frozen weights with chunked access and moves the stored-weight rotation onto activations before batched multiplication. `compiled_packed` uses shape-specialized TorchInductor decode kernels for GGUF IQ4/IQ3 or microscaling storage (`mxfp8_e4m3`, MXFP4, NVFP4) before grouped GEMM and fails if compilation is unavailable. `megablocks` requires `megablocks.ops` and `grouped_gemm`. `grouped` selects a model-family-owned grouped-GEMM expert seam and has no generic implementation; MAGI-2 Preview implements it for training with frozen experts ([`grouped_moe.py`](mirai/core/models/magi2_preview/grouped_moe.py)) and other families reject it. With MAGI-2 NF4 experts, `auto` resolves to that seam and `torch` is rejected, because the vendored per-expert reference loop reads the dense expert tensors packed storage replaces.
 
@@ -4887,6 +4887,88 @@ from the per-expert reference. SM120/SM121 with expert LoRA, grouped FP8 and
 grouped MXFP8 are not supported by this option. On an exclusive supported GPU,
 run `MIRAI_REMOTE_GPU_TESTS=1 python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_moe.py -k real_bgmv_lora -q`
 for the BGMV/reference parity probe.
+
+`flashinfer_nvfp4` and `flashinfer_nvfp4_w4a16` explicitly select experimental
+B12x NVFP4 weight inference with FP4 and BF16 activations respectively. Both
+require `frozen_weight_quantization="nvfp4"`, resident uniform-format experts,
+`active_dequant` or `chunked_dequant` access, canonical SiLU gated MLPs, BF16
+inputs, SM120/SM121, CUDA 13, FlashInfer 0.7.6 and its CuTe DSL dependencies.
+Hidden width must be divisible by 128; intermediate width must be divisible by
+16, or by 32 for W4A16. The same execution-policy restrictions as `flashinfer`
+apply. Expert LoRA, remapping, masks, observers, streaming and CUDA graph capture
+are unsupported for inference. Training and gradient-bearing calls use the
+differentiable reference.
+
+```toml
+[memory]
+frozen_weight_quantization = "nvfp4"
+frozen_weight_quantization_strategy = "compressed_weights"
+expert_weight_access = "active_dequant"
+moe_kernel_backend = "flashinfer_nvfp4" # or "flashinfer_nvfp4_w4a16"
+```
+
+The two first projections must have exactly equal positive finite FP32 global
+scales for each expert. Stored E2M1 bytes and nonnegative finite UE4M3 block
+scale bytes are reordered and swizzled without requantization; the down
+projection keeps its own global scale. Independently quantized gate and up
+projections generally do not satisfy the shared-scale requirement and are
+rejected. W4A16 also rejects nonzero UE4M3 subnormal block scales and global
+scales outside its FP32 repacking range. W4A4 uses a unit global activation
+scale at both projections, with per-block quantization; its results are
+approximate relative to the weight-only reference. W4A16 retains BF16
+activations and may differ because of arithmetic and rounding order. W4A4's
+unit activation scale is not calibrated and may lose small activations.
+
+To prepare compatible gate/up weights from the original dense source, quantize
+each expert's `[up, gate]` rows together, split at `I * H / 16` blocks, and
+install both halves with the same global scale. For a `CompressedGroupedExperts`
+module with NVFP4 format, and dense tensors `up` and `gate` shaped `[E, I, H]`:
+
+```python
+import torch
+from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+    MicroscalingMeta, quantize_microscaling,
+)
+
+E, I, H = up.shape
+assert gate.shape == up.shape and H % 16 == 0
+parts = {"up": ([], []), "gate": ([], [])}
+globals_ = []
+for expert in range(E):
+    codes, scales, global_scale, _ = quantize_microscaling(
+        "nvfp4", torch.cat((up[expert], gate[expert]), dim=0),
+        nvfp4_scale_rule="standard",  # must match the module's configured rule
+    )
+    split = I * H // 16
+    for role, start in (("up", 0), ("gate", split)):
+        parts[role][0].append(codes[start:start + split])
+        parts[role][1].append(scales[start:start + split])
+    globals_.append(global_scale)
+meta = MicroscalingMeta("nvfp4", 16, (I, H), 0)
+for role in ("up", "gate"):
+    codes, scales = parts[role]
+    experts.load_microscaling_packed_weight(
+        experts.projection_for_role(role), packed=torch.stack(codes),
+        scales=torch.stack(scales), global_scales=torch.stack(globals_),
+        shape=(E, I, H), meta=meta,
+    )
+```
+
+This procedure quantizes the dense source again; it is not a lossless conversion
+of independently quantized artifacts. The down projection is prepared normally.
+To persist a complete model, use `save_compressed_weights_packed_state` on the
+model root and select the resulting artifact with
+`frozen_weight_packed_state_path`.
+
+Mirai estimates weight packing and route-related temporaries before allocation
+and rejects an estimate above 4 GiB. Resident source weights, FlashInfer's own
+workspace and allocator overhead are additional. Each layer owns a device- and
+stream-bound workspace and returns an independent output. CPU contracts are
+`python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_moe.py -q`;
+on an exclusive SM120/SM121 GPU set `MIRAI_REMOTE_GPU_TESTS=1` and run the same
+file with `-k real_b12x_nvfp4`. Compare a representative video inference against
+the weight-only reference for output quality, latency and peak device memory
+before relying on either mode.
 
 `flashinfer_grouped` is an experimental, explicit option for native routed
 SiLU-gated experts stored as `fp8` or `mxfp8_e4m3`. It requires

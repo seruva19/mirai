@@ -2444,6 +2444,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "flashinfer_nvfp4_expert_inference",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/execution/flashinfer_moe.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "prepare_nvfp4_pack",
+        "execute_nvfp4_experts"
+      ],
+      "config_keys": [
+        "memory.moe_kernel_backend"
+      ],
+      "disabled_config": {
+        "memory.moe_kernel_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/contracts/flashinfer_moe.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/execution/experts.py",
+      "readme_claim": "FlashInfer NVFP4 expert inference",
+      "readme_claims": [],
+      "provenance": "https://github.com/flashinfer-ai/flashinfer/blob/v0.7.6/flashinfer/fused_moe/cute_dsl/b12x_moe.py",
+      "promotion_evidence": ""
+    },
+    {
       "name": "fp32_router_master_parameters",
       "kind": "moe_policy",
       "owner": "mirai/core/training/optim/router_fp32_master.py",

@@ -16,6 +16,8 @@ MOE_KERNEL_BACKENDS = {
     "compiled_packed",
     "megablocks",
     "flashinfer",
+    "flashinfer_nvfp4",
+    "flashinfer_nvfp4_w4a16",
     "flashinfer_grouped",
     # Selects a model-family-owned grouped-GEMM expert execution seam; it has no
     # generic direct-routed implementation in this registry.
@@ -240,6 +242,22 @@ class FlashinferGroupedKernelBackend:
         return runner(tokens, top_scores, top_indices)
 
 
+class FlashinferNVFP4KernelBackend:
+    """Direct-routed B12x NVFP4 experts with explicit activation precision."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+        self.name = "flashinfer_nvfp4" if mode == "nvfp4" else "flashinfer_nvfp4_w4a16"
+
+    def execute_direct(
+        self, experts: Any, tokens: Any, top_scores: Any, top_indices: Any
+    ) -> Any:
+        runner = getattr(experts, "run_direct_routed_flashinfer_nvfp4", None)
+        if not callable(runner):
+            raise RuntimeError(f"{self.name} requires a direct-routed NVFP4 expert provider.")
+        return runner(tokens, top_scores, top_indices, mode=self.mode)
+
+
 def build_moe_kernel_backend(
     value: str | None,
     *,
@@ -251,6 +269,7 @@ def build_moe_kernel_backend(
     | W4A8Int8KernelBackend
     | CompiledPackedKernelBackend
     | FlashinferKernelBackend
+    | FlashinferNVFP4KernelBackend
     | FlashinferGroupedKernelBackend
     | None
 ):
@@ -279,6 +298,10 @@ def build_moe_kernel_backend(
         if not direct_routed:
             raise ValueError("flashinfer requires direct-routed compressed experts.")
         return FlashinferKernelBackend()
+    if backend in {"flashinfer_nvfp4", "flashinfer_nvfp4_w4a16"}:
+        if not direct_routed:
+            raise ValueError(f"{backend} requires direct-routed compressed experts.")
+        return FlashinferNVFP4KernelBackend("nvfp4" if backend == "flashinfer_nvfp4" else "w4a16")
     if backend == "flashinfer_grouped":
         if not direct_routed:
             raise ValueError("flashinfer_grouped requires direct-routed compressed experts.")
