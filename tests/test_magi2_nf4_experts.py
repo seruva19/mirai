@@ -99,6 +99,133 @@ def test_grouped_fallback_combines_in_fixed_slot_order(monkeypatch, device):
         torch.use_deterministic_algorithms(previous, warn_only=warn_only)
 
 
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_grouped_routing_fixed_boundaries_keep_order_and_masked_slots(monkeypatch, index_dtype):
+    from types import SimpleNamespace
+
+    backend = Magi2GroupedMoEBackend(Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"))
+    module = SimpleNamespace(num_experts=3)
+    rows = torch.arange(18, dtype=torch.float32).reshape(3, 2, 3)
+    probs = torch.full((2, 3, 2), 0.5)
+    calls = []
+    monkeypatch.setattr(backend, "_resolve", lambda *args: ("bmm", "bmm"))
+
+    def features(_module, inputs, sorted_rows, experts, order, offsets, _forward, _dx):
+        calls.append((sorted_rows.clone(), experts.clone(), order.clone(), offsets.clone()))
+        factors = experts.index_select(0, order).to(inputs.dtype) + 1
+        return inputs.flatten(0, 1).index_select(0, sorted_rows) * factors[:, None]
+
+    monkeypatch.setattr(backend, "_grouped_branch_features", features)
+    cases = (
+        ([[[2, 0], [1, 1], [0, 2]], [[1, 2], [0, 0], [2, 1]]], [2, 4, 6, 8, 10, 12]),
+        ([[[0, 0], [0, 0], [0, 0]], [[2, 2], [2, 2], [2, 2]]], [6, 6, 6, 6, 6, 12]),
+    )
+    for route, expected_ends in cases:
+        indices = torch.tensor(route, dtype=index_dtype)
+        actual = backend.execute(module, rows, probs, indices)
+        sorted_rows, experts, order, ends = calls[-1]
+        flat = [int(indices[head, token, slot]) + head * 3
+                for head in range(2) for token in range(3) for slot in range(2)]
+        assignment_rows = [token * 2 + head for head in range(2) for token in range(3) for _ in range(2)]
+        expected_order = sorted(range(len(flat)), key=flat.__getitem__)
+        assert experts.tolist() == flat
+        assert order.tolist() == expected_order
+        assert sorted_rows.tolist() == [assignment_rows[i] for i in expected_order]
+        assert ends.shape == (6,) and ends.dtype == torch.int32
+        assert ends.tolist() == expected_ends
+        direct = backend._grouped_offsets(torch.tensor(flat, dtype=index_dtype), 6)
+        assert direct.dtype == torch.int32 and direct.tolist() == expected_ends
+        expected = torch.zeros_like(rows)
+        for head in range(2):
+            for token in range(3):
+                for slot in range(2):
+                    factor = int(indices[head, token, slot]) + head * 3 + 1
+                    expected[token, head] += rows[token, head] * factor * 0.5
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    plan = backend.plan_branches(module, rows, probs, indices)
+    mask = torch.tensor([True, False, True, False, False, True, False, True, False, True, False, True])
+    for selected_mask in (mask, torch.zeros_like(mask)):
+        actual = plan.compute_branch_features(selected_mask)
+        sorted_rows, experts, order, ends = calls[-1]
+        selected = selected_mask.nonzero(as_tuple=True)[0]
+        assert experts.tolist() == plan.flat_experts.index_select(0, selected).tolist()
+        assert order.tolist() == sorted(range(selected.numel()), key=experts.tolist().__getitem__)
+        assert sorted_rows.tolist() == plan.rows.index_select(0, selected).index_select(0, order).tolist()
+        counts = [experts.tolist().count(group) for group in range(6)]
+        assert ends.shape == (6,) and ends.dtype == torch.int32
+        assert ends.tolist() == [sum(counts[:group + 1]) for group in range(6)]
+        expected = torch.zeros((12, 3))
+        for slot in selected.tolist():
+            expected[slot] = rows.flatten(0, 1)[plan.rows[slot]] * (int(plan.flat_experts[slot]) + 1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("indices", [[-1, 0], [0, 6]])
+def test_grouped_routing_rejects_out_of_range_group_ids(indices):
+    with pytest.raises((IndexError, RuntimeError)):
+        Magi2GroupedMoEBackend._grouped_offsets(torch.tensor(indices), 6)
+
+
+def test_grouped_routing_rejects_non_integer_group_ids():
+    with pytest.raises(TypeError, match="integer dtype"):
+        Magi2GroupedMoEBackend._grouped_offsets(torch.tensor([0.0]), 6)
+
+
+@pytest.mark.skipif(not _CUDA, reason="requires CUDA")
+def test_grouped_routing_capture_replays_changed_expert_counts(monkeypatch):
+    from types import SimpleNamespace
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    backend = Magi2GroupedMoEBackend(Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"))
+    module = SimpleNamespace(num_experts=3)
+    rows = torch.arange(18, device=device, dtype=torch.float32).reshape(3, 2, 3)
+    probs = torch.full((2, 3, 2), 0.5, device=device)
+    routes = (
+        ([[[2, 0], [1, 1], [0, 2]], [[1, 2], [0, 0], [2, 1]]], [2, 4, 6, 8, 10, 12]),
+        ([[[0, 0], [0, 0], [0, 0]], [[2, 2], [2, 2], [2, 2]]], [6, 6, 6, 6, 6, 12]),
+    )
+    static_indices = torch.tensor(routes[0][0], device=device)
+    captured = {}
+    monkeypatch.setattr(backend, "_resolve", lambda *args: ("bmm", "bmm"))
+
+    def features(_module, inputs, sorted_rows, experts, order, offsets, _forward, _dx):
+        captured["order"] = order
+        captured["ends"] = offsets
+        factors = experts.index_select(0, order).to(inputs.dtype) + 1
+        return inputs.flatten(0, 1).index_select(0, sorted_rows) * factors[:, None]
+
+    monkeypatch.setattr(backend, "_grouped_branch_features", features)
+    warm = torch.cuda.Stream(device=device)
+    warm.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(warm):
+        backend.execute(module, rows, probs, static_indices)
+    torch.cuda.current_stream(device).wait_stream(warm)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = backend.execute(module, rows, probs, static_indices)
+    addresses = (captured["order"].data_ptr(), captured["ends"].data_ptr(), output.data_ptr())
+
+    for route, expected_ends in routes:
+        static_indices.copy_(torch.tensor(route, device=device))
+        graph.replay()
+        flat = [route[head][token][slot] + head * 3
+                for head in range(2) for token in range(3) for slot in range(2)]
+        expected_order = torch.tensor(sorted(range(len(flat)), key=flat.__getitem__), device=device)
+        assert (captured["order"].data_ptr(), captured["ends"].data_ptr(), output.data_ptr()) == addresses
+        assert captured["ends"].shape == (6,) and captured["ends"].dtype == torch.int32
+        torch.testing.assert_close(captured["order"], expected_order, rtol=0, atol=0)
+        torch.testing.assert_close(captured["ends"], torch.tensor(expected_ends, device=device, dtype=torch.int32),
+                                   rtol=0, atol=0)
+        expected = torch.zeros_like(rows)
+        for head in range(2):
+            for token in range(3):
+                for slot in range(2):
+                    factor = route[head][token][slot] + head * 3 + 1
+                    expected[token, head] += rows[token, head] * factor * 0.5
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("normalize", [False, True])
 def test_triton_expert_router_matches_sigmoid_selection_and_normalization(normalize):
     import sys

@@ -645,6 +645,14 @@ class Magi2GroupedMoEBackend:
         )
 
     @staticmethod
+    def _grouped_offsets(experts: torch.Tensor, groups: int) -> torch.Tensor:
+        if experts.dtype == torch.bool or experts.is_floating_point() or experts.is_complex():
+            raise TypeError("MAGI-2 expert indices must use an integer dtype.")
+        counts = torch.zeros(groups, device=experts.device, dtype=torch.int64)
+        counts.scatter_add_(0, experts.to(torch.int64), torch.ones_like(experts, dtype=torch.int64))
+        return counts.cumsum(0).to(torch.int32)
+
+    @staticmethod
     def _physical_expert_layout(module, flat_experts, groups):
         aliases = getattr(module, "_mirai_expert_alias_indices", None)
         if aliases is None:
@@ -774,8 +782,7 @@ class Magi2GroupedMoEBackend:
         order = flat_experts.argsort(stable=True)
         sorted_rows = rows[order]
         sorted_probs = topk_probs.reshape(-1)[order]
-        counts = torch.bincount(flat_experts, minlength=groups)
-        offsets = counts.cumsum(0).to(torch.int32)
+        offsets = self._grouped_offsets(flat_experts, groups)
 
         if self.plan.routed_gemm != "disabled" and hasattr(module, "W_gate"):
             from mirai.core.moe.runtime.routed_gemm import (
@@ -953,7 +960,7 @@ class Magi2ExpertBranchPlan:
         return self.flat_experts
 
     def _grouped_offsets(self, experts: torch.Tensor) -> torch.Tensor:
-        return torch.bincount(experts, minlength=self.groups).cumsum(0).to(torch.int32)
+        return self.backend._grouped_offsets(experts, self.groups)
 
     def compute_branch_features(self, slot_mask: torch.Tensor | None) -> torch.Tensor:
         """Expert output of the selected routed slots, canonical order.

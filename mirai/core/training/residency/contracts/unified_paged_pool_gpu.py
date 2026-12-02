@@ -259,6 +259,20 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
     assert pool.current_handle(second_key).pages != first_pages
     assert binding._capture is graph
     assert not torch.equal(first, second)
+
+    module, reference = torch.nn.Module(), torch.nn.Module()
+    module.num_experts = reference.num_experts = 4
+    setattr(module, MAGI2_NF4_STORE_ATTR, stores[1])
+    setattr(reference, MAGI2_NF4_STORE_ATTR, copy.deepcopy(stores[1]).to(device))
+    scores = torch.ones((1, 13, 1), device=device, dtype=torch.float32)
+    for route in ([0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0], [3] * 13):
+        selected = torch.tensor(route, device=device).view(1, 13, 1)
+        with torch.no_grad():
+            expected = eager.execute(reference, rows, scores, selected)
+            actual = paged.execute(module, rows, scores, selected)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert binding._capture is graph
+
     assert planner.snapshot()["reserved_bytes"] == pool.capacity_bytes <= binding.max_arena_bytes
     finished = torch.cuda.Event()
     finished.record(stream)
