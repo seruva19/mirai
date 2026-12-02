@@ -118,6 +118,27 @@ class _PackedLayout:
     fields: tuple[_PackedField, ...]
 
 
+def _execute_packed_mlp(
+    store: Any, layout: _PackedLayout, payload: tuple[torch.Tensor, ...],
+    rows: torch.Tensor, ends: torch.Tensor, activation_backend: str,
+) -> torch.Tensor:
+    from .grouped_moe import _ConfiguredSwiGlu7
+
+    fields: dict[str, list[torch.Tensor]] = {key: [] for key in ("W_gate", "W_up", "W_down")}
+    for descriptor, value in zip(layout.fields, payload, strict=True):
+        fields[descriptor.projection].append(value.view(descriptor.dtype).reshape(descriptor.shape))
+
+    def project(key: str, values: torch.Tensor) -> torch.Tensor:
+        return store.fused_packed_projection_from_fields(
+            key, fields[key], values, ends, max_group_rows=rows.shape[0],
+            transposed=False, persistent=True,
+        )
+
+    gate, up = project("W_gate", rows), project("W_up", rows)
+    hidden = _ConfiguredSwiGlu7.apply(gate, up, store.expert_weight_dtype("W_down"), activation_backend)
+    return project("W_down", hidden)
+
+
 class Magi2PackedPageBinding:
     """One explicitly budgeted page arena shared by sequential MAGI expert layers.
 
@@ -280,21 +301,8 @@ class Magi2PackedPageBinding:
         return safe
 
     def _compute(self, store: Any, payload: tuple[torch.Tensor, ...]) -> torch.Tensor:
-        from .grouped_moe import _ConfiguredSwiGlu7
-
-        fields: dict[str, list[torch.Tensor]] = {key: [] for key in ("W_gate", "W_up", "W_down")}
-        for descriptor, value in zip(self._layout.fields, payload, strict=True):
-            fields[descriptor.projection].append(value.view(descriptor.dtype).reshape(descriptor.shape))
-
-        def project(key: str, values: torch.Tensor) -> torch.Tensor:
-            return store.fused_packed_projection_from_fields(
-                key, fields[key], values, self._static_ends, max_group_rows=self._static_rows.shape[0],
-                transposed=False, persistent=True,
-            )
-
-        gate, up = project("W_gate", self._static_rows), project("W_up", self._static_rows)
-        hidden = _ConfiguredSwiGlu7.apply(gate, up, store.expert_weight_dtype("W_down"), self.activation_backend)
-        return project("W_down", hidden)
+        return _execute_packed_mlp(store, self._layout, payload, self._static_rows,
+                                   self._static_ends, self.activation_backend)
 
     def run(self, store: Any, rows: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
         if (torch.is_grad_enabled() or not rows.is_cuda or rows.device != self.device
@@ -376,3 +384,83 @@ class Magi2PackedPageBinding:
             self._pool = self._executor = self._workspace = self._layout = None
             self._stream = None
             self._closed = True
+
+
+class Magi2SequentialGraphStaging:
+    """Internal fixed-store packed MLP staging for one externally defined graph."""
+
+    def __init__(self, pool: Any, stores: tuple[Any, ...], *, stream: Any,
+                 source_epoch: int, max_pinned_bytes: int, activation_backend: str = "torch") -> None:
+        from mirai.core.moe.runtime.graph_compatible_offload import SequentialGraphStaging
+
+        if not isinstance(stores, tuple) or not stores:
+            raise ValueError("Sequential MAGI graphs require a nonempty tuple of packed stores.")
+        if activation_backend not in {"torch", "triton"}:
+            raise ValueError("Sequential MAGI graphs require the torch or triton activation backend.")
+        descriptions = tuple(Magi2PackedPageBinding._describe(store) for store in stores)
+        layout = descriptions[0][0]
+        if any(description[0] != layout for description in descriptions):
+            raise ValueError("Sequential MAGI stores must have the same codec and field layout.")
+        self._stores, self._layout = stores, layout
+        self._sources = tuple(description[1] for description in descriptions)
+        self.activation_backend = activation_backend
+        self._staging = SequentialGraphStaging(
+            pool, self._sources, stream=stream, source_epoch=source_epoch,
+            max_pinned_bytes=max_pinned_bytes, validate_sources=self._validate_stores,
+        )
+        try:
+            self._validate_stores()
+        except BaseException:
+            self._staging.close()
+            raise
+
+    @property
+    def host_bytes(self) -> int:
+        """Bytes in owned pinned tensor storages, excluding allocator caching."""
+        return self._staging.host_bytes
+
+    @property
+    def device_bytes(self) -> int:
+        """Physical pool bytes exclusively leased to the staging slot."""
+        return self._staging.device_bytes
+
+    @property
+    def completion_event(self) -> Any:
+        """Fence for a producer stream to wait on before rewriting graph inputs."""
+        return self._staging.completion_event
+
+    def _validate_stores(self) -> None:
+        for store, expected in zip(self._stores, self._sources, strict=True):
+            try:
+                layout, tensors = Magi2PackedPageBinding._describe(store)
+            except (TypeError, ValueError, RuntimeError) as error:
+                raise RuntimeError("A packed graph source changed; create a new staging owner.") from error
+            if layout != self._layout or any(a is not b for a, b in zip(tensors, expected, strict=True)):
+                raise RuntimeError("A packed graph source changed; create a new staging owner.")
+
+    def stage(self, index: int, rows: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
+        """Stage one store and record its packed MLP on the capture stream."""
+        if (type(index) is not int or not 0 <= index < len(self._stores)
+                or rows.device != self._staging.pool.device or rows.ndim != 2 or not rows.shape[0]
+                or rows.dtype not in (torch.float16, torch.bfloat16)
+                or rows.shape[1] != self._layout.weight_shapes[0][1]
+                or ends.device != rows.device or ends.ndim != 1
+                or ends.numel() != self._layout.groups or ends.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("Sequential MAGI graph inputs do not match the packed expert layout.")
+        return self._staging.stage(
+            index,
+            lambda payload: _execute_packed_mlp(self._stores[index], self._layout, payload, rows,
+                                                Magi2PackedPageBinding._validate_boundaries(ends, rows.shape[0]),
+                                                self.activation_backend),
+        )
+
+    def capture(self, compute: Any, *, inputs: tuple[torch.Tensor, ...], source_epoch: int,
+                input_ready: Any | None = None) -> None:
+        self._staging.capture(compute, inputs=inputs, source_epoch=source_epoch, input_ready=input_ready)
+
+    def replay(self, *, source_epoch: int, input_ready: Any | None = None,
+               output_stream: Any | None = None) -> tuple[torch.Tensor, ...]:
+        return self._staging.replay(source_epoch=source_epoch, input_ready=input_ready, output_stream=output_stream)
+
+    def close(self) -> None:
+        self._staging.close()

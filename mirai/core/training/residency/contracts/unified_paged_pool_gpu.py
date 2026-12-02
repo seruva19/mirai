@@ -188,6 +188,110 @@ def test_gpu_workspace_pressure_respects_inflight_reader_leases():
     pool.close()
 
 
+def test_sequential_packed_graph_records_transfers_and_replays_changed_inputs():
+    import copy
+
+    pytest.importorskip("triton")
+    from mirai.core.models.magi2_preview.grouped_moe import (
+        Magi2GroupedMoEPlan, Magi2QuantizedGroupedMoEBackend,
+    )
+    from mirai.core.models.magi2_preview.packed_mlp_graph import (
+        Magi2PackedPageBinding, Magi2SequentialGraphStaging,
+    )
+    from mirai.core.models.magi2_preview.quantized_experts import (
+        MAGI2_NF4_STORE_ATTR, MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+    )
+    from mirai.core.moe.runtime.graph_compatible_offload import SequentialGraphStaging
+
+    torch.manual_seed(931)
+    device = torch.device("cuda", torch.cuda.current_device())
+    stores = []
+    for _ in range(2):
+        store = Magi2PackedExpertStore(num_groups=4, quant_format="int4")
+        for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+            shape = (4, 32, 64) if key != "W_down" else (4, 64, 32)
+            store.quantize_dense(key, torch.randn(shape, dtype=torch.bfloat16))
+        stores.append(store)
+    sources = tuple(Magi2PackedPageBinding._describe(store)[1] for store in stores)
+    assert any(not torch.equal(a, b) for a, b in zip(*sources, strict=True))
+    host_bytes = sum(t.numel() * t.element_size() for source in sources for t in source)
+    logical = SequentialGraphStaging._layout(sources[0])[1]
+    capacity = ((logical + 255) // 256) * 256
+    planner = DeviceResidencyPlanner(capacity)
+    pool = UnifiedPagedPool(planner=planner, owner="sequential-packed-contract", capacity_bytes=capacity,
+                            page_bytes=256, device=device)
+    owner, producer, consumer = (torch.cuda.Stream(device=device) for _ in range(3))
+    with pytest.raises(MemoryError, match="host byte limit"):
+        Magi2SequentialGraphStaging(pool, tuple(stores), stream=owner, source_epoch=4,
+                                    max_pinned_bytes=host_bytes - 1)
+    binding = Magi2SequentialGraphStaging(pool, tuple(stores), stream=owner, source_epoch=4,
+                                         max_pinned_bytes=host_bytes)
+    assert binding.host_bytes == host_bytes
+    assert binding.device_bytes == capacity == pool.snapshot()["workspace_bytes"]
+    assert planner.snapshot()["reserved_bytes"] == capacity
+    assert pool.snapshot()["writer_leases"] == 1
+    plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+    eager = Magi2QuantizedGroupedMoEBackend(plan, fused_int4=True, persistent_packed=True)
+    references = []
+    for store in stores:
+        module = torch.nn.Module()
+        setattr(module, MAGI2_NF4_STORE_ATTR, copy.deepcopy(store).to(device))
+        references.append(module)
+    owner.wait_stream(torch.cuda.current_stream(device))
+    producer.wait_stream(torch.cuda.current_stream(device))
+    results = []
+    with torch.no_grad(), torch.cuda.stream(owner):
+        rows = torch.randn(13, 64, device=device, dtype=torch.bfloat16)
+        ends = torch.tensor([2, 5, 9, 13], device=device, dtype=torch.int32)
+        indices = torch.arange(13, device=device)
+
+        def compute():
+            first = binding.stage(0, rows, ends)
+            second = binding.stage(1, first, ends)
+            return first, second
+
+        binding.capture(compute, inputs=(rows, ends), source_epoch=4)
+        graph = binding._staging._graph
+        assert binding._staging._sequence == [0, 1]
+        with pytest.raises(ValueError, match="epoch"):
+            binding.replay(source_epoch=5)
+        done = None
+        for route in ([2, 5, 9, 13], [0, 4, 10, 13]):
+            producer.wait_event(binding.completion_event)
+            if done is not None:
+                producer.wait_event(done)
+            with torch.cuda.stream(producer):
+                rows.copy_(torch.randn_like(rows))
+                ends.copy_(torch.tensor(route, device=device, dtype=torch.int32))
+                ready = torch.cuda.Event()
+                ready.record(producer)
+            actual_first, actual_second = binding.replay(source_epoch=4, input_ready=ready,
+                                                        output_stream=consumer)
+            expected_first = eager.branch_features(references[0], rows[:, None, :], indices, ends, "bmm", "bmm")
+            expected_second = eager.branch_features(references[1], expected_first[:, None, :], indices, ends,
+                                                    "bmm", "bmm")
+            done = torch.cuda.Event()
+            done.record(owner)
+            with torch.cuda.stream(consumer):
+                consumed_first, consumed_second = actual_first.clone(), actual_second.clone()
+            results.append((consumed_first, consumed_second, expected_first, expected_second))
+            assert binding._staging._graph is graph
+    with torch.no_grad(), pytest.raises(RuntimeError, match="owning CUDA stream"):
+        binding.replay(source_epoch=4)
+    first_source = sources[0][0]
+    first_source.add_(1)
+    with torch.no_grad(), torch.cuda.stream(owner), pytest.raises(RuntimeError, match="source changed"):
+        binding.replay(source_epoch=4)
+    binding.close()
+    consumer.synchronize()
+    for actual_first, actual_second, expected_first, expected_second in results:
+        torch.testing.assert_close(actual_first, expected_first, rtol=0, atol=0)
+        torch.testing.assert_close(actual_second, expected_second, rtol=0, atol=0)
+    assert pool.snapshot()["workspace_bytes"] == 0
+    pool.close()
+    assert planner.snapshot()["reserved_bytes"] == 0
+
+
 @pytest.mark.parametrize("format,native_layout", [
     ("int4", False), ("nvfp4", False), ("nvfp4", True), ("mxfp4", False),
     ("gguf_iq2", False), ("gguf_iq3", False), ("gguf_iq4", False),
