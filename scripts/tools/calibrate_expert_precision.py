@@ -42,6 +42,7 @@ def calibrate_expert_precision(
     contrast_max_frontier_states: int = 4096,
     contrast_beam_width: int = 16,
     contrast_max_model_evaluations: int = 512,
+    contrast_sensitivity: str = "reconstruction",
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Run an isolated leased calibration session and write a schema-v2 plan."""
@@ -111,6 +112,7 @@ def calibrate_expert_precision(
                     contrast_max_frontier_states=int(contrast_max_frontier_states),
                     contrast_beam_width=int(contrast_beam_width),
                     contrast_max_model_evaluations=int(contrast_max_model_evaluations),
+                    contrast_sensitivity=contrast_sensitivity,
                     overwrite=bool(overwrite),
                 ).to_dict()
         finally:
@@ -144,6 +146,11 @@ def main() -> int:
     parser.add_argument("--contrast-max-frontier-states", type=int, default=4096)
     parser.add_argument("--contrast-beam-width", type=int, default=16)
     parser.add_argument("--contrast-max-model-evaluations", type=int, default=512)
+    parser.add_argument(
+        "--contrast-sensitivity", choices=("reconstruction", "task_gradient"),
+        default="reconstruction",
+        help="Expert sensitivity used by contrast calibration (default: reconstruction).",
+    )
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
     formats = None if args.formats is None else tuple(
@@ -167,6 +174,7 @@ def main() -> int:
         contrast_max_frontier_states=args.contrast_max_frontier_states,
         contrast_beam_width=args.contrast_beam_width,
         contrast_max_model_evaluations=args.contrast_max_model_evaluations,
+        contrast_sensitivity=args.contrast_sensitivity,
         overwrite=args.overwrite,
     )
     print(json.dumps(report, indent=2, sort_keys=True))

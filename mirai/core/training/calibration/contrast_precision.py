@@ -45,6 +45,7 @@ class ContrastPrecisionReport:
     contrast_exponent: float
     source_snapshot_bytes: int
     modules: dict[str, dict[str, Any]]
+    sensitivity: str = "reconstruction"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -55,6 +56,7 @@ class ContrastPrecisionReport:
             "model_output_mse": self.model_output_mse,
             "contrast_exponent": self.contrast_exponent,
             "source_snapshot_bytes": self.source_snapshot_bytes,
+            "sensitivity": self.sensitivity,
             "modules": self.modules,
         }
 
@@ -64,6 +66,7 @@ def run_contrast_precision_calibration_session(
     max_accumulator_gib: float, budget_bytes: int, allowed_formats: Sequence[str],
     rows_per_expert: int = 32, max_frontier_states: int = 4096,
     beam_width: int = 16, max_model_evaluations: int = 512,
+    sensitivity: str = "reconstruction",
     overwrite: bool = False,
 ) -> ContrastPrecisionReport:
     """Produce a lineage-bound plan after bounded measurement and model replay."""
@@ -77,6 +80,9 @@ def run_contrast_precision_calibration_session(
     steps = int(calibration_steps)
     workspace_limit = int(float(max_accumulator_gib) * (1024**3))
     formats = tuple(dict.fromkeys(str(value).strip().lower() for value in allowed_formats))
+    sensitivity_mode = str(sensitivity).strip().lower()
+    if sensitivity_mode not in {"reconstruction", "task_gradient"}:
+        raise ValueError("Contrast sensitivity must be 'reconstruction' or 'task_gradient'.")
     if steps <= 0 or budget_bytes <= 0 or workspace_limit <= 0:
         raise ValueError("Contrast calibration requires positive steps and byte bounds.")
     if not formats or any(value not in EXPERT_TENSOR_PRECISION_FORMATS for value in formats):
@@ -100,10 +106,26 @@ def run_contrast_precision_calibration_session(
     if provider is None or not provider.supports_expert_precision_calibration(config):
         raise ValueError("The configured provider does not support expert precision calibration.")
     trainer = session.trainer
+    if sensitivity_mode == "task_gradient":
+        if (
+            bool(getattr(config.training, "compile", False))
+            or bool(getattr(config.training, "activation_compression", False))
+            or bool(getattr(config.training, "activation_cpu_offload", False))
+            or bool(getattr(config.model.params, "moe_fused_qkv_linear", False))
+            or bool(getattr(config.model.params, "inference_bf16_fastmath", False))
+            or str(getattr(config.memory, "activation_checkpointing_policy", "none")).strip().lower() != "none"
+        ):
+            raise ValueError("Task-gradient contrast requires eager execution without saved-activation or fused-weight policies.")
+        if getattr(getattr(trainer, "training_policies", None), "active_names", ()):
+            raise ValueError("Task-gradient contrast requires inactive training policies.")
     targets = _normalize_targets(provider.build_expert_precision_calibration_targets(trainer.pipeline))
     model = trainer.pipeline.get_training_model()
     if model is None:
         raise ValueError("Contrast calibration requires an exposed training model.")
+    if sensitivity_mode == "task_gradient" and any(
+        bool(getattr(module, "gradient_checkpointing", False)) for module in model.modules()
+    ):
+        raise ValueError("Task-gradient contrast requires gradient checkpointing to be disabled.")
     registered_storage = {
         (str(value.device), value.untyped_storage().data_ptr())
         for value in (*model.parameters(), *model.buffers())
@@ -122,6 +144,11 @@ def run_contrast_precision_calibration_session(
         getter = getattr(target.host, "get_importance_calibration_observer", None)
         if not callable(getter) or getter() is not None:
             raise ValueError(f"Contrast calibration target {name!r} requires an unused observable host.")
+        if sensitivity_mode == "task_gradient":
+            output_getter = getattr(target.host, "get_expert_output_observer", None)
+            output_setter = getattr(target.host, "set_expert_output_observer", None)
+            if not callable(output_getter) or not callable(output_setter) or output_getter() is not None:
+                raise ValueError(f"Task-gradient contrast target {name!r} requires an unused routed-output host.")
         for projection in PROJECTIONS:
             weight = torch.as_tensor(target.weights[projection])
             if weight.requires_grad or not weight.is_floating_point() or weight.device.type == "meta":
@@ -151,6 +178,20 @@ def run_contrast_precision_calibration_session(
     generators = {generator: generator.get_state() for target in targets.values() for generator in target.replay_generators}
     sampling_context = resolve_step_sampling_context(session)
     build_batch = _build_training_batch_factory(session=session, sampling_context=sampling_context)
+
+    def prepare_inputs(batch: Any) -> Any:
+        if sensitivity_mode == "task_gradient":
+            return trainer.prepare_objective_calibration_inputs(batch, training=False)
+        return trainer.prepare_calibration_inputs(batch, training=False)
+
+    observation_prefixes = ("last_", "training_", "_last_", "_training_")
+    runtime_observations = (
+        [
+            (module, {key: value for key, value in vars(module).items() if key.startswith(observation_prefixes)})
+            for module in model.modules()
+        ]
+        if sensitivity_mode == "task_gradient" else []
+    )
     validation_state = trainer.begin_validation()
     attached = []
     snapshots = {}
@@ -162,7 +203,7 @@ def run_contrast_precision_calibration_session(
             attached.append(target)
         with torch.no_grad():
             for step in range(steps):
-                inputs = trainer.prepare_calibration_inputs(build_batch(step), training=False)
+                inputs = prepare_inputs(build_batch(step))
                 prediction = trainer.predict_calibration_inputs(inputs)
                 if not isinstance(prediction, torch.Tensor) or not prediction.numel() or not bool(torch.isfinite(prediction).all().item()):
                     raise ValueError("Contrast calibration requires finite tensor model predictions.")
@@ -180,6 +221,84 @@ def run_contrast_precision_calibration_session(
         available = workspace_limit - sample_limit - snapshot_bytes - candidate_limit - teacher_bytes
         if available <= 0:
             raise ValueError("Contrast calibration predictions exceed --max-accumulator-gib.")
+        gradient_observers = {}
+        if sensitivity_mode == "task_gradient":
+            from mirai.core.training.calibration.contrast_gradient import (
+                ResidentSavedTensorGuard,
+                RoutedOutputGradientObserver,
+            )
+
+            trainer.end_validation(validation_state)
+            if rng is not None and rng_state is not None:
+                rng.setstate(rng_state)
+            for generator, state in generators.items():
+                generator.set_state(state)
+            validation_state = trainer.begin_validation()
+            gradient_observers = {
+                name: RoutedOutputGradientObserver(target.num_experts)
+                for name, target in targets.items()
+            }
+            parameters = list(model.parameters())
+            objective = getattr(trainer, "objective", None)
+            objective_parameters = getattr(objective, "get_named_trainable_parameters", None)
+            if callable(objective_parameters):
+                parameters.extend(parameter for _name, parameter in objective_parameters())
+            parameters = list({id(parameter): parameter for parameter in parameters}.values())
+            parameter_state = [(parameter, bool(parameter.requires_grad)) for parameter in parameters]
+            output_attached = []
+            try:
+                for parameter, _requires_grad in parameter_state:
+                    parameter.requires_grad_(False)
+                for name, target in targets.items():
+                    target.host.set_expert_output_observer(gradient_observers[name])
+                    output_attached.append(target)
+                for step in range(steps):
+                    batch = build_batch(step)
+                    inputs = trainer.prepare_objective_calibration_inputs(batch, training=False)
+                    if not isinstance(inputs.noisy_latents, torch.Tensor) or not inputs.noisy_latents.is_floating_point():
+                        raise TypeError("Task-gradient contrast requires floating tensor noisy latents.")
+                    inputs.noisy_latents = inputs.noisy_latents.detach().requires_grad_(True)
+                    guard = ResidentSavedTensorGuard(
+                        (*model.parameters(), *model.buffers(), *parameters), max_saved_bytes=available,
+                    )
+                    for observer in gradient_observers.values():
+                        observer.begin_batch(guard)
+                    try:
+                        with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(guard.pack, guard.unpack):
+                            prediction = trainer.predict_objective_calibration_inputs(inputs, training=False)
+                            teacher = teacher_outputs[step]
+                            if not isinstance(prediction, torch.Tensor) or prediction.shape != teacher.shape:
+                                raise ValueError("Task-gradient contrast requires a single compatible objective prediction.")
+                            if teacher.numel() * 24 >= available:
+                                raise ValueError("Task-gradient prediction workspace exceeds --max-accumulator-gib.")
+                            difference = prediction.detach().to(device="cpu", dtype=torch.float32) - teacher
+                            if not bool(torch.isfinite(difference).all().item()):
+                                raise ValueError("Task-gradient contrast produced a non-finite prediction.")
+                            mse = float(difference.double().square().mean().item())
+                            magnitude = float(teacher.double().square().mean().item())
+                            if mse > 1e-10 * max(1.0, magnitude):
+                                raise ValueError("Task-gradient objective prediction differs from the reference replay.")
+                            result = trainer.evaluate_calibration_task_loss(batch=batch, inputs=inputs, prediction=prediction)
+                            weighted = result.weighted_loss
+                            if not isinstance(weighted, torch.Tensor) or weighted.ndim != 1 or not weighted.numel():
+                                raise ValueError("Task-gradient contrast requires per-sample tensor losses.")
+                            loss = weighted.sum()
+                            if not bool(torch.isfinite(loss).item()):
+                                raise ValueError("Task-gradient contrast requires finite task loss.")
+                            torch.autograd.grad(loss, inputs.noisy_latents)
+                        for observer in gradient_observers.values():
+                            observer.finish_batch()
+                    except BaseException:
+                        for observer in gradient_observers.values():
+                            observer.abort_batch()
+                        raise
+            finally:
+                try:
+                    for target in reversed(output_attached):
+                        target.host.set_expert_output_observer(None)
+                finally:
+                    for parameter, requires_grad in parameter_state:
+                        parameter.requires_grad_(requires_grad)
         measured = {
             name: measure_joint_candidates(
                 target, samples[name], formats=formats,
@@ -189,12 +308,20 @@ def run_contrast_precision_calibration_session(
             for name, target in targets.items()
         }
         keys = [(name, expert_id) for name, rows in measured.items() for expert_id in rows]
-        sensitivity = [
-            max(item.distortion for item in measured[name][expert_id])
-            - min(item.distortion for item in measured[name][expert_id])
-            for name, expert_id in keys
-        ]
-        raw_weights, exponent = contrast_calibrated_weights(sensitivity)
+        if sensitivity_mode == "task_gradient":
+            gradient_values = {name: observer.sensitivity() for name, observer in gradient_observers.items()}
+            scores = [gradient_values[name][expert_id] for name, expert_id in keys]
+            mean_score = sum(scores) / len(scores)
+            if mean_score <= 0:
+                raise ValueError("Task-gradient contrast has no positive gradient support.")
+            scores = [value / mean_score for value in scores]
+        else:
+            scores = [
+                max(item.distortion for item in measured[name][expert_id])
+                - min(item.distortion for item in measured[name][expert_id])
+                for name, expert_id in keys
+            ]
+        raw_weights, exponent = contrast_calibrated_weights(scores)
         weights = dict(zip(keys, raw_weights, strict=True))
         frontiers = []
         frontier_bytes = 0
@@ -227,7 +354,7 @@ def run_contrast_precision_calibration_session(
                 for step, teacher in enumerate(teacher_outputs):
                     if teacher.numel() * 24 >= available - frontier_bytes:
                         raise ValueError("Model replay output workspace exceeds --max-accumulator-gib.")
-                    inputs = trainer.prepare_calibration_inputs(build_batch(step), training=False)
+                    inputs = prepare_inputs(build_batch(step))
                     prediction = trainer.predict_calibration_inputs(inputs)
                     if not isinstance(prediction, torch.Tensor) or tuple(prediction.shape) != tuple(teacher.shape):
                         raise ValueError("Model replay prediction shape differs from the reference.")
@@ -280,7 +407,7 @@ def run_contrast_precision_calibration_session(
         )
         modules = {}
         for name in targets:
-            module_sensitivity = [sensitivity[keys.index((name, expert_id))] for expert_id in measured[name]]
+            module_sensitivity = [scores[keys.index((name, expert_id))] for expert_id in measured[name]]
             modules[name] = {
                 "num_experts": len(measured[name]),
                 "formats": {projection: list(plan.formats_for_module(name)[projection]) for projection in PROJECTIONS},
@@ -288,6 +415,9 @@ def run_contrast_precision_calibration_session(
                 "frequency_sensitivity_agreement": frequency_sensitivity_agreement(samples[name].counts, module_sensitivity),
                 "pareto_candidates": len(frontiers[list(targets).index(name)]),
             }
+            if sensitivity_mode == "task_gradient":
+                modules[name]["gradient_route_counts"] = gradient_observers[name].counts.tolist()
+                modules[name]["gradient_sensitivity"] = module_sensitivity
     finally:
         try:
             try:
@@ -306,15 +436,23 @@ def run_contrast_precision_calibration_session(
                 for target in reversed(attached):
                     target.host.clear_importance_calibration_observer()
         finally:
-            trainer.end_validation(validation_state)
-            if rng is not None and rng_state is not None:
-                rng.setstate(rng_state)
-            for generator, state in generators.items():
-                generator.set_state(state)
+            try:
+                trainer.end_validation(validation_state)
+                if rng is not None and rng_state is not None:
+                    rng.setstate(rng_state)
+                for generator, state in generators.items():
+                    generator.set_state(state)
+            finally:
+                for module, observations in runtime_observations:
+                    for key in tuple(vars(module)):
+                        if key.startswith(observation_prefixes) and key not in observations:
+                            delattr(module, key)
+                    for key, value in observations.items():
+                        setattr(module, key, value)
     if router_tensor_fingerprint(_source_tensors(targets, include_router=True)) != source_fingerprint:
         raise RuntimeError("Contrast calibration changed its source-weight fingerprint.")
     plan.save(output)
     return ContrastPrecisionReport(
         str(output), steps, formats, plan.estimated_bytes, plan.weighted_error,
-        output_mse, exponent, snapshot_bytes, modules,
+        output_mse, exponent, snapshot_bytes, modules, sensitivity_mode,
     )

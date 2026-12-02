@@ -1,8 +1,8 @@
 """Joint expert distortion and coupled, byte-constrained precision search.
 
 Contrast calibration follows the power/Jeffreys-divergence construction of
-https://arxiv.org/abs/2610.20353, using measured distortion rather than gradient
-scores. The two-stage search follows https://arxiv.org/abs/2608.30564.
+https://arxiv.org/abs/2610.20353. The two-stage search follows
+https://arxiv.org/abs/2608.30564.
 """
 
 from __future__ import annotations

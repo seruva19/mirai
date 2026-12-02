@@ -1413,6 +1413,14 @@ class LingBotVideoSparseMoeBlock(nn.Module):
     def get_expert_output_observer(self):
         return self._mirai_expert_output_observer
 
+    def _expert_output_observer_active(self):
+        observer = self._mirai_expert_output_observer
+        return (
+            observer is not None
+            and bool(observer.is_enabled)
+            and (self.training or bool(getattr(observer, "capture_in_eval", False)))
+        )
+
     def set_diet_capture_observer(self, observer):
         if observer is not None and not callable(
             getattr(observer, "sample_token_indices", None)
@@ -2020,11 +2028,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             top_scores, top_indices = remap(top_scores, top_indices)
             routes_are_physical = True
         should_drop_slots = self.training if drop_slots is None else bool(drop_slots)
-        if (
-            self.training
-            and self._mirai_expert_output_observer is not None
-            and bool(self._mirai_expert_output_observer.is_enabled)
-        ):
+        if self._expert_output_observer_active():
             self._bind_expert_output_routes(top_indices, top_scores)
         kernel_backend = self._mirai_moe_kernel_backend
         if kernel_backend is not None and bool(getattr(kernel_backend, "direct_only", False)):
@@ -2077,9 +2081,8 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                     )
                 )
                 if (
-                    self.training
+                    self._expert_output_observer_active()
                     and observer_is_unhandled
-                    and bool(self._mirai_expert_output_observer.is_enabled)
                 ):
                     raise RuntimeError(
                         "Expert-output orthogonality is unsupported by a direct "
@@ -2110,11 +2113,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                     routed,
                     fallback=self._run_grouped_experts,
                 )
-                if (
-                    self.training
-                    and self._mirai_expert_output_observer is not None
-                    and bool(self._mirai_expert_output_observer.is_enabled)
-                ):
+                if self._expert_output_observer_active():
                     sorted_positions, _, _, _, top_k = routed.restore_state
                     self._mirai_expert_output_observer.capture_sorted(
                         expert_output,
@@ -2155,11 +2154,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                 )
                 + int(token_offset),
             )
-            if (
-                self.training
-                and self._mirai_expert_output_observer is not None
-                and bool(self._mirai_expert_output_observer.is_enabled)
-            ):
+            if self._expert_output_observer_active():
                 self._mirai_expert_output_observer.capture_sorted(
                     expert_output,
                     sorted_positions,
@@ -2200,11 +2195,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                 )
                 + int(token_offset),
             )
-            if (
-                self.training
-                and self._mirai_expert_output_observer is not None
-                and bool(self._mirai_expert_output_observer.is_enabled)
-            ):
+            if self._expert_output_observer_active():
                 self._mirai_expert_output_observer.capture_sorted(
                     expert_output,
                     sorted_positions,
@@ -2228,11 +2219,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                     "SwiGLU specialization requires a dispatch backend that "
                     "exposes expert intermediates."
                 )
-            if (
-                self.training
-                and self._mirai_expert_output_observer is not None
-                and bool(self._mirai_expert_output_observer.is_enabled)
-            ):
+            if self._expert_output_observer_active():
                 raise RuntimeError(
                     "Expert-output orthogonality requires a dispatch backend that "
                     "exposes sorted expert outputs."
@@ -2248,11 +2235,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                     "SwiGLU specialization requires a dispatch backend that "
                     "exposes expert intermediates."
                 )
-            if (
-                self.training
-                and self._mirai_expert_output_observer is not None
-                and bool(self._mirai_expert_output_observer.is_enabled)
-            ):
+            if self._expert_output_observer_active():
                 raise RuntimeError(
                     "Expert-output orthogonality requires a dispatch backend that "
                     "exposes sorted expert outputs."
@@ -2557,16 +2540,13 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         )
         chunk_policy = self._mirai_token_chunk_policy
         if chunk_policy is not None and bool(getattr(chunk_policy, "enabled", False)):
-            observer = self._mirai_expert_output_observer
             intermediate_observer = self._mirai_expert_intermediate_observer
             if (
-                self.training
-                and (
-                    (observer is not None and bool(observer.is_enabled))
-                    or (
-                        intermediate_observer is not None
-                        and bool(intermediate_observer.is_enabled)
-                    )
+                self._expert_output_observer_active()
+                or (
+                    self.training
+                    and intermediate_observer is not None
+                    and bool(intermediate_observer.is_enabled)
                 )
             ):
                 raise RuntimeError(

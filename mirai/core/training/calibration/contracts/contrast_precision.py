@@ -62,6 +62,51 @@ def test_routed_samples_count_w1_once_and_reject_missing_experts() -> None:
         samples.inputs(1)
 
 
+def test_task_gradient_observes_actual_lingbot_mixer_weights_once() -> None:
+    from mirai.core.training.calibration.contrast_gradient import RoutedOutputGradientObserver
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import LingBotVideoSparseMoeBlock
+
+    torch.manual_seed(7)
+    block = LingBotVideoSparseMoeBlock(
+        hidden_size=2, intermediate_size=4, num_experts=2, top_k=2,
+        moe_intermediate_size=3, score_func="softmax", norm_topk_prob=True,
+        n_group=None, topk_group=None, routed_scaling_factor=1.0, n_shared_experts=0,
+    ).eval()
+    with torch.no_grad():
+        for weight in (block.experts.w1, block.experts.w2, block.experts.w3):
+            weight.normal_()
+            weight.requires_grad_(False)
+    tokens = torch.tensor([[0.7, -0.3], [0.2, 0.9]], requires_grad=True)
+    indices = torch.tensor([[0, 1], [1, 0]])
+    scores = torch.tensor([[0.2, 0.8], [0.65, 0.35]])
+    observer = RoutedOutputGradientObserver(2)
+    block.set_expert_output_observer(observer)
+    observer.begin_batch()
+    output = block._run_selected_experts(tokens, scores, indices, drop_slots=False)
+    torch.autograd.grad(output.square().sum(), tokens)
+    observer.finish_batch()
+    expected = []
+    for expert in range(2):
+        rows, slots = (indices == expert).nonzero(as_tuple=True)
+        gradient = 2 * output.detach()[rows] * scores[rows, slots, None]
+        expected.append(gradient.double().square().mean().item())
+    torch.testing.assert_close(torch.tensor(observer.sensitivity()), torch.tensor(expected))
+    assert observer.counts.tolist() == [2, 2]
+
+
+def test_task_gradient_rejects_missing_active_route() -> None:
+    from mirai.core.training.calibration.contrast_gradient import RoutedOutputGradientObserver
+
+    observer = RoutedOutputGradientObserver(2)
+    observer.begin_batch()
+    observer.bind_routes(torch.tensor([[0, 1]]), torch.tensor([[0.2, 0.8]]))
+    observer.begin_routes(num_tokens=1, top_k=2, device="cpu")
+    observer.capture_routes(torch.ones(1, 2, requires_grad=True), torch.tensor([0]))
+    with pytest.raises(ValueError, match="missed active routes"):
+        observer.end_routes()
+    observer.abort_batch()
+
+
 def test_joint_measurement_rejects_encoder_workspace_before_pack(monkeypatch) -> None:
     import mirai.core.models.compressed_weights.quantization.sensitivity as sensitivity
 

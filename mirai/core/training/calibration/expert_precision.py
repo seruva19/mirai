@@ -277,6 +277,7 @@ def run_expert_precision_calibration_session(
     contrast_max_frontier_states: int = 4096,
     contrast_beam_width: int = 16,
     contrast_max_model_evaluations: int = 512,
+    contrast_sensitivity: str = "reconstruction",
     overwrite: bool = False,
 ) -> ExpertPrecisionCalibrationRunReport | ContrastPrecisionReport:
     """Collect imatrix or spectral evidence and emit a schema-v2 runtime plan."""
@@ -300,7 +301,8 @@ def run_expert_precision_calibration_session(
             allowed_formats=allowed_formats, rows_per_expert=contrast_rows_per_expert,
             max_frontier_states=contrast_max_frontier_states,
             beam_width=contrast_beam_width,
-            max_model_evaluations=contrast_max_model_evaluations, overwrite=overwrite,
+            max_model_evaluations=contrast_max_model_evaluations,
+            sensitivity=contrast_sensitivity, overwrite=overwrite,
         )
     if gate not in {"imatrix", "alphaq"}:
         raise ValueError(
