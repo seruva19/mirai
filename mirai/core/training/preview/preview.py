@@ -278,9 +278,14 @@ def run_native_denoise_loop(
     request.validate()
 
     rhymeflow_enabled = float(rhymeflow_keyframe_density) != 1.0
+    joint_rhymeflow = False
     if rhymeflow_enabled:
+        from mirai.core.inference.rhymeflow_scheduler import RhymeFlowJointSampler
+        joint_rhymeflow = (isinstance(pipeline, RhymeFlowJointSampler)
+                           and callable(getattr(pipeline, "sample_native_rhymeflow", None))
+                           and getattr(pipeline, "owns_native_conditioned_sampling", False))
         if (not 0 < float(rhymeflow_keyframe_density) < 1
-                or request.task != TEXT_TO_VIDEO or cfg_mode_key != "sequential"
+                or (not joint_rhymeflow and request.task != TEXT_TO_VIDEO) or cfg_mode_key != "sequential"
                 or solver_name != "euler" or forward_fn is not None
                 or diffusion_cache is not None or sparse_cache_coupling is not None
                 or expert_run is not None or block_sparse_run is not None
@@ -288,14 +293,14 @@ def run_native_denoise_loop(
                 or allot_plan is not None or allot_probe is not None
                 or cfg_schedule is not None and cfg_schedule.enabled
                 or getattr(pipeline, "_expert_feature_cache", None) is not None
-                or getattr(pipeline, "owns_native_conditioned_sampling", False)
-                or callable(getattr(pipeline, "sample_native_preview", None))
+                or (not joint_rhymeflow and getattr(pipeline, "owns_native_conditioned_sampling", False))
+                or (not joint_rhymeflow and callable(getattr(pipeline, "sample_native_preview", None)))
                 or getattr(pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
                 or getattr(pipeline, "high_noise_model", None) is not None):
-            raise ValueError("Partial RhymeFlow requires independent Euler text-to-video sampling with unscheduled sequential CFG and caches off.")
-        if not getattr(pipeline, "supports_rhymeflow_subset", False):
+            raise ValueError("Partial RhymeFlow requires Euler with unscheduled sequential CFG and competing caches and policies off; video-only providers require text-to-video.")
+        if not joint_rhymeflow and not getattr(pipeline, "supports_rhymeflow_subset", False):
             raise ValueError("The model provider does not implement full-context selected-frame evaluation for RhymeFlow.")
-        if getattr(pipeline, "rhymeflow_media_type", None) != "video":
+        if not joint_rhymeflow and getattr(pipeline, "rhymeflow_media_type", None) != "video":
             raise ValueError("Partial RhymeFlow requires a video-only provider; audio requires an audio-compatible evaluator.")
 
     if allot_measurement is not None and allot_plan is None and allot_probe is None:
@@ -355,7 +360,7 @@ def run_native_denoise_loop(
             "prepare_inference_conditioning() must return "
             "PreparedInferenceConditioning."
         )
-    if rhymeflow_enabled and (prepared.prompt_media is not None
+    if rhymeflow_enabled and not joint_rhymeflow and (prepared.prompt_media is not None
             or prepared.condition_latent is not None or prepared.source_latent is not None
             or prepared.forward_media):
         raise ValueError("Partial RhymeFlow does not support provider-supplied media conditioning.")
@@ -387,6 +392,18 @@ def run_native_denoise_loop(
 
     # Generate initial noise
     noise = torch.randn(target_shape, dtype=torch.float32, device=device, generator=g)
+
+    if joint_rhymeflow:
+        from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+        if get_active_moe_optimization_policy().packed_bitplane_streaming:
+            raise ValueError("Partial RhymeFlow does not support paged bitplane streaming.")
+        sampled = pipeline.sample_native_rhymeflow(
+            request=request, prepared=prepared, noise=noise, context=context,
+            context_null=context_null, denoise_steps=max(1, int(denoise_steps)),
+            guidance_scale=float(scale), generator=g, solver_name=str(solver_name),
+            rhymeflow_keyframe_density=float(rhymeflow_keyframe_density), cfg_mode=cfg_mode_key,
+        )
+        return sampled, []
 
     if diffusion_cache is not None and cfg_schedule is not None and cfg_schedule.enabled:
         raise ValueError("Diffusion caching cannot be combined with scheduled CFG.")

@@ -54,7 +54,7 @@
         "name": "agnes_video",
         "root": "mirai/core/models/agnes_video",
         "authority": "mirai/core/models/agnes_video/pipeline.py",
-        "search_terms": ["AgnesVideoPipeline", "AgnesVideoModelFamilyProvider"]
+        "search_terms": ["AgnesVideoPipeline", "AgnesVideoModelFamilyProvider", "AgnesRhymeFlowEvaluator", "sample_agnes_rhymeflow"]
       },
       {
         "name": "model_adapters",
@@ -254,7 +254,9 @@
         "InferenceSession",
         "InferenceConditioningRequest",
         "PreparedInferenceConditioning",
-        "cfg_mode"
+        "cfg_mode",
+        "RhymeFlowJointSampler",
+        "run_rhymeflow_joint_euler"
       ]
     }
   ],

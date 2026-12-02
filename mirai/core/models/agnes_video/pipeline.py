@@ -261,6 +261,18 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
     def sample_native_conditioned_media(self, *, request, prepared, **kwargs):
         return self.sample_native_preview(request=request, prepared=prepared, **kwargs)
 
+    def sample_native_rhymeflow(self, *, request, prepared, noise, context, context_null,
+                                denoise_steps: int, guidance_scale: float, generator,
+                                solver_name: str, rhymeflow_keyframe_density: float,
+                                cfg_mode: str = "sequential"):
+        from mirai.core.models.agnes_video.rhymeflow import sample_agnes_rhymeflow
+        return sample_agnes_rhymeflow(
+            self, request=request, prepared=prepared, noise=noise, context=context,
+            context_null=context_null, denoise_steps=denoise_steps, guidance_scale=guidance_scale,
+            generator=generator, solver_name=solver_name,
+            rhymeflow_keyframe_density=rhymeflow_keyframe_density, cfg_mode=cfg_mode,
+        )
+
     def offload_text_encoder(self):
         if self._assets is not None:
             self._assets.offload_text_encoder()

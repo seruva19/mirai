@@ -1779,11 +1779,26 @@ and unconditional histories are preserved. This causal stale-hidden-state
 approximation and uniform keyframe selection differ mathematically from the
 paper's full-context computation and content-aware selection. It accepts B=1
 `[B,C,T,H,W]` video latents with temporal patch size 1 and native-compatible
-spatial geometry. It requires text-to-video, the built-in Euler solver,
+spatial geometry. LingBot requires text-to-video, the built-in Euler solver,
 sequential unscheduled CFG, eager resident execution, token-choice routing,
-dense `auto` attention, and other inference caches off. Unsupported providers,
-audio and joint A/V, conditioned media, timestep-dependent adapter policies,
-and stateful or stochastic solvers fail explicitly.
+dense `auto` attention, and other inference caches off.
+
+Agnes supports joint audio/video with text, image, video, or audio conditioning.
+It uses the native shifted sigma grid and native per-modality CFG scales,
+including the integer source-timestep threshold, while advancing both media
+with deterministic Euler. Choose `euler` explicitly for partial density;
+Agnes' ordinary `unipc` and stochastic CFG=1 solvers are incompatible with
+partial density. Supplied audio remains fixed when the native conditioning
+requests a freeze; otherwise the entire audio timeline updates at every step.
+Image-conditioned frames remain pinned. The first attention layer uses the
+current projected full video, audio and text as K/V; deeper layers refresh all
+audio and text and selected video K/V, retaining the most recent dense visit's
+other video K/V. Original token coordinates and separate CFG branch histories
+are preserved. This stale-hidden-state approximation does not equal a full
+joint transformer evaluation at every step. Agnes requires batch size one,
+sequential unscheduled CFG, dense `auto` attention and eager resident execution
+without competing caches, block swapping or sampling policies. Unsupported
+providers and stateful or stochastic solvers fail explicitly.
 
 The per-clip K/V state contains at most one pair per deeper layer and CFG
 branch. Before the first visit, a conservative estimate includes both branches,
@@ -1791,14 +1806,19 @@ four bytes or more per element, and two full-layer K/V work pairs; it fails
 if that estimate exceeds the fixed 24 GiB K/V budget. For a 48-layer,
 2048-wide model, the 33-frame 480×832 geometry fits this estimate with up to
 512 text tokens per branch. The bound does not include model weights, activations
-or all attention workspace and does not guarantee available VRAM. Cache pairs
+or all attention workspace and does not guarantee available VRAM. Agnes also
+enforces a conservative 24 GiB K/V reservation using its grouped-query width,
+both possible CFG branches, all audio/text tokens and full video geometry.
+Cache pairs
 are replaced one layer at a time and released after sampling. Quality, latency
 and memory benefits are unmeasured. Evaluate
-paired full/partial videos, wall time, peak VRAM and host RAM using identical
-prompts, seeds, geometry, model and adapter. No A/V synchronization claim is
+paired full/partial videos or joint audio/video, wall time, peak VRAM and host
+RAM using identical prompts, seeds, geometry, model and adapter; evaluate audio
+quality and synchronization separately. No A/V synchronization claim is
 made. ([RhymeFlow](https://arxiv.org/abs/2606.06309),
 [`rhymeflow_scheduler.py`](mirai/core/inference/rhymeflow_scheduler.py),
-[`rhymeflow.py`](mirai/core/models/lingbot_video/rhymeflow.py)).
+[`rhymeflow.py`](mirai/core/models/lingbot_video/rhymeflow.py),
+[`Agnes evaluator`](mirai/core/models/agnes_video/rhymeflow.py)).
 
 ### `cfg_mode`
 

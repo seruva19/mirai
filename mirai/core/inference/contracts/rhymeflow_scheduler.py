@@ -6,7 +6,8 @@ import torch
 from mirai.config.schema import TrainingConfig
 from mirai.core.inference.conditioning import PreparedInferenceConditioning
 from mirai.core.inference.rhymeflow_scheduler import (
-    RhymeFlowSchedule, project_trajectory, run_rhymeflow_euler, uniform_keyframes,
+    RhymeFlowSchedule, project_trajectory, run_rhymeflow_euler, run_rhymeflow_joint_euler,
+    uniform_keyframes,
 )
 from mirai.core.inference.solvers.flow import SolverOutput
 from mirai.core.training.preview.preview import run_native_denoise_loop
@@ -36,6 +37,47 @@ def test_partial_euler_passes_all_frames_as_context_and_updates_every_frame():
     assert all(context.shape == initial.shape for context, _, _ in calls)
     torch.testing.assert_close(calls[1][0], initial - .4)
     assert uniform_keyframes(5, .4) == (0, 4)
+
+
+def test_joint_euler_matches_video_reference_and_updates_audio_every_step():
+    initial = torch.arange(5., dtype=torch.float32).reshape(1, 1, 5, 1, 1)
+    audio = torch.zeros(1, 7, 2)
+    sigmas = (1., .8, .5, .2, 0.)
+    schedule = RhymeFlowSchedule((0, 4), warmup_steps=0, early_stride=2, late_stride=2)
+    calls = []
+    def video_velocity(context, sigma, queries):
+        return torch.ones_like(context[:, :, list(queries)]) * (sigma + 1)
+    def joint_velocity(context, sound, sigma, queries):
+        calls.append((context.clone(), sound.clone(), sigma, queries))
+        return video_velocity(context, sigma, queries), torch.ones_like(sound) * 2
+    expected = run_rhymeflow_euler(sample=initial.clone(), sigmas=sigmas,
+                                   evaluator=video_velocity, schedule=schedule)
+    actual, sound = run_rhymeflow_joint_euler(video=initial.clone(), audio=audio.clone(),
+        sigmas=sigmas, evaluator=joint_velocity, schedule=schedule)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(sound, audio - 2)
+    assert [query for _, _, _, query in calls] == [(0, 1, 2, 3, 4), (0, 4), (0, 1, 2, 3, 4), (0, 4)]
+    assert all(value.shape == audio.shape for _, value, _, _ in calls)
+    torch.testing.assert_close(calls[1][1], audio - .4)
+    frozen_video, frozen = run_rhymeflow_joint_euler(video=initial.clone(), audio=audio.clone(),
+        sigmas=sigmas, evaluator=joint_velocity, schedule=schedule, freeze_audio=True)
+    assert torch.equal(frozen, audio)
+    assert torch.equal(frozen_video, expected)
+
+
+def test_joint_euler_pins_before_model_and_after_the_final_update():
+    video = torch.zeros(1, 1, 5, 1, 1)
+    audio = torch.zeros(1, 2, 1)
+    contexts = []
+    def pin(value):
+        value[:, :, 0] = 7
+    def evaluator(context, sound, sigma, query):
+        contexts.append(context.clone())
+        return torch.ones_like(context[:, :, list(query)]), torch.ones_like(sound)
+    result, _ = run_rhymeflow_joint_euler(video=video, audio=audio, sigmas=(1., .7, .4, 0.),
+        evaluator=evaluator, schedule=RhymeFlowSchedule((0, 4), warmup_steps=0), pin_video=pin)
+    assert all(torch.equal(context[:, :, 0], torch.full_like(context[:, :, 0], 7)) for context in contexts)
+    assert torch.equal(result[:, :, 0], torch.full_like(result[:, :, 0], 7))
 
 
 def test_invalid_boundaries_layout_schedule_and_query_output_fail():
