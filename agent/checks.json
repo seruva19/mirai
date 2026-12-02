@@ -473,6 +473,7 @@
         "python -m pytest mirai/core/training/runtime/contracts/compilation.py -q",
         "python -m pytest mirai/core/training/policies/contracts/sage_cfg_alignment.py -q",
         "python -m pytest mirai/core/training/objectives/contracts/fp4_training_recipe.py -q",
+        "python -m pytest mirai/core/training/policies/contracts/alto_deoscillation.py -q",
         "python -m pytest mirai/core/models/contracts/lazy_sparse_backward_attention.py -q",
         "python -m pytest mirai/core/training/objectives/contracts/sampling.py mirai/core/training/objectives/contracts/contrastive_flow.py mirai/core/training/objectives/contracts/adaptive_weighting.py mirai/core/training/objectives/contracts/latent_wavelet.py mirai/core/training/objectives/contracts/backward_compaction.py mirai/core/moe/contracts/sharp_moe.py -q",
         "python -m pytest mirai/core/training/calibration/contracts/router_repair.py -q",
@@ -528,6 +529,7 @@
       "name": "model_family",
       "paths": [
         "mirai/core/models/base.py",
+        "mirai/core/training/policies/contracts/alto_deoscillation_gpu.py",
         "mirai/core/models/flashinfer_dit_ops.py",
         "mirai/core/models/contracts/flashinfer_dit_ops.py",
         "mirai/core/models/native_video.py",
@@ -543,6 +545,7 @@
         "inference/lingbot_video/"
       ],
       "commands": [
+        "python -m pytest mirai/core/training/policies/contracts/alto_deoscillation_gpu.py -q",
         "python -m pytest mirai/core/models/contracts/flashinfer_dit_ops.py -q",
         "python -m pytest mirai/core/models/contracts/lazy_sparse_backward_attention_gpu.py -q",
         "python -m pytest mirai/core/models/lingbot_video/contracts/rhymeflow_gpu.py -q",

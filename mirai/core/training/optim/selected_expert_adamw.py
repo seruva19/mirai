@@ -13,6 +13,7 @@ from mirai.core.training.optim.low_bit_state import (
 )
 from mirai.core.training.optim.selected_expert_plan import (
     SelectedExpertPlanBinding,
+    SelectedExpertRegionMixin,
 )
 from mirai.core.training.optim.stochastic_rounding import (
     stochastic_ema_bfloat16_,
@@ -25,7 +26,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover
     raise RuntimeError(f"SelectedExpertAdamW requires torch: {exc}")
 
 
-class SelectedExpertAdamW(torch.optim.Optimizer):
+class SelectedExpertAdamW(SelectedExpertRegionMixin, torch.optim.Optimizer):
     """Update selected expert rows while storing moments only for those rows.
 
     Parameters must have expert id on axis zero.  The checkpoint stores selected

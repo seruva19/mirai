@@ -33,6 +33,10 @@ from mirai.core.models.compressed_weights.quantization.microscaling_quant import
     dequantize_microscaling,
     quantize_microscaling,
 )
+from mirai.core.training.optim.selected_expert_plan import (
+    SelectedExpertRegion,
+    SelectedExpertRegionOwner,
+)
 
 
 @dataclass(frozen=True)
@@ -505,52 +509,138 @@ class AltoDeoscillation:
     """ALTO post-update travel-ratio snap using live optimizer parameters."""
 
     def __init__(self, optimizer: torch.optim.Optimizer, quantize: Callable[[torch.Tensor], torch.Tensor],
-                 *, warmup: int = 2000, period: int = 200, threshold: float = 4.0) -> None:
+                 *, warmup: int = 2000, period: int = 200, threshold: float = 4.0,
+                 selected_regions: tuple[SelectedExpertRegion, ...] | None = None) -> None:
         if warmup < 0 or period <= 0 or not math.isfinite(threshold) or threshold <= 0:
             raise ValueError("invalid ALTO de-oscillation schedule")
         self.optimizer, self.quantize = optimizer, quantize
         self.warmup, self.period, self.threshold = warmup, period, threshold
         self.step, self.within_window = 0, 0
+        self._regions = selected_regions
         params = self._parameters()
         self._ids = tuple(map(id, params))
+        self._topology = self._region_topology(selected_regions) if selected_regions is not None else None
+        self._indices: dict[tuple[torch.device, tuple[int, ...]], torch.Tensor] = {}
+        self._allocated_this_step: list[int] = []
+        self._pending = False
+        self._invalid = False
+        self._verify_topology()
         self._states: list[dict[str, torch.Tensor] | None] = [None] * len(params)
         self._hooks: list[Any] = []
 
     def _parameters(self) -> list[torch.nn.Parameter]:
         return [p for group in self.optimizer.param_groups for p in group["params"]]
 
-    @torch.no_grad()
-    def before_step(self) -> None:
-        if self.step < self.warmup:
-            return
+    @staticmethod
+    def _region_topology(regions: tuple[SelectedExpertRegion, ...]) -> list[dict[str, Any]]:
+        result = []
+        for region in regions:
+            parameter = region.parameter
+            ids = region.expert_ids
+            if (not region.name or parameter.ndim != 3 or not ids
+                    or tuple(sorted(set(ids))) != ids or ids[0] < 0 or ids[-1] >= parameter.shape[0]):
+                raise ValueError("ALTO requires named rank-3 selected expert regions")
+            result.append({"name": region.name, "expert_ids": list(ids),
+                           "shape": list(parameter.shape), "dtype": str(parameter.dtype)})
+        if not result or len({item["name"] for item in result}) != len(result):
+            raise ValueError("ALTO requires unique selected expert parameter names")
+        return result
+
+    def _verify_topology(self) -> None:
         parameters = self._parameters()
         if tuple(map(id, parameters)) != self._ids:
             raise RuntimeError("ALTO optimizer parameter topology changed")
-        for i, parameter in enumerate(parameters):
-            if parameter.ndim < 2 or self._states[i] is not None:
-                continue
-            current = parameter.detach().float()
-            quantized = self.quantize(current).detach().float()
-            self._states[i] = {"w": current.clone(), "q": quantized.clone(),
-                               "dw": torch.zeros_like(current), "dq": torch.zeros_like(current)}
+        if self._regions is None:
+            return
+        if not isinstance(self.optimizer, SelectedExpertRegionOwner):
+            raise ValueError("ALTO requires an optimizer with selected expert regions")
+        regions = self.optimizer.selected_expert_regions()
+        if tuple(id(region.parameter) for region in regions) != self._ids:
+            raise ValueError("ALTO requires an optimizer containing only selected expert parameters")
+        if self._region_topology(regions) != self._topology:
+            raise ValueError("ALTO optimizer selected expert topology changed")
+
+    def _index(self, i: int, parameter: torch.Tensor) -> torch.Tensor:
+        assert self._regions is not None
+        ids = self._regions[i].expert_ids
+        key = (parameter.device, ids)
+        if key not in self._indices:
+            self._indices[key] = torch.tensor(ids, dtype=torch.long, device=parameter.device)
+        return self._indices[key]
+
+    def _read(self, i: int, parameter: torch.Tensor) -> torch.Tensor:
+        if self._regions is None:
+            return parameter.detach().float()
+        return parameter.detach().index_select(0, self._index(i, parameter)).float()
+
+    def _write(self, i: int, parameter: torch.Tensor, value: torch.Tensor) -> None:
+        if self._regions is None:
+            parameter.copy_(value.to(parameter.dtype))
+        else:
+            parameter.index_copy_(0, self._index(i, parameter), value.to(parameter.dtype))
+
+    @property
+    def state_bytes(self) -> int:
+        if self._regions is None:
+            return sum(16 * parameter.numel() for parameter in self._parameters() if parameter.ndim >= 2)
+        return sum(16 * len(region.expert_ids) * math.prod(region.parameter.shape[1:])
+                   for region in self._regions)
+
+    @torch.no_grad()
+    def before_step(self) -> None:
+        if self._invalid:
+            raise RuntimeError("ALTO cannot continue after a failed post-update operation")
+        if self._pending:
+            raise RuntimeError("ALTO before_step already pending")
+        self._verify_topology()
+        self._pending = True
+        if self.step < self.warmup:
+            return
+        parameters = self._parameters()
+        try:
+            for i, parameter in enumerate(parameters):
+                if parameter.ndim < 2 or self._states[i] is not None:
+                    continue
+                current = self._read(i, parameter)
+                quantized = self.quantize(current).detach().float()
+                self._states[i] = {"w": current.clone(), "q": quantized.clone(),
+                                   "dw": torch.zeros_like(current), "dq": torch.zeros_like(current)}
+                self._allocated_this_step.append(i)
+        except Exception:
+            self.after_step(applied=False)
+            raise
 
     @torch.no_grad()
     def after_step(self, *, applied: bool = True) -> None:
         if not applied:
+            for i in self._allocated_this_step:
+                self._states[i] = None
+            self._allocated_this_step.clear()
+            self._pending = False
             return
+        if not self._pending:
+            raise RuntimeError("ALTO before_step must precede the optimizer update")
+        try:
+            self._after_applied_step()
+        except BaseException:
+            self._invalid = True
+            raise
+
+    def _after_applied_step(self) -> None:
+        self._verify_topology()
+        self._pending = False
+        self._allocated_this_step.clear()
         self.step += 1
         if self.step <= self.warmup:
             return
         parameters = self._parameters()
-        if tuple(map(id, parameters)) != self._ids:
-            raise RuntimeError("ALTO optimizer parameter topology changed")
         for i, parameter in enumerate(parameters):
             state = self._states[i]
             if parameter.ndim < 2:
                 continue
             if state is None:
                 raise RuntimeError("ALTO before_step must precede the optimizer update")
-            current = parameter.detach().float()
+            current = self._read(i, parameter)
             quantized = self.quantize(current).detach().float()
             state["dw"].add_((current - state["w"]).abs())
             state["dq"].add_((quantized - state["q"]).abs())
@@ -558,9 +648,10 @@ class AltoDeoscillation:
             state["q"].copy_(quantized)
             if self.within_window + 1 == self.period:
                 flagged = state["dq"] > self.threshold * state["dw"]
-                parameter.copy_(torch.where(flagged, quantized, current).to(parameter.dtype))
-                state["w"].copy_(parameter.float())
-                state["q"].copy_(self.quantize(parameter.float()))
+                self._write(i, parameter, torch.where(flagged, quantized, current))
+                snapped = self._read(i, parameter)
+                state["w"].copy_(snapped)
+                state["q"].copy_(self.quantize(snapped))
                 state["dw"].zero_()
                 state["dq"].zero_()
         self.within_window = (self.within_window + 1) % self.period
@@ -577,29 +668,49 @@ class AltoDeoscillation:
         self._hooks.clear()
 
     def state_dict(self) -> dict[str, Any]:
-        return {"version": 1, "step": self.step, "within_window": self.within_window,
+        if self._invalid:
+            raise RuntimeError("ALTO cannot checkpoint after a failed post-update operation")
+        if self._pending:
+            raise RuntimeError("ALTO checkpoints require a completed optimizer step")
+        self._verify_topology()
+        value = {"version": 1 if self._regions is None else 2, "step": self.step, "within_window": self.within_window,
                 "warmup": self.warmup, "period": self.period, "threshold": self.threshold,
                 "states": [{k: v.detach().clone() for k, v in state.items()} if state else None
                            for state in self._states]}
+        if self._regions is not None:
+            value["topology"] = self._region_topology(self._regions)
+        return value
 
     def load_state_dict(self, value: dict[str, Any]) -> None:
-        if (value.get("version") != 1 or value.get("warmup") != self.warmup
+        if (value.get("version") != (1 if self._regions is None else 2) or value.get("warmup") != self.warmup
                 or value.get("period") != self.period or value.get("threshold") != self.threshold):
             raise ValueError("ALTO checkpoint policy mismatch")
+        self._verify_topology()
+        if self._regions is not None and value.get("topology") != self._topology:
+            raise ValueError("ALTO checkpoint selected expert topology mismatch")
         states, params = value.get("states"), self._parameters()
         step, within = value.get("step"), value.get("within_window")
         if (not isinstance(states, list) or len(states) != len(params) or type(step) is not int or step < 0
                 or type(within) is not int or not 0 <= within < self.period):
             raise ValueError("invalid ALTO checkpoint topology")
         restored = []
-        for state, param in zip(states, params):
+        for i, (state, param) in enumerate(zip(states, params)):
             if state is None:
                 restored.append(None)
             elif (isinstance(state, dict) and set(state) == {"w", "q", "dw", "dq"}
-                  and all(isinstance(t, torch.Tensor) and t.shape == param.shape for t in state.values())):
+                  and all(isinstance(t, torch.Tensor) and t.shape == (
+                      param.shape if self._regions is None else
+                      (len(self._regions[i].expert_ids), *param.shape[1:]))
+                          and t.dtype == torch.float32 and bool(torch.isfinite(t).all().item())
+                          for t in state.values())
+                  and all(bool((state[key] >= 0).all().item()) for key in ("dw", "dq"))):
                 restored.append({k: t.to(device=param.device, dtype=torch.float32).clone() for k, t in state.items()})
             else:
                 raise ValueError("invalid ALTO parameter state")
+        if self._regions is not None and (
+                within != max(0, step - self.warmup) % self.period
+                or any((state is None) != (step <= self.warmup) for state in restored)):
+            raise ValueError("invalid ALTO checkpoint window state")
         self.step, self.within_window, self._states = step, within, restored
 
 

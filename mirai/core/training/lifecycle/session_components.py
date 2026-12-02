@@ -125,6 +125,7 @@ def build_training_runtime_components(
             optimizer_result.optimizer, trainer.pipeline.get_training_model()
         )
         optimizer_result.optimizer._mirai_in_backward_experts = owner
+    trainer.training_policies.bind_optimizer(optimizer_result.optimizer)
     warning = warmup_optimizer_warning(
         optimizer_type=config.optimizer.type,
         warmup_steps=config.training.warmup_steps,

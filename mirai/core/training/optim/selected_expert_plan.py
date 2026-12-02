@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
 
 try:
     import torch
 except ModuleNotFoundError as exc:  # pragma: no cover
     raise RuntimeError(f"Selected-expert optimization requires torch: {exc}")
+
+
+@dataclass(frozen=True, eq=False)
+class SelectedExpertRegion:
+    """An optimizer-owned parameter and its selected expert-axis rows."""
+
+    name: str | None
+    parameter: Any
+    expert_ids: tuple[int, ...]
+
+
+@runtime_checkable
+class SelectedExpertRegionOwner(Protocol):
+    def selected_expert_regions(self) -> tuple[SelectedExpertRegion, ...]: ...
+
+
+class SelectedExpertRegionMixin:
+    _binding: SelectedExpertPlanBinding
+
+    def selected_expert_regions(self) -> tuple[SelectedExpertRegion, ...]:
+        return self._binding.regions()
 
 
 class SelectedExpertPlanBinding:
@@ -85,6 +107,17 @@ class SelectedExpertPlanBinding:
         self.expert_ids = ids
         self.expert_ids_by_name = plan
         self._ids_by_parameter = ids_by_parameter
+        self._names_by_parameter = {id(parameter): name for name, parameter in named}
+
+    def regions(self) -> tuple[SelectedExpertRegion, ...]:
+        return tuple(
+            SelectedExpertRegion(
+                self._names_by_parameter.get(id(parameter)),
+                parameter,
+                self.ids_for(parameter),
+            )
+            for parameter in self.parameters
+        )
 
     @staticmethod
     def _normalize_ids(values: Iterable[int]) -> tuple[int, ...]:

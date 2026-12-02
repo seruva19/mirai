@@ -14,7 +14,7 @@ from typing import Any
 
 import torch
 
-from mirai.core.training.optim.selected_expert_plan import SelectedExpertPlanBinding
+from mirai.core.training.optim.selected_expert_plan import SelectedExpertPlanBinding, SelectedExpertRegionMixin
 from mirai.core.training.optim.stochastic_rounding import stochastic_round_bfloat16
 
 
@@ -107,7 +107,7 @@ def optimizer_owned_tensor_bytes(optimizer: torch.optim.Optimizer) -> int:
     return int(sum(_tensor_state_bytes(state) for state in optimizer.state.values()))
 
 
-class _SelectedRoleOptimizer(torch.optim.Optimizer):
+class _SelectedRoleOptimizer(SelectedExpertRegionMixin, torch.optim.Optimizer):
     _algorithm = ""
 
     def __init__(self, params: Iterable[Any], *, expert_ids=(), named_params=(),

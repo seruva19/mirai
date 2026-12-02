@@ -764,6 +764,11 @@ configuration and compatibility rules are documented in
   See [`fp4_training_recipe`](CONFIG_REFERENCE.md#fp4_training_recipe)
   for supported execution and evaluation requirements.
   [(papers)](https://arxiv.org/abs/2607.24953)
+- **ALTO selected-expert de-oscillation** — An experimental, default-off
+  post-update policy for the resident hybrid FP4 training reference. See
+  [`policy_options`](CONFIG_REFERENCE.md#policy_options) for selected-row
+  state, checkpoint and evaluation requirements.
+  [(paper)](https://arxiv.org/abs/2610.32229)
 - **SharQ sparse and residual FP4 activations** — Experimental, default-off
   PyTorch reference for resident direct-routed NVFP4 experts, with elementwise
   and paired sparsity selectors; see [`sharq_activation_decomp`](CONFIG_REFERENCE.md#sharq_activation_decomp)

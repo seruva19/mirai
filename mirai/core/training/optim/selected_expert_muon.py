@@ -8,6 +8,7 @@ from typing import Any
 
 from mirai.core.training.optim.selected_expert_plan import (
     SelectedExpertPlanBinding,
+    SelectedExpertRegionMixin,
 )
 from mirai.core.training.optim.stochastic_rounding import (
     stochastic_round_bfloat16,
@@ -115,7 +116,7 @@ def adamuon_matrix_direction(
     return adapted * scale
 
 
-class _SelectedExpertMuonBase(torch.optim.Optimizer):
+class _SelectedExpertMuonBase(SelectedExpertRegionMixin, torch.optim.Optimizer):
     """Compact per-expert state for Muon-family matrix updates."""
 
     _algorithm_id = 0

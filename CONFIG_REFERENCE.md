@@ -2294,8 +2294,8 @@ acceptable numerical and held-out quality changes for the intended workload.
 Such model and GPU evidence is not established by the CPU reference contracts.
 
 The Python reference also exposes transpose-invariant FP4 weight tiles,
-Hadamard/MS-EDEN, ALTO de-oscillation, and teacher-forced Theseus QAD. ALTO and
-QAD remain standalone and have no integrated model-family trainer stages.
+Hadamard/MS-EDEN, and teacher-forced Theseus QAD. Theseus QAD remains a
+standalone reference without an integrated model-family trainer stage.
 
 ### `backward_compaction_mode`
 
@@ -2948,6 +2948,35 @@ work to positive element chunks (default `1048576`). Applied-step and
 projection counters are checkpointed. Quantized, paged, stochastic-rounding,
 CPU-offloaded, sparse-gradient, and multi-device optimizer states are rejected
 rather than approximating the momentum anchor.
+
+Built-in `training.policy_options.alto_deoscillation` is experimental and
+default-off. Set `enabled=true` with `training.fp4_training_recipe` set to
+`mxfp4_hybrid` or `nvfp4_hybrid`; all restrictions of the corresponding hybrid
+recipe apply. The selected-expert optimizer must contain only named rank-3 expert
+parameters. Mixed backbone or router optimizer roles are unsupported. ALTO
+compares cumulative full-precision and quantized weight travel and snaps
+oscillating values to the hybrid recipe's per-expert FP4 tile representation
+after a successful optimizer step. Non-selected rows and optimizer moments are
+not written by the policy. Skipped updates do not advance its schedule or
+retain newly allocated snapshots.
+
+`warmup_steps` is a non-negative integer (default `2000`), `period` is a
+positive integer (default `200`), and `threshold` is finite and positive
+(default `4.0`). `max_state_mib` is a positive integer (default `256`): before
+training, the policy rejects a selected plan whose four FP32 snapshots exceed
+this budget. Persistent snapshot storage is `16 * selected_weight_elements`
+bytes, excluding index tensors, quantization scratch space and temporary
+checkpoint copies. Checkpoints bind the format, optimizer, schedule, budget,
+parameter names, shapes, dtypes and selected expert IDs; incompatible resumes
+fail. If the post-update operation fails, further steps and checkpoints are
+rejected for that policy instance.
+
+Run the CPU contract with `python -m pytest mirai/core/training/policies/contracts/alto_deoscillation.py -q`
+and the CUDA contract with `python -m pytest mirai/core/training/policies/contracts/alto_deoscillation_gpu.py -q`
+on the configured GPU environment. For evaluation, compare paired hybrid runs
+with and without ALTO using the same seeds, batches and selected plan; record
+loss, selected and untouched rows, held-out quality, step time, peak VRAM and
+host RAM. No quality or resource improvement is established.
 
 Built-in `training.policy_options.diversity_routing` is default-off. Set
 `enabled=true`, `warmup_steps` to a positive integer (default `100`), and

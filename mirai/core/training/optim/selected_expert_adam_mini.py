@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from mirai.core.training.optim.selected_expert_plan import SelectedExpertPlanBinding
+from mirai.core.training.optim.selected_expert_plan import SelectedExpertPlanBinding, SelectedExpertRegionMixin
 from mirai.core.training.optim.stochastic_rounding import (
     stochastic_ema_bfloat16_,
     stochastic_round_bfloat16,
@@ -24,7 +24,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover
     raise RuntimeError(f"SelectedExpertAdamMini requires torch: {exc}")
 
 
-class SelectedExpertAdamMini(torch.optim.Optimizer):
+class SelectedExpertAdamMini(SelectedExpertRegionMixin, torch.optim.Optimizer):
     """Apply Adam-mini's neuron partition to selected expert matrices only.
 
     Every parameter must have shape ``[experts, out_features, in_features]``.

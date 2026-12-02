@@ -402,6 +402,39 @@
       "promotion_evidence": ""
     },
     {
+      "name": "alto_selected_expert_deoscillation",
+      "kind": "training_policy",
+      "owner": "mirai/core/training/policies/alto_deoscillation.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "AltoDeoscillationTrainingPolicy"
+      ],
+      "config_keys": [
+        "training.policy_options"
+      ],
+      "disabled_config": {
+        "training.policy_options": {}
+      },
+      "contract_paths": [
+        "mirai/core/training/policies/contracts/alto_deoscillation.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "ALTO selected-expert de-oscillation",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2610.32229",
+      "promotion_evidence": ""
+    },
+    {
       "name": "asynchronous_checkpoint_serialization",
       "kind": "training_policy",
       "owner": "mirai/core/persistence/checkpoints.py",

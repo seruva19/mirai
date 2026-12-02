@@ -122,6 +122,9 @@ class TrainingPolicy:
     def before_optimizer_step(self, optimizer: Any) -> None:
         _ = optimizer
 
+    def bind_optimizer(self, optimizer: Any) -> None:
+        _ = optimizer
+
     def after_optimizer_step(self, optimizer: Any, *, applied: bool) -> None:
         _ = (optimizer, applied)
 
@@ -327,6 +330,10 @@ class TrainingPolicySet:
     def before_optimizer_step(self, optimizer: Any) -> None:
         for policy in self._policies:
             policy.before_optimizer_step(optimizer)
+
+    def bind_optimizer(self, optimizer: Any) -> None:
+        for policy in self._policies:
+            policy.bind_optimizer(optimizer)
 
     def prediction_auxiliary_losses(
         self,
