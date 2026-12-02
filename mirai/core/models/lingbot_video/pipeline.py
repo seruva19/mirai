@@ -4428,8 +4428,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         use_pruning = folding_mode == "video_warmup_pruning"
         if not (use_features or use_prefetch or use_pruning):
             raise ValueError("Temporal expert execution requires an enabled temporal policy.")
-        if use_features and (use_prefetch or use_pruning):
-            raise ValueError("Temporal feature reuse cannot be combined with prefetch or warmup pruning.")
+        if use_features and use_pruning:
+            raise ValueError("Temporal feature reuse cannot be combined with warmup pruning.")
         if torch.cuda.get_device_capability(target) < (8, 0):
             raise ValueError("Temporal expert execution requires CUDA SM80+.")
         if use_features:
@@ -4491,7 +4491,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                         or not namespace or namespace in cache_namespaces):
                     raise ValueError("Temporal prefetch requires unique bindings to the shared expert cache.")
                 cache_namespaces.add(namespace)
-            if use_features:
+            if use_features and not use_prefetch:
                 if owner._expert_device_cache.enabled:
                     raise ValueError("Temporal feature reuse requires an inactive expert weight cache.")
                 for key in names:
@@ -4514,6 +4514,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             feature_span=int(inference.temporal_expert_feature_cache_max_reuse_span),
             feature_capacity_bytes=int(inference.temporal_expert_feature_cache_capacity_gib * (1024 ** 3)),
             prefetch_cache=self._expert_device_cache if use_prefetch else None,
+            cpu_max_misses=int(getattr(inference, "temporal_expert_cpu_max_misses", 0)),
             warmup_pruning=use_pruning,
             version_module=self.transformer if use_pruning else None,
         )

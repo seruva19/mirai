@@ -131,11 +131,27 @@ def test_temporal_policy_requires_the_supported_packed_configuration():
         "expert_dequant_chunk_size": 2, "moe_kernel_backend": "torch",
     }
     assert TrainingConfig.from_dict({"memory": memory}).memory.expert_device_cache_policy == "oled_temporal"
-    with pytest.raises(ConfigError, match="expert_device_cache_policy='lru'"):
+    inference = {"temporal_expert_feature_cache": True,
+                 "temporal_expert_feature_cache_capacity_gib": 1}
+    combined = TrainingConfig.from_dict({"memory": memory, "inference": inference})
+    assert combined.inference.temporal_expert_cpu_max_misses == 0
+    cpu = TrainingConfig.from_dict({"memory": memory, "inference": {
+        **inference, "temporal_expert_cpu_max_misses": 2,
+    }})
+    assert cpu.inference.temporal_expert_cpu_max_misses == 2
+    with pytest.raises(ConfigError, match="requires temporal feature reuse"):
+        TrainingConfig.from_dict({"memory": memory, "inference": {"temporal_expert_cpu_max_misses": 1}})
+    with pytest.raises(ConfigError, match="integer in"):
         TrainingConfig.from_dict({"memory": memory, "inference": {
-            "temporal_expert_feature_cache": True,
-            "temporal_expert_feature_cache_capacity_gib": 1,
+            **inference, "temporal_expert_cpu_max_misses": 11,
         }})
+    with pytest.raises(ConfigError, match="oled_temporal weights"):
+        TrainingConfig.from_dict({"memory": {**memory, "expert_device_cache_policy": "lru",
+                                             "expert_device_cache_gib": 0},
+                                  "inference": {**inference, "temporal_expert_cpu_max_misses": 1}})
+    with pytest.raises(ConfigError, match="expert_device_cache_policy"):
+        TrainingConfig.from_dict({"memory": {**memory, "expert_device_cache_policy": "routing_frequency"},
+                                  "inference": inference})
 
 
 def test_native_loop_places_temporal_boundaries_around_sequential_cfg():
@@ -204,6 +220,46 @@ def test_oled_direct_execution_requires_a_generation_owner():
     owner.bind_expert_device_cache(ExpertDeviceCache(128, admission_policy="oled_temporal"), namespace="layer")
     with pytest.raises(RuntimeError, match="active native inference generation"):
         owner.run_direct_routed(torch.ones(1, 2), torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.long))
+
+
+def test_temporal_pending_entry_requires_explicit_stream_order_and_lease():
+    cache = ExpertDeviceCache(16, admission_policy="oled_temporal")
+    key = cache.key("layer:w1", 0, "cpu")
+    pair = (torch.ones(2), torch.ones(2))
+    assert cache.put(key, pair)
+
+    class Fence:
+        ready = False
+
+        def query(self):
+            return self.ready
+
+    transfer = Fence()
+    cache._pending[key] = (transfer, pair)
+    assert cache.acquire(key) is None
+    lease = cache.acquire(key, wait_for_pending=True)
+    assert lease is not None
+    assert not cache.put(key, pair)
+    read = Fence()
+    lease.release(read)
+    assert not cache.put(key, pair)
+    read.ready = True
+    transfer.ready = True
+    assert cache.put(key, pair)
+
+
+def test_temporal_cpu_reference_rejects_excess_pinned_staging():
+    from types import SimpleNamespace
+    from mirai.core.models.compressed_weights.execution.temporal import PackedTemporalExpertExecutor
+
+    owner = SimpleNamespace(projection_for_role=lambda _role: "w2",
+                            expert_weight_shape=lambda _key: (1, 1024, 1024))
+    plan = SimpleNamespace(offsets=torch.empty(1, dtype=torch.int32, device="meta"))
+    executor = PackedTemporalExpertExecutor(owner, plan, host_sources={}, cpu_max_misses=1)
+    inputs = torch.empty((32769, 1024), dtype=torch.bfloat16, device="meta")
+    mask = torch.empty(32769, dtype=torch.bool, device="meta")
+    with pytest.raises(MemoryError, match="64 MiB"):
+        executor._cpu_reference(inputs, mask)
 
 
 def test_temporal_admission_keeps_inflight_entries_and_uses_shared_reservation():
@@ -378,6 +434,76 @@ def test_cuda_temporal_routed_features_preserve_slots_and_current_scores(monkeyp
             empty = owner.run_direct_routed(x[:0], scores0[:0], routes0[:0])
             run.end_branch()
             assert empty.shape == (0, 8)
+    finally:
+        del owner._temporal_expert_run
+        run.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote CUDA environment",
+)
+@pytest.mark.parametrize("cpu_limit", [0, 1])
+@pytest.mark.parametrize("capacity", [160, 2048])
+def test_cuda_temporal_offloaded_reuse_and_cpu_misses(cpu_limit, capacity):
+    pytest.importorskip("triton")
+    from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("temporal routed execution requires SM80+")
+    torch.manual_seed(815)
+    owner = CompressedGroupedExperts.from_empty(
+        num_experts=3, group_sizes=4, quant_format="int8",
+        expert_weight_access="chunked_dequant", expert_dequant_chunk_size=2,
+    )
+    for key, shape in (("w1", (3, 12, 8)), ("w3", (3, 12, 8)), ("w2", (3, 8, 12))):
+        owner.load_dense_weight(key, torch.randn(shape) * 0.1)
+        for suffix in ("int8", "scale"):
+            name = f"{key}_{suffix}"
+            setattr(owner, name, getattr(owner, name).pin_memory())
+    cache = ExpertDeviceCache(capacity, admission_policy="oled_temporal")
+    owner.bind_expert_device_cache(cache, namespace="layer")
+    planner = DeviceResidencyPlanner(1 << 20)
+    run = TemporalExpertRun(
+        (TemporalExpertLayer("layer", owner),), model="m", device=device,
+        planner=planner, feature_threshold=0.99, feature_span=3,
+        feature_capacity_bytes=1 << 18, prefetch_cache=cache, cpu_max_misses=cpu_limit,
+    )
+    owner._temporal_expert_run = run
+    x = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
+    routes0 = torch.tensor([[0, 1], [1, 2], [2, 0], [1, 2]], device=device)
+    routes1 = torch.tensor([[0, 2], [1, 0], [2, 0], [0, 2]], device=device)
+    scores0 = torch.tensor([[0.7, 0.3], [0.2, 0.8], [0.5, 0.5], [0.6, 0.4]], device=device)
+    scores1 = 1 - scores0
+
+    def reference(routes, scores):
+        result = torch.zeros_like(x, dtype=torch.float32)
+        for token in range(x.shape[0]):
+            for slot in range(routes.shape[1]):
+                expert = int(routes[token, slot].item())
+                weights = [owner._dequantize_expert(key, expert, dtype=x.dtype, device=device)
+                           for key in ("w1", "w3", "w2")]
+                gate = torch.nn.functional.linear(x[token:token + 1], weights[0])
+                up = torch.nn.functional.linear(x[token:token + 1], weights[1])
+                value = torch.nn.functional.linear(torch.nn.functional.silu(gate) * up, weights[2])
+                result[token] += value[0].float() * scores[token, slot]
+        return result.to(x.dtype)
+
+    try:
+        with torch.inference_mode():
+            for step, branch, routes, scores in (
+                (0, "cond", routes0, scores0), (0, "uncond", routes0, scores0),
+                (1, "cond", routes1, scores1), (1, "uncond", routes0, scores1),
+            ):
+                expected = reference(routes, scores)
+                run.begin_branch(step, branch)
+                actual = owner.run_direct_routed(x, scores, routes)
+                run.end_branch()
+                torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-3)
+                assert cache.snapshot()["resident_bytes"] <= capacity
+            assert planner.snapshot()["reservations"]["expert_device_cache"] == capacity
+            assert cache.snapshot()["transfer_request_calls"] > 0
     finally:
         del owner._temporal_expert_run
         run.close()

@@ -135,10 +135,12 @@ class ExpertDeviceCache:
             return self._generation, frozenset(self._entries.keys() - self._pending.keys())
 
     @_synchronized
-    def acquire(self, key: ExpertDeviceCacheKey) -> ExpertDeviceCacheLease | None:
-        """Pin a ready entry until its reader and any completion fence finish."""
+    def acquire(
+        self, key: ExpertDeviceCacheKey, *, wait_for_pending: bool = False,
+    ) -> ExpertDeviceCacheLease | None:
+        """Pin an entry, optionally ordering the current stream after its transfer."""
         self._reap_readers()
-        if key in self._pending:
+        if key in self._pending and not wait_for_pending:
             return None
         value = self.get(key)
         if value is None:

@@ -384,6 +384,7 @@ class InferenceConfig:
     temporal_expert_feature_cache_cosine_threshold: float = 0.99
     temporal_expert_feature_cache_max_reuse_span: int = 2
     temporal_expert_feature_cache_capacity_gib: float = 0.0
+    temporal_expert_cpu_max_misses: int = 0
     expert_folding_mode: str = "off"
     # Bound routed-expert activation workspace without changing routing.
     moe_token_chunk_size: int = 0
@@ -863,6 +864,7 @@ class TrainingConfig:
                 "temporal_expert_feature_cache_cosine_threshold",
                 "temporal_expert_feature_cache_max_reuse_span",
                 "temporal_expert_feature_cache_capacity_gib",
+                "temporal_expert_cpu_max_misses",
                 "expert_folding_mode",
                 "moe_token_chunk_size",
                 "blocks_to_swap",
@@ -925,6 +927,11 @@ class TrainingConfig:
         temporal_feature_cache = inference_table.get("temporal_expert_feature_cache", False)
         if not isinstance(temporal_feature_cache, bool):
             raise ConfigError("inference.temporal_expert_feature_cache must be a boolean.")
+        temporal_cpu_max_misses = inference_table.get("temporal_expert_cpu_max_misses", 0)
+        if type(temporal_cpu_max_misses) is not int or not 0 <= temporal_cpu_max_misses <= 10:
+            raise ConfigError("inference.temporal_expert_cpu_max_misses must be an integer in [0, 10].")
+        if temporal_cpu_max_misses and not temporal_feature_cache:
+            raise ConfigError("inference.temporal_expert_cpu_max_misses requires temporal feature reuse.")
         if expert_folding_mode != "off" and (temporal_feature_cache or inference_moe_token_chunk_size > 0):
             raise ConfigError("Video warmup pruning is incompatible with temporal feature reuse or token chunking.")
         temporal_threshold_raw = inference_table.get(
@@ -3834,11 +3841,13 @@ class TrainingConfig:
         if memory_cfg.expert_cpu_fp8_library_path.strip() and memory_cfg.expert_cpu_offload_policy != "roofline":
             raise ConfigError("memory.expert_cpu_fp8_library_path requires roofline scheduling.")
         temporal_device_policy = memory_cfg.expert_device_cache_policy.strip().lower()
+        if temporal_cpu_max_misses and temporal_device_policy != "oled_temporal":
+            raise ConfigError("inference.temporal_expert_cpu_max_misses requires oled_temporal weights.")
         if temporal_feature_cache or temporal_device_policy == "oled_temporal":
-            if temporal_feature_cache and temporal_device_policy != "lru":
+            if temporal_feature_cache and temporal_device_policy not in {"lru", "oled_temporal"}:
                 raise ConfigError(
                     "inference.temporal_expert_feature_cache requires "
-                    "memory.expert_device_cache_policy='lru'."
+                    "memory.expert_device_cache_policy='lru' or 'oled_temporal'."
                 )
             if (
                 not math.isfinite(memory_cfg.expert_device_cache_gib)
@@ -3849,9 +3858,10 @@ class TrainingConfig:
                     "memory.expert_device_cache_gib must be finite and nonnegative; "
                     "'oled_temporal' requires a positive capacity."
                 )
-            if temporal_feature_cache and memory_cfg.expert_device_cache_gib != 0:
+            if (temporal_feature_cache and temporal_device_policy == "lru"
+                    and memory_cfg.expert_device_cache_gib != 0):
                 raise ConfigError(
-                    "inference.temporal_expert_feature_cache requires "
+                    "inference.temporal_expert_feature_cache with 'lru' requires "
                     "memory.expert_device_cache_gib=0."
                 )
             if (
@@ -4165,6 +4175,7 @@ class TrainingConfig:
                 temporal_expert_feature_cache_cosine_threshold=temporal_threshold,
                 temporal_expert_feature_cache_max_reuse_span=temporal_max_reuse_span,
                 temporal_expert_feature_cache_capacity_gib=temporal_capacity,
+                temporal_expert_cpu_max_misses=temporal_cpu_max_misses,
                 expert_folding_mode=expert_folding_mode,
                 moe_token_chunk_size=inference_moe_token_chunk_size,
                 blocks_to_swap=inference_blocks_to_swap,

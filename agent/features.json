@@ -7215,14 +7215,16 @@
         "inference.temporal_expert_feature_cache",
         "inference.temporal_expert_feature_cache_cosine_threshold",
         "inference.temporal_expert_feature_cache_max_reuse_span",
-        "inference.temporal_expert_feature_cache_capacity_gib"
+        "inference.temporal_expert_feature_cache_capacity_gib",
+        "inference.temporal_expert_cpu_max_misses"
       ],
       "disabled_config": {
         "memory.expert_device_cache_policy": "lru",
         "inference.temporal_expert_feature_cache": false,
         "inference.temporal_expert_feature_cache_cosine_threshold": 0.99,
         "inference.temporal_expert_feature_cache_max_reuse_span": 2,
-        "inference.temporal_expert_feature_cache_capacity_gib": 0.0
+        "inference.temporal_expert_feature_cache_capacity_gib": 0.0,
+        "inference.temporal_expert_cpu_max_misses": 0
       },
       "contract_paths": [
         "mirai/core/moe/contracts/temporal_expert_cache.py"

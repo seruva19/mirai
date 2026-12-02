@@ -1773,14 +1773,37 @@ combinations fail explicitly. The option requires
 `moe_token_chunk_size=0`, `memory.frozen_weight_quantization="int8"`,
 `memory.expert_weight_access="chunked_dequant"`,
 `memory.expert_dequant_chunk_size >= 2`, `memory.moe_kernel_backend="auto"` or
-`"torch"`, an empty `memory.expert_precision_plan_path`,
-`memory.expert_device_cache_policy="lru"`, and
-`memory.expert_device_cache_gib=0`. All packed expert tensors must be
-CUDA-resident. This lossy feature makes no performance or quality claim. Evaluate it
+`"torch"`, and an empty `memory.expert_precision_plan_path`. With
+`memory.expert_device_cache_policy="lru"`, the device-cache capacity must be zero
+and all packed expert tensors must be CUDA-resident. With `"oled_temporal"`,
+the device-cache capacity must be positive and the expert tensors must be pinned
+CPU tensors. The fixed-shape CUDA path stages every uncached expert in each
+projection range, including experts with no missed rows; the device mask skips
+their projection computations. Temporary staged and dequantized weights are
+working memory outside the persistent device-cache capacity. This lossy feature
+makes no performance or quality claim. Evaluate it
 with paired native runs at the same seed and geometry, recording output quality,
 cache hit rate, latency, peak VRAM and peak host RAM
 ([`expert_feature_cache.py`](mirai/core/moe/runtime/expert_feature_cache.py),
 [`temporal_expert_cache.py`](mirai/core/moe/runtime/temporal_expert_cache.py)).
+
+### `temporal_expert_cpu_max_misses`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `0` to `10`
+
+Opt-in synchronous CPU reference for temporal feature-cache misses, available
+with pinned INT8 experts and `memory.expert_device_cache_policy="oled_temporal"`.
+For each expert, one to this many missed routed slots execute with PyTorch on the
+CPU; larger miss groups execute on CUDA. It copies fixed-shape inputs, masks and
+offsets to pinned host buffers and synchronizes once per layer. Pinned input,
+output and metadata staging is limited to 64 MiB per layer; exceeding the limit
+fails explicitly. CPU and CUDA arithmetic need not be bit-identical. `0` keeps
+the device-masked CUDA path and adds no per-layer host synchronization.
+Compare output quality, transfers, latency, peak VRAM and peak host RAM for the
+intended workload before enabling this reference path
+([`temporal.py`](mirai/core/models/compressed_weights/execution/temporal.py)).
 
 ### `temporal_expert_feature_cache_cosine_threshold`
 
@@ -4326,8 +4349,9 @@ positive device-cache capacity, INT8 frozen weights, direct `chunked_dequant`
 with chunk size at least 2, backend `auto` or `torch`, and an empty expert
 precision plan. It is supported only in eager native inference with sequential
 CFG and a compatible BF16/direct packed INT8 expert model; strict runtime guards
-reject unsupported combinations. It requires temporal feature reuse to be
-disabled. Compare paired runs at the same seed and geometry, including a
+reject unsupported combinations. It may be combined with temporal feature
+reuse, subject to that option's source and capacity requirements. Compare paired
+runs at the same seed and geometry, including a
 40%-capacity expert cache, and record output quality, hit rate, latency, peak
 VRAM and host RAM. No performance claim is made
 ([`expert_device_cache.py`](mirai/core/models/compressed_weights/execution/expert_device_cache.py),

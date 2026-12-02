@@ -208,12 +208,17 @@ class TemporalExpertRun:
         feature_span: int,
         feature_capacity_bytes: int,
         prefetch_cache: ExpertDeviceCache | None,
+        cpu_max_misses: int = 0,
         warmup_pruning: bool = False,
         version_module: torch.nn.Module | None = None,
     ) -> None:
         if not layers or len({layer.name for layer in layers}) != len(layers):
             raise ValueError("Temporal execution requires uniquely named expert layers.")
+        if (type(cpu_max_misses) is not int or not 0 <= cpu_max_misses <= 10
+                or (cpu_max_misses and (prefetch_cache is None or feature_threshold is None))):
+            raise ValueError("CPU temporal misses require feature reuse and offloaded temporal weights.")
         self.layers = layers
+        self._cpu_max_misses = cpu_max_misses
         self._planner = planner
         self._route_reservation = f"temporal_route_tables:{id(self)}"
         self._pruning_reservation = f"video_warmup_pruning:{id(self)}"
@@ -428,7 +433,14 @@ class TemporalExpertRun:
         features = self._feature_cache.execute(
             self._lineage(self.layers[index], self._branch), step=self._step,
             inputs=canonical_inputs, expert_ids=indices.reshape(-1),
-            executor=PackedTemporalExpertExecutor(owner, plan),
+            executor=PackedTemporalExpertExecutor(
+                owner, plan,
+                host_sources=({
+                    key: self._host_sources[(self.layers[index].name, key)]
+                    for key in owner.expert_mlp_spec.tensor_names
+                } if self._prefetcher is not None else None),
+                cpu_max_misses=self._cpu_max_misses,
+            ),
         )
         return (features.reshape(tokens.shape[0], top_k, features.shape[1]).float()
                 * scores.float().unsqueeze(-1)).sum(dim=1).to(tokens.dtype)
