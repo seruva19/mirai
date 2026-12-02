@@ -2161,8 +2161,25 @@ configured capacity. Predictor weights and a bounded scoring workspace reserve
 device residency separately. Estimates do not guarantee transfer completion
 before use; demand loads wait for pending transfers as usual.
 
-Artifacts use `mirai.spec_prefetch` version 1. Fit them on CPU from a separate
-weights-only trace and a measured transfer-window profile:
+Capture a trace with the same model, adapter, cache, device and sampling scope
+as the intended runtime, using a clean `oled_temporal` config with
+`spec_prefetch_artifact_path` empty. The manifest is a JSON object with a
+`requests` array; each request contains `prompt`, `negative_prompt`, `seed`,
+`steps`, `cfg_scale`, `frames`, `height`, `width` and `scheduler` (`euler` or
+`unipc`). Requests share geometry and sampling settings and must include prompts
+from both deterministic splits. Use `split_for_prompt(identity_sha256({"prompt":
+prompt, "negative_prompt": negative_prompt}))` from
+`mirai.core.training.calibration.spec_prefetch` to inspect assignment.
+
+```sh
+python scripts/tools/capture_spec_prefetch.py --config config.toml --manifest requests.json --trace trace.pt --samples-per-branch 128
+```
+
+Capture uses the native denoising loop and stores sampled valid-token rows for
+every adjacent pair in each sequential CFG branch and step. It enforces trajectory,
+pair and tensor-byte bounds, validates the completed trace and does not overwrite
+existing files. Artifacts use `mirai.spec_prefetch` version 1. Fit them on CPU
+from the weights-only trace and a measured transfer-window profile:
 
 ```sh
 python scripts/tools/calibrate_spec_prefetch.py --trace trace.pt --profile profile.json --output spec-prefetch.pt --rank 16
