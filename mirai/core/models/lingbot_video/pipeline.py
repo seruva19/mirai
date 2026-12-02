@@ -1560,6 +1560,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         self._lora_report: LoRAApplicationReport | None = None
         self._direct_expert_tuning = False
         self._selected_expert_plan: dict[str, tuple[int, ...]] = {}
+        self._selected_expert_mixed_parameters: dict[str, tuple[Any, Any]] = {}
         self._sparse_delta_tuning = False
         self._lora_allocation_fingerprint: tuple[tuple[str, int, float, bool], ...] = ()
         self._gora_allocation_fingerprint = ""
@@ -3490,6 +3491,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             adapter_initialization=True,
             adapter_training_policy=True,
             hybrid_fp4_selected_experts=True,
+            selected_expert_mixed_roles=True,
         )
 
     def uses_previous_clean_routing_guidance(self) -> bool:
@@ -3539,8 +3541,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 raise ValueError(
                     "Direct selected-expert tuning requires dense expert weights."
                 )
+            mixed_roles = bool(getattr(adapter_config, "selected_expert_mixed_roles", False))
+            mixed_parameters = {}
+            if mixed_roles:
+                from mirai.core.models.lingbot_video.selected_expert_roles import bind_lingbot_selected_expert_roles
+
+                mixed_parameters = bind_lingbot_selected_expert_roles(self.transformer)
             for parameter in self.transformer.parameters():
-                parameter.requires_grad_(False)
+                parameter.requires_grad_(mixed_roles)
             matched = 0
             for module in self.transformer.modules():
                 if not _is_lingbot_grouped_experts(module):
@@ -3558,6 +3566,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             self._enable_prototypical_routing_training()
             self._enable_cache_aware_training()
             self._enable_sharp_moe_training()
+            if mixed_roles:
+                observed = bind_lingbot_selected_expert_roles(self.transformer)
+                if (set(observed) != set(mixed_parameters)
+                        or any(observed[name][0] is not entry[0] or observed[name][1] != entry[1]
+                               for name, entry in mixed_parameters.items())
+                        or any(not parameter.requires_grad for parameter, _ in observed.values())):
+                    raise ValueError("Mixed selected-expert ownership changed during adapter configuration.")
+            self._selected_expert_mixed_parameters = mixed_parameters
             return
         if adapter_type != "lora":
             raise ValueError(
@@ -3983,6 +3999,23 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             for module_name, ids in sorted(self._selected_expert_plan.items())
             for tensor_name in ("w1", "w2", "w3")
         }
+
+    def get_selected_expert_parameter_roles(self) -> dict[str, Any]:
+        from mirai.core.models.lingbot_video.selected_expert_roles import bind_lingbot_selected_expert_roles
+        from mirai.core.training.optim.selected_expert_skew_mesh import OptimizerParameterRole
+
+        expected = self._selected_expert_mixed_parameters
+        if not expected:
+            raise ValueError("Mixed selected-expert roles are not configured.")
+        observed = bind_lingbot_selected_expert_roles(self.transformer)
+        if (set(observed) != set(expected)
+                or any(observed[name][0] is not item[0] or observed[name][1] != item[1]
+                       or not item[0].requires_grad for name, item in expected.items())):
+            raise ValueError("Mixed selected-expert parameter ownership has changed.")
+        roles = {name: role for name, (_, role) in observed.items()}
+        if {name for name, role in roles.items() if role == OptimizerParameterRole.EXPERT} != set(self.get_selected_expert_parameter_plan()):
+            raise ValueError("Mixed selected-expert roles do not match the physical expert plan.")
+        return roles
 
     def _matches_lora_target(self, module_name: str, *, target_modules: list[str]) -> bool:
         if ".adjugate_experts." in f".{module_name}.":
@@ -6157,6 +6190,18 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     for name, ids in sorted(self._selected_expert_plan.items())
                 },
             }
+            if self._selected_expert_mixed_parameters:
+                from mirai.core.training.optim.selected_expert_skew_mesh import OptimizerParameterRole
+
+                roles = self.get_selected_expert_parameter_roles()
+                state["selected_expert_mixed_roles"] = {
+                    "version": 1,
+                    "roles": {name: role.value for name, role in roles.items()},
+                }
+                for name, role in roles.items():
+                    if role != OptimizerParameterRole.EXPERT:
+                        parameter = self._selected_expert_mixed_parameters[name][0]
+                        state[f"selected_expert_mixed.{name}"] = parameter.detach().cpu().clone()
             for name, module in self.transformer.named_modules():
                 if not _is_lingbot_grouped_experts(module):
                     continue
@@ -6247,6 +6292,31 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 )
             if checkpoint_plan != self._selected_expert_plan:
                 raise ValueError("Selected-expert checkpoint selection mismatch.")
+            mixed_values = {}
+            mixed_prefix = "selected_expert_mixed."
+            mixed_keys = {str(key) for key in state if str(key).startswith(mixed_prefix)}
+            mixed_metadata = state.get("selected_expert_mixed_roles")
+            if self._selected_expert_mixed_parameters:
+                from mirai.core.training.optim.selected_expert_skew_mesh import OptimizerParameterRole
+
+                roles = self.get_selected_expert_parameter_roles()
+                expected_metadata = {"version": 1, "roles": {name: role.value for name, role in roles.items()}}
+                if mixed_metadata != expected_metadata:
+                    raise ValueError("Mixed selected-expert checkpoint roles or topology mismatch.")
+                expected_mixed = {mixed_prefix + name for name, role in roles.items()
+                                  if role != OptimizerParameterRole.EXPERT}
+                if mixed_keys != expected_mixed:
+                    raise ValueError("Mixed selected-expert checkpoint must contain every backbone and router parameter exactly.")
+                for key in expected_mixed:
+                    name = key[len(mixed_prefix):]
+                    parameter = self._selected_expert_mixed_parameters[name][0]
+                    value = state[key]
+                    if (not isinstance(value, torch.Tensor) or value.dtype != parameter.dtype
+                            or value.layout != torch.strided or tuple(value.shape) != tuple(parameter.shape)):
+                        raise ValueError(f"Mixed selected-expert checkpoint parameter {name!r} has incompatible dtype or shape.")
+                    mixed_values[name] = value
+            elif mixed_metadata is not None or mixed_keys:
+                raise ValueError("Mixed selected-expert checkpoint requires mixed-role training.")
             modules = dict(self.transformer.named_modules())
             expected_keys = {
                 f"selected_expert.{module_name}.{tensor_name}"
@@ -6265,6 +6335,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     "Selected-expert checkpoint must contain every selected "
                     f"expert tensor exactly (missing={missing[:4]}, extra={extra[:4]})."
                 )
+            expert_values = []
             for key in sorted(expected_keys):
                 value = state[key]
                 qualified = key[len("selected_expert.") :]
@@ -6282,16 +6353,16 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                         f"Selected-expert checkpoint tensor '{qualified}' has "
                         f"shape {getattr(value, 'shape', None)}; expected {expected_shape}."
                     )
-                index = torch.tensor(
-                    checkpoint_plan[module_name],
-                    dtype=torch.long,
-                    device=weight.device,
-                )
-                weight.data.index_copy_(
-                    0,
-                    index,
-                    value.to(device=weight.device, dtype=weight.dtype),
-                )
+                if self._selected_expert_mixed_parameters and (value.dtype != weight.dtype or value.layout != torch.strided):
+                    raise ValueError(f"Mixed selected-expert checkpoint tensor '{qualified}' has incompatible dtype or layout.")
+                expert_values.append((weight, checkpoint_plan[module_name], value))
+            with torch.no_grad():
+                for weight, ids, value in expert_values:
+                    index = torch.tensor(ids, dtype=torch.long, device=weight.device)
+                    weight.index_copy_(0, index, value.to(device=weight.device, dtype=weight.dtype))
+                for name, value in mixed_values.items():
+                    parameter = self._selected_expert_mixed_parameters[name][0]
+                    parameter.copy_(value.to(device=parameter.device))
             load_adjugate_expert_state(self.transformer, state)
             load_prototypical_routing_state(self.transformer, state)
             self._load_cache_aware_state(state)

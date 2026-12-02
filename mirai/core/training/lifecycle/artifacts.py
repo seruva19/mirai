@@ -24,7 +24,7 @@ class FinalRunArtifacts:
     summary: dict[str, Any]
     final_checkpoint_path: Path
     adapter_checkpoint_path: Path
-    adapter_safetensors_path: Path
+    adapter_safetensors_path: Path | None
     adapter_ema_safetensors_path: Path | None
     adapter_lycoris_path: str
 
@@ -75,9 +75,10 @@ def finalize_training_artifacts(
     checkpoint_root = Path(ckpt_dir)
     final_path = checkpoint_root / "last.pt"
     adapter_path = output_root / "adapter.pt"
-    adapter_safetensors_path = output_root / "adapter.safetensors"
+    mixed_roles = bool(getattr(config.adapter, "selected_expert_mixed_roles", False))
+    adapter_safetensors_path = None if mixed_roles else output_root / "adapter.safetensors"
     adapter_ema_safetensors_path = (
-        output_root / "adapter_ema.safetensors" if config.training.ema_enabled else None
+        output_root / "adapter_ema.safetensors" if config.training.ema_enabled and not mixed_roles else None
     )
     adapter_type = str(config.adapter.type).strip().lower()
     adapter_lycoris_path = ""
@@ -117,7 +118,7 @@ def finalize_training_artifacts(
         skipped_steps=int(skipped_steps),
         last_checkpoint=str(final_path),
         adapter_path=str(adapter_path),
-        adapter_safetensors_path=str(adapter_safetensors_path),
+        adapter_safetensors_path=str(adapter_safetensors_path or ""),
         adapter_type=adapter_type,
         adapter_lycoris_path=adapter_lycoris_path,
         last_metrics=dict(last_metrics),
@@ -283,24 +284,25 @@ def finalize_training_artifacts(
     save_checkpoint(adapter_path, adapter_payload)
     target_presets = trainer.pipeline.get_adapter_target_presets()
     target_modules = target_presets.get(config.adapter.target_preset, [])
-    save_kohya_adapter_safetensors(
-        adapter_safetensors_path,
-        adapter_state=live_adapter_state,
-        rank=config.adapter.rank,
-        alpha=config.adapter.alpha,
-        target_modules=target_modules,
-        model_path=config.model.path,
-        model_component=model_component,
-        metadata_extra={
-            **adapter_metadata_from_state(
-                adapter_state=live_adapter_state,
-                model_path=config.model.path,
-                target_modules=target_modules,
-                model_component=model_component,
-            ),
-            **adapter_contract_metadata,
-        },
-    )
+    if adapter_safetensors_path is not None:
+        save_kohya_adapter_safetensors(
+            adapter_safetensors_path,
+            adapter_state=live_adapter_state,
+            rank=config.adapter.rank,
+            alpha=config.adapter.alpha,
+            target_modules=target_modules,
+            model_path=config.model.path,
+            model_component=model_component,
+            metadata_extra={
+                **adapter_metadata_from_state(
+                    adapter_state=live_adapter_state,
+                    model_path=config.model.path,
+                    target_modules=target_modules,
+                    model_component=model_component,
+                ),
+                **adapter_contract_metadata,
+            },
+        )
     if adapter_type in {"loha", "lokr"}:
         lycoris_file = output_root / "adapter_lycoris.safetensors"
         save_lycoris_adapter_safetensors(

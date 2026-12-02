@@ -76,6 +76,12 @@ def emit_preview_generated(
 def finalize_run_artifacts(session: Any) -> FinalRunArtifacts:
     run_state = session.run_state
     save_final_posthoc_ema_snapshot(session)
+    resource_telemetry = current_resource_telemetry()
+    state_bytes = getattr(session.optimizer, "owned_state_bytes_by_role", None)
+    if callable(state_bytes):
+        by_role = state_bytes()
+        resource_telemetry["optimizer_state_tensor_bytes_by_role"] = by_role
+        resource_telemetry["optimizer_state_tensor_bytes"] = sum(by_role.values())
     model_snapshot_meta = getattr(session.manifest, "model_snapshot_meta", {})
     if not isinstance(model_snapshot_meta, dict):
         model_snapshot_meta = {}
@@ -118,7 +124,7 @@ def finalize_run_artifacts(session: Any) -> FinalRunArtifacts:
         resume_checkpoint_step=int(session.resume_checkpoint_step),
         resume_lineage_verified=bool(session.resume_lineage_verified),
         resume_validation_warnings=list(session.resume_validation_warnings),
-        resource_telemetry=current_resource_telemetry(),
+        resource_telemetry=resource_telemetry,
     )
 
 

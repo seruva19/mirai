@@ -49,6 +49,14 @@ def build_training_runtime_components(
     )
     if selected_expert_optimizer and not selected_expert_plan:
         raise ValueError("Selected-expert optimizer has no bound per-parameter plan.")
+    selected_expert_roles = None
+    if getattr(config.adapter, "selected_expert_mixed_roles", False):
+        selected_expert_roles = dict(trainer.pipeline.get_selected_expert_parameter_roles())
+        names = [name for name, _ in named_params]
+        parameter_ids = [id(parameter) for _, parameter in named_params]
+        if (len(set(names)) != len(names) or len(set(parameter_ids)) != len(parameter_ids)
+                or set(names) != set(selected_expert_roles)):
+            raise ValueError("Mixed selected-expert roles must cover every trainable parameter exactly once.")
     lora_pairs: tuple[Any, ...] = ()
     if str(config.optimizer.type).strip().lower() in {
         "lora_pro_adamw",
@@ -82,6 +90,7 @@ def build_training_runtime_components(
         allow_fallback=config.optimizer.allow_fallback,
         selected_expert_ids=(),
         selected_expert_plan=selected_expert_plan,
+        selected_expert_parameter_roles=selected_expert_roles,
         stochastic_rounding=config.optimizer.stochastic_rounding,
         prodigy_beta3=config.optimizer.prodigy_beta3,
         prodigy_decouple=config.optimizer.prodigy_decouple,

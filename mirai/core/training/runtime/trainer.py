@@ -81,6 +81,10 @@ def initialize_trainer_runtime(*, config: TrainingConfig, pipeline: Any) -> Trai
     )
     validate_runtime_compatibility(config, entrypoint="trainer")
     hardware_plan = apply_hardware_memory_plan(config.memory)
+    if getattr(config.adapter, "selected_expert_mixed_roles", False):
+        from mirai.core.training.runtime.contract import validate_training_runtime_config
+
+        validate_training_runtime_config(config)
     fp8_frozen_weights_enabled = (
         str(config.memory.frozen_weight_quantization).strip().lower() == "fp8"
     )
@@ -265,6 +269,10 @@ def _configure_pipeline_runtime(
 ) -> None:
     memory_caps = pipeline.get_memory_feature_capabilities()
     extension_caps = pipeline.get_model_extension_capabilities()
+    if getattr(config.adapter, "selected_expert_mixed_roles", False) and not extension_caps.selected_expert_mixed_roles:
+        raise ValueError(
+            f"model.type='{config.model.type}' does not support mixed selected-expert roles."
+        )
     timestep_axis_requested = (
         str(config.adapter.timestep_rank_schedule).strip().lower() != "none"
         or float(config.adapter.timestep_band_min) != 0.0

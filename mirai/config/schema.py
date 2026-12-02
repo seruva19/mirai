@@ -516,6 +516,7 @@ class OptimizerConfig:
 @dataclass
 class AdapterConfig:
     type: str = "lora"
+    selected_expert_mixed_roles: bool = False
     target_preset: str = "attn_only"
     rank: int = 16
     alpha: float = 16.0
@@ -1547,6 +1548,7 @@ class TrainingConfig:
         adapter_allowed = {
             "target_preset",
             "type",
+            "selected_expert_mixed_roles",
             "rank",
             "alpha",
             "rank_pattern",
@@ -1594,6 +1596,8 @@ class TrainingConfig:
             "train_router",
         }
         _forbid_unknown("adapter", adapter_table, adapter_allowed)
+        if not isinstance(adapter_table.get("selected_expert_mixed_roles", False), bool):
+            raise ConfigError("adapter.selected_expert_mixed_roles must be a boolean.")
         if not isinstance(adapter_table.get("pact_nvfp4_dataflow", False), bool):
             raise ConfigError("adapter.pact_nvfp4_dataflow must be a boolean.")
         lr_multipliers_raw = adapter_table.get("lr_multipliers", {})
@@ -3379,6 +3383,7 @@ class TrainingConfig:
             )
         adapter = AdapterConfig(
             type=str(adapter_table.get("type", "lora")),
+            selected_expert_mixed_roles=adapter_table.get("selected_expert_mixed_roles", False),
             target_preset=str(adapter_table.get("target_preset", "attn_only")),
             rank=int(adapter_table.get("rank", 16)),
             alpha=float(adapter_table.get("alpha", 16.0)),

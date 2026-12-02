@@ -443,12 +443,13 @@
       "name": "training_optim",
       "paths": ["mirai/core/training/optim/"],
       "commands": [
-          "python -m pytest tests/test_optimizer_contract.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py mirai/core/training/optim/contracts/flash_adamw.py mirai/core/training/optim/contracts/in_backward_experts.py -q"
+          "python -m pytest tests/test_optimizer_contract.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py mirai/core/training/optim/contracts/flash_adamw.py mirai/core/training/optim/contracts/in_backward_experts.py mirai/core/training/optim/contracts/selected_expert_mixed_roles.py -q"
       ],
       "invariants": [
         "optional optimizer dependencies obey the configured fallback policy",
         "optimizer-specific scheduler and warmup constraints are explicit",
         "optimized updates preserve their declared reference behavior"
+        ,"mixed-role native updates, model and optimizer checkpoints, and role-state byte counts agree"
       ],
       "cost": "fast",
       "remote_gpu": false

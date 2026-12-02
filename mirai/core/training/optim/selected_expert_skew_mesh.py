@@ -118,14 +118,16 @@ class _SelectedRoleOptimizer(SelectedExpertRegionMixin, torch.optim.Optimizer):
         named = tuple((str(name), parameter) for name, parameter in named_params)
         if not parameters:
             raise ValueError("Optimizer requires at least one parameter.")
-        if named and (len(named) != len(parameters) or {id(p) for _, p in named} != {id(p) for p in parameters} or len({n for n, _ in named}) != len(named)):
+        if len({id(parameter) for parameter in parameters}) != len(parameters):
+            raise ValueError("Optimizer parameters must be unique.")
+        if named and (len(named) != len(parameters) or {id(p) for _, p in named} != {id(p) for p in parameters} or len({n for n, _ in named}) != len(named) or len({id(p) for _, p in named}) != len(named)):
             raise ValueError("Named optimizer parameters must cover each parameter exactly once.")
         if parameter_roles is not None:
             if not named or set(parameter_roles) != {name for name, _ in named}:
                 raise ValueError("Explicit parameter roles must cover every named parameter.")
             try:
                 roles = {id(p): OptimizerParameterRole(parameter_roles[name]) for name, p in named}
-            except ValueError as exc:
+            except (TypeError, ValueError) as exc:
                 raise ValueError("Parameter role must be backbone, expert, or router.") from exc
         else:
             roles = {id(p): OptimizerParameterRole.EXPERT for p in parameters}
@@ -162,16 +164,25 @@ class _SelectedRoleOptimizer(SelectedExpertRegionMixin, torch.optim.Optimizer):
         payload["mirai_selected_role_optimizer"] = self._metadata()
         return payload
 
+    def owned_state_bytes_by_role(self) -> dict[str, int]:
+        """Count persistent optimizer tensor bytes by parameter role."""
+        counts = {role.value: 0 for role in OptimizerParameterRole}
+        for parameter, state in self.state.items():
+            counts[self._roles[id(parameter)].value] += _tensor_state_bytes(state)
+        return counts
+
     def load_state_dict(self, state_dict):
         payload = dict(state_dict)
         if payload.pop("mirai_selected_role_optimizer", None) != self._metadata():
             raise ValueError("Selected-expert optimizer checkpoint execution policy, selection, or topology mismatch.")
         parameters = [p for group in self.param_groups for p in group["params"]]
         saved_groups = payload.get("param_groups", ())
-        if len(saved_groups) != len(self.param_groups):
+        if not isinstance(saved_groups, (tuple, list)) or len(saved_groups) != len(self.param_groups):
             raise ValueError("Selected-expert optimizer checkpoint group count mismatch.")
         for saved_group, current_group in zip(saved_groups, self.param_groups):
-            if len(saved_group.get("params", ())) != len(current_group["params"]):
+            if (not isinstance(saved_group, Mapping)
+                    or not isinstance(saved_group.get("params"), (tuple, list))
+                    or len(saved_group["params"]) != len(current_group["params"])):
                 raise ValueError("Selected-expert optimizer checkpoint parameter count mismatch.")
             try:
                 _validate_hyperparameters(saved_group["lr"], saved_group["weight_decay"],
@@ -180,9 +191,13 @@ class _SelectedRoleOptimizer(SelectedExpertRegionMixin, torch.optim.Optimizer):
             except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 raise ValueError("Selected-expert optimizer checkpoint hyperparameters are invalid.") from exc
         saved_ids = [p for group in saved_groups for p in group["params"]]
-        if len(parameters) != len(saved_ids):
+        if (len(parameters) != len(saved_ids)
+                or any(not isinstance(key, int) or isinstance(key, bool) for key in saved_ids)
+                or len(set(saved_ids)) != len(saved_ids)):
             raise ValueError("Selected-expert optimizer checkpoint parameter count mismatch.")
         saved = payload.get("state", {})
+        if not isinstance(saved, Mapping) or not set(saved).issubset(saved_ids):
+            raise ValueError("Selected-expert optimizer checkpoint state ownership mismatch.")
         exact_states = [_clone_state(saved.get(key, {}), p.device) for key, p in zip(saved_ids, parameters)]
         for parameter, state in zip(parameters, exact_states):
             self._validate_saved_state(parameter, state)
@@ -192,12 +207,14 @@ class _SelectedRoleOptimizer(SelectedExpertRegionMixin, torch.optim.Optimizer):
                 self.state[parameter] = state
 
     def _validate_saved_state(self, parameter, state):
+        if not isinstance(state, dict):
+            raise ValueError("Selected-expert optimizer checkpoint state must be a mapping.")
         if not state:
             return
         role = self._roles[id(parameter)]
         if role == OptimizerParameterRole.EXPERT:
             rows = state.get("expert_rows")
-            if not isinstance(rows, dict) or not set(rows).issubset(self._binding.ids_for(parameter)):
+            if set(state) != {"expert_rows"} or not isinstance(rows, dict) or not set(rows).issubset(self._binding.ids_for(parameter)):
                 raise ValueError("Selected-expert optimizer checkpoint row ownership mismatch.")
             for value in rows.values():
                 self._validate_row_state(tuple(parameter.shape[1:]), role, value)

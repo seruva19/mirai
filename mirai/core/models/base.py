@@ -71,6 +71,7 @@ class ModelExtensionCapabilities:
     preview_latent_decode: bool = False
     validation_inference: bool = False
     hybrid_fp4_selected_experts: bool = False
+    selected_expert_mixed_roles: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,6 +207,10 @@ class BasePipeline(ABC):
 
     def configure_hybrid_fp4_selected_experts(self, format: str) -> None:
         raise ValueError(f"{type(self).__name__} does not support hybrid FP4 selected experts.")
+
+    def get_selected_expert_parameter_roles(self) -> dict[str, Any]:
+        """Return provider-owned roles for every trainable selected-expert parameter."""
+        raise ValueError(f"{type(self).__name__} does not support mixed selected-expert roles.")
 
     def set_hybrid_fp4_microbatch_seed(self, seed: int | None, microbatch: int | None = None) -> None:
         raise ValueError(f"{type(self).__name__} does not support hybrid FP4 selected experts.")

@@ -827,7 +827,8 @@ configuration and compatibility rules are documented in
   [(repo)](https://github.com/zyushun/Adam-mini)
 - **SkewAdam and MESH-Full selected-expert optimizers** — Experimental,
   default-off factored expert second moments and an explicit-momentum Sinkhorn
-  diagnostic. See [`optimizer.type`](CONFIG_REFERENCE.md#type) for the
+  diagnostic. An optional LingBot path jointly trains the dense Transformer
+  backbone, router and selected experts. See [`optimizer.type`](CONFIG_REFERENCE.md#type) for the
   state, restrictions and evaluation path.
   [(SkewAdam)](https://arxiv.org/abs/2607.19058)
   [(MESH)](https://arxiv.org/abs/2608.04407)

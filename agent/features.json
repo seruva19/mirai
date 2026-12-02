@@ -7100,13 +7100,16 @@
         "SelectedExpertMESHFull"
       ],
       "config_keys": [
-        "optimizer.type"
+        "optimizer.type",
+        "adapter.selected_expert_mixed_roles"
       ],
       "disabled_config": {
-        "optimizer.type": "adamw"
+        "optimizer.type": "adamw",
+        "adapter.selected_expert_mixed_roles": false
       },
       "contract_paths": [
-        "tests/test_optimizer_contract.py"
+        "tests/test_optimizer_contract.py",
+        "mirai/core/training/optim/contracts/selected_expert_mixed_roles.py"
       ],
       "default_off": true,
       "stateful": true,

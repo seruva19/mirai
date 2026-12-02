@@ -407,6 +407,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                "TapeSAC cannot use token-chunk recomputation or in-backward expert updates.")
         _check(int(config.training.blocks_to_swap) == 0
                and str(config.memory.weight_residency_strategy).strip().lower() == "disabled"
+               and not bool(config.training.compile)
                and not config.memory.trainable_parameter_offload,
                "TapeSAC requires resident model weights and trainable parameters.")
     _check(int(config.training.blocks_to_swap) >= 0, "training.blocks_to_swap must be >= 0.")
@@ -1146,6 +1147,35 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     skew_mesh_optimizer = optimizer_type in {
         "selected_expert_skew_adam", "selected_expert_mesh_full"
     }
+    mixed_roles = config.adapter.selected_expert_mixed_roles
+    _check(isinstance(mixed_roles, bool),
+           "adapter.selected_expert_mixed_roles must be a boolean.")
+    if mixed_roles:
+        _check(direct_expert and skew_mesh_optimizer,
+               "adapter.selected_expert_mixed_roles requires selected-expert SkewAdam or MESH-Full.")
+        _check(config.adapter.train_router is not False,
+               "Mixed selected-expert roles train the router; adapter.train_router cannot be false.")
+        _check(str(config.optimizer.weight_decay_filter).strip().lower() == "none"
+               and float(config.optimizer.loraplus_lr_ratio) == 1.0
+               and not config.adapter.lr_multipliers,
+               "Mixed selected-expert roles require weight_decay_filter='none', loraplus_lr_ratio=1, and no lr_multipliers.")
+        _check(str(config.memory.frozen_weight_quantization).strip().lower() == "none"
+               and not str(config.memory.frozen_weight_packed_state_path).strip()
+               and not bool(config.memory.quantize_experts_on_load)
+               and str(config.memory.router_quantization).strip().lower() in {"", "disabled", "none", "off"}
+               and str(config.memory.expert_structured_sparsity).strip().lower() in {"", "disabled", "none", "off"}
+               and str(config.model.params.expert_weight_compression).strip().lower() == "off"
+               and str(config.training.fp4_training_recipe).strip().lower() == "off",
+               "Mixed selected-expert roles require uncompressed dense floating-point weights and no FP4 recipe.")
+        _check(int(config.training.blocks_to_swap) == 0
+               and str(config.memory.weight_residency_strategy).strip().lower() == "disabled"
+               and not bool(config.memory.trainable_parameter_offload)
+               and not bool(config.training.optimizer_cpu_offload)
+               and not bool(config.training.gradient_cpu_offload)
+               and not bool(config.model.params.router_fp32_master),
+               "Mixed selected-expert roles require resident weights, compilation disabled, and no parameter, gradient, optimizer, or router-master offload.")
+        _check(not bool(config.training.ema_enabled) and not bool(config.training.posthoc_ema_enabled),
+               "Mixed selected-expert roles do not support EMA exports.")
     _check(
         not skew_mesh_optimizer or not bool(config.training.gradient_cpu_offload),
         "Selected-expert SkewAdam and MESH-Full require gradient_cpu_offload=false.",
