@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,8 +16,12 @@ from mirai.core.models.compressed_weights.execution.active_expert_lora import Ac
 from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
 from mirai.core.models.compressed_weights.execution.flashinfer_moe import (
     MXFP4Projection,
+    _bgmv_api,
+    _bgmv_width,
+    _execute_bgmv_lora,
     _flashinfer_api,
     _source_version,
+    _validate_bgmv_adapters,
     prepare_mxfp4_pack,
 )
 from mirai.core.moe.runtime.kernels import build_moe_kernel_backend
@@ -189,6 +194,99 @@ def test_capability_probe_checks_architecture_and_version_before_backend_use():
     ):
         with pytest.raises(RuntimeError, match="0.7.6"):
             _flashinfer_api(device)
+
+
+@torch.no_grad()
+def test_bgmv_route_slots_preserve_gated_algebra_and_expert_masks():
+    torch.manual_seed(36)
+    model = _experts(adapter=False).eval()
+    for key in ("w1", "w3", "w2"):
+        adapter = model.attach_expert_lora(tensor_name=key, adapter_name="test", rank=4, alpha=8)
+        with torch.no_grad():
+            adapter.lora_a.normal_(std=0.1)
+            adapter.lora_b.normal_(std=0.1)
+        adapter.set_lora_scale(0.75)
+        adapter.set_rank_schedule_scale(0.5)
+    model.expert_lora["w3"].set_active_experts([0, 2])
+    x = torch.randn(4, 32)
+    scores = torch.tensor([[0.2, 0.8], [-0.5, 1.2], [0.0, 0.7], [0.4, 0.6]])
+    indices = torch.tensor([[0, 1], [1, 0], [2, -1], [-1, -1]])
+    calls = []
+
+    def fake_bgmv(value, a, b, route_ids, expert_ids, lora_ids, weights, num_experts):
+        assert torch.equal(route_ids, torch.arange(value.shape[0]))
+        assert torch.count_nonzero(lora_ids) == 0
+        assert torch.equal(weights, torch.ones_like(weights))
+        assert num_experts == 3
+        calls.append(expert_ids.clone())
+        aa, bb = a[0][0].index_select(0, expert_ids), b[0][0].index_select(0, expert_ids)
+        low = torch.bmm(aa, value.unsqueeze(-1))
+        return torch.bmm(bb, low).squeeze(-1)
+
+    expected = torch.zeros_like(x)
+
+    def project(key, value, expert):
+        weight = model._dequantize_expert(key, expert, dtype=x.dtype, device=x.device)
+        return F.linear(value, weight) + model.expert_lora[key](value, expert_idx=expert)
+
+    for t in range(indices.shape[0]):
+        for slot in range(indices.shape[1]):
+            expert = int(indices[t, slot])
+            if expert < 0:
+                continue
+
+            gate, up = project("w1", x[t], expert), project("w3", x[t], expert)
+            expected[t] += scores[t, slot] * project("w2", F.silu(gate) * up, expert)
+    with mock.patch(
+        "mirai.core.models.compressed_weights.execution.flashinfer_moe._bgmv_width", side_effect=lambda n: n
+    ):
+        actual = _execute_bgmv_lora(model, x, scores, indices, fake_bgmv)
+    assert len(calls) == 3
+    assert all(torch.equal(ids, torch.tensor([0, 1, 1, 0, 2])) for ids in calls)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    assert torch.count_nonzero(actual[-1]) == 0
+
+
+def test_bgmv_capabilities_and_unsupported_adapter_features_fail_closed():
+    assert _bgmv_width(512) == 736
+    assert _bgmv_width(768) == 768
+    with pytest.raises(RuntimeError, match="compiled width"):
+        _bgmv_width(640)
+    with mock.patch("torch.cuda.is_available", return_value=True), mock.patch(
+        "torch.cuda.get_device_capability", return_value=(12, 0)
+    ):
+        with pytest.raises(RuntimeError, match="SM90"):
+            _bgmv_api(torch.device("cuda:0"))
+    model = _experts(adapter=False).eval()
+    adapter = model.attach_expert_lora(tensor_name="w1", adapter_name="test", rank=8, alpha=8)
+    adapter.set_timestep_rank_masks(None, torch.ones(8))
+    with pytest.raises(RuntimeError, match="masks"):
+        _validate_bgmv_adapters(model)
+
+
+def test_real_bgmv_lora_matches_per_expert_reference():
+    if os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1":
+        pytest.skip("configured remote CUDA validation required")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {(9, 0), (10, 0), (10, 3), (10, 7)}:
+        pytest.skip("SM90, SM100, SM103, or SM107 required")
+    pytest.importorskip("flashinfer")
+    torch.manual_seed(37)
+    model = _experts(hidden=384, intermediate=512, adapter=False)
+    for key in ("w1", "w3", "w2"):
+        adapter = model.attach_expert_lora(tensor_name=key, adapter_name="test", rank=8, alpha=16)
+        with torch.no_grad():
+            adapter.lora_a.normal_(std=0.02)
+            adapter.lora_b.normal_(std=0.02)
+    model.expert_lora["w3"].set_active_experts([0, 2])
+    model = model.cuda().eval()
+    x = torch.randn(4, 384, device="cuda", dtype=torch.bfloat16) / 8
+    scores = torch.tensor([[0.2, 0.8], [0.7, 0.3], [0.6, 0.4], [0.5, 0.5]], device="cuda")
+    indices = torch.tensor([[0, 1], [1, 0], [2, -1], [-1, -1]], device="cuda")
+    with torch.no_grad():
+        actual = model.run_direct_routed_flashinfer(x, scores, indices)
+        expected = model.run_direct_routed(x, scores, indices, _force_reference=True)
+    torch.testing.assert_close(actual.float(), expected.float(), rtol=0.04, atol=0.003)
+    assert torch.count_nonzero(actual[-1]) == 0
 
 
 def test_real_b12x_mxfp4_output_and_workspace_lifetime():

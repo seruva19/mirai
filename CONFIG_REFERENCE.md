@@ -4854,19 +4854,39 @@ activation-quantization gradient. A8 forward arithmetic is approximate
 relative to the weight-only reference. Explicit backend selection never
 falls back when the integer kernel is unavailable.
 
-`flashinfer` is experimental and requires FlashInfer 0.7.6, its CuTe DSL
-dependencies and CUDA 13 toolkit, an SM120 or SM121 device, resident MXFP4
-frozen experts, `active_dequant` or `chunked_dequant` access, BF16 input,
-and SiLU gated MLPs with hidden width divisible by 128 and intermediate width
-divisible by 32. Inference reorders existing weight codes and converts their
-scales to FlashInfer's layout without requantizing the weights; FlashInfer also
-quantizes activations, so its result is approximate relative to the weight-only
-reference. Fused inference rejects expert LoRA, SwiGLU7, streamed weights,
-expert remapping and active observers. Training and any gradient-bearing call
-use the differentiable per-expert reference; relay autograd is unsupported.
-Each layer owns a device- and stream-bound workspace, and returns an independent
-output. CUDA graph capture is currently unsupported. The default `auto` path
-does not import or select FlashInfer.
+`flashinfer` is experimental and requires MXFP4 frozen experts,
+`active_dequant` or `chunked_dequant` access, and SiLU gated MLPs. Training and
+gradient-bearing calls use the differentiable per-expert reference. Inference
+requires FlashInfer 0.7.6, resident weights with unit global scales, and BF16
+input. The option requires standard expert autograd, host dispatch without
+counting sort, disabled routed GEMM fusion, and no explicit grouped GEMM backend.
+Inference rejects SwiGLU7, streamed weights, expert remapping, channel masks,
+routed adapter gates and active observers. CUDA graph capture is unsupported.
+The default `auto` path does not import FlashInfer.
+
+Inference without expert LoRA requires SM120 or SM121, CuTe DSL and CUDA 13,
+hidden width divisible by 128, and intermediate width divisible by 32. It
+reorders existing weight codes and converts their scales to FlashInfer's layout
+without requantizing the weights. FlashInfer also quantizes activations, so the
+result is approximate relative to the weight-only reference. Each layer owns a
+device- and stream-bound workspace and returns an independent output.
+
+Inference with expert LoRA uses portable FlashInfer BGMV on SM90, SM100, SM103
+or SM107 with dequantized base projections. Each adapter rank must be 8, 16, 32
+or 64; input and output widths must be 384, 736, 768, 1024, 1344, 1472, 1536,
+1856, 2048, 2112, 2688, 2816, 2880, 2944, 3072, 4096, 5120, 5888, 7168,
+8192, 10240, 14336, 16384 or 28672. Width 512 is zero-padded to 736 for BGMV.
+Expert selection masks and LoRA scaling are supported; timestep and TC-LoRA
+gates, condenser adapters, adapter observers and active dropout are rejected.
+The per-route LoRA deltas enter the gate and up projections before the gated
+product, and the down projection before routing weights are applied. Route
+expansion is processed in chunks of at most 2048 slots; the chunk size is also
+limited by a 64 MiB estimate for expanded activations. Output storage, LoRA
+factors, and one dequantized expert are additional. BGMV may round differently
+from the per-expert reference. SM120/SM121 with expert LoRA, grouped FP8 and
+grouped MXFP8 are not supported by this option. On an exclusive supported GPU,
+run `MIRAI_REMOTE_GPU_TESTS=1 python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_moe.py -k real_bgmv_lora -q`
+for the BGMV/reference parity probe.
 
 ### `cuda_memory_fraction`
 

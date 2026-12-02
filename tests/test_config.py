@@ -1867,6 +1867,24 @@ class ConfigTests(unittest.TestCase):
         )
         validate_training_runtime_config(cfg)
 
+    def test_flashinfer_rejects_competing_expert_execution_policies(self) -> None:
+        memory = {
+            "frozen_weight_quantization": "mxfp4",
+            "expert_weight_access": "active_dequant",
+            "moe_kernel_backend": "flashinfer",
+        }
+        validate_training_runtime_config(TrainingConfig.from_dict({"memory": memory}))
+        for key, value in (
+            ("moe_gemm_backend_forward", "bmm"),
+            ("moe_gemm_backend_dx", "persistent"),
+            ("moe_expert_autograd", "relay_per_expert"),
+            ("moe_dispatch_preprocess", "device"),
+        ):
+            with self.subTest(key=key):
+                cfg = TrainingConfig.from_dict({"memory": {**memory, key: value}})
+                with self.assertRaisesRegex(ValueError, "flashinfer"):
+                    validate_training_runtime_config(cfg)
+
     def test_deepgemm_fp8_rejects_inherited_all_role_selection(self) -> None:
         cfg = load_config(
             self._write(

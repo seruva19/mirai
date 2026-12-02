@@ -13,6 +13,18 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.nn.functional as F
+
+from mirai.core.models.adapters.lora_allocation import lora_scale
+
+
+# Portable BGMV's compiled dimensions in FlashInfer v0.7.6:
+# https://github.com/flashinfer-ai/flashinfer/blob/v0.7.6/csrc/bgmv_moe/moe_bgmv_config.h
+_BGMV_WIDTHS = frozenset({
+    384, 736, 768, 1024, 1344, 1472, 1536, 1856, 2048, 2112, 2688, 2816,
+    2880, 2944, 3072, 4096, 5120, 5888, 7168, 8192, 10240, 14336, 16384, 28672,
+})
+_BGMV_RANKS = frozenset({8, 16, 32, 64})
 
 
 @dataclass(frozen=True)
@@ -131,6 +143,143 @@ def _flashinfer_api(device: torch.device):
     return wrapper, convert
 
 
+def _bgmv_api(device: torch.device):
+    """Use the portable BGMV kernels on upstream-tested device families."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        raise RuntimeError("FlashInfer BGMV requires CUDA SM90, SM100, SM103, or SM107.")
+    if tuple(torch.cuda.get_device_capability(device)) not in {(9, 0), (10, 0), (10, 3), (10, 7)}:
+        raise RuntimeError("FlashInfer BGMV requires CUDA SM90, SM100, SM103, or SM107.")
+    try:
+        flashinfer = importlib.import_module("flashinfer")
+        version = str(getattr(flashinfer, "__version__", ""))
+        if version.split("+")[0] != "0.7.6":
+            raise RuntimeError(f"FlashInfer 0.7.6 is required; found {version or 'unknown'}.")
+        return importlib.import_module("flashinfer.fused_moe").bgmv_moe
+    except (ImportError, AttributeError) as exc:
+        raise RuntimeError("FlashInfer 0.7.6 BGMV and its CUDA dependencies are required.") from exc
+
+
+def _bgmv_width(width: int) -> int:
+    if width == 512:
+        return 736
+    if width not in _BGMV_WIDTHS:
+        raise RuntimeError(f"FlashInfer BGMV has no compiled width for {width}.")
+    return width
+
+
+def _validate_bgmv_adapters(experts: Any) -> None:
+    from .active_expert_lora import ActiveExpertLoRA
+
+    roles = {experts.projection_for_role(role) for role in ("gate", "up", "down")}
+    if set(experts.expert_lora) - roles:
+        raise RuntimeError("FlashInfer BGMV requires gate, up, or down expert adapters.")
+    for key, adapter in experts.expert_lora.items():
+        if type(adapter) is not ActiveExpertLoRA:
+            raise RuntimeError("FlashInfer BGMV requires standard active expert LoRA factors.")
+        if (adapter.has_condenser() or adapter._timestep_mask_uniform is not None
+                or adapter._timestep_mask_per_sample is not None
+                or adapter._tc_gate_hypernet is not None
+                or adapter._activation_calibration_observer is not None
+                or (adapter.training and (adapter._rank_dropout > 0 or adapter._lora_parameter_dropout > 0))):
+            raise RuntimeError("FlashInfer BGMV does not support adapter masks, gates, condenser, observers, or dropout.")
+        shape = experts.expert_weight_shape(key)
+        if len(shape) != 3 or shape[0] != experts.num_experts:
+            raise RuntimeError("FlashInfer BGMV expert weight shape is invalid.")
+        _, out_features, in_features = shape
+        if (adapter.rank not in _BGMV_RANKS
+                or tuple(adapter.lora_a.shape) != (experts.num_experts, adapter.rank, in_features)
+                or tuple(adapter.lora_b.shape) != (experts.num_experts, out_features, adapter.rank)):
+            raise RuntimeError("FlashInfer BGMV requires matching expert factors with rank 8, 16, 32, or 64.")
+        _bgmv_width(int(in_features))
+        _bgmv_width(int(out_features))
+        if adapter._expert_selection_active and tuple(adapter.active_expert_mask.shape) != (experts.num_experts,):
+            raise RuntimeError("FlashInfer BGMV expert selection mask has an invalid shape.")
+
+
+def _bgmv_delta(adapter: Any, x: torch.Tensor, expert_ids: torch.Tensor, bgmv: Any) -> torch.Tensor:
+    """Compute an unweighted delta for each route slot, preserving its expert."""
+    in_width = _bgmv_width(int(x.shape[1]))
+    out_width = _bgmv_width(int(adapter.lora_b.shape[1]))
+    a = adapter.lora_a.to(device=x.device, dtype=x.dtype)
+    b = adapter.lora_b.to(device=x.device, dtype=x.dtype)
+    if in_width != x.shape[1]:
+        a = F.pad(a, (0, in_width - int(x.shape[1])))
+        x = F.pad(x, (0, in_width - int(x.shape[1])))
+    if out_width != b.shape[1]:
+        b = F.pad(b, (0, 0, 0, out_width - int(b.shape[1])))
+    count = int(x.shape[0])
+    route_ids = torch.arange(count, device=x.device, dtype=torch.int64)
+    lora_ids = torch.zeros(count, device=x.device, dtype=torch.int64)
+    unit_weights = torch.ones(count, device=x.device, dtype=torch.float32)
+    # Each synthetic token is exactly one route. Actual route weights are applied
+    # only after the gated MLP and down projection have been computed.
+    delta = bgmv(
+        x.contiguous(), [a.unsqueeze(0).contiguous()], [b.unsqueeze(0).contiguous()],
+        route_ids, expert_ids.contiguous(), lora_ids, unit_weights, int(a.shape[0]),
+    )
+    if delta.device != x.device or delta.dtype != x.dtype or tuple(delta.shape) != (count, out_width):
+        raise RuntimeError("FlashInfer BGMV returned an unexpected output shape, device, or dtype.")
+    delta = delta[:, :int(adapter.lora_b.shape[1])]
+    scale = lora_scale(adapter._alpha(), adapter.rank, use_rslora=adapter.use_rslora)
+    delta = delta * (scale * adapter._lora_scale * adapter._rank_schedule_scale)
+    if adapter._expert_selection_active:
+        mask = adapter.active_expert_mask.to(device=x.device).index_select(0, expert_ids)
+        delta = delta * mask.to(dtype=delta.dtype).unsqueeze(1)
+    return delta
+
+
+def _execute_bgmv_lora(experts: Any, tokens: torch.Tensor, scores: torch.Tensor,
+                       indices: torch.Tensor, bgmv: Any) -> torch.Tensor:
+    """Dequantize base projections and evaluate expert LoRA per routed slot."""
+    gate_key, up_key, down_key = (experts.projection_for_role(role) for role in ("gate", "up", "down"))
+    output = torch.zeros(tokens.shape, dtype=torch.float32, device=tokens.device)
+    hidden_width = int(tokens.shape[1])
+    intermediate_width = int(experts.expert_weight_shape(gate_key)[1])
+    # Bound route-expanded activations independently of token count and top-k.
+    # This excludes the output, resident factors, and one dequantized expert.
+    row_bytes = 4 * (2 * max(hidden_width, 736) + 4 * max(intermediate_width, 736))
+    chunk_size = max(1, min(2048, (64 * 1024 * 1024) // row_bytes))
+    top_k = int(indices.shape[1])
+
+    def project(key: str, x: torch.Tensor, expert_rows: list[torch.Tensor],
+                expert_ids: torch.Tensor) -> torch.Tensor:
+        width = int(experts.expert_weight_shape(key)[1])
+        result = x.new_empty((x.shape[0], width))
+        for expert, rows in enumerate(expert_rows):
+            if rows.numel() == 0:
+                continue
+            weight = experts._dequantize_expert(key, expert, dtype=x.dtype, device=x.device)
+            result.index_copy_(0, rows, F.linear(x.index_select(0, rows), weight))
+        adapter = experts.expert_lora[key] if key in experts.expert_lora else None
+        if adapter is not None:
+            result = result + _bgmv_delta(adapter, x, expert_ids, bgmv)
+        return result
+
+    for start in range(0, int(indices.numel()), chunk_size):
+        route_ids = torch.arange(start, min(start + chunk_size, int(indices.numel())), device=tokens.device)
+        token_ids = torch.div(route_ids, top_k, rounding_mode="floor")
+        slots = torch.remainder(route_ids, top_k)
+        selected = indices[token_ids, slots]
+        valid = torch.nonzero(selected >= 0, as_tuple=False).reshape(-1)
+        if valid.numel() == 0:
+            continue
+        expert_ids = selected.index_select(0, valid).to(dtype=torch.int64).contiguous()
+        token_ids = token_ids.index_select(0, valid)
+        slots = slots.index_select(0, valid)
+        route_tokens = tokens.index_select(0, token_ids).contiguous()
+        expert_rows = [torch.nonzero(expert_ids == expert, as_tuple=False).reshape(-1)
+                       for expert in range(experts.num_experts)]
+
+        gate = project(gate_key, route_tokens, expert_rows, expert_ids)
+        up = project(up_key, route_tokens, expert_rows, expert_ids)
+        hidden = experts._combine_expert_inputs(gate, up)
+        del gate, up, route_tokens
+        routed_output = project(down_key, hidden, expert_rows, expert_ids)
+        weights = scores[token_ids, slots].float().unsqueeze(1)
+        output.index_add_(0, token_ids, routed_output.float() * weights)
+    return output.to(dtype=tokens.dtype)
+
+
 def _source_projection(experts: Any, role: str) -> MXFP4Projection:
     key = experts.projection_for_role(role)
     meta = experts._microscaling_meta.get(key)
@@ -182,8 +331,8 @@ def execute_mxfp4_experts(experts: Any, tokens: torch.Tensor, scores: torch.Tens
     spec = experts.expert_mlp_spec
     if spec.activation != "silu" or not spec.uses_gated_product:
         raise RuntimeError("FlashInfer requires canonical SiLU gated experts; SwiGLU7 is unsupported.")
-    if experts.expert_lora or experts._routed_adapter_gate is not None:
-        raise RuntimeError("FlashInfer fused MLP does not support expert LoRA inference.")
+    if experts._routed_adapter_gate is not None:
+        raise RuntimeError("FlashInfer does not support routed adapter gates.")
     if (
         experts.has_logical_expert_aliases()
         or experts.has_ragged_intermediate_widths()
@@ -211,8 +360,19 @@ def execute_mxfp4_experts(experts: Any, tokens: torch.Tensor, scores: torch.Tens
         raise RuntimeError("FlashInfer route validation is not supported during CUDA graph capture.")
     if bool(((indices < -1) | (indices >= experts.num_experts)).any().item()):
         raise ValueError("FlashInfer expert IDs must be -1 or a valid expert index.")
-    wrapper_type, convert = _flashinfer_api(tokens.device)
     projections = tuple(_source_projection(experts, role) for role in ("gate", "up", "down"))
+    if experts.expert_lora:
+        bgmv = _bgmv_api(tokens.device)
+        for projection in projections:
+            _projection_view(projection, tokens.device)
+        gate, up, down = projections
+        if (gate.shape != up.shape or gate.shape[0] != experts.num_experts
+                or down.shape != (gate.shape[0], gate.shape[2], gate.shape[1])
+                or gate.shape[2] != int(tokens.shape[1])):
+            raise ValueError("FlashInfer BGMV expert projection shapes do not match the input MLP.")
+        _validate_bgmv_adapters(experts)
+        return _execute_bgmv_lora(experts, tokens, scores, indices, bgmv)
+    wrapper_type, convert = _flashinfer_api(tokens.device)
     version = _source_version(projections)
     stream = int(torch.cuda.current_stream(tokens.device).cuda_stream)
     runtime = getattr(experts, "_flashinfer_mxfp4_runtime", None)
