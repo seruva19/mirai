@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 import torch
+from unittest import mock
 
+from mirai.core.moe.runtime.graph_compatible_offload import GraphPageSpec, require_paged_graph_executor
 from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
 from mirai.core.training.residency.unified_paged_pool import PageKind, UnifiedPagedPool
 
@@ -27,61 +29,90 @@ def _load(pool, key, value, producer):
     return handle, ready
 
 
-def test_synthetic_graph_replay_remaps_stable_arena_table_and_output():
+def test_device_executor_captures_and_replays_remapped_multipage_weights():
+    device = torch.device("cuda", torch.cuda.current_device())
+    planner = DeviceResidencyPlanner(16 * 64)
+    pool = UnifiedPagedPool(planner=planner, owner="graph_probe", capacity_bytes=16 * 64,
+                            page_bytes=64, device=device)
+    executor = require_paged_graph_executor(pool, GraphPageSpec(2, 2, 64))
+    workspace, _ = pool.request_contiguous_workspace("gather", 4 * 64, suffix=True)
+    producer, consumer = torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)
+    first, _ = pool.request("first", 70, kind=PageKind.WEIGHT)
+    second, _ = pool.request("second", 48, kind=PageKind.WEIGHT)
+    executor.queue(first, (torch.full((70,), 11, dtype=torch.uint8, pin_memory=True),), stream=producer)
+    executor.queue(second, (torch.full((48,), 21, dtype=torch.uint8, pin_memory=True),), stream=producer)
+    executor.publish((first, second), stream=consumer)
+    graph = executor.capture((first, second), workspace, stream=consumer)
+    assert isinstance(graph.graph, torch.cuda.CUDAGraph)
+    pointers = (pool._storage.data_ptr(), executor._device_table.data_ptr(), graph.output.data_ptr())
+    first_output = executor.replay(graph, (first, second), stream=consumer)
+    with torch.cuda.stream(consumer):
+        first_result = first_output.bytes_for(0).clone()
+        second_result = first_output.bytes_for(1).clone()
+    with pytest.raises(RuntimeError, match="Release"):
+        executor.publish((first, second), stream=consumer)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.invalidate(first)
+    first_output.release()
+    with pytest.raises(RuntimeError, match="no longer leased"):
+        first_output.bytes_for(0)
+    consumer.synchronize()
+    pool.reap()
+    assert torch.equal(first_result.cpu(), torch.full((70,), 11, dtype=torch.uint8))
+    assert torch.equal(second_result.cpu(), torch.full((48,), 21, dtype=torch.uint8))
+
+    pool.invalidate(first)
+    filler, _ = pool.request("filler", 64, kind=PageKind.WEIGHT)
+    replacement, _ = pool.request("replacement", 70, kind=PageKind.WEIGHT)
+    assert replacement.pages != first.pages and len(replacement.pages) == 2
+    executor.queue(replacement, (torch.full((70,), 27, dtype=torch.uint8, pin_memory=True),), stream=producer)
+    with pytest.raises(ValueError, match="stale"):
+        executor.publish((first, second), stream=consumer)
+    executor.publish((replacement, second), stream=consumer)
+    next_output = executor.replay(graph, (replacement, second), stream=consumer)
+    with torch.cuda.stream(consumer):
+        replacement_result = next_output.bytes_for(0).clone()
+        retained_result = next_output.bytes_for(1).clone()
+    next_output.release()
+    consumer.synchronize()
+    pool.reap()
+    assert pointers == (pool._storage.data_ptr(), executor._device_table.data_ptr(), graph.output.data_ptr())
+    assert torch.equal(replacement_result.cpu(), torch.full((70,), 27, dtype=torch.uint8))
+    assert torch.equal(retained_result.cpu(), torch.full((48,), 21, dtype=torch.uint8))
+    assert planner.snapshot()["reserved_bytes"] == 16 * 64
+    incompatible, _ = pool.request("incompatible", 71, kind=PageKind.WEIGHT)
+    with pytest.raises(ValueError, match="captured byte sizes"):
+        executor.publish((incompatible, second), stream=consumer)
+    pool.invalidate(incompatible)
+    executor.invalidate(graph, stream=consumer)
+    with pytest.raises(ValueError, match="stale"):
+        executor.replay(graph, (replacement, second), stream=consumer)
+    executor.close()
+    pool.invalidate(filler)
+    pool.close()
+
+
+def test_failed_transfer_without_fence_is_quarantined_until_recovery():
     device = torch.device("cuda", torch.cuda.current_device())
     planner = DeviceResidencyPlanner(8 * 64)
-    pool = UnifiedPagedPool(planner=planner, owner="graph_probe", capacity_bytes=8 * 64,
+    pool = UnifiedPagedPool(planner=planner, owner="failure_probe", capacity_bytes=8 * 64,
                             page_bytes=64, device=device)
-    table_handle, _ = pool.request("table", 8, kind=PageKind.WORKSPACE)
-    output_handle, _ = pool.request("gather", 64, kind=PageKind.WORKSPACE)
-    table_lease, output_lease = pool.acquire(table_handle), pool.acquire(output_handle)
-    table = pool._storage[table_handle.pages[0], :8].view(torch.int64)
-    output = pool._storage[output_handle.pages[0]].view(1, 64)
-    # Keep gather inputs disjoint from the table and output slices of the arena.
-    source_arena = pool._storage[2:]
-    pointers = (pool._storage.data_ptr(), table.data_ptr(), output.data_ptr())
-    producer, consumer = torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)
-    first, first_ready = _load(pool, "first", 11, producer)
-    first_lease = pool.acquire(first)
-    with torch.cuda.stream(consumer):
-        consumer.wait_event(first_ready)
-        table.fill_(first.pages[0] - 2)
-        torch.index_select(source_arena, 0, table, out=output)
-    consumer.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=consumer):
-        torch.index_select(source_arena, 0, table, out=output)
-    captured = torch.cuda.Event()
-    captured.record(consumer)
-    first_lease.release(captured)
-    captured.synchronize()
-    pool.reap()
-    assert torch.equal(output.cpu(), torch.full((1, 64), 11, dtype=torch.uint8))
-
-    second, second_ready = _load(pool, "second", 27, producer)
-    second_lease = pool.acquire(second)
-    with torch.cuda.stream(consumer):
-        consumer.wait_event(second_ready)
-        table.fill_(second.pages[0] - 2)
-        graph.replay()
-        replayed = torch.cuda.Event()
-        replayed.record(consumer)
-    second_lease.release(replayed)
+    executor = require_paged_graph_executor(pool, GraphPageSpec(1, 1, 64))
+    handle, _ = pool.request("weight", 64, kind=PageKind.WEIGHT)
+    producer = torch.cuda.Stream(device=device)
+    source = torch.ones(64, dtype=torch.uint8, pin_memory=True)
+    with mock.patch.object(executor, "_event", side_effect=RuntimeError("record failed")):
+        with pytest.raises(RuntimeError, match="record failed"):
+            executor.queue(handle, (source,), stream=producer)
     with pytest.raises(RuntimeError, match="outstanding"):
-        pool.invalidate(second)
-    replayed.synchronize()
+        pool.invalidate(handle)
+    fence = torch.cuda.Event()
+    fence.record(producer)
+    pool.fence_failed_transfer(handle, fence)
+    fence.synchronize()
     pool.reap()
-    assert pointers == (pool._storage.data_ptr(), table.data_ptr(), output.data_ptr())
-    assert torch.equal(output.cpu(), torch.full((1, 64), 27, dtype=torch.uint8))
-    assert planner.snapshot()["reserved_bytes"] == 8 * 64
-    del graph
-    ended = torch.cuda.Event()
-    ended.record(consumer)
-    table_lease.release(ended)
-    output_lease.release(ended)
-    ended.synchronize()
-    pool.reap()
-    del table, output, source_arena
+    assert pool.current_handle("weight") is None
+    executor.close()
     pool.close()
 
 

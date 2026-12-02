@@ -5209,11 +5209,17 @@ Optional shared VRAM-residency ceiling across the routed-expert device cache, al
 - **Default:** `False`
 - **Allowed / range:** `False`
 
-The paged residency API has a CPU lookup reference and reserves only its own
-explicitly allocated arena. No device page-table executor is available;
-setting this option to `True` fails validation. PyTorch activations, workspaces,
-and temporary buffers remain outside the arena unless explicitly allocated
-from it.
+The paged residency API provides a CPU reference and a standalone CUDA graph
+gather executor. The executor uses a fixed device page table and a contiguous
+suffix workspace reserved from the arena. Two bounded pinned host staging
+slots publish table updates; when both are busy, publication returns an
+explicit retry error. A replay output must be consumed and released on its
+replay stream before the next publication, replay, or invalidation.
+
+Model execution does not yet integrate the paged graph executor, so setting
+this option to `True` fails validation. The arena accounts only its own storage;
+PyTorch activations, other workspaces, and temporary buffers remain outside it
+unless explicitly allocated from the arena.
 
 ### `quantize_experts_on_load`
 

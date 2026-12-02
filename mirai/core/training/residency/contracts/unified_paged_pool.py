@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from unittest import mock
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,6 +12,7 @@ from mirai.config.schema import ConfigError, MemoryConfig, TrainingConfig
 from mirai.core.models.compressed_weights.execution.expert_device_cache import ExpertDeviceCache
 from mirai.core.models.magi2_preview.packed_mlp_graph import PackedMlpGraphCache
 from mirai.core.moe.runtime.graph_compatible_offload import (
+    DevicePagedGraphExecutor,
     GraphPageSpec,
     TemporalPagedReference,
     require_paged_graph_executor,
@@ -156,6 +158,72 @@ def test_reap_checks_all_reader_fences_and_keeps_failed_transfer_quarantined():
     pool.close()
 
 
+def test_ordered_reader_waits_for_pending_transfer_and_blocks_late_failure():
+    pool, _ = make_pool(2)
+    handle, _ = pool.request("pending", 4, kind=PageKind.WEIGHT)
+    pool.begin_transfer(handle, source=object())
+    transfer, reader = Fence(), Fence()
+    pool.finish_transfer(handle, transfer, source=object())
+    stream = mock.Mock()
+    lease = pool.acquire_ordered(handle, stream=stream)
+    stream.wait_event.assert_called_once_with(transfer)
+    with pytest.raises(RuntimeError, match="not ready"):
+        pool.acquire(handle)
+    with pytest.raises(RuntimeError, match="ordered readers"):
+        pool.fail_transfer(handle)
+    lease.release(reader)
+    transfer.ready = True
+    pool.reap()
+    assert pool.current_handle("pending") == handle
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.invalidate(handle)
+    reader.ready = True
+    pool.reap()
+    pool.invalidate(handle)
+    pool.close()
+
+
+def test_contiguous_suffix_workspace_is_bounded_and_never_evicts():
+    pool, _ = make_pool(6, floor=1)
+    workspace, created = pool.request_contiguous_workspace("gather", 8, suffix=True)
+    assert created and workspace.pages == (4, 5)
+    assert pool.request_contiguous_workspace("gather", 8, suffix=True) == (workspace, False)
+    first = weight(pool, "first", [1])
+    before = pool.snapshot()
+    with pytest.raises(MemoryError, match="contiguous"):
+        pool.request_contiguous_workspace("another", 4, suffix=True)
+    assert pool.snapshot() == before and pool.current_handle("first") == first
+    pool.invalidate(workspace)
+    replacement, _ = pool.request_contiguous_workspace("gather", 8, suffix=True)
+    assert replacement.generation > workspace.generation
+    with pytest.raises(ValueError, match="stale"):
+        pool.acquire(workspace)
+    pool.close()
+
+
+def test_workspace_writer_is_exclusive_until_its_fence_completes():
+    pool, _ = make_pool(4)
+    workspace, _ = pool.request_contiguous_workspace("workspace", 8, suffix=True)
+    reader = pool.acquire(workspace)
+    with pytest.raises(RuntimeError, match="exclusive"):
+        pool.acquire_workspace(workspace)
+    reader.release()
+    writer = pool.acquire_workspace(workspace)
+    with pytest.raises(RuntimeError, match="not ready"):
+        pool.acquire(workspace)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.invalidate(workspace)
+    done = Fence()
+    writer.release(done)
+    pool.reap()
+    with pytest.raises(RuntimeError, match="exclusive"):
+        pool.acquire_workspace(workspace)
+    done.ready = True
+    pool.reap()
+    pool.invalidate(workspace)
+    pool.close()
+
+
 def test_workspace_growth_evicts_farthest_forecast_and_failure_is_atomic():
     pool, planner = make_pool(6, floor=1)
     a = weight(pool, "a", [1])
@@ -246,16 +314,34 @@ def test_temporal_reference_reuses_t15_physical_keys_and_deduplicates():
     pool.close()
 
 
-def test_no_accelerator_executor_is_advertised():
+def test_device_executor_rejects_a_cpu_pool():
     pool, _ = make_pool()
-    with pytest.raises(RuntimeError, match="No graph-compatible paged device executor"):
+    with pytest.raises(RuntimeError, match="requires a CUDA pool"):
         require_paged_graph_executor(pool, GraphPageSpec(2, 2, 4))
     pool.close()
 
 
+def test_full_table_staging_ring_returns_nonblocking_backpressure():
+    executor = object.__new__(DevicePagedGraphExecutor)
+    executor.pool = SimpleNamespace(device="cuda:0")
+    executor._closed = executor._broken = False
+    executor._capture = executor._active_output = None
+    executor._host_table_events = [mock.Mock(), mock.Mock()]
+    for event in executor._host_table_events:
+        event.query.return_value = False
+    stream = mock.Mock(device="cuda:0")
+    with mock.patch.object(executor, "_validate_handles"):
+        with pytest.raises(RuntimeError, match="staging slots are busy"):
+            executor.publish((), stream=stream)
+    for event in executor._host_table_events:
+        event.query.assert_called_once_with()
+        event.synchronize.assert_not_called()
+    stream.wait_event.assert_not_called()
+
+
 def test_paged_runtime_config_is_default_off_and_unavailable_fails_closed():
     assert TrainingConfig.from_dict({}).memory.unified_paged_vram_pool is False
-    with pytest.raises(ConfigError, match="device page-table executor"):
+    with pytest.raises(ConfigError, match="model integration"):
         TrainingConfig.from_dict({"memory": {"unified_paged_vram_pool": True}})
     with pytest.raises(ConfigError, match="must be a boolean"):
         MemoryConfig(unified_paged_vram_pool=1)

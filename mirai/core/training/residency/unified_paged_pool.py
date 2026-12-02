@@ -43,6 +43,7 @@ class _Entry:
     handle: PageHandle
     state: str
     readers: int = 0
+    writer: bool = False
     fence: CompletionFence | None = None
     source: Any = None
 
@@ -66,6 +67,20 @@ class PageReadLease:
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         self.release()
+
+
+class PageWriteLease:
+    """An exclusive workspace pin retained until its completion fence fires."""
+
+    def __init__(self, pool: UnifiedPagedPool, handle: PageHandle) -> None:
+        self._pool, self.handle = pool, handle
+        self._released = False
+
+    def release(self, fence: CompletionFence | None = None) -> None:
+        if self._released:
+            raise RuntimeError("Page write lease has already been released.")
+        self._pool._release_writer(self.handle, fence)
+        self._released = True
 
 
 class UnifiedPagedPool:
@@ -109,7 +124,7 @@ class UnifiedPagedPool:
             raise
         self._planner, self._owner = planner, owner
         self._storage = storage
-        self.device = target
+        self.device = storage.device
         self.page_bytes = page_bytes
         self.capacity_bytes = capacity_bytes
         self.weight_floor_pages = weight_floor_pages
@@ -118,6 +133,7 @@ class UnifiedPagedPool:
         self._generations = [0] * count
         self._entries: dict[Hashable, _Entry] = {}
         self._read_fences: list[tuple[PageHandle, CompletionFence]] = []
+        self._write_fences: list[tuple[PageHandle, CompletionFence]] = []
         self._closed = False
 
     def _entry(self, handle: PageHandle) -> _Entry:
@@ -221,7 +237,7 @@ class UnifiedPagedPool:
         self, handle: PageHandle, size_bytes: int, *, forecast: Sequence[Hashable] = (),
     ) -> PageHandle:
         entry = self._entry(handle)
-        if handle.kind is not PageKind.WORKSPACE or entry.state != "ready" or entry.readers:
+        if handle.kind is not PageKind.WORKSPACE or entry.state != "ready" or entry.readers or entry.writer:
             raise RuntimeError("Only an unpinned ready workspace can be resized.")
         count = self._pages_needed(size_bytes)
         delta = count - len(handle.pages)
@@ -245,6 +261,47 @@ class UnifiedPagedPool:
         entry.handle = updated
         return updated
 
+    def request_contiguous_workspace(
+        self, key: Hashable, size_bytes: int, *, suffix: bool = False,
+    ) -> tuple[PageHandle, bool]:
+        """Reserve free contiguous pages, optionally at the physical arena end.
+
+        This operation does not evict: a caller needing a stable nonoverlapping
+        workspace reserves it before admitting weights into those pages.
+        """
+        if self._closed:
+            raise RuntimeError("Paged pool is closed.")
+        hash(key)
+        count = self._pages_needed(size_bytes)
+        total = len(self._generations)
+        existing = self._entries.get(key)
+        if existing is not None:
+            handle = existing.handle
+            if (handle.kind is not PageKind.WORKSPACE or handle.size_bytes != size_bytes
+                    or handle.pages != tuple(range(handle.pages[0], handle.pages[0] + count))
+                    or (suffix and handle.pages[-1] != total - 1)):
+                raise ValueError("Duplicate contiguous workspace request is incompatible.")
+            return handle, False
+        workspace_pages = sum(len(e.handle.pages) for e in self._entries.values()
+                              if e.handle.kind is PageKind.WORKSPACE)
+        if workspace_pages + count > total - self.weight_floor_pages:
+            raise MemoryError("Workspace request violates the weight admission floor.")
+        if count > total:
+            raise MemoryError("Contiguous workspace exceeds the pool capacity.")
+        starts = (total - count,) if suffix else range(total - count + 1)
+        pages = next((tuple(range(start, start + count)) for start in starts
+                      if all(page in self._free for page in range(start, start + count))), None)
+        if pages is None:
+            raise MemoryError("No free contiguous pages satisfy the workspace request.")
+        occupied_slots = {entry.handle.slot for entry in self._entries.values()}
+        slot = next(slot for slot in range(total) if slot not in occupied_slots)
+        self._free.difference_update(pages)
+        self._generations[slot] += 1
+        handle = PageHandle(self._id, slot, self._generations[slot], key,
+                            PageKind.WORKSPACE, size_bytes, pages)
+        self._entries[key] = _Entry(handle, "ready")
+        return handle, True
+
     def begin_transfer(self, handle: PageHandle, *, source: Any) -> None:
         entry = self._entry(handle)
         if handle.kind is not PageKind.WEIGHT or entry.state != "reserved":
@@ -263,6 +320,8 @@ class UnifiedPagedPool:
         entry = self._entry(handle)
         if entry.state != "transferring":
             raise RuntimeError("No transfer is in progress.")
+        if entry.readers:
+            raise RuntimeError("Cannot fail a transfer after ordered readers have acquired it.")
         if fence is not None and not callable(getattr(fence, "query", None)):
             raise TypeError("Transfer completion requires a queryable fence.")
         # Without a fence, a potentially submitted device operation is quarantined.
@@ -281,7 +340,8 @@ class UnifiedPagedPool:
         for key, entry in tuple(self._entries.items()):
             if entry.state in {"transferring", "failed"} and entry.fence is not None and entry.fence.query():
                 if entry.state == "failed":
-                    self._remove(entry)
+                    if not entry.readers:
+                        self._remove(entry)
                 else:
                     entry.state, entry.fence, entry.source = "ready", None, None
         index = 0
@@ -292,13 +352,45 @@ class UnifiedPagedPool:
                 self._read_fences.pop(index)
             else:
                 index += 1
+        index = 0
+        while index < len(self._write_fences):
+            handle, fence = self._write_fences[index]
+            if fence.query():
+                self._entry(handle).writer = False
+                self._write_fences.pop(index)
+            else:
+                index += 1
 
     def acquire(self, handle: PageHandle) -> PageReadLease:
         entry = self._entry(handle)
-        if entry.state != "ready":
+        if entry.state != "ready" or entry.writer:
             raise RuntimeError("Page handle is not ready for readers.")
         entry.readers += 1
         return PageReadLease(self, handle)
+
+    def acquire_ordered(self, handle: PageHandle, *, stream: Any) -> PageReadLease:
+        """Pin a ready page or order a pending transfer before this reader.
+
+        A transfer remains pending in the pool until its fence completes, so a
+        reader on a different stream cannot bypass the wait by using acquire().
+        """
+        entry = self._entry(handle)
+        if entry.writer:
+            raise RuntimeError("Page handle has an exclusive writer.")
+        if entry.state == "transferring" and entry.fence is not None:
+            stream.wait_event(entry.fence)
+        elif entry.state != "ready":
+            raise RuntimeError("Page handle is not ready for ordered readers.")
+        entry.readers += 1
+        return PageReadLease(self, handle)
+
+    def acquire_workspace(self, handle: PageHandle) -> PageWriteLease:
+        entry = self._entry(handle)
+        if (handle.kind is not PageKind.WORKSPACE or entry.state != "ready"
+                or entry.readers or entry.writer):
+            raise RuntimeError("Workspace is not available for exclusive use.")
+        entry.writer = True
+        return PageWriteLease(self, handle)
 
     def _release_reader(self, handle: PageHandle, fence: CompletionFence | None) -> None:
         entry = self._entry(handle)
@@ -313,6 +405,19 @@ class UnifiedPagedPool:
                 raise TypeError("Page reader completion requires a queryable fence.")
             self._read_fences.append((handle, fence))
 
+    def _release_writer(self, handle: PageHandle, fence: CompletionFence | None) -> None:
+        entry = self._entry(handle)
+        if not entry.writer:
+            raise RuntimeError("Page handle has no writer lease.")
+        if fence is None:
+            if self.device.type != "cpu":
+                raise RuntimeError("CUDA workspace writers require a completion fence.")
+            entry.writer = False
+        else:
+            if not callable(getattr(fence, "query", None)):
+                raise TypeError("Workspace completion requires a queryable fence.")
+            self._write_fences.append((handle, fence))
+
     def invalidate(self, handle: PageHandle) -> None:
         self.invalidate_many((handle,))
 
@@ -320,7 +425,7 @@ class UnifiedPagedPool:
         entries = [self._entry(handle) for handle in handles]
         if len({entry.handle.key for entry in entries}) != len(entries):
             raise ValueError("Invalidation contains duplicate page handles.")
-        if any(entry.readers or entry.state in {"transferring", "failed"} for entry in entries):
+        if any(entry.readers or entry.writer or entry.state in {"transferring", "failed"} for entry in entries):
             raise RuntimeError("Cannot invalidate pages with outstanding use.")
         for entry in entries:
             self._remove(entry)
@@ -408,12 +513,13 @@ class UnifiedPagedPool:
                                    if e.handle.kind is PageKind.WORKSPACE),
             "pending_transfers": sum(e.state in {"transferring", "failed"} for e in self._entries.values()),
             "reader_leases": sum(e.readers for e in self._entries.values()),
+            "writer_leases": sum(e.writer for e in self._entries.values()),
         }
 
     def close(self) -> None:
         if self._closed:
             return
-        if any(e.readers or e.state in {"transferring", "failed"} for e in self._entries.values()):
+        if any(e.readers or e.writer or e.state in {"transferring", "failed"} for e in self._entries.values()):
             raise RuntimeError("Paged pool has outstanding transfer or reader leases.")
         self._entries.clear()
         self._storage = None
@@ -421,4 +527,4 @@ class UnifiedPagedPool:
         self._closed = True
 
 
-__all__ = ["CompletionFence", "PageHandle", "PageKind", "PageReadLease", "UnifiedPagedPool"]
+__all__ = ["CompletionFence", "PageHandle", "PageKind", "PageReadLease", "PageWriteLease", "UnifiedPagedPool"]

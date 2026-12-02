@@ -93,7 +93,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
 
     _check(
         type(config.memory.unified_paged_vram_pool) is bool and not config.memory.unified_paged_vram_pool,
-        "memory.unified_paged_vram_pool requires an unavailable device page-table executor.",
+        "memory.unified_paged_vram_pool requires unavailable model integration for paged graph execution.",
     )
 
     lazy_backward = getattr(config.training, "lazy_sparse_attention_backward", False)

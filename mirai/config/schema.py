@@ -813,7 +813,7 @@ class MemoryConfig:
         if type(self.unified_paged_vram_pool) is not bool:
             raise ConfigError("memory.unified_paged_vram_pool must be a boolean.")
         if self.unified_paged_vram_pool:
-            raise ConfigError("memory.unified_paged_vram_pool requires an unavailable device page-table executor.")
+            raise ConfigError("memory.unified_paged_vram_pool requires unavailable model integration for paged graph execution.")
 
 
 @dataclass
