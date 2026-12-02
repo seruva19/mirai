@@ -3025,13 +3025,14 @@ class TrainingConfig:
             "mixture_basis",
             "shared_basis",
             "expert_svd",
+            "shq_prism",
             "stun_sparse24",
             "paged_bitplane",
         }:
             raise ConfigError(
                 "model.params.expert_weight_compression must be 'off' (default) "
                 "'flexmoe_nested', 'mixture_basis', 'shared_basis', or "
-                "'expert_svd', 'stun_sparse24', or 'paged_bitplane'."
+                "'expert_svd', 'shq_prism', 'stun_sparse24', or 'paged_bitplane'."
             )
         if str(_mp.flexmoe_calibration).strip().lower() not in {
             "off",
@@ -4131,6 +4132,31 @@ class TrainingConfig:
         ):
             raise ConfigError("VSQA training requires LoRA, auto attention, unfused QKV, no compilation, EMA, lazy attention, or backward compaction.")
         bitplane_provider = str(model.params.expert_weight_compression).strip().lower() == "paged_bitplane"
+        if str(model.params.expert_weight_compression).strip().lower() == "shq_prism" and (
+            memory_cfg.frozen_weight_quantization_strategy != "compressed_weights"
+            or memory_cfg.frozen_weight_quantization != "int8"
+            or not memory_cfg.frozen_weight_packed_state_path.strip()
+            or memory_cfg.packed_state_preload.strip().lower() not in {"ram", "pinned"}
+            or memory_cfg.expert_weight_access.strip().lower() != "active_dequant"
+            or memory_cfg.moe_kernel_backend.strip().lower() not in {"auto", "torch"}
+            or memory_cfg.moe_expert_autograd != "standard"
+            or memory_cfg.moe_gemm_backend.strip().lower() not in {"auto", "bmm"}
+            or any(str(getattr(memory_cfg, f"moe_gemm_backend_{role}")).strip().lower() not in {"", "auto", "bmm"} for role in ("forward", "dx", "dw"))
+            or memory_cfg.moe_activation_backend.strip().lower() != "torch"
+            or memory_cfg.moe_dispatch.strip().lower() != "vectorized"
+            or memory_cfg.moe_dispatch_preprocess.strip().lower() != "host"
+            or memory_cfg.moe_routed_gemm.strip().lower() not in {"disabled", "off", "none"}
+            or memory_cfg.moe_dispatch_counting_sort or memory_cfg.moe_fused_gated_mlp
+            or memory_cfg.pytorch_grouped_mm_dw or memory_cfg.pytorch_scaled_addmm
+            or memory_cfg.sharq_activation_decomp or memory_cfg.quant_grid_rotation_mode != "off"
+            or memory_cfg.packed_bitplane_streaming or memory_cfg.expert_device_cache_gib > 0
+            or memory_cfg.microbatch_weight_cache or adapter.pact_nvfp4_dataflow
+            or str(adapter.type).strip().lower() == "selected_expert"
+            or temporal_feature_cache or temporal_device_policy == "oled_temporal"
+            or optimizer.in_backward_expert_step or bool(memory_cfg.expert_precision_plan_path.strip())
+            or bool(training.compile)
+        ):
+            raise ConfigError("SHq/Prism requires preloaded INT8 packed-state experts, active dequant, standard reference execution, and no competing expert policy.")
         if memory_cfg.packed_bitplane_streaming != bitplane_provider:
             raise ConfigError("Paged bitplane requires both memory.packed_bitplane_streaming=true and model.params.expert_weight_compression='paged_bitplane'.")
         if memory_cfg.packed_bitplane_streaming and (

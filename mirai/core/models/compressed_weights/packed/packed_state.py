@@ -821,6 +821,20 @@ def load_compressed_weights_packed_state(
                     )
                 if provider_spec.get("name") == "paged_bitplane":
                     from . import bitplane_streaming  # noqa: F401
+                if provider_spec.get("name") == "shq_prism":
+                    from ..quantization import shq_prism_artifact  # noqa: F401
+                    if quant_format != "int8" or module._quant_format != "int8":
+                        raise ValueError("SHq/Prism physical weights require INT8 container modules.")
+                    lineage = manifest.get("shq_prism_transform")
+                    if lineage is not None and (
+                        not isinstance(lineage, Mapping)
+                        or lineage.get("format") != "mirai.moe.shq_prism_transform"
+                        or lineage.get("schema_version") != 1
+                        or any(lineage.get(key) != provider_spec.get(key) for key in (
+                            "source_fingerprint", "calibration_fingerprint", "bits"
+                        ))
+                    ):
+                        raise ValueError("SHq/Prism artifact and provider lineage mismatch.")
                 provider = build_physical_weight_provider(
                     str(provider_spec.get("name", "")),
                     PhysicalWeightProviderContext(

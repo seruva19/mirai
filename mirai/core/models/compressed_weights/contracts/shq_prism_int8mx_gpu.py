@@ -8,7 +8,9 @@ import os
 import pytest
 import torch
 
-from mirai.core.models.compressed_weights.contracts.shq_prism_int8mx import _payload
+from mirai.core.models.compressed_weights.contracts.shq_prism_int8mx import (
+    _payload, _shq_expert_artifact, _shq_expert_owner, _shq_reconstructed_route,
+)
 from mirai.core.models.compressed_weights.quantization.microscaling_quant import _pack_nibbles
 from mirai.core.models.compressed_weights.quantization.shq_prism_int8mx import grouped_int8_mxfp4
 from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import GroupedFP4Payload
@@ -68,3 +70,41 @@ def test_sm80_sm86_provider_extreme_scale_products():
     reference = grouped_int8_mxfp4(inputs, payload, offsets)
     actual = grouped_int8_mxfp4(inputs, payload, offsets, native=True)
     assert torch.isfinite(reference).all() and torch.equal(actual, reference)
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+def test_shq_prism_packed_experts_bfloat16_output_dx_and_adapter_gradients(rotated):
+    import weakref
+
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("SM80 or later required")
+    _, _, _, packed, manifest, _, _ = _shq_expert_artifact(rotated=rotated)
+    owner = _shq_expert_owner(packed, manifest).to("cuda")
+    provider = owner._physical_weight_provider
+    adapter = owner.attach_expert_lora(tensor_name="w1", adapter_name="test", rank=2, alpha=2.0).to("cuda")
+    with torch.no_grad():
+        for parameter in adapter.parameters():
+            parameter.uniform_(-0.2, 0.2)
+    x = torch.randn(5, 4, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    reference_x = x.detach().clone().requires_grad_()
+    scores = torch.tensor([[0.7, 0.3], [0.2, 0.8], [0.5, 0.5], [0.6, 0.4], [0.1, 0.9]], device="cuda")
+    routes = torch.tensor([[0, 1], [1, 0], [1, 0], [0, 1], [0, 1]], device="cuda")
+    weights = []
+    materialize = provider.materialize_expert
+
+    def tracked(*args, **kwargs):
+        result = materialize(*args, **kwargs)
+        weights.append(weakref.ref(result))
+        return result
+
+    provider.materialize_expert = tracked
+    actual = owner.run_direct_routed(x, scores, routes)
+    assert weights and all(reference() is None for reference in weights)
+    provider.materialize_expert = materialize
+    expected = _shq_reconstructed_route(owner, reference_x, scores, routes)
+    torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+    params = tuple(adapter.parameters())
+    actual_grad = torch.autograd.grad(actual.float().square().sum(), (x, *params))
+    expected_grad = torch.autograd.grad(expected.float().square().sum(), (reference_x, *params))
+    for left, right in zip(actual_grad, expected_grad):
+        torch.testing.assert_close(left, right, rtol=5e-2, atol=5e-2)

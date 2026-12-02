@@ -7094,6 +7094,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "shq_prism_expert_artifact",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/shq_prism_artifact.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "SHQPrismPhysicalWeightProvider",
+        "transform_packed_state_shq_prism"
+      ],
+      "config_keys": [
+        "model.params.expert_weight_compression"
+      ],
+      "disabled_config": {
+        "model.params.expert_weight_compression": "off"
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/contracts/shq_prism_int8mx.py",
+        "mirai/core/models/compressed_weights/contracts/shq_prism_int8mx_gpu.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/shq_prism_int8mx.py",
+      "readme_claim": "SHq and Prism expert artifacts",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.02966; https://arxiv.org/abs/2609.32429",
+      "promotion_evidence": ""
+    },
+    {
       "name": "similarity_preserving_router_balancing",
       "kind": "training_policy",
       "owner": "mirai/core/moe/adaptation/simbal.py",

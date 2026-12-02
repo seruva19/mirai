@@ -1975,6 +1975,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise RuntimeError(
                 f"compressed_weights grouped experts are missing weights: {missing}."
             )
+        if getattr(self._physical_weight_provider, "name", "") == "shq_prism":
+            from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+            from .shq_prism import run_shq_prism_sorted
+
+            return run_shq_prism_sorted(self, tokens, counts, get_active_moe_optimization_policy())
         if getattr(self._physical_weight_provider, "representation", "") == "svd_u_vt.v1":
             from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
             from .expert_svd import run_expert_svd_sorted
@@ -2087,6 +2092,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
 
         policy = get_active_moe_optimization_policy()
         provider_name = getattr(self._physical_weight_provider, "name", "")
+        if provider_name == "shq_prism":
+            if _force_reference:
+                raise RuntimeError("SHq/Prism cannot use an alternate reference executor.")
+            from .shq_prism import run_shq_prism_routed
+
+            return run_shq_prism_routed(self, tokens, top_scores, top_indices, policy)
         if provider_name == "paged_bitplane":
             if not policy.packed_bitplane_streaming or _force_reference:
                 raise RuntimeError("Paged bitplane artifacts require the explicit streaming policy.")

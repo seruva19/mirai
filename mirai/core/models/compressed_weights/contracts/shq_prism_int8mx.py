@@ -159,6 +159,257 @@ def test_prism_asymmetric_offsets_gradients_and_module_state():
     torch.testing.assert_close(module(x), clone(x), rtol=0, atol=0)
 
 
+def _shq_expert_artifact(*, rotated=False, bits=4):
+    from mirai.core.models.compressed_weights.packed.packed_state import export_compressed_weights_packed_state
+    from mirai.core.models.compressed_weights.quantization.shq_prism_artifact import (
+        PrismCalibration, transform_packed_state_shq_prism,
+    )
+
+    torch.manual_seed(29)
+    source = CompressedGroupedExperts.from_empty(num_experts=2, group_sizes=4, quant_format="int8")
+    shapes = {"w1": (2, 6, 4), "w2": (2, 4, 6), "w3": (2, 6, 4)}
+    for key, shape in shapes.items():
+        source.load_dense_weight(key, torch.randn(shape))
+    root = torch.nn.Module()
+    root.experts = source
+    tensors, manifest = export_compressed_weights_packed_state(root)
+    fingerprint = "sha256:" + "a" * 64
+    calibration = None
+    if rotated:
+        rotations = {}
+        for key, shape in shapes.items():
+            v = torch.arange(1, shape[-1] + 1, dtype=torch.float64).unsqueeze(1)
+            v = v / torch.linalg.vector_norm(v)
+            rotations[key] = PrismRotation(2 * v, v, 2)
+        calibration = PrismCalibration(fingerprint, "sha256:" + "b" * 64, {"experts": rotations})
+    packed, result_manifest, report = transform_packed_state_shq_prism(
+        tensors, manifest, source_fingerprint=fingerprint, bits=bits, calibration=calibration,
+        max_artifact_bytes=100000, max_projection_elements=1000, allow_noncompressing=True,
+    )
+    return source, tensors, manifest, packed, result_manifest, report, calibration
+
+
+def _shq_expert_owner(packed, manifest):
+    from mirai.core.models.compressed_weights.packed.packed_state import load_compressed_weights_packed_state
+
+    root = torch.nn.Module()
+    root.experts = CompressedGroupedExperts.from_empty(
+        num_experts=2, group_sizes=4, quant_format="int8", expert_weight_access="active_dequant",
+    )
+    load_compressed_weights_packed_state(root, packed, manifest)
+    return root.experts
+
+
+def _shq_reconstructed_route(owner, x, scores, routes):
+    output = torch.zeros_like(x, dtype=torch.float32)
+    for row in range(len(x)):
+        for slot in range(routes.shape[1]):
+            expert = int(routes[row, slot])
+
+            def project(key, value, expert=expert):
+                weight = owner._physical_weight_provider.materialize_expert(key, expert, dtype=x.dtype, device=x.device)
+                result = F.linear(value, weight)
+                adapter = owner.expert_lora[key] if key in owner.expert_lora else None
+                return result if adapter is None else result + adapter(value, expert_idx=expert)
+
+            tokens = x[row:row + 1]
+            result = project("w2", F.silu(project("w1", tokens)) * project("w3", tokens))
+            output = output.index_add(0, torch.tensor([row], device=x.device),
+                                      result.float() * scores[row, slot].float())
+    return output.to(x.dtype)
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+@pytest.mark.parametrize("bits", [2, 5])
+def test_shq_expert_artifact_reconstruction_and_safetensors_roundtrip(tmp_path, rotated, bits):
+    from mirai.core.models.compressed_weights.packed.packed_state import (
+        export_compressed_weights_packed_state, load_compressed_weights_packed_tensors,
+        read_compressed_weights_packed_state_manifest, save_compressed_weights_packed_tensors,
+    )
+    from mirai.core.moe.storage.physical_weights import validate_physical_weight_provider_selection
+
+    source, _, _, packed, manifest, report, calibration = _shq_expert_artifact(rotated=rotated, bits=bits)
+    owner = _shq_expert_owner(packed, manifest)
+    provider = owner._physical_weight_provider
+    assert sum(value.numel() * value.element_size() for value in packed.values()) == report["packed_bytes"]
+    assert validate_physical_weight_provider_selection(manifest, "shq_prism") == {"shq_prism"}
+    with pytest.raises(ValueError, match="compression is off"):
+        validate_physical_weight_provider_selection(manifest, "off")
+    import copy
+    partial = copy.deepcopy(manifest)
+    partial["modules"]["other"] = {"kind": "grouped_experts"}
+    with pytest.raises(ValueError, match="must cover"):
+        validate_physical_weight_provider_selection(partial, "shq_prism")
+    for key in ("w1", "w2", "w3"):
+        for expert in range(2):
+            dense = source._dequantize_expert(key, expert, dtype=torch.float32, device=torch.device("cpu"))
+            if rotated:
+                dense = prism_rotate(dense, calibration.rotations["experts"][key])
+            expected = shq_dequantize(shq_quantize(dense, bits=bits), dtype=torch.float64)
+            if rotated:
+                expected = prism_rotate(expected, calibration.rotations["experts"][key], inverse=True)
+            actual = provider.materialize_expert(key, expert, dtype=torch.float64, device="cpu")
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            assert not actual.requires_grad
+    path = save_compressed_weights_packed_tensors(tmp_path / "experts.safetensors", packed, manifest)
+    restored_manifest = read_compressed_weights_packed_state_manifest(path)
+    restored = _shq_expert_owner(load_compressed_weights_packed_tensors(path), restored_manifest)
+    for key in ("w1", "w2", "w3"):
+        for expert in range(2):
+            a = provider.materialize_expert(key, expert, dtype=torch.bfloat16, device="cpu")
+            b = restored._physical_weight_provider.materialize_expert(key, expert, dtype=torch.bfloat16, device="cpu")
+            assert a.dtype == torch.bfloat16 and torch.equal(a, b)
+    root = torch.nn.Module()
+    root.experts = restored
+    exported_tensors, exported_manifest = export_compressed_weights_packed_state(root)
+    reloaded = _shq_expert_owner(exported_tensors, exported_manifest)
+    assert reloaded._physical_weight_provider.manifest_spec()["source_fingerprint"] == "sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+def test_shq_expert_routing_dx_adapter_gradients_and_weight_lifetime(rotated):
+    import weakref
+
+    _, _, _, packed, manifest, _, _ = _shq_expert_artifact(rotated=rotated)
+    owner = _shq_expert_owner(packed, manifest)
+    provider = owner._physical_weight_provider
+    adapter = owner.attach_expert_lora(tensor_name="w1", adapter_name="test", rank=2, alpha=2.0)
+    with torch.no_grad():
+        for parameter in adapter.parameters():
+            parameter.uniform_(-0.2, 0.2)
+    x = torch.randn(5, 4, requires_grad=True)
+    reference_x = x.detach().clone().requires_grad_()
+    scores = torch.tensor([[0.7, 0.3], [0.2, 0.8], [0.5, 0.5], [0.6, 0.4], [0.1, 0.9]])
+    routes = torch.tensor([[0, 1], [1, 0], [1, 0], [0, 1], [0, 1]])
+    weights = []
+    materialize = provider.materialize_expert
+
+    def tracked(*args, **kwargs):
+        result = materialize(*args, **kwargs)
+        weights.append(weakref.ref(result))
+        return result
+
+    provider.materialize_expert = tracked
+    with torch.autograd.graph.saved_tensors_hooks(lambda tensor: tensor, lambda tensor: tensor):
+        actual = owner.run_direct_routed(x, scores, routes)
+    assert weights and all(reference() is None for reference in weights)
+    provider.materialize_expert = materialize
+    expected = _shq_reconstructed_route(owner, reference_x, scores, routes)
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+    params = tuple(adapter.parameters())
+    actual_grad = torch.autograd.grad(actual.square().sum(), (x, *params))
+    expected_grad = torch.autograd.grad(expected.square().sum(), (reference_x, *params))
+    for left, right in zip(actual_grad, expected_grad):
+        torch.testing.assert_close(left, right, rtol=3e-5, atol=3e-6)
+    assert all(not value.requires_grad and value.grad is None for value in packed.values())
+
+
+def test_shq_expert_rejects_malformed_lineage_bounds_and_mutation():
+    import copy
+
+    from mirai.core.models.compressed_weights.quantization.shq_prism_artifact import (
+        PrismCalibration, SHQPrismPhysicalWeightProvider, transform_packed_state_shq_prism,
+    )
+    from mirai.core.moe.storage.physical_weights import PhysicalWeightProviderContext
+
+    _, tensors, source_manifest, packed, manifest, _, calibration = _shq_expert_artifact(rotated=True)
+    spec = manifest["modules"]["experts"]
+    descriptor = spec["physical_weight_provider"]
+    bad = copy.deepcopy(descriptor)
+    bad["schema_version"] = 2
+    with pytest.raises(ValueError, match="descriptor"):
+        SHQPrismPhysicalWeightProvider(PhysicalWeightProviderContext("experts", 2, spec["shapes"], bad, packed))
+    bad = copy.deepcopy(descriptor)
+    bad["projections"]["w1"]["scales"] = bad["projections"]["w1"]["indices"]
+    with pytest.raises(ValueError, match="distinct"):
+        SHQPrismPhysicalWeightProvider(PhysicalWeightProviderContext("experts", 2, spec["shapes"], bad, packed))
+    malformed_packed = dict(packed)
+    malformed_packed[descriptor["projections"]["w1"]["indices"]] = torch.zeros(1, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="shape or dtype"):
+        SHQPrismPhysicalWeightProvider(PhysicalWeightProviderContext("experts", 2, spec["shapes"], descriptor, malformed_packed))
+    bad = copy.deepcopy(manifest)
+    bad["shq_prism_transform"]["source_fingerprint"] = "sha256:" + "f" * 64
+    with pytest.raises(ValueError, match="lineage"):
+        _shq_expert_owner(packed, bad)
+    kwargs = dict(source_fingerprint="sha256:" + "a" * 64, max_artifact_bytes=1,
+                  max_projection_elements=1000, allow_noncompressing=True)
+    with pytest.raises(MemoryError, match="byte bound"):
+        transform_packed_state_shq_prism(tensors, source_manifest, **kwargs)
+    kwargs["max_artifact_bytes"] = 100000
+    kwargs["max_projection_elements"] = 1
+    with pytest.raises(MemoryError, match="element bound"):
+        transform_packed_state_shq_prism(tensors, source_manifest, **kwargs)
+    kwargs["max_projection_elements"] = 1000
+    wrong = PrismCalibration("sha256:" + "f" * 64, calibration.calibration_fingerprint, calibration.rotations)
+    with pytest.raises(ValueError, match="lineage"):
+        transform_packed_state_shq_prism(tensors, source_manifest, calibration=wrong, **kwargs)
+    owner = _shq_expert_owner(packed, manifest)
+    x = torch.randn(1, 4, requires_grad=True)
+    result = owner.run_direct_routed(x, torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.long))
+    packed[descriptor["projections"]["w1"]["scales"]].add_(1)
+    with pytest.raises(RuntimeError, match="changed"):
+        result.sum().backward()
+
+
+def test_shq_expert_disabled_path_does_not_import_provider():
+    import subprocess
+    import sys
+
+    code = ("import sys; import mirai.core.models.compressed_weights.packed.packed_state; "
+            "assert 'mirai.core.models.compressed_weights.quantization.shq_prism_artifact' not in sys.modules")
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_shq_expert_config_requires_the_explicit_reference_runtime():
+    import copy
+
+    assert TrainingConfig.from_dict({}).model.params.expert_weight_compression == "off"
+    source = {
+        "model": {"params": {"expert_weight_compression": "shq_prism"}},
+        "memory": {"frozen_weight_quantization": "int8",
+                   "frozen_weight_quantization_strategy": "compressed_weights",
+                   "frozen_weight_packed_state_path": "source.safetensors",
+                   "expert_weight_access": "active_dequant", "packed_state_preload": "ram"},
+    }
+    assert TrainingConfig.from_dict(source).model.params.expert_weight_compression == "shq_prism"
+    for key, value in (("packed_state_preload", "off"), ("expert_weight_access", "full_dequant"),
+                       ("moe_fused_gated_mlp", True), ("quant_grid_rotation_mode", "int8_mxfp4_ref")):
+        invalid = copy.deepcopy(source)
+        invalid["memory"][key] = value
+        with pytest.raises(ValueError):
+            TrainingConfig.from_dict(invalid)
+
+
+def test_shq_expert_inference_tensors_reject_backward_but_allow_inference():
+    _, _, _, packed, manifest, _, _ = _shq_expert_artifact()
+    with torch.inference_mode():
+        inference_packed = {name: value.clone() for name, value in packed.items()}
+    owner = _shq_expert_owner(inference_packed, manifest)
+    routes = torch.zeros(1, 1, dtype=torch.long)
+    scores = torch.ones(1, 1)
+    with torch.inference_mode():
+        assert owner.run_direct_routed(torch.ones(1, 4), scores, routes).shape == (1, 4)
+    with pytest.raises(RuntimeError, match="versioned non-inference"):
+        owner.run_direct_routed(torch.ones(1, 4, requires_grad=True), scores, routes)
+
+
+def test_shq_expert_sorted_execution_matches_routed_and_empty_tokens():
+    _, _, _, packed, manifest, _, _ = _shq_expert_artifact()
+    owner = _shq_expert_owner(packed, manifest)
+    tokens = torch.randn(5, 4, requires_grad=True)
+    counts = torch.tensor([3, 2])
+    indices = torch.tensor([[0], [0], [0], [1], [1]])
+    actual = owner.run_for_loop(tokens, counts)
+    expected = owner.run_direct_routed(tokens, torch.ones(5, 1), indices)
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+    actual_dx = torch.autograd.grad(actual.square().sum(), tokens, retain_graph=True)[0]
+    expected_dx = torch.autograd.grad(expected.square().sum(), tokens)[0]
+    torch.testing.assert_close(actual_dx, expected_dx, rtol=2e-5, atol=2e-6)
+    empty = torch.empty(0, 4, requires_grad=True)
+    owner.run_for_loop(empty, torch.tensor([0, 0])).sum().backward()
+    assert empty.grad.shape == empty.shape
+
+
 def test_exact_e2m1_codes_including_signed_zero():
     codes = torch.arange(16, dtype=torch.uint8)
     expected = torch.tensor([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=torch.int8)

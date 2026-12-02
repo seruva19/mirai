@@ -103,6 +103,18 @@ def validate_physical_weight_provider_selection(
             "Expert-weight compression mismatch: configuration requests "
             f"{selected!r}, artifact contains {sorted(providers)!r}."
         )
+    if selected == "shq_prism":
+        lineage = None
+        for module_name, module in manifest["modules"].items():
+            if not isinstance(module, Mapping) or module.get("kind") != "grouped_experts":
+                continue
+            spec = module.get("physical_weight_provider")
+            if not isinstance(spec, Mapping) or spec.get("name") != selected:
+                raise ValueError(f"SHq/Prism must cover grouped expert module {module_name!r}.")
+            current = tuple(spec.get(key) for key in ("source_fingerprint", "calibration_fingerprint", "bits"))
+            if lineage is not None and current != lineage:
+                raise ValueError("SHq/Prism grouped modules must have matching artifact lineage.")
+            lineage = current
     return providers
 
 

@@ -1073,7 +1073,7 @@ Root seed for stable per-module channel masks, replacement samples, and added ro
 
 - **Type:** str
 - **Default:** `"off"`
-- **Allowed / range:** `off`, `flexmoe_nested`, `mixture_basis`, `shared_basis`, `expert_svd`, `stun_sparse24`, `paged_bitplane`
+- **Allowed / range:** `off`, `flexmoe_nested`, `mixture_basis`, `shared_basis`, `expert_svd`, `shq_prism`, `stun_sparse24`, `paged_bitplane`
 
 Exact gate for registered physical expert-weight providers in packed artifacts. `off` preserves schema-v1/v2/v3 packed behavior and rejects provider-bearing artifacts. `flexmoe_nested` permits a completed artifact from [`compress_experts_flexmoe.py`](scripts/tools/compress_experts_flexmoe.py): the shared `w1/w3` row and `w2` column permutation is applied, every rejected suffix is physically removed, and ragged rowwise-INT8 payloads execute in equal-width expert buckets. `shared_basis` permits schema-v4 per-module shared-basis SVD factors. `mixture_basis` permits an artifact created by [`factorize_experts_mixture_basis.py`](scripts/tools/factorize_experts_mixture_basis.py): Adam minimizes data-free reconstruction error over expert-specific transformations, softmax coefficients, and shared nonlinear (`silu`, `tanh`, or `gelu`) bases for `w1/w3`; scale normalization is folded into the transformations and the original packed `w2` tensors remain byte-preserved. The tool requires rank and basis count, defaults to 1000 steps at learning rate 0.07, and exposes expert-batch, row-chunk, checkpoint-interval, covariance-memory, optimizer-memory, storage-dtype, and maximum-error bounds. It records the exact source fingerprint and rejects a result that is not smaller than its source. `stun_sparse24` permits an artifact created by [`compress_experts_stun_sparse24.py`](scripts/tools/compress_experts_stun_sparse24.py): router-row agglomeration and centroid-nearest representative selection follow STUN's structured stage, while the published Wanda/OWL stage is deliberately replaced with compact quantized 2:4 storage and on-demand dense decode. The STUN transform additionally requires `expert_pruning="prune"`, preserves `experts_per_token` as a hard lower bound, rejects a payload that is not smaller than its source, and never overwrites its source artifact. `paged_bitplane` selects the prefix artifact described under [`packed_bitplane_streaming`](#packed_bitplane_streaming). Runtime activation remains separately opt-in through `memory.frozen_weight_packed_state_path`; unsupported providers and schema combinations fail explicitly.
 
@@ -1093,6 +1093,45 @@ factors, rereads them for the input gradient, and rejects normal factor mutation
 or provider rebinding. Compare reconstructed-weight output, loss, input and
 adapter gradients and evaluate paired video quality, traffic, latency and peak
 host/device memory for the intended ranks.
+
+`shq_prism` selects an experimental schema-v4 physical expert artifact. The
+offline [`compress_experts_shq.py`](scripts/tools/compress_experts_shq.py) tool
+accepts an entirely INT8 schema-v1/v2/v3 packed source with ordinary unaliased experts, quantizes one
+expert projection at a time with 2–6-bit SHq indices, and writes a separate
+artifact with the source fingerprint. `--max-projection-elements` limits each
+decoded expert matrix and `--max-artifact-bytes` limits the new packed expert
+payload; the complete source and result coexist in host memory, so these bounds
+do not cap total process RAM. The tool rejects a payload no smaller than its
+source unless `--allow-noncompressing` is supplied for parity experiments.
+The config used for conversion selects this mode, INT8 `compressed_weights`,
+`active_dequant`, RAM or pinned preload, and a non-empty packed-state path; it
+may point to the existing source. The tool refuses to overwrite an artifact.
+
+`--prism-calibration` optionally supplies calibrated compact-WY rotations as a
+single safetensors file. Its `mirai.prism_calibration.v1` metadata value is a
+JSON object with `format="mirai.moe.prism_calibration"`, `schema_version=1`,
+`source_fingerprint` equal to `packed_artifact_fingerprint(source)`, and
+`rotations={module_name: {projection: {"w": tensor_name, "y": tensor_name,
+"group_size": integer}}}` covering exactly `w1`, `w2`, and `w3` for every
+grouped module. Tensor names are unique and the file contains only those factor
+tensors. The CPU float32/float64 factors have matching `[input_width, rank]`
+shapes, define an orthogonal rotation, and may be fitted to representative
+activation samples with `prism_fit` in
+[`shq_prism_int8mx.py`](mirai/core/models/compressed_weights/quantization/shq_prism_int8mx.py).
+The group size must be a power of two dividing the input width. The tool checks
+the source lineage, records the calibration-file SHA-256, and preserves both
+fingerprints in the provider descriptor, including on packed-state re-export.
+
+At runtime SHq weights are reconstructed in the original basis before the
+standard expert matmul. Optional Prism rotation therefore changes weight
+quantization only; it does not apply Prism's activation INT4 quantization. The
+separate `PrismLinear` reference provides that activation behavior. This runtime
+requires preloaded packed tensors, `active_dequant`, standard reference expert
+execution, and no competing expert caches or execution overrides. Backward
+reconstructs weights rather than retaining dense frozen weights, and rejects
+tracked in-place packed tensor mutation or provider rebinding. Compare reconstructed-weight
+outputs, input and adapter gradients, paired video quality, latency, peak host
+RAM, and peak device memory for the intended artifact before adoption.
 
 ### `flexmoe_calibration`
 
