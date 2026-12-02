@@ -854,7 +854,7 @@ class InferenceSession:
             not self.use_native or decode_latent_path or task_key != TEXT_TO_VIDEO or refine is not None
             or cfg_mode_key != "sequential" or cfg_schedule.enabled or diffusion_cache is not None
             or coupling_mode != "off" or temporal_requested or self._expert_feature_cache is not None
-            or self._forward_fn is not None or esea_path or allot_path
+            or self._forward_fn is not None or esea_path
             or self._residency_strategy not in {"", "disabled"}
             or getattr(self.pipeline, "high_noise_model", None) is not None
             or getattr(self.pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
@@ -868,11 +868,15 @@ class InferenceSession:
                     or cfg_mode_key != "sequential" or cfg_schedule.enabled or diffusion_cache is not None
                     or coupling_mode != "off" or self._expert_feature_cache is not None
                     or self._forward_fn is not None
-                    or str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "basa"
-                    or str(getattr(self.cfg.inference, "sparse_attention_layout", "3d")) != "1d"
+                    or not (str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) == "basa"
+                            and str(getattr(self.cfg.inference, "sparse_attention_layout", "3d")) == "1d"
+                            or block_sparse_requested
+                            and str(getattr(self.cfg.inference, "sparse_attention_layout", "3d")) == "3d"
+                            and str(getattr(self.cfg.inference, "sparse_attention_selector", "none")) == "none"
+                            and str(getattr(self.cfg.inference, "bsa_execution_planner", "off")) == "off")
                     or int(getattr(self.cfg.inference, "moe_token_chunk_size", 0)) != 0
                     or self._residency_strategy not in {"", "disabled"}):
-                raise ValueError("ALLOT requires eager resident native text-to-video inference, 1-D BASA, sequential CFG and caches, ESEA and refiner off.")
+                raise ValueError("ALLOT requires eager resident native text-to-video inference, 1-D BASA or a supported block-sparse strategy, sequential CFG and caches, ESEA and refiner off.")
             from mirai.core.inference.allot_sparsity_plan import AllotPlan
 
             schedule_kwargs["allot_plan"] = AllotPlan.load(allot_path)

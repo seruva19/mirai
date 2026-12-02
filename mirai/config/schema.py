@@ -1132,8 +1132,12 @@ class TrainingConfig:
             raise ConfigError("WEST requires exactly one offline prior path.")
         if sparse_mode in {"ab_sparse", "hva", "spade"} and sparse_layout != "3d":
             raise ConfigError("Block-sparse video attention requires the 3-D layout.")
-        if allot_plan_path and (sparse_mode != "basa" or sparse_layout != "1d" or esea_schedule_path):
-            raise ConfigError("ALLOT requires 1-D BASA and cannot be combined with ESEA.")
+        if allot_plan_path and (esea_schedule_path or not (
+            sparse_mode == "basa" and sparse_layout == "1d"
+            or sparse_mode in {"ab_sparse", "hva", "spade"} and sparse_layout == "3d"
+            and selector == "none" and bsa_planner == "off"
+        )):
+            raise ConfigError("ALLOT requires 1-D BASA or block-sparse built-in selectors without a planner and cannot be combined with ESEA.")
         if (not isinstance(sparse_window, (list, tuple)) or len(sparse_window) != 3
                 or any(type(v) is not int for v in sparse_window)
                 or sparse_window[0] < 0 or min(sparse_window[1:]) < 1):

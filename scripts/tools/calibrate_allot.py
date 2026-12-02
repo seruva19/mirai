@@ -22,8 +22,11 @@ def main() -> int:
     parser.add_argument("--config", required=True)
     parser.add_argument("--manifest", required=True, help="JSON array of AllotRequest objects")
     parser.add_argument("--output", required=True)
-    parser.add_argument("--window-sizes", required=True, nargs="+", type=int,
-                        help="1-D visual token counts; 0 means the complete visual grid")
+    candidates = parser.add_mutually_exclusive_group(required=True)
+    candidates.add_argument("--window-sizes", nargs="+", type=int,
+                            help="BASA 1-D visual token counts; 0 means the complete visual grid")
+    candidates.add_argument("--densities", nargs="+", type=float,
+                            help="block-sparse selector fractions, including 1.0")
     parser.add_argument("--budget-kind", required=True, choices=("trajectory", "frame"))
     parser.add_argument("--budget-ms", required=True, type=float)
     parser.add_argument("--max-evaluations", required=True, type=int)
@@ -46,7 +49,8 @@ def main() -> int:
         session = InferenceSession.from_config(str(config))
         try:
             plan = calibrate_native_allot(
-                session, requests=requests, window_sizes=args.window_sizes, output_path=output,
+                session, requests=requests, window_sizes=args.window_sizes,
+                candidate_densities=args.densities, output_path=output,
                 budget_kind=args.budget_kind, budget_value_ms=args.budget_ms,
                 max_evaluations=args.max_evaluations, max_trajectory_runs=args.max_trajectory_runs,
                 max_reference_bytes=args.max_reference_mib * 1024 * 1024,

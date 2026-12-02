@@ -1224,7 +1224,8 @@ unchanged.
 implementations for resident LingBot text-to-video inference with sequential,
 unscheduled CFG and `model.attention_backend = "auto"`. The reference accepts
 up to 1024 packed tokens. Other providers, separate refiners, compiled execution,
-competing caches, ALLOT and ESEA are unsupported. No optimized Triton backend is
+competing caches and ESEA are unsupported. ALLOT supports the built-in selectors
+under the restrictions below. No optimized Triton backend is
 provided; `hva_triton` is not a valid backend or mode. HVA clip state is bounded,
 branch-specific and discarded after generation, with at most 64 MiB of cached
 assignment tensors. HVA uses local centroid search, periodic anchors and subset
@@ -1425,20 +1426,29 @@ Visual token count per window for the `1d` layout.
 
 Load an experimental [ALLOT](https://arxiv.org/abs/2610.29441) attention
 allocation for LingBot's eager, resident, single-denoiser text-to-video path.
-It requires `sparse_attention_mode="basa"`, `sparse_attention_layout="1d"`,
-sequential unscheduled CFG, and caches, ESEA, chunking, and refiner disabled.
+It requires sequential unscheduled CFG, caches, ESEA, chunking, and refiner
+disabled, and either 1-D BASA or a 3-D `ab_sparse`, `hva`, or `spade` reference
+with `sparse_attention_selector="none"` and `bsa_execution_planner="off"`.
 The plan contains one candidate density per step and attention layer and binds
 the loaded model tensors, sampler and exact timesteps, requested and token-grid
-shapes, layer order, CFG scale, backend, dtype, device profile, and the window
-mapping. Mismatches and unrepresentable candidates fail. The candidate is the
-maximum visual-window size divided by the visual token count; partial windows
-and always-visible valid text mean it is not realized attention occupancy.
+shapes, layer order, CFG scale, backend, dtype, device profile, and strategy
+mapping. Block-sparse lineage also fingerprints adapter settings. Mismatches
+and unrepresentable BASA candidates fail. For BASA the candidate is the maximum
+visual-window size divided by the visual token count; partial windows and
+always-visible valid text mean it is not realized attention occupancy.
 Text queries, valid text keys, shifted windows, and sample boundaries retain
 the BASA semantics above. Existing ESEA schedules are calibrated with dense
 attention and cannot be combined with this independently calibrated plan.
+For block-sparse references, each candidate is passed unchanged to the built-in
+selector for that layer and step in every CFG branch. AB and SPADE round up the
+fraction of key blocks to retain; HVA rounds up the fraction of key clusters
+before its query-cluster merges, which can retain additional keys. Block sizes,
+cluster sizes and global text keys mean this fraction is not actual attention
+occupancy or a bound on total keys after HVA merging. The 1024 packed-token
+reference limit applies.
 
 `scripts/tools/calibrate_allot.py` probes one `(step, layer)` at a time against
-the decoded all-full-window video, solves a discrete latency-budget problem,
+the decoded all-full-window or full-density video, solves a discrete latency-budget problem,
 and measures/corrects complete allocations. It uses mean decoded-video MSE and
 mean synchronized denoising milliseconds over a fixed-seed calibration split;
 text encoding and VAE decoding are outside the latency. CUDA events measure
@@ -1466,10 +1476,13 @@ python scripts/tools/calibrate_allot.py --config candidate.toml --manifest calib
 ```
 
 Here `0` selects the complete visual grid. Larger useful window sizes can be
-listed as integer token counts. The reference-video storage limit is controlled
+listed as integer token counts. For a block-sparse config, use
+`--densities 0.25 0.5 1.0` instead of `--window-sizes`; candidates must be unique
+and include `1.0`. Each evaluation starts a new clip-scoped selector run using
+the request's seed. The reference-video storage limit is controlled
 by `--max-reference-mib`; the decoded references stay in host memory only.
 Set `allot_plan_path="allot.json"` in the candidate config to use the result.
-Evaluate against the full-window BASA baseline on separate held-out prompts,
+Evaluate against the full-window BASA or full-density block-sparse baseline on separate held-out prompts,
 with fixed seeds and the same sampler and shape. Record output-video quality,
 `scripts/infer.py --timings-out` latency and peak VRAM, host peak RAM, plan size,
 and workload fingerprints before considering a quality or performance claim.

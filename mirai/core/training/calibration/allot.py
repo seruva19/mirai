@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -15,7 +16,6 @@ from mirai.core.inference.allot_sparsity_plan import (
     AllotPlan, TrajectoryMeasurement, calibrate_allot,
 )
 from mirai.core.models.providers import get_model_family_provider
-from mirai.core.moe.routing.esea_schedule import fingerprint_model
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,8 @@ class AllotRequest:
 
 
 def calibrate_native_allot(
-    session: Any, *, requests: Sequence[AllotRequest], window_sizes: Sequence[int],
+    session: Any, *, requests: Sequence[AllotRequest], window_sizes: Sequence[int] | None = None,
+    candidate_densities: Sequence[float] | None = None,
     output_path: str | Path, budget_kind: str, budget_value_ms: float,
     max_evaluations: int, max_trajectory_runs: int, max_reference_bytes: int = 1073741824,
     correction_rounds: int = 3, warmup_runs: int = 1, vae_device: str = "cpu",
@@ -82,17 +83,24 @@ def calibrate_native_allot(
             or getattr(session, "_residency_strategy", "disabled") not in {"", "disabled"}
             or getattr(session, "_resident_vae", False)
             or getattr(inference, "allot_plan_path", "") or getattr(inference, "esea_schedule_path", "")
-            or getattr(inference, "sparse_attention_mode", "dense") != "basa"
-            or getattr(inference, "sparse_attention_layout", "3d") != "1d"
+            or not (getattr(inference, "sparse_attention_mode", "dense") == "basa"
+                    and getattr(inference, "sparse_attention_layout", "3d") == "1d"
+                    or getattr(inference, "sparse_attention_mode", "dense") in {"ab_sparse", "hva", "spade"}
+                    and getattr(inference, "sparse_attention_layout", "3d") == "3d"
+                    and getattr(inference, "sparse_attention_selector", "none") == "none"
+                    and getattr(inference, "bsa_execution_planner", "off") == "off")
             or getattr(inference, "sparse_cache_coupling", "off") != "off"
             or getattr(inference, "expert_feature_cache", "off") != "off"
             or getattr(inference, "temporal_expert_feature_cache", False)
+            or getattr(inference, "expert_folding_mode", "off") != "off"
+            or getattr(cfg.memory, "expert_device_cache_policy", "lru") == "oled_temporal"
             or getattr(inference, "diffusion_cache_threshold", 0.0)
             or getattr(inference, "moe_token_chunk_size", 0)
+            or getattr(inference, "rhymeflow_keyframe_density", 1.0) != 1.0
             or getattr(inference, "cfg_mode", "sequential") != "sequential"
             or tuple(getattr(inference, "cfg_interval", (0.0, 1.0))) != (0.0, 1.0)
             or getattr(inference, "uncond_reuse_stride", 1) != 1):
-        raise ValueError("ALLOT calibration requires eager resident native inference, 1-D BASA, sequential CFG and caches off.")
+        raise ValueError("ALLOT calibration requires eager resident native inference, a supported sparse strategy, sequential CFG and caches off.")
     provider = get_model_family_provider(str(cfg.model.type))
     consumer = provider.attention_density_consumer(session.pipeline) if provider is not None else None
     if consumer is None:
@@ -127,30 +135,26 @@ def calibrate_native_allot(
     line = consumer.calibration_lineage(split_sha256=hashlib.sha256(split.encode()).hexdigest(),
                                        sampler=first.scheduler, timesteps=timesteps, geometry=geometry,
                                        cfg_scale=float(first.cfg_scale))
-    token_count = math.prod(line.visual_grid)
-    if any(type(value) is not int for value in window_sizes):
-        raise ValueError("ALLOT window sizes must be integer token counts.")
-    sizes = tuple(sorted(token_count if value == 0 else value for value in window_sizes))
-    if (not sizes or len(set(sizes)) != len(sizes) or any(type(v) is not int or not 1 <= v <= token_count for v in sizes)
-            or sizes[-1] != token_count):
-        raise ValueError("ALLOT window sizes must be unique visual-token counts including the full grid.")
+    densities = consumer.candidates(line, window_sizes=window_sizes, densities=candidate_densities)
     cells = len(line.timesteps) * len(line.layers)
-    required = 1 + cells * (len(sizes) - 1) + 1 + correction_rounds
+    required = 1 + cells * (len(densities) - 1) + 1 + correction_rounds
     if max_evaluations < required:
         raise ValueError(f"ALLOT needs at least {required} evaluations for this bounded calibration.")
-    densities = tuple(size / token_count for size in sizes)
     dense = tuple(tuple(1.0 for _ in line.layers) for _ in line.timesteps)
     references: list[torch.Tensor] = []
     evaluations = 0
 
     def run(request, matrix, timer=None):
-        return run_native_denoise_loop(
-            pipeline=pipeline, prompt=request.prompt, negative_prompt=request.negative_prompt,
-            cfg_scale=float(request.cfg_scale), seed=request.seed, step=0, denoise_steps=request.steps,
-            scheduler=request.scheduler, solver_name=request.scheduler, frame_count=request.frames,
-            height=request.height, width=request.width, cfg_mode="sequential", allot_probe=(line, matrix),
-            allot_consumer=consumer, allot_measurement=timer,
-        )[0]
+        block_sparse = getattr(inference, "sparse_attention_mode", "dense") in {"ab_sparse", "hva", "spade"}
+        binding = pipeline.block_sparse_attention_run(request.seed) if block_sparse else nullcontext(None)
+        with binding as block_run:
+            return run_native_denoise_loop(
+                pipeline=pipeline, prompt=request.prompt, negative_prompt=request.negative_prompt,
+                cfg_scale=float(request.cfg_scale), seed=request.seed, step=0, denoise_steps=request.steps,
+                scheduler=request.scheduler, solver_name=request.scheduler, frame_count=request.frames,
+                height=request.height, width=request.width, cfg_mode="sequential", allot_probe=(line, matrix),
+                allot_consumer=consumer, allot_measurement=timer, block_sparse_run=block_run,
+            )[0]
 
     for _ in range(warmup_runs):
         run(first, dense)
@@ -192,7 +196,7 @@ def calibrate_native_allot(
     result = calibrate_allot(line, densities, evaluate, budget_kind=budget_kind,
                              budget_value_ms=budget_value_ms, max_runs=max_evaluations,
                              correction_rounds=correction_rounds)
-    if fingerprint_model(model) != line.model_sha256:
+    if consumer.source_fingerprint(line.mapping) != line.model_sha256:
         raise RuntimeError("ALLOT source model changed while calibrating.")
     result.save(output, overwrite=overwrite)
     return result

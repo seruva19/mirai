@@ -13,6 +13,10 @@ from mirai.core.models.basa_attention import BasaLayout, BasaSample
 
 
 ALLOT_BASA_MAPPING = "basa.1d_visual_window_tokens.v1"
+ALLOT_BSA_BACKEND = "torch.eager.block_sparse.v1"
+ALLOT_BSA_MAPPINGS = {
+    mode: f"bsa.{mode}.ceil_group_budget.v1" for mode in ("ab_sparse", "hva", "spade")
+}
 
 
 def allot_device_profile(tensor):
@@ -55,16 +59,66 @@ def allot_basa_window(density, visual_grid):
 
 
 class LingBotBasaDensityConsumer:
-    """Bind a validated per-step allocation to LingBot's existing BASA hooks."""
+    """Bind a validated allocation to LingBot's sparse attention hooks."""
 
     def __init__(self, pipeline, model_type):
         self.pipeline = pipeline
         self.model_type = model_type
 
-    def calibration_lineage(self, *, split_sha256, sampler, timesteps, geometry, cfg_scale):
-        from mirai.core.inference.allot_sparsity_plan import AllotLineage
+    def _strategy(self, model):
+        blocks = tuple(model.blocks)
+        policy = getattr(model, "_mirai_block_sparse_policy", None)
+        if policy is not None:
+            if (not blocks or policy.mode not in ALLOT_BSA_MAPPINGS or policy.selector != "none"
+                    or policy.execution_planner != "off"
+                    or any(getattr(block.attn, "_mirai_block_sparse_policy", None) != policy
+                           or block.attn.backend != "auto" for block in blocks)):
+                raise ValueError("ALLOT block-sparse requires the built-in selector and no execution planner.")
+            return ALLOT_BSA_MAPPINGS[policy.mode], ALLOT_BSA_BACKEND
+        parameter = next(model.parameters(), None)
+        policies = tuple(getattr(block.attn, "_mirai_basa_policy", None) for block in blocks)
+        if parameter is None or not blocks:
+            raise ValueError("ALLOT requires nonempty model layers and parameters.")
+        backends = {allot_backend_identity(block.attn.backend, parameter.device) for block in blocks}
+        if (len(backends) != 1
+                or any(policy is None or policy.mode != "basa" or policy.layout != "1d"
+                       for policy in policies)):
+            raise ValueError("ALLOT requires one 1-D BASA or supported block-sparse attention strategy.")
+        return ALLOT_BASA_MAPPING, next(iter(backends))
+
+    def source_fingerprint(self, mapping):
+        model = self.pipeline.get_training_model()
+        if mapping in ALLOT_BSA_MAPPINGS.values():
+            from mirai.core.models.bsa_selectors import fingerprint_west_model
+
+            return fingerprint_west_model(model)
         from mirai.core.moe.routing.esea_schedule import fingerprint_model
 
+        return fingerprint_model(model)
+
+    def candidates(self, lineage, *, window_sizes=None, densities=None):
+        if lineage.mapping == ALLOT_BASA_MAPPING:
+            if densities is not None or window_sizes is None or any(type(v) is not int for v in window_sizes):
+                raise ValueError("ALLOT BASA calibration requires integer window sizes.")
+            count = math.prod(lineage.visual_grid)
+            sizes = tuple(sorted(count if value == 0 else value for value in window_sizes))
+            if (not sizes or len(set(sizes)) != len(sizes) or sizes[-1] != count
+                    or any(not 1 <= size <= count for size in sizes)):
+                raise ValueError("ALLOT window sizes must be unique and include the full grid.")
+            return tuple(size / count for size in sizes)
+        if lineage.mapping not in ALLOT_BSA_MAPPINGS.values() or window_sizes is not None or densities is None:
+            raise ValueError("ALLOT block-sparse calibration requires density candidates.")
+        values = tuple(densities)
+        if (not values or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 < v <= 1
+                              for v in values)):
+            raise ValueError("ALLOT density candidates must be finite values in (0, 1].")
+        values = tuple(sorted(float(v) for v in values))
+        if len(set(values)) != len(values) or values[-1] != 1.0:
+            raise ValueError("ALLOT density candidates must be unique and include 1.0.")
+        return values
+
+    def calibration_lineage(self, *, split_sha256, sampler, timesteps, geometry, cfg_scale):
+        from mirai.core.inference.allot_sparsity_plan import AllotLineage
         model = self.pipeline.get_training_model()
         if model is None or model.training:
             raise ValueError("ALLOT calibration requires a loaded evaluation denoiser.")
@@ -72,22 +126,18 @@ class LingBotBasaDensityConsumer:
         parameter = next(model.parameters(), None)
         if parameter is None or not blocks:
             raise ValueError("ALLOT calibration requires nonempty model layers.")
-        policies = tuple(getattr(block.attn, "_mirai_basa_policy", None) for block in blocks)
-        backends = {allot_backend_identity(block.attn.backend, parameter.device) for block in blocks}
-        if (len(backends) != 1 or any(policy is None or policy.mode != "basa" or policy.layout != "1d"
-                                     for policy in policies)):
-            raise ValueError("ALLOT calibration requires one 1-D BASA attention backend.")
+        mapping, backend = self._strategy(model)
         patch = tuple(int(v) for v in model.config.patch_size)
         latent = self.pipeline.preview_latent_geometry(frame_count=geometry[0], height=geometry[1], width=geometry[2])
         dims = tuple(int(v) for v in latent[1:])
         if any(size % p for size, p in zip(dims, patch)):
             raise ValueError("ALLOT latent shape is not divisible by the model patch size.")
         return AllotLineage(
-            model_sha256=fingerprint_model(model), calibration_split_sha256=split_sha256,
+            model_sha256=self.source_fingerprint(mapping), calibration_split_sha256=split_sha256,
             model_type=self.model_type, sampler=sampler, timesteps=timesteps, geometry=geometry,
             visual_grid=tuple(size // p for size, p in zip(dims, patch)),
             layers=tuple(f"blocks.{i}.attn" for i in range(len(blocks))),
-            mapping=ALLOT_BASA_MAPPING, backend=next(iter(backends)), dtype=str(parameter.dtype),
+            mapping=mapping, backend=backend, dtype=str(parameter.dtype),
             device_profile=allot_device_profile(parameter), cfg_scale=cfg_scale,
         ).validate()
 
@@ -96,8 +146,6 @@ class LingBotBasaDensityConsumer:
 
     @contextmanager
     def bind(self, lineage, densities, **sampling):
-        from mirai.core.moe.routing.esea_schedule import fingerprint_model
-
         lineage.validate()
         transformer = self.pipeline.get_training_model()
         blocks = tuple(transformer.blocks)
@@ -114,31 +162,39 @@ class LingBotBasaDensityConsumer:
             raise ValueError("ALLOT latent shape is not divisible by the model patch size.")
         grid = tuple(size // p for size, p in zip(dims, patch))
         parameter = next(transformer.parameters(), None)
-        if (expected != actual or lineage.mapping != ALLOT_BASA_MAPPING or lineage.layers != names
+        mapping, backend = self._strategy(transformer)
+        if (expected != actual or lineage.mapping != mapping or lineage.backend != backend or lineage.layers != names
                 or grid != lineage.visual_grid or parameter is None
                 or str(parameter.dtype) != lineage.dtype or allot_device_profile(parameter) != lineage.device_profile
-                or fingerprint_model(transformer) != lineage.model_sha256):
+                or self.source_fingerprint(mapping) != lineage.model_sha256):
             raise ValueError("ALLOT artifact model, sampler, shape, layer or device lineage mismatch.")
         if (len(densities) != len(lineage.timesteps)
                 or any(len(row) != len(blocks) for row in densities)):
             raise ValueError("ALLOT density matrix does not match the model and sampler.")
-        windows = tuple(tuple(allot_basa_window(density, grid) for density in row) for row in densities)
+        if any(type(d) not in (int, float) or not math.isfinite(d) or not 0 < d <= 1
+               for row in densities for d in row):
+            raise ValueError("ALLOT densities must be finite values in (0, 1].")
+        windows = (tuple(tuple(allot_basa_window(density, grid) for density in row) for row in densities)
+                   if mapping == ALLOT_BASA_MAPPING else None)
         if (getattr(transformer, "_mirai_allot_active", False)
                 or getattr(transformer, "_mirai_basa_layout_factory", None) is not lingbot_basa_layout):
             raise ValueError("ALLOT requires an unshared active LingBot BASA binding.")
         originals = tuple(getattr(block.attn, "_mirai_basa_policy", None) for block in blocks)
-        if any(policy is None or policy.mode != "basa" or policy.layout != "1d"
-               or allot_backend_identity(block.attn.backend, parameter.device) != lineage.backend
-               for block, policy in zip(blocks, originals)):
-            raise ValueError("ALLOT requires the calibrated 1-D BASA consumer and backend.")
+        run = getattr(transformer, "_mirai_block_sparse_run", None) if windows is None else None
+        if windows is None and (run is None or run.policy != transformer._mirai_block_sparse_policy
+                                or run.branch is not None or run.allot_densities is not None):
+            raise ValueError("ALLOT block-sparse allocation requires an unshared active run.")
 
         class Binding:
             def set_step(self, step):
-                if type(step) is not int or not 0 <= step < len(windows):
+                if type(step) is not int or not 0 <= step < len(densities):
                     raise ValueError("ALLOT step is outside its calibrated sampler grid.")
                 transformer._mirai_allot_step = step
-                for block, policy, window in zip(blocks, originals, windows[step]):
-                    block.attn._mirai_basa_policy = replace(policy, window_1d=window)
+                if windows is not None:
+                    for block, policy, window in zip(blocks, originals, windows[step]):
+                        block.attn._mirai_basa_policy = replace(policy, window_1d=window)
+                else:
+                    run.set_allot_step(step)
 
         def checked_layout(actual_grid, *args, **kwargs):
             if tuple(actual_grid) != grid:
@@ -147,11 +203,17 @@ class LingBotBasaDensityConsumer:
 
         transformer._mirai_allot_active = True
         transformer._mirai_basa_layout_factory = checked_layout
+        if run is not None:
+            run.allot_densities = tuple(tuple(float(d) for d in row) for row in densities)
         try:
             yield Binding()
         finally:
-            for block, policy in zip(blocks, originals):
-                block.attn._mirai_basa_policy = policy
+            if windows is not None:
+                for block, policy in zip(blocks, originals):
+                    block.attn._mirai_basa_policy = policy
+            else:
+                run.allot_densities = None
+                run.allot_step = None
             transformer._mirai_basa_layout_factory = lingbot_basa_layout
             if hasattr(transformer, "_mirai_allot_step"):
                 del transformer._mirai_allot_step
@@ -268,6 +330,15 @@ class LingBotBlockSparseRun:
         self.generators = {}
         self.branch = None
         self.step = None
+        self.allot_densities = None
+        self.allot_step = None
+
+    def set_allot_step(self, step):
+        expected = 0 if self.allot_step is None else self.allot_step + 1
+        if (self.allot_densities is None or self.branch is not None or step != expected
+                or not 0 <= step < len(self.allot_densities)):
+            raise ValueError("ALLOT block-sparse steps must advance through the calibrated schedule.")
+        self.allot_step = step
 
     def configure_timesteps(self, timesteps):
         if self.selector is not None:
@@ -276,6 +347,8 @@ class LingBotBlockSparseRun:
     def begin_branch(self, step, branch):
         if self.branch is not None or type(step) is not int or step < 0 or branch not in {"cond", "uncond"}:
             raise ValueError("Block-sparse inference requires a non-overlapping step and CFG branch.")
+        if self.allot_densities is not None and step != self.allot_step:
+            raise ValueError("ALLOT block-sparse CFG branch does not match the calibrated step.")
         self.step, self.branch = step, branch
 
     def end_branch(self):
@@ -290,7 +363,13 @@ class LingBotBlockSparseRun:
             raise ValueError("Block-sparse attention requires a clip-scoped step and CFG branch.")
         if layout.tokens > 1024:
             raise ValueError("Block-sparse eager reference is limited to 1024 packed tokens.")
-        request = BlockSparseRequest(query, key, layout, density=self.policy.density,
+        density = self.policy.density
+        if self.allot_densities is not None:
+            if (self.step != self.allot_step or type(layer) is not int
+                    or not 0 <= layer < len(self.allot_densities[self.step])):
+                raise ValueError("ALLOT block-sparse attention is outside its calibrated step or layer.")
+            density = self.allot_densities[self.step][layer]
+        request = BlockSparseRequest(query, key, layout, density=density,
                                      step=self.step, branch=self.branch, layer=layer, clip=self.clip)
         if self.policy.execution_planner != "off" and self.scheduler is None:
             from mirai.core.models.bsa_execution_planner import (
