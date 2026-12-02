@@ -168,11 +168,47 @@ class MaskCoFT(nn.Module):
 class TemporalCacheRouter(nn.Module):
     """Auxiliary router for teacher-forced same-sequence coverage."""
 
-    def __init__(self, native_weight: torch.Tensor) -> None:
+    def __init__(self, native_weight: torch.Tensor, *, capacity: int | None = None,
+                 temperature: float = 0.1, loss_weight: float = 1.0) -> None:
         super().__init__()
         if native_weight.ndim != 2 or not native_weight.is_floating_point():
             raise ValueError("Native router weight must be floating [experts, hidden].")
+        capacity = int(native_weight.shape[0]) if capacity is None else capacity
+        if (type(capacity) is not int or not 1 <= capacity <= native_weight.shape[0]
+                or not math.isfinite(float(temperature)) or temperature <= 0
+                or not math.isfinite(float(loss_weight)) or loss_weight < 0):
+            raise ValueError("Coverage capacity, temperature or weight is invalid.")
+        self.capacity = capacity
+        self.temperature = float(temperature)
+        self.loss_weight = float(loss_weight)
         self.weight = nn.Parameter(native_weight.detach().float().clone())
+
+    def packed_coverage_loss(self, tokens: torch.Tensor, native_logits: torch.Tensor,
+                             predecessors: torch.Tensor,
+                             successors: torch.Tensor) -> torch.Tensor:
+        """Use explicit token offsets for same-sample video successor pairs."""
+        if (tokens.ndim != 2 or native_logits.ndim != 2
+                or tokens.shape[0] != native_logits.shape[0]
+                or tokens.shape[1] != self.weight.shape[1]
+                or native_logits.shape[1] != self.weight.shape[0]
+                or predecessors.ndim != 1 or successors.shape != predecessors.shape
+                or predecessors.dtype != torch.long or successors.dtype != torch.long
+                or predecessors.device != tokens.device or successors.device != tokens.device
+                or native_logits.device != tokens.device):
+            raise ValueError("Packed coverage tensors and pair offsets do not match.")
+        zero = tokens.float().sum() * 0.0 + native_logits.float().sum() * 0.0 + self.weight.sum() * 0.0
+        if self.loss_weight == 0.0 or predecessors.numel() == 0:
+            return zero
+        with torch.amp.autocast(tokens.device.type, enabled=False):
+            previous = native_logits.index_select(0, predecessors).float().softmax(dim=-1)
+            following = native_logits.index_select(0, successors).float().softmax(dim=-1)
+            temporal = F.linear(tokens.index_select(0, predecessors).float(), self.weight.float()).softmax(dim=-1)
+            priority = previous + temporal
+            threshold = torch.sort(priority, dim=-1, descending=True, stable=True).values[
+                ..., self.capacity - 1:self.capacity
+            ]
+            membership = torch.sigmoid((priority - threshold) / self.temperature)
+            return (following * (1.0 - membership)).sum(dim=-1).mean() * self.loss_weight
 
     def coverage_loss(self, tokens: torch.Tensor, native_logits: torch.Tensor, *,
                       valid: torch.Tensor, capacity: int, temperature: float,
@@ -201,6 +237,57 @@ class TemporalCacheRouter(nn.Module):
         membership = torch.sigmoid((priority - threshold) / float(temperature))
         loss = (native[:, 1:] * (1.0 - membership)).sum(dim=-1)
         return loss[mask].mean() * float(weight)
+
+
+TEMPORAL_CACHE_STATE_PREFIX = "cache_aware_joint_aux."
+
+
+def _temporal_cache_topology(modules: Mapping[str, TemporalCacheRouter]) -> dict[str, Any]:
+    return {
+        name: (tuple(module.weight.shape), module.capacity, module.temperature, module.loss_weight)
+        for name, module in sorted(modules.items())
+    }
+
+
+def export_temporal_cache_state(root: nn.Module) -> dict[str, Any]:
+    modules = {name: module for name, module in root.named_modules()
+               if isinstance(module, TemporalCacheRouter)}
+    if not modules:
+        return {}
+    result: dict[str, Any] = {
+        TEMPORAL_CACHE_STATE_PREFIX + "schema_version": 1,
+        TEMPORAL_CACHE_STATE_PREFIX + "topology": _temporal_cache_topology(modules),
+    }
+    for name, module in sorted(modules.items()):
+        result[f"{TEMPORAL_CACHE_STATE_PREFIX}modules.{name}.weight"] = module.weight.detach().cpu().clone()
+    return result
+
+
+def load_temporal_cache_state(root: nn.Module, state: Mapping[str, Any]) -> None:
+    supplied = {str(key): value for key, value in state.items()
+                if str(key).startswith(TEMPORAL_CACHE_STATE_PREFIX)}
+    modules = {name: module for name, module in root.named_modules()
+               if isinstance(module, TemporalCacheRouter)}
+    if not modules:
+        if supplied:
+            raise ValueError("Adapter contains joint auxiliary state but the feature is disabled.")
+        return
+    if (supplied.get(TEMPORAL_CACHE_STATE_PREFIX + "schema_version") != 1
+            or supplied.get(TEMPORAL_CACHE_STATE_PREFIX + "topology") != _temporal_cache_topology(modules)):
+        raise ValueError("Joint auxiliary checkpoint schema or topology does not match the model.")
+    expected = {TEMPORAL_CACHE_STATE_PREFIX + "schema_version", TEMPORAL_CACHE_STATE_PREFIX + "topology"}
+    for name, module in sorted(modules.items()):
+        key = f"{TEMPORAL_CACHE_STATE_PREFIX}modules.{name}.weight"
+        value = supplied.get(key)
+        if (not isinstance(value, torch.Tensor) or value.shape != module.weight.shape
+                or not value.is_floating_point() or not bool(torch.isfinite(value).all())):
+            raise ValueError(f"Invalid joint auxiliary checkpoint weight for '{name}'.")
+        expected.add(key)
+    if set(supplied) != expected:
+        raise ValueError("Joint auxiliary checkpoint contains unknown keys.")
+    with torch.no_grad():
+        for name, module in sorted(modules.items()):
+            module.weight.copy_(supplied[f"{TEMPORAL_CACHE_STATE_PREFIX}modules.{name}.weight"])
 
 
 def cecar_logit_selection(logits: torch.Tensor, gate_scores: torch.Tensor,

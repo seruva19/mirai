@@ -515,9 +515,13 @@ Selects the native token-choice router or config-driven Expert-Choice routing. T
 
 - **Type:** str
 - **Default:** `"off"`
-- **Allowed / range:** `off`, `maskcoft`
+- **Allowed / range:** `off`, `maskcoft`, `joint_aux`
 
 Experimental LingBot-Video MaskCoFT adaptation ([paper](https://arxiv.org/abs/2609.34077)). During training one sampled working-set mask is shared by the routed tokens in a forward, with a straight-through gradient to its learned logits. Evaluation uses the learned soft prior for expert selection and retains the native selected gate weights. This adaptation ranks the native gate scores without the provider's group restriction or correction bias. It does not read or modify the device cache, and does not implement joint cache retention or reuse-distance routing. Training requires `moe_balance_mode="off"`, `moe_routing_mode="token_choice"`, an `attn_router_routed_experts` LoRA preset with `adapter.train_router=true`, `training.gradient_checkpointing="off"` and `training.compile=false`. It rejects conflicting selectors, dataset affinity, expert subsets, lightweight experts and dynamic top-k. Native adapter checkpoints retain the mask; portable LoRA-only formats do not carry it. Validate held-out video quality and transfer traffic before use.
+
+`joint_aux` adds a training-only soft cache-coverage objective ([paper](https://arxiv.org/abs/2609.04895)) to the native router and expert-adapter loss while preserving native Top-K selection. It scores pairs at the same spatial patch in consecutive video frames; packed samples, text tokens and padding do not form pairs. A separate scorer per router is initialized from its native weight and trained alongside the adapters. This objective does not inspect or control the physical cache. It uses the same adapter, checkpointing, compile and competing-selector restrictions as MaskCoFT, and also excludes Mixture-of-Depths, SharpMoE and progressive top-k schedules. Native adapter checkpoints preserve the scorer and require matching configuration on resume; portable LoRA exports carry the inference adapters but not the training scorer and cannot resume this objective. Validate held-out video quality and transfer traffic before use.
+
+A video with fewer than two temporal patches contributes zero to this objective.
 
 ### `cache_aware_working_set`
 
@@ -525,7 +529,23 @@ Experimental LingBot-Video MaskCoFT adaptation ([paper](https://arxiv.org/abs/26
 - **Default:** `0`
 - **Allowed / range:** `0` with routing off; otherwise between each router's top-k and its expert count
 
-Number of distinct logical experts sampled for each MaskCoFT training forward. Aliased logical experts still occupy separate positions in this mask.
+Number of distinct logical experts sampled for each MaskCoFT training forward, or the soft coverage capacity for `joint_aux`. Aliased logical experts occupy separate positions.
+
+### `cache_aware_aux_weight`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** positive for `joint_aux`; `0` otherwise
+
+Weight of the per-router mean temporal cache-coverage auxiliary loss.
+
+### `cache_aware_aux_temperature`
+
+- **Type:** float
+- **Default:** `0.1`
+- **Allowed / range:** finite and positive
+
+Temperature of the soft working-set membership used by `joint_aux`.
 
 ### `moe_chain_of_experts`
 

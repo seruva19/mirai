@@ -146,22 +146,27 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         )
 
     routing_mode = str(config.model.params.moe_routing_mode).strip().lower()
-    if str(config.model.params.cache_aware_routing_mode).strip().lower() == "maskcoft":
+    cache_aware_mode = str(config.model.params.cache_aware_routing_mode).strip().lower()
+    if cache_aware_mode in {"maskcoft", "joint_aux"}:
         _check(normalize_checkpointing_mode(config.training.gradient_checkpointing) == "off",
-               "MaskCoFT search requires training.gradient_checkpointing='off'.")
-        _check(not bool(config.training.compile), "MaskCoFT search requires training.compile=false.")
+               "Cache-aware training requires training.gradient_checkpointing='off'.")
+        _check(not bool(config.training.compile), "Cache-aware training requires training.compile=false.")
         _check(str(config.adapter.type).strip().lower() == "lora"
                and str(config.adapter.target_preset).strip() == "attn_router_routed_experts"
                and config.adapter.train_router is True,
-               "MaskCoFT requires trainable router and routed-expert LoRA adapters.")
+               "Cache-aware training requires trainable router and routed-expert LoRA adapters.")
         _check(str(config.dataset.moe_routing.specialization_mode).strip().lower() == "emergent",
-               "MaskCoFT cannot compose with dataset routing affinity.")
+               "Cache-aware training cannot compose with dataset routing affinity.")
         for policy in ("diversity_routing", "selective_sinkhorn", "prototypical_routing",
                        "router_temperature", "expert_dropout", "simbal"):
             _check(not bool(config.training.policy_options.get(policy, {}).get("enabled", False)),
-                   f"MaskCoFT cannot compose with training policy '{policy}'.")
+                   f"Cache-aware training cannot compose with training policy '{policy}'.")
         _check(str(config.optimizer.type).strip().lower() not in _PAIRED_LORA_OPTIMIZER_TYPES,
-               "MaskCoFT requires an optimizer that updates the learned mask parameter.")
+               "Cache-aware training requires an optimizer that updates its auxiliary parameters.")
+        if cache_aware_mode == "joint_aux":
+            for policy in ("mixture_of_depths", "sharp_moe"):
+                _check(not bool(config.training.policy_options.get(policy, {}).get("enabled", False)),
+                       f"Joint auxiliary training cannot compose with '{policy}'.")
     if routing_mode == "expert_choice":
         _check(
             int(config.model.params.moe_dynamic_topk_min) == 0

@@ -18,7 +18,9 @@ from mirai.core.moe.adaptation.cache_aware_router import (
     capture_cache_availability,
     cecar_logit_selection,
     export_maskcoft_state,
+    export_temporal_cache_state,
     load_maskcoft_state,
+    load_temporal_cache_state,
     post_access_retention,
     train_reuse_predictor,
 )
@@ -86,6 +88,72 @@ def test_temporal_coverage_uses_only_valid_successors_and_trains_both_routers():
     assert tokens.grad is not None and tokens.grad[0, 0].abs().sum() > 0
     assert torch.count_nonzero(native.grad[1]) == 0
     assert torch.count_nonzero(native.grad[0, 2]) == 0
+
+
+def test_packed_temporal_pairs_follow_video_frames_without_crossing_samples():
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import _lingbot_video_temporal_pairs
+
+    previous, following = _lingbot_video_temporal_pairs(
+        grid=(2, 1, 2), text_lengths=[1, 3], packed_batch=True, device="cpu",
+    )
+    assert previous.tolist() == [0, 1, 5, 6]
+    assert following.tolist() == [2, 3, 7, 8]
+    assert _lingbot_video_temporal_pairs(
+        grid=(1, 2, 2), text_lengths=[2], packed_batch=False, device="cpu",
+    )[0].numel() == 0
+    scorer = TemporalCacheRouter(torch.randn(4, 3), capacity=2, temperature=0.2)
+    tokens = torch.randn(12, 3, requires_grad=True)
+    logits = torch.randn(12, 4, requires_grad=True)
+    loss = scorer.packed_coverage_loss(tokens, logits, previous, following)
+    loss.backward()
+    assert scorer.weight.grad is not None and scorer.weight.grad.abs().sum() > 0
+    assert logits.grad is not None and logits.grad[[4, 9, 10, 11]].count_nonzero() == 0
+    assert tokens.grad is not None and tokens.grad[[2, 3, 4, 7, 8, 9, 10, 11]].count_nonzero() == 0
+
+
+def test_disabled_temporal_loss_preserves_native_routes_loss_and_gradients():
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import LingBotVideoRouter
+
+    torch.manual_seed(17)
+    base = LingBotVideoRouter(3, 4, 2, "softmax", True, None, None, 1.0)
+    torch.nn.init.normal_(base.weight)
+    candidate = copy.deepcopy(base)
+    scorer = TemporalCacheRouter(base.weight, capacity=2, loss_weight=0.0)
+    x_base = torch.randn(4, 3, requires_grad=True)
+    x_candidate = x_base.detach().clone().requires_grad_()
+    base_indices, base_weights, *_ = base(x_base)
+    indices, weights, logits, *_ = candidate(x_candidate)
+    disabled = scorer.packed_coverage_loss(
+        x_candidate, logits, torch.tensor([0, 1]), torch.tensor([2, 3]),
+    )
+    base_loss = base_weights.square().sum()
+    candidate_loss = weights.square().sum() + disabled
+    base_loss.backward()
+    candidate_loss.backward()
+    assert torch.equal(indices, base_indices)
+    assert torch.equal(weights, base_weights)
+    assert torch.equal(candidate_loss, base_loss)
+    assert torch.equal(x_candidate.grad, x_base.grad)
+    assert torch.equal(candidate.weight.grad, base.weight.grad)
+    assert scorer.weight.grad is not None and scorer.weight.grad.count_nonzero() == 0
+
+
+def test_temporal_scorer_checkpoint_requires_matching_topology_and_complete_state():
+    root = torch.nn.Module()
+    root.scorer = TemporalCacheRouter(torch.randn(4, 3), capacity=2, temperature=0.2, loss_weight=0.5)
+    state = export_temporal_cache_state(root)
+    restored = torch.nn.Module()
+    restored.scorer = TemporalCacheRouter(torch.zeros(4, 3), capacity=2, temperature=0.2, loss_weight=0.5)
+    load_temporal_cache_state(restored, state)
+    assert torch.equal(root.scorer.weight, restored.scorer.weight)
+    with pytest.raises(ValueError, match="schema or topology"):
+        load_temporal_cache_state(restored, {})
+    wrong = torch.nn.Module()
+    wrong.scorer = TemporalCacheRouter(torch.zeros(4, 3), capacity=3, temperature=0.2, loss_weight=0.5)
+    with pytest.raises(ValueError, match="schema or topology"):
+        load_temporal_cache_state(wrong, state)
+    with pytest.raises(ValueError, match="disabled"):
+        load_temporal_cache_state(torch.nn.Module(), state)
 
 
 def test_cecar_zero_empty_and_stable_ties_with_physical_aliases():

@@ -150,6 +150,8 @@ def _install_expert_output_observer(
 
 
 def _clear_router_runtime_state(model: nn.Module) -> None:
+    if hasattr(model, "_mirai_joint_aux_token_pairs"):
+        model._mirai_joint_aux_token_pairs = None
     for module in model.modules():
         if not isinstance(module, LingBotVideoRouter):
             continue
@@ -177,6 +179,32 @@ def _clear_router_runtime_state(model: nn.Module) -> None:
             "training_aux_tokens_per_sample",
         ):
             setattr(module, name, None)
+        if hasattr(module, "training_joint_aux_tokens"):
+            module.training_joint_aux_tokens = None
+
+
+def _joint_cache_auxiliary_terms(model: nn.Module) -> list[Any]:
+    """Collect the explicitly packed native video pairs once per router."""
+    from mirai.core.moe.adaptation.cache_aware_router import TemporalCacheRouter
+
+    pairs = getattr(model, "_mirai_joint_aux_token_pairs", None)
+    if pairs is None:
+        raise RuntimeError("Joint auxiliary training requires native video token offsets.")
+    token_count, predecessors, successors = pairs
+    terms = []
+    for router in model.modules():
+        if not isinstance(router, LingBotVideoRouter):
+            continue
+        scorer = getattr(router, "cache_aware_joint_aux", None)
+        tokens = getattr(router, "training_joint_aux_tokens", None)
+        logits = getattr(router, "training_logits", None)
+        if (not isinstance(scorer, TemporalCacheRouter) or tokens is None or logits is None
+                or tokens.shape[0] != token_count or logits.shape[0] != token_count):
+            raise RuntimeError("Joint auxiliary scorer or native router token layout is missing.")
+        terms.append(scorer.packed_coverage_loss(tokens, logits, predecessors, successors))
+    if not terms:
+        raise RuntimeError("Joint auxiliary training requires at least one sparse router.")
+    return terms
 
 
 def _collect_router_auxiliary_terms(

@@ -171,6 +171,8 @@ class ModelParams:
     moe_routing_mode: str = "token_choice"
     cache_aware_routing_mode: str = "off"
     cache_aware_working_set: int = 0
+    cache_aware_aux_weight: float = 0.0
+    cache_aware_aux_temperature: float = 0.1
     moe_chain_of_experts: bool = False
     moe_chain_router_rank: int = 0
     moe_layer_router_policy: list[dict[str, Any]] = field(default_factory=list)
@@ -1258,6 +1260,8 @@ class TrainingConfig:
             "moe_routing_mode",
             "cache_aware_routing_mode",
             "cache_aware_working_set",
+            "cache_aware_aux_weight",
+            "cache_aware_aux_temperature",
             "moe_chain_of_experts",
             "moe_chain_router_rank",
             "moe_layer_router_policy",
@@ -1862,6 +1866,12 @@ class TrainingConfig:
                 cache_aware_working_set=int(
                     model_params_table.get("cache_aware_working_set", 0)
                 ),
+                cache_aware_aux_weight=float(
+                    model_params_table.get("cache_aware_aux_weight", 0.0)
+                ),
+                cache_aware_aux_temperature=float(
+                    model_params_table.get("cache_aware_aux_temperature", 0.1)
+                ),
                 moe_chain_of_experts=bool(
                     model_params_table.get("moe_chain_of_experts", False)
                 ),
@@ -2222,22 +2232,33 @@ class TrainingConfig:
                 "'expert_choice'."
             )
         _cache_aware_mode = str(_mp.cache_aware_routing_mode).strip().lower()
-        if _cache_aware_mode not in {"off", "maskcoft"}:
-            raise ConfigError("model.params.cache_aware_routing_mode must be 'off' or 'maskcoft'.")
+        if _cache_aware_mode not in {"off", "maskcoft", "joint_aux"}:
+            raise ConfigError("model.params.cache_aware_routing_mode must be 'off', 'maskcoft' or 'joint_aux'.")
+        if (not math.isfinite(float(_mp.cache_aware_aux_temperature))
+                or float(_mp.cache_aware_aux_temperature) <= 0
+                or not math.isfinite(float(_mp.cache_aware_aux_weight))
+                or float(_mp.cache_aware_aux_weight) < 0):
+            raise ConfigError("Cache-aware auxiliary weight and temperature are invalid.")
+        if ((_cache_aware_mode == "joint_aux") != (float(_mp.cache_aware_aux_weight) > 0)):
+            raise ConfigError("cache_aware_aux_weight must be positive only for joint_aux.")
         if _cache_aware_mode == "off" and int(_mp.cache_aware_working_set) != 0:
             raise ConfigError("cache_aware_working_set must be zero when cache-aware routing is off.")
-        if _cache_aware_mode == "maskcoft":
+        if _cache_aware_mode in {"maskcoft", "joint_aux"}:
             if model.type not in {"lingbot-video", "lingbot_video"}:
-                raise ConfigError("MaskCoFT currently requires the LingBot-Video provider.")
+                raise ConfigError("Cache-aware training currently requires the LingBot-Video provider.")
             if int(_mp.cache_aware_working_set) < 1:
-                raise ConfigError("MaskCoFT requires a positive cache_aware_working_set.")
+                raise ConfigError("Cache-aware training requires a positive cache_aware_working_set.")
             if (str(_mp.moe_routing_mode).strip().lower() != "token_choice"
                     or bool(_mp.moe_chain_of_experts)
                     or int(_mp.moe_lightweight_top_k) != 0
                     or int(_mp.moe_dynamic_topk_min) != 0
                     or float(_mp.expert_subset_fraction) != 1.0
                     or str(_mp.moe_balance_mode).strip().lower() != "off"):
-                raise ConfigError("MaskCoFT requires token-choice routing, balance off, and no competing route policy.")
+                raise ConfigError("Cache-aware training requires token-choice routing, balance off, and no competing route policy.")
+            if (_cache_aware_mode == "joint_aux"
+                    and (int(_mp.moe_progressive_sparsification_transition_step) != 0
+                         or bool(_mp.moe_progressive_sparsification_policy))):
+                raise ConfigError("Joint auxiliary training cannot change native top-k.")
         if bool(_mp.moe_chain_of_experts):
             if str(_mp.moe_routing_mode).strip().lower() != "token_choice":
                 raise ConfigError(

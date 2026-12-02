@@ -68,6 +68,7 @@ from mirai.core.models.lingbot_video.intermediate_specialization import (
 )
 from mirai.core.models.lingbot_video.router_runtime import _clear_router_runtime_state
 from mirai.core.models.lingbot_video.router_runtime import _collect_router_auxiliary_terms
+from mirai.core.models.lingbot_video.router_runtime import _joint_cache_auxiliary_terms
 from mirai.core.models.lingbot_video.router_runtime import (
     _expert_choice_coverage_metrics,
 )
@@ -1685,10 +1686,21 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         self._cache_aware_working_set = int(
             getattr(model_config.params, "cache_aware_working_set", 0)
         )
-        if self._cache_aware_routing_mode not in {"off", "maskcoft"}:
+        self._cache_aware_aux_weight = float(
+            getattr(model_config.params, "cache_aware_aux_weight", 0.0)
+        )
+        self._cache_aware_aux_temperature = float(
+            getattr(model_config.params, "cache_aware_aux_temperature", 0.1)
+        )
+        if self._cache_aware_routing_mode not in {"off", "maskcoft", "joint_aux"}:
             raise ValueError("Unsupported cache-aware routing mode.")
         if ((self._cache_aware_routing_mode == "off" and self._cache_aware_working_set != 0)
-                or (self._cache_aware_routing_mode == "maskcoft" and self._cache_aware_working_set < 1)):
+                or (self._cache_aware_routing_mode != "off" and self._cache_aware_working_set < 1)
+                or not math.isfinite(self._cache_aware_aux_weight)
+                or not math.isfinite(self._cache_aware_aux_temperature)
+                or self._cache_aware_aux_weight < 0
+                or self._cache_aware_aux_temperature <= 0
+                or ((self._cache_aware_routing_mode == "joint_aux") != (self._cache_aware_aux_weight > 0))):
             raise ValueError("Invalid cache-aware working-set configuration.")
         self._sharp_moe_spec: SharpMoESpec | None = None
         self._mixture_of_depths_spec: MixtureOfDepthsSpec | None = None
@@ -2765,6 +2777,10 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             z_loss_weight=self._moe_router_z_loss_weight,
             z_loss_weights=z_weights,
         )
+        if self._cache_aware_routing_mode == "joint_aux":
+            self._last_auxiliary_losses["moe_cache_aware_joint_aux"] = torch.stack(
+                _joint_cache_auxiliary_terms(self.transformer)
+            ).mean()
         balance_gradient_objectives: dict[str, Any] = {}
         if self._balance_gradient_ratio_enabled and balance_terms:
             balance_gradient_objectives["load_balance"] = (
@@ -3465,6 +3481,12 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
 
     def set_adapter_config(self, adapter_config: Any) -> None:
         adapter_type = str(getattr(adapter_config, "type", "lora")).strip().lower()
+        if self._cache_aware_routing_mode == "joint_aux" and (
+            adapter_type != "lora"
+            or str(getattr(adapter_config, "target_preset", "")).strip() != "attn_router_routed_experts"
+            or getattr(adapter_config, "train_router", None) is not True
+        ):
+            raise ValueError("Joint auxiliary training requires router and routed-expert LoRA adapters.")
         if self._chain_of_experts_enabled and adapter_type != "lora":
             raise ValueError(
                 "Chain-of-Experts requires adapter.type='lora'."
@@ -3490,7 +3512,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             self._adapter_type = adapter_type
             self._enable_adjugate_expert_training()
             self._enable_prototypical_routing_training()
-            self._enable_maskcoft_training()
+            self._enable_cache_aware_training()
             self._enable_sharp_moe_training()
             return
         if adapter_type == "selected_expert":
@@ -3515,7 +3537,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             self._adapter_type = adapter_type
             self._enable_adjugate_expert_training()
             self._enable_prototypical_routing_training()
-            self._enable_maskcoft_training()
+            self._enable_cache_aware_training()
             self._enable_sharp_moe_training()
             return
         if adapter_type != "lora":
@@ -3653,7 +3675,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             self._enable_decoupled_router_training()
             self._enable_chain_of_experts_training()
             self._enable_prototypical_routing_training()
-            self._enable_maskcoft_training()
+            self._enable_cache_aware_training()
             self._enable_sharp_moe_training()
             return
 
@@ -3756,7 +3778,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         self._enable_decoupled_router_training()
         self._enable_chain_of_experts_training()
         self._enable_prototypical_routing_training()
-        self._enable_maskcoft_training()
+        self._enable_cache_aware_training()
         self._enable_sharp_moe_training()
         # Cache MoE routers once for per-step expert-subset distribution.
         self._collect_moe_router_modules()
@@ -3979,6 +4001,20 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             for name, module in self.transformer.named_modules()
             if isinstance(module, LingBotVideoRouter)
         ]
+        if self._cache_aware_routing_mode == "joint_aux":
+            self.transformer._mirai_joint_aux_enabled = True
+        if self._cache_aware_routing_mode == "joint_aux" and any((
+            self._moe_routing_mode != "token_choice",
+            self._diversity_routing_controller is not None,
+            self._expert_dropout_controller is not None,
+            self._router_temperature_controller is not None,
+            self._selective_sinkhorn_controller is not None,
+            self._prototypical_routing_spec is not None,
+            self._sharp_moe_spec is not None,
+            self._dynamic_topk_controller is not None,
+            self._chain_of_experts_enabled,
+        )):
+            raise ValueError("Joint auxiliary training requires the native token-choice selector.")
         for idx, (name, router) in enumerate(named_routers):
             router._subset_layer_index = int(idx)
             layer_settings = (
@@ -4112,6 +4148,27 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                         f"Router '{name}' has mismatched SharpMoE topology."
                     )
             cache_aware = None
+            if self._cache_aware_routing_mode == "joint_aux":
+                from mirai.core.moe.adaptation.cache_aware_router import TemporalCacheRouter
+
+                if router._expert_deletion_plan is not None:
+                    raise ValueError("Joint auxiliary training cannot use deleted expert routes.")
+                scorer = getattr(router, "cache_aware_joint_aux", None)
+                if scorer is None:
+                    scorer = TemporalCacheRouter(
+                        router._execution_weight(device=router.e_score_correction_bias.device, dtype=torch.float32),
+                        capacity=self._cache_aware_working_set,
+                        temperature=self._cache_aware_aux_temperature,
+                        loss_weight=self._cache_aware_aux_weight,
+                    )
+                    router.cache_aware_joint_aux = scorer
+                if (not isinstance(scorer, TemporalCacheRouter)
+                        or tuple(scorer.weight.shape) != router.router_weight_shape()
+                        or scorer.capacity != self._cache_aware_working_set
+                        or scorer.temperature != self._cache_aware_aux_temperature
+                        or scorer.loss_weight != self._cache_aware_aux_weight
+                        or int(router.top_k) > scorer.capacity):
+                    raise ValueError(f"Router '{name}' has an invalid joint auxiliary topology.")
             if self._cache_aware_routing_mode == "maskcoft":
                 from mirai.core.moe.adaptation.cache_aware_router import MaskCoFT
 
@@ -4345,14 +4402,16 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 for parameter in module.parameters():
                     parameter.requires_grad_(True)
 
-    def _enable_maskcoft_training(self) -> None:
+    def _enable_cache_aware_training(self) -> None:
         if self._cache_aware_routing_mode == "off":
             return
-        from mirai.core.moe.adaptation.cache_aware_router import MaskCoFT
+        from mirai.core.moe.adaptation.cache_aware_router import MaskCoFT, TemporalCacheRouter
 
         for module in self.transformer.modules():
             if isinstance(module, MaskCoFT):
                 module.mask_logits.requires_grad_(not bool(module.mask_is_fixed))
+            elif isinstance(module, TemporalCacheRouter):
+                module.weight.requires_grad_(True)
 
     def fix_maskcoft_working_sets(self) -> None:
         """Freeze learned concentration sets for the second adaptation stage."""
@@ -4367,18 +4426,26 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 indices = torch.argsort(module.mask_logits.detach(), descending=True, stable=True)
                 module.fix_mask(indices[:module.working_set].cpu().tolist())
 
-    def _export_maskcoft_state(self) -> dict[str, Any]:
+    def _export_cache_aware_state(self) -> dict[str, Any]:
         if self._cache_aware_routing_mode == "off":
             return {}
-        from mirai.core.moe.adaptation.cache_aware_router import export_maskcoft_state
-        return export_maskcoft_state(self.transformer)
+        from mirai.core.moe.adaptation.cache_aware_router import (
+            export_maskcoft_state, export_temporal_cache_state,
+        )
+        state = export_maskcoft_state(self.transformer)
+        state.update(export_temporal_cache_state(self.transformer))
+        return state
 
-    def _load_maskcoft_state(self, state: dict[str, Any]) -> None:
+    def _load_cache_aware_state(self, state: dict[str, Any]) -> None:
         if (self._cache_aware_routing_mode == "off"
-                and not any(str(key).startswith("cache_aware_maskcoft.") for key in state)):
+                and not any(str(key).startswith(("cache_aware_maskcoft.", "cache_aware_joint_aux."))
+                            for key in state)):
             return
-        from mirai.core.moe.adaptation.cache_aware_router import load_maskcoft_state
+        from mirai.core.moe.adaptation.cache_aware_router import (
+            load_maskcoft_state, load_temporal_cache_state,
+        )
         load_maskcoft_state(self.transformer, state)
+        load_temporal_cache_state(self.transformer, state)
 
     def _enable_sharp_moe_training(self) -> None:
         for module in self.transformer.modules():
@@ -4826,6 +4893,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     CHAIN_OF_EXPERTS_STATE_PREFIX,
                     PROTOTYPICAL_ROUTING_STATE_PREFIX,
                     "cache_aware_maskcoft.",
+                    "cache_aware_joint_aux.",
                     SHARP_MOE_STATE_PREFIX,
                 )
             )
@@ -4836,7 +4904,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         load_decoupled_routing_state(self.transformer, state)
         load_chain_of_experts_state(self.transformer, state)
         load_prototypical_routing_state(self.transformer, state)
-        self._load_maskcoft_state(state)
+        self._load_cache_aware_state(state)
         load_sharp_moe_state(self.transformer, state)
         if self._tc_gate is not None:
             gate_prefix = "tc_gate."
@@ -5455,8 +5523,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             mode = "off"
         else:
             mode = str(enabled).strip().lower()
-        if self._cache_aware_routing_mode == "maskcoft" and mode != "off":
-            raise ValueError("MaskCoFT requires gradient checkpointing to be off.")
+        if self._cache_aware_routing_mode in {"maskcoft", "joint_aux"} and mode != "off":
+            raise ValueError("Cache-aware training requires gradient checkpointing to be off.")
         self._gradient_checkpointing = mode
         setattr(self.transformer, "_mirai_gradient_checkpointing", mode)
         if mode == "selective":
@@ -5939,7 +6007,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     )
             state.update(export_adjugate_expert_state(self.transformer))
             state.update(export_prototypical_routing_state(self.transformer))
-            state.update(self._export_maskcoft_state())
+            state.update(self._export_cache_aware_state())
             state.update(export_sharp_moe_state(self.transformer))
             state.update(
                 self._mutable_routing_state_dict(
@@ -5962,7 +6030,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     )
             state.update(export_adjugate_expert_state(self.transformer))
             state.update(export_prototypical_routing_state(self.transformer))
-            state.update(self._export_maskcoft_state())
+            state.update(self._export_cache_aware_state())
             state.update(export_sharp_moe_state(self.transformer))
             state.update(
                 self._mutable_routing_state_dict(
@@ -5980,7 +6048,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             state.update(export_decoupled_routing_state(self.transformer))
             state.update(export_chain_of_experts_state(self.transformer))
             state.update(export_prototypical_routing_state(self.transformer))
-            state.update(self._export_maskcoft_state())
+            state.update(self._export_cache_aware_state())
             state.update(export_sharp_moe_state(self.transformer))
             if self._tc_gate is not None:
                 # TC-LoRA gate hypernetwork params (namespaced; not a LoRA
@@ -6062,7 +6130,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 )
             load_adjugate_expert_state(self.transformer, state)
             load_prototypical_routing_state(self.transformer, state)
-            self._load_maskcoft_state(state)
+            self._load_cache_aware_state(state)
             load_sharp_moe_state(self.transformer, state)
             self._load_mutable_routing_state(state)
             return None
@@ -6108,7 +6176,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 )
             load_adjugate_expert_state(self.transformer, state)
             load_prototypical_routing_state(self.transformer, state)
-            self._load_maskcoft_state(state)
+            self._load_cache_aware_state(state)
             load_sharp_moe_state(self.transformer, state)
             self._load_mutable_routing_state(state)
             return None

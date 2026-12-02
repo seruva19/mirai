@@ -474,6 +474,58 @@ class LingBotLoRAResidencyTests(unittest.TestCase):
         self.assertTrue(router_b)
         self.assertTrue(any(float(param.grad.abs().sum()) > 0.0 for param in router_b))
 
+    def test_joint_cache_auxiliary_trains_and_resumes_native_adapter(self) -> None:
+        config = self._config(target_preset="attn_router_routed_experts")
+        config.adapter.train_router = True
+        config.model.params.moe_balance_mode = "off"
+        config.model.params.cache_aware_routing_mode = "joint_aux"
+        config.model.params.cache_aware_working_set = 2
+        config.model.params.cache_aware_aux_weight = 0.4
+        trainer = Trainer(config)
+        batch = self._batch()
+        batch["latents"] = torch.randn(1, 2, 2, 1, 1)
+        loss, raw = trainer.compute_loss(batch)
+        self.assertIn("moe_cache_aware_joint_aux", raw["auxiliary_losses"])
+        loss.backward()
+        trainable = dict(trainer.pipeline.get_named_trainable_parameters())
+        scorers = [parameter for name, parameter in trainable.items()
+                   if name.endswith("cache_aware_joint_aux.weight")]
+        router_adapters = [parameter for name, parameter in trainable.items()
+                           if ".router." in name and name.endswith("lora_b")]
+        expert_adapters = [parameter for name, parameter in trainable.items()
+                           if ".experts." in name and name.endswith("lora_b")]
+        self.assertTrue(scorers and all(p.grad is not None and p.grad.abs().sum() > 0 for p in scorers))
+        self.assertTrue(router_adapters and any(p.grad is not None and p.grad.abs().sum() > 0 for p in router_adapters))
+        self.assertTrue(expert_adapters and any(p.grad is not None and p.grad.abs().sum() > 0 for p in expert_adapters))
+        state = trainer.pipeline.state_dict()
+        restored = Trainer(copy.deepcopy(config))
+        restored.pipeline.load_adapter_state(state)
+        restored_state = restored.pipeline.state_dict()
+        for key in state:
+            if str(key).startswith("cache_aware_joint_aux.modules."):
+                self.assertTrue(torch.equal(state[key], restored_state[key]))
+        incomplete = {key: value for key, value in state.items()
+                      if not str(key).startswith("cache_aware_joint_aux.")}
+        with self.assertRaisesRegex(ValueError, "schema or topology"):
+            restored.pipeline.load_adapter_state(incomplete)
+
+    def test_joint_cache_auxiliary_rejects_recomputation_and_token_reselection(self) -> None:
+        from mirai.core.training.runtime.contract import validate_training_runtime_config
+
+        config = self._config(target_preset="attn_router_routed_experts")
+        config.adapter.train_router = True
+        config.model.params.moe_balance_mode = "off"
+        config.model.params.cache_aware_routing_mode = "joint_aux"
+        config.model.params.cache_aware_working_set = 2
+        config.model.params.cache_aware_aux_weight = 0.4
+        config.training.gradient_checkpointing = "standard"
+        with self.assertRaisesRegex(ValueError, "gradient_checkpointing"):
+            validate_training_runtime_config(config)
+        config.training.gradient_checkpointing = "off"
+        config.training.policy_options["mixture_of_depths"] = {"enabled": True}
+        with self.assertRaisesRegex(ValueError, "mixture_of_depths"):
+            validate_training_runtime_config(config)
+
     def test_scale_zero_restores_base_and_optimizer_changes_only_adapters(self) -> None:
         config = self._config(target_preset="attn_router_routed_experts")
         config.adapter.expert_tensor_lora_backend = "activation"

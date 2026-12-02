@@ -2508,6 +2508,8 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                 valid_token_mask=padding_mask,
                 route_scope_mask=route_scope_mask,
             )
+            if self.training and getattr(self.router, "cache_aware_joint_aux", None) is not None:
+                self.router.training_joint_aux_tokens = tokens
             self._capture_diet_layer(tokens, scores)
             del logits, scores, scores_for_choice
         else:
@@ -3014,6 +3016,27 @@ def _block_router_auxiliary_terms(
     return balance, z_loss
 
 
+def _lingbot_video_temporal_pairs(*, grid, text_lengths, packed_batch, device):
+    """Offsets for equal spatial locations in consecutive frames of each video."""
+    frames, height, width = (int(value) for value in grid)
+    if frames < 1 or height < 1 or width < 1 or not text_lengths:
+        raise ValueError("Video grid and text lengths must describe at least one sample.")
+    if any(type(length) is not int or length < 0 for length in text_lengths):
+        raise ValueError("Text lengths must be nonnegative integers.")
+    if not packed_batch and len(text_lengths) != 1:
+        raise ValueError("Unpacked temporal pairs require one native sample.")
+    plane = height * width
+    video_tokens = frames * plane
+    local = torch.arange((frames - 1) * plane, device=device, dtype=torch.long)
+    starts = []
+    cursor = 0
+    for text_length in text_lengths:
+        starts.append(cursor)
+        cursor += video_tokens + text_length
+    predecessors = torch.cat([local + start for start in starts])
+    return predecessors, predecessors + plane
+
+
 class LingBotVideoTransformer3DModel(nn.Module):
     _supports_gradient_checkpointing = False
     _no_split_modules = ["LingBotVideoBlock"]
@@ -3344,6 +3367,19 @@ class LingBotVideoTransformer3DModel(nn.Module):
 
         parallel_config = getattr(self, "_parallel_config", None)
         use_packed_attention = parallel_config is not None
+
+        if self.training and bool(getattr(self, "_mirai_joint_aux_enabled", False)):
+            if parallel_config is not None or self._mirai_mixture_of_depths_spec is not None:
+                raise ValueError("Joint auxiliary training requires the original single-device token layout.")
+            self._mirai_joint_aux_token_pairs = (
+                int(joint.shape[0] * joint.shape[1]),
+                *_lingbot_video_temporal_pairs(
+                    grid=(gt, gh, gw), text_lengths=text_lens_list,
+                    packed_batch=packed_batch, device=device,
+                ),
+            )
+        elif hasattr(self, "_mirai_joint_aux_token_pairs"):
+            self._mirai_joint_aux_token_pairs = None
 
         attention_mask = None
         moe_padding_mask = None
