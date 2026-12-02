@@ -18,6 +18,7 @@ MOE_KERNEL_BACKENDS = {
     "flashinfer",
     "flashinfer_nvfp4",
     "flashinfer_nvfp4_w4a16",
+    "flashinfer_nvfp4_lora",
     "flashinfer_grouped",
     # Selects a model-family-owned grouped-GEMM expert execution seam; it has no
     # generic direct-routed implementation in this registry.
@@ -258,6 +259,20 @@ class FlashinferNVFP4KernelBackend:
         return runner(tokens, top_scores, top_indices, mode=self.mode)
 
 
+class FlashinferNVFP4LoRAKernelBackend:
+    """Direct-routed NVFP4 projections with per-expert LoRA."""
+
+    name = "flashinfer_nvfp4_lora"
+
+    def execute_direct(
+        self, experts: Any, tokens: Any, top_scores: Any, top_indices: Any
+    ) -> Any:
+        runner = getattr(experts, "run_direct_routed_flashinfer_nvfp4_lora", None)
+        if not callable(runner):
+            raise RuntimeError(f"{self.name} requires a direct-routed NVFP4 expert provider.")
+        return runner(tokens, top_scores, top_indices)
+
+
 def build_moe_kernel_backend(
     value: str | None,
     *,
@@ -270,6 +285,7 @@ def build_moe_kernel_backend(
     | CompiledPackedKernelBackend
     | FlashinferKernelBackend
     | FlashinferNVFP4KernelBackend
+    | FlashinferNVFP4LoRAKernelBackend
     | FlashinferGroupedKernelBackend
     | None
 ):
@@ -302,6 +318,10 @@ def build_moe_kernel_backend(
         if not direct_routed:
             raise ValueError(f"{backend} requires direct-routed compressed experts.")
         return FlashinferNVFP4KernelBackend("nvfp4" if backend == "flashinfer_nvfp4" else "w4a16")
+    if backend == "flashinfer_nvfp4_lora":
+        if not direct_routed:
+            raise ValueError(f"{backend} requires direct-routed compressed experts.")
+        return FlashinferNVFP4LoRAKernelBackend()
     if backend == "flashinfer_grouped":
         if not direct_routed:
             raise ValueError("flashinfer_grouped requires direct-routed compressed experts.")

@@ -1010,7 +1010,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                 "memory.moe_kernel_backend='compiled_packed' requires "
                 "active_dequant or chunked_dequant expert access.",
             )
-        if resolved_moe_kernel in {"flashinfer", "flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16"}:
+        if resolved_moe_kernel in {"flashinfer", "flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16", "flashinfer_nvfp4_lora"}:
             allowed_formats = (
                 {"mxfp4"} if resolved_moe_kernel == "flashinfer"
                 else {"fp8", "mxfp8_e4m3"} if resolved_moe_kernel == "flashinfer_grouped"
@@ -1042,12 +1042,17 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                 f"memory.moe_kernel_backend='{resolved_moe_kernel}' requires standard expert autograd, disabled routed GEMM, "
                 "and host dispatch without counting sort.",
             )
-            if resolved_moe_kernel in {"flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16"}:
+            if resolved_moe_kernel in {"flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16", "flashinfer_nvfp4_lora"}:
                 _check(
                     not bool(str(config.memory.expert_precision_plan_path).strip())
                     and str(config.memory.weight_residency_strategy).strip().lower() != "stream_disk",
                     f"memory.moe_kernel_backend='{resolved_moe_kernel}' requires resident, "
                     "uniform-format expert weights.",
+                )
+            if resolved_moe_kernel == "flashinfer_nvfp4_lora":
+                _check(
+                    str(config.memory.nvfp4_scale_rule).strip().lower() == "standard",
+                    "memory.moe_kernel_backend='flashinfer_nvfp4_lora' requires standard NVFP4 scaling.",
                 )
         if resolved_moe_kernel == "megablocks" and not megablocks_runtime_available():
             errors.append(

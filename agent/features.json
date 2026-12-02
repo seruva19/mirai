@@ -2480,6 +2480,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "flashinfer_nvfp4_expert_lora",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/execution/flashinfer_nvfp4_lora.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "execute_nvfp4_lora_experts"
+      ],
+      "config_keys": [
+        "memory.moe_kernel_backend"
+      ],
+      "disabled_config": {
+        "memory.moe_kernel_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/contracts/flashinfer_nvfp4_lora.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/execution/experts.py",
+      "readme_claim": "FlashInfer NVFP4 expert LoRA inference",
+      "readme_claims": [],
+      "provenance": "https://docs.flashinfer.ai/generated/flashinfer.gemm.mm_nvfp4_lora.html",
+      "promotion_evidence": ""
+    },
+    {
       "name": "fp32_router_master_parameters",
       "kind": "moe_policy",
       "owner": "mirai/core/training/optim/router_fp32_master.py",

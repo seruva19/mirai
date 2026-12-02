@@ -87,7 +87,10 @@ class FlashinferNVFP4Pack:
     intermediate: int
 
 
-def _nvfp4_projection_view(projection: NVFP4Projection, device: torch.device, *, mode: str):
+def _nvfp4_projection_view(
+    projection: NVFP4Projection, device: torch.device, *, mode: str,
+    validate_scale_values: bool = True,
+):
     experts, rows, columns = projection.shape
     if min(experts, rows, columns) <= 0 or columns % 16 or projection.padding:
         raise ValueError("FlashInfer NVFP4 requires unpadded 16-element rows.")
@@ -105,7 +108,7 @@ def _nvfp4_projection_view(projection: NVFP4Projection, device: torch.device, *,
         raise ValueError("FlashInfer NVFP4 requires one FP32 global scale per expert.")
     if not bool((torch.isfinite(projection.global_scales) & (projection.global_scales > 0)).all().item()):
         raise ValueError("FlashInfer NVFP4 global scales must be finite and positive.")
-    if bool((projection.scales >= 0x7f).any().item()):
+    if validate_scale_values and bool((projection.scales >= 0x7f).any().item()):
         raise ValueError("FlashInfer NVFP4 requires finite nonnegative UE4M3 block scales.")
     # Upstream W4A16's BF16 scale repacker can flush E4M3 subnormals.
     if mode == "w4a16" and bool(((projection.scales > 0) & (projection.scales < 8)).any().item()):

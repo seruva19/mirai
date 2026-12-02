@@ -339,6 +339,7 @@
       ],
       "commands": [
         "python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_moe.py -q",
+        "python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_nvfp4_lora.py -q",
         "python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_grouped_moe.py -q",
         "python -m pytest mirai/core/moe/contracts/fused_gated_moe.py -q",
         "python -m pytest mirai/core/models/compressed_weights/contracts/sm120_grouped_fp4.py mirai/core/models/compressed_weights/contracts/sm120_grouped_fp4_gpu.py -q",

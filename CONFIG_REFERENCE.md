@@ -4841,7 +4841,7 @@ Optional EAQuant calibration artifact consumed while frozen router INT8 storage 
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `torch`, `rotated_int8`, `w4a8_int8`, `compiled_packed`, `megablocks`, `grouped`, `flashinfer`, `flashinfer_nvfp4`, `flashinfer_nvfp4_w4a16`, `flashinfer_grouped` ([`kernels.py`](mirai/core/moe/runtime/kernels.py))
+- **Allowed / range:** `auto`, `torch`, `rotated_int8`, `w4a8_int8`, `compiled_packed`, `megablocks`, `grouped`, `flashinfer`, `flashinfer_nvfp4`, `flashinfer_nvfp4_w4a16`, `flashinfer_nvfp4_lora`, `flashinfer_grouped` ([`kernels.py`](mirai/core/moe/runtime/kernels.py))
 
 MoE execution backend. `rotated_int8` requires INT8 frozen weights with chunked access and moves the stored-weight rotation onto activations before batched multiplication. `compiled_packed` uses shape-specialized TorchInductor decode kernels for GGUF IQ4/IQ3 or microscaling storage (`mxfp8_e4m3`, MXFP4, NVFP4) before grouped GEMM and fails if compilation is unavailable. `megablocks` requires `megablocks.ops` and `grouped_gemm`. `grouped` selects a model-family-owned grouped-GEMM expert seam and has no generic implementation; MAGI-2 Preview implements it for training with frozen experts ([`grouped_moe.py`](mirai/core/models/magi2_preview/grouped_moe.py)) and other families reject it. With MAGI-2 NF4 experts, `auto` resolves to that seam and `torch` is rejected, because the vendored per-expert reference loop reads the dense expert tensors packed storage replaces.
 
@@ -4969,6 +4969,34 @@ on an exclusive SM120/SM121 GPU set `MIRAI_REMOTE_GPU_TESTS=1` and run the same
 file with `-k real_b12x_nvfp4`. Compare a representative video inference against
 the weight-only reference for output quality, latency and peak device memory
 before relying on either mode.
+
+`flashinfer_nvfp4_lora` selects experimental per-expert NVFP4 projection
+inference using [FlashInfer 0.7.6 `mm_nvfp4_lora`](https://docs.flashinfer.ai/generated/flashinfer.gemm.mm_nvfp4_lora.html)
+on SM100 or SM103. It requires resident uniform NVFP4 experts, standard NVFP4
+scaling, BF16 inputs, SiLU gated MLPs, and hidden and intermediate widths divisible
+by 256. The same execution-policy restrictions as `flashinfer` apply. Optional
+standard gate, up and down expert LoRA factors require rank 32, 64 or 128;
+composite adapters, expert-selection masks, routed gates, active dropout,
+observers, expert caches, remapping, streaming, compilation and CUDA graph
+capture are unsupported. Activations must be finite; the effective base scale
+must be a positive normal FP32 value and the adapter scale must be finite and
+normal or zero. Training and gradient-bearing calls use the differentiable
+reference.
+
+Each expert projection retains its own stored weight scale. Activations are
+quantized per routed expert and chunk, and LoRA A consumes the BF16 projection
+input before quantization. Gate and up LoRA corrections precede the gated
+product; down LoRA precedes the single application of the routing weight. The
+base GEMM and LoRA use independent scales, so the result is approximate relative
+to the weight-only reference. Packing one projection is limited to a 1 GiB
+estimate, and route chunks to 2048 slots and a 64 MiB activation estimate;
+resident inputs, output and FlashInfer workspace are additional. Evaluate
+representative per-expert projections and routed video inference against the
+weight-only reference, including output quality, latency and peak device memory,
+before relying on this experimental backend. The CPU contracts run with
+`python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_nvfp4_lora.py -q`;
+on an exclusive SM100/SM103 GPU set `MIRAI_REMOTE_GPU_TESTS=1` and run the same
+file with `-k real_sm100` to compare against a two-stage W4A4 reference.
 
 `flashinfer_grouped` is an experimental, explicit option for native routed
 SiLU-gated experts stored as `fp8` or `mxfp8_e4m3`. It requires

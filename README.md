@@ -449,6 +449,10 @@ configuration and compatibility rules are documented in
   W4A16 execution for compatible resident experts on SM120/SM121. Training and
   gradient-bearing calls use the differentiable reference.
   [(documentation)](https://docs.flashinfer.ai/api/fused_moe.html)
+- **FlashInfer NVFP4 expert LoRA inference** — Experimental, default-off
+  per-expert NVFP4 projection execution on SM100/SM103. Training and
+  gradient-bearing calls use the differentiable reference.
+  [(documentation)](https://docs.flashinfer.ai/generated/flashinfer.gemm.mm_nvfp4_lora.html)
 - **FlashInfer grouped FP8 expert inference** — Experimental, default-off
   SM120 execution for resident blockwise FP8 or MXFP8 SiLU-gated experts.
   Training and gradient-bearing calls use the differentiable reference.

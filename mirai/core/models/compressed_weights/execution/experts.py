@@ -2499,6 +2499,14 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             tokens, top_scores, top_indices, grouped=False, nvfp4_mode=mode
         )
 
+    def run_direct_routed_flashinfer_nvfp4_lora(
+        self, tokens: torch.Tensor, top_scores: torch.Tensor, top_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Use the training reference or inference-only NVFP4 LoRA projections."""
+        return self._run_direct_routed_flashinfer(
+            tokens, top_scores, top_indices, grouped=False, nvfp4_mode="lora"
+        )
+
     def _run_direct_routed_flashinfer(
         self,
         tokens: torch.Tensor,
@@ -2556,6 +2564,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             from .flashinfer_grouped_moe import execute_grouped_experts
 
             return execute_grouped_experts(self, tokens, top_scores, top_indices)
+        if nvfp4_mode == "lora":
+            from .flashinfer_nvfp4_lora import execute_nvfp4_lora_experts
+
+            return execute_nvfp4_lora_experts(self, tokens, top_scores, top_indices)
         if nvfp4_mode is not None:
             from .flashinfer_moe import execute_nvfp4_experts
 
