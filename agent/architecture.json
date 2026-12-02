@@ -96,7 +96,7 @@
         "name": "moe_runtime",
         "root": "mirai/core/moe/runtime",
         "authority": "mirai/core/moe/runtime/specs.py",
-        "search_terms": ["MoEOptimizationPolicy", "MoETokenChunkPolicy", "ExpertTensorSpec", "MegaBlocksKernelBackend", "resolve_moe_gemm_backend"]
+        "search_terms": ["MoEOptimizationPolicy", "MoETokenChunkPolicy", "ExpertTensorSpec", "MegaBlocksKernelBackend", "resolve_moe_gemm_backend", "ExpertTierCostProfile"]
       },
       {
         "name": "moe_storage",

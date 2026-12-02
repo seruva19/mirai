@@ -499,6 +499,11 @@ configuration and compatibility rules are documented in
   feature reuse is off. Strict runtime guards reject unsupported combinations.
   Evaluate output quality, hit rate, latency, and peak device and host memory
   against paired reference runs.
+- **Measured HOT/STAGE expert cache** — Experimental, default-off LingBot
+  pinned-INT8 inference divides the existing expert cache into demand and
+  prefetch partitions. A device- and layout-matched timing profile ranks
+  predicted physical projections by saved transfer time per byte. Evaluate
+  paired runs for output parity, traffic, latency and peak memory.
 - **Learned expert prefetch** — Experimental, default-off LingBot inference uses
   checkpointed joint cache scorers to prefetch pinned expert weights without
   changing native routes. Evaluate traffic and resource cost with paired runs.

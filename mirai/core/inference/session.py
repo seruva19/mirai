@@ -832,7 +832,7 @@ class InferenceSession:
             bool(getattr(self.cfg.inference, "temporal_expert_feature_cache", False))
             or str(getattr(self.cfg.inference, "expert_folding_mode", "off")).strip().lower() != "off"
             or str(getattr(getattr(self.cfg, "memory", None), "expert_device_cache_policy", "lru"))
-            .strip().lower() == "oled_temporal"
+            .strip().lower() in {"oled_temporal", "mira_hot_stage"}
         ) and not decode_latent_path
         if temporal_requested:
             if (not self.use_native or cfg_mode_key != "sequential" or cfg_schedule.enabled

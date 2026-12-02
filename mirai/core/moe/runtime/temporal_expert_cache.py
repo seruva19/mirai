@@ -134,19 +134,29 @@ class TemporalWeightPrefetcher:
                  reservation: str = "expert_device_cache", max_prefetch: int) -> None:
         if type(max_prefetch) is not int or max_prefetch < 1:
             raise ValueError("Temporal prefetch bound must be positive.")
-        if not cache.enabled or cache.snapshot()["admission_policy"] != "oled_temporal":
-            raise ValueError("Temporal prefetch requires an enabled oled_temporal expert cache.")
+        if not cache.enabled or cache.admission_policy not in {"oled_temporal", "mira_hot_stage"}:
+            raise ValueError("Temporal prefetch requires an enabled temporal expert cache.")
         self.cache = cache
         self.max_prefetch = int(max_prefetch)
         self._clip = ""
         self._weight_lineage: dict[ExpertDeviceCacheKey, tuple[str, str, str, str]] = {}
+        self._tier_profile = None
         planner.replace(reservation, int(cache.snapshot()["capacity_bytes"]))
+
+    def configure_tier_profile(self, profile: Any) -> None:
+        from .expert_tier_cache import ExpertTierCostProfile
+
+        if not isinstance(profile, ExpertTierCostProfile) or self.cache.admission_policy != "mira_hot_stage":
+            raise ValueError("HOT/STAGE requires a validated measured-cost profile.")
+        self.cache.configure_mira_layout({key: cost.bytes for key, cost in profile.costs.items()})
+        self._tier_profile = profile
 
     def begin_clip(self, clip: str) -> None:
         if not str(clip).strip():
             raise ValueError("A non-empty clip identity is required.")
         self.cache.clear()
         self._weight_lineage.clear()
+        self._tier_profile = None
         self._clip = str(clip)
 
     def schedule(
@@ -166,11 +176,21 @@ class TemporalWeightPrefetcher:
         self._weight_lineage = {
             key: value for key, value in self._weight_lineage.items() if self.cache.contains(key)
         }
+        limit = self.max_prefetch
+        if self.cache.admission_policy == "mira_hot_stage":
+            if self._tier_profile is None:
+                raise RuntimeError("HOT/STAGE measured-cost profile is not configured.")
+            limit = max(1, sum(len(values) for values in predictions.values()) * len(projections))
         selected, candidate_lineage = rank_temporal_weight_requests(
             predictions, projections=projections, key_for=key_for,
-            known_lineage=self._weight_lineage, limit=self.max_prefetch,
+            known_lineage=self._weight_lineage, limit=limit,
         )
-        self.cache.set_temporal_demand({key: value[0] for key, value in selected})
+        if self.cache.admission_policy == "mira_hot_stage":
+            scores = self._tier_profile.savings({key: value[0] for key, value in selected})
+            self.cache.set_mira_savings(scores)
+            selected = sorted(selected, key=lambda item: (-scores[item[0]], item[0]))[:self.max_prefetch]
+        else:
+            self.cache.set_temporal_demand({key: value[0] for key, value in selected})
         for key, _value in selected:
             if self.cache.contains(key):
                 self._weight_lineage[key] = candidate_lineage[key]
@@ -212,6 +232,7 @@ class TemporalExpertRun:
         warmup_pruning: bool = False,
         version_module: torch.nn.Module | None = None,
         route_history: bool = True,
+        tier_profile_path: str = "",
     ) -> None:
         if not layers or len({layer.name for layer in layers}) != len(layers):
             raise ValueError("Temporal execution requires uniquely named expert layers.")
@@ -251,6 +272,7 @@ class TemporalExpertRun:
         self._history = None
         self._prefetcher = None
         self._host_sources: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._tier_source_versions: dict[tuple[str, str], tuple[tuple[int, int, int], ...]] = {}
         self._pending: dict[str, tuple[int, torch.Tensor, torch.cuda.Event]] = {}
         self._tables: dict[str, torch.Tensor] = {}
         self._hosts: dict[str, torch.Tensor] = {}
@@ -291,6 +313,33 @@ class TemporalExpertRun:
                             raise ValueError("Temporal weight prefetch requires pinned CPU expert tensors.")
                         pair.append(value)
                     self._host_sources[(layer.name, projection)] = (pair[0], pair[1])
+            if prefetch_cache.admission_policy == "mira_hot_stage":
+                from .expert_tier_cache import ExpertTierCostProfile, ExpertTierTensorLayout
+
+                if not tier_profile_path or not route_history or feature_threshold is not None or cpu_max_misses:
+                    raise ValueError("HOT/STAGE requires a profile and previous-route history without feature reuse.")
+                layout = {}
+                for layer in layers:
+                    for projection in layer.owner.expert_mlp_spec.tensor_names:
+                        pair = self._host_sources[(layer.name, projection)]
+                        if any(tensor.shape[0] != int(layer.owner.num_experts) for tensor in pair):
+                            raise ValueError("HOT/STAGE physical expert dimensions do not match the host.")
+                        for expert in range(int(layer.owner.num_experts)):
+                            key = prefetch_cache.key(
+                                f"{layer.owner._expert_device_cache_namespace}:{projection}", expert, self.device
+                            )
+                            if key in layout:
+                                raise ValueError("HOT/STAGE physical cache keys must be unique.")
+                            layout[key] = tuple(ExpertTierTensorLayout.from_tensor(tensor[expert]) for tensor in pair)
+                profile = ExpertTierCostProfile.load(
+                    tier_profile_path, device=str(self.device), device_name=torch.cuda.get_device_name(self.device),
+                    capability=torch.cuda.get_device_capability(self.device), layout=layout,
+                )
+                self._prefetcher.configure_tier_profile(profile)
+                self._tier_source_versions = {
+                    key: tuple((id(value), value._version, value.data_ptr()) for value in pair)
+                    for key, pair in self._host_sources.items()
+                }
             try:
                 self._prefetch_stream = torch.cuda.Stream(device=self.device)
                 if route_history:
@@ -319,6 +368,23 @@ class TemporalExpertRun:
 
             if module_version_signature(self._version_module) != self._version_signature:
                 raise RuntimeError("Model state changed during video warmup pruning.")
+
+    def _check_tier_source_versions(self, layer_name: str | None = None) -> None:
+        for (name, projection), signature in self._tier_source_versions.items():
+            if layer_name is not None and name != layer_name:
+                continue
+            owner = self._layer_by_name[name].owner
+            source = owner._packed_source
+            cached = getattr(source, "cached_tensor", None)
+            values = tuple(
+                cached(owner._packed_tensor_names[tensor_name])
+                if callable(cached) and tensor_name in owner._packed_tensor_names else getattr(owner, tensor_name, None)
+                for tensor_name in (f"{projection}_int8", f"{projection}_scale")
+            )
+            if any(not isinstance(value, torch.Tensor) for value in values) or tuple(
+                (id(value), value._version, value.data_ptr()) for value in values
+            ) != signature:
+                raise RuntimeError("HOT/STAGE source tensors changed during the generation.")
 
     def _lineage(self, layer: TemporalExpertLayer, branch: str) -> TemporalExpertLineage:
         return TemporalExpertLineage(
@@ -391,6 +457,7 @@ class TemporalExpertRun:
         if torch.cuda.current_stream(self.device) != self._compute_stream:
             raise RuntimeError("Temporal expert execution requires one compute stream per generation.")
         self._check_pruning_version()
+        self._check_tier_source_versions()
         if self._history is not None:
             self._consume_counts(branch)
             assert self._prefetcher is not None and self._prefetch_stream is not None
@@ -409,6 +476,7 @@ class TemporalExpertRun:
         if len(self._visited) != len(self.layers):
             raise RuntimeError("Temporal execution requires exactly one visit per expert layer and branch.")
         self._check_pruning_version()
+        self._check_tier_source_versions()
         if self._history is not None:
             branch = self._branch
             host = self._hosts[branch]
@@ -423,6 +491,8 @@ class TemporalExpertRun:
         index = self._indices.get(id(owner))
         if index is None or not self._branch or index in self._visited:
             raise RuntimeError("Unexpected temporal expert visit outside the active branch.")
+        if self._tier_source_versions:
+            self._check_tier_source_versions(self.layers[index].name)
         if torch.is_grad_enabled():
             raise RuntimeError("Temporal expert execution is inference-only.")
         if torch.cuda.current_stream(self.device) != self._compute_stream:

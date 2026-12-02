@@ -691,6 +691,8 @@ class MemoryConfig:
     expert_dequant_chunk_size: int = 0
     expert_device_cache_gib: float = 0.0
     expert_device_cache_policy: str = "lru"
+    expert_device_cache_hot_fraction: float = 0.5
+    expert_device_cache_cost_profile_path: str = ""
     expert_cpu_offload_policy: str = "static_tokens"
     expert_cpu_roofline_profile_path: str = ""
     expert_cpu_fp8_library_path: str = ""
@@ -1702,6 +1704,8 @@ class TrainingConfig:
             "expert_dequant_chunk_size",
             "expert_device_cache_gib",
             "expert_device_cache_policy",
+            "expert_device_cache_hot_fraction",
+            "expert_device_cache_cost_profile_path",
             "expert_cpu_offload_policy",
             "expert_cpu_roofline_profile_path",
             "expert_cpu_fp8_library_path",
@@ -3757,6 +3761,11 @@ class TrainingConfig:
             expert_device_cache_policy=str(
                 memory_table.get("expert_device_cache_policy", "lru")
             ),
+            expert_device_cache_hot_fraction=float(memory_table.get("expert_device_cache_hot_fraction", 0.5)),
+            expert_device_cache_cost_profile_path=_validate_no_control_path(
+                "memory.expert_device_cache_cost_profile_path",
+                str(memory_table.get("expert_device_cache_cost_profile_path", "")),
+            ),
             expert_cpu_offload_policy=str(memory_table.get("expert_cpu_offload_policy", "static_tokens")),
             expert_cpu_roofline_profile_path=_validate_no_control_path(
                 "memory.expert_cpu_roofline_profile_path",
@@ -3886,6 +3895,16 @@ class TrainingConfig:
         if memory_cfg.expert_cpu_fp8_library_path.strip() and memory_cfg.expert_cpu_offload_policy != "roofline":
             raise ConfigError("memory.expert_cpu_fp8_library_path requires roofline scheduling.")
         temporal_device_policy = memory_cfg.expert_device_cache_policy.strip().lower()
+        hot_fraction = memory_cfg.expert_device_cache_hot_fraction
+        tier_profile = memory_cfg.expert_device_cache_cost_profile_path.strip()
+        if not math.isfinite(hot_fraction) or not 0 < hot_fraction < 1:
+            raise ConfigError("memory.expert_device_cache_hot_fraction must be finite and between 0 and 1.")
+        if bool(tier_profile) != (temporal_device_policy == "mira_hot_stage"):
+            raise ConfigError("mira_hot_stage requires a measured cost profile; other policies require an empty profile path.")
+        if temporal_device_policy != "mira_hot_stage" and hot_fraction != 0.5:
+            raise ConfigError("memory.expert_device_cache_hot_fraction requires mira_hot_stage.")
+        if temporal_device_policy == "mira_hot_stage" and (temporal_feature_cache or learned_expert_prefetch):
+            raise ConfigError("mira_hot_stage does not support feature reuse or learned prefetch.")
         if learned_expert_prefetch and (
             temporal_device_policy != "oled_temporal"
             or _cache_aware_mode not in {"joint_aux", "joint_spatiotemporal"}
@@ -3893,7 +3912,7 @@ class TrainingConfig:
             raise ConfigError("Learned expert prefetch requires oled_temporal and a joint auxiliary model configuration.")
         if temporal_cpu_max_misses and temporal_device_policy != "oled_temporal":
             raise ConfigError("inference.temporal_expert_cpu_max_misses requires oled_temporal weights.")
-        if temporal_feature_cache or temporal_device_policy == "oled_temporal":
+        if temporal_feature_cache or temporal_device_policy in {"oled_temporal", "mira_hot_stage"}:
             if temporal_feature_cache and temporal_device_policy not in {"lru", "oled_temporal"}:
                 raise ConfigError(
                     "inference.temporal_expert_feature_cache requires "
@@ -3902,7 +3921,7 @@ class TrainingConfig:
             if (
                 not math.isfinite(memory_cfg.expert_device_cache_gib)
                 or memory_cfg.expert_device_cache_gib < 0
-                or (temporal_device_policy == "oled_temporal" and memory_cfg.expert_device_cache_gib <= 0)
+                or (temporal_device_policy in {"oled_temporal", "mira_hot_stage"} and memory_cfg.expert_device_cache_gib <= 0)
             ):
                 raise ConfigError(
                     "memory.expert_device_cache_gib must be finite and nonnegative; "

@@ -4430,7 +4430,7 @@ gradient agreement.
 
 - **Type:** string
 - **Default:** `"lru"`
-- **Allowed / range:** `lru`, `routing_frequency`, `oled_temporal`
+- **Allowed / range:** `lru`, `routing_frequency`, `oled_temporal`, `mira_hot_stage`
 
 Admission and eviction policy for the global INT8 expert-device cache. `lru`
 preserves recency eviction. `routing_frequency` tracks a bounded recent set of
@@ -4452,6 +4452,53 @@ runs at the same seed and geometry, including a
 VRAM and host RAM. No performance claim is made
 ([`expert_device_cache.py`](mirai/core/models/compressed_weights/execution/expert_device_cache.py),
 [`temporal_expert_cache.py`](mirai/core/moe/runtime/temporal_expert_cache.py)).
+
+`mira_hot_stage` is an experimental two-tier admission policy inspired by Mira.
+It uses a HOT demand partition and a STAGE
+prefetch partition inside the existing expert-cache reservation. Measured H2D
+time, previous-visit demand and physical row size determine savings per byte;
+ties use the physical key. A demand hit promotes a staged pair without copying
+or reserving it twice; pending transfers and leased readers cannot be evicted.
+It requires the pinned INT8 temporal-weight path described above, a matching
+cost profile, and sequential native LingBot inference. Feature reuse, learned
+prefetch, CPU miss execution, LoRA expert adapters, physical weight providers,
+and ragged expert layouts are unsupported. The policy does not provide
+heterogeneous-rank SVD execution; it scores individual physical INT8 rows only.
+Compare identical seeds and geometry with `lru` and `oled_temporal`, recording
+output parity, transferred bytes, hit rate, latency, peak VRAM and host RAM.
+
+### `expert_device_cache_hot_fraction`
+
+- **Type:** float
+- **Default:** `0.5`
+- **Allowed / range:** finite and strictly between `0` and `1`
+
+Fraction of the expert-cache byte capacity reserved for HOT when
+`expert_device_cache_policy="mira_hot_stage"`. The remainder is STAGE. Both
+partitions must hold at least one byte. Other policies require the default.
+
+### `expert_device_cache_cost_profile_path`
+
+- **Type:** string
+- **Default:** `""`
+- **Allowed / range:** empty or a `mirai.expert_tier_cost.v1` JSON file
+
+Required with `mira_hot_stage` and empty for other policies. The profile must
+come from measurements on the target device and exactly cover the current
+physical expert rows. The top-level object contains `schema`, `device_name`,
+`capability` (two integers), and `entries`. Each entry contains `namespace`
+(the bound module name followed by `:` and the projection), zero-based
+`expert`, `tensors` (INT8 and scale, in that order), `resident_seconds`, and
+`transfer_seconds`. Each tensor descriptor contains `shape`, `stride`, `dtype`
+(for example `torch.int8`), and `bytes` for one contiguous expert row. Timings
+are nonnegative finite seconds per access; transfer time measures the pinned
+host-to-device pair. The runtime validates device identity, every row layout,
+and complete coverage before loading any tier entry. Profiles are at most
+16 MiB and 65,536 entries. Cache state is ephemeral and revalidated for each
+generation; a changed layout or device requires a new profile.
+During a generation, normal in-place changes or rebinding of the pinned source
+tensors are rejected. Mutations through `.data` can bypass PyTorch version
+tracking and are unsupported.
 
 ### `expert_transfer_profile_path`
 

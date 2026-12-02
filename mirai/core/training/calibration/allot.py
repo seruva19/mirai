@@ -93,7 +93,7 @@ def calibrate_native_allot(
             or getattr(inference, "expert_feature_cache", "off") != "off"
             or getattr(inference, "temporal_expert_feature_cache", False)
             or getattr(inference, "expert_folding_mode", "off") != "off"
-            or getattr(cfg.memory, "expert_device_cache_policy", "lru") == "oled_temporal"
+            or getattr(cfg.memory, "expert_device_cache_policy", "lru") in {"oled_temporal", "mira_hot_stage"}
             or getattr(inference, "diffusion_cache_threshold", 0.0)
             or getattr(inference, "moe_token_chunk_size", 0)
             or getattr(inference, "rhymeflow_keyframe_density", 1.0) != 1.0

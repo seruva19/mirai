@@ -2100,7 +2100,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             or policy.sharq_activation_decomp or policy.moe_gemm_backend_forward != "grouped_fp8_fp4_ref"
             or self._quant_format != "mxfp4" or self.flexmoe_channel_mask_active
             or getattr(self, "_temporal_expert_run", None) is not None
-            or self._expert_device_cache.admission_policy == "oled_temporal"
+            or self._expert_device_cache.admission_policy in {"oled_temporal", "mira_hot_stage"}
         ):
             raise RuntimeError("INT8 MXFP4 requires the compatible grouped MXFP4 route without expert overrides.")
         if policy.sharq_activation_decomp and (
@@ -2113,7 +2113,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise RuntimeError("sharq_nvfp4_sm120 requires SharQ activation decomposition.")
         if policy.sharq_activation_decomp and (
             getattr(self, "_temporal_expert_run", None) is not None
-            or self._expert_device_cache.admission_policy == "oled_temporal"
+            or self._expert_device_cache.admission_policy in {"oled_temporal", "mira_hot_stage"}
         ):
             raise RuntimeError("SharQ does not support temporal expert caching.")
         if policy.pact_nvfp4_dataflow:
@@ -2130,8 +2130,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             result = temporal.execute(self, tokens, top_scores, top_indices)
             if result is not None:
                 return result
-        elif self._expert_device_cache.admission_policy == "oled_temporal":
-            raise RuntimeError("oled_temporal requires an active native inference generation.")
+        elif self._expert_device_cache.admission_policy in {"oled_temporal", "mira_hot_stage"}:
+            raise RuntimeError("oled_temporal or mira_hot_stage requires an active native inference generation.")
         if policy.moe_expert_autograd == "relay_per_expert":
             if _force_reference:
                 raise RuntimeError("FlashInfer training reference does not support relay autograd.")
@@ -2307,7 +2307,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 or getattr(self, "_temporal_expert_run", None) is not None
                 or getattr(self, "_microbatch_weight_cache", None) is not None
                 or self._expert_device_cache.enabled
-                or self._expert_device_cache.admission_policy == "oled_temporal"
+                or self._expert_device_cache.admission_policy in {"oled_temporal", "mira_hot_stage"}
                 or not self.expert_lora):
             raise RuntimeError("PACT requires resident unaliased NVFP4 experts with LoRA, without masks, caches or observers.")
         if (not self.expert_mlp_spec.uses_gated_product or self.expert_mlp_spec.activation not in {"silu", "swiglu7"}
@@ -2379,7 +2379,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             or self.active_routed_output_observer() is not None
             or self.active_routed_intermediate_observer() is not None
             or getattr(self, "_temporal_expert_run", None) is not None
-            or self._expert_device_cache.admission_policy == "oled_temporal"
+            or self._expert_device_cache.admission_policy in {"oled_temporal", "mira_hot_stage"}
         ):
             raise RuntimeError("Gated reference requires resident unaliased INT8/MXFP4/NVFP4 experts without rotation, masks, caches, or observers.")
         if (policy.moe_expert_autograd != "standard" or policy.moe_routed_gemm != "disabled"

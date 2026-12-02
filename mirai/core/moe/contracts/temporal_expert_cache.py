@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 import os
 
 import pytest
@@ -23,6 +24,190 @@ from mirai.core.moe.runtime.temporal_expert_cache import (
     TemporalWeightPrefetcher,
 )
 from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
+
+
+def test_hot_stage_requires_explicit_profile_and_supported_config():
+    memory = {
+        "expert_device_cache_policy": "mira_hot_stage", "expert_device_cache_gib": 1,
+        "frozen_weight_quantization": "int8", "expert_weight_access": "chunked_dequant",
+        "expert_dequant_chunk_size": 2, "moe_kernel_backend": "torch",
+    }
+    assert TrainingConfig.from_dict({}).memory.expert_device_cache_policy == "lru"
+    with pytest.raises(ConfigError, match="measured cost profile"):
+        TrainingConfig.from_dict({"memory": memory})
+    memory["expert_device_cache_cost_profile_path"] = "cost.json"
+    cfg = TrainingConfig.from_dict({"memory": memory})
+    assert MoEOptimizationPolicy.from_memory_config(cfg.memory).expert_device_cache_cost_profile_path == "cost.json"
+    with pytest.raises(ConfigError, match="feature reuse"):
+        TrainingConfig.from_dict({"memory": memory, "inference": {
+            "temporal_expert_feature_cache": True, "temporal_expert_feature_cache_capacity_gib": 1,
+        }})
+    with pytest.raises(ConfigError, match="empty profile"):
+        TrainingConfig.from_dict({"memory": {"expert_device_cache_cost_profile_path": "cost.json"}})
+
+
+def test_hot_stage_profile_matches_complete_device_and_physical_layout(tmp_path):
+    from mirai.core.moe.runtime.expert_tier_cache import ExpertTierCostProfile, ExpertTierTensorLayout
+
+    pair = (torch.zeros(4, dtype=torch.int8), torch.zeros(1))
+    layout = tuple(ExpertTierTensorLayout.from_tensor(tensor) for tensor in pair)
+    key0, key1 = ("layer:w1", 0, "cuda:0"), ("layer:w1", 1, "cuda:0")
+    rows = [{"namespace": key[0], "expert": key[1], "tensors": [item.mapping() for item in layout],
+             "resident_seconds": 0.1, "transfer_seconds": transfer}
+            for key, transfer in ((key0, 0.2), (key1, 0.1))]
+    payload = {"schema": "mirai.expert_tier_cost.v1", "device_name": "GPU", "capability": [8, 0],
+               "entries": rows}
+    path = tmp_path / "cost.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    expected = {key0: layout, key1: layout}
+    profile = ExpertTierCostProfile.load(path, device="cuda:0", device_name="GPU", capability=(8, 0), layout=expected)
+    savings = profile.savings({key0: 1, key1: 3})
+    assert savings[key1] > savings[key0]
+    with pytest.raises(ValueError, match="device"):
+        ExpertTierCostProfile.load(path, device="cuda:0", device_name="other", capability=(8, 0), layout=expected)
+    rows[0]["tensors"][0]["stride"] = [2]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="physical layout"):
+        ExpertTierCostProfile.load(path, device="cuda:0", device_name="GPU", capability=(8, 0), layout=expected)
+
+
+def test_hot_stage_promotion_preserves_reservation_and_fenced_readers():
+    cache = ExpertDeviceCache(32, admission_policy="mira_hot_stage")
+    hot, staged = cache.key("layer:w", 0, "cpu"), cache.key("layer:w", 1, "cpu")
+    pair = (torch.ones(2), torch.ones(2))
+    cache.configure_mira_layout({hot: 16, staged: 16})
+    cache.set_mira_savings({hot: 2.0, staged: 1.0})
+    assert cache.put(hot, pair)
+    # Model a completed prefetch without CUDA for the admission state contract.
+    cache._entries[staged] = (pair, 16)
+    cache._tier[staged] = "stage"
+    cache._resident_bytes += 16
+    assert cache.get(staged) is pair
+    assert cache.snapshot()["stage_bytes"] == 16
+    lease = cache.acquire(hot)
+    assert lease is not None
+
+    class Fence:
+        ready = False
+
+        def query(self):
+            return self.ready
+
+    fence = Fence()
+    lease.release(fence)
+    cache.set_mira_savings({hot: 1.0, staged: 3.0})
+    assert cache.get(staged) is pair
+    assert cache.snapshot()["resident_bytes"] == 32
+    fence.ready = True
+    assert cache.get(staged) is pair
+    snapshot = cache.snapshot()
+    assert snapshot["resident_bytes"] == snapshot["hot_bytes"] == 16
+    assert snapshot["stage_bytes"] == 0
+    assert not cache.contains(hot)
+
+
+def test_hot_stage_clear_invalidates_pending_tickets_and_layout():
+    cache = ExpertDeviceCache(32, admission_policy="mira_hot_stage")
+    key = cache.key("layer:w", 0, "cpu")
+    cache.configure_mira_layout({key: 16})
+    ticket = cache.load_ticket(key)
+    cache.clear()
+    with pytest.raises(ValueError, match="physical layout"):
+        cache.put(key, (torch.ones(2), torch.ones(2)))
+    cache.configure_mira_layout({key: 16})
+    assert not ticket.publish((torch.ones(2), torch.ones(2)))
+    assert cache.put(key, (torch.ones(2), torch.ones(2)))
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote CUDA environment",
+)
+def test_cuda_hot_stage_native_parity_and_generation_rebinding(tmp_path):
+    from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
+    from mirai.core.moe.runtime.expert_tier_cache import ExpertTierTensorLayout
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("temporal routed execution requires SM80+")
+    torch.manual_seed(29)
+    owner = CompressedGroupedExperts.from_empty(
+        num_experts=2, group_sizes=4, quant_format="int8",
+        expert_weight_access="chunked_dequant", expert_dequant_chunk_size=2,
+    )
+    entries = []
+    for projection, shape in (("w1", (2, 12, 8)), ("w3", (2, 12, 8)), ("w2", (2, 8, 12))):
+        owner.load_dense_weight(projection, torch.randn(shape) * 0.1)
+        for suffix in ("int8", "scale"):
+            name = f"{projection}_{suffix}"
+            setattr(owner, name, getattr(owner, name).pin_memory())
+        for expert in range(2):
+            pair = (getattr(owner, f"{projection}_int8")[expert], getattr(owner, f"{projection}_scale")[expert])
+            entries.append({"namespace": f"layer:{projection}", "expert": expert,
+                            "tensors": [ExpertTierTensorLayout.from_tensor(t).mapping() for t in pair],
+                            "resident_seconds": 0.001, "transfer_seconds": 0.001})
+    path = tmp_path / "cost.json"
+    path.write_text(json.dumps({"schema": "mirai.expert_tier_cost.v1",
+                                "device_name": torch.cuda.get_device_name(device),
+                                "capability": list(torch.cuda.get_device_capability(device)),
+                                "entries": entries}), encoding="utf-8")
+    x = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
+    routes = torch.tensor([[0, 1], [1, 0], [1, 0], [0, 1]], device=device)
+    scores = torch.full((4, 2), 0.5, device=device)
+    with torch.inference_mode():
+        expected = owner.run_direct_routed(x, scores, routes)
+    cache = ExpertDeviceCache(4096, admission_policy="mira_hot_stage")
+    owner.bind_expert_device_cache(cache, namespace="layer")
+    planner = DeviceResidencyPlanner(1 << 20)
+    for _ in range(2):
+        run = TemporalExpertRun(
+            (TemporalExpertLayer("layer", owner),), model="m", device=device,
+            planner=planner, feature_threshold=None, feature_span=0,
+            feature_capacity_bytes=0, prefetch_cache=cache, tier_profile_path=str(path),
+        )
+        owner._temporal_expert_run = run
+        try:
+            with torch.inference_mode():
+                for step in (0, 1):
+                    run.begin_branch(step, "cond")
+                    actual = owner.run_direct_routed(x, scores, routes)
+                    run.end_branch()
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                assert cache.snapshot()["resident_bytes"] <= 4096
+                assert planner.snapshot()["reservations"]["expert_device_cache"] == 4096
+        finally:
+            del owner._temporal_expert_run
+            run.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote CUDA environment",
+)
+def test_cuda_hot_stage_cross_stream_transfer_and_promotion():
+    device = torch.device("cuda", torch.cuda.current_device())
+    cache = ExpertDeviceCache(128, admission_policy="mira_hot_stage")
+    staged, demand = cache.key("layer:w", 0, device), cache.key("layer:w", 1, device)
+    host = (torch.arange(8, dtype=torch.int8).pin_memory(), torch.ones(2).pin_memory())
+    cache.configure_mira_layout({staged: 16, demand: 16})
+    cache.set_mira_savings({staged: 2.0, demand: 1.0})
+    producer = torch.cuda.Stream(device=device)
+    assert cache.prefetch(staged, lambda: host, device=device, stream=producer)
+    before = cache.snapshot()
+    value = cache.get(staged)
+    assert value is not None
+    assert cache.snapshot()["resident_bytes"] == before["resident_bytes"] == 16
+    assert cache.snapshot()["stage_bytes"] == 0
+    with torch.cuda.stream(producer):
+        source = tuple(tensor.to(device, non_blocking=True) for tensor in host)
+        assert cache.put(demand, source)
+    cloned = cache.get(demand)
+    assert cloned is not None
+    torch.cuda.synchronize(device)
+    for pair in (value, cloned):
+        torch.testing.assert_close(pair[0].cpu(), host[0])
+        torch.testing.assert_close(pair[1].cpu(), host[1])
+    cache.clear()
 
 
 def lineage(**changes):

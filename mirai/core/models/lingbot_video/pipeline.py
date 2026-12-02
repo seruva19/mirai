@@ -4533,7 +4533,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         if target.index is None:
             target = torch.device("cuda", torch.cuda.current_device())
         use_features = bool(inference.temporal_expert_feature_cache)
-        use_prefetch = self._moe_optimization_policy.expert_device_cache_policy == "oled_temporal"
+        use_prefetch = self._moe_optimization_policy.expert_device_cache_policy in {"oled_temporal", "mira_hot_stage"}
         use_learned = bool(getattr(inference, "learned_expert_prefetch", False))
         folding_mode = str(getattr(inference, "expert_folding_mode", "off")).strip().lower()
         if folding_mode not in {"off", "video_warmup_pruning"}:
@@ -4637,6 +4637,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             warmup_pruning=use_pruning,
             version_module=self.transformer if use_pruning else None,
             route_history=not use_learned,
+            tier_profile_path=policy.expert_device_cache_cost_profile_path,
         )
         learned_run = None
         try:
@@ -5191,6 +5192,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         self._expert_device_cache = ExpertDeviceCache(
             int(policy.expert_device_cache_gib * (1024**3)),
             admission_policy=policy.expert_device_cache_policy,
+            hot_fraction=policy.expert_device_cache_hot_fraction,
         )
         self._device_residency_planner.replace(
             "expert_device_cache",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import math
 from typing import Any, Iterable
 
 from mirai.core.moe.runtime.gemm import (
@@ -241,6 +242,8 @@ class MoEOptimizationPolicy:
     expert_dequant_chunk_size: int = 0
     expert_device_cache_gib: float = 0.0
     expert_device_cache_policy: str = "lru"
+    expert_device_cache_hot_fraction: float = 0.5
+    expert_device_cache_cost_profile_path: str = ""
     expert_cpu_offload_policy: str = "static_tokens"
     expert_cpu_roofline_profile_path: str = ""
     expert_cpu_fp8_library_path: str = ""
@@ -323,6 +326,8 @@ class MoEOptimizationPolicy:
         chunk = int(self.expert_dequant_chunk_size)
         device_cache_gib = float(self.expert_device_cache_gib)
         device_cache_policy = str(self.expert_device_cache_policy).strip().lower()
+        hot_fraction = float(self.expert_device_cache_hot_fraction)
+        cost_profile_path = str(self.expert_device_cache_cost_profile_path).strip()
         cpu_offload_policy = str(self.expert_cpu_offload_policy).strip().lower()
         cpu_roofline_path = str(self.expert_cpu_roofline_profile_path).strip()
         cpu_fp8_path = str(self.expert_cpu_fp8_library_path).strip()
@@ -361,12 +366,18 @@ class MoEOptimizationPolicy:
             raise ValueError("memory.expert_dequant_chunk_size must be >= 0.")
         if device_cache_gib < 0.0:
             raise ValueError("memory.expert_device_cache_gib must be >= 0.")
-        if device_cache_policy == "oled_temporal" and device_cache_gib <= 0:
-            raise ValueError("oled_temporal requires a positive expert device cache capacity.")
-        if device_cache_policy not in {"lru", "routing_frequency", "oled_temporal"}:
+        if device_cache_policy in {"oled_temporal", "mira_hot_stage"} and device_cache_gib <= 0:
+            raise ValueError("Temporal admission requires a positive expert device cache capacity.")
+        if not math.isfinite(hot_fraction) or not 0 < hot_fraction < 1:
+            raise ValueError("memory.expert_device_cache_hot_fraction must be between 0 and 1.")
+        if bool(cost_profile_path) != (device_cache_policy == "mira_hot_stage"):
+            raise ValueError("mira_hot_stage requires a measured cost profile; other policies require an empty path.")
+        if device_cache_policy != "mira_hot_stage" and hot_fraction != 0.5:
+            raise ValueError("memory.expert_device_cache_hot_fraction requires mira_hot_stage.")
+        if device_cache_policy not in {"lru", "routing_frequency", "oled_temporal", "mira_hot_stage"}:
             raise ValueError(
                 "memory.expert_device_cache_policy must be one of: lru, "
-                "routing_frequency, oled_temporal."
+                "routing_frequency, oled_temporal, mira_hot_stage."
             )
         if residency_budget_gib < 0.0:
             raise ValueError("memory.device_residency_budget_gib must be >= 0.")
@@ -404,6 +415,8 @@ class MoEOptimizationPolicy:
         object.__setattr__(self, "expert_dequant_chunk_size", chunk)
         object.__setattr__(self, "expert_device_cache_gib", device_cache_gib)
         object.__setattr__(self, "expert_device_cache_policy", device_cache_policy)
+        object.__setattr__(self, "expert_device_cache_hot_fraction", hot_fraction)
+        object.__setattr__(self, "expert_device_cache_cost_profile_path", cost_profile_path)
         object.__setattr__(self, "expert_cpu_offload_policy", cpu_offload_policy)
         object.__setattr__(self, "expert_cpu_roofline_profile_path", cpu_roofline_path)
         object.__setattr__(self, "expert_cpu_fp8_library_path", cpu_fp8_path)
@@ -470,6 +483,8 @@ class MoEOptimizationPolicy:
             expert_device_cache_policy=getattr(
                 memory, "expert_device_cache_policy", "lru"
             ),
+            expert_device_cache_hot_fraction=float(getattr(memory, "expert_device_cache_hot_fraction", 0.5)),
+            expert_device_cache_cost_profile_path=getattr(memory, "expert_device_cache_cost_profile_path", ""),
             expert_cpu_offload_policy=getattr(memory, "expert_cpu_offload_policy", "static_tokens"),
             expert_cpu_roofline_profile_path=getattr(memory, "expert_cpu_roofline_profile_path", ""),
             expert_cpu_fp8_library_path=getattr(memory, "expert_cpu_fp8_library_path", ""),

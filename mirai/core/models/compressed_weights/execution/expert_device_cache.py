@@ -35,16 +35,23 @@ class ExpertDeviceCache:
         *,
         admission_policy: str = "lru",
         frequency_capacity: int = 4096,
+        hot_fraction: float = 0.5,
     ) -> None:
         capacity = int(capacity_bytes)
         if capacity < 0:
             raise ValueError("Expert device cache capacity must be >= 0 bytes.")
         policy = str(admission_policy).strip().lower()
-        if policy not in {"lru", "routing_frequency", "oled_temporal"}:
+        if policy not in {"lru", "routing_frequency", "oled_temporal", "mira_hot_stage"}:
             raise ValueError(
                 "Expert device cache admission policy must be lru or "
-                "routing_frequency or oled_temporal."
+                "routing_frequency, oled_temporal or mira_hot_stage."
             )
+        fraction = float(hot_fraction)
+        if not math.isfinite(fraction) or not 0 < fraction < 1:
+            raise ValueError("Expert cache hot fraction must be finite and between 0 and 1.")
+        hot_bytes = int(capacity * fraction)
+        if policy == "mira_hot_stage" and not 0 < hot_bytes < capacity:
+            raise ValueError("HOT and STAGE must each have a positive byte capacity.")
         frequency_capacity = int(frequency_capacity)
         if frequency_capacity <= 0:
             raise ValueError("Expert device cache frequency capacity must be > 0.")
@@ -56,6 +63,10 @@ class ExpertDeviceCache:
         ] = OrderedDict()
         self._frequencies: OrderedDict[ExpertDeviceCacheKey, int] = OrderedDict()
         self._temporal_demand: dict[ExpertDeviceCacheKey, int] = {}
+        self._hot_capacity = hot_bytes
+        self._tier: dict[ExpertDeviceCacheKey, str] = {}
+        self._mira_sizes: dict[ExpertDeviceCacheKey, int] = {}
+        self._mira_scores: dict[ExpertDeviceCacheKey, float] = {}
         self._pending: dict[ExpertDeviceCacheKey, tuple[Any, ExpertDeviceCacheValue]] = {}
         self._async_entries: set[ExpertDeviceCacheKey] = set()
         # A generation is a cache lineage, not a count of individual mutations.
@@ -104,6 +115,10 @@ class ExpertDeviceCache:
         if not self.enabled:
             return None
         self._observe(key)
+        if self._admission_policy == "mira_hot_stage" and self._tier.get(key) == "stage":
+            size = self._entries[key][1]
+            if self._mira_room(key, size, "hot"):
+                self._tier[key] = "hot"
         entry = self._entries.pop(key, None)
         if entry is None:
             self._misses += 1
@@ -210,6 +225,63 @@ class ExpertDeviceCache:
             raise ValueError("Temporal demand must be non-negative and metadata-bounded.")
         self._temporal_demand = {key: int(value) for key, value in scores.items()}
 
+    @_synchronized
+    def configure_mira_layout(self, sizes: dict[ExpertDeviceCacheKey, int]) -> None:
+        """Install the complete validated physical layout for this generation."""
+        if self._admission_policy != "mira_hot_stage" or self._entries:
+            raise RuntimeError("HOT/STAGE layout requires an empty matching cache.")
+        if not sizes or any(type(size) is not int or size <= 0 for size in sizes.values()):
+            raise ValueError("HOT/STAGE physical sizes must be positive.")
+        self._mira_sizes = dict(sizes)
+
+    @_synchronized
+    def set_mira_savings(self, scores: dict[ExpertDeviceCacheKey, float]) -> None:
+        if self._admission_policy != "mira_hot_stage" or not self._mira_sizes:
+            raise RuntimeError("HOT/STAGE savings require a validated layout.")
+        if any(key not in self._mira_sizes or not math.isfinite(score) or score < 0
+               for key, score in scores.items()):
+            raise ValueError("HOT/STAGE savings must be finite and match the physical layout.")
+        self._mira_scores = dict(scores)
+
+    def _mira_room(self, key: ExpertDeviceCacheKey, size: int, tier: str) -> bool:
+        """Choose all victims before mutating; a failed promotion keeps STAGE intact."""
+        if self._mira_sizes.get(key) != size:
+            raise ValueError("HOT/STAGE entry does not match the measured physical layout.")
+        self._reap_pending()
+        self._reap_readers()
+        limit = self._hot_capacity if tier == "hot" else self._capacity_bytes - self._hot_capacity
+        occupied = sum(entry[1] for resident, entry in self._entries.items()
+                       if self._tier.get(resident) == tier and resident != key)
+        needed = occupied + size - limit
+        if needed <= 0:
+            return True
+        candidate = (-self._mira_scores.get(key, 0.0), key)
+        victims = sorted(
+            (resident for resident in self._entries if resident != key
+             and self._tier.get(resident) == tier and resident not in self._pending
+             and resident not in self._readers),
+            key=lambda resident: (-self._mira_scores.get(resident, 0.0), resident),
+            reverse=True,
+        )
+        selected = []
+        for victim in victims:
+            if candidate >= (-self._mira_scores.get(victim, 0.0), victim):
+                break
+            selected.append(victim)
+            needed -= self._entries[victim][1]
+            if needed <= 0:
+                break
+        if needed > 0:
+            self._admission_rejections += 1
+            return False
+        for victim in selected:
+            _value, old_size = self._entries.pop(victim)
+            self._resident_bytes -= old_size
+            self._tier.pop(victim)
+            self._async_entries.discard(victim)
+            self._evictions += 1
+        return True
+
     def _reap_pending(self) -> None:
         for key, (event, _source) in tuple(self._pending.items()):
             if event.query():
@@ -257,7 +329,7 @@ class ExpertDeviceCache:
         stream: Any,
     ) -> bool:
         """Queue one pinned-host pair on a CUDA stream, deduplicating in-flight work."""
-        if self._admission_policy != "oled_temporal":
+        if self._admission_policy not in {"oled_temporal", "mira_hot_stage"}:
             raise RuntimeError("Temporal prefetch requires oled_temporal admission.")
         if not self.enabled or self.contains(key):
             return False
@@ -273,13 +345,18 @@ class ExpertDeviceCache:
         if size > self._capacity_bytes:
             self._oversize_rejections += 1
             return False
-        if not self._temporal_room(key, size):
+        if self._admission_policy == "mira_hot_stage":
+            if not self._mira_room(key, size, "stage"):
+                return False
+        elif not self._temporal_room(key, size):
             return False
         with torch.cuda.stream(stream):
             value = tuple(tensor.detach().to(device=target, non_blocking=True) for tensor in host)
             event = torch.cuda.Event()
             event.record(stream)
         self._entries[key] = (value, size)
+        if self._admission_policy == "mira_hot_stage":
+            self._tier[key] = "stage"
         self._pending[key] = (event, host)
         self._async_entries.add(key)
         self._resident_bytes += size
@@ -305,6 +382,37 @@ class ExpertDeviceCache:
         if size > self._capacity_bytes:
             self._oversize_rejections += 1
             return False
+        if self._admission_policy == "mira_hot_stage":
+            self._reap_pending()
+            if self._mira_sizes.get(key) != size:
+                raise ValueError("HOT/STAGE entry does not match the measured physical layout.")
+            if key in self._pending:
+                return False
+            if key in self._entries:
+                if self._tier[key] == "stage" and self._mira_room(key, size, "hot"):
+                    self._tier[key] = "hot"
+                return True
+            if not self._mira_room(key, size, "hot"):
+                return False
+            # Demand rows may be views into a larger batched transfer allocation.
+            if any(getattr(tensor.device, "type", None) == "cuda" for tensor in immutable_value):
+                if any(str(tensor.device) != key[2] for tensor in immutable_value):
+                    raise ValueError("HOT/STAGE tensors must share their physical key device.")
+            immutable_value = tuple(tensor.clone() for tensor in immutable_value)
+            event = None
+            if any(getattr(tensor.device, "type", None) == "cuda" for tensor in immutable_value):
+                import torch
+
+                event = torch.cuda.Event()
+                event.record(torch.cuda.current_stream(device=immutable_value[0].device))
+            self._entries[key] = (immutable_value, size)
+            self._tier[key] = "hot"
+            if event is not None:
+                self._pending[key] = (event, value)
+                self._async_entries.add(key)
+            self._resident_bytes += size
+            self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
+            return True
         if self._admission_policy == "oled_temporal":
             self._reap_pending()
             if key in self._pending or not self._temporal_room(key, size):
@@ -381,6 +489,9 @@ class ExpertDeviceCache:
             self._pending.clear()
             self._async_entries.clear()
             self._temporal_demand.clear()
+            self._tier.clear()
+            self._mira_sizes.clear()
+            self._mira_scores.clear()
             self._resident_bytes = 0
 
     def record_transfer_request(
@@ -446,6 +557,12 @@ class ExpertDeviceCache:
         }
         if self._admission_policy == "oled_temporal":
             result["temporal_pending_transfers"] = len(self._pending)
+        if self._admission_policy == "mira_hot_stage":
+            result["temporal_pending_transfers"] = len(self._pending)
+            result["hot_capacity_bytes"] = self._hot_capacity
+            result["stage_capacity_bytes"] = self._capacity_bytes - self._hot_capacity
+            result["hot_bytes"] = sum(entry[1] for key, entry in self._entries.items() if self._tier[key] == "hot")
+            result["stage_bytes"] = sum(entry[1] for key, entry in self._entries.items() if self._tier[key] == "stage")
         return result
 
 

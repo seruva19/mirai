@@ -4556,6 +4556,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "measured_hot_stage_expert_cache",
+      "kind": "residency",
+      "owner": "mirai/core/moe/runtime/expert_tier_cache.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ExpertTierCostProfile"
+      ],
+      "config_keys": [
+        "memory.expert_device_cache_policy",
+        "memory.expert_device_cache_hot_fraction",
+        "memory.expert_device_cache_cost_profile_path"
+      ],
+      "disabled_config": {
+        "memory.expert_device_cache_policy": "lru"
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/temporal_expert_cache.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/execution/expert_device_cache.py",
+      "readme_claim": "Measured HOT/STAGE expert cache",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.38090; https://arxiv.org/abs/2611.31869",
+      "promotion_evidence": ""
+    },
+    {
       "name": "mechanism_driven_preemptive_monitoring",
       "kind": "monitoring",
       "owner": "mirai/core/moe/monitoring/preemptive.py",
