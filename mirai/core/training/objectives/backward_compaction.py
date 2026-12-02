@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import math
-from typing import Iterator
+from typing import Iterator, Mapping
 
 import torch
 import torch.nn.functional as F
@@ -141,6 +141,138 @@ def compacted_linear(activation: torch.Tensor, weight: torch.Tensor) -> torch.Te
     return _ParameterGradient.apply(output, activation, weight, fraction)
 
 
+@dataclass(frozen=True)
+class NativeExpertBank:
+    """The three physical projection parameters and optimizer-selected rows."""
+
+    weights: tuple[torch.nn.Parameter, torch.nn.Parameter, torch.nn.Parameter]
+    selected_ids: tuple[int, ...]
+
+
+def _validate_native_weight(weight: torch.Tensor) -> None:
+    if (not isinstance(weight, torch.nn.Parameter) or not weight.is_leaf
+            or not weight.requires_grad or weight.ndim != 3
+            or weight.layout != torch.strided or not weight.is_contiguous()
+            or weight.numel() == 0 or weight.device.type == "meta"):
+        raise ValueError("LRMoE requires resident contiguous trainable expert parameters")
+    if getattr(weight, "_backward_hooks", None) or getattr(weight, "_post_accumulate_grad_hooks", None):
+        raise ValueError("LRMoE does not support expert parameter gradient hooks")
+
+
+def _storage_key(weight: torch.Tensor) -> tuple[torch.device, int]:
+    return weight.device, weight.untyped_storage().data_ptr()
+
+
+class NativeExpertCompaction:
+    """Bounded native loop reference; only selected expert dW is compacted."""
+
+    requires_native_loop = True
+    requires_stable_route_sort = True
+    max_routed_rows = 1_048_576
+    max_rows_per_expert = 131_072
+
+    def __init__(self, bank: NativeExpertBank) -> None:
+        self.bank = bank
+        self._locations = tuple((w.device, w.dtype, _storage_key(w)) for w in bank.weights)
+
+    def _validate_owner(self, owner) -> None:
+        weights = tuple(getattr(owner, name, None) for name in ("w1", "w2", "w3"))
+        if any(actual is not expected for actual, expected in zip(weights, self.bank.weights)):
+            raise RuntimeError("LRMoE expert parameter ownership changed")
+        for weight, location in zip(weights, self._locations):
+            _validate_native_weight(weight)
+            if (weight.device, weight.dtype, _storage_key(weight)) != location:
+                raise RuntimeError("LRMoE expert parameter residency or dtype changed")
+
+    def run_for_loop(self, owner, tokens, counts, *, route_token_indices=None):
+        del route_token_indices
+        self._validate_owner(owner)
+        if (tokens.ndim != 2 or counts.ndim != 1 or counts.device != tokens.device
+                or tokens.device != self.bank.weights[0].device
+                or counts.numel() != int(owner.num_experts)
+                or counts.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("LRMoE native loop requires valid routed expert counts")
+        count_list = counts.detach().cpu().tolist()
+        if (any(count < 0 or count > self.max_rows_per_expert for count in count_list)
+                or sum(count_list) != tokens.shape[0]
+                or tokens.shape[0] > self.max_routed_rows):
+            raise ValueError("LRMoE native routed row limit or counts exceeded")
+        policy = current_backward_compaction()
+        training = owner.training and torch.is_grad_enabled()
+        if training:
+            if policy is None or policy.mode != "lrmoe":
+                raise RuntimeError("LRMoE native experts require the training-step context")
+            policy.projections += 1
+        fraction = policy.effective_fraction if training else 1.0
+        selected = frozenset(self.bank.selected_ids)
+
+        def linear(x, weight, expert):
+            row = weight[expert]
+            if expert not in selected or fraction == 1:
+                return x @ row.transpose(-2, -1)
+            output = x @ row.detach().transpose(-2, -1)
+            return _ParameterGradient.apply(output, x, row, fraction)
+
+        outputs = []
+        for expert, rows in enumerate(torch.split(tokens, count_list, dim=0)):
+            if rows.numel() == 0:
+                continue
+            hidden = F.silu(linear(rows, owner.w1, expert))
+            hidden = hidden * linear(rows, owner.w3, expert)
+            outputs.append(linear(hidden, owner.w2, expert))
+        return torch.cat(outputs, dim=0) if outputs else tokens.new_zeros(tokens.shape)
+
+
+def bind_native_expert_compaction(
+    optimizer, banks: Mapping[str, NativeExpertBank],
+) -> dict[str, NativeExpertCompaction]:
+    """Bind every optimizer expert region to one native bank without aliases."""
+    from mirai.core.training.optim.gradient_buffer import optimizer_gradient_buffer
+    from mirai.core.training.optim.selected_expert_plan import SelectedExpertRegionOwner
+
+    if not isinstance(optimizer, SelectedExpertRegionOwner):
+        raise ValueError("LRMoE native experts require a selected-expert optimizer")
+    if optimizer_gradient_buffer(optimizer) is not None:
+        raise ValueError("LRMoE native experts do not support prepared gradient buffers")
+    regions = optimizer.selected_expert_regions()
+    region_map = {id(region.parameter): region for region in regions}
+    if not banks or not regions or len(region_map) != len(regions):
+        raise ValueError("LRMoE native expert optimizer regions must be unique and nonempty")
+    parameters = [p for group in optimizer.param_groups for p in group["params"]]
+    if len({id(parameter) for parameter in parameters}) != len(parameters):
+        raise ValueError("LRMoE optimizer parameters must be unique")
+    by_storage = {}
+    for parameter in parameters:
+        if parameter.numel() and parameter.device.type != "meta":
+            key = _storage_key(parameter)
+            by_storage.setdefault(key, []).append(parameter)
+    seen = set()
+    executors = {}
+    for name, bank in banks.items():
+        ids = bank.selected_ids
+        if (not name or not ids or tuple(sorted(set(ids))) != ids
+                or len(bank.weights) != 3):
+            raise ValueError("LRMoE native bank has an invalid expert selection")
+        for weight in bank.weights:
+            _validate_native_weight(weight)
+            region = region_map.get(id(weight))
+            if (region is None or region.parameter is not weight
+                    or tuple(region.expert_ids) != ids or ids[0] < 0
+                    or ids[-1] >= weight.shape[0] or id(weight) in seen
+                    or len(by_storage.get(_storage_key(weight), ())) != 1):
+                raise ValueError("LRMoE native bank disagrees with optimizer ownership or aliases")
+            seen.add(id(weight))
+        if len({(weight.device, weight.dtype) for weight in bank.weights}) != 1:
+            raise ValueError("LRMoE native bank parameters must share device and dtype")
+        w1, w2, w3 = bank.weights
+        if w1.shape != w3.shape or tuple(w2.shape) != (w1.shape[0], w1.shape[2], w1.shape[1]):
+            raise ValueError("LRMoE native expert projection dimensions do not match")
+        executors[name] = NativeExpertCompaction(bank)
+    if seen != set(region_map):
+        raise ValueError("LRMoE native banks must cover every optimizer expert region")
+    return executors
+
+
 class _TokenGradient(torch.autograd.Function):
     @staticmethod
     def forward(ctx, prediction, mask):
@@ -171,5 +303,6 @@ def select_velocity_tokens(prediction: torch.Tensor, fraction: float) -> torch.T
     return _TokenGradient.apply(prediction, mask)
 
 
-__all__ = ["BackwardCompaction", "active_backward_compaction", "compacted_linear",
+__all__ = ["BackwardCompaction", "NativeExpertBank", "NativeExpertCompaction",
+           "active_backward_compaction", "bind_native_expert_compaction", "compacted_linear",
            "current_backward_compaction", "grouped_weight_gradient", "select_velocity_tokens"]

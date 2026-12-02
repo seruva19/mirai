@@ -3916,6 +3916,36 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         }
         self.set_selected_expert_plan({name: ids for name in modules})
 
+    def configure_selected_expert_backward_compaction(self, optimizer: Any) -> None:
+        from mirai.core.training.objectives.backward_compaction import (
+            NativeExpertBank, bind_native_expert_compaction,
+        )
+
+        if not self._direct_expert_tuning or not self._selected_expert_plan:
+            raise ValueError("LRMoE requires a complete selected-expert plan.")
+        blocks = [module for module in self.transformer.modules()
+                  if isinstance(module, LingBotVideoSparseMoeBlock)]
+        modules = dict(self.transformer.named_modules())
+        if (not blocks or self._runtime_options.moe_expert_backend != "loop"
+                or any(block._mirai_moe_kernel_backend is not None for block in blocks)
+                or {id(block.experts) for block in blocks} != {
+                    id(modules.get(name)) for name in self._selected_expert_plan}):
+            raise ValueError("LRMoE requires native loop dispatch for every selected expert bank.")
+        banks = {}
+        for name, ids in sorted(self._selected_expert_plan.items()):
+            experts = modules.get(name)
+            if (not _is_lingbot_grouped_experts(experts)
+                    or not callable(getattr(experts, "set_linear_extension", None))
+                    or experts.linear_extension() is not None):
+                raise ValueError(f"LRMoE requires an unmodified native expert bank at {name!r}.")
+            banks[name] = NativeExpertBank(
+                tuple(getattr(experts, key, None) for key in ("w1", "w2", "w3")), ids,
+            )
+        executors = bind_native_expert_compaction(optimizer, banks)
+        for name, executor in executors.items():
+            modules[name].set_linear_extension(executor)
+        self._native_compaction_executors = tuple(executors.values())
+
     def configure_hybrid_fp4_selected_experts(self, format: str) -> None:
         from mirai.core.training.objectives.fp4_training_recipe import HybridFP4ExpertExecutor
 
@@ -3989,6 +4019,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             normalized[str(name)] = ids
         if getattr(self, "_hybrid_fp4_executors", ()) and normalized != self._selected_expert_plan:
             raise ValueError("Cannot change the selected-expert plan after hybrid FP4 is configured.")
+        if getattr(self, "_native_compaction_executors", ()) and normalized != self._selected_expert_plan:
+            raise ValueError("Cannot change the selected-expert plan after LRMoE is configured.")
         self._selected_expert_plan = normalized
 
     def get_selected_expert_parameter_plan(self) -> dict[str, tuple[int, ...]]:

@@ -325,8 +325,8 @@ configuration and compatibility rules are documented in
   selection is preserved. Held-out video quality and transfer traffic need
   evaluation.
 
-- **Experimental sparse backward** — Opt-in expert LoRA parameter-gradient
-  compaction and velocity-loss position selection preserve the full forward;
+- **Experimental sparse backward** — Opt-in expert LoRA and native selected-expert
+  parameter-gradient compaction and velocity-loss position selection preserve the full forward;
   the reference path and its limitations are described in the configuration
   reference. [(LRMoE)](https://arxiv.org/abs/2610.37720)
   [(Token Hypothesis)](https://arxiv.org/abs/2611.40111)

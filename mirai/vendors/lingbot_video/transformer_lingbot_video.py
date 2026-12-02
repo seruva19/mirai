@@ -2009,6 +2009,9 @@ class LingBotVideoSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         extension_getter = getattr(self.experts, "linear_extension", None)
         extension = extension_getter() if callable(extension_getter) else None
+        if (extension is not None and bool(getattr(extension, "requires_stable_route_sort", False))
+                and _moe_reorder_backend(self) not in {"sort", "argsort", "default"}):
+            raise RuntimeError("Native expert linear execution requires stable route sorting.")
         if extension is not None and bool(getattr(extension, "requires_native_loop", False)):
             intermediate = self._mirai_expert_intermediate_observer
             chunk = self._mirai_token_chunk_policy
@@ -2024,7 +2027,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                     or self.chain_of_experts is not None
                     or self.router._expert_choice_extension is not None
                     or self.router._lightweight_expert_extension is not None):
-                raise RuntimeError("Hybrid FP4 requires native loop dispatch without competing expert execution or observers.")
+                raise RuntimeError("Native expert linear execution requires loop dispatch without competing expert execution or observers.")
         folding = getattr(self, "_mirai_scalar_folding", None)
         if folding is not None:
             run, name = folding

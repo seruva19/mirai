@@ -208,6 +208,9 @@ class BasePipeline(ABC):
     def configure_hybrid_fp4_selected_experts(self, format: str) -> None:
         raise ValueError(f"{type(self).__name__} does not support hybrid FP4 selected experts.")
 
+    def configure_selected_expert_backward_compaction(self, optimizer: Any) -> None:
+        raise ValueError(f"{type(self).__name__} does not support selected-expert backward compaction.")
+
     def get_selected_expert_parameter_roles(self) -> dict[str, Any]:
         """Return provider-owned roles for every trainable selected-expert parameter."""
         raise ValueError(f"{type(self).__name__} does not support mixed selected-expert roles.")

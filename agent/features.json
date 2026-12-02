@@ -3998,6 +3998,7 @@
       ],
       "symbols": [
         "BackwardCompaction",
+        "NativeExpertCompaction",
         "grouped_weight_gradient"
       ],
       "config_keys": [

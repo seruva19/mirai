@@ -163,7 +163,7 @@ def accumulate_training_gradients(
                 previous_projections = compaction.projections
             loss_result = _compute_loss_result(trainer, batch)
             if compaction is not None and compaction.projections == previous_projections:
-                raise RuntimeError("lrmoe requires a supported routed expert LoRA projection")
+                raise RuntimeError("lrmoe requires a supported routed expert projection")
             touch_guard = enforce_expert_touch_guard(
                 loss_result.diagnostics,
                 mode=expert_touch_guard_mode,

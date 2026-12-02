@@ -14,6 +14,41 @@ class ConfigError(ValueError):
     """Raised for invalid config payloads."""
 
 
+def validate_lrmoe_settings(*, model, memory, training, adapter, optimizer) -> None:
+    """Validate the common and selected-expert LRMoE execution contracts."""
+    if str(training.backward_compaction_mode).strip().lower() != "lrmoe":
+        return
+    kind = str(adapter.type).strip().lower()
+    if (kind not in {"lora", "selected_expert"}
+            or str(model.params.moe_expert_backend).strip().lower() != "loop"
+            or str(memory.moe_expert_autograd).strip().lower() != "standard"
+            or str(memory.moe_routed_gemm).strip().lower() != "disabled"
+            or optimizer.in_backward_expert_step or training.compile
+            or str(training.gradient_checkpointing).strip().lower() != "off"
+            or training.moe_token_chunk_size != 0
+            or (kind == "lora" and str(adapter.expert_tensor_lora_backend).strip().lower() != "activation")):
+        raise ConfigError("lrmoe requires loop experts, activation-space LoRA or selected experts, standard autograd, no checkpointing or token chunking, disabled routed GEMM and compile, and deferred optimizer steps.")
+    if kind != "selected_expert":
+        return
+    params = model.params
+    if (str(optimizer.type).strip().lower() == "selected_expert_mesh"
+            or str(params.moe_routing_mode).strip().lower() != "token_choice"
+            or str(params.moe_reorder_backend).strip().lower() not in {"sort", "argsort", "default"}
+            or str(memory.moe_kernel_backend).strip().lower() not in {"auto", "torch"}
+            or str(memory.frozen_weight_quantization).strip().lower() != "none"
+            or bool(memory.quantize_experts_on_load)
+            or str(memory.expert_structured_sparsity).strip().lower() not in {"", "disabled", "none", "off"}
+            or str(params.expert_weight_compression).strip().lower() != "off"
+            or str(memory.weight_residency_strategy).strip().lower() != "disabled"
+            or bool(memory.trainable_parameter_offload) or bool(memory.microbatch_weight_cache)
+            or bool(memory.moe_dispatch_counting_sort) or bool(memory.moe_fused_gated_mlp)
+            or training.blocks_to_swap != 0 or training.optimizer_cpu_offload
+            or training.gradient_cpu_offload or training.activation_cpu_offload
+            or training.activation_compression
+            or str(training.fp4_training_recipe).strip().lower() != "off"):
+        raise ConfigError("lrmoe selected experts require resident dense token-choice loop execution with stable sort, no offload, FP4, fused execution, or hidden MESH gradient buffer.")
+
+
 def _unknown_key_error(path: str, key: str, allowed: set[str]) -> ConfigError:
     suggestion = get_close_matches(key, sorted(allowed), n=1)
     hint = f" Did you mean '{suggestion[0]}'?" if suggestion else ""
@@ -4041,18 +4076,8 @@ class TrainingConfig:
             or training.latent_wavelet_loss_weight != 0
         ):
             raise ConfigError("token_hypothesis requires flow_matching MSE without contrastive or latent-wavelet loss.")
-        if compaction_mode == "lrmoe" and (
-            adapter.type.strip().lower() != "lora"
-            or adapter.expert_tensor_lora_backend.strip().lower() != "activation"
-            or model.params.moe_expert_backend.strip().lower() != "loop"
-            or memory_cfg.moe_expert_autograd != "standard"
-            or memory_cfg.moe_routed_gemm.strip().lower() != "disabled"
-            or optimizer.in_backward_expert_step
-            or training.compile
-            or str(training.gradient_checkpointing).strip().lower() != "off"
-            or training.moe_token_chunk_size != 0
-        ):
-            raise ConfigError("lrmoe requires loop experts, activation-space LoRA, standard autograd, no checkpointing or token chunking, disabled routed GEMM and compile, and deferred optimizer steps.")
+        validate_lrmoe_settings(model=model, memory=memory_cfg, training=training,
+                                adapter=adapter, optimizer=optimizer)
         bitplane_provider = str(model.params.expert_weight_compression).strip().lower() == "paged_bitplane"
         if memory_cfg.packed_bitplane_streaming != bitplane_provider:
             raise ConfigError("Paged bitplane requires both memory.packed_bitplane_streaming=true and model.params.expert_weight_compression='paged_bitplane'.")

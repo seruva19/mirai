@@ -10,7 +10,9 @@ import torch.nn.functional as F
 from mirai.core.moe.runtime.routed_gemm import RoutedGroupLayout
 from mirai.core.training.objectives.backward_compaction import (
     BackwardCompaction,
+    NativeExpertBank,
     active_backward_compaction,
+    bind_native_expert_compaction,
     compacted_linear,
     grouped_weight_gradient,
     select_velocity_tokens,
@@ -214,7 +216,7 @@ def test_training_accumulation_reaches_real_adapter_and_rejects_missing_route():
     assert adapter.lora_b.grad is not None and torch.count_nonzero(adapter.lora_b.grad) == 0
     assert all(value.grad is not None for value in inputs)
     with active_backward_compaction(BackwardCompaction("lrmoe", .5)):
-        with pytest.raises(RuntimeError, match="supported routed expert LoRA"):
+        with pytest.raises(RuntimeError, match="supported routed expert projection"):
             accumulate_training_gradients(
                 trainer=Trainer(False), grad_accum=1,
                 build_batch=lambda _: {"input": inputs[0]}, params=[],
@@ -257,3 +259,244 @@ def test_config_guards_warmup_and_unsupported_combinations():
             "adapter": {"type": "lora", "expert_tensor_lora_backend": "activation"},
             "training": {"backward_compaction_mode": "lrmoe", "gradient_checkpointing": "standard"},
         })
+
+
+def _native_block(*, enabled, dtype=torch.float32, device="cpu"):
+    from mirai.core.training.optim.selected_expert_adamw import SelectedExpertAdamW
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import (
+        LingBotVideoRuntimeOptions, LingBotVideoSparseMoeBlock, set_lingbot_video_runtime_options,
+    )
+
+    block = LingBotVideoSparseMoeBlock(
+        hidden_size=4, intermediate_size=8, num_experts=3, top_k=2,
+        moe_intermediate_size=6, score_func="softmax", norm_topk_prob=True,
+        n_group=None, topk_group=None, routed_scaling_factor=1., n_shared_experts=0,
+    ).to(device=device, dtype=dtype).train()
+    set_lingbot_video_runtime_options(block, LingBotVideoRuntimeOptions(moe_expert_backend="loop"))
+    with torch.no_grad():
+        for index, key in enumerate(("w1", "w2", "w3")):
+            weight = getattr(block.experts, key)
+            weight.copy_(torch.linspace(.05 + index * .02, .8, weight.numel()).reshape_as(weight))
+    weights = tuple(getattr(block.experts, key) for key in ("w1", "w2", "w3"))
+    optimizer = SelectedExpertAdamW(weights, expert_ids=(1,), lr=.01, weight_decay=.1)
+    if enabled:
+        bank = NativeExpertBank(weights, (1,))
+        executor = bind_native_expert_compaction(optimizer, {"experts": bank})["experts"]
+        block.experts.set_linear_extension(executor)
+    return block, optimizer
+
+
+def _routed_pass(block, fraction, *, dtype=torch.float32, warmup=0, step=0):
+    device = block.experts.w1.device
+    values = torch.tensor([[1., 0., -.5, .2], [0., 1., .3, -.4],
+                           [.4, -.1, 1., .5]], dtype=dtype, device=device).requires_grad_()
+    scores = torch.tensor([[.4, .6], [.3, .7], [.8, .2]], dtype=dtype, device=device).requires_grad_()
+    indices = torch.tensor([[1, 1], [1, 0], [2, 1]], device=device)
+    context = (active_backward_compaction(BackwardCompaction("lrmoe", fraction, warmup, step))
+               if block.experts.linear_extension() is not None else active_backward_compaction(
+                   BackwardCompaction("off", 1.)))
+    with context:
+        output = block._run_selected_experts(values, scores, indices, drop_slots=False)
+        loss = output.float().square().sum()
+        loss.backward()
+    grads = tuple(getattr(block.experts, key).grad.detach().clone() for key in ("w1", "w2", "w3"))
+    return output.detach(), loss.detach(), values.grad, scores.grad, grads
+
+
+@pytest.mark.parametrize("fraction,warmup,step", [(1., 0, 0), (0., 3, 2), (0., 0, 0), (.5, 0, 0)])
+def test_native_selected_rows_preserve_forward_input_router_and_dense_other_rows(fraction, warmup, step):
+    dense, _ = _native_block(enabled=False)
+    compact, optimizer = _native_block(enabled=True)
+    baseline = _routed_pass(dense, 1.)
+    actual = _routed_pass(compact, fraction, warmup=warmup, step=step)
+    for left, right in zip(baseline[:4], actual[:4]):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    for full, candidate in zip(baseline[4], actual[4]):
+        torch.testing.assert_close(full[[0, 2]], candidate[[0, 2]], rtol=0, atol=0)
+        if fraction == 1 or step < warmup:
+            torch.testing.assert_close(full[1], candidate[1], rtol=0, atol=0)
+        elif fraction == 0:
+            assert torch.count_nonzero(candidate[1]) == 0
+    before = [weight.detach().clone() for weight in compact.experts.parameters()]
+    optimizer.step()
+    for old, weight in zip(before, compact.experts.parameters()):
+        torch.testing.assert_close(old[[0, 2]], weight[[0, 2]], rtol=0, atol=0)
+
+
+def test_native_duplicate_routes_break_equal_scores_by_assignment_order():
+    block, _ = _native_block(enabled=True)
+    with torch.no_grad():
+        for weight in block.experts.parameters():
+            weight.fill_(1.)
+    values = torch.tensor([[1., 0., 0., 0.], [0., 1., 0., 0.]], requires_grad=True)
+    indices = torch.tensor([[1, 1], [1, 1]])
+    scores = torch.full((2, 2), .5, requires_grad=True)
+    with active_backward_compaction(BackwardCompaction("lrmoe", .25)):
+        block._run_selected_experts(values, scores, indices, drop_slots=False).sum().backward()
+    for key in ("w1", "w3"):
+        grad = getattr(block.experts, key).grad[1]
+        assert torch.count_nonzero(grad[:, 0]) > 0
+        assert torch.count_nonzero(grad[:, 1:]) == 0
+
+
+def test_native_selected_projection_gradients_match_independent_outer_products():
+    block, _ = _native_block(enabled=True)
+    executor = block.experts.linear_extension()
+    values = torch.tensor([[1., 0., .3, -.2], [0., .7, .5, .2],
+                           [.4, .1, -.3, 1.], [.2, -.8, .6, .1]])
+    source = values.clone().requires_grad_()
+    reference = values.clone().requires_grad_()
+    w1, w2, w3 = [weight.detach().clone().requires_grad_() for weight in executor.bank.weights]
+    gate = reference @ w1[1].t()
+    up = reference @ w3[1].t()
+    hidden = F.silu(gate) * up
+    output = hidden @ w2[1].t()
+    upstream = torch.tensor([[1., .2, -.1, .5], [.1, -.4, .8, .3],
+                             [.9, .3, .1, -.2], [-.3, .5, .4, .7]])
+    loss = (output * upstream).sum()
+    gate_grad, up_grad, output_grad = torch.autograd.grad(loss, (gate, up, output))
+
+    def selected_outer(x, dy):
+        score = x.detach().float().norm(dim=1) * dy.detach().float().norm(dim=1)
+        chosen = torch.argsort(score, descending=True, stable=True)[:2]
+        return dy[chosen].t() @ x[chosen]
+
+    expected = (selected_outer(reference, gate_grad), selected_outer(hidden, output_grad),
+                selected_outer(reference, up_grad))
+    with active_backward_compaction(BackwardCompaction("lrmoe", .26)):
+        actual = executor.run_for_loop(block.experts, source, torch.tensor([0, 4, 0]))
+        (actual * upstream).sum().backward()
+    for weight, gradient in zip(executor.bank.weights, expected):
+        torch.testing.assert_close(weight.grad[1], gradient, rtol=1e-6, atol=1e-7)
+
+
+def test_native_rejects_missing_scope_limits_hooks_aliases_and_hidden_mesh():
+    from mirai.core.training.optim.selected_expert_adamw import SelectedExpertAdamW
+    from mirai.core.training.optim.selected_expert_skew_mesh import SelectedExpertMESH
+
+    block, optimizer = _native_block(enabled=True)
+    executor = block.experts.linear_extension()
+    values = torch.ones(2, 4)
+    counts = torch.tensor([0, 2, 0])
+    with pytest.raises(RuntimeError, match="training-step context"):
+        executor.run_for_loop(block.experts, values, counts)
+    executor.max_rows_per_expert = 1
+    with active_backward_compaction(BackwardCompaction("lrmoe", .5)):
+        with pytest.raises(ValueError, match="row limit"):
+            executor.run_for_loop(block.experts, values, counts)
+    executor.max_rows_per_expert = 131_072
+    hook = block.experts.w1.register_hook(lambda grad: grad)
+    with pytest.raises(ValueError, match="gradient hooks"):
+        bind_native_expert_compaction(optimizer, {"experts": executor.bank})
+    hook.remove()
+    alias = torch.nn.Parameter(block.experts.w1.detach())
+    aliased = SelectedExpertAdamW([*executor.bank.weights, alias], expert_ids=(1,))
+    with pytest.raises(ValueError, match="aliases"):
+        bind_native_expert_compaction(aliased, {"experts": executor.bank})
+    hidden = SelectedExpertMESH(executor.bank.weights, expert_ids=(1,))
+    with pytest.raises(ValueError, match="gradient buffers"):
+        bind_native_expert_compaction(hidden, {"experts": executor.bank})
+
+
+def test_native_selected_accumulation_and_optimizer_checkpoint_resume():
+    block, optimizer = _native_block(enabled=True)
+    for _ in range(2):
+        _routed_pass(block, .5)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    saved_model = copy.deepcopy(block.state_dict())
+    saved_optimizer = copy.deepcopy(optimizer.state_dict())
+    resumed, resumed_optimizer = _native_block(enabled=True)
+    resumed.load_state_dict(saved_model)
+    resumed_optimizer.load_state_dict(saved_optimizer)
+    _routed_pass(block, .5, warmup=2, step=2)
+    _routed_pass(resumed, .5, warmup=2, step=2)
+    optimizer.step()
+    resumed_optimizer.step()
+    for left, right in zip(block.parameters(), resumed.parameters()):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+
+
+def test_native_autocast_preserves_forward_and_input_gradients():
+    dense, _ = _native_block(enabled=False)
+    compact, _ = _native_block(enabled=True)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        baseline = _routed_pass(dense, 1.)
+        actual = _routed_pass(compact, 0.)
+    for left, right in zip(baseline[:4], actual[:4]):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    assert all(grad.dtype == torch.float32 for grad in actual[4])
+
+
+def test_native_selected_config_rejects_hidden_mesh_and_unstable_dispatch():
+    from mirai.config.schema import ConfigError, TrainingConfig
+    from mirai.core.training.optim.contracts.selected_expert_mixed_roles import _config
+    from mirai.core.training.runtime.contract import validate_training_runtime_config
+
+    payload = {"model": {"params": {"moe_expert_backend": "loop"}},
+               "adapter": {"type": "selected_expert"},
+               "optimizer": {"type": "selected_expert_mesh"},
+               "training": {"backward_compaction_mode": "lrmoe", "gradient_checkpointing": "off"}}
+    with pytest.raises(ConfigError, match="hidden MESH"):
+        TrainingConfig.from_dict(payload)
+    config = _config("selected_expert_skew_adam")
+    config.training.backward_compaction_mode = "lrmoe"
+    config.model.params.moe_reorder_backend = "triton_pack"
+    with pytest.raises(ValueError, match="stable sort"):
+        validate_training_runtime_config(config)
+
+
+def test_native_mixed_role_training_and_selected_checkpoint_resume():
+    from mirai.core.builtins import register_builtin_components
+    from mirai.core.training.optim.contracts.selected_expert_mixed_roles import _config, _create
+
+    register_builtin_components()
+    dense_config = _config("selected_expert_skew_adam")
+    compact_config = copy.deepcopy(dense_config)
+    compact_config.training.backward_compaction_mode = "lrmoe"
+    compact_config.training.backward_compaction_fraction = 0.
+    dense, dense_optimizer = _create(dense_config)
+    compact, compact_optimizer = _create(compact_config)
+
+    def run(trainer, enabled):
+        torch.manual_seed(19)
+        latent = torch.randn(1, 2, 1, 1, 1).requires_grad_()
+        batch = {"latents": latent, "text_embeds": torch.ones(1, 16)}
+        torch.manual_seed(23)
+        policy = BackwardCompaction("lrmoe" if enabled else "off", 0.)
+        with active_backward_compaction(policy):
+            loss, _ = trainer.compute_loss(batch)
+            loss.backward()
+        return loss.detach(), latent.grad, policy.projections
+
+    baseline = run(dense, False)
+    actual = run(compact, True)
+    assert actual[2] > 0
+    torch.testing.assert_close(baseline[0], actual[0], rtol=0, atol=0)
+    torch.testing.assert_close(baseline[1], actual[1], rtol=1e-6, atol=1e-7)
+    plan = compact.pipeline.get_selected_expert_parameter_plan()
+    dense_named = dict(dense.get_named_trainable_parameters())
+    compact_named = dict(compact.get_named_trainable_parameters())
+    for name in compact_named:
+        left, right = dense_named[name].grad, compact_named[name].grad
+        assert (left is None) == (right is None)
+        if left is None:
+            continue
+        if name in plan:
+            assert torch.count_nonzero(right[list(plan[name])]) == 0
+        else:
+            torch.testing.assert_close(left, right, rtol=1e-6, atol=1e-7)
+    dense_optimizer.step()
+    compact_optimizer.step()
+    compact_optimizer.zero_grad(set_to_none=True)
+    saved = copy.deepcopy(compact.state_dict())
+    optimizer_state = copy.deepcopy(compact_optimizer.state_dict())
+    restored, restored_optimizer = _create(compact_config)
+    restored.load_state_dict(saved)
+    restored_optimizer.load_state_dict(optimizer_state)
+    run(compact, True)
+    run(restored, True)
+    compact_optimizer.step()
+    restored_optimizer.step()
+    for left, right in zip(compact.get_trainable_parameters(), restored.get_trainable_parameters()):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)

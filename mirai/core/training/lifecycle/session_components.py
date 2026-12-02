@@ -134,6 +134,9 @@ def build_training_runtime_components(
             optimizer_result.optimizer, trainer.pipeline.get_training_model()
         )
         optimizer_result.optimizer._mirai_in_backward_experts = owner
+    if (str(config.training.backward_compaction_mode).strip().lower() == "lrmoe"
+            and str(config.adapter.type).strip().lower() == "selected_expert"):
+        trainer.pipeline.configure_selected_expert_backward_compaction(optimizer_result.optimizer)
     trainer.training_policies.bind_optimizer(optimizer_result.optimizer)
     warning = warmup_optimizer_warning(
         optimizer_type=config.optimizer.type,

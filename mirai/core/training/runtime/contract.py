@@ -6,7 +6,7 @@ import importlib
 import math
 import warnings
 
-from mirai.config.schema import TrainingConfig
+from mirai.config.schema import ConfigError, TrainingConfig, validate_lrmoe_settings
 from mirai.core.models.attention_backends import ALLOWED_ATTENTION_BACKENDS
 from mirai.core.models.providers import get_model_family_provider
 from mirai.core.moe.runtime.touch_guard import EXPERT_TOUCH_GUARD_MODES
@@ -84,6 +84,12 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     def _check(condition: bool, message: str) -> None:
         if not condition:
             errors.append(message)
+
+    try:
+        validate_lrmoe_settings(model=config.model, memory=config.memory, training=config.training,
+                                adapter=config.adapter, optimizer=config.optimizer)
+    except ConfigError as exc:
+        errors.append(str(exc))
 
     _check(
         type(config.memory.unified_paged_vram_pool) is bool and not config.memory.unified_paged_vram_pool,

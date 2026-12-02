@@ -2427,22 +2427,28 @@ described under [`policy_options`](#policy_options).
 Experimental single-device references inspired by [LRMoE](https://arxiv.org/abs/2610.37720)
 and [Token Hypothesis](https://arxiv.org/abs/2611.40111). Both leave the forward
 and reported loss unchanged. `lrmoe` retains a per-expert fraction of rows for
-each LoRA factor's parameter gradient, ordered by the norm of its actual
-activation/grad-output outer product. Equal scores retain the earlier route
-slot. Retained outer products are summed without rescaling; full input and
-router gradients are preserved. Each factor is scored separately, because its
-contributions need not rank like a dense expert-weight gradient. The reference
-compacts rows and executes per-expert matrix products; it does not implement
-expert placement or an accelerated grouped kernel.
+each LoRA factor or selected dense expert projection's parameter gradient,
+ordered by the norm of its actual activation/grad-output outer product. Equal
+scores retain the earlier route slot. Retained outer products are summed without
+rescaling; full input and router gradients are preserved. Each projection is
+scored separately. Nonselected expert weight gradients remain dense, including
+their contribution to gradient-norm telemetry and clipping. The reference uses
+per-expert matrix products and does not implement an accelerated grouped kernel.
 
-`lrmoe` requires `adapter.type="lora"`,
-`adapter.expert_tensor_lora_backend="activation"`,
-`model.params.moe_expert_backend="loop"`, `memory.moe_expert_autograd="standard"`,
-`memory.moe_routed_gemm="disabled"`, `training.gradient_checkpointing="off"`,
-`training.moe_token_chunk_size=0`, `training.compile=false`, and deferred
-optimizer updates. A forward with no supported expert LoRA projection fails.
-Trainable dense expert weights, grouped adapters, fused/recomputed experts and
-checkpointed experts are not supported by this mode.
+`lrmoe` requires `model.params.moe_expert_backend="loop"`,
+`memory.moe_expert_autograd="standard"`, `memory.moe_routed_gemm="disabled"`,
+`training.gradient_checkpointing="off"`, `training.moe_token_chunk_size=0`,
+`training.compile=false`, and deferred optimizer updates. LoRA additionally
+requires `adapter.expert_tensor_lora_backend="activation"`. Selected-expert
+training is supported by the native LingBot dense expert bank and its
+selected-expert optimizers except hidden-buffer `selected_expert_mesh`.
+It requires token-choice routing, stable `sort`/`argsort` dispatch, resident
+dense weights, and no competing kernel, FP4 recipe, offload, activation
+compression, or expert parameter gradient hooks. The optimizer's selected rows
+must match each expert bank without parameter-storage aliases. Each bank accepts
+at most 1,048,576 routed rows total and 131,072 rows per expert. Full budget
+uses the native arithmetic while the enabled path still validates the binding
+and row limits. A training forward without a supported expert projection fails.
 
 `token_hypothesis` selects evenly spaced velocity-output positions per sample
 and drops the other direct loss gradients without rescaling. This is a biased,
@@ -2458,7 +2464,18 @@ Prediction tensors must be `[batch, channels, ...positions]`.
 Both modes remain experimental: compare paired velocity loss and gradient error
 on representative data before use. `python scripts/tools/evaluate_backward_compaction.py`
 provides a deterministic paired synthetic reference; it does not establish model
-quality, latency or memory savings.
+quality, latency or memory savings. The selected-expert CPU contract is
+`python -m pytest mirai/core/training/objectives/contracts/backward_compaction.py -q`;
+its CUDA contract is `python -m pytest mirai/core/training/objectives/contracts/backward_compaction_gpu.py -q`
+in the configured remote GPU environment with an exclusive lease. For profiling,
+compare `off`, `lrmoe` at fraction `1.0`, and a sub-full fraction on identical
+resident weights, optimizer state, routed batches and seeds. Warm each case for
+20 steps, then record at least 100 synchronized steps with forward and backward
+time, CUDA peak allocated and reserved bytes, and peak process RSS. Attribute
+row scoring, sorting, compacted dW GEMMs and full dX separately with a PyTorch
+profiler trace; report the device, dtype, token and expert counts, selection
+fraction and peak memory for every case. Compare selected-gradient relative L2
+error and held-out velocity loss separately before drawing quality conclusions.
 
 ### `backward_compaction_fraction`
 
