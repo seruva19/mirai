@@ -389,6 +389,7 @@ class InferenceConfig:
     temporal_expert_feature_cache_max_reuse_span: int = 2
     temporal_expert_feature_cache_capacity_gib: float = 0.0
     temporal_expert_cpu_max_misses: int = 0
+    expert_miss_surrogate_path: str = ""
     expert_folding_mode: str = "off"
     expert_folding_bundle_path: str = ""
     # Bound routed-expert activation workspace without changing routing.
@@ -874,6 +875,7 @@ class TrainingConfig:
                 "temporal_expert_feature_cache_max_reuse_span",
                 "temporal_expert_feature_cache_capacity_gib",
                 "temporal_expert_cpu_max_misses",
+                "expert_miss_surrogate_path",
                 "expert_folding_mode",
                 "expert_folding_bundle_path",
                 "moe_token_chunk_size",
@@ -943,6 +945,10 @@ class TrainingConfig:
         temporal_feature_cache = inference_table.get("temporal_expert_feature_cache", False)
         if not isinstance(temporal_feature_cache, bool):
             raise ConfigError("inference.temporal_expert_feature_cache must be a boolean.")
+        recovery_path = inference_table.get("expert_miss_surrogate_path", "")
+        if not isinstance(recovery_path, str):
+            raise ConfigError("inference.expert_miss_surrogate_path must be a string.")
+        recovery_path = recovery_path.strip()
         learned_expert_prefetch = inference_table.get("learned_expert_prefetch", False)
         if type(learned_expert_prefetch) is not bool:
             raise ConfigError("inference.learned_expert_prefetch must be a boolean.")
@@ -956,6 +962,9 @@ class TrainingConfig:
             raise ConfigError("inference.temporal_expert_cpu_max_misses must be an integer in [0, 10].")
         if temporal_cpu_max_misses and not temporal_feature_cache:
             raise ConfigError("inference.temporal_expert_cpu_max_misses requires temporal feature reuse.")
+        if recovery_path and (temporal_feature_cache or temporal_cpu_max_misses or learned_expert_prefetch
+                              or expert_folding_mode != "off" or inference_moe_token_chunk_size):
+            raise ConfigError("Expert miss recovery excludes feature reuse, folding, learned prefetch and token chunking.")
         if expert_folding_mode != "off" and (temporal_feature_cache or inference_moe_token_chunk_size > 0):
             raise ConfigError("Video warmup pruning is incompatible with temporal feature reuse or token chunking.")
         temporal_threshold_raw = inference_table.get(
@@ -1223,6 +1232,8 @@ class TrainingConfig:
             )
         if expert_folding_mode != "off" and expert_feature_cache_policy.enabled:
             raise ConfigError("Video warmup pruning is incompatible with expert feature caching.")
+        if recovery_path and expert_feature_cache_policy.enabled:
+            raise ConfigError("Expert miss recovery requires inference.expert_feature_cache='off'.")
         if expert_feature_cache_policy.enabled:
             # Branch-level reuse needs the grouped expert-execution seam: the
             # per-expert reference loop and the fused kernel both produce only a
@@ -3920,6 +3931,8 @@ class TrainingConfig:
             raise ConfigError("Learned expert prefetch requires oled_temporal and a joint auxiliary model configuration.")
         if temporal_cpu_max_misses and temporal_device_policy != "oled_temporal":
             raise ConfigError("inference.temporal_expert_cpu_max_misses requires oled_temporal weights.")
+        if recovery_path and temporal_device_policy != "oled_temporal":
+            raise ConfigError("Expert miss recovery requires oled_temporal weights.")
         if temporal_feature_cache or temporal_device_policy in {"oled_temporal", "mira_hot_stage"}:
             if temporal_feature_cache and temporal_device_policy not in {"lru", "oled_temporal"}:
                 raise ConfigError(
@@ -4255,6 +4268,7 @@ class TrainingConfig:
                 temporal_expert_feature_cache_max_reuse_span=temporal_max_reuse_span,
                 temporal_expert_feature_cache_capacity_gib=temporal_capacity,
                 temporal_expert_cpu_max_misses=temporal_cpu_max_misses,
+                expert_miss_surrogate_path=recovery_path,
                 expert_folding_mode=expert_folding_mode,
                 expert_folding_bundle_path=folding_bundle,
                 moe_token_chunk_size=inference_moe_token_chunk_size,

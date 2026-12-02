@@ -278,6 +278,14 @@ class TemporalExpertRun:
         self._hosts: dict[str, torch.Tensor] = {}
         self._prefetch_stream = None
         self._pruner = None
+        self._recovery_bundle = None
+        self._recovery_worker = None
+        self._recovery_version = None
+        self._recovery_module = None
+        self._recovery_runtime = None
+        self._recovery_identity = None
+        self._recovery_layout = None
+        self._recovery_visit = 0
         self._version_module = version_module
         self._version_signature = None
         if warmup_pruning:
@@ -369,6 +377,75 @@ class TemporalExpertRun:
             if module_version_signature(self._version_module) != self._version_signature:
                 raise RuntimeError("Model state changed during video warmup pruning.")
 
+    def recovery_lineage(self, *, module: torch.nn.Module, runtime, layout) -> dict[str, Any]:
+        """Describe the model and routes for offline recovery calibration."""
+        from .dynamic_expert_folding import module_version_signature
+        from .expert_miss_surrogate import recovery_model_fingerprint
+
+        if (self._feature_cache is not None or self._pruner is not None or self._prefetcher is None
+                or self._cpu_max_misses
+                or self._prefetcher.cache.admission_policy != "oled_temporal"):
+            raise ValueError("Recovery requires pinned temporal weights without feature reuse or pruning.")
+        version, identity, expected = module_version_signature(module), runtime(), layout()
+        source_versions = {
+            key: tuple((id(value), value._version, value.data_ptr()) for value in pair)
+            for key, pair in self._host_sources.items()
+        }
+        baseline = recovery_model_fingerprint(module, runtime=identity, layout=expected, sources=self._host_sources)
+        if (version != module_version_signature(module) or identity != runtime() or expected != layout()
+                or source_versions != {
+                    key: tuple((id(value), value._version, value.data_ptr()) for value in pair)
+                    for key, pair in self._host_sources.items()
+                }):
+            raise RuntimeError("Model or routing changed while identifying expert recovery.")
+        return {"baseline": baseline, "layout": expected, "version": version,
+                "runtime": identity, "source_versions": source_versions}
+
+    def configure_recovery(self, path: str, *, module: torch.nn.Module, runtime, layout,
+                           require_evidence: bool = True) -> None:
+        """Attach recovery; controlled held-out evaluators may omit the evidence gate."""
+        from .dynamic_expert_folding import module_version_signature
+        from .expert_miss_surrogate import RecoveryBundle, RecoveryWorker, require_recovery_evidence
+
+        if self._recovery_worker is not None or self._branch:
+            raise RuntimeError("Recovery is already configured or a branch is active.")
+        lineage = self.recovery_lineage(module=module, runtime=runtime, layout=layout)
+        version, identity, expected = lineage["version"], lineage["runtime"], lineage["layout"]
+        source_versions = lineage["source_versions"]
+        bundle = RecoveryBundle.load(path, baseline=lineage["baseline"], layout=expected)
+        if require_evidence:
+            require_recovery_evidence(bundle)
+        if (version != module_version_signature(module) or identity != runtime() or expected != layout()
+                or source_versions != {
+                    key: tuple((id(value), value._version, value.data_ptr()) for value in pair)
+                    for key, pair in self._host_sources.items()
+                }):
+            raise RuntimeError("Model or routing changed while loading recovery evidence.")
+        self._tier_source_versions = source_versions
+        self._recovery_bundle, self._recovery_worker = bundle, RecoveryWorker()
+        self._recovery_version, self._recovery_module = version, module
+        self._recovery_runtime, self._recovery_identity = runtime, identity
+        self._recovery_layout = layout
+
+    def _check_recovery_version(self) -> None:
+        if self._recovery_worker is not None:
+            from .dynamic_expert_folding import module_version_signature
+
+            if (module_version_signature(self._recovery_module) != self._recovery_version
+                    or self._recovery_runtime() != self._recovery_identity
+                    or self._recovery_layout() != self._recovery_bundle.layout
+                    or any(layer.owner._expert_device_cache is not self._prefetcher.cache for layer in self.layers)):
+                raise RuntimeError("Model or routing changed during expert recovery.")
+
+    def recovery_telemetry(self) -> dict[str, int]:
+        """Return request-local job and expert-group counters for evaluation."""
+        worker = self._recovery_worker
+        if worker is None:
+            return {}
+        return {"submitted_jobs": worker.submitted, "approximate_expert_groups": worker.approximate,
+                "ready_cpu_expert_groups": worker.exact, "cuda_expert_groups": worker.cuda_experts,
+                "cpu_failures": worker.cpu_failures, "discarded_completions": worker.discarded}
+
     def _check_tier_source_versions(self, layer_name: str | None = None) -> None:
         for (name, projection), signature in self._tier_source_versions.items():
             if layer_name is not None and name != layer_name:
@@ -457,6 +534,7 @@ class TemporalExpertRun:
         if torch.cuda.current_stream(self.device) != self._compute_stream:
             raise RuntimeError("Temporal expert execution requires one compute stream per generation.")
         self._check_pruning_version()
+        self._check_recovery_version()
         self._check_tier_source_versions()
         if self._history is not None:
             self._consume_counts(branch)
@@ -476,6 +554,7 @@ class TemporalExpertRun:
         if len(self._visited) != len(self.layers):
             raise RuntimeError("Temporal execution requires exactly one visit per expert layer and branch.")
         self._check_pruning_version()
+        self._check_recovery_version()
         self._check_tier_source_versions()
         if self._history is not None:
             branch = self._branch
@@ -493,6 +572,8 @@ class TemporalExpertRun:
             raise RuntimeError("Unexpected temporal expert visit outside the active branch.")
         if self._tier_source_versions:
             self._check_tier_source_versions(self.layers[index].name)
+        if self._recovery_worker is not None and owner._expert_device_cache is not self._prefetcher.cache:
+            raise RuntimeError("Expert cache binding changed during recovery.")
         if torch.is_grad_enabled():
             raise RuntimeError("Temporal expert execution is inference-only.")
         if torch.cuda.current_stream(self.device) != self._compute_stream:
@@ -509,7 +590,7 @@ class TemporalExpertRun:
                 self.layers[index].name, self._branch, self._step, indices, int(owner.num_experts)
             )
         plan = None
-        if self._feature_cache is not None:
+        if self._feature_cache is not None or self._recovery_worker is not None:
             from mirai.core.models.compressed_weights.execution.dispatch_preprocess import build_dispatch_plan
 
             plan = build_dispatch_plan(indices, scores, int(owner.num_experts), backend="counting_sort")
@@ -520,7 +601,7 @@ class TemporalExpertRun:
             else:
                 flat = indices.reshape(-1).to(torch.int64)
                 counts.scatter_add_(0, flat, torch.ones_like(flat, dtype=counts.dtype))
-        if self._feature_cache is None:
+        if self._feature_cache is None and self._recovery_worker is None:
             if retained is not None:
                 from .dynamic_expert_folding import run_pruned_reference
 
@@ -531,28 +612,48 @@ class TemporalExpertRun:
 
         top_k = int(indices.shape[1])
         canonical_inputs = tokens.repeat_interleave(top_k, dim=0)
+        executor = PackedTemporalExpertExecutor(
+            owner, plan,
+            host_sources=({
+                key: self._host_sources[(self.layers[index].name, key)]
+                for key in owner.expert_mlp_spec.tensor_names
+            } if self._prefetcher is not None else None),
+            cpu_max_misses=self._cpu_max_misses,
+        )
+        if self._recovery_worker is not None:
+            from .expert_miss_surrogate import RecoveryRequest, compute_recovery_misses
+
+            self._recovery_visit += 1
+            generation, _keys = self._prefetcher.cache.availability_snapshot()
+            request = RecoveryRequest(self.clip, generation, self.layers[index].name,
+                                      self._branch, self._step, self._recovery_visit)
+            features = compute_recovery_misses(
+                executor=executor, inputs=canonical_inputs, expert_ids=indices.reshape(-1),
+                layer=self._recovery_bundle.layers[self.layers[index].name], request=request,
+                worker=self._recovery_worker,
+            )
+            return (features.reshape(tokens.shape[0], top_k, features.shape[1]).float()
+                    * scores.float().unsqueeze(-1)).sum(dim=1).to(tokens.dtype)
+        assert self._feature_cache is not None
         features = self._feature_cache.execute(
             self._lineage(self.layers[index], self._branch), step=self._step,
             inputs=canonical_inputs, expert_ids=indices.reshape(-1),
-            executor=PackedTemporalExpertExecutor(
-                owner, plan,
-                host_sources=({
-                    key: self._host_sources[(self.layers[index].name, key)]
-                    for key in owner.expert_mlp_spec.tensor_names
-                } if self._prefetcher is not None else None),
-                cpu_max_misses=self._cpu_max_misses,
-            ),
+            executor=executor,
         )
         return (features.reshape(tokens.shape[0], top_k, features.shape[1]).float()
                 * scores.float().unsqueeze(-1)).sum(dim=1).to(tokens.dtype)
 
     def close(self) -> None:
         try:
-            for _step, _host, event in self._pending.values():
-                event.synchronize()
-            self._pending.clear()
-            if self._prefetcher is not None:
-                self._prefetcher.cache.clear()
+            try:
+                if self._recovery_worker is not None:
+                    self._recovery_worker.close()
+            finally:
+                for _step, _host, event in self._pending.values():
+                    event.synchronize()
+                self._pending.clear()
+                if self._prefetcher is not None:
+                    self._prefetcher.cache.clear()
         finally:
             if self._feature_cache is not None:
                 self._feature_cache.reset(self.clip)

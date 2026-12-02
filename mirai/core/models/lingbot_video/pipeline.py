@@ -4535,9 +4535,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         use_features = bool(inference.temporal_expert_feature_cache)
         use_prefetch = self._moe_optimization_policy.expert_device_cache_policy in {"oled_temporal", "mira_hot_stage"}
         use_learned = bool(getattr(inference, "learned_expert_prefetch", False))
+        recovery_path = str(getattr(inference, "expert_miss_surrogate_path", "") or "").strip()
         folding_mode = str(getattr(inference, "expert_folding_mode", "off")).strip().lower()
         if folding_mode not in {"off", "video_warmup_pruning", "scalar_folding"}:
             raise ValueError("Unsupported expert folding mode.")
+        if recovery_path and (use_features or use_learned or folding_mode != "off"
+                              or self._moe_optimization_policy.expert_device_cache_policy != "oled_temporal"
+                              or int(getattr(inference, "temporal_expert_cpu_max_misses", 0))):
+            raise ValueError("Expert recovery requires oled_temporal weights and excludes other expert policies.")
         if folding_mode == "scalar_folding":
             if use_features or use_prefetch or use_learned:
                 raise ValueError("Scalar folding cannot be combined with temporal feature or weight caching.")
@@ -4561,7 +4566,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             raise ValueError("Temporal feature reuse cannot be combined with warmup pruning.")
         if torch.cuda.get_device_capability(target) < (8, 0):
             raise ValueError("Temporal expert execution requires CUDA SM80+.")
-        if use_features:
+        if use_features or recovery_path:
             import importlib.util
 
             if importlib.util.find_spec("triton") is None:
@@ -4651,6 +4656,16 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         )
         learned_run = None
         try:
+            if recovery_path:
+                from mirai.core.models.lingbot_video.expert_miss_surrogate import (
+                    recovery_layout, recovery_runtime_identity,
+                )
+
+                run.configure_recovery(
+                    recovery_path, module=self.transformer,
+                    runtime=lambda: recovery_runtime_identity(self, target),
+                    layout=lambda: recovery_layout(self, tuple(layers)),
+                )
             for layer in layers:
                 if getattr(layer.owner, "_temporal_expert_run", None) is not None:
                     raise RuntimeError("Temporal expert execution is already active.")

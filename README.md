@@ -503,6 +503,10 @@ configuration and compatibility rules are documented in
   feature reuse is off. Strict runtime guards reject unsupported combinations.
   Evaluate output quality, hit rate, latency, and peak device and host memory
   against paired reference runs.
+- **Expert miss recovery** — Experimental, default-off LingBot inference can
+  use calibrated low-rank outputs for pinned INT8 expert misses while bounded
+  request-local CPU work runs. A model- and policy-matched artifact and paired
+  held-out evidence are required; see `inference.expert_miss_surrogate_path`.
 - **Measured HOT/STAGE expert cache** — Experimental, default-off LingBot
   pinned-INT8 inference divides the existing expert cache into demand and
   prefetch partitions. A device- and layout-matched timing profile ranks

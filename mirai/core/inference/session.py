@@ -830,6 +830,7 @@ class InferenceSession:
         ).strip().lower() or "sequential"
         temporal_requested = (
             bool(getattr(self.cfg.inference, "temporal_expert_feature_cache", False))
+            or bool(str(getattr(self.cfg.inference, "expert_miss_surrogate_path", "") or "").strip())
             or str(getattr(self.cfg.inference, "expert_folding_mode", "off")).strip().lower() != "off"
             or str(getattr(getattr(self.cfg, "memory", None), "expert_device_cache_policy", "lru"))
             .strip().lower() in {"oled_temporal", "mira_hot_stage"}
@@ -860,6 +861,13 @@ class InferenceSession:
             "ab_sparse", "hva", "spade",
         }
         cecar_path = str(getattr(self.cfg.inference, "cecar_predictor_path", "") or "").strip()
+        if str(getattr(self.cfg.inference, "expert_miss_surrogate_path", "") or "").strip() and (
+            not temporal_requested or decode_latent_path
+            or str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense"
+            or esea_path or allot_path or cecar_path
+            or float(getattr(self.cfg.inference, "rhymeflow_keyframe_density", 1.0)) != 1.0
+        ):
+            raise ValueError("Expert miss recovery requires dense native temporal inference without competing policies.")
         if str(getattr(self.cfg.inference, "expert_folding_mode", "off")) == "scalar_folding" and (
             str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense"
             or esea_path or allot_path or cecar_path

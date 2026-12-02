@@ -885,7 +885,9 @@
       "optimized": false,
       "reference_path": "",
       "readme_claim": "Masked co-adaptive routing",
-      "readme_claims": ["Cache-coverage auxiliary training"],
+      "readme_claims": [
+        "Cache-coverage auxiliary training"
+      ],
       "provenance": "https://arxiv.org/abs/2609.34077; https://arxiv.org/abs/2609.04895; https://arxiv.org/abs/2611.20119",
       "promotion_evidence": ""
     },
@@ -2115,6 +2117,42 @@
       "readme_claim": "Expert-aware LoRA allocation",
       "readme_claims": [],
       "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "expert_miss_surrogate",
+      "kind": "routing_topology",
+      "owner": "mirai/core/moe/runtime/expert_miss_surrogate.py",
+      "check": "moe_routing",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "held_out_evidence",
+        "documentation"
+      ],
+      "symbols": [
+        "RecoveryBundle",
+        "recovery_candidate_fingerprint"
+      ],
+      "config_keys": [
+        "inference.expert_miss_surrogate_path"
+      ],
+      "disabled_config": {
+        "inference.expert_miss_surrogate_path": ""
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/expert_miss_surrogate.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Expert miss recovery",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2608.21240; https://arxiv.org/abs/2609.18063",
       "promotion_evidence": ""
     },
     {

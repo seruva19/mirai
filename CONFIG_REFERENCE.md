@@ -1901,6 +1901,90 @@ Compare output quality, transfers, latency, peak VRAM and peak host RAM for the
 intended workload before enabling this reference path
 ([`temporal.py`](mirai/core/models/compressed_weights/execution/temporal.py)).
 
+### `expert_miss_surrogate_path`
+
+- **Type:** str
+- **Default:** `""`
+- **Allowed / range:** empty, or a recovery bundle in safetensors format.
+
+Selects experimental native LingBot expert miss recovery. It requires the
+`oled_temporal` pinned INT8 setup, eager BF16 text-to-video inference with
+sequential CFG and dense attention. Feature caches, expert folding, learned
+prefetch, token chunking, expert adapters and competing routing or sampling
+policies are unsupported. The packed expert path requires direct unmodified
+SwiGLU, Triton and CUDA SM80+. Unsupported configurations fail explicitly.
+For example, set the following alongside the documented pinned INT8 temporal
+weight-cache configuration:
+
+```toml
+[inference]
+expert_miss_surrogate_path = "recovery.safetensors"
+```
+
+The routing counts synchronize to the host. An expert whose projection weights
+are not all ready on the device and has at most ten
+slots may enter a single CPU job, with at most 64 total slots and no queue.
+Other rows use the normal exact CUDA path, as does a visit while the worker is
+busy or staging exceeds the bound. CPU staging is bounded by 64 MiB and the
+estimated dequantization workspace by 512 MiB. Cache leases and the existing
+weight-cache capacity remain in force; temporary working memory and recovery
+factors are outside that persistent capacity.
+
+The returned features for a miss are either the request's ready CPU result or
+the factor output. If CPU work is still pending when the output is chosen, the
+factor output is returned and any later completion is discarded. Already
+returned features are not corrected or stored in either feature cache. Worker
+failure after return fails a subsequent visit or teardown. Which path is ready
+depends on scheduling and can vary between otherwise identical runs. The
+surrogate is lossy and has no parity or speed claim.
+
+To prepare a bundle, collect paired per-expert CPU input and exact pre-combine
+output rows on a calibration split. For each layer, `paired_rows[name]` below
+contains two tuples, each with one `[samples, width]` CPU tensor per expert in
+expert-ID order. Each input/output pair must describe the same rows. With this
+option empty, prepare an artifact in a normal `oled_temporal` run:
+
+```python
+from mirai.core.models.lingbot_video.expert_miss_surrogate import recovery_layout, recovery_runtime_identity
+from mirai.core.moe.runtime.expert_miss_surrogate import RecoveryBundle, fit_recovery_layer
+
+with pipeline.temporal_expert_execution(inference, device) as run:
+    runtime = lambda: recovery_runtime_identity(pipeline, run.device)
+    layout = lambda: recovery_layout(pipeline, run.layers)
+    lineage = run.recovery_lineage(module=pipeline.transformer, runtime=runtime, layout=layout)
+    layers = {
+        name: fit_recovery_layer(xs, ys, rank=8, ridge=0.001, max_samples=512)
+        for name, (xs, ys) in paired_rows.items()
+    }
+    bundle = RecoveryBundle(lineage["baseline"], calibration_split_sha256, lineage["layout"], layers)
+    bundle.save("recovery.safetensors")
+```
+
+`calibration_split_sha256` is the `sha256:` fingerprint of the calibration
+split. The fit solves the bounded rank-constrained ridge objective with at most
+512 samples per expert, rank at most 64, and a 512 MiB estimated workspace
+ceiling. The schema validates shapes, finite BF16-representable factors, total
+size, route layout and full model, packed-weight, runtime, device and thread
+identity before use.
+
+For controlled evaluation, use the same normal temporal run and call
+`run.configure_recovery(path, module=pipeline.transformer, runtime=runtime,
+layout=layout, require_evidence=False)` before the first branch. Supply that
+run to `run_native_denoise_loop` as `temporal_expert_run`; compare with a run
+without recovery. Configured inference always requires registered evidence at
+`agent/evidence/expert_miss_surrogate.json`. Use the routing-topology evidence
+schema with `feature="expert_miss_surrogate"`, the lineage baseline as
+`baseline_artifact_fingerprint`, and `recovery_candidate_fingerprint(bundle)`
+as `candidate_artifact_fingerprint`. The held-out split fingerprint must differ
+from the calibration fingerprint and measured mean quality must not regress.
+The candidate digest includes the exact factors and fixed scheduling policy.
+Repeat paired baseline/candidate measurements for the same prompts, seeds and
+geometry because CPU readiness is nondeterministic; report quality, frequency
+of approximate and ready results, latency, peak VRAM, host RAM and artifact size.
+`run.recovery_telemetry()` reports submitted and discarded jobs, approximate,
+ready-CPU and CUDA expert-group counts, and immediate CPU failures. Read it
+after the run closes to include completions discarded during teardown.
+
 ### `temporal_expert_feature_cache_cosine_threshold`
 
 - **Type:** float
