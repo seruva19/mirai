@@ -5236,7 +5236,13 @@ projection dtypes must be FP16 or BF16. Expert LoRA, expert aliases, graph-cache
 entries, block swapping, disk streaming, expert device and feature caches,
 RhymeFlow and compilation are unsupported. Other model families and training
 reject this setting. The arena excludes graph allocations, activations,
-temporary pinned host copies, and all other model tensors. Compare output
+temporary pinned host copies, and all other model tensors. Transfers and page
+reuse are ordered on the execution stream, with at most two invocations in
+flight before host backpressure. Changing the graph input bucket and teardown
+also wait for completion. Group boundaries are checked on the device; invalid
+boundaries report an asynchronous CUDA assertion. The graph covers the packed
+expert computation, not the whole denoising loop, and nested CUDA capture is
+unsupported. Compare output
 parity, latency, peak VRAM and host RAM with resident packed inference on a
 representative generation before using this experimental mode.
 

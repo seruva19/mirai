@@ -205,7 +205,7 @@ class DevicePagedGraphExecutor:
         chunks = tuple(t.detach().reshape(-1).view(torch.uint8) for t in source)
         if sum(chunk.numel() for chunk in chunks) != handle.size_bytes:
             raise ValueError("Transfer source length must match the requested size.")
-        self.pool.begin_transfer(handle, source=(source, chunks))
+        self.pool.begin_transfer(handle, source=(source, chunks), stream=stream)
         try:
             with torch.cuda.stream(stream):
                 page_index = offset = 0

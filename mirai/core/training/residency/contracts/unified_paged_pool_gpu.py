@@ -269,6 +269,67 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
     assert planner.snapshot()["reserved_bytes"] == 0
 
 
+def test_magi_paged_replays_across_streams_with_bounded_inflight_work():
+    import copy
+
+    pytest.importorskip("triton")
+    from mirai.core.models.magi2_preview.grouped_moe import (
+        Magi2GroupedMoEPlan, Magi2QuantizedGroupedMoEBackend,
+    )
+    from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
+    from mirai.core.models.magi2_preview.quantized_experts import (
+        MAGI2_NF4_STORE_ATTR, MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    stores, modules, references = [], [], []
+    for _ in range(3):
+        store = Magi2PackedExpertStore(num_groups=4, quant_format="int4")
+        for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+            shape = (4, 32, 64) if key != "W_down" else (4, 64, 32)
+            store.quantize_dense(key, torch.randn(shape, dtype=torch.bfloat16))
+        module, reference = torch.nn.Module(), torch.nn.Module()
+        setattr(module, MAGI2_NF4_STORE_ATTR, store)
+        setattr(reference, MAGI2_NF4_STORE_ATTR, copy.deepcopy(store).to(device))
+        stores.append(store)
+        modules.append(module)
+        references.append(reference)
+    planner = DeviceResidencyPlanner(16 * 1024**2)
+    binding = Magi2PackedPageBinding(planner=planner, owner="magi-stream-contract",
+                                     max_arena_bytes=16 * 1024**2, page_bytes=256, device=device)
+    plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+    eager = Magi2QuantizedGroupedMoEBackend(plan, fused_int4=True, persistent_packed=True)
+    paged = Magi2QuantizedGroupedMoEBackend(plan, fused_int4=True, persistent_packed=True,
+                                            paged_graph_provider=binding)
+    streams = [torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream(device))
+    results = []
+    captured = None
+    with torch.no_grad():
+        for index in range(8):
+            stream = streams[index % len(streams)]
+            layer = index % len(stores)
+            with torch.cuda.stream(stream):
+                rows = torch.randn(13, 1, 32, device=device, dtype=torch.bfloat16)
+                indices = torch.arange(13, device=device)
+                ends = torch.tensor(([0, 4, 10, 13] if index % 2 else [2, 5, 9, 13]),
+                                    device=device, dtype=torch.int32)
+                expected = eager.branch_features(references[layer], rows, indices, ends, "bmm", "bmm")
+                actual = paged.branch_features(modules[layer], rows, indices, ends, "bmm", "bmm")
+                results.append((actual, expected))
+            captured = binding._capture if captured is None else captured
+            assert binding._capture is captured
+            assert len(binding._inflight) <= 2
+            assert planner.snapshot()["reserved_bytes"] == binding._pool.capacity_bytes <= binding.max_arena_bytes
+    for stream in streams:
+        stream.synchronize()
+    for actual, expected in results:
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    binding.close()
+    assert planner.snapshot()["reserved_bytes"] == 0
+
+
 def test_magi_paged_pipeline_placement_release_and_rebind(monkeypatch):
     import copy
     pytest.importorskip("triton")

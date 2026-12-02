@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest import mock
 from types import SimpleNamespace
+from collections import deque
+import weakref
 
 import pytest
 import torch
@@ -181,6 +183,130 @@ def test_ordered_reader_waits_for_pending_transfer_and_blocks_late_failure():
     pool.reap()
     pool.invalidate(handle)
     pool.close()
+
+
+def test_ordered_remap_protects_sources_surplus_and_overwrite_stream():
+    class Source:
+        pass
+
+    pool, _ = make_pool(2)
+    pool.device = torch.device("cuda:0")
+    producer = SimpleNamespace(device=pool.device, cuda_stream=11, wait_event=mock.Mock())
+    overwrite = SimpleNamespace(device=pool.device, cuda_stream=12, wait_event=mock.Mock())
+    other = SimpleNamespace(device=pool.device, cuda_stream=13, wait_event=mock.Mock())
+    old, _ = pool.request("old", 8, kind=PageKind.WEIGHT)
+    source = Source()
+    source_ref = weakref.ref(source)
+    pool.begin_transfer(old, source=source)
+    transfer, reader = Fence(), Fence()
+    pool.finish_transfer(old, transfer, source=source)
+    lease = pool.acquire_ordered(old, stream=producer)
+    lease.release(reader)
+    del source
+
+    new, _ = pool.request_ordered_weight("new", 4, stream=overwrite)
+    assert overwrite.wait_event.call_args_list == [mock.call(transfer), mock.call(reader)]
+    assert new.pages == old.pages[:1] and new.generation > old.generation
+    assert pool.snapshot()["retired_pages"] == 1
+    assert source_ref() is not None
+    with pytest.raises(ValueError, match="stale"):
+        pool.acquire_ordered(old, stream=producer)
+    with pytest.raises(MemoryError, match="protected"):
+        pool.request("generic", 4, kind=PageKind.WEIGHT)
+    with pytest.raises(RuntimeError, match="admission stream"):
+        pool.begin_transfer(new, source=object(), stream=other)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.invalidate(new)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.close()
+
+    # A second ordered stream can use the surplus only after waiting itself.
+    extra, _ = pool.request_ordered_weight("extra", 4, stream=other)
+    assert extra.pages == old.pages[1:]
+    assert other.wait_event.call_args_list == [mock.call(transfer), mock.call(reader)]
+    with pytest.raises(RuntimeError, match="admission stream"):
+        pool.begin_transfer(extra, source=object(), stream=overwrite)
+    transfer.ready = True
+    pool.reap()
+    assert source_ref() is None
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.invalidate(extra)
+    reader.ready = True
+    pool.reap()
+    pool.invalidate_many((new, extra))
+    pool.close()
+
+
+def test_ordered_admission_is_atomic_and_refuses_unfenced_or_live_uses():
+    pool, _ = make_pool(2)
+    first = weight(pool, "first", [1, 2, 3, 4])
+    second = weight(pool, "second", [5, 6, 7, 8])
+    pool.device = torch.device("cuda:0")
+    stream = SimpleNamespace(device=pool.device, cuda_stream=21, wait_event=mock.Mock())
+    live = pool.acquire(first)
+    fenced = pool.acquire(second)
+    done = Fence()
+    fenced.release(done)
+    with pytest.raises(MemoryError, match="protected"):
+        pool.request_ordered_weight("too-large", 8, stream=stream)
+    assert pool.current_handle("first") == first and pool.current_handle("second") == second
+    live.release(Fence())
+    before = pool.snapshot()
+    stream.wait_event.side_effect = RuntimeError("wait failed")
+    with pytest.raises(RuntimeError, match="wait failed"):
+        pool.request_ordered_weight("replacement", 8, stream=stream)
+    assert pool.snapshot() == before
+    assert pool.current_handle("first") == first and pool.current_handle("second") == second
+    for _, fence in pool._read_fences:
+        fence.ready = True
+    pool.reap()
+    failed, _ = pool.request("failed", 4, kind=PageKind.WEIGHT)
+    pool.begin_transfer(failed, source=object())
+    pool.fail_transfer(failed)
+    with pytest.raises(MemoryError, match="protected"):
+        pool.request_ordered_weight("large", 8, stream=stream, forecast=("first", "second"))
+    pool.fence_failed_transfer(failed, Fence(True))
+    pool.reap()
+    pool.close()
+
+
+def test_magi_backpressure_waits_only_at_the_fixed_batch_bound():
+    from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
+
+    binding = object.__new__(Magi2PackedPageBinding)
+    first, second = mock.Mock(), mock.Mock()
+    first.query.return_value = second.query.return_value = False
+    binding._pool = mock.Mock()
+    binding._inflight = deque((first,))
+    binding._apply_backpressure()
+    first.synchronize.assert_not_called()
+    binding._inflight.append(second)
+    binding._apply_backpressure()
+    first.synchronize.assert_called_once_with()
+    second.synchronize.assert_not_called()
+    assert list(binding._inflight) == [second]
+    second.synchronize.side_effect = RuntimeError("completion failed")
+    binding._inflight.append(mock.Mock())
+    with pytest.raises(RuntimeError, match="completion failed"):
+        binding._apply_backpressure()
+    assert binding._inflight[0] is second
+
+
+@pytest.mark.parametrize("values", [(-1, 2, 5), (2, 1, 5), (2, 7, 5), (2, 4, 4)])
+def test_magi_invalid_boundaries_are_sanitized_before_replay(values, monkeypatch):
+    from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
+
+    observed = []
+    monkeypatch.setattr(torch, "_assert_async", lambda condition, message: observed.append(bool(condition)))
+    ends = torch.tensor(values, dtype=torch.int32)
+    safe = Magi2PackedPageBinding._validate_boundaries(ends, 5)
+    assert observed == [False]
+    assert safe.tolist() == [0, 0, 0]
+    safe[-1] = 8
+    assert safe.tolist() == [0, 0, 8]
+    valid = torch.tensor([2, 2, 5], dtype=torch.int32)
+    assert torch.equal(Magi2PackedPageBinding._validate_boundaries(valid, 5), valid)
+    assert observed[-1] is True
 
 
 def test_contiguous_suffix_workspace_is_bounded_and_never_evicts():

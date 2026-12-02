@@ -46,6 +46,8 @@ class _Entry:
     writer: bool = False
     fence: CompletionFence | None = None
     source: Any = None
+    reuse_fences: tuple[CompletionFence, ...] = ()
+    ordered_stream: Any = None
 
 
 class PageReadLease:
@@ -134,6 +136,8 @@ class UnifiedPagedPool:
         self._entries: dict[Hashable, _Entry] = {}
         self._read_fences: list[tuple[PageHandle, CompletionFence]] = []
         self._write_fences: list[tuple[PageHandle, CompletionFence]] = []
+        self._retired_transfers: list[tuple[CompletionFence, Any]] = []
+        self._retired_pages: list[tuple[tuple[int, ...], tuple[CompletionFence, ...]]] = []
         self._closed = False
 
     def _entry(self, handle: PageHandle) -> _Entry:
@@ -169,7 +173,7 @@ class UnifiedPagedPool:
         candidates = sorted(
             (e for e in self._entries.values()
              if e.handle.key != exclude and e.handle.kind is PageKind.WEIGHT
-             and e.state == "ready" and not e.readers),
+             and e.state == "ready" and not e.readers and not e.reuse_fences),
             key=lambda e: (first_use.get(e.handle.key, float("inf")), -e.handle.slot),
             reverse=True,
         )
@@ -231,6 +235,109 @@ class UnifiedPagedPool:
         self._generations[slot] += 1
         handle = PageHandle(self._id, slot, self._generations[slot], key, kind, size_bytes, pages)
         self._entries[key] = _Entry(handle, "ready" if kind is PageKind.WORKSPACE else "reserved")
+        return handle, True
+
+    def request_ordered_weight(
+        self, key: Hashable, size_bytes: int, *, stream: Any,
+        forecast: Sequence[Hashable] = (),
+    ) -> tuple[PageHandle, bool]:
+        """Admit a weight whose writes will be submitted on ``stream``.
+
+        Fenced readers and transfers can be superseded only after their events
+        have been waited on by the overwrite stream. Transfer sources remain
+        owned until the original H2D event actually completes. Active leases,
+        incomplete or failed transfers, and forecast keys are never victims.
+        """
+        if self._closed:
+            raise RuntimeError("Paged pool is closed.")
+        if (self.device.type != "cuda" or getattr(stream, "device", None) != self.device
+                or not callable(getattr(stream, "wait_event", None))
+                or not isinstance(getattr(stream, "cuda_stream", None), int)):
+            raise ValueError("Ordered weight admission requires a stream on the CUDA pool device.")
+        hash(key)
+        count = self._pages_needed(size_bytes)
+        existing = self._entries.get(key)
+        if existing is not None:
+            return self.request(key, size_bytes, kind=PageKind.WEIGHT, forecast=forecast)
+        if count > len(self._generations):
+            raise MemoryError("Page request exceeds the pool capacity.")
+
+        protected = set(forecast)
+        fences_by_handle: dict[PageHandle, list[CompletionFence]] = {}
+        for handle, fence in self._read_fences:
+            fences_by_handle.setdefault(handle, []).append(fence)
+        retired_selection: set[int] = set()
+        retired_dependencies: list[CompletionFence] = []
+        for retired_pages, fences in self._retired_pages:
+            need = count - len(self._free) - len(retired_selection)
+            if need <= 0:
+                break
+            selected = retired_pages[:need]
+            if selected:
+                retired_selection.update(selected)
+                retired_dependencies.extend(fences)
+        weights = sum(len(e.handle.pages) for e in self._entries.values() if e.handle.kind is PageKind.WEIGHT)
+        candidates = sorted(
+            (entry for entry in self._entries.values()
+             if entry.handle.kind is PageKind.WEIGHT and entry.handle.key not in protected
+             and not entry.writer and entry.readers == len(fences_by_handle.get(entry.handle, ()))
+             and (entry.state == "ready" or (entry.state == "transferring" and entry.fence is not None))),
+            key=lambda entry: (len(entry.handle.pages) != count,
+                               abs(len(entry.handle.pages) - count), -entry.handle.slot),
+        )
+        shortfall = count - len(self._free) - len(retired_selection)
+        victims: list[_Entry] = []
+        if shortfall > 0:
+            for entry in candidates:
+                pages = len(entry.handle.pages)
+                if weights - pages + count < self.weight_floor_pages:
+                    continue
+                victims.append(entry)
+                weights -= pages
+                shortfall -= pages
+                if shortfall <= 0:
+                    break
+            if shortfall > 0:
+                raise MemoryError("Paged pool cannot satisfy the request without evicting protected pages.")
+
+        transferring = [entry for entry in victims if entry.state == "transferring"]
+        if len(self._retired_transfers) + len(transferring) > 2 * len(self._generations):
+            raise MemoryError("Paged pool transfer retirement is full; retry after completion.")
+        # Leave ownership unchanged if any wait fails, even after earlier waits
+        # were successfully enqueued on the stream.
+        dependencies: list[CompletionFence] = list(retired_dependencies)
+        for entry in victims:
+            dependencies.extend(entry.reuse_fences)
+            if entry.state == "transferring":
+                dependencies.append(entry.fence)
+            dependencies.extend(fences_by_handle.get(entry.handle, ()))
+        for fence in dependencies:
+            stream.wait_event(fence)
+
+        victim_handles = {entry.handle for entry in victims}
+        self._retired_transfers.extend((entry.fence, entry.source) for entry in transferring)
+        self._read_fences = [(handle, fence) for handle, fence in self._read_fences
+                             if handle not in victim_handles]
+        self._retired_pages = [(remaining, fences) for pages, fences in self._retired_pages
+                               if (remaining := tuple(page for page in pages if page not in retired_selection))]
+        available_slots = set(range(len(self._generations))) - {
+            entry.handle.slot for entry in self._entries.values() if entry.handle not in victim_handles
+        }
+        slot = min(available_slots)
+        for entry in victims:
+            self._remove(entry)
+        victim_pages = {page for entry in victims for page in entry.handle.pages}
+        choices = sorted(retired_selection) + sorted(victim_pages) + sorted(self._free - victim_pages)
+        pages = tuple(choices[:count])
+        self._free.difference_update(pages)
+        surplus = tuple(sorted(victim_pages - set(pages)))
+        if surplus and dependencies:
+            self._free.difference_update(surplus)
+            self._retired_pages.append((surplus, tuple(dependencies)))
+        self._generations[slot] += 1
+        handle = PageHandle(self._id, slot, self._generations[slot], key, PageKind.WEIGHT, size_bytes, pages)
+        self._entries[key] = _Entry(handle, "reserved", reuse_fences=tuple(dependencies),
+                                    ordered_stream=stream)
         return handle, True
 
     def resize_workspace(
@@ -302,10 +409,15 @@ class UnifiedPagedPool:
         self._entries[key] = _Entry(handle, "ready")
         return handle, True
 
-    def begin_transfer(self, handle: PageHandle, *, source: Any) -> None:
+    def begin_transfer(self, handle: PageHandle, *, source: Any, stream: Any = None) -> None:
         entry = self._entry(handle)
         if handle.kind is not PageKind.WEIGHT or entry.state != "reserved":
             raise RuntimeError("Only a reserved weight can start a transfer.")
+        if entry.ordered_stream is not None and (
+            getattr(stream, "device", None) != self.device
+            or getattr(stream, "cuda_stream", None) != entry.ordered_stream.cuda_stream
+        ):
+            raise RuntimeError("Ordered weight transfers must use their admission stream.")
         entry.state, entry.source = "transferring", source
 
     def finish_transfer(self, handle: PageHandle, fence: CompletionFence, *, source: Any) -> None:
@@ -337,7 +449,18 @@ class UnifiedPagedPool:
 
     def reap(self) -> None:
         """Reclaim only pages whose transfer or reader fence reports completion."""
+        pending_pages = []
+        for pages, fences in self._retired_pages:
+            if all(fence.query() for fence in fences):
+                self._free.update(pages)
+            else:
+                pending_pages.append((pages, fences))
+        self._retired_pages = pending_pages
+        self._retired_transfers = [(fence, source) for fence, source in self._retired_transfers
+                                   if not fence.query()]
         for key, entry in tuple(self._entries.items()):
+            if entry.reuse_fences and all(fence.query() for fence in entry.reuse_fences):
+                entry.reuse_fences = ()
             if entry.state in {"transferring", "failed"} and entry.fence is not None and entry.fence.query():
                 if entry.state == "failed":
                     if not entry.readers:
@@ -425,7 +548,8 @@ class UnifiedPagedPool:
         entries = [self._entry(handle) for handle in handles]
         if len({entry.handle.key for entry in entries}) != len(entries):
             raise ValueError("Invalidation contains duplicate page handles.")
-        if any(entry.readers or entry.writer or entry.state in {"transferring", "failed"} for entry in entries):
+        if any(entry.readers or entry.writer or entry.reuse_fences
+               or entry.state in {"transferring", "failed"} for entry in entries):
             raise RuntimeError("Cannot invalidate pages with outstanding use.")
         for entry in entries:
             self._remove(entry)
@@ -512,6 +636,8 @@ class UnifiedPagedPool:
             "workspace_bytes": sum(len(e.handle.pages) * self.page_bytes for e in self._entries.values()
                                    if e.handle.kind is PageKind.WORKSPACE),
             "pending_transfers": sum(e.state in {"transferring", "failed"} for e in self._entries.values()),
+            "retired_transfers": len(self._retired_transfers),
+            "retired_pages": sum(len(pages) for pages, _ in self._retired_pages),
             "reader_leases": sum(e.readers for e in self._entries.values()),
             "writer_leases": sum(e.writer for e in self._entries.values()),
         }
@@ -519,7 +645,9 @@ class UnifiedPagedPool:
     def close(self) -> None:
         if self._closed:
             return
-        if any(e.readers or e.writer or e.state in {"transferring", "failed"} for e in self._entries.values()):
+        if (self._retired_transfers or self._retired_pages
+                or any(e.readers or e.writer or e.reuse_fences or e.state in {"transferring", "failed"}
+                       for e in self._entries.values())):
             raise RuntimeError("Paged pool has outstanding transfer or reader leases.")
         self._entries.clear()
         self._storage = None

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any
@@ -124,9 +124,9 @@ class Magi2PackedPageBinding:
     Packed fields stay on the host. The arena accounts for the page table,
     padded gather workspace and one full layer of packed weights. CUDA Graph
     allocations, activations and temporary pinned host copies are separate.
-    Calls and teardown are serialized by this object. Each call waits on the
-    previous completion event before reclaiming pages or host staging and
-    copies group boundaries to the host for validation.
+    Calls and teardown are serialized by this object. Page reuse is ordered on
+    the execution stream, and a bounded queue limits outstanding host staging.
+    Group boundaries are validated on the device before graph replay.
     """
 
     def __init__(self, *, planner: Any, owner: str, max_arena_bytes: int,
@@ -158,6 +158,7 @@ class Magi2PackedPageBinding:
         self._stream = self._capture = self._capture_key = None
         self._static_rows = self._static_ends = None
         self._source_identity: dict[tuple[int, int, int], torch.Tensor] = {}
+        self._inflight: deque[Any] = deque()
         self._failed = self._closed = False
 
     @staticmethod
@@ -224,8 +225,6 @@ class Magi2PackedPageBinding:
         self._stream, self._layout = stream, layout
 
     def _stage(self, tensors: tuple[torch.Tensor, ...]) -> tuple[Any, ...]:
-        from mirai.core.training.residency.unified_paged_pool import PageKind
-
         for key in tuple(self._source_identity):
             if self._pool.current_handle(key) is None:
                 del self._source_identity[key]
@@ -243,7 +242,9 @@ class Magi2PackedPageBinding:
                 source.copy_(tensor)
                 if tensor._version != version:
                     raise RuntimeError("Paged MAGI expert fields changed during staging.")
-                handle, created = self._pool.request(key, field.size_bytes, kind=PageKind.WEIGHT, forecast=keys)
+                handle, created = self._pool.request_ordered_weight(
+                    key, field.size_bytes, stream=self._stream, forecast=keys,
+                )
                 if not created:
                     raise RuntimeError("Paged MAGI field ownership changed during staging.")
                 try:
@@ -259,6 +260,24 @@ class Magi2PackedPageBinding:
         if any(tensor._version != key[2] for tensor, key in zip(tensors, keys, strict=True)):
             raise RuntimeError("Paged MAGI expert fields changed during staging.")
         return tuple(handles)
+
+    def _apply_backpressure(self) -> None:
+        """Keep transfers and page-table staging bounded to two invocations."""
+        while self._inflight and self._inflight[0].query():
+            self._inflight.popleft()
+        if len(self._inflight) >= 2:
+            self._inflight[0].synchronize()
+            self._inflight.popleft()
+        self._pool.reap()
+
+    @staticmethod
+    def _validate_boundaries(ends: torch.Tensor, row_count: int) -> torch.Tensor:
+        valid = ((ends[0] >= 0) & torch.all(ends[1:] >= ends[:-1]) & (ends[-1] == row_count))
+        # A failed device assertion is asynchronous; keep any subsequent graph
+        # access in bounds even before the failure reaches the host.
+        safe = torch.where(valid, ends, torch.zeros_like(ends))
+        torch._assert_async(valid, "Paged MAGI group ends must be cumulative and cover all rows.")
+        return safe
 
     def _compute(self, store: Any, payload: tuple[torch.Tensor, ...]) -> torch.Tensor:
         from .grouped_moe import _ConfiguredSwiGlu7
@@ -287,13 +306,11 @@ class Magi2PackedPageBinding:
             if torch.cuda.is_current_stream_capturing():
                 raise ValueError("Paged MAGI graphs cannot run inside another CUDA capture.")
         layout, tensors = self._describe(store)
-        if ends.numel() != layout.groups or rows.shape[1] != layout.weight_shapes[0][1]:
+        if not ends.numel() or ends.numel() != layout.groups or rows.shape[1] != layout.weight_shapes[0][1]:
             raise ValueError("Paged MAGI graph input does not match the packed expert layout.")
-        boundaries = ends.tolist()
-        if (boundaries[-1] != rows.shape[0] or boundaries[0] < 0
-                or any(left > right for left, right in zip(boundaries, boundaries[1:]))):
-            raise ValueError("Paged MAGI group ends must be cumulative and cover all rows.")
         bucket = 1 << (rows.shape[0] - 1).bit_length()
+        if bucket > torch.iinfo(ends.dtype).max:
+            raise ValueError("Paged MAGI row bucket exceeds the group-end dtype.")
         key = (rows.dtype, rows.shape[1], bucket, ends.dtype, ends.numel())
         with self._lock:
             if self._closed or self._failed:
@@ -304,13 +321,12 @@ class Magi2PackedPageBinding:
                 raise ValueError("Paged MAGI layers must share the captured codec and field layout.")
             current = torch.cuda.current_stream(self.device)
             try:
-                if self._executor._last_use is not None:
-                    self._executor._last_use.synchronize()
-                self._pool.reap()
+                self._apply_backpressure()
                 self._stream.wait_stream(current)
                 handles = self._stage(tensors)
                 self._executor.publish(handles, stream=self._stream)
                 with torch.cuda.stream(self._stream):
+                    safe_ends = self._validate_boundaries(ends, rows.shape[0])
                     if self._capture is not None and self._capture_key != key:
                         self._executor.invalidate(self._capture, stream=self._stream)
                         self._executor._last_use.synchronize()
@@ -321,7 +337,7 @@ class Magi2PackedPageBinding:
                         self._static_ends = ends.new_empty(ends.shape)
                     self._static_rows.zero_()
                     self._static_rows[:rows.shape[0]].copy_(rows)
-                    self._static_ends.copy_(ends)
+                    self._static_ends.copy_(safe_ends)
                     self._static_ends[-1:].fill_(bucket)
                     if self._capture is None:
                         self._capture = self._executor.capture(
@@ -334,6 +350,7 @@ class Magi2PackedPageBinding:
                         result = result_lease.result()[:rows.shape[0]].clone()
                     finally:
                         result_lease.release()
+                    self._inflight.append(self._executor._last_use)
                 current.wait_stream(self._stream)
                 result.record_stream(current)
                 return result
@@ -353,6 +370,7 @@ class Magi2PackedPageBinding:
                 self._executor.close()
                 self._pool.close()
             self._source_identity.clear()
+            self._inflight.clear()
             self._capture = self._capture_key = None
             self._static_rows = self._static_ends = None
             self._pool = self._executor = self._workspace = self._layout = None
