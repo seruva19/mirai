@@ -860,6 +860,12 @@ class InferenceSession:
             "ab_sparse", "hva", "spade",
         }
         cecar_path = str(getattr(self.cfg.inference, "cecar_predictor_path", "") or "").strip()
+        if str(getattr(self.cfg.inference, "expert_folding_mode", "off")) == "scalar_folding" and (
+            str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense"
+            or esea_path or allot_path or cecar_path
+            or float(getattr(self.cfg.inference, "rhymeflow_keyframe_density", 1.0)) != 1.0
+        ):
+            raise ValueError("Scalar folding requires dense attention and competing routing or sampling policies off.")
         if cecar_path and (
             not self.use_native or decode_latent_path or task_key != TEXT_TO_VIDEO or refine is not None
             or cfg_mode_key != "sequential" or cfg_schedule.enabled or diffusion_cache is not None

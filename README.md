@@ -299,6 +299,10 @@ configuration and compatibility rules are documented in
   request-specific subset after two denoising steps and drops excluded routed
   contributions. It is disabled by default and requires model-matched,
   paired held-out quality evidence before use.
+- **Calibrated scalar expert folding** — An experimental native LingBot
+  inference reference replaces excluded routed experts with calibrated scalar
+  projections of retained experts. It is default-off and requires a complete
+  model- and adapter-matched bundle and paired held-out quality evidence.
 - **Operational runtime controls** — Synthetic-step dry-run diagnostics,
   structured metrics/events, resource telemetry, and GPU leases. Dry-run still
   constructs the configured model and therefore requires its model assets and

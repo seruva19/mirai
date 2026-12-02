@@ -390,6 +390,7 @@ class InferenceConfig:
     temporal_expert_feature_cache_capacity_gib: float = 0.0
     temporal_expert_cpu_max_misses: int = 0
     expert_folding_mode: str = "off"
+    expert_folding_bundle_path: str = ""
     # Bound routed-expert activation workspace without changing routing.
     moe_token_chunk_size: int = 0
     # Inference-entrypoint frozen-weight block residency. 0 keeps the denoiser
@@ -874,6 +875,7 @@ class TrainingConfig:
                 "temporal_expert_feature_cache_capacity_gib",
                 "temporal_expert_cpu_max_misses",
                 "expert_folding_mode",
+                "expert_folding_bundle_path",
                 "moe_token_chunk_size",
                 "blocks_to_swap",
                 "block_swap_mode",
@@ -930,8 +932,14 @@ class TrainingConfig:
         if inference_moe_token_chunk_size < 0:
             raise ConfigError("inference.moe_token_chunk_size must be >= 0.")
         expert_folding_mode = str(inference_table.get("expert_folding_mode", "off")).strip().lower()
-        if expert_folding_mode not in {"off", "video_warmup_pruning"}:
-            raise ConfigError("inference.expert_folding_mode must be 'off' or 'video_warmup_pruning'.")
+        if expert_folding_mode not in {"off", "video_warmup_pruning", "scalar_folding"}:
+            raise ConfigError("inference.expert_folding_mode must be off, video_warmup_pruning, or scalar_folding.")
+        folding_bundle = inference_table.get("expert_folding_bundle_path", "")
+        if not isinstance(folding_bundle, str):
+            raise ConfigError("inference.expert_folding_bundle_path must be a string.")
+        folding_bundle = folding_bundle.strip()
+        if bool(folding_bundle) != (expert_folding_mode == "scalar_folding"):
+            raise ConfigError("inference.expert_folding_bundle_path is required only for scalar_folding.")
         temporal_feature_cache = inference_table.get("temporal_expert_feature_cache", False)
         if not isinstance(temporal_feature_cache, bool):
             raise ConfigError("inference.temporal_expert_feature_cache must be a boolean.")
@@ -4248,6 +4256,7 @@ class TrainingConfig:
                 temporal_expert_feature_cache_capacity_gib=temporal_capacity,
                 temporal_expert_cpu_max_misses=temporal_cpu_max_misses,
                 expert_folding_mode=expert_folding_mode,
+                expert_folding_bundle_path=folding_bundle,
                 moe_token_chunk_size=inference_moe_token_chunk_size,
                 blocks_to_swap=inference_blocks_to_swap,
                 block_swap_mode=inference_block_swap_mode,

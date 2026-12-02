@@ -1935,7 +1935,9 @@ enforce the shared device budget; this bound does not describe total VRAM use.
 
 - **Type:** str
 - **Default:** `"off"`
-- **Allowed / range:** `"off"`, `"video_warmup_pruning"`
+- **Allowed / range:** `"off"`, `"video_warmup_pruning"`, `"scalar_folding"`
+
+`off` leaves the existing inference path unchanged.
 
 `video_warmup_pruning` is an experimental, lossy video-specific adaptation of
 request-dependent expert selection. It observes native top-k routes separately
@@ -1963,7 +1965,76 @@ unscheduled CFG, eager direct packed INT8 SwiGLU experts with
 model tensors must be materialized. Feature caches, token chunking, alternate
 expert implementations and runtime overrides are incompatible. State is new
 for every generation, and model tensor changes during a generation fail
-explicitly. `off` leaves the existing inference path unchanged.
+explicitly.
+
+`scalar_folding` is an experimental, lossy calibration-based reference. For
+each original native Top-K slot it retains the source expert, or replaces an
+excluded source with the retained target having minimum calibrated squared
+error (ties use the lower target index). The original gate score is multiplied
+by that source-to-target scalar; there is no reselection or renormalization.
+Negative scalars are valid, and repeated targets remain distinct additive
+slots. Retaining every expert preserves the original selected-expert path.
+The shared expert path is unchanged. No quality or latency claim is made.
+
+The mode requires `expert_folding_bundle_path` and registered paired held-out
+evidence at `agent/evidence/scalar_expert_folding.json`. No evidence is bundled,
+so normal inference fails closed until an exact match is registered. The
+supported runtime is eager native LingBot text-to-video, BF16, resident model,
+sequential unscheduled CFG, dense attention, materialized packed INT8 SwiGLU
+experts with chunked dequantization (chunk size at least 2), contiguous
+materialized model tensors, and direct
+host-preprocessed vectorized BMM execution. Expert device or feature caches,
+expert LoRA, expert aliases and pruning, token chunking, alternate routing,
+scheduled/sparse inference, and paired or batched CFG are unsupported. Other
+LoRA adapters are bound to their actual tensors and runtime scaling; dynamic
+adapter gates are unsupported. Device and Sonic dispatch preprocessing are
+rejected because their token-choice capacity bound does not cover duplicate
+targets. Each generation checks for changes to model tensors, runtime options,
+adapter state and expert layout. The reference synchronizes for route checks
+and host dispatch and has no performance guarantee.
+
+To prepare a bundle, load the exact evaluation model and obtain
+`scalar_folding_lineage(pipeline)` from
+[`scalar_expert_folding.py`](mirai/core/models/lingbot_video/scalar_expert_folding.py).
+On calibration data, collect every expert's output on the same input samples
+for each named layer as `[expert, sample, channel]`; do not use the held-out
+evaluation split. Use `calibrate_scalar_projectors` with a `ProjectorLineage`
+containing the returned baseline and adapter fingerprints, a `sha256:` digest
+of the calibration manifest, and the layer name. Build a `ScalarFoldingLayer`
+from each returned projector, its exact returned layout, and a sorted nonempty
+tuple of retained expert IDs. Put every layer in a `ScalarFoldingBundle` with
+those same three fingerprints and call `save(path)`. The loader checks layer
+coverage, bounds and provenance before accepting the bundle.
+
+For evaluation before evidence exists, use the explicit
+`scalar_folding_evaluation(pipeline, path, device)` context and pass its run as
+`temporal_expert_run` to `run_native_denoise_loop` with sequential CFG. Run
+the corresponding baseline without that context using the same seeds, prompts,
+geometry, model and adapter settings. This context is for controlled measurement;
+normal configured inference always enforces the evidence gate. Record a held-out
+split SHA-256 fingerprint distinct from the calibration manifest fingerprint,
+metric direction, and paired baseline/candidate scores using
+the routing-topology evidence schema. Set `feature` to `scalar_expert_folding`,
+`baseline_artifact_fingerprint` to `scalar_folding_baseline_fingerprint(bundle)`,
+and `candidate_artifact_fingerprint` to
+`scalar_folding_candidate_fingerprint(bundle)` from
+[`dynamic_expert_folding.py`](mirai/core/moe/runtime/dynamic_expert_folding.py).
+The candidate digest includes the exact bundle and folding policy; a changed
+mapping, scalar, calibration fingerprint or layout requires new evidence.
+Measure paired quality, latency, peak VRAM and peak host RAM for a representative
+video workload before use.
+
+### `expert_folding_bundle_path`
+
+- **Type:** str
+- **Default:** `""`
+- **Allowed / range:** a scalar-folding JSON bundle path when
+  `expert_folding_mode="scalar_folding"`; empty for all other modes.
+
+The versioned bundle contains exact model, runtime adapter, calibration and
+per-layer layout lineage, full scalar/error matrices, sample counts and retained
+IDs. It is validated against the loaded runtime and the held-out evidence before
+any expert route is changed.
 
 ### `moe_token_chunk_size`
 

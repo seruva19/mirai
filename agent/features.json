@@ -6382,6 +6382,44 @@
       "promotion_evidence": ""
     },
     {
+      "name": "scalar_expert_folding",
+      "kind": "routing_topology",
+      "owner": "mirai/core/moe/runtime/dynamic_expert_folding.py",
+      "check": "moe_routing",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "held_out_evidence",
+        "documentation"
+      ],
+      "symbols": [
+        "ScalarFoldingBundle",
+        "scalar_folding_candidate_fingerprint"
+      ],
+      "config_keys": [
+        "inference.expert_folding_mode",
+        "inference.expert_folding_bundle_path"
+      ],
+      "disabled_config": {
+        "inference.expert_folding_mode": "off",
+        "inference.expert_folding_bundle_path": ""
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/dynamic_expert_folding.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Calibrated scalar expert folding",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2608.24938",
+      "promotion_evidence": ""
+    },
+    {
       "name": "scheduled_balance_loss_relaxation",
       "kind": "moe_policy",
       "owner": "mirai/core/moe/adaptation/balance_schedule.py",

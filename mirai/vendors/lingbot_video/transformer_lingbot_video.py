@@ -2007,6 +2007,10 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         drop_slots: Optional[bool] = None,
         token_offset: int = 0,
     ) -> torch.Tensor:
+        folding = getattr(self, "_mirai_scalar_folding", None)
+        if folding is not None:
+            run, name = folding
+            top_scores, top_indices = run.remap(name, tokens, top_scores, top_indices)
         dispatch_num_experts = int(getattr(self.experts, "num_experts", self.router.num_experts))
         routes_are_physical = not bool(
             getattr(self.experts, "manages_logical_expert_routes", False)

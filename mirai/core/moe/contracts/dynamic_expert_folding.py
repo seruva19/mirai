@@ -17,12 +17,16 @@ from mirai.core.moe.runtime.dynamic_expert_folding import (
     ExactExpertCompletion,
     ResidencyObservation,
     ScalarProjectorArtifact,
+    ScalarFoldingBundle,
+    ScalarFoldingLayer,
     VideoWarmupPruner,
     calibrate_scalar_projectors,
     fold_routes_reference,
     model_state_fingerprint,
     rank_residency_savings,
     resolve_expert_miss,
+    scalar_folding_baseline_fingerprint,
+    scalar_folding_candidate_fingerprint,
     run_pruned_reference,
     warmup_candidate_fingerprint,
 )
@@ -61,6 +65,10 @@ def test_calibrated_projector_round_trip_and_lineage(tmp_path):
         ScalarProjectorArtifact.load(path, expected=ProjectorLineage("changed", "adapter", "data", "layer"))
     with pytest.raises(ValueError, match="nonzero energy"):
         calibrate_scalar_projectors(torch.zeros(2, 1, 2), lineage=lineage, max_experts=2)
+    overflowing = ScalarProjectorArtifact(lineage, ((1.0, 1e40), (1.0, 1.0)),
+                                           ((0.0, 0.0), (0.0, 0.0)), 1)
+    with pytest.raises(ValueError, match="representable"):
+        fold_routes_reference(torch.tensor([[1.0]]), torch.tensor([[0]]), (1,), overflowing)
 
 
 def test_warmup_branch_isolation_resume_and_drop_mass():
@@ -240,3 +248,179 @@ def test_runtime_evidence_gate_is_model_bound(tmp_path, monkeypatch):
         model.weight.add_(1)
     with pytest.raises(ValueError, match="does not match"):
         dynamic.require_warmup_pruning_evidence(model)
+
+
+def _scalar_native_fixture(device):
+    from types import SimpleNamespace
+
+    from mirai.core.models.adapters.lora import LoRALinear
+    from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
+    from mirai.core.moe.runtime.kernels import TorchChunkedKernelBackend
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
+    from mirai.vendors.lingbot_video.transformer_lingbot_video import LingBotVideoSparseMoeBlock
+
+    ffn = LingBotVideoSparseMoeBlock(hidden_size=8, intermediate_size=12, num_experts=3, top_k=2,
+                                    moe_intermediate_size=12, score_func="softmax", norm_topk_prob=True,
+                                    n_group=None, topk_group=None, routed_scaling_factor=1.0, n_shared_experts=0)
+    owner = CompressedGroupedExperts.from_empty(num_experts=3, group_sizes=4, quant_format="int8",
+                                                expert_weight_access="chunked_dequant", expert_dequant_chunk_size=2)
+    for key, shape in (("w1", (3, 12, 8)), ("w3", (3, 12, 8)), ("w2", (3, 8, 12))):
+        owner.load_dense_weight(key, torch.randn(shape) * 0.1)
+    ffn.experts = owner
+    ffn._mirai_moe_kernel_backend = TorchChunkedKernelBackend()
+    layer = torch.nn.Module()
+    layer.ffn = ffn
+    transformer = torch.nn.Module()
+    transformer.config = SimpleNamespace(hidden_size=8, num_experts=3)
+    transformer.blocks = torch.nn.ModuleList([layer])
+    transformer.adapter = LoRALinear(torch.nn.Linear(8, 8), rank=2, alpha=2)
+    transformer = transformer.to(device).eval()
+    policy = MoEOptimizationPolicy(expert_weight_access="chunked_dequant", expert_dequant_chunk_size=2,
+                                   moe_gemm_backend_forward="bmm")
+    pipeline = SimpleNamespace(transformer=transformer, _moe_optimization_policy=policy,
+                               _moe_routing_mode="token_choice", _cache_aware_routing_mode="off")
+    return pipeline, ffn, owner
+
+
+def _scalar_bundle(pipeline, retained=(0,)):
+    from mirai.core.models.lingbot_video.scalar_expert_folding import scalar_folding_lineage
+
+    lineage = scalar_folding_lineage(pipeline)
+    calibration = "sha256:" + "c" * 64
+    name = "blocks.0.ffn"
+    projector = calibrate_scalar_projectors(
+        torch.tensor([[[1., 2.]], [[-2., -4.]], [[3., 6.]]]),
+        lineage=ProjectorLineage(lineage["baseline_fingerprint"], lineage["adapter_fingerprint"], calibration, name),
+        max_experts=3,
+    )
+    bundle = ScalarFoldingBundle(lineage["baseline_fingerprint"], lineage["adapter_fingerprint"], calibration,
+                                 {name: ScalarFoldingLayer(lineage["layout"][name], retained, projector)})
+    return bundle, lineage
+
+
+def test_scalar_bundle_rejects_stale_incomplete_and_malformed_lineage(tmp_path):
+    pipeline, _, _ = _scalar_native_fixture(torch.device("cpu"))
+    bundle, lineage = _scalar_bundle(pipeline)
+    path = tmp_path / "bundle.json"
+    bundle.save(path)
+    load = lambda: ScalarFoldingBundle.load(path, baseline=lineage["baseline_fingerprint"],  # noqa: E731
+                                            adapter=lineage["adapter_fingerprint"], layout=lineage["layout"])
+    assert load() == bundle
+    with pytest.raises(ValueError, match="lineage"):
+        ScalarFoldingBundle.load(path, baseline="sha256:" + "a" * 64,
+                                 adapter=lineage["adapter_fingerprint"], layout=lineage["layout"])
+    changed = bundle.to_mapping()
+    changed["layers"]["blocks.0.ffn"]["projector"]["scales"][0].pop()
+    path.write_text(json.dumps(changed), encoding="utf-8")
+    with pytest.raises(ValueError, match="dimensions"):
+        load()
+    changed = bundle.to_mapping()
+    changed["layers"] = {}
+    path.write_text(json.dumps(changed), encoding="utf-8")
+    with pytest.raises(ValueError, match="coverage"):
+        load()
+    path.write_text('{"schema_version":1,"schema_version":1}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate"):
+        load()
+    path.write_bytes(b" " * (1024 * 1024 + 64 * 9 + 1))
+    with pytest.raises(ValueError, match="size bound"):
+        load()
+
+
+def test_scalar_config_and_unsupported_native_dispatch_fail_closed():
+    from dataclasses import replace
+
+    from mirai.core.models.lingbot_video.scalar_expert_folding import scalar_folding_layout
+
+    with pytest.raises(ConfigError, match="bundle_path"):
+        TrainingConfig.from_dict({"inference": {"expert_folding_mode": "scalar_folding"}})
+    with pytest.raises(ConfigError, match="bundle_path"):
+        TrainingConfig.from_dict({"inference": {"expert_folding_bundle_path": "bundle.json"}})
+    config = TrainingConfig.from_dict({"inference": {"expert_folding_mode": "scalar_folding",
+                                                    "expert_folding_bundle_path": "bundle.json"}})
+    assert config.inference.expert_folding_mode == "scalar_folding"
+    pipeline, _, _ = _scalar_native_fixture(torch.device("cpu"))
+    for mode in ("device", "sonic"):
+        pipeline._moe_optimization_policy = replace(pipeline._moe_optimization_policy, moe_dispatch_preprocess=mode)
+        with pytest.raises(ValueError, match="host vectorized"):
+            scalar_folding_layout(pipeline)
+
+
+def test_scalar_evidence_binds_bundle_and_adapter_runtime(tmp_path, monkeypatch):
+    from mirai.core.models.lingbot_video.scalar_expert_folding import scalar_folding_lineage
+
+    pipeline, _, _ = _scalar_native_fixture(torch.device("cpu"))
+    bundle, lineage = _scalar_bundle(pipeline)
+    root = tmp_path / "project"
+    monkeypatch.setattr(dynamic, "__file__", str(root / "mirai/core/moe/runtime/dynamic_expert_folding.py"))
+    with pytest.raises(RuntimeError, match="quality evidence"):
+        dynamic.require_scalar_folding_evidence(bundle)
+    evidence_path = root / "agent/evidence/scalar_expert_folding.json"
+    evidence_path.parent.mkdir(parents=True)
+    evidence = {"schema_version": 1, "feature": "scalar_expert_folding", "metric": "score",
+                "direction": "higher_is_better", "held_out_split_fingerprint": "sha256:" + "d" * 64,
+                "baseline_artifact_fingerprint": scalar_folding_baseline_fingerprint(bundle),
+                "candidate_artifact_fingerprint": scalar_folding_candidate_fingerprint(bundle),
+                "pairs": [{"pair_id": "one", "baseline": 0.8, "candidate": 0.8}]}
+    evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+    dynamic.require_scalar_folding_evidence(bundle)
+    altered, _ = _scalar_bundle(pipeline, retained=(1,))
+    with pytest.raises(ValueError, match="bundle"):
+        dynamic.require_scalar_folding_evidence(altered)
+    evidence["held_out_split_fingerprint"] = bundle.calibration_fingerprint
+    evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+    with pytest.raises(ValueError, match="bundle"):
+        dynamic.require_scalar_folding_evidence(bundle)
+    evidence["held_out_split_fingerprint"] = "sha256:" + "d" * 64
+    evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+    pipeline.transformer.adapter.set_lora_scale(0.5)
+    assert scalar_folding_lineage(pipeline)["adapter_fingerprint"] != lineage["adapter_fingerprint"]
+    path = tmp_path / "bundle.json"
+    bundle.save(path)
+    actual = scalar_folding_lineage(pipeline)
+    with pytest.raises(ValueError, match="lineage"):
+        ScalarFoldingBundle.load(path, baseline=actual["baseline_fingerprint"],
+                                 adapter=actual["adapter_fingerprint"], layout=actual["layout"])
+    pipeline.transformer.config.hidden_size = 9
+    assert scalar_folding_lineage(pipeline)["baseline_fingerprint"] != actual["baseline_fingerprint"]
+
+
+def test_scalar_native_slots_preserve_signed_duplicate_contributions_and_identity():
+    from mirai.core.models.lingbot_video.scalar_expert_folding import ScalarFoldingRun
+    from mirai.core.moe.runtime.specs import active_moe_optimization_policy
+
+    device = torch.device("cpu")
+    pipeline, ffn, owner = _scalar_native_fixture(device)
+    tokens = torch.randn(2, 8, dtype=torch.bfloat16)
+    indices = torch.tensor([[0, 1], [2, 1]])
+    scores = torch.tensor([[0.7, 0.3], [0.2, 0.8]])
+    bundle, _ = _scalar_bundle(pipeline)
+    run = ScalarFoldingRun(pipeline, bundle, device)
+    ffn._mirai_scalar_folding = (run, "blocks.0.ffn")
+    with torch.inference_mode(), active_moe_optimization_policy(pipeline._moe_optimization_policy):
+        run.begin_branch(0, "cond")
+        actual = ffn._run_selected_experts(tokens, scores, indices)
+        run.end_branch()
+        ids = torch.tensor([0])
+        values = owner._run_expert_chunk(tokens.unsqueeze(0), [0], ids, device=device)[0]
+        expected = (values.float() * torch.tensor([[0.1], [-1.0]])).to(tokens.dtype)
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-3)
+        for branch in ("uncond", "cond"):
+            run.begin_branch(0 if branch == "uncond" else 1, branch)
+            ffn._run_selected_experts(tokens, scores, indices)
+            run.end_branch()
+        pipeline.transformer.adapter.set_lora_scale(0.5)
+        with pytest.raises(RuntimeError, match="adapter"):
+            run.begin_branch(2, "cond")
+    del ffn._mirai_scalar_folding
+
+    full, _ = _scalar_bundle(pipeline, retained=(0, 1, 2))
+    full_run = ScalarFoldingRun(pipeline, full, device)
+    with torch.inference_mode(), active_moe_optimization_policy(pipeline._moe_optimization_policy):
+        baseline = ffn._run_selected_experts(tokens, scores, indices)
+        ffn._mirai_scalar_folding = (full_run, "blocks.0.ffn")
+        full_run.begin_branch(0, "cond")
+        identity = ffn._run_selected_experts(tokens, scores, indices)
+        full_run.end_branch()
+        assert torch.equal(identity, baseline)
+    del ffn._mirai_scalar_folding

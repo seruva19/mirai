@@ -286,10 +286,161 @@ def fold_routes_reference(
         target = source if source in retained else min(retained, key=lambda x: (artifact.errors[source][x], x))
         destination.append(target)
         factor.append(1.0 if source == target else artifact.scales[source][target])
+    if not scores.is_floating_point() or any(abs(value) > torch.finfo(scores.dtype).max for value in factor):
+        raise ValueError("Projector scales are not representable in the route-score dtype.")
     target_table = torch.tensor(destination, device=indices.device, dtype=indices.dtype)
     scale_table = torch.tensor(factor, device=scores.device, dtype=scores.dtype)
+    if not bool(torch.isfinite(scale_table).all()):
+        raise ValueError("Projector scales are not representable in the route-score dtype.")
     lookup = indices.long()
-    return scores * scale_table[lookup], target_table[lookup]
+    folded_scores = scores * scale_table[lookup]
+    if not bool(torch.isfinite(folded_scores).all()):
+        raise ValueError("Scalar folding produced non-finite route scores.")
+    return folded_scores, target_table[lookup]
+
+
+def _sha256_fingerprint(value: object) -> bool:
+    return (isinstance(value, str) and len(value) == 71 and value.startswith("sha256:")
+            and all(char in "0123456789abcdef" for char in value[7:]))
+
+
+@dataclass(frozen=True)
+class ScalarFoldingLayer:
+    """One layer's retained experts and calibration for a fixed native layout."""
+
+    layout: dict[str, Any]
+    retained: tuple[int, ...]
+    projector: ScalarProjectorArtifact
+
+    def __post_init__(self) -> None:
+        count = len(self.projector.scales)
+        if (not isinstance(self.layout, dict) or self.layout.get("num_experts") != count
+                or not self.retained or any(type(value) is not int for value in self.retained)
+                or tuple(sorted(set(self.retained))) != self.retained
+                or any(value < 0 or value >= count for value in self.retained)):
+            raise ValueError("Invalid scalar-folding layer layout or retained expert IDs.")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {"layout": self.layout, "retained": list(self.retained), "projector": self.projector.to_mapping()}
+
+
+@dataclass(frozen=True)
+class ScalarFoldingBundle:
+    """Complete layer map bound to model tensors, adapter state and calibration."""
+
+    baseline_fingerprint: str
+    adapter_fingerprint: str
+    calibration_fingerprint: str
+    layers: dict[str, ScalarFoldingLayer]
+
+    def __post_init__(self) -> None:
+        if (not all(_sha256_fingerprint(value) for value in (
+                self.baseline_fingerprint, self.adapter_fingerprint, self.calibration_fingerprint))
+                or not isinstance(self.layers, dict) or not self.layers):
+            raise ValueError("Scalar folding requires model, adapter and calibration SHA-256 lineage and layers.")
+        for name, layer in self.layers.items():
+            expected = ProjectorLineage(self.baseline_fingerprint, self.adapter_fingerprint,
+                                        self.calibration_fingerprint, name)
+            if not isinstance(name, str) or not name or not isinstance(layer, ScalarFoldingLayer):
+                raise ValueError("Invalid scalar-folding layer entry.")
+            if layer.projector.lineage != expected:
+                raise ValueError("Scalar-folding projector lineage mismatch.")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {"schema_version": 1, "baseline_fingerprint": self.baseline_fingerprint,
+                "adapter_fingerprint": self.adapter_fingerprint,
+                "calibration_fingerprint": self.calibration_fingerprint,
+                "layers": {name: layer.to_mapping() for name, layer in sorted(self.layers.items())}}
+
+    def fingerprint(self) -> str:
+        encoded = json.dumps(self.to_mapping(), sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+    def save(self, path: str | Path) -> None:
+        Path(path).write_text(json.dumps(self.to_mapping(), sort_keys=True, indent=2, allow_nan=False) + "\n",
+                              encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str | Path, *, baseline: str, adapter: str,
+             layout: dict[str, dict[str, Any]]) -> ScalarFoldingBundle:
+        counts = [row.get("num_experts") for row in layout.values()]
+        if (not counts or len(counts) > 256 or any(type(n) is not int or not 1 <= n <= 512 for n in counts)
+                or sum(n * n for n in counts) > 8_000_000):
+            raise ValueError("Scalar-folding runtime layout exceeds the artifact bounds.")
+        max_bytes = min(512 * 1024 * 1024, 1024 * 1024 + 64 * sum(n * n for n in counts))
+        source = Path(path)
+        if source.stat().st_size > max_bytes:
+            raise ValueError("Scalar-folding bundle exceeds the layout-dependent size bound.")
+        with source.open("rb") as handle:
+            raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError("Scalar-folding bundle exceeds the layout-dependent size bound.")
+
+        def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Scalar-folding bundle contains duplicate keys.")
+                result[key] = value
+            return result
+
+        payload = json.loads(raw, object_pairs_hook=unique_object)
+        if (not isinstance(payload, dict) or set(payload) != {"schema_version", "baseline_fingerprint",
+                "adapter_fingerprint", "calibration_fingerprint", "layers"}
+                or type(payload["schema_version"]) is not int or payload["schema_version"] != 1
+                or payload["baseline_fingerprint"] != baseline or payload["adapter_fingerprint"] != adapter
+                or not _sha256_fingerprint(payload["calibration_fingerprint"])
+                or not isinstance(payload["layers"], dict) or set(payload["layers"]) != set(layout)):
+            raise ValueError("Scalar-folding bundle schema, lineage or layer coverage mismatch.")
+        layers = {}
+        for name, row in payload["layers"].items():
+            if (not isinstance(row, dict) or set(row) != {"layout", "retained", "projector"}
+                    or json.dumps(row["layout"], sort_keys=True) != json.dumps(layout[name], sort_keys=True)
+                    or not isinstance(row["retained"], list)
+                    or not isinstance(row["projector"], dict)):
+                raise ValueError("Scalar-folding layer layout or schema mismatch.")
+            projector_row = row["projector"]
+            count = layout[name]["num_experts"]
+            if (set(projector_row) != {"schema_version", "lineage", "scales", "errors", "samples"}
+                    or any(not isinstance(projector_row.get(key), list) or len(projector_row[key]) != count
+                           or any(not isinstance(values, list) or len(values) != count
+                                  or any(type(value) not in (int, float) for value in values)
+                                  for values in projector_row[key]) for key in ("scales", "errors"))):
+                raise ValueError("Scalar-folding projector dimensions or values are invalid.")
+            expected = ProjectorLineage(baseline, adapter, payload["calibration_fingerprint"], name)
+            try:
+                projector = ScalarProjectorArtifact.from_mapping(projector_row, expected=expected)
+                layers[name] = ScalarFoldingLayer(row["layout"], tuple(row["retained"]), projector)
+            except (KeyError, TypeError, OverflowError) as exc:
+                raise ValueError("Invalid scalar-folding projector artifact.") from exc
+        return cls(baseline, adapter, payload["calibration_fingerprint"], layers)
+
+
+def scalar_folding_candidate_fingerprint(bundle: ScalarFoldingBundle) -> str:
+    """Bind evidence to the exact bundle and deterministic minimum-error policy."""
+    payload = "mirai.scalar_expert_folding.min_error.v1\0" + bundle.fingerprint()
+    return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
+
+
+def scalar_folding_baseline_fingerprint(bundle: ScalarFoldingBundle) -> str:
+    payload = ("mirai.scalar_expert_folding.baseline.v1\0" + bundle.baseline_fingerprint
+               + "\0" + bundle.adapter_fingerprint)
+    return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
+
+
+def require_scalar_folding_evidence(bundle: ScalarFoldingBundle) -> None:
+    from mirai.core.features import load_routing_topology_evidence
+
+    path = Path(__file__).resolve().parents[4] / "agent/evidence/scalar_expert_folding.json"
+    if not path.is_file():
+        raise RuntimeError("Scalar folding requires registered paired held-out quality evidence.")
+    evidence = load_routing_topology_evidence(path)
+    if (evidence.feature != "scalar_expert_folding" or evidence.mean_quality_delta < 0
+            or not _sha256_fingerprint(evidence.held_out_split_fingerprint)
+            or evidence.held_out_split_fingerprint == bundle.calibration_fingerprint
+            or evidence.baseline_artifact_fingerprint != scalar_folding_baseline_fingerprint(bundle)
+            or evidence.candidate_artifact_fingerprint != scalar_folding_candidate_fingerprint(bundle)):
+        raise ValueError("Scalar-folding evidence does not match the model and bundle or shows a quality regression.")
 
 
 class VideoWarmupPruner:

@@ -93,3 +93,43 @@ def test_cuda_reader_fence_and_late_load_generation():
     cache.clear()
     assert not ticket.publish(value, fence=fence)
     torch.testing.assert_close(result.cpu(), value[0].cpu())
+
+
+def test_cuda_native_scalar_folding_signed_duplicates_and_full_retention(tmp_path):
+    from mirai.core.models.lingbot_video.scalar_expert_folding import (
+        ScalarFoldingRun, scalar_folding_evaluation,
+    )
+    from mirai.core.moe.contracts.dynamic_expert_folding import _scalar_bundle, _scalar_native_fixture
+    from mirai.core.moe.runtime.specs import active_moe_optimization_policy
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("BF16 requires SM80+")
+    pipeline, ffn, owner = _scalar_native_fixture(device)
+    tokens = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
+    indices = torch.tensor([[0, 1], [2, 1], [1, 2], [2, 0]], device=device)
+    scores = torch.tensor([[0.7, 0.3], [0.2, 0.8], [0.5, 0.5], [0.4, 0.6]], device=device)
+    bundle, _ = _scalar_bundle(pipeline)
+    path = tmp_path / "bundle.json"
+    bundle.save(path)
+    with torch.inference_mode(), active_moe_optimization_policy(pipeline._moe_optimization_policy):
+        with scalar_folding_evaluation(pipeline, str(path), device) as run:
+            run.begin_branch(0, "cond")
+            actual = ffn._run_selected_experts(tokens, scores, indices)
+            run.end_branch()
+            values = owner._run_expert_chunk(tokens.unsqueeze(0), [0], torch.tensor([0], device=device),
+                                             device=device)[0]
+            factors = torch.tensor([[0.1], [-1.0], [0.5], [1.8]], device=device)
+            torch.testing.assert_close(actual, (values.float() * factors).to(tokens.dtype), rtol=3e-2, atol=3e-3)
+        assert not hasattr(ffn, "_mirai_scalar_folding")
+        baseline = ffn._run_selected_experts(tokens, scores, indices)
+        full, _ = _scalar_bundle(pipeline, retained=(0, 1, 2))
+        identity = ScalarFoldingRun(pipeline, full, device)
+        ffn._mirai_scalar_folding = (identity, "blocks.0.ffn")
+        try:
+            identity.begin_branch(0, "cond")
+            actual = ffn._run_selected_experts(tokens, scores, indices)
+            identity.end_branch()
+            assert torch.equal(actual, baseline)
+        finally:
+            del ffn._mirai_scalar_folding

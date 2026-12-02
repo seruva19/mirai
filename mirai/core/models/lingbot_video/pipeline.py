@@ -4536,8 +4536,18 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         use_prefetch = self._moe_optimization_policy.expert_device_cache_policy in {"oled_temporal", "mira_hot_stage"}
         use_learned = bool(getattr(inference, "learned_expert_prefetch", False))
         folding_mode = str(getattr(inference, "expert_folding_mode", "off")).strip().lower()
-        if folding_mode not in {"off", "video_warmup_pruning"}:
+        if folding_mode not in {"off", "video_warmup_pruning", "scalar_folding"}:
             raise ValueError("Unsupported expert folding mode.")
+        if folding_mode == "scalar_folding":
+            if use_features or use_prefetch or use_learned:
+                raise ValueError("Scalar folding cannot be combined with temporal feature or weight caching.")
+            if torch.cuda.get_device_capability(target) < (8, 0):
+                raise ValueError("Scalar folding requires CUDA SM80+.")
+            from mirai.core.models.lingbot_video.scalar_expert_folding import scalar_folding_execution
+
+            with scalar_folding_execution(self, inference.expert_folding_bundle_path, target) as run:
+                yield run
+            return
         use_pruning = folding_mode == "video_warmup_pruning"
         if use_learned and (
             not use_prefetch or use_features or use_pruning
