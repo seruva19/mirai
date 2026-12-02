@@ -707,6 +707,7 @@ class MemoryConfig:
     router_quantization: str = "disabled"
     router_quantization_calibration_path: str = ""
     moe_kernel_backend: str = "auto"
+    flashinfer_graph_max_tokens: int = 0
     cuda_memory_fraction: float = 1.0
     minimum_system_memory_gib: float = 0.0
     block_swap_memory_check_interval_seconds: float = 0.0
@@ -1737,6 +1738,7 @@ class TrainingConfig:
             "router_quantization",
             "router_quantization_calibration_path",
             "moe_kernel_backend",
+            "flashinfer_graph_max_tokens",
             "cuda_memory_fraction",
             "minimum_system_memory_gib",
             "block_swap_memory_check_interval_seconds",
@@ -3705,6 +3707,9 @@ class TrainingConfig:
                 compliance_table.get("require_rights_attestation", True)
             ),
         )
+        graph_tokens = memory_table.get("flashinfer_graph_max_tokens", 0)
+        if type(graph_tokens) is not int or not 0 <= graph_tokens <= 8192:
+            raise ValueError("memory.flashinfer_graph_max_tokens must be an integer in [0, 8192].")
         # Resolve the canonical frozen-weight quantization selector.
         _fwq_raw = str(memory_table.get("frozen_weight_quantization", "none")).strip().lower()
         _nvfp4_scale_rule = str(memory_table.get("nvfp4_scale_rule", "standard")).strip().lower()
@@ -3817,6 +3822,7 @@ class TrainingConfig:
                 ),
             ),
             moe_kernel_backend=str(memory_table.get("moe_kernel_backend", "auto")),
+            flashinfer_graph_max_tokens=graph_tokens,
             cuda_memory_fraction=float(memory_table.get("cuda_memory_fraction", 1.0)),
             minimum_system_memory_gib=float(
                 memory_table.get("minimum_system_memory_gib", 0.0)

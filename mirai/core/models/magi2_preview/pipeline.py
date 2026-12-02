@@ -1176,6 +1176,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         return list(validate_expert_tensor_specs(specs))
 
     def configure_moe_optimization_policy(self, policy: Any) -> None:
+        if getattr(policy, "flashinfer_graph_max_tokens", 0):
+            raise ValueError("MAGI-2 does not support memory.flashinfer_graph_max_tokens.")
         profile = None
         cpu_fp8 = None
         if getattr(policy, "expert_cpu_offload_policy", "static_tokens") == "roofline":

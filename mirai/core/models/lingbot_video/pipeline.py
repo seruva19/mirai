@@ -5248,7 +5248,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         kernel_backend = routed_backend or build_moe_kernel_backend(
             effective_kernel_backend,
             direct_routed=access in {"active_dequant", "chunked_dequant", "fused_kernel"},
+            flashinfer_graph_max_tokens=policy.flashinfer_graph_max_tokens,
         )
+        old_backends = {id(block.ffn._mirai_moe_kernel_backend): block.ffn._mirai_moe_kernel_backend
+                        for block in self.transformer.blocks}
+        for old_backend in old_backends.values():
+            close = getattr(old_backend, "close", None)
+            if callable(close):
+                close()
         for block in self.transformer.blocks:
             block.ffn._mirai_moe_kernel_backend = kernel_backend
         self._device_residency_planner = DeviceResidencyPlanner(

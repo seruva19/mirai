@@ -253,6 +253,7 @@ class MoEOptimizationPolicy:
     router_quantization: str = "disabled"
     router_quantization_calibration_path: str = ""
     kernel_backend: str = "auto"
+    flashinfer_graph_max_tokens: int = 0
     packed_state_preload: str = "pinned"
     packed_stream_cache_gib: float = 0.0
     packed_stream_backend: str = "staged"
@@ -292,6 +293,12 @@ class MoEOptimizationPolicy:
             self.router_quantization_calibration_path
         ).strip()
         kernel_backend = normalize_moe_kernel_backend(self.kernel_backend)
+        graph_tokens = self.flashinfer_graph_max_tokens
+        if type(graph_tokens) is not int or not 0 <= graph_tokens <= 8192:
+            raise ValueError("memory.flashinfer_graph_max_tokens must be an integer in [0, 8192].")
+        if graph_tokens and kernel_backend not in {"flashinfer", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16"}:
+            raise ValueError("memory.flashinfer_graph_max_tokens requires a B12x MoE backend.")
+        object.__setattr__(self, "flashinfer_graph_max_tokens", graph_tokens)
         preload = normalize_packed_state_preload(self.packed_state_preload)
         stream_backend = normalize_packed_stream_backend(self.packed_stream_backend)
         dispatch = normalize_moe_dispatch_mode(self.moe_dispatch)
@@ -500,6 +507,7 @@ class MoEOptimizationPolicy:
                 "",
             ),
             kernel_backend=getattr(memory, "moe_kernel_backend", "auto"),
+            flashinfer_graph_max_tokens=getattr(memory, "flashinfer_graph_max_tokens", 0),
             packed_state_preload=getattr(memory, "packed_state_preload", "pinned"),
             packed_stream_cache_gib=float(
                 getattr(memory, "packed_stream_cache_gib", 0.0)

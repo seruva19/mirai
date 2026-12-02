@@ -4861,7 +4861,7 @@ requires FlashInfer 0.7.6, resident weights with unit global scales, and BF16
 input. The option requires standard expert autograd, host dispatch without
 counting sort, disabled routed GEMM fusion, and no explicit grouped GEMM backend.
 Inference rejects SwiGLU7, streamed weights, expert remapping, channel masks,
-routed adapter gates and active observers. CUDA graph capture is unsupported.
+routed adapter gates and active observers. External CUDA graph capture is unsupported.
 The default `auto` path does not import FlashInfer.
 
 Inference without expert LoRA requires SM120 or SM121, CuTe DSL and CUDA 13,
@@ -4895,7 +4895,7 @@ require `frozen_weight_quantization="nvfp4"`, resident uniform-format experts,
 inputs, SM120/SM121, CUDA 13, FlashInfer 0.7.6 and its CuTe DSL dependencies.
 Hidden width must be divisible by 128; intermediate width must be divisible by
 16, or by 32 for W4A16. The same execution-policy restrictions as `flashinfer`
-apply. Expert LoRA, remapping, masks, observers, streaming and CUDA graph capture
+apply. Expert LoRA, remapping, masks, observers, streaming and external CUDA graph capture
 are unsupported for inference. Training and gradient-bearing calls use the
 differentiable reference.
 
@@ -5022,6 +5022,34 @@ CPU layout and gradient contracts: `python -m pytest
 mirai/core/models/compressed_weights/contracts/flashinfer_grouped_moe.py -q`.
 On an exclusive SM120 device with FlashInfer 0.7.6, set
 `MIRAI_REMOTE_GPU_TESTS=1` for the two-stage FP8 and MXFP8 reference probes.
+
+### `flashinfer_graph_max_tokens`
+
+- **Type / default:** integer / `0` (disabled)
+- **Allowed / range:** `0`–`8192`
+
+An experimental LingBot inference option for `flashinfer`, `flashinfer_nvfp4`,
+or `flashinfer_nvfp4_w4a16`. A positive value sets the fixed token capacity for
+one internally captured B12x graph. Set `training.compile = false`. Expert
+LoRA and external graph capture are unsupported. Training and calls requiring
+gradients continue to use the reference path.
+
+The first eligible layer retains the single graph slot for the lifetime of the
+shared backend; other layers use their ordinary B12x eager workspaces. No graph
+workspace is shared between layers. Inputs up to capacity are padded with zero
+activations, `-1` route IDs and zero route scores. Larger calls and source
+tensors without version counters use eager execution. The graph is rebuilt when
+its source tensors or versions, device, caller stream, expert geometry, top-k,
+or quantization mode change. It is drained on model device conversion or backend
+reconfiguration, and returned outputs are independent copies.
+
+The graph stages BF16 inputs, int32 route IDs, FP32 scores, and the BF16 wrapper
+output within a 64 MiB combined limit. A conservative preparation estimate must
+also remain at most 4 GiB. One graph and its workspace are retained; FlashInfer's
+workspace and CUDA graph allocator overhead have no guaranteed byte limit in
+this option and are additional to the stated limits. Measure peak device memory
+for the chosen capacity and model. Compare a representative video against eager
+B12x for output, latency and peak device memory; replay has no speed claim.
 
 ### `cuda_memory_fraction`
 

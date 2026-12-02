@@ -211,6 +211,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
 
     def _apply(self, fn, recurse: bool = True):
         # A cached device workspace must not keep an old device resident after .to().
+        graph_ref = self.__dict__.get("_flashinfer_graph_plan_ref")
+        graph_plan = graph_ref() if graph_ref is not None else None
+        if graph_plan is not None:
+            graph_plan.invalidate_owner(self)
         self.__dict__.pop("_flashinfer_mxfp4_runtime", None)
         self.__dict__.pop("_flashinfer_nvfp4_runtime", None)
         self.__dict__.pop("_pact_weight_layout_cache", None)
@@ -2475,9 +2479,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         tokens: torch.Tensor,
         top_scores: torch.Tensor,
         top_indices: torch.Tensor,
+        *, graph_plan: Any | None = None,
     ) -> torch.Tensor:
         """Use the differentiable reference for training and B12x for inference."""
-        return self._run_direct_routed_flashinfer(tokens, top_scores, top_indices, grouped=False)
+        return self._run_direct_routed_flashinfer(tokens, top_scores, top_indices, grouped=False, graph_plan=graph_plan)
 
     def run_direct_routed_flashinfer_grouped(
         self,
@@ -2490,13 +2495,13 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
 
     def run_direct_routed_flashinfer_nvfp4(
         self, tokens: torch.Tensor, top_scores: torch.Tensor, top_indices: torch.Tensor,
-        *, mode: str,
+        *, mode: str, graph_plan: Any | None = None,
     ) -> torch.Tensor:
         """Use the reference during training and B12x NVFP4 during inference."""
         if mode not in {"nvfp4", "w4a16"}:
             raise ValueError("FlashInfer NVFP4 mode must be nvfp4 or w4a16.")
         return self._run_direct_routed_flashinfer(
-            tokens, top_scores, top_indices, grouped=False, nvfp4_mode=mode
+            tokens, top_scores, top_indices, grouped=False, nvfp4_mode=mode, graph_plan=graph_plan
         )
 
     def run_direct_routed_flashinfer_nvfp4_lora(
@@ -2515,6 +2520,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         *,
         grouped: bool,
         nvfp4_mode: str | None = None,
+        graph_plan: Any | None = None,
     ) -> torch.Tensor:
         _reject_gated_mlp_other_entry()
         if top_indices.ndim != 2 or top_scores.shape != top_indices.shape:
@@ -2571,9 +2577,13 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         if nvfp4_mode is not None:
             from .flashinfer_moe import execute_nvfp4_experts
 
+            if graph_plan is not None:
+                return execute_nvfp4_experts(self, tokens, top_scores, top_indices, mode=nvfp4_mode, graph_plan=graph_plan)
             return execute_nvfp4_experts(self, tokens, top_scores, top_indices, mode=nvfp4_mode)
         from .flashinfer_moe import execute_mxfp4_experts
 
+        if graph_plan is not None:
+            return execute_mxfp4_experts(self, tokens, top_scores, top_indices, graph_plan=graph_plan)
         return execute_mxfp4_experts(self, tokens, top_scores, top_indices)
 
     def run_direct_routed_rotated_int8(

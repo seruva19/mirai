@@ -17,6 +17,8 @@ from mirai.core.models.compressed_weights.execution.experts import CompressedGro
 from mirai.core.models.compressed_weights.execution.flashinfer_moe import (
     MXFP4Projection,
     NVFP4Projection,
+    B12xGraphPlan,
+    _B12xGraphEntry,
     _bgmv_api,
     _bgmv_width,
     _execute_bgmv_lora,
@@ -32,6 +34,7 @@ from mirai.core.models.compressed_weights.quantization.microscaling_quant import
 )
 from mirai.core.moe.runtime.kernels import build_moe_kernel_backend
 from mirai.core.moe.runtime.specs import ExpertMLPExecutionSpec
+from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
 from mirai.config.schema import TrainingConfig
 from mirai.core.training.runtime.contract import validate_training_runtime_config
 
@@ -487,3 +490,206 @@ def test_real_b12x_nvfp4_two_stage_reference(mode):
     assert torch.count_nonzero(actual[3]) == 0
     relative_error = (actual.float() - expected).norm() / expected.norm().clamp(min=1e-8)
     assert relative_error < (0.15 if mode == "nvfp4" else 0.08)
+
+
+def test_b12x_graph_staging_replaces_routes_and_pads_shorter_inputs():
+    entry = _B12xGraphEntry(None, None, torch.empty(4, 3), torch.empty(4, 2, dtype=torch.int32),
+                            torch.empty(4, 2), None, None, None, ())
+    entry.stage(torch.ones(4, 3), torch.ones(4, 2), torch.ones(4, 2, dtype=torch.int64))
+    tokens = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    scores = torch.tensor([[0.5, 0.25], [0.75, 0.0]])
+    indices = torch.tensor([[2, -1], [1, 0]])
+    entry.stage(tokens, scores, indices)
+    assert torch.equal(entry.tokens[:2], tokens)
+    assert torch.equal(entry.indices[:2], indices.to(torch.int32))
+    assert torch.equal(entry.scores[:2], scores)
+    assert torch.count_nonzero(entry.tokens[2:]) == 0
+    assert torch.all(entry.indices[2:] == -1)
+    assert torch.count_nonzero(entry.scores[2:]) == 0
+
+
+def test_b12x_graph_plan_admission_and_invalidation_with_stub():
+    class Owner:
+        pass
+
+    class Entry:
+        def __init__(self):
+            self.closed = False
+            self.calls = 0
+
+        def run(self, tokens, scores, indices, current):
+            self.calls += 1
+            return tokens.clone()
+
+        def close(self):
+            self.closed = True
+
+    owner, other = Owner(), Owner()
+    gate, up, down = _projection(2, 32, 128), _projection(2, 32, 128), _projection(2, 128, 32)
+    projections = (gate, up, down)
+    tokens = torch.ones(4, 128)
+    indices = torch.zeros(4, 2, dtype=torch.int64)
+    scores = torch.ones(4, 2)
+    current = SimpleNamespace(cuda_stream=7)
+    entries = []
+
+    def capture(*args):
+        entry = Entry()
+        entries.append(entry)
+        return entry
+
+    def run(target=owner, x=tokens, s=scores, ids=indices, sources=projections):
+        return plan.try_run(target, x, s, ids, sources, mode="mxfp4", wrapper_type=None, convert=None)
+
+    plan = B12xGraphPlan(8)
+    with mock.patch.object(plan, "_capture", side_effect=capture), mock.patch(
+        "torch.cuda.current_stream", return_value=current
+    ):
+        assert torch.equal(run(), tokens)
+        assert torch.equal(run(x=tokens[:2], s=scores[:2], ids=indices[:2]), tokens[:2])
+        assert len(entries) == 1 and entries[0].calls == 2
+        assert run(target=other) is None
+        assert len(entries) == 1 and not entries[0].closed
+        gate.codes.add_(1)
+        run()
+        assert entries[0].closed and len(entries) == 2
+        replaced = MXFP4Projection(gate.codes.clone(), gate.scales, gate.global_scales, gate.shape, gate.padding)
+        run(sources=(replaced, up, down))
+        assert entries[1].closed and len(entries) == 3
+        current.cuda_stream = 8
+        run(sources=(replaced, up, down))
+        assert entries[2].closed and len(entries) == 4
+        run(sources=(replaced, up, down), s=scores[:, :1], ids=indices[:, :1])
+        assert entries[3].closed and len(entries) == 5
+        assert run(x=torch.ones(9, 128), s=torch.ones(9, 2), ids=torch.zeros(9, 2, dtype=torch.int64)) is None
+        assert entries[4].closed
+        assert run(target=other) is None
+        plan.invalidate_owner(owner)
+        assert torch.equal(run(target=other), tokens)
+        assert len(entries) == 6
+        plan.close()
+        assert entries[5].closed
+
+
+def test_b12x_graph_configuration_is_explicit_and_bounded():
+    assert MoEOptimizationPolicy().flashinfer_graph_max_tokens == 0
+    memory = {"moe_kernel_backend": "flashinfer", "frozen_weight_quantization": "mxfp4",
+              "expert_weight_access": "active_dequant", "flashinfer_graph_max_tokens": 8}
+    config = TrainingConfig.from_dict({"memory": memory})
+    validate_training_runtime_config(config)
+    assert MoEOptimizationPolicy.from_memory_config(config.memory).flashinfer_graph_max_tokens == 8
+    for bad in (-1, 8193, True, 1.5, "8"):
+        with pytest.raises(ValueError, match="flashinfer_graph_max_tokens"):
+            TrainingConfig.from_dict({"memory": {**memory, "flashinfer_graph_max_tokens": bad}})
+        with pytest.raises(ValueError, match="flashinfer_graph_max_tokens"):
+            MoEOptimizationPolicy(kernel_backend="flashinfer", flashinfer_graph_max_tokens=bad)
+    with pytest.raises(ValueError, match="B12x"):
+        MoEOptimizationPolicy.from_memory_config(TrainingConfig.from_dict({"memory": {**memory, "moe_kernel_backend": "auto"}}).memory)
+    with pytest.raises(ValueError, match="compile"):
+        validate_training_runtime_config(TrainingConfig.from_dict({"memory": memory, "training": {"compile": True}}))
+
+
+def test_b12x_graph_rejects_excess_staging_and_preparation_estimates():
+    plan = B12xGraphPlan(8192)
+    projection = _projection(2, 32, 128)
+    with pytest.raises(RuntimeError, match="64 MiB"):
+        plan.try_run(SimpleNamespace(), torch.zeros(1, 3000), torch.zeros(1, 2),
+                     torch.zeros(1, 2, dtype=torch.int64), (projection,),
+                     mode="mxfp4", wrapper_type=None, convert=None)
+    plan.close()
+    tiny = torch.ones(1)
+    large = MXFP4Projection(tiny, tiny, tiny, (128, 4096, 4096), 0)
+    plan = B12xGraphPlan(8)
+    with pytest.raises(RuntimeError, match="4 GiB"):
+        plan.try_run(SimpleNamespace(), torch.zeros(1, 4096), torch.zeros(1, 2),
+                     torch.zeros(1, 2, dtype=torch.int64), (large,),
+                     mode="mxfp4", wrapper_type=None, convert=None)
+    plan.close()
+
+
+def test_b12x_graph_requires_versioned_sources_and_supported_family():
+    with torch.inference_mode():
+        projection = _projection(2, 32, 128)
+    plan = B12xGraphPlan(4)
+    assert plan.try_run(SimpleNamespace(), torch.zeros(2, 128), torch.zeros(2, 1),
+                        torch.zeros(2, 1, dtype=torch.int64), (projection,),
+                        mode="mxfp4", wrapper_type=None, convert=None) is None
+    plan.close()
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    with pytest.raises(ValueError, match="flashinfer_graph_max_tokens"):
+        Magi2PreviewPipeline.configure_moe_optimization_policy(None, SimpleNamespace(flashinfer_graph_max_tokens=4))
+
+
+@pytest.mark.parametrize("mode", ["mxfp4", "nvfp4", "w4a16"])
+def test_real_b12x_graph_replay_changes_routes_rows_and_sources(mode):
+    if os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1":
+        pytest.skip("configured remote CUDA validation required")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {(12, 0), (12, 1)}:
+        pytest.skip("SM120 or SM121 required")
+    pytest.importorskip("flashinfer")
+    torch.manual_seed(93)
+    model = _experts(hidden=128, intermediate=128, adapter=False,
+                     fmt="mxfp4" if mode == "mxfp4" else "nvfp4")
+    if mode != "mxfp4":
+        with torch.no_grad():
+            model.w3_mx.copy_(torch.bitwise_xor(model.w1_mx, 0x88))
+            model.w3_mx_scale.copy_(model.w1_mx_scale)
+            model.w3_mx_global.copy_(model.w1_mx_global)
+    model = model.cuda().eval()
+    other_model = copy.deepcopy(model)
+    x = torch.randn(8, 128, device="cuda", dtype=torch.bfloat16) / 4
+    scores = torch.tensor([[0.7, 0.3]] * 8, device="cuda")
+    routes = torch.tensor([[0, 1], [1, 2], [2, -1], [0, 2], [-1, -1], [1, 0], [2, 1], [0, 1]], device="cuda")
+    plan = B12xGraphPlan(8)
+
+    def execute(value, weights, ids, *, graph, target=model):
+        if mode == "mxfp4":
+            return target.run_direct_routed_flashinfer(value, weights, ids, graph_plan=plan if graph else None)
+        return target.run_direct_routed_flashinfer_nvfp4(value, weights, ids, mode=mode,
+                                                        graph_plan=plan if graph else None)
+
+    try:
+        with torch.no_grad():
+            original = execute(x[:5], scores[:5], routes[:5], graph=True)
+            retained = original.clone()
+            first_entry = plan._entry
+            other = execute(x[:5], scores[:5], routes[:5], graph=True, target=other_model)
+            assert plan._entry is first_entry
+            runtime_name = "_flashinfer_mxfp4_runtime" if mode == "mxfp4" else "_flashinfer_nvfp4_runtime"
+            assert getattr(other_model, runtime_name) is not None
+            torch.testing.assert_close(other, execute(x[:5], scores[:5], routes[:5],
+                                                      graph=False, target=other_model))
+            for value, weights, ids in (
+                (x, scores, torch.full_like(routes, -1)),
+                (x[:2] * 2, scores[:2].flip(1), routes[:2].flip(1)),
+                (x, scores, routes),
+            ):
+                actual = execute(value, weights, ids, graph=True)
+                expected = execute(value, weights, ids, graph=False)
+                torch.testing.assert_close(actual.float(), expected.float(), rtol=0.1, atol=0.03)
+                if bool((ids < 0).all().item()):
+                    assert torch.count_nonzero(actual) == 0
+                assert plan._entry is first_entry
+            assert torch.equal(original, retained)
+            model.w2_mx.bitwise_xor_(0x08)
+            changed = execute(x, scores, routes, graph=True)
+            assert plan._entry is not first_entry
+            torch.testing.assert_close(changed.float(), execute(x, scores, routes, graph=False).float(), rtol=0.1, atol=0.03)
+            previous = plan._entry
+            model.w2_mx = model.w2_mx.clone()
+            execute(x, scores, routes, graph=True)
+            assert plan._entry is not previous
+            previous = plan._entry
+            expected = execute(x, scores, routes, graph=False)
+            caller = torch.cuda.Stream(device=x.device)
+            caller.wait_stream(torch.cuda.current_stream(x.device))
+            with torch.cuda.stream(caller):
+                streamed = execute(x, scores, routes, graph=True)
+            torch.cuda.current_stream(x.device).wait_stream(caller)
+            torch.testing.assert_close(streamed.float(), expected.float(), rtol=0.1, atol=0.03)
+            assert plan._entry is not previous
+            model.cpu()
+            assert plan._entry is None and plan._owner is None
+    finally:
+        plan.close()

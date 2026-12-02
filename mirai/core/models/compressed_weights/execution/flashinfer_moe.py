@@ -9,7 +9,9 @@ the first projection is reordered from separate up/gate tensors to [up, gate].
 from __future__ import annotations
 
 import importlib
+import weakref
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any
 
 import torch
@@ -26,6 +28,7 @@ _BGMV_WIDTHS = frozenset({
 })
 _BGMV_RANKS = frozenset({8, 16, 32, 64})
 _MAX_NVFP4_PREPARATION_BYTES = 4 * 1024**3
+_MAX_GRAPH_STAGING_BYTES = 64 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -417,8 +420,172 @@ def _source_version(projections: tuple[MXFP4Projection | NVFP4Projection, ...]):
                 version = tensor._version
             except RuntimeError:
                 return None
-            versions.append((id(tensor), tensor.data_ptr(), version, tensor.device))
+            versions.append((id(tensor), tensor.data_ptr(), version, tensor.device,
+                             tensor.dtype, tuple(tensor.shape), tuple(tensor.stride())))
     return tuple(versions)
+
+
+@dataclass
+class _B12xGraphEntry:
+    stream: Any
+    graph: Any
+    tokens: torch.Tensor
+    indices: torch.Tensor
+    scores: torch.Tensor
+    output: torch.Tensor
+    pack: Any
+    wrapper: Any
+    sources: tuple[Any, ...]
+    failed: bool = False
+
+    def stage(self, tokens: torch.Tensor, scores: torch.Tensor, indices: torch.Tensor) -> None:
+        count = int(tokens.shape[0])
+        self.tokens.zero_()
+        self.indices.fill_(-1)
+        self.scores.zero_()
+        self.tokens[:count].copy_(tokens)
+        self.indices[:count].copy_(indices)
+        self.scores[:count].copy_(scores)
+
+    def run(self, tokens: torch.Tensor, scores: torch.Tensor, indices: torch.Tensor, current: Any):
+        if self.failed:
+            raise RuntimeError("FlashInfer graph completion could not be verified.")
+        try:
+            self.stream.wait_stream(current)
+            with torch.cuda.stream(self.stream):
+                for tensor in (tokens, scores, indices):
+                    tensor.record_stream(self.stream)
+                self.stage(tokens, scores, indices)
+                self.graph.replay()
+                result = self.output[:tokens.shape[0]].clone()
+            current.wait_stream(self.stream)
+            result.record_stream(current)
+            return result
+        except BaseException:
+            self.failed = True
+            raise
+
+    def close(self) -> None:
+        self.stream.synchronize()
+
+
+class B12xGraphPlan:
+    """One fixed-capacity graph owned by a shared inference backend."""
+
+    def __init__(self, max_tokens: int) -> None:
+        if type(max_tokens) is not int or not 1 <= max_tokens <= 8192:
+            raise ValueError("FlashInfer graph capacity must be an integer in [1, 8192].")
+        self.max_tokens = max_tokens
+        self._owner = None
+        self._entry = None
+        self._key = None
+        self._lock = Lock()
+
+    def _discard(self) -> None:
+        if self._entry is not None:
+            self._entry.close()
+            self._entry = None
+            self._key = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._discard()
+            if self._owner is not None:
+                ref = self._owner.__dict__.get("_flashinfer_graph_plan_ref")
+                if ref is not None and ref() is self:
+                    self._owner.__dict__.pop("_flashinfer_graph_plan_ref", None)
+            self._owner = None
+
+    def invalidate_owner(self, owner: Any) -> None:
+        with self._lock:
+            if self._owner is owner:
+                self._discard()
+                self._owner = None
+                owner.__dict__.pop("_flashinfer_graph_plan_ref", None)
+
+    def __del__(self):
+        if hasattr(self, "_lock"):
+            self.close()
+
+    def try_run(self, owner: Any, tokens: torch.Tensor, scores: torch.Tensor,
+                indices: torch.Tensor, projections: tuple[Any, ...], *, mode: str,
+                wrapper_type: Any, convert: Any):
+        """Return None for a non-admitted owner; only one owner holds a slot."""
+        with self._lock:
+            if self._owner is not None and self._owner is not owner:
+                return None
+            version = _source_version(projections)
+            count, hidden = map(int, tokens.shape)
+            top_k = int(indices.shape[1])
+            if count > self.max_tokens or version is None:
+                self._discard()
+                return None
+            if self.max_tokens * (4 * hidden + 8 * top_k) > _MAX_GRAPH_STAGING_BYTES:
+                raise RuntimeError("FlashInfer graph staging and output exceed 64 MiB.")
+            if nvfp4_preparation_bytes(projections[0].shape, self.max_tokens, top_k) > _MAX_NVFP4_PREPARATION_BYTES:
+                raise RuntimeError("FlashInfer graph preparation estimate exceeds 4 GiB.")
+            current = torch.cuda.current_stream(tokens.device)
+            key = (tokens.device, int(current.cuda_stream), tokens.dtype, hidden, top_k, mode, version)
+            if self._entry is not None and self._key != key:
+                self._discard()
+            if self._entry is None:
+                self._entry = self._capture(tokens, scores, indices, projections, mode,
+                                            wrapper_type, convert, current)
+                self._owner = owner
+                owner.__dict__["_flashinfer_graph_plan_ref"] = weakref.ref(self)
+                self._key = key
+            return self._entry.run(tokens, scores, indices, current)
+
+    def _capture(self, tokens: torch.Tensor, scores: torch.Tensor, indices: torch.Tensor,
+                 projections: tuple[Any, ...], mode: str, wrapper_type: Any, convert: Any,
+                 current: Any) -> _B12xGraphEntry:
+        stream = torch.cuda.Stream(device=tokens.device)
+        stream.wait_stream(current)
+        try:
+            with torch.cuda.stream(stream):
+                for tensor in (tokens, scores, indices):
+                    tensor.record_stream(stream)
+                sources = tuple(t for projection in projections
+                                for t in (projection.codes, projection.scales, projection.global_scales))
+                for tensor in sources:
+                    tensor.record_stream(stream)
+                if mode == "mxfp4":
+                    pack = prepare_mxfp4_pack(*projections, device=tokens.device, convert_scales=convert)
+                else:
+                    pack = prepare_nvfp4_pack(*projections, device=tokens.device, convert_scales=convert, mode=mode)
+                if pack.hidden != int(tokens.shape[1]):
+                    raise ValueError("FlashInfer input width does not match expert weights.")
+                wrapper = wrapper_type(
+                    num_experts=pack.experts, top_k=int(indices.shape[1]), hidden_size=pack.hidden,
+                    intermediate_size=pack.intermediate, quant_mode=mode, source_format="modelopt",
+                    use_cuda_graph=True, max_num_tokens=self.max_tokens, device=str(tokens.device),
+                )
+                static_tokens = tokens.new_zeros((self.max_tokens, pack.hidden))
+                static_indices = torch.full((self.max_tokens, indices.shape[1]), -1,
+                                            dtype=torch.int32, device=tokens.device)
+                static_scores = torch.zeros((self.max_tokens, indices.shape[1]),
+                                            dtype=torch.float32, device=tokens.device)
+                static_tokens[:tokens.shape[0]].copy_(tokens)
+                static_indices[:tokens.shape[0]].copy_(indices)
+                static_scores[:tokens.shape[0]].copy_(scores)
+                kwargs = {"w1_alpha": pack.w1_alpha, "w2_alpha": pack.w2_alpha}
+                if mode == "nvfp4":
+                    kwargs.update(input_global_scale=pack.activation_scale, fc2_input_scale=pack.activation_scale)
+
+                def execute():
+                    return wrapper.run(static_tokens, pack.w1, pack.w1_scales, pack.w2, pack.w2_scales,
+                                       static_indices, static_scores, **kwargs)
+
+                execute()
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    output = execute()
+            return _B12xGraphEntry(stream, graph, static_tokens, static_indices, static_scores,
+                                   output, pack, wrapper, sources)
+        except BaseException:
+            stream.synchronize()
+            raise
 
 
 def _source_nvfp4_projection(experts: Any, role: str) -> NVFP4Projection:
@@ -453,7 +620,8 @@ class _NVFP4Runtime:
 
 
 def execute_nvfp4_experts(experts: Any, tokens: torch.Tensor, scores: torch.Tensor,
-                          indices: torch.Tensor, *, mode: str) -> torch.Tensor:
+                          indices: torch.Tensor, *, mode: str,
+                          graph_plan: B12xGraphPlan | None = None) -> torch.Tensor:
     """Execute a resident inference-only NVFP4 gated MLP using B12x."""
     if mode not in {"nvfp4", "w4a16"} or experts._quant_format != "nvfp4":
         raise RuntimeError("FlashInfer NVFP4 requires NVFP4 storage and a supported mode.")
@@ -495,6 +663,11 @@ def execute_nvfp4_experts(experts: Any, tokens: torch.Tensor, scores: torch.Tens
     if nvfp4_preparation_bytes(gate.shape, int(tokens.shape[0]), top_k) > _MAX_NVFP4_PREPARATION_BYTES:
         raise RuntimeError("FlashInfer NVFP4 preparation estimate exceeds 4 GiB.")
     wrapper_type, convert = _flashinfer_api(tokens.device)
+    if graph_plan is not None:
+        result = graph_plan.try_run(experts, tokens, scores, indices, projections, mode=mode,
+                                    wrapper_type=wrapper_type, convert=convert)
+        if result is not None:
+            return result
     version = _source_version(projections)
     stream = int(torch.cuda.current_stream(tokens.device).cuda_stream)
     runtime = getattr(experts, "_flashinfer_nvfp4_runtime", None)
@@ -537,7 +710,8 @@ class _DeviceRuntime:
 
 
 def execute_mxfp4_experts(experts: Any, tokens: torch.Tensor, scores: torch.Tensor,
-                           indices: torch.Tensor) -> torch.Tensor:
+                           indices: torch.Tensor, *,
+                           graph_plan: B12xGraphPlan | None = None) -> torch.Tensor:
     """Execute a resident inference-only MXFP4 expert MLP using B12x."""
     if experts._quant_format != "mxfp4":
         raise RuntimeError("FlashInfer currently supports only Mirai MXFP4 expert storage.")
@@ -575,6 +749,8 @@ def execute_mxfp4_experts(experts: Any, tokens: torch.Tensor, scores: torch.Tens
         raise ValueError("FlashInfer expert IDs must be -1 or a valid expert index.")
     projections = tuple(_source_projection(experts, role) for role in ("gate", "up", "down"))
     if experts.expert_lora:
+        if graph_plan is not None:
+            raise RuntimeError("FlashInfer graph replay does not support expert LoRA.")
         bgmv = _bgmv_api(tokens.device)
         for projection in projections:
             _projection_view(projection, tokens.device)
@@ -586,6 +762,15 @@ def execute_mxfp4_experts(experts: Any, tokens: torch.Tensor, scores: torch.Tens
         _validate_bgmv_adapters(experts)
         return _execute_bgmv_lora(experts, tokens, scores, indices, bgmv)
     wrapper_type, convert = _flashinfer_api(tokens.device)
+    if graph_plan is not None:
+        if (experts.num_experts > 2**31 - 1 or indices.numel() > 2**31 - 1
+                or projections[0].shape[0] != experts.num_experts
+                or projections[0].shape[2] != int(tokens.shape[1])):
+            raise ValueError("FlashInfer graph expert geometry or int32 route count is invalid.")
+        result = graph_plan.try_run(experts, tokens, scores, indices, projections, mode="mxfp4",
+                                    wrapper_type=wrapper_type, convert=convert)
+        if result is not None:
+            return result
     version = _source_version(projections)
     stream = int(torch.cuda.current_stream(tokens.device).cuda_stream)
     runtime = getattr(experts, "_flashinfer_mxfp4_runtime", None)

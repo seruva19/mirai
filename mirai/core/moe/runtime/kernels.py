@@ -214,6 +214,13 @@ class FlashinferKernelBackend:
 
     name = "flashinfer"
 
+    def __init__(self, *, graph_max_tokens: int = 0) -> None:
+        self._graph_plan = _flashinfer_graph_plan(graph_max_tokens)
+
+    def close(self) -> None:
+        if self._graph_plan is not None:
+            self._graph_plan.close()
+
     def execute_direct(
         self, experts: Any, tokens: Any, top_scores: Any, top_indices: Any
     ) -> Any:
@@ -223,6 +230,8 @@ class FlashinferKernelBackend:
                 "flashinfer requires a provider implementing "
                 "run_direct_routed_flashinfer(tokens, top_scores, top_indices)."
             )
+        if self._graph_plan is not None:
+            return runner(tokens, top_scores, top_indices, graph_plan=self._graph_plan)
         return runner(tokens, top_scores, top_indices)
 
 
@@ -246,9 +255,14 @@ class FlashinferGroupedKernelBackend:
 class FlashinferNVFP4KernelBackend:
     """Direct-routed B12x NVFP4 experts with explicit activation precision."""
 
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, *, graph_max_tokens: int = 0) -> None:
         self.mode = mode
         self.name = "flashinfer_nvfp4" if mode == "nvfp4" else "flashinfer_nvfp4_w4a16"
+        self._graph_plan = _flashinfer_graph_plan(graph_max_tokens)
+
+    def close(self) -> None:
+        if self._graph_plan is not None:
+            self._graph_plan.close()
 
     def execute_direct(
         self, experts: Any, tokens: Any, top_scores: Any, top_indices: Any
@@ -256,7 +270,19 @@ class FlashinferNVFP4KernelBackend:
         runner = getattr(experts, "run_direct_routed_flashinfer_nvfp4", None)
         if not callable(runner):
             raise RuntimeError(f"{self.name} requires a direct-routed NVFP4 expert provider.")
+        if self._graph_plan is not None:
+            return runner(tokens, top_scores, top_indices, mode=self.mode, graph_plan=self._graph_plan)
         return runner(tokens, top_scores, top_indices, mode=self.mode)
+
+
+def _flashinfer_graph_plan(max_tokens: int) -> Any | None:
+    if type(max_tokens) is not int or not 0 <= max_tokens <= 8192:
+        raise ValueError("FlashInfer graph capacity must be an integer in [0, 8192].")
+    if not max_tokens:
+        return None
+    from mirai.core.models.compressed_weights.execution.flashinfer_moe import B12xGraphPlan
+
+    return B12xGraphPlan(max_tokens)
 
 
 class FlashinferNVFP4LoRAKernelBackend:
@@ -277,6 +303,7 @@ def build_moe_kernel_backend(
     value: str | None,
     *,
     direct_routed: bool = False,
+    flashinfer_graph_max_tokens: int = 0,
 ) -> (
     MegaBlocksKernelBackend
     | TorchChunkedKernelBackend
@@ -290,6 +317,10 @@ def build_moe_kernel_backend(
     | None
 ):
     backend = normalize_moe_kernel_backend(value)
+    if type(flashinfer_graph_max_tokens) is not int or not 0 <= flashinfer_graph_max_tokens <= 8192:
+        raise ValueError("FlashInfer graph capacity must be an integer in [0, 8192].")
+    if flashinfer_graph_max_tokens and backend not in {"flashinfer", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16"}:
+        raise ValueError("FlashInfer graph replay requires a B12x MoE backend.")
     if backend == "grouped":
         raise ValueError(
             "memory.moe_kernel_backend='grouped' selects a model-family-owned "
@@ -313,11 +344,14 @@ def build_moe_kernel_backend(
     if backend == "flashinfer":
         if not direct_routed:
             raise ValueError("flashinfer requires direct-routed compressed experts.")
-        return FlashinferKernelBackend()
+        return FlashinferKernelBackend(graph_max_tokens=flashinfer_graph_max_tokens)
     if backend in {"flashinfer_nvfp4", "flashinfer_nvfp4_w4a16"}:
         if not direct_routed:
             raise ValueError(f"{backend} requires direct-routed compressed experts.")
-        return FlashinferNVFP4KernelBackend("nvfp4" if backend == "flashinfer_nvfp4" else "w4a16")
+        return FlashinferNVFP4KernelBackend(
+            "nvfp4" if backend == "flashinfer_nvfp4" else "w4a16",
+            graph_max_tokens=flashinfer_graph_max_tokens,
+        )
     if backend == "flashinfer_nvfp4_lora":
         if not direct_routed:
             raise ValueError(f"{backend} requires direct-routed compressed experts.")

@@ -1011,6 +1011,9 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                 "active_dequant or chunked_dequant expert access.",
             )
         if resolved_moe_kernel in {"flashinfer", "flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16", "flashinfer_nvfp4_lora"}:
+            if int(config.memory.flashinfer_graph_max_tokens):
+                _check(not bool(config.training.compile),
+                       "FlashInfer graph replay requires training.compile=false.")
             allowed_formats = (
                 {"mxfp4"} if resolved_moe_kernel == "flashinfer"
                 else {"fp8", "mxfp8_e4m3"} if resolved_moe_kernel == "flashinfer_grouped"
