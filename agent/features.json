@@ -3300,10 +3300,12 @@
         "UnifiedPagedPool"
       ],
       "config_keys": [
-        "memory.unified_paged_vram_pool"
+        "memory.unified_paged_vram_pool",
+        "memory.unified_paged_vram_pool_gib"
       ],
       "disabled_config": {
-        "memory.unified_paged_vram_pool": false
+        "memory.unified_paged_vram_pool": false,
+        "memory.unified_paged_vram_pool_gib": 0.0
       },
       "contract_paths": [
         "mirai/core/training/residency/contracts/unified_paged_pool.py",
@@ -3314,7 +3316,7 @@
       "optimized": true,
       "reference_path": "mirai/core/training/residency/unified_paged_pool.py",
       "readme_claim": "Bounded paged residency reference",
-      "readme_claims": [],
+      "readme_claims": ["Paged packed expert inference"],
       "provenance": "https://arxiv.org/abs/2609.12978; https://arxiv.org/abs/2610.40305; https://arxiv.org/abs/2606.21868",
       "promotion_evidence": ""
     },

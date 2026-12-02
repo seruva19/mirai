@@ -711,6 +711,19 @@ class BasePipeline(ABC):
         """
         _ = device, strategy
 
+    def place_resident_modules(self, *, device: Any) -> None:
+        """Place resident model state, respecting provider-owned placement."""
+        self.get_training_model().to(device=device)
+
+    def prepare_inference_paged_experts(self, *, device: Any, arena_bytes: int,
+                                        residency_bytes: int) -> None:
+        """Arm inference-only paged experts when the provider supports them."""
+        _ = device, arena_bytes, residency_bytes
+        raise ValueError(f"{type(self).__name__} does not support paged expert inference.")
+
+    def release_inference_paged_experts(self) -> None:
+        """Release any provider-owned paged inference state."""
+
     def validate_device_placement(self, *, device: Any) -> None:
         """Validate provider-owned hardware lineage before moving model state."""
         _ = device

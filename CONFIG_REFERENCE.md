@@ -5223,19 +5223,32 @@ Optional shared VRAM-residency ceiling across the routed-expert device cache, al
 
 - **Type:** bool
 - **Default:** `False`
-- **Allowed / range:** `False`
+- **Allowed / range:** `False`; `True` only for compatible MAGI-2 Preview inference with a positive `unified_paged_vram_pool_gib`
 
-The paged residency API provides a CPU reference and a standalone CUDA graph
-gather executor. The executor uses a fixed device page table and a contiguous
-suffix workspace reserved from the arena. Two bounded pinned host staging
-slots publish table updates; when both are busy, publication returns an
-explicit retry error. A replay output must be consumed and released on its
-replay stream before the next publication, replay, or invalidation.
+Experimental inference-only MAGI-2 Preview mode. Packed routed experts remain
+in host RAM while the rest of the transformer is placed on CUDA. One shared
+arena stages each layer's fields, page table, and gather workspace for persistent
+packed CUDA Graph execution. Requires a uniform fully loaded INT4, NVFP4,
+MXFP4, IQ2_XS, IQ3_XXS or IQ4_XS artifact or on-load packed weights, the matching
+`expert_fused_*` family setting, `expert_persistent_packed=true`, and
+`expert_weight_access="full_dequant"` (`auto` resolves to that mode). Packed
+projection dtypes must be FP16 or BF16. Expert LoRA, expert aliases, graph-cache
+entries, block swapping, disk streaming, expert device and feature caches,
+RhymeFlow and compilation are unsupported. Other model families and training
+reject this setting. The arena excludes graph allocations, activations,
+temporary pinned host copies, and all other model tensors. Compare output
+parity, latency, peak VRAM and host RAM with resident packed inference on a
+representative generation before using this experimental mode.
 
-Model execution does not yet integrate the paged graph executor, so setting
-this option to `True` fails validation. The arena accounts only its own storage;
-PyTorch activations, other workspaces, and temporary buffers remain outside it
-unless explicitly allocated from the arena.
+### `unified_paged_vram_pool_gib`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** finite and >=0; >0 with `unified_paged_vram_pool=true`
+
+Maximum bytes for the shared MAGI-2 paged arena, expressed in GiB. If
+`device_residency_budget_gib` is positive, it also bounds the arena reservation.
+The required fixed-size pages must fit both limits before device placement.
 
 ### `quantize_experts_on_load`
 

@@ -267,3 +267,78 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
     pool.reap()
     binding.close()
     assert planner.snapshot()["reserved_bytes"] == 0
+
+
+def test_magi_paged_pipeline_placement_release_and_rebind(monkeypatch):
+    import copy
+    pytest.importorskip("triton")
+    from mirai.core.models.magi2_preview import grouped_moe, pipeline as family
+    from mirai.core.models.magi2_preview.quantized_experts import (
+        MAGI2_NF4_STORE_ATTR, MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+    )
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
+    from mirai.core.training.residency.device_placement import place_pipeline_on_device
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    transformer = torch.nn.Module()
+    transformer.ordinary = torch.nn.Linear(32, 32)
+    layers = []
+    for name in ("first", "second"):
+        layer = torch.nn.Module()
+        store = Magi2PackedExpertStore(num_groups=4, quant_format="int4")
+        for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+            shape = (4, 32, 64) if key != "W_down" else (4, 64, 32)
+            store.quantize_dense(key, torch.randn(shape, dtype=torch.bfloat16))
+        layer.add_module(MAGI2_NF4_STORE_ATTR, store)
+        transformer.add_module(name, layer)
+        layers.append((name, layer))
+    transformer.eval()
+    pipe = family.Magi2PreviewPipeline.__new__(family.Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.transformer = transformer
+    pipe._expert_stores = {name: getattr(layer, MAGI2_NF4_STORE_ATTR) for name, layer in layers}
+    pipe._persistent_packed_experts = pipe._fused_int4_experts = True
+    pipe._fused_fp4_experts = pipe._fused_gguf_experts = False
+    pipe._packed_graph_cache_size = 0
+    pipe._moe_optimization_policy = MoEOptimizationPolicy()
+    monkeypatch.setattr(family, "iter_magi2_moe_layers", lambda _: iter(layers))
+
+    def attach(_transformer, backend):
+        for _, layer in layers:
+            layer._mirai_moe_kernel_backend = backend
+        return len(layers)
+
+    monkeypatch.setattr(grouped_moe, "attach_grouped_moe_backend", attach)
+    options = dict(device=device, arena_bytes=16 * 1024**2, residency_bytes=16 * 1024**2)
+    pipe.prepare_inference_paged_experts(**options)
+    binding = pipe._paged_expert_binding
+    assert all(layer._mirai_moe_kernel_backend._paged_graph_provider is binding for _, layer in layers)
+    place_pipeline_on_device(pipe, device=device, dtype=torch.bfloat16, residency_strategy="disabled")
+    assert transformer.ordinary.weight.device == device
+    assert all(t.device.type == "cpu" for store in pipe._expert_stores.values() for t in store.buffers())
+
+    rows = torch.randn(13, 1, 32, device=device, dtype=torch.bfloat16)
+    indices = torch.arange(13, device=device)
+    ends = torch.tensor([2, 5, 9, 13], device=device, dtype=torch.int32)
+    reference = torch.nn.Module()
+    reference.add_module(MAGI2_NF4_STORE_ATTR, copy.deepcopy(pipe._expert_stores["first"]).to(device))
+    eager = grouped_moe.Magi2QuantizedGroupedMoEBackend(
+        grouped_moe.Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"),
+        fused_int4=True, persistent_packed=True,
+    )
+    with torch.no_grad():
+        expected = eager.branch_features(reference, rows, indices, ends, "bmm", "bmm")
+        actual = layers[0][1]._mirai_moe_kernel_backend.branch_features(
+            layers[0][1], rows, indices, ends, "bmm", "bmm",
+        )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    planner = binding.planner
+    pipe.release_base_transformer()
+    assert binding._closed and planner.snapshot()["reserved_bytes"] == 0
+    assert binding._capture is binding._pool is binding._static_rows is None
+    pipe.prepare_inference_paged_experts(**options)
+    place_pipeline_on_device(pipe, device=device, dtype=torch.bfloat16, residency_strategy="disabled")
+    assert pipe._paged_expert_binding is not binding
+    assert transformer.ordinary.weight.device == device
+    assert all(t.device.type == "cpu" for store in pipe._expert_stores.values() for t in store.buffers())
+    pipe.release_inference_paged_experts()

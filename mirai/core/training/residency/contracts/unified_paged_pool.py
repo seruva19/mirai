@@ -339,12 +339,25 @@ def test_full_table_staging_ring_returns_nonblocking_backpressure():
     stream.wait_event.assert_not_called()
 
 
-def test_paged_runtime_config_is_default_off_and_unavailable_fails_closed():
+def test_paged_runtime_config_is_inference_only_and_requires_a_budget():
+    from mirai.core.training.runtime.contract import validate_training_runtime_config
+    from mirai.core.training.trainer import Trainer
+
     assert TrainingConfig.from_dict({}).memory.unified_paged_vram_pool is False
-    with pytest.raises(ConfigError, match="model integration"):
+    with pytest.raises(ConfigError, match="positive"):
         TrainingConfig.from_dict({"memory": {"unified_paged_vram_pool": True}})
     with pytest.raises(ConfigError, match="must be a boolean"):
         MemoryConfig(unified_paged_vram_pool=1)
+    for invalid in (-1, float("inf"), float("nan"), True, "1"):
+        with pytest.raises(ConfigError, match="finite and non-negative"):
+            MemoryConfig(unified_paged_vram_pool_gib=invalid)
+    config = TrainingConfig.from_dict({"memory": {
+        "unified_paged_vram_pool": True, "unified_paged_vram_pool_gib": 1,
+    }})
+    with pytest.raises(ValueError, match="inference-only"):
+        validate_training_runtime_config(config)
+    with pytest.raises(ValueError, match="inference-only"):
+        Trainer(config)
 
 
 def test_magi_paged_binding_requires_explicit_budget_and_supported_backend():
@@ -385,3 +398,62 @@ def test_magi_paged_binding_rejects_untracked_inference_fields():
             store.quantize_dense(key, torch.randn(2, 32, 32, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="outside torch.inference_mode"):
         Magi2PackedPageBinding._describe(store)
+
+
+def test_magi_paged_preflight_checks_all_layers_and_reuses_binding(monkeypatch):
+    import importlib
+    from mirai.core.models.magi2_preview import pipeline as family
+    from mirai.core.models.magi2_preview.quantized_experts import (
+        MAGI2_NF4_STORE_ATTR, MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+    )
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
+
+    model = torch.nn.Module()
+    layers = []
+    for name in ("first", "second"):
+        layer = torch.nn.Module()
+        store = Magi2PackedExpertStore(num_groups=2, quant_format="int4")
+        for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+            store.quantize_dense(key, torch.randn(2, 32, 32, dtype=torch.bfloat16))
+        layer.add_module(MAGI2_NF4_STORE_ATTR, store)
+        model.add_module(name, layer)
+        layers.append((name, layer))
+    model.eval()
+    pipeline = family.Magi2PreviewPipeline.__new__(family.Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = model
+    pipeline._expert_stores = {name: getattr(layer, MAGI2_NF4_STORE_ATTR) for name, layer in layers}
+    pipeline._persistent_packed_experts = pipeline._fused_int4_experts = True
+    pipeline._fused_fp4_experts = pipeline._fused_gguf_experts = False
+    pipeline._packed_graph_cache_size = 0
+    pipeline._moe_optimization_policy = MoEOptimizationPolicy()
+    attached = []
+    pipeline._attach_moe_execution = lambda: attached.append(pipeline._paged_expert_binding)
+    monkeypatch.setattr(family, "iter_magi2_moe_layers", lambda _: iter(layers))
+    real_import = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", lambda name, *args, **kwargs: (
+        object() if name.endswith("grouped_fp4_triton") else real_import(name, *args, **kwargs)
+    ))
+    options = dict(device="cuda:0", arena_bytes=16 * 1024**2, residency_bytes=16 * 1024**2)
+    layers[1][1]._mirai_expert_alias_indices = torch.tensor([0, 1])
+    with pytest.raises(ValueError, match="adapters or aliases"):
+        pipeline.prepare_inference_paged_experts(**options)
+    del layers[1][1]._mirai_expert_alias_indices
+    pipeline._expert_stores["second"]._dtypes["W_down"] = torch.float32
+    with pytest.raises(ValueError, match="projection shapes and dtypes"):
+        pipeline.prepare_inference_paged_experts(**options)
+    pipeline._expert_stores["second"]._dtypes["W_down"] = torch.bfloat16
+    with pytest.raises(MemoryError, match="budget"):
+        pipeline.prepare_inference_paged_experts(**{**options, "arena_bytes": 1})
+    pipeline.prepare_inference_paged_experts(**options)
+    binding = pipeline._paged_expert_binding
+    pipeline.prepare_inference_paged_experts(**options)
+    assert attached == [binding]
+    seen = []
+    monkeypatch.setattr(family, "move_tensors_outside_modules", lambda root, **kwargs: seen.append(kwargs))
+    pipeline.place_resident_modules(device="cuda:0")
+    assert set(seen[0]["excluded_modules"]) == set(pipeline._expert_stores.values())
+    pipeline.release_inference_paged_experts()
+    pipeline.release_inference_paged_experts()
+    assert binding._closed and pipeline._paged_expert_binding is None
+    assert binding._pool is binding._capture is binding._static_rows is None

@@ -289,7 +289,11 @@ def place_pipeline_on_device(
         pipeline.place_offloaded_modules(device=device, strategy=strategy)
         return
 
-    model.to(device=device)
+    place_resident = getattr(pipeline, "place_resident_modules", None)
+    if callable(place_resident):
+        place_resident(device=device)
+    else:
+        model.to(device=device)
 
 
 def move_batch_to_device(

@@ -21,7 +21,10 @@ import shutil
 import subprocess
 import time
 import wave
+import math
 from contextlib import nullcontext
+from dataclasses import replace
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -264,6 +267,20 @@ def resolve_inference_mode(pipeline) -> str:
     )
 
 
+def _release_paged_on_failure(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except BaseException:
+            if getattr(self, "_paged_arena_bytes", 0):
+                self._base_placement_dirty = True
+                self.pipeline.release_inference_paged_experts()
+            raise
+
+    return run
+
+
 class InferenceSession:
     """A built-once pipeline that can service many ``generate`` calls.
 
@@ -318,6 +335,8 @@ class InferenceSession:
         self._compute_dtype = compute_dtype
         self._residency_strategy = str(residency_strategy)
         self._base_placement_dirty = False
+        self._paged_arena_bytes = 0
+        self._paged_residency_bytes = 0
         self._stage_text_encoder_before_denoiser = False
         # Armed by from_config only when inference.expert_feature_cache is on;
         # None means no cache object exists anywhere in the run.
@@ -368,7 +387,51 @@ class InferenceSession:
             entrypoint="infer",
         )
         emit_runtime_policy_notes(runtime_policy_notes)
-        trainer = Trainer(cfg)
+        paged = cfg.memory.unified_paged_vram_pool
+        paged_arena_bytes = paged_residency_bytes = 0
+        if paged:
+            arena_value = cfg.memory.unified_paged_vram_pool_gib * 1024**3
+            if not math.isfinite(arena_value):
+                raise ValueError("Paged expert arena byte budget must be finite.")
+            paged_arena_bytes = paged_residency_bytes = int(arena_value)
+            if not place_on_device or str(compile_mode or "").strip() or cfg.training.compile:
+                raise ValueError("Paged expert inference requires device placement and eager execution.")
+            if (str(cfg.memory.weight_residency_strategy).lower() != "disabled"
+                    or cfg.training.blocks_to_swap or cfg.inference.blocks_to_swap
+                    or cfg.memory.expert_device_cache_gib > 0):
+                raise ValueError("Paged expert inference is incompatible with other base weight residency policies.")
+            if (str(cfg.inference.expert_feature_cache) != "off"
+                    or cfg.inference.temporal_expert_feature_cache
+                    or cfg.inference.learned_expert_prefetch
+                    or cfg.inference.cecar_predictor_path
+                    or cfg.inference.expert_miss_surrogate_path
+                    or str(cfg.inference.expert_folding_mode) != "off"
+                    or cfg.inference.esea_schedule_path or cfg.inference.allot_plan_path
+                    or float(cfg.inference.rhymeflow_keyframe_density) != 1.0):
+                raise ValueError("Paged expert inference does not support competing expert policies or RhymeFlow.")
+            limit = float(cfg.memory.device_residency_budget_gib)
+            if not math.isfinite(limit) or limit < 0:
+                raise ValueError("memory.device_residency_budget_gib must be finite and non-negative.")
+            if limit > 0:
+                residency_value = limit * 1024**3
+                if not math.isfinite(residency_value):
+                    raise ValueError("Paged expert residency byte budget must be finite.")
+                paged_residency_bytes = int(residency_value)
+            if paged_arena_bytes <= 0 or paged_residency_bytes <= 0:
+                raise ValueError("Paged expert inference requires positive byte budgets.")
+            paged_device = torch.device(_device_fn())
+            paged_dtype = _dtype_fn(cfg)
+            if (paged_device.type != "cuda" or not torch.cuda.is_available()
+                    or paged_dtype not in (torch.float16, torch.bfloat16)):
+                raise ValueError("Paged expert inference requires CUDA with float16 or bfloat16 compute.")
+            if paged_device.index is None:
+                paged_device = torch.device("cuda", torch.cuda.current_device())
+            if torch.cuda.get_device_capability(paged_device)[0] < 8:
+                raise ValueError("Paged expert inference requires CUDA SM80 or newer.")
+        trainer_cfg = replace(
+            cfg, memory=replace(cfg.memory, unified_paged_vram_pool=False, device_residency_budget_gib=0.0),
+        ) if paged else cfg
+        trainer = Trainer(trainer_cfg)
 
         configure_vae_tiling = getattr(trainer.pipeline, "configure_vae_tiling", None)
         if bool(cfg.inference.vae_tiling):
@@ -434,8 +497,8 @@ class InferenceSession:
                 raise ValueError("Sparse-cache coupling is incompatible with --compile-mode.")
 
         inference_mode = resolve_inference_mode(trainer.pipeline)
-        compute_device = _device_fn()
-        compute_dtype = _dtype_fn(cfg)
+        compute_device = paged_device if paged else _device_fn()
+        compute_dtype = paged_dtype if paged else _dtype_fn(cfg)
         stage_text_encoder = bool(
             cfg.inference.stage_text_encoder_before_denoiser
         )
@@ -472,87 +535,103 @@ class InferenceSession:
                 else str(getattr(trainer, "weight_residency_strategy", "disabled"))
             )
         )
-        if place_on_device and not stage_text_encoder:
-            # Same placement contract as training: without it the denoiser
-            # stays in host RAM and the denoise loop silently runs on CPU
-            # (hours instead of minutes for a real MoE family). CPU-only
-            # hosts keep the pre-placement fp32 semantics.
-            if compute_device.type == "cuda":
-                _place_fn(
-                    trainer.pipeline,
-                    device=compute_device,
-                    dtype=compute_dtype,
-                    residency_strategy=residency_strategy,
+        session = None
+        try:
+            if paged:
+                trainer.pipeline.prepare_inference_paged_experts(
+                    device=compute_device, arena_bytes=paged_arena_bytes,
+                    residency_bytes=paged_residency_bytes,
                 )
+            if place_on_device and not stage_text_encoder:
+                # Same placement contract as training: without it the denoiser
+                # stays in host RAM and the denoise loop silently runs on CPU
+                # (hours instead of minutes for a real MoE family). CPU-only
+                # hosts keep the pre-placement fp32 semantics.
+                if compute_device.type == "cuda":
+                    _place_fn(
+                        trainer.pipeline,
+                        device=compute_device,
+                        dtype=compute_dtype,
+                        residency_strategy=residency_strategy,
+                    )
 
-        # Resolve the compiled forward once after placement so torch.compile
-        # traces the on-device module. When disabled, forward_fn stays None.
-        # A construction failure yields a
-        # single warning and falls back to eager (forward_fn None).
-        forward_fn = None
-        compile_enabled = False
-        compile_warning = ""
-        requested_mode = str(compile_mode or "").strip()
-        if requested_mode:
-            # Belt-and-suspenders over the construction-level try/except below:
-            # make torch.compile fall back to eager per-region on ANY runtime
-            # backend/graph-break failure (e.g. no C++ toolchain on a CPU host,
-            # or a D2H sync that can't be captured) instead of crashing the run.
-            try:  # pragma: no cover - depends on torch build
-                import torch._dynamo as _dynamo
+            # Resolve the compiled forward once after placement so torch.compile
+            # traces the on-device module. When disabled, forward_fn stays None.
+            # A construction failure yields a
+            # single warning and falls back to eager (forward_fn None).
+            forward_fn = None
+            compile_enabled = False
+            compile_warning = ""
+            requested_mode = str(compile_mode or "").strip()
+            if requested_mode:
+                # Belt-and-suspenders over the construction-level try/except below:
+                # make torch.compile fall back to eager per-region on ANY runtime
+                # backend/graph-break failure (e.g. no C++ toolchain on a CPU host,
+                # or a D2H sync that can't be captured) instead of crashing the run.
+                try:  # pragma: no cover - depends on torch build
+                    import torch._dynamo as _dynamo
 
-                _dynamo.config.suppress_errors = True
-            except Exception:
-                pass
-            resolved_fn, compile_enabled, compile_warning = _prepare_forward_fn(
-                pipeline=trainer.pipeline,
-                compile_requested=True,
+                    _dynamo.config.suppress_errors = True
+                except Exception:
+                    pass
+                resolved_fn, compile_enabled, compile_warning = _prepare_forward_fn(
+                    pipeline=trainer.pipeline,
+                    compile_requested=True,
+                    compile_mode=requested_mode,
+                    dynamic=False,
+                )
+                forward_fn = resolved_fn if compile_enabled else None
+                if compile_warning:
+                    print(f"[warning] {compile_warning}", file=sys.stderr)
+
+            session = cls(
+                trainer=trainer,
+                cfg=cfg,
+                runtime_policy_notes=runtime_policy_notes,
+                inference_mode=inference_mode,
+                checkpoint=str(checkpoint) if checkpoint else "",
+                adapter=adapter_path,
+                lora_scale=lora_scale,
+                effective_scale=effective_scale,
+                lora_format=lora_format,
+                merge=merge_applied,
                 compile_mode=requested_mode,
-                dynamic=False,
+                forward_fn=forward_fn,
+                compile_enabled=compile_enabled,
+                compile_warning=compile_warning,
+                place_on_device=place_on_device,
+                place_fn=_place_fn,
+                compute_device=compute_device,
+                compute_dtype=compute_dtype,
+                residency_strategy=residency_strategy,
             )
-            forward_fn = resolved_fn if compile_enabled else None
-            if compile_warning:
-                print(f"[warning] {compile_warning}", file=sys.stderr)
-
-        session = cls(
-            trainer=trainer,
-            cfg=cfg,
-            runtime_policy_notes=runtime_policy_notes,
-            inference_mode=inference_mode,
-            checkpoint=str(checkpoint) if checkpoint else "",
-            adapter=adapter_path,
-            lora_scale=lora_scale,
-            effective_scale=effective_scale,
-            lora_format=lora_format,
-            merge=merge_applied,
-            compile_mode=requested_mode,
-            forward_fn=forward_fn,
-            compile_enabled=compile_enabled,
-            compile_warning=compile_warning,
-            place_on_device=place_on_device,
-            place_fn=_place_fn,
-            compute_device=compute_device,
-            compute_dtype=compute_dtype,
-            residency_strategy=residency_strategy,
-        )
-        session._stage_text_encoder_before_denoiser = stage_text_encoder
-        session._base_placement_dirty = bool(stage_text_encoder and place_on_device)
-        trainer.pipeline.set_text_encoder_weight_quantization(
-            str(cfg.inference.text_encoder_weight_quantization)
-        )
-        component_residency = resolve_inference_component_residency(
-            config_text_encoder=bool(cfg.inference.keep_text_encoder_resident),
-            config_vae=bool(cfg.inference.keep_vae_resident),
-            text_encoder_override=keep_text_encoder_resident,
-            vae_override=keep_vae_resident,
-        )
-        session._arm_expert_feature_cache()
-        session._arm_moe_token_chunking()
-        if component_residency.text_encoder:
-            session._make_text_encoder_resident()
-        if component_residency.vae:
-            session._make_vae_resident()
-        return session
+            session._paged_arena_bytes = paged_arena_bytes if paged else 0
+            session._paged_residency_bytes = paged_residency_bytes if paged else 0
+            session._stage_text_encoder_before_denoiser = stage_text_encoder
+            session._base_placement_dirty = bool(stage_text_encoder and place_on_device)
+            trainer.pipeline.set_text_encoder_weight_quantization(
+                str(cfg.inference.text_encoder_weight_quantization)
+            )
+            component_residency = resolve_inference_component_residency(
+                config_text_encoder=bool(cfg.inference.keep_text_encoder_resident),
+                config_vae=bool(cfg.inference.keep_vae_resident),
+                text_encoder_override=keep_text_encoder_resident,
+                vae_override=keep_vae_resident,
+            )
+            session._arm_expert_feature_cache()
+            session._arm_moe_token_chunking()
+            if component_residency.text_encoder:
+                session._make_text_encoder_resident()
+            if component_residency.vae:
+                session._make_vae_resident()
+            return session
+        except BaseException:
+            if paged:
+                if session is not None:
+                    session.close()
+                else:
+                    trainer.pipeline.release_inference_paged_experts()
+            raise
 
     # -- expert-branch feature cache ----------------------------------------
     def _arm_expert_feature_cache(self) -> None:
@@ -621,6 +700,9 @@ class InferenceSession:
 
     def close(self) -> None:
         """Restore any resident-weight hooks and offload the held modules."""
+        if getattr(self, "_paged_arena_bytes", 0):
+            self.pipeline.release_inference_paged_experts()
+            self._base_placement_dirty = True
         if self._resident_text_encoder:
             del self.pipeline.load_text_encoder
             del self.pipeline.offload_text_encoder
@@ -647,12 +729,22 @@ class InferenceSession:
             and self._place_fn is not None
             and getattr(self._compute_device, "type", "cpu") == "cuda"
         ):
-            self._place_fn(
-                self.pipeline,
-                device=self._compute_device,
-                dtype=self._compute_dtype,
-                residency_strategy=self._residency_strategy,
-            )
+            try:
+                if getattr(self, "_paged_arena_bytes", 0):
+                    self.pipeline.prepare_inference_paged_experts(
+                        device=self._compute_device, arena_bytes=self._paged_arena_bytes,
+                        residency_bytes=self._paged_residency_bytes,
+                    )
+                self._place_fn(
+                    self.pipeline,
+                    device=self._compute_device,
+                    dtype=self._compute_dtype,
+                    residency_strategy=self._residency_strategy,
+                )
+            except BaseException:
+                if getattr(self, "_paged_arena_bytes", 0):
+                    self.pipeline.release_inference_paged_experts()
+                raise
         self._base_placement_dirty = False
 
     # -- refiner pre-flight ------------------------------------------------
@@ -684,6 +776,7 @@ class InferenceSession:
         self.close()
 
     # -- generation ---------------------------------------------------------
+    @_release_paged_on_failure
     def generate(
         self,
         *,

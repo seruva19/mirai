@@ -57,6 +57,8 @@ except ModuleNotFoundError:  # pragma: no cover
 
 class Trainer:
     def __init__(self, config: TrainingConfig):
+        if config.memory.unified_paged_vram_pool:
+            raise ValueError("memory.unified_paged_vram_pool is inference-only and cannot be used by Trainer.")
         self.config = config
         configure_memory_safety(config.memory)
         assert_system_memory_headroom(context="model construction")

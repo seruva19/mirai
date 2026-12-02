@@ -193,14 +193,20 @@ class Magi2PackedPageBinding:
         )
         return layout, tuple(tensors)
 
+    @staticmethod
+    def required_arena_bytes(layout: _PackedLayout, page_bytes: int, spare_pages: int = 0) -> int:
+        pages = tuple((field.size_bytes + page_bytes - 1) // page_bytes for field in layout.fields)
+        rows = len(pages) * max(pages)
+        table_pages = (rows * 8 + page_bytes - 1) // page_bytes
+        return (sum(pages) + rows + table_pages + spare_pages) * page_bytes
+
     def _initialize(self, layout: _PackedLayout) -> None:
         from mirai.core.moe.runtime.graph_compatible_offload import GraphPageSpec, require_paged_graph_executor
         from mirai.core.training.residency.unified_paged_pool import UnifiedPagedPool
 
         pages = tuple((field.size_bytes + self.page_bytes - 1) // self.page_bytes for field in layout.fields)
         rows = len(pages) * max(pages)
-        table_pages = (rows * 8 + self.page_bytes - 1) // self.page_bytes
-        required = (sum(pages) + rows + table_pages + self.spare_pages) * self.page_bytes
+        required = self.required_arena_bytes(layout, self.page_bytes, self.spare_pages)
         if required > self.max_arena_bytes:
             raise MemoryError(f"Paged MAGI arena requires {required} bytes, limit is {self.max_arena_bytes}.")
         pool = UnifiedPagedPool(planner=self.planner, owner=self.owner, capacity_bytes=required,
@@ -347,4 +353,8 @@ class Magi2PackedPageBinding:
                 self._executor.close()
                 self._pool.close()
             self._source_identity.clear()
+            self._capture = self._capture_key = None
+            self._static_rows = self._static_ends = None
+            self._pool = self._executor = self._workspace = self._layout = None
+            self._stream = None
             self._closed = True

@@ -1289,6 +1289,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 fused_int4=getattr(self, "_fused_int4_experts", False),
                 persistent_packed=getattr(self, "_persistent_packed_experts", False),
                 packed_graph_cache_size=getattr(self, "_packed_graph_cache_size", 0),
+                paged_graph_provider=getattr(self, "_paged_expert_binding", None),
             )
         else:
             backend = Magi2GroupedMoEBackend(
@@ -1847,6 +1848,87 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if manager is not None:
             manager.release_device()
 
+    def prepare_inference_paged_experts(self, *, device: Any, arena_bytes: int,
+                                        residency_bytes: int) -> None:
+        """Validate host-backed expert fields and bind one shared graph arena."""
+        from importlib import import_module
+
+        from .packed_mlp_graph import Magi2PackedPageBinding
+        from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
+
+        target = torch.device(device)
+        if target.type != "cuda" or target.index is None:
+            raise ValueError("Paged MAGI experts require an explicit CUDA device index.")
+        if getattr(self, "_paged_expert_binding", None) is not None:
+            if self._paged_expert_binding.device != target:
+                raise ValueError("Paged MAGI experts cannot change devices while bound.")
+            return
+        if self.transformer.training or getattr(self, "_block_swap_manager", None) is not None:
+            raise ValueError("Paged MAGI experts require eval mode and no block swapping.")
+        try:
+            import_module("mirai.core.models.compressed_weights.quantization.grouped_fp4_triton")
+        except ImportError as exc:
+            raise ValueError("Paged MAGI experts require the Triton packed projection backend.") from exc
+        if (not self._persistent_packed_experts or self._packed_graph_cache_size
+                or getattr(self, "_expert_feature_cache", None) is not None):
+            raise ValueError("Paged MAGI experts require persistent packed execution without other expert caches.")
+        layers = tuple(iter_magi2_moe_layers(self.transformer))
+        if not layers or len(layers) != len(self._expert_stores):
+            raise ValueError("Paged MAGI experts require one packed store for every routed layer.")
+        expected_format = ("nvfp4", "mxfp4") if self._fused_fp4_experts else (
+            MAGI2_FUSED_GGUF_FORMATS if self._fused_gguf_experts else
+            (("int4",) if self._fused_int4_experts else ())
+        )
+        layout = None
+        for name, module in layers:
+            store = magi2_expert_store(module)
+            if store is not self._expert_stores.get(name) or getattr(store, "quant_format", None) not in expected_format:
+                raise ValueError("Paged MAGI experts require the selected uniform fused packed format.")
+            if (getattr(module, "_mirai_expert_lora", None) is not None
+                    or getattr(module, "_mirai_expert_alias_indices", None) is not None
+                    or getattr(module, "_mirai_expert_aliases", None) is not None):
+                raise ValueError("Paged MAGI experts do not support expert adapters or aliases.")
+            current, tensors = Magi2PackedPageBinding._describe(store)
+            gate, up, down = current.weight_shapes
+            if (gate != up or down != (gate[0], gate[2], gate[1])
+                    or any(dtype not in (torch.float16, torch.bfloat16) for dtype in current.weight_dtypes)):
+                raise ValueError("Paged MAGI experts require compatible FP16 or BF16 projection shapes and dtypes.")
+            if len({(id(tensor), tensor.data_ptr(), tensor._version) for tensor in tensors}) != len(tensors):
+                raise ValueError("Paged MAGI expert fields must have distinct tensor identities.")
+            if layout is not None and current != layout:
+                raise ValueError("Paged MAGI layers must share the captured codec and field layout.")
+            layout = current
+        page_bytes = 64 * 1024
+        required = Magi2PackedPageBinding.required_arena_bytes(layout, page_bytes)
+        if required > arena_bytes or required > residency_bytes:
+            raise MemoryError(f"Paged MAGI arena requires {required} bytes, exceeding its configured budget.")
+        binding = Magi2PackedPageBinding(
+            planner=DeviceResidencyPlanner(residency_bytes), owner="magi2-paged-experts",
+            max_arena_bytes=arena_bytes, page_bytes=page_bytes, device=target,
+            activation_backend=str(getattr(self._moe_optimization_policy, "moe_activation_backend", "torch")),
+        )
+        self._paged_expert_binding = binding
+        try:
+            self._attach_moe_execution()
+        except BaseException:
+            self._paged_expert_binding = None
+            binding.close()
+            raise
+
+    def release_inference_paged_experts(self) -> None:
+        binding = getattr(self, "_paged_expert_binding", None)
+        if binding is not None:
+            binding.close()
+            self._paged_expert_binding = None
+
+    def place_resident_modules(self, *, device: Any) -> None:
+        if getattr(self, "_paged_expert_binding", None) is None:
+            self.transformer.to(device=device)
+            return
+        move_tensors_outside_modules(
+            self.transformer, excluded_modules=list(self._expert_stores.values()), device=device,
+        )
+
     def validate_device_placement(self, *, device: Any) -> None:
         profile_path = str(
             self._moe_optimization_policy.expert_transfer_profile_path
@@ -2310,6 +2392,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         current sampling session; the owning session restores its placement
         before the next generation.
         """
+        self.release_inference_paged_experts()
         self._release_block_swap_binding()
         self.transformer.to(device=torch.device("cpu"))
         if torch.cuda.is_available():

@@ -309,6 +309,15 @@ GEMM, `memory.expert_weight_access="full_dequant"`, and GPU-resident weights.
 Block swapping is incompatible with this cache because captured graphs retain
 references to their packed weight buffers.
 
+Experimental host-backed paged inference uses the same persistent packed modes
+with `memory.unified_paged_vram_pool = true` and a positive
+`memory.unified_paged_vram_pool_gib`. All routed-expert fields stay on the host;
+one bounded arena is shared across layers and released before refinement or on
+session close. Use `expert_weight_access="full_dequant"` with uniformly packed
+fields, no expert adapters or aliases, and no block swapping or resident expert
+graph cache. See the [configuration reference](../CONFIG_REFERENCE.md#unified_paged_vram_pool)
+for the full compatibility and memory contract.
+
 Generate a clip/timestep routing profile with the same model, cache, and
 router configuration used for training:
 

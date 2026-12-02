@@ -1089,5 +1089,110 @@ class InferenceSessionWeightResidencyTests(unittest.TestCase):
         self.assertEqual(calls[0]["block_swap_transfer_strategy"], "flat_ring")
 
 
+@unittest.skipIf(torch is None, "torch not installed")
+class PagedInferenceLifecycleTests(unittest.TestCase):
+    def _build(self, *, staged=False, fail_after_placement=False):
+        from mirai.config.schema import MemoryConfig, TrainingConfig
+        import mirai.core.inference.session as module
+
+        cfg = TrainingConfig()
+        cfg.memory = MemoryConfig(unified_paged_vram_pool=True, unified_paged_vram_pool_gib=1)
+        cfg.inference.stage_text_encoder_before_denoiser = staged
+        events = []
+        pipeline = mock.Mock()
+        pipeline.prepare_inference_paged_experts.side_effect = lambda **_: events.append("prepare")
+        pipeline.release_inference_paged_experts.side_effect = lambda: events.append("release")
+        if fail_after_placement:
+            pipeline.set_text_encoder_weight_quantization.side_effect = RuntimeError("setup failed")
+        trainer = SimpleNamespace(pipeline=pipeline, weight_residency_strategy="disabled")
+
+        def make_trainer(config):
+            self.assertFalse(config.memory.unified_paged_vram_pool)
+            self.assertTrue(cfg.memory.unified_paged_vram_pool)
+            return trainer
+
+        patches = [
+            mock.patch.object(module, "register_builtin_components"),
+            mock.patch.object(module, "load_runtime_config", return_value=(cfg, [])),
+            mock.patch.object(module, "emit_runtime_policy_notes"),
+            mock.patch.object(module, "Trainer", side_effect=make_trainer),
+            mock.patch.object(module, "resolve_inference_mode", return_value="native"),
+            mock.patch.object(module, "configure_inference_weight_residency", return_value=None),
+            mock.patch.object(module, "configure_inference_refiner_weight_residency", return_value=False),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(8, 0)),
+        ]
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            if fail_after_placement:
+                with self.assertRaisesRegex(RuntimeError, "setup failed"):
+                    module.InferenceSession.from_config(
+                        "unused", device_fn=lambda: torch.device("cuda:0"),
+                        dtype_fn=lambda _: torch.bfloat16,
+                        place_fn=lambda *_args, **_kwargs: events.append("place"),
+                    )
+                return events
+            session = module.InferenceSession.from_config(
+                "unused", device_fn=lambda: torch.device("cuda:0"),
+                dtype_fn=lambda _: torch.bfloat16,
+                place_fn=lambda *_args, **_kwargs: events.append("place"),
+            )
+        return session, events
+
+    def test_staged_and_refiner_placement_rebinds_and_uses_injected_placement(self):
+        session, events = self._build(staged=True)
+        self.assertEqual(events, ["prepare"])
+        session._ensure_base_placement()
+        self.assertEqual(events, ["prepare", "prepare", "place"])
+        session.pipeline.release_inference_paged_experts()
+        session._base_placement_dirty = True
+        session._ensure_base_placement()
+        self.assertEqual(events[-3:], ["release", "prepare", "place"])
+        session.close()
+        self.assertEqual(events[-1], "release")
+
+    def test_failed_construction_and_generation_release_binding(self):
+        import mirai.core.inference.session as module
+
+        self.assertEqual(self._build(fail_after_placement=True), ["prepare", "place", "release"])
+        session, events = self._build()
+        with mock.patch.object(module, "resolve_output_fps", side_effect=RuntimeError("generation failed")):
+            with self.assertRaisesRegex(RuntimeError, "generation failed"):
+                session.generate(prompt="p", out_path="unused")
+        self.assertEqual(events, ["prepare", "place", "release"])
+        self.assertTrue(session._base_placement_dirty)
+        session._ensure_base_placement()
+        self.assertEqual(events[-2:], ["prepare", "place"])
+
+    def test_unsupported_modes_fail_before_trainer_or_device_placement(self):
+        from mirai.config.schema import MemoryConfig, TrainingConfig
+        import mirai.core.inference.session as module
+
+        for configure in (
+            lambda cfg: setattr(cfg.inference, "expert_folding_mode", "video_warmup_pruning"),
+            lambda cfg: setattr(cfg.inference, "rhymeflow_keyframe_density", 0.5),
+            lambda cfg: setattr(cfg.inference, "blocks_to_swap", 1),
+        ):
+            cfg = TrainingConfig()
+            cfg.memory = MemoryConfig(unified_paged_vram_pool=True, unified_paged_vram_pool_gib=1)
+            configure(cfg)
+            with mock.patch.object(module, "register_builtin_components"), \
+                    mock.patch.object(module, "load_runtime_config", return_value=(cfg, [])), \
+                    mock.patch.object(module, "emit_runtime_policy_notes"), \
+                    mock.patch.object(module, "Trainer") as trainer:
+                with self.assertRaises(ValueError):
+                    module.InferenceSession.from_config("unused")
+                trainer.assert_not_called()
+
+    def test_failed_replacement_releases_binding_and_stays_dirty(self):
+        session, events = self._build(staged=True)
+        session._place_fn = mock.Mock(side_effect=RuntimeError("placement failed"))
+        with self.assertRaisesRegex(RuntimeError, "placement failed"):
+            session._ensure_base_placement()
+        self.assertEqual(events, ["prepare", "prepare", "release"])
+        self.assertTrue(session._base_placement_dirty)
+
+
 if __name__ == "__main__":
     unittest.main()
