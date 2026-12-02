@@ -23,6 +23,7 @@ from mirai.core.models.magi2_preview.flex_attention import (
     Magi2FlexAttentionUnsupported,
     attach_flex_attention_backend,
     flex_varlen_attention_with_sink,
+    prepare_magi2_flex_attention,
     resolve_magi2_flex_attention,
     validate_flex_attention_support,
 )
@@ -73,6 +74,151 @@ def _packed_inputs(
 
 def _cloned(tensors: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
     return [tensor.detach().clone().requires_grad_(True) for tensor in tensors]
+
+
+def _different_layout_inputs(
+    *, device: torch.device, query_dtype: torch.dtype = torch.float32,
+    value_dtype: torch.dtype = torch.float32, requires_grad: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    torch.manual_seed(142)
+    return (
+        torch.randn(1, 7, 4, 16, device=device, dtype=query_dtype, requires_grad=requires_grad),
+        torch.randn(1, 6, 2, 16, device=device, requires_grad=requires_grad),
+        torch.randn(1, 6, 2, 16, device=device, dtype=value_dtype, requires_grad=requires_grad),
+        torch.randn(2, 4, device=device, requires_grad=requires_grad),
+    )
+
+
+def _different_layout_reference(q, k, v, *, sink, softcap):
+    # Expand grouped keys in the reference's softcap branch as well as SDPA.
+    return _torch_varlen_attention_with_sink(
+        q, k.repeat_interleave(2, dim=2), v.repeat_interleave(2, dim=2),
+        cu_seqlens_q=torch.tensor([0, 2, 7]), cu_seqlens_k=torch.tensor([0, 4, 6]),
+        softcap=softcap, sink=sink,
+    )
+
+
+@pytest.mark.parametrize("softcap", (-1.0, 8.0))
+@pytest.mark.parametrize("query_dtype,value_dtype", (
+    (torch.float32, torch.float32), (torch.float32, torch.bfloat16),
+    (torch.bfloat16, torch.float32),
+))
+@pytest.mark.parametrize("with_sink", (False, True))
+def test_prepared_flex_matches_reference_with_different_query_and_key_layouts(
+    monkeypatch, softcap, query_dtype, value_dtype, with_sink,
+) -> None:
+    q, k, v, sink = _different_layout_inputs(
+        device=torch.device("cpu"), query_dtype=query_dtype, value_dtype=value_dtype,
+    )
+    sink = sink if with_sink else None
+    prepared = prepare_magi2_flex_attention(
+        q, k, v, query_offsets=(0, 2, 7), key_offsets=(0, 4, 6), softcap=softcap, sink=sink,
+    )
+    expected = _different_layout_reference(q, k, v, sink=sink, softcap=softcap)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Prepared execution must not rebuild the mask or resolve a kernel.")
+
+    monkeypatch.setattr(flex_module, "_document_block_mask", forbidden)
+    monkeypatch.setattr(flex_module, "flex_attention_function", forbidden)
+    observed = prepared(q, k, v, sink=sink)
+    tolerance = 3e-2 if torch.bfloat16 in (query_dtype, value_dtype) else 1e-5
+    assert observed.dtype == q.dtype
+    torch.testing.assert_close(observed, expected, rtol=tolerance, atol=tolerance)
+
+    changed_q, changed_k, changed_v = (tensor * 0.7 for tensor in (q, k, v))
+    changed_sink = sink * 0.7 if sink is not None else None
+    expected = _different_layout_reference(
+        changed_q, changed_k, changed_v, sink=changed_sink, softcap=softcap,
+    )
+    observed = prepared(changed_q, changed_k, changed_v, sink=changed_sink)
+    torch.testing.assert_close(observed, expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.parametrize("softcap", (-1.0, 8.0))
+def test_prepared_flex_preserves_different_layout_gradients(softcap, flex_grad_device) -> None:
+    inputs = _different_layout_inputs(device=flex_grad_device, requires_grad=True)
+    references = _cloned(inputs)
+    prepared = prepare_magi2_flex_attention(
+        *inputs[:3], query_offsets=(0, 2, 7), key_offsets=(0, 4, 6), softcap=softcap, sink=inputs[3],
+    )
+    observed = prepared(*inputs[:3], sink=inputs[3])
+    expected = _different_layout_reference(*references[:3], sink=references[3], softcap=softcap)
+    torch.testing.assert_close(observed, expected, rtol=1e-5, atol=1e-5)
+    observed.square().mean().backward()
+    expected.square().mean().backward()
+    for actual, reference in zip(inputs, references):
+        assert actual.grad is not None
+        torch.testing.assert_close(actual.grad, reference.grad, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "query_offsets,key_offsets,error",
+    [
+        (torch.tensor([0, 2, 7]), (0, 4, 6), "host integer offset tuples"),
+        ((0, 2, 7), (0, 6), "same number of documents"),
+        ((0, 2, 6), (0, 4, 6), "end at the token count"),
+        ((0, 6, 5, 7), (0, 2, 4, 6), "nondecreasing"),
+    ],
+)
+def test_prepared_flex_rejects_invalid_host_layouts(query_offsets, key_offsets, error) -> None:
+    q, k, v, sink = _different_layout_inputs(device=torch.device("cpu"))
+    with pytest.raises(ValueError, match=error):
+        prepare_magi2_flex_attention(
+            q, k, v, query_offsets=query_offsets, key_offsets=key_offsets, softcap=-1.0, sink=sink,
+        )
+
+
+def test_prepared_flex_rejects_changed_tensor_metadata_and_execution_context() -> None:
+    q, k, v, sink = _different_layout_inputs(device=torch.device("cpu"))
+    prepared = prepare_magi2_flex_attention(
+        q, k, v, query_offsets=(0, 2, 7), key_offsets=(0, 4, 6), softcap=-1.0, sink=sink,
+    )
+    with pytest.raises(Magi2FlexAttentionUnsupported, match="metadata changed"):
+        prepared(q[:, :-1], k, v, sink=sink)
+    with torch.no_grad(), pytest.raises(Magi2FlexAttentionUnsupported, match="execution context changed"):
+        prepared(q, k, v, sink=sink)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for graph capture")
+def test_prepared_flex_cuda_graph_replays_changed_values(monkeypatch) -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    q, k, v, sink = _different_layout_inputs(device=device, value_dtype=torch.bfloat16)
+    updated = tuple(tensor * 0.7 for tensor in (q, k, v, sink))
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.inference_mode(), torch.cuda.stream(stream):
+        prepared = prepare_magi2_flex_attention(
+            q, k, v, query_offsets=(0, 2, 7), key_offsets=(0, 4, 6), softcap=8.0, sink=sink,
+        )
+        eager = prepared(q, k, v, sink=sink)
+        eager_updated = prepared(*updated[:3], sink=updated[3])
+        expected = _different_layout_reference(q, k, v, sink=sink, softcap=8.0)
+        expected_updated = _different_layout_reference(*updated[:3], sink=updated[3], softcap=8.0)
+    stream.synchronize()
+    with torch.inference_mode(), pytest.raises(Magi2FlexAttentionUnsupported, match="preparation stream"):
+        prepared(q, k, v, sink=sink)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Capture must not rebuild the mask or resolve a kernel.")
+
+    monkeypatch.setattr(flex_module, "_document_block_mask", forbidden)
+    monkeypatch.setattr(flex_module, "flex_attention_function", forbidden)
+    graph = torch.cuda.CUDAGraph()
+    with torch.inference_mode(), torch.cuda.graph(graph, stream=stream):
+        observed = prepared(q, k, v, sink=sink)
+    with torch.inference_mode(), torch.cuda.stream(stream):
+        graph.replay()
+        first = observed.clone()
+        for static, source in zip((q, k, v, sink), updated):
+            static.copy_(source)
+        graph.replay()
+        second = observed.clone()
+    torch.cuda.current_stream(device).wait_stream(stream)
+    torch.testing.assert_close(first, eager, rtol=0, atol=0)
+    torch.testing.assert_close(second, eager_updated, rtol=0, atol=0)
+    torch.testing.assert_close(first, expected, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(second, expected_updated, rtol=3e-2, atol=3e-2)
 
 
 @pytest.mark.parametrize("softcap", [-1.0, 8.0])
