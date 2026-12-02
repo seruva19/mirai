@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+
+from mirai.core.training.optim.gradient_buffer import GradientBuffer
 
 from mirai.core.training.residency.activation_compression import training_cuda_copy_streams
 from mirai.core.training.residency.zero_bitpack import pack_zero_bitmap, unpack_zero_bitmap
@@ -30,8 +33,22 @@ def _effective_gradient(param):
     return getattr(param, "grad", None)
 
 
-def clip_grad_norm_with_offload(params, *, max_norm: float) -> float:
+def clip_grad_norm_with_offload(params, *, max_norm: float, gradient_buffer: GradientBuffer | None = None) -> float:
     params_list = list(params)
+    if gradient_buffer is not None:
+        if max_norm != math.inf:
+            raise ValueError("Prepared gradient buffers do not support gradient clipping.")
+        norms = []
+        for param in params_list:
+            if gradient_buffer.owns(param):
+                norm = gradient_buffer.raw_norm(param)
+            else:
+                grad = _effective_gradient(param)
+                norm_dtype = torch.float64 if grad is not None and grad.dtype == torch.float64 else torch.float32
+                norm = None if grad is None else torch.linalg.vector_norm(grad.detach(), ord=2, dtype=norm_dtype)
+            if norm is not None:
+                norms.append(norm.to(device="cpu"))
+        return float(torch.stack(norms).norm(2).item()) if norms else 0.0
     offloaded = [
         _effective_gradient(param)
         for param in params_list

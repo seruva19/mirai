@@ -298,3 +298,212 @@ class SelectedExpertSkewAdam(_SelectedRoleOptimizer):
 class SelectedExpertMESHFull(_SelectedRoleOptimizer):
     """MESH-Full expert recurrence; other explicit roles use SkewAdam."""
     _algorithm = "mesh_full"
+
+
+class _MESHGradientBuffer:
+    """Selected-row hidden buffers for the prepare/backward/step lifecycle.
+
+    The storage dtype is the parameter gradient dtype: PyTorch requires an
+    attached gradient to match its parameter's dtype.
+    """
+
+    def __init__(self, optimizer):
+        self.optimizer = optimizer
+        self.regions = optimizer.selected_expert_regions()
+        self.rows = {region.parameter: {} for region in self.regions}
+        self.activity = {}
+        self.norms = {}
+        self.handles = []
+        self.phase = "idle"
+
+    def owns(self, parameter):
+        return parameter in self.rows
+
+    def raw_norm(self, parameter):
+        return self.norms.get(parameter)
+
+    def _remove_hooks(self):
+        for handle in self.handles:
+            handle.remove()
+        self.handles.clear()
+
+    @torch.no_grad()
+    def prepare_backward(self):
+        if self.phase != "idle":
+            raise RuntimeError("MESH gradient buffer is not idle.")
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            raise RuntimeError("MESH hidden momentum does not support distributed execution.")
+        self.activity.clear()
+        self.norms.clear()
+        try:
+            for region in self.regions:
+                p = region.parameter
+                if p.grad is not None and torch.count_nonzero(p.grad).item():
+                    raise RuntimeError("MESH requires cleared gradients before backward.")
+                p.grad = None
+                stored = self.rows[p]
+                if stored:
+                    if any(value.device != p.device or value.dtype != p.dtype for value in stored.values()):
+                        raise RuntimeError("MESH hidden buffers require resident parameters with unchanged dtype.")
+                    p.grad = torch.zeros_like(p)
+                    beta = self.optimizer.param_groups[0]["betas"][0]
+                    for row, value in stored.items():
+                        p.grad[row].copy_(value).mul_(beta)
+
+                def capture(gradient, region=region):
+                    parameter = region.parameter
+                    if parameter in self.activity:
+                        raise RuntimeError("MESH permits one gradient contribution per backward.")
+                    if gradient.is_sparse:
+                        raise RuntimeError("MESH requires dense gradients.")
+                    norm_dtype = torch.float64 if gradient.dtype == torch.float64 else torch.float32
+                    self.norms[parameter] = torch.linalg.vector_norm(gradient.detach(), ord=2, dtype=norm_dtype)
+                    self.activity[parameter] = tuple(
+                        bool(value) for value in torch.stack(
+                            [torch.count_nonzero(gradient[row]) for row in region.expert_ids]
+                        ).to("cpu").tolist()
+                    )
+                    return gradient
+
+                self.handles.append(p.register_hook(capture))
+            self.phase = "prepared"
+        except BaseException:
+            self.discard()
+            raise
+
+    def finish_backward(self):
+        if self.phase != "prepared":
+            raise RuntimeError("MESH backward was not prepared.")
+        self._remove_hooks()
+        for region in self.regions:
+            if region.parameter not in self.activity:
+                region.parameter.grad = None
+        self.phase = "ready"
+
+    def discard(self):
+        self._remove_hooks()
+        for region in self.regions:
+            region.parameter.grad = None
+        self.activity.clear()
+        self.norms.clear()
+        if self.phase != "poisoned":
+            self.phase = "idle"
+
+    def state_dict(self):
+        if self.phase != "idle":
+            raise RuntimeError("MESH cannot checkpoint an in-flight or failed update.")
+        return {"version": 1, "dtypes": [str(region.parameter.dtype) for region in self.regions], "rows": [
+            {row: value.detach().clone() for row, value in self.rows[region.parameter].items()}
+            for region in self.regions
+        ]}
+
+    def validate_checkpoint(self, payload):
+        if (not isinstance(payload, Mapping) or set(payload) != {"version", "dtypes", "rows"}
+                or payload["version"] != 1
+                or payload["dtypes"] != [str(region.parameter.dtype) for region in self.regions]):
+            raise ValueError("Invalid MESH hidden-buffer checkpoint.")
+        rows = payload["rows"]
+        if not isinstance(rows, (list, tuple)) or len(rows) != len(self.regions):
+            raise ValueError("MESH hidden-buffer checkpoint topology mismatch.")
+        result = {}
+        for region, saved in zip(self.regions, rows):
+            p = region.parameter
+            if not isinstance(saved, Mapping) or any(type(row) is not int or row not in region.expert_ids for row in saved):
+                raise ValueError("MESH hidden-buffer checkpoint selection mismatch.")
+            result[p] = {}
+            for row, value in saved.items():
+                if (not torch.is_tensor(value) or value.dtype != p.dtype
+                        or tuple(value.shape) != tuple(p.shape[1:])
+                        or not torch.isfinite(value).all()):
+                    raise ValueError("MESH hidden-buffer checkpoint tensor mismatch.")
+                result[p][row] = value.detach().to(device=p.device).clone()
+        return result
+
+    def hidden_bytes(self):
+        return sum(_tensor_state_bytes(rows) for rows in self.rows.values())
+
+
+class SelectedExpertMESH(_SelectedRoleOptimizer):
+    """MESH hidden-buffer momentum; non-expert roles retain SkewAdam policy.
+
+    The prepare/stash protocol follows sections 4.2 and B.5--B.6 of
+    https://arxiv.org/abs/2608.04407.
+    """
+    _algorithm = "mesh"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._gradient_buffer = _MESHGradientBuffer(self)
+
+    @property
+    def gradient_buffer(self):
+        return self._gradient_buffer
+
+    def hidden_buffer_tensor_bytes(self):
+        return self._gradient_buffer.hidden_bytes()
+
+    def _validate_saved_state(self, parameter, state):
+        if self._roles[id(parameter)] == OptimizerParameterRole.EXPERT and state:
+            raise ValueError("MESH expert momentum cannot be optimizer state.")
+        super()._validate_saved_state(parameter, state)
+
+    def zero_grad(self, set_to_none=True):
+        buffer = self._gradient_buffer
+        buffer._remove_hooks()
+        buffer.activity.clear()
+        buffer.norms.clear()
+        if buffer.phase != "poisoned":
+            buffer.phase = "idle"
+        super().zero_grad(set_to_none=set_to_none)
+
+    def state_dict(self):
+        hidden = self._gradient_buffer.state_dict()
+        payload = super().state_dict()
+        payload["mirai_mesh_hidden_buffer"] = hidden
+        return payload
+
+    def load_state_dict(self, state_dict):
+        if self._gradient_buffer.phase != "idle":
+            raise RuntimeError("MESH cannot restore an in-flight or failed update.")
+        payload = dict(state_dict)
+        hidden = self._gradient_buffer.validate_checkpoint(payload.pop("mirai_mesh_hidden_buffer", None))
+        super().load_state_dict(payload)
+        self._gradient_buffer.rows = hidden
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        buffer = self._gradient_buffer
+        if closure is not None or buffer.phase != "ready":
+            raise RuntimeError("MESH requires one trainer-prepared backward and does not support closures.")
+        for group in self.param_groups:
+            _validate_hyperparameters(group["lr"], group["weight_decay"], group["betas"], group["eps"], group["sinkhorn_rounds"], group["sinkhorn_scale"])
+            for p in group["params"]:
+                if p.grad is not None and (p.grad.is_sparse or not torch.isfinite(p.grad).all()):
+                    buffer.discard()
+                    raise RuntimeError("MESH requires finite dense gradients before step.")
+        new_rows = {p: dict(rows) for p, rows in buffer.rows.items()}
+        try:
+            for group in self.param_groups:
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    role = self._roles[id(p)]
+                    if role != OptimizerParameterRole.EXPERT:
+                        p.copy_(self._update(p, p.grad.float(), self.state[p], role, group))
+                        continue
+                    ids = self._binding.ids_for(p)
+                    for row, active in zip(ids, buffer.activity.get(p, ())):
+                        if not active:
+                            continue
+                        hidden = p.grad[row]
+                        direction = sinkhorn_direction(hidden, rounds=group["sinkhorn_rounds"], eps=group["eps"])
+                        result = p[row].float().mul(1 - group["lr"] * group["weight_decay"])
+                        result.add_(direction, alpha=-group["lr"] * group["sinkhorn_scale"])
+                        p[row].copy_(stochastic_round_bfloat16(result) if self.stochastic_rounding and p.dtype == torch.bfloat16 else result.to(p.dtype))
+                        new_rows[p][row] = hidden.detach().clone()
+            buffer.rows = new_rows
+            buffer.phase = "idle"
+        except BaseException:
+            buffer.phase = "poisoned"
+            buffer.discard()
+            raise

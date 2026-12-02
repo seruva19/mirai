@@ -6,13 +6,18 @@ import math
 from typing import Any
 
 
-def moe_gradient_health(named_params: list[tuple[str, Any]]) -> dict[str, float]:
+def moe_gradient_health(named_params: list[tuple[str, Any]], *, gradient_buffer=None) -> dict[str, float]:
     expert_active = 0
     expert_total = 0
     expert_sq = 0.0
     router_sq = 0.0
     for name, param in named_params:
         key = str(name).lower()
+        if gradient_buffer is not None and gradient_buffer.owns(param):
+            norm = gradient_buffer.raw_norm(param)
+            if norm is not None and "expert" in key:
+                expert_sq += float(norm.item()) ** 2
+            continue
         grad = getattr(param, "_mirai_cpu_grad", None)
         if grad is None:
             grad = getattr(param, "grad", None)

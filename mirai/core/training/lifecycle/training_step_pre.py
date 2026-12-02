@@ -19,6 +19,7 @@ from mirai.core.training.optim.gradients import (
     has_non_finite_gradients,
     restore_gradients_from_cpu,
 )
+from mirai.core.training.optim.gradient_buffer import optimizer_gradient_buffer
 from mirai.core.training.control.live_control_actions import build_live_runtime_state_payload
 from mirai.core.training.data.online import build_temporal_groups
 from mirai.core.training.data.curriculum import record_training_task
@@ -242,6 +243,8 @@ def _run_pre_postprocessed_training_step(
             ),
             finish_backward_offloads=trainer.pipeline.finish_backward_offloads,
             in_backward_experts=in_backward_experts,
+            **({"gradient_buffer": optimizer_gradient_buffer(optimizer)}
+               if optimizer_gradient_buffer(optimizer) is not None else {}),
             **({"fp4_seed": fp4_seed} if fp4_seed is not None else {}),
         )
     run_state.gradient_offload_ops += accumulation_result.gradient_offload_ops

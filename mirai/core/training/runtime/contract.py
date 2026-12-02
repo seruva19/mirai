@@ -1145,14 +1145,14 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     direct_expert = str(config.adapter.type).strip().lower() == "selected_expert"
     selected_expert_optimizer = optimizer_type in SELECTED_EXPERT_OPTIMIZER_TYPES
     skew_mesh_optimizer = optimizer_type in {
-        "selected_expert_skew_adam", "selected_expert_mesh_full"
+        "selected_expert_skew_adam", "selected_expert_mesh_full", "selected_expert_mesh"
     }
     mixed_roles = config.adapter.selected_expert_mixed_roles
     _check(isinstance(mixed_roles, bool),
            "adapter.selected_expert_mixed_roles must be a boolean.")
     if mixed_roles:
         _check(direct_expert and skew_mesh_optimizer,
-               "adapter.selected_expert_mixed_roles requires selected-expert SkewAdam or MESH-Full.")
+               "adapter.selected_expert_mixed_roles requires selected-expert SkewAdam, MESH, or MESH-Full.")
         _check(config.adapter.train_router is not False,
                "Mixed selected-expert roles train the router; adapter.train_router cannot be false.")
         _check(str(config.optimizer.weight_decay_filter).strip().lower() == "none"
@@ -1178,11 +1178,30 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                "Mixed selected-expert roles do not support EMA exports.")
     _check(
         not skew_mesh_optimizer or not bool(config.training.gradient_cpu_offload),
-        "Selected-expert SkewAdam and MESH-Full require gradient_cpu_offload=false.",
+        "Selected-expert SkewAdam and MESH optimizers require gradient_cpu_offload=false.",
     )
+    if optimizer_type == "selected_expert_mesh":
+        _check(int(config.training.gradient_accumulation) == 1,
+               "MESH hidden momentum requires training.gradient_accumulation=1.")
+        _check(float(config.training.max_grad_norm) == math.inf,
+               "MESH hidden momentum requires training.max_grad_norm=inf to preserve raw gradient clipping semantics.")
+        _check(not bool(config.training.optimizer_cpu_offload) and not bool(config.training.gradient_cpu_offload)
+               and not bool(config.memory.trainable_parameter_offload),
+               "MESH hidden momentum requires resident parameters, gradients, and optimizer state.")
+        _check(not bool(config.training.compile) and normalize_checkpointing_mode(config.training.gradient_checkpointing) == "off"
+               and int(config.training.moe_token_chunk_size) == 0,
+               "MESH hidden momentum requires compilation, checkpointing, and token chunking disabled.")
+        _check(int(config.training.blocks_to_swap) == 0
+               and str(config.memory.weight_residency_strategy).strip().lower() == "disabled"
+               and not bool(config.training.activation_cpu_offload) and not bool(config.training.activation_compression)
+               and str(config.training.fp4_training_recipe).strip().lower() == "off"
+               and not bool(config.model.params.router_fp32_master),
+               "MESH hidden momentum requires resident, unscaled gradients without FP4 or offload hooks.")
+        _check(not any(bool(options.get("enabled", False)) for options in config.training.policy_options.values()),
+               "MESH hidden momentum does not support enabled training policies.")
     if bool(config.optimizer.in_backward_expert_step):
         _check(not skew_mesh_optimizer,
-               "Selected-expert SkewAdam and MESH-Full do not support in-backward updates.")
+               "Selected-expert SkewAdam and MESH optimizers do not support in-backward updates.")
         _check(direct_expert and selected_expert_optimizer,
                "optimizer.in_backward_expert_step requires adapter.type='selected_expert' and a selected-expert optimizer.")
         _check(int(config.training.gradient_accumulation) == 1,

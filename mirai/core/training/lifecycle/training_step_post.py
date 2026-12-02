@@ -7,6 +7,7 @@ from typing import Any
 
 from mirai.core.training.data.batches import evaluate_val_loss, named_grad_norms
 from mirai.core.training.optim.ema import update_ema_state
+from mirai.core.training.optim.gradient_buffer import optimizer_gradient_buffer
 from mirai.core.training.lifecycle.posthoc_ema import (
     update_and_maybe_save_posthoc_ema,
 )
@@ -58,10 +59,11 @@ def process_completed_training_step(
 
     breakdown_every = int(config.training.log_grad_breakdown_every_n_steps)
     grad_breakdown = None
+    gradient_buffer = optimizer_gradient_buffer(optimizer)
     if breakdown_every > 0 and (run_state.global_step % breakdown_every == 0):
-        grad_breakdown = named_grad_norms(session.named_params)
+        grad_breakdown = named_grad_norms(session.named_params, gradient_buffer=gradient_buffer)
     if bool(trainer.pipeline.get_sparse_moe_capabilities().is_sparse_moe):
-        moe_health = moe_gradient_health(session.named_params)
+        moe_health = moe_gradient_health(session.named_params, gradient_buffer=gradient_buffer)
         grad_breakdown = {**(grad_breakdown or {}), **moe_health}
         # Routing-health pack (opt-in): bf16 sub-ULP router-update underflow
         # alarm. Telemetry only; with train_router=False (recommended default)

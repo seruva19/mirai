@@ -326,7 +326,7 @@ def grad_norm(params: list[torch.nn.Parameter]) -> float:
     return math.sqrt(grad_sq_sum)
 
 
-def named_grad_norms(named_params: list[tuple[str, torch.nn.Parameter]]) -> dict[str, float]:
+def named_grad_norms(named_params: list[tuple[str, torch.nn.Parameter]], *, gradient_buffer=None) -> dict[str, float]:
     out: dict[str, float] = {}
     grouped_sq = {
         "self_attn": 0.0,
@@ -350,11 +350,13 @@ def named_grad_norms(named_params: list[tuple[str, torch.nn.Parameter]]) -> dict
         return "other"
 
     for name, param in named_params:
-        if param.grad is None:
+        buffered = gradient_buffer is not None and gradient_buffer.owns(param)
+        raw_norm = gradient_buffer.raw_norm(param) if buffered else None
+        if (buffered and raw_norm is None) or (not buffered and param.grad is None):
             out[f"grad_norm_{name}"] = 0.0
             dead_layers += 1
             continue
-        norm = float(param.grad.detach().float().norm().item())
+        norm = float(raw_norm.item()) if buffered else float(param.grad.detach().float().norm().item())
         out[f"grad_norm_{name}"] = norm
         if norm == 0.0:
             dead_layers += 1

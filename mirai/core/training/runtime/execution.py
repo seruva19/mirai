@@ -15,6 +15,7 @@ from mirai.core.training.optim.gradients import clip_grad_norm_with_offload
 from mirai.core.training.objectives.engine import TrainingLossResult
 from mirai.core.training.residency.memory import oom_guidance_message
 from mirai.core.training.optim.optimizer import offload_optimizer_state_to_cpu
+from mirai.core.training.optim.gradient_buffer import GradientBuffer, optimizer_gradient_buffer
 
 try:
     import torch
@@ -105,8 +106,11 @@ def accumulate_training_gradients(
     microbatch_weight_cache_bytes: int = 0,
     in_backward_experts: Any | None = None,
     fp4_seed: int | None = None,
+    gradient_buffer: GradientBuffer | None = None,
 ) -> GradientAccumulationResult:
     gradient_offload_ops = 0
+    if gradient_buffer is not None and (int(grad_accum) != 1 or gradient_cpu_offload or in_backward_experts is not None or fp4_seed is not None):
+        raise ValueError("Prepared gradient buffers require one unscaled, device-resident backward.")
     last_metrics: dict[str, Any] = {}
     if gradient_cpu_offload_bitpack and not gradient_cpu_offload:
         raise ValueError("gradient_cpu_offload_bitpack requires gradient_cpu_offload.")
@@ -184,10 +188,19 @@ def accumulate_training_gradients(
             loss_value = to_python_scalar(loss)
             if callable(on_backward_started):
                 on_backward_started(loss_value)
-            if in_backward_experts is None:
-                loss.backward()
-            else:
-                in_backward_experts.backward(loss)
+            try:
+                if gradient_buffer is not None:
+                    gradient_buffer.prepare_backward()
+                if in_backward_experts is None:
+                    loss.backward()
+                else:
+                    in_backward_experts.backward(loss)
+                if gradient_buffer is not None:
+                    gradient_buffer.finish_backward()
+            except BaseException:
+                if gradient_buffer is not None:
+                    gradient_buffer.discard()
+                raise
             if callable(finish_backward_offloads):
                 finish_backward_offloads()
             if callable(on_backward_completed):
@@ -226,8 +239,10 @@ def accumulate_training_gradients(
                 )
             if fp4_overflow:
                 break
-    except RuntimeError as exc:
-        if callable(oom_error_predicate) and oom_error_predicate(exc):
+    except BaseException as exc:
+        if gradient_buffer is not None:
+            gradient_buffer.discard()
+        if isinstance(exc, RuntimeError) and callable(oom_error_predicate) and oom_error_predicate(exc):
             report_fatal_training_error(exc)
             raise SystemExit(oom_guidance_message(original_error=str(exc))) from exc
         raise
@@ -313,7 +328,8 @@ def apply_optimizer_update(
         training_policies.before_optimizer_step(optimizer)
     optimizer_applied = False
     try:
-        grad_norm = clip_grad_norm_with_offload(params, max_norm=float(max_grad_norm))
+        grad_norm = clip_grad_norm_with_offload(params, max_norm=float(max_grad_norm),
+                                                gradient_buffer=optimizer_gradient_buffer(optimizer))
         pipeline.prepare_optimizer_step()
         try:
             optimizer.step()

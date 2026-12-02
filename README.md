@@ -832,6 +832,11 @@ configuration and compatibility rules are documented in
   state, restrictions and evaluation path.
   [(SkewAdam)](https://arxiv.org/abs/2607.19058)
   [(MESH)](https://arxiv.org/abs/2608.04407)
+- **MESH hidden-buffer selected-expert optimizer** — An experimental,
+  default-off Sinkhorn update stashes selected expert gradient rows for the next
+  backward pass. Buffer bytes and optimizer state are reported separately;
+  see [`optimizer.type`](CONFIG_REFERENCE.md#type) for execution restrictions and evaluation.
+  [(paper)](https://arxiv.org/abs/2608.04407)
 - **Matrix-geometry selected-expert optimization** — Muon applies an
   RMS-aligned polar update independently to every selected expert matrix;
   AdaMuon adds sign-stabilized orthogonal directions and an element-wise

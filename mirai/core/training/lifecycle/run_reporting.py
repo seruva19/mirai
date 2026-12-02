@@ -82,6 +82,9 @@ def finalize_run_artifacts(session: Any) -> FinalRunArtifacts:
         by_role = state_bytes()
         resource_telemetry["optimizer_state_tensor_bytes_by_role"] = by_role
         resource_telemetry["optimizer_state_tensor_bytes"] = sum(by_role.values())
+    hidden_bytes = getattr(session.optimizer, "hidden_buffer_tensor_bytes", None)
+    if callable(hidden_bytes):
+        resource_telemetry["hidden_gradient_buffer_tensor_bytes"] = int(hidden_bytes())
     model_snapshot_meta = getattr(session.manifest, "model_snapshot_meta", {})
     if not isinstance(model_snapshot_meta, dict):
         model_snapshot_meta = {}

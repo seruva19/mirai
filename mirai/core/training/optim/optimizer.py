@@ -29,6 +29,7 @@ SELECTED_EXPERT_OPTIMIZER_TYPES = frozenset(
         "selected_expert_adamuon",
         "selected_expert_skew_adam",
         "selected_expert_mesh_full",
+        "selected_expert_mesh",
     }
 )
 
@@ -569,16 +570,17 @@ def _build_selected_expert_adam_mini(
     )
 
 
-def _build_selected_expert_skew_mesh(ctx: _OptimizerBuildContext, *, mesh_full: bool) -> OptimizerBuildResult:
+def _build_selected_expert_skew_mesh(ctx: _OptimizerBuildContext, *, mesh_full: bool, hidden: bool = False) -> OptimizerBuildResult:
     if ctx.has_param_groups:
         raise ValueError("Selected-expert SkewAdam and MESH-Full require ungrouped tensors.")
     from mirai.core.training.optim.selected_expert_skew_mesh import (
         SelectedExpertMESHFull,
+        SelectedExpertMESH,
         SelectedExpertSkewAdam,
     )
 
-    cls = SelectedExpertMESHFull if mesh_full else SelectedExpertSkewAdam
-    name = "selected_expert_mesh_full" if mesh_full else "selected_expert_skew_adam"
+    cls = SelectedExpertMESH if hidden else SelectedExpertMESHFull if mesh_full else SelectedExpertSkewAdam
+    name = "selected_expert_mesh" if hidden else "selected_expert_mesh_full" if mesh_full else "selected_expert_skew_adam"
     optimizer = cls(
         ctx.opt_params,
         expert_ids=ctx.selected_expert_ids,
@@ -600,6 +602,11 @@ def _build_selected_expert_skew_adam(ctx: _OptimizerBuildContext) -> OptimizerBu
 @register_optimizer("selected_expert_mesh_full")
 def _build_selected_expert_mesh_full(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return _build_selected_expert_skew_mesh(ctx, mesh_full=True)
+
+
+@register_optimizer("selected_expert_mesh")
+def _build_selected_expert_mesh(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    return _build_selected_expert_skew_mesh(ctx, mesh_full=False, hidden=True)
 
 
 def _build_selected_expert_muon_family(
