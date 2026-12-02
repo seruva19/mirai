@@ -119,9 +119,9 @@ configuration and compatibility rules are documented in
   [(ZenAttention)](https://arxiv.org/abs/2611.35314)
   [(MpFA)](https://arxiv.org/abs/2609.33135)
   [(EFQ-Softmax)](https://arxiv.org/abs/2609.09721)
-- **Selected-query backward reference** — Experimental, default-off CPU reference
-  for fixed LingBot attention. Sub-full selection fails on CUDA until a sparse
-  backward executor is available. [(LazyFlash)](https://arxiv.org/abs/2610.31911)
+- **Selected-query attention backward** — Experimental, default-off training
+  policy for fixed LingBot attention, with a CPU reference and fused CUDA
+  selected-query replay. [(LazyFlash)](https://arxiv.org/abs/2610.31911)
 - **Shifted-window attention** — Experimental, default-off local attention for
   supported native denoisers, with sample-local conditioning visibility.
   [(BASA paper)](https://arxiv.org/abs/2610.08772)

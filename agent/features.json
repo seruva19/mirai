@@ -3687,9 +3687,9 @@
       ],
       "default_off": true,
       "stateful": true,
-      "optimized": false,
+      "optimized": true,
       "reference_path": "mirai/core/models/lazy_sparse_backward_attention.py",
-      "readme_claim": "Selected-query backward reference",
+      "readme_claim": "Selected-query attention backward",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2610.31911",
       "promotion_evidence": ""

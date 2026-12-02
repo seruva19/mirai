@@ -133,6 +133,31 @@ def test_selected_replay_preserves_masks_and_skips_query_blocks(monkeypatch):
     assert torch.equal(calls[0][1], mask[None, None, 2:4])
 
 
+def test_fully_masked_selected_rows_have_zero_finite_vjp(monkeypatch):
+    values = _inputs()
+    reference = [t.detach().clone().requires_grad_() for t in values]
+    policy = LazySparseBackwardPolicy(energy_fraction=.5, tail_probability=.5, block_size=2)
+    weights = torch.tensor([[[2., 0.]]], dtype=torch.float64)
+    monkeypatch.setattr("mirai.core.models.lazy_sparse_backward_attention.select_backward_blocks",
+                        lambda *_args, **_kwargs: BlockSelection(weights.bool(), weights))
+    mask = torch.tensor([[1, 0, 1, 1], [0, 0, 0, 0],
+                         [1, 1, 1, 1], [1, 1, 1, 1]])
+    actual = dispatch_attention(*values, attn_mask=mask, training=True, lazy_sparse_backward=policy)
+    expected = dispatch_attention(*reference, attn_mask=mask)
+    upstream = torch.randn_like(actual)
+    weighted = upstream.clone()
+    weighted[:, :2] *= 2
+    weighted[:, 2:] = 0
+    gradients = torch.autograd.grad(actual, values, upstream)
+    reference_gradients = torch.autograd.grad(expected, reference, weighted)
+    assert torch.equal(actual, expected)
+    for grad, expected_grad in zip(gradients, reference_gradients):
+        assert torch.isfinite(grad).all()
+        torch.testing.assert_close(grad, expected_grad, rtol=1e-12, atol=1e-12)
+    assert torch.count_nonzero(gradients[0][:, 1]) == 0
+    assert torch.count_nonzero(gradients[0][:, 2:]) == 0
+
+
 def test_gqa_shared_kv_gradients_are_accumulated():
     torch.manual_seed(21)
     values = [torch.randn(1, 4, h, 4, requires_grad=True) for h in (4, 2, 2)]
