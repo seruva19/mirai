@@ -252,6 +252,14 @@ class ABPicker:
         for sample_id, sample in enumerate(request.layout.samples):
             keys = list(sample.video.split(self.key_block))
             budget = max(1, math.ceil(request.density * len(keys)))
+            if budget == len(keys):
+                full_keys = torch.cat((sample.video, sample.global_keys))
+                for head in range(request.query.shape[1]):
+                    for queries in sample.video.split(self.query_block):
+                        rows.append(_row(sample_id, head, queries, full_keys))
+                    rows.extend(_global_row(sample_id, head, sample))
+                continue
+            block_offsets = torch.arange(self.key_block, device=sample.video.device)
             for head in range(request.query.shape[1]):
                 kh = head // (request.query.shape[1] // request.key.shape[1])
                 pools = [(block_id, group) for block_id, block in enumerate(keys) for group in block.split(2)]
@@ -259,23 +267,23 @@ class ABPicker:
                 pool_owners = torch.tensor([block_id for block_id, _ in pools], device=pooled.device)
                 lengths = torch.tensor([index.numel() for _, index in pools], device=pooled.device)
                 for queries in sample.video.split(self.query_block):
-                    if budget == len(keys):
-                        probabilities = torch.ones(len(keys), device=pooled.device, dtype=torch.float64)
-                        selected = torch.arange(len(keys), device=pooled.device)
-                    else:
-                        centers, weights = _centroids(request.query[queries, head], self.clusters)
-                        logits = centers @ pooled.T * scale + lengths.float().log()
-                        masses = (logits.softmax(-1) * weights[:, None]).sum(0)
-                        scores = masses.new_zeros(len(keys)).index_add_(0, pool_owners, masses)
-                        probabilities = inclusion_probabilities(scores, budget)
-                        if self.offset is None and self.generator is None:
-                            raise ValueError("AB sampling requires an explicit generator or systematic offset.")
-                        offset = (self.offset if self.offset is not None else
-                                  float(torch.rand((), device=pooled.device, generator=self.generator)))
-                        selected = systematic_sample(probabilities, offset)
-                    selected_keys = torch.cat([keys[int(i)] for i in selected])
-                    correction = torch.cat([(-probabilities[int(i)].log()).expand(keys[int(i)].numel())
-                                            for i in selected]).float()
+                    centers, weights = _centroids(request.query[queries, head], self.clusters)
+                    logits = centers @ pooled.T * scale + lengths.float().log()
+                    masses = (logits.softmax(-1) * weights[:, None]).sum(0)
+                    scores = masses.new_zeros(len(keys)).index_add_(0, pool_owners, masses)
+                    probabilities = inclusion_probabilities(scores, budget)
+                    if self.offset is None and self.generator is None:
+                        raise ValueError("AB sampling requires an explicit generator or systematic offset.")
+                    offset = (self.offset if self.offset is not None else
+                              float(torch.rand((), device=pooled.device, generator=self.generator)))
+                    selected = systematic_sample(probabilities, offset)
+                    positions = (selected[:, None] * self.key_block + block_offsets).reshape(-1)
+                    correction = (-probabilities[selected].log())[:, None].expand(-1, self.key_block).reshape(-1)
+                    if sample.video.numel() % self.key_block:
+                        valid = positions < sample.video.numel()
+                        positions, correction = positions[valid], correction[valid]
+                    selected_keys = sample.video[positions]
+                    correction = correction.float()
                     rows.append(_row(sample_id, head, queries, torch.cat((selected_keys, sample.global_keys)),
                                      torch.cat((correction, correction.new_zeros(sample.global_keys.numel())))))
                 rows.extend(_global_row(sample_id, head, sample))

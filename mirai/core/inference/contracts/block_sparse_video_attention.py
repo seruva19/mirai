@@ -121,6 +121,83 @@ def test_ab_requires_owned_rng_and_dense_does_not_consume_it():
     torch.testing.assert_close(block_sparse_attention(request, v, first), block_sparse_attention(request, v, second))
 
 
+@pytest.mark.parametrize("density", [0.8, 1.0])
+def test_ab_full_budget_skips_sampling_and_preserves_key_order(monkeypatch, density):
+    q, k, v = _inputs(dtype=torch.float64)
+    original = _layout()
+    layout = BasaLayout(tuple(BasaSample(sample.video.flip(0), sample.global_queries.flip(0),
+                                         sample.global_keys.flip(0), sample.grid)
+                              for sample in original.samples), original.tokens)
+    request = BlockSparseRequest(q, k, layout, density=density)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Full-budget AB must not compute pooled scores or sample.")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(torch, "stack", unexpected)
+        patched.setattr(torch, "rand", unexpected)
+        patched.setattr("mirai.core.models.block_sparse_video_attention._centroids", unexpected)
+        patched.setattr("mirai.core.models.block_sparse_video_attention.inclusion_probabilities", unexpected)
+        patched.setattr("mirai.core.models.block_sparse_video_attention.systematic_sample", unexpected)
+        plan = ABPicker(query_block=5, key_block=4)(request)
+
+    for sample_id, sample in enumerate(layout.samples):
+        full_keys = torch.cat((sample.video, sample.global_keys))
+        for head in range(q.shape[1]):
+            rows = [row for row in plan.rows if row.sample == sample_id and row.head == head]
+            query_tiles = (*sample.video.split(5), sample.global_queries)
+            assert len(rows) == len(query_tiles)
+            for row, queries in zip(rows, query_tiles):
+                assert torch.equal(row.queries, queries)
+                assert torch.equal(row.keys, full_keys)
+                assert torch.equal(row.log_weights, torch.zeros(full_keys.numel()))
+    actual = block_sparse_attention(request, v, lambda _: plan, query_chunk=2)
+    torch.testing.assert_close(actual, _dense(q, k, v, layout), rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("offset, selected_blocks", [(0.1, (0, 1)), (0.6, (0, 2)), (0.9, (1, 2))])
+def test_ab_sampled_ragged_blocks_preserve_keys_weights_and_gradients(monkeypatch, offset, selected_blocks):
+    q, k, v = (tensor[:12].requires_grad_() for tensor in _inputs(dtype=torch.float64))
+    sample = BasaSample(torch.tensor([8, 2, 7, 0, 9, 3, 6, 1, 5, 4]),
+                        torch.tensor([10, 11]), torch.tensor([11]), (1, 2, 5))
+    layout = BasaLayout((sample,), 12)
+    request = BlockSparseRequest(q, k, layout, density=2 / 3)
+    inclusion = torch.tensor([0.7, 0.8, 0.5], dtype=torch.float64, requires_grad=True)
+    monkeypatch.setattr("mirai.core.models.block_sparse_video_attention.inclusion_probabilities",
+                        lambda scores, budget: inclusion)
+    plan = ABPicker(query_block=4, key_block=4, offset=offset)(request)
+
+    blocks = sample.video.split(4)
+    expected_keys = torch.cat((*(blocks[index] for index in selected_blocks), sample.global_keys))
+    expected_weights = torch.cat((*(-inclusion[index].log().expand(blocks[index].numel())
+                                    for index in selected_blocks), inclusion.new_zeros(1))).float()
+    for head in range(q.shape[1]):
+        rows = [row for row in plan.rows if row.head == head]
+        assert len(rows) == 4
+        for row, queries in zip(rows[:-1], sample.video.split(4)):
+            assert torch.equal(row.queries, queries)
+            assert torch.equal(row.keys, expected_keys)
+            torch.testing.assert_close(row.log_weights, expected_weights)
+        assert torch.equal(rows[-1].queries, sample.global_queries)
+        assert torch.equal(rows[-1].keys, torch.cat((sample.video, sample.global_keys)))
+        assert torch.count_nonzero(rows[-1].log_weights) == 0
+
+    actual = block_sparse_attention(request, v, lambda _: plan)
+    expected = torch.empty_like(q)
+    full_keys = torch.cat((sample.video, sample.global_keys))
+    for head in range(q.shape[1]):
+        kh = head // (q.shape[1] // k.shape[1])
+        logits = q[sample.video, head] @ k[expected_keys, kh].T * 0.5 + expected_weights
+        expected[sample.video, head] = logits.softmax(-1) @ v[expected_keys, kh]
+        global_logits = q[sample.global_queries, head] @ k[full_keys, kh].T * 0.5
+        expected[sample.global_queries, head] = global_logits.softmax(-1) @ v[full_keys, kh]
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+    actual_grads = torch.autograd.grad(actual.square().sum(), (q, k, v, inclusion), retain_graph=True)
+    expected_grads = torch.autograd.grad(expected.square().sum(), (q, k, v, inclusion))
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-8, atol=1e-8)
+
+
 def test_scheduler_reorders_rows_without_changing_results():
     q, k, v = _inputs()
     request = BlockSparseRequest(q, k, _layout(), density=0.5)
