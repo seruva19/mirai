@@ -3,15 +3,51 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
+import types
 
 import pytest
 import torch
 
-from mirai.core.models.compressed_weights.quantization.microscaling_quant import quantize_microscaling
 from mirai.core.models.compressed_weights.quantization.sharq_fp4 import sharq_grouped_fp4
+from mirai.core.models.compressed_weights.quantization.sharq_fp4_artifact import (
+    quantize_sharq_shared_weight, transform_packed_state_sharq,
+)
 from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import GroupedFP4Payload
 from mirai.core.models.compressed_weights import CompressedGroupedExperts
+from mirai.core.models.compressed_weights.packed.packed_state import (
+    export_compressed_weights_packed_state, load_compressed_weights_packed_state,
+)
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120")
+def test_sm120_provider_receives_shared_codes_and_logical_scale_views(monkeypatch):
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires CUDA SM120")
+    encoded = [quantize_sharq_shared_weight(torch.randn(128, 128), max_elements=16384)
+               for _ in range(2)]
+    payload = GroupedFP4Payload(
+        torch.stack([value[0] for value in encoded]).cuda(),
+        torch.stack([value[1] for value in encoded]).cuda(),
+        torch.stack([value[2] for value in encoded]).cuda(), encoded[0][3],
+    )
+    calls = []
+
+    def provider(rows, codes, sparse, dense, globals_, ends):
+        calls.append(True)
+        assert codes.data_ptr() == payload.codes.data_ptr()
+        assert sparse.untyped_storage().data_ptr() == payload.scales.untyped_storage().data_ptr()
+        assert dense.untyped_storage().data_ptr() == payload.scales.untyped_storage().data_ptr()
+        assert sparse.shape == (2, 128, 4) and sparse.stride(-1) == 2
+        assert dense.shape == (2, 128, 8) and globals_.data_ptr() == payload.global_scales.data_ptr()
+        assert ends == (2, 3)
+        return rows.new_zeros((3, 128))
+
+    monkeypatch.setitem(sys.modules, "mirai_sharq_provider", types.SimpleNamespace(grouped_nvfp4_v1=provider))
+    rows = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
+    result = sharq_grouped_fp4(rows, payload, torch.tensor([2, 3], device="cuda"), selector="pair48", native=True)
+    assert result.shape == (3, 128) and calls == [True]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120")
@@ -21,12 +57,11 @@ def test_sm120_provider_paired_output_loss_and_input_gradient():
     if importlib.util.find_spec("mirai_sharq_provider") is None:
         pytest.skip("requires the optional SharQ SM120 provider")
     torch.manual_seed(842)
-    encoded = [quantize_microscaling("nvfp4", torch.randn(128, 128, device="cuda") * scale)
+    encoded = [quantize_sharq_shared_weight(torch.randn(128, 128) * scale, max_elements=16384)
                for scale in (1, 2, 4)]
-    codes = torch.stack([x[0] for x in encoded])
-    scales = torch.stack([x[1] for x in encoded]).reshape(3, 128, 8)
-    scales[..., 1::2] = scales[..., 0::2]
-    payload = GroupedFP4Payload(codes, scales.reshape(3, -1), torch.stack([x[2] for x in encoded]), encoded[0][3])
+    payload = GroupedFP4Payload(torch.stack([x[0] for x in encoded]).cuda(),
+                                torch.stack([x[1] for x in encoded]).cuda(),
+                                torch.stack([x[2] for x in encoded]).cuda(), encoded[0][3])
     boundaries = torch.tensor([3, 3, 8], device="cuda", dtype=torch.int32)
     x = torch.randn(8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     xr = x.detach().clone().requires_grad_()
@@ -46,11 +81,17 @@ def test_sm120_provider_routed_mlp_and_adapter_gradients():
     if importlib.util.find_spec("mirai_sharq_provider") is None:
         pytest.skip("requires the optional SharQ SM120 provider")
     torch.manual_seed(843)
-    host = CompressedGroupedExperts.from_empty(num_experts=3, quant_format="nvfp4", expert_weight_access="active_dequant")
+    root = torch.nn.Module()
+    root.experts = CompressedGroupedExperts.from_empty(num_experts=3, quant_format="nvfp4", expert_weight_access="active_dequant")
     for key in ("w1", "w2", "w3"):
-        host.load_dense_weight(key, torch.randn(3, 128, 128) / 8)
-        scales = getattr(host, f"{key}_mx_scale").reshape(3, 128, 8)
-        scales[..., 1::2] = scales[..., 0::2]
+        root.experts.load_dense_weight(key, torch.randn(3, 128, 128) / 8)
+    tensors, manifest = export_compressed_weights_packed_state(root)
+    converted, converted_manifest, _ = transform_packed_state_sharq(
+        tensors, manifest, source_fingerprint="sha256:" + "a" * 64,
+        max_artifact_bytes=1_000_000, max_projection_elements=16384,
+    )
+    load_compressed_weights_packed_state(root, converted, converted_manifest)
+    host = root.experts
     adapter = host.attach_expert_lora(tensor_name="w1", adapter_name="default", rank=2, alpha=2)
     with torch.no_grad():
         adapter.lora_a.normal_(0, 0.1)

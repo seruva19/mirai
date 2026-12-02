@@ -46,6 +46,8 @@ def sharq_weight_scale_views(payload: GroupedFP4Payload) -> SharQWeightScaleView
     n, k = payload.meta.shape
     if payload.meta.format != "nvfp4" or k % 32:
         raise ValueError("SharQ scale views require row-aligned NVFP4 K divisible by 32")
+    if not payload.scales.is_contiguous():
+        raise ValueError("SharQ scale views require contiguous canonical scale storage")
     dense = payload.scales.reshape(-1, n, k // 16)
     if not torch.equal(dense[..., 0::2], dense[..., 1::2]):
         raise ValueError("SharQ sparse 32-channel weight scales require equal adjacent dense scales")
@@ -112,16 +114,18 @@ def _native_forward(inputs, payload, ends, selector):
     """Call the optional grouped_nvfp4_v1 provider with logical scale views.
 
     The provider receives (BF16 rows, canonical packed codes, sparse K/32
-    scales, dense K/16 scales, per-expert FP32 scales, row endpoints). It owns
-    physical swizzles and sparse metadata and must implement pair48 selection,
+    scales, dense K/16 scales, per-expert FP32 scales, row endpoints). The
+    sparse scale tensor is a strided logical view, not a physical swizzle. The
+    provider owns physical swizzles and sparse metadata and must implement pair48 selection,
     per-expert activation scaling, and decoded-sparse residual construction.
     """
     if inputs.device.type != "cuda" or torch.cuda.get_device_capability(inputs.device) != (12, 0):
         raise RuntimeError("SharQ native provider requires CUDA SM120")
     n, k = payload.meta.shape
     if (payload.meta.format != "nvfp4" or selector != "pair48" or inputs.dtype != torch.bfloat16
-            or k % 128 or k // 32 > 1024 or not inputs.is_contiguous()):
-        raise RuntimeError("SharQ native provider requires contiguous BF16, NVFP4, pair48 and K divisible by 128 (K/32 <= 1024)")
+            or k % 128 or k // 32 > 1024 or not inputs.is_contiguous()
+            or not payload.codes.is_contiguous() or not payload.global_scales.is_contiguous()):
+        raise RuntimeError("SharQ native provider requires contiguous BF16 rows and canonical NVFP4 payloads, pair48 and K divisible by 128 (K/32 <= 1024)")
     if not bool(torch.isfinite(inputs).all().item()):
         raise ValueError("SharQ activations must be finite")
     views = sharq_weight_scale_views(payload)

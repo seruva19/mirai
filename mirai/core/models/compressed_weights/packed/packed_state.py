@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -63,6 +64,17 @@ from .packed_residency import _safetensors_dtype_nbytes
 from .packed_residency import PackedStateResidencyPolicy
 from .packed_graph import assign_packed_state_tensor, replace_packed_child_module
 
+
+def _validate_sharq_shared_manifest_if_present(manifest: Mapping[str, Any]) -> None:
+    modules = manifest.get("modules")
+    if isinstance(modules, Mapping) and any(
+        isinstance(spec, Mapping) and "sharq_shared_nvfp4" in spec
+        for spec in modules.values()
+    ):
+        from ..quantization.sharq_fp4_artifact import validate_sharq_shared_manifest
+        validate_sharq_shared_manifest(manifest)
+
+
 def prepare_compressed_weights_modules_from_manifest(
     root: nn.Module,
     manifest: Mapping[str, Any],
@@ -75,6 +87,7 @@ def prepare_compressed_weights_modules_from_manifest(
     if not isinstance(modules, dict) or not modules:
         raise ValueError("compressed_weights packed state manifest must include a non-empty modules object.")
     validate_shq_prism_lineage(manifest)
+    _validate_sharq_shared_manifest_if_present(manifest)
 
     linear_modules = 0
     grouped_modules = 0
@@ -539,6 +552,15 @@ def _packed_state_inventory(
                 }
                 if quant_format == "nvfp4" and module._nvfp4_scale_rule != "standard":
                     modules[module_name]["nvfp4_scale_rule"] = module._nvfp4_scale_rule
+                sharq_spec = getattr(module, "_sharq_shared_nvfp4", None)
+                if sharq_spec is not None:
+                    from ..quantization.sharq_fp4_artifact import validate_sharq_shared_module
+                    modules[module_name]["sharq_shared_nvfp4"] = copy.deepcopy(sharq_spec)
+                    projection_tensors = {
+                        tensor_names[f"{key}_mx{suffix}"]: getattr(module, f"{key}_mx{suffix}")
+                        for key in ("w1", "w2", "w3") for suffix in ("", "_scale", "_global")
+                    }
+                    validate_sharq_shared_module(modules[module_name], projection_tensors)
             elif quant_format in BLOCKWISE_FP8_FORMATS:
                 modules[module_name]["blockwise_fp8_meta"] = {
                     key: _blockwise_fp8_meta_to_spec(
@@ -612,6 +634,7 @@ def _packed_state_inventory(
             "modules": learned_rotation_reports,
         }
     validate_shq_prism_lineage(manifest)
+    _validate_sharq_shared_manifest_if_present(manifest)
     inventory.sort(key=lambda item: item[0])
     return inventory, manifest
 
@@ -641,8 +664,10 @@ def load_compressed_weights_packed_state(
     if not isinstance(modules, dict) or not modules:
         raise ValueError("compressed_weights packed state manifest must include a non-empty modules object.")
     validate_shq_prism_lineage(manifest)
+    _validate_sharq_shared_manifest_if_present(manifest)
 
     used_tensor_keys: set[str] = set()
+    sharq_updates: list[tuple[nn.Module, Any]] = []
     linear_modules = 0
     grouped_modules = 0
     quantized_tensors = 0
@@ -737,6 +762,10 @@ def load_compressed_weights_packed_state(
         if kind == "grouped_experts":
             if not isinstance(module, CompressedGroupedExperts):
                 raise ValueError(f"Target module {module_name!r} is not CompressedGroupedExperts.")
+            if "sharq_shared_nvfp4" in raw_spec:
+                from ..quantization.sharq_fp4_artifact import validate_sharq_shared_module
+                validate_sharq_shared_module(raw_spec, tensors)
+            sharq_updates.append((module, copy.deepcopy(raw_spec.get("sharq_shared_nvfp4"))))
             if int(raw_spec.get("num_experts")) != int(module.num_experts):
                 raise ValueError(f"Target module {module_name!r} expert count metadata mismatch.")
             aliases = logical_to_physical_from_manifest_spec(
@@ -1197,6 +1226,12 @@ def load_compressed_weights_packed_state(
         if unexpected:
             raise ValueError(f"Unexpected compressed_weights packed tensors: {unexpected}.")
 
+    for module, sharq_spec in sharq_updates:
+        if sharq_spec is None:
+            module.__dict__.pop("_sharq_shared_nvfp4", None)
+        else:
+            module.__dict__["_sharq_shared_nvfp4"] = sharq_spec
+
     return CompressedWeightReport(
         linear_modules=linear_modules,
         grouped_expert_modules=grouped_modules,
@@ -1238,6 +1273,11 @@ def save_compressed_weights_packed_tensors(
     if torch is None:  # pragma: no cover
         raise RuntimeError("compressed_weights packed-state save requires torch.")
     _validate_manifest_header(manifest)
+    _validate_sharq_shared_manifest_if_present(manifest)
+    for spec in manifest.get("modules", {}).values():
+        if isinstance(spec, Mapping) and "sharq_shared_nvfp4" in spec:
+            from ..quantization.sharq_fp4_artifact import validate_sharq_shared_module
+            validate_sharq_shared_module(spec, tensors)
     inventory = sorted(
         ((str(key), tensor) for key, tensor in tensors.items()),
         key=lambda item: item[0],
@@ -1392,6 +1432,7 @@ def read_compressed_weights_packed_state_manifest(path: str | Path) -> dict[str,
     manifest = json.loads(raw_manifest)
     if not isinstance(manifest, dict):
         raise ValueError("compressed_weights packed state manifest must be a JSON object.")
+    _validate_sharq_shared_manifest_if_present(manifest)
     return manifest
 
 

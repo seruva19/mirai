@@ -7044,7 +7044,9 @@
         "memory.sharq_activation_decomp": false
       },
       "contract_paths": [
-        "mirai/core/models/compressed_weights/contracts/sharq_fp4.py"
+        "mirai/core/models/compressed_weights/contracts/sharq_fp4.py",
+        "mirai/core/models/compressed_weights/contracts/sharq_fp4_artifact.py",
+        "mirai/core/models/compressed_weights/contracts/sharq_fp4_gpu.py"
       ],
       "default_off": true,
       "stateful": false,

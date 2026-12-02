@@ -5917,12 +5917,44 @@ bundled. Its boundary receives one canonical weight payload, separate logical
 scales. Each adjacent pair of stored 16-channel weight-scale codes must be
 equal for an exact 32-channel sparse view; otherwise execution fails. A
 compatible checkpoint must be prepared with shared 32-channel weight scales
-duplicated into the two 16-channel slots. The current exporter does not provide
-that conversion. `sharq_weight_scale_views` checks an existing payload. The
+duplicated into the two 16-channel slots. `sharq_weight_scale_views` checks an
+existing payload and exposes views over its contiguous scale storage. The
 portable reference accepts arbitrary valid canonical NVFP4 scales.
+
+An existing packed artifact with unaliased, standard-rule NVFP4 grouped experts
+can be converted explicitly:
+
+```bash
+python scripts/tools/prepare_sharq_weights.py \
+  --packed-state source.safetensors --output sharq.safetensors \
+  --max-source-bytes 1000000000 --max-artifact-bytes 1000000000 \
+  --max-projection-elements 20000000
+```
+
+Choose limits for the actual checkpoint. The source limit covers the input
+file or shard index plus its shards. The artifact limit covers the converted
+expert payload bytes; the projection limit covers one expert matrix's element
+count. The converter materializes the source checkpoint and processes one
+decoded expert matrix at a time; temporary FP32 encoding buffers and the
+source and output tensors add to peak host RAM. It decodes the already
+quantized source, then requantizes each weight block with one E4M3 scale for
+32 channels, round-to-nearest-even FP4 codes, a minimum E4M3 scale of 2^-9,
+and the standard per-expert FP32 global multiplier. This conversion is lossy.
+It does not reproduce the upstream preparation's BF16 rounding of normalized
+original weights near rounding boundaries. The `4over6` scale rules, aliased
+experts and physical weight providers are unsupported inputs.
+
+The result uses the ordinary packed-state loader through
+`frozen_weight_packed_state_path`. Each grouped module carries a versioned
+source fingerprint and per-projection digests. Save, load and graph re-export
+validate the scale views and digests; changing a packed projection invalidates
+the descriptor. Validation reads the marked expert payloads, and re-export
+from GPU transfers their bytes to the host in bounded chunks for hashing.
+Unmarked packed artifacts do not invoke this validation.
 The provider receives grouped BF16 rows, the original packed codes, logical
 sparse and dense scale views, per-expert FP32 global scales and expert row
-endpoints. It must prepare pair48 activation metadata and physical scale
+endpoints as a tuple. The sparse view is strided and is not a physical swizzle.
+The provider must prepare pair48 activation metadata and physical scale
 layouts and accumulate both branches with the reference's per-expert
 activation scaling and decoded-sparse residual semantics.
 
