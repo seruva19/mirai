@@ -14,8 +14,13 @@ cache-policy decision only after execution, using the same cache generation.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 import math
-from typing import Any, Mapping, Sequence
+import os
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+import uuid
 
 import torch
 import torch.nn as nn
@@ -203,7 +208,8 @@ def cecar_logit_selection(logits: torch.Tensor, gate_scores: torch.Tensor,
                           availability: CacheAvailability, expected_generation: int,
                           eviction_scores: torch.Tensor, margin_index: int,
                           strength: float, normalize: bool,
-                          route_scale: float = 1.0) -> CacheAwareRoutes:
+                          route_scale: float = 1.0,
+                          choice_transform: Callable[[torch.Tensor], torch.Tensor] | None = None) -> CacheAwareRoutes:
     """Select with CECAR's resident bonus and preserve native gating scores.
 
     ``eviction_scores`` must come from a separately trained reuse predictor.
@@ -243,6 +249,10 @@ def cecar_logit_selection(logits: torch.Tensor, gate_scores: torch.Tensor,
     if not bool((margin != 0).any()) or not bool((bonus != 0).any()):
         return CacheAwareRoutes(native_indices, native_weights)
     adjusted = logits.float() + float(strength) * margin * bonus
+    if choice_transform is not None:
+        adjusted = choice_transform(adjusted)
+        if adjusted.shape != logits.shape:
+            raise ValueError("CECAR choice transform changed the router shape.")
     deleted = torch.tensor([i is None for i in mapping], device=logits.device, dtype=torch.bool)
     adjusted = adjusted.masked_fill(deleted, -torch.inf)
     indices = _stable_topk(adjusted, int(native_indices.shape[-1]))
@@ -336,6 +346,149 @@ class ReuseDistanceScorer(nn.Module):
         hot = F.softplus(self.hot(features.float()).squeeze(-1))
         cold = F.softplus(self.cold(features.float()).squeeze(-1))
         return (1.0 - cold_weight) * hot + cold_weight * cold
+
+
+def _cecar_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class ReusePredictorArtifact:
+    """Trained predictor and the exact model and inference scope of its traces."""
+
+    lineage: dict[str, Any]
+    hidden_size: int
+    capacity: int
+    capacity_scale: int
+    margin_index: int
+    strength: float
+    training: dict[str, Any]
+    weights: dict[str, list[Any]]
+
+    def _payload(self) -> dict[str, Any]:
+        return {"format": "mirai.cecar.reuse_predictor", "version": 1,
+                "lineage": self.lineage, "hidden_size": self.hidden_size,
+                "capacity": self.capacity, "capacity_scale": self.capacity_scale,
+                "margin_index": self.margin_index, "strength": self.strength,
+                "training": self.training, "weights": self.weights}
+
+    def validate(self, expected_lineage: Mapping[str, Any] | None = None) -> ReuseDistanceScorer:
+        if (not isinstance(self.lineage, dict) or set(self.lineage) != {"model_sha256", "adapter_sha256", "scope"}
+                or any(not isinstance(self.lineage[k], str) or len(self.lineage[k]) != 64
+                       or any(c not in "0123456789abcdef" for c in self.lineage[k])
+                       for k in ("model_sha256", "adapter_sha256"))
+                or not isinstance(self.lineage["scope"], dict) or not self.lineage["scope"]
+                or expected_lineage is not None and _cecar_digest(self.lineage) != _cecar_digest(dict(expected_lineage))
+                or type(self.hidden_size) is not int or not 1 <= self.hidden_size <= 512
+                or type(self.capacity) is not int or self.capacity < 1
+                or type(self.capacity_scale) is not int or self.capacity_scale < 1
+                or type(self.margin_index) is not int or self.margin_index < 1
+                or type(self.strength) not in (int, float) or not math.isfinite(self.strength)
+                or self.strength < 0):
+            raise ValueError("CECAR artifact lineage or predictor parameters are invalid.")
+        if (not isinstance(self.training, dict)
+                or set(self.training) != {"examples", "steps", "data_sha256"}
+                or type(self.training["examples"]) is not int or self.training["examples"] < 1
+                or type(self.training["steps"]) is not int or self.training["steps"] < 1
+                or not isinstance(self.training["data_sha256"], str)
+                or len(self.training["data_sha256"]) != 64
+                or any(c not in "0123456789abcdef" for c in self.training["data_sha256"])):
+            raise ValueError("CECAR artifact requires trained predictor provenance.")
+        _cecar_digest(self.lineage)
+        with torch.random.fork_rng(devices=[]):
+            scorer = ReuseDistanceScorer(self.hidden_size)
+        expected = scorer.state_dict()
+        if not isinstance(self.weights, dict) or set(self.weights) != set(expected):
+            raise ValueError("CECAR predictor tensor keys do not match its topology.")
+        state = {}
+        for key, reference in expected.items():
+            try:
+                value = torch.tensor(self.weights[key], dtype=reference.dtype)
+            except (TypeError, ValueError, RuntimeError) as exc:
+                raise ValueError("Invalid CECAR predictor tensor.") from exc
+            if value.shape != reference.shape or not bool(torch.isfinite(value).all()):
+                raise ValueError("CECAR predictor tensor shape or values are invalid.")
+            state[key] = value
+        scorer.load_state_dict(state, strict=True)
+        return scorer.eval()
+
+    def save(self, path: str | Path) -> None:
+        self.validate()
+        payload = self._payload()
+        envelope = {"payload": payload, "sha256": _cecar_digest(payload)}
+        target = Path(path)
+        staged = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        with staged.open("x", encoding="utf-8") as output:
+            json.dump(envelope, output, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(staged, target)
+
+    @classmethod
+    def load(cls, path: str | Path, *, expected_lineage: Mapping[str, Any]) -> ReusePredictorArtifact:
+        source = Path(path)
+        if source.stat().st_size > 32 * 1024 * 1024:
+            raise ValueError("CECAR predictor artifact is too large.")
+        try:
+            envelope = json.loads(source.read_text(encoding="utf-8"))
+            payload = envelope["payload"]
+            if (set(envelope) != {"payload", "sha256"} or envelope["sha256"] != _cecar_digest(payload)
+                    or set(payload) != {"format", "version", "lineage", "hidden_size", "capacity",
+                                        "capacity_scale", "margin_index", "strength", "training", "weights"}
+                    or payload["format"] != "mirai.cecar.reuse_predictor" or payload["version"] != 1):
+                raise ValueError("CECAR artifact envelope or version mismatch.")
+            result = cls(**{k: v for k, v in payload.items() if k not in {"format", "version"}})
+            result.validate(expected_lineage)
+            return result
+        except (KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("Invalid CECAR predictor artifact.") from exc
+
+
+def train_reuse_predictor(*, features: torch.Tensor, hot_targets: torch.Tensor,
+                          cold_targets: torch.Tensor, lineage: dict[str, Any],
+                          capacity: int, capacity_scale: int, margin_index: int,
+                          strength: float, hidden_size: int = 32, steps: int = 100,
+                          learning_rate: float = 0.001) -> ReusePredictorArtifact:
+    """Fit regressors to measured physical reuse-distance observations.
+
+    Features use the inverse-recency and normalized-frequency columns returned
+    by ``ReuseHistory.features``. Targets must be collected for the stated
+    model and scope; this API does not infer a future distance from a cache miss.
+    """
+    if (features.ndim != 2 or features.shape[1] != 2 or features.shape[0] < 1
+            or hot_targets.shape != (features.shape[0],) or cold_targets.shape != hot_targets.shape
+            or type(steps) is not int or steps < 1 or not math.isfinite(float(learning_rate))
+            or learning_rate <= 0):
+        raise ValueError("Invalid CECAR training observations or optimizer settings.")
+    values = tuple(t.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                   for t in (features, hot_targets, cold_targets))
+    if (any(not bool(torch.isfinite(t).all()) for t in values)
+            or bool((values[1] < 0).any()) or bool((values[2] < 0).any())):
+        raise ValueError("CECAR observations must be finite with nonnegative targets.")
+    digest = hashlib.sha256()
+    for value in values:
+        digest.update(str(tuple(value.shape)).encode())
+        digest.update(value.numpy().tobytes())
+    scorer = ReuseDistanceScorer(hidden_size)
+    optimizer = torch.optim.Adam(scorer.parameters(), lr=float(learning_rate))
+    for _ in range(steps):
+        optimizer.zero_grad()
+        hot = F.softplus(scorer.hot(values[0]).squeeze(-1))
+        cold = F.softplus(scorer.cold(values[0]).squeeze(-1))
+        loss = F.mse_loss(hot, values[1]) + F.mse_loss(cold, values[2])
+        if not bool(torch.isfinite(loss)):
+            raise ValueError("CECAR training produced a non-finite loss.")
+        loss.backward()
+        optimizer.step()
+    artifact = ReusePredictorArtifact(
+        lineage=dict(lineage), hidden_size=hidden_size, capacity=capacity,
+        capacity_scale=capacity_scale, margin_index=margin_index, strength=float(strength),
+        training={"examples": len(values[0]), "steps": steps, "data_sha256": digest.hexdigest()},
+        weights={k: v.detach().cpu().tolist() for k, v in scorer.state_dict().items()},
+    )
+    artifact.validate()
+    return artifact
 
 
 def post_access_retention(before: CacheAvailability, after: CacheAvailability, *,

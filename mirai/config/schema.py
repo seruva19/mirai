@@ -341,6 +341,7 @@ class StrategyConfig:
 @dataclass
 class InferenceConfig:
     task: str = "text_to_video"
+    cecar_predictor_path: str = ""
     rhymeflow_keyframe_density: float = 1.0
     esea_schedule_path: str = ""
     allot_plan_path: str = ""
@@ -823,6 +824,7 @@ class TrainingConfig:
             inference_table,
             {
                 "task",
+                "cecar_predictor_path",
                 "rhymeflow_keyframe_density",
                 "esea_schedule_path",
                 "allot_plan_path",
@@ -1107,6 +1109,12 @@ class TrainingConfig:
         if not isinstance(esea_schedule_path, str):
             raise ConfigError("inference.esea_schedule_path must be a path string.")
         esea_schedule_path = esea_schedule_path.strip()
+        cecar_predictor_path = inference_table.get("cecar_predictor_path", "")
+        if not isinstance(cecar_predictor_path, str):
+            raise ConfigError("inference.cecar_predictor_path must be a path string.")
+        cecar_predictor_path = _validate_no_control_path(
+            "inference.cecar_predictor_path", cecar_predictor_path
+        ).strip()
         allot_plan_path = inference_table.get("allot_plan_path", "")
         if not isinstance(allot_plan_path, str):
             raise ConfigError("inference.allot_plan_path must be a path string.")
@@ -4126,6 +4134,7 @@ class TrainingConfig:
             strategy=strategy,
             inference=InferenceConfig(
                 task=inference_task,
+                cecar_predictor_path=cecar_predictor_path,
                 rhymeflow_keyframe_density=float(rhymeflow_density),
                 esea_schedule_path=esea_schedule_path,
                 allot_plan_path=allot_plan_path,

@@ -4415,6 +4415,16 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 )
             setter(policy)
 
+    def cecar_lineage(self, *, device: Any, scope: dict[str, Any]) -> dict[str, Any]:
+        from mirai.core.models.lingbot_video.cecar import cecar_lineage
+
+        return cecar_lineage(self, device=device, scope=scope)
+
+    def cecar_execution(self, *, device: Any, scope: dict[str, Any], artifact_path: str):
+        from mirai.core.models.lingbot_video.cecar import cecar_execution
+
+        return cecar_execution(self, device=device, scope=scope, artifact_path=artifact_path)
+
     @contextmanager
     def temporal_expert_execution(self, inference: Any, device: Any):
         """Bind one generation to the supported packed expert execution seam."""

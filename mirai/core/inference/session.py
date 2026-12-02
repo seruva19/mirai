@@ -850,6 +850,22 @@ class InferenceSession:
         block_sparse_requested = str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) in {
             "ab_sparse", "hva", "spade",
         }
+        cecar_path = str(getattr(self.cfg.inference, "cecar_predictor_path", "") or "").strip()
+        if cecar_path and (
+            not self.use_native or decode_latent_path or task_key != TEXT_TO_VIDEO or refine is not None
+            or cfg_mode_key != "sequential" or cfg_schedule.enabled or diffusion_cache is not None
+            or coupling_mode != "off" or temporal_requested or self._expert_feature_cache is not None
+            or self._forward_fn is not None or esea_path or allot_path or block_sparse_requested
+            or str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense"
+            or float(getattr(self.cfg.inference, "rhymeflow_keyframe_density", 1.0)) != 1.0
+            or int(getattr(self.cfg.inference, "moe_token_chunk_size", 0)) != 0
+            or self._residency_strategy not in {"", "disabled"}
+            or getattr(self.pipeline, "high_noise_model", None) is not None
+            or getattr(self.pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
+            or getattr(self.pipeline, "_cache_aware_routing_mode", "off") != "off"
+            or not callable(getattr(self.pipeline, "cecar_execution", None))
+        ):
+            raise ValueError("CECAR requires eager resident native text-to-video inference with sequential CFG, dense attention, and competing routing or cache policies off.")
         if block_sparse_requested and (
             not self.use_native or decode_latent_path or task_key != TEXT_TO_VIDEO or refine is not None
             or cfg_mode_key != "sequential" or cfg_schedule.enabled or diffusion_cache is not None
@@ -1020,7 +1036,15 @@ class InferenceSession:
                 )
                 block_binding = (self.pipeline.block_sparse_attention_run(seed)
                                  if block_sparse_requested else nullcontext(None))
-                with temporal_binding as temporal_run, block_binding as block_run:
+                cecar_scope = {
+                    "task": task_key, "frames": effective_frames, "height": int(height),
+                    "width": int(width), "steps": int(steps), "scheduler": str(scheduler),
+                    "cfg_scale": float(cfg_scale), "dtype": str(self._compute_dtype),
+                }
+                cecar_binding = (self.pipeline.cecar_execution(
+                    device=self._compute_device, scope=cecar_scope, artifact_path=cecar_path
+                ) if cecar_path else nullcontext(None))
+                with temporal_binding as temporal_run, block_binding as block_run, cecar_binding as cecar_run:
                     pred, _denoise_stats = run_native_denoise_loop(
                         pipeline=self.pipeline,
                         prompt=prompt,
@@ -1039,6 +1063,7 @@ class InferenceSession:
                         conditioning=conditioning,
                         encoded_context=encoded_context,
                         **({"temporal_expert_run": temporal_run} if temporal_run is not None else {}),
+                        **({"cecar_run": cecar_run} if cecar_run is not None else {}),
                         **({"block_sparse_run": block_run} if block_run is not None else {}),
                         **schedule_kwargs,
                     )

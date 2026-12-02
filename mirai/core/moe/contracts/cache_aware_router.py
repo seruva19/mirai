@@ -1,6 +1,7 @@
 """Behavioral contracts for cache-aware routing primitives."""
 
 import copy
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,12 +13,14 @@ from mirai.core.moe.adaptation.cache_aware_router import (
     MaskCoFT,
     ReuseDistanceScorer,
     ReuseHistory,
+    ReusePredictorArtifact,
     TemporalCacheRouter,
     capture_cache_availability,
     cecar_logit_selection,
     export_maskcoft_state,
     load_maskcoft_state,
     post_access_retention,
+    train_reuse_predictor,
 )
 
 
@@ -133,6 +136,84 @@ def test_reuse_predictor_is_expert_independent():
     assert torch.equal(scores[0], scores[2])
     scores.sum().backward()
     assert all(parameter.grad is not None for parameter in predictor.parameters())
+
+
+def _trained_artifact():
+    return train_reuse_predictor(
+        features=torch.tensor([[0.0, 0.0], [1.0, 0.5], [0.5, 1.0]]),
+        hot_targets=torch.tensor([4.0, 1.0, 2.0]),
+        cold_targets=torch.tensor([5.0, 2.0, 3.0]),
+        lineage={"model_sha256": "a" * 64, "adapter_sha256": "b" * 64,
+                 "scope": {"layers": ["test"], "frames": 17}},
+        capacity=2, capacity_scale=4, margin_index=2, strength=1.0,
+        hidden_size=4, steps=2,
+    )
+
+
+def test_cecar_trained_artifact_round_trip_and_lineage(tmp_path):
+    artifact = _trained_artifact()
+    path = tmp_path / "reuse.json"
+    artifact.save(path)
+    loaded = ReusePredictorArtifact.load(path, expected_lineage=artifact.lineage)
+    assert loaded.training["steps"] == 2
+    assert loaded.weights == artifact.weights
+    with pytest.raises(ValueError, match="lineage"):
+        ReusePredictorArtifact.load(path, expected_lineage={**artifact.lineage, "scope": {"frames": 9}})
+    damaged = copy.deepcopy(artifact.weights)
+    damaged["hot.0.weight"] = [[1.0]]
+    with pytest.raises(ValueError, match="shape"):
+        ReusePredictorArtifact(**{**artifact.__dict__, "weights": damaged}).validate()
+    path.write_text(path.read_text().replace('"steps":2', '"steps":3'))
+    with pytest.raises(ValueError, match="envelope"):
+        ReusePredictorArtifact.load(path, expected_lineage=artifact.lineage)
+
+
+def test_cecar_post_access_updates_branch_history_and_lru_only_after_success():
+    from mirai.core.models.lingbot_video.cecar import CecarRun
+
+    layout = ExpertCacheLayout("layer", ("w1", "w2"), (0, 0, 1))
+    cache = ExpertDeviceCache(1024)
+    owner = SimpleNamespace(expert_cache_availability=lambda device: capture_cache_availability(cache, layout, device))
+    router = SimpleNamespace(score_func="softmax", e_score_correction_bias=torch.zeros(3), n_group=1)
+    ffn = SimpleNamespace(router=router)
+    run = CecarRun([("layer", ffn, owner)], _trained_artifact(), torch.device("cpu"), cache)
+    logits = torch.tensor([[2.0, 1.0, 0.0]])
+    gates = logits.softmax(-1)
+    native = torch.tensor([[0, 2]])
+    run.begin_branch(0, "cond")
+    selected = run.select("layer", ffn, owner, logits, native, training=False,
+                          native_gate_scores=gates, native_top_weights=gates.gather(-1, native),
+                          valid_token_mask=None, route_scope_mask=None, norm_topk_prob=False, route_scale=1.0)
+    assert selected.indices is native
+    assert run.histories[("layer", "cond")].step == 0
+    for physical in (0, 1):
+        for key in layout.keys(physical, "cpu"):
+            cache.put(key, (torch.ones(1), torch.ones(1)))
+    run.observed("layer", owner)
+    run.end_branch()
+    assert run.histories[("layer", "cond")].counts == [1, 1]
+    with pytest.raises(ValueError, match="branches"):
+        run.begin_branch(0, "cond")
+    run.begin_branch(0, "uncond")
+    run.select("layer", ffn, owner, logits, native, training=False,
+               native_gate_scores=gates, native_top_weights=gates.gather(-1, native),
+               valid_token_mask=None, route_scope_mask=None, norm_topk_prob=False, route_scale=1.0)
+    assert run.histories[("layer", "uncond")].counts == [0, 0]
+    cache.clear()
+    with pytest.raises(ValueError, match="generation"):
+        run.observed("layer", owner)
+
+
+def test_cecar_replacement_preserves_ties_and_rejects_stale_generation():
+    cache = ExpertDeviceCache(1024)
+    keys = [("layer:w1", i, "cpu") for i in range(3)]
+    for key in keys:
+        cache.put(key, (torch.ones(1), torch.ones(1)))
+    cache.reprioritize_ready({keys[0]: 1.0, keys[1]: 1.0, keys[2]: 2.0}, generation=0)
+    assert list(cache._entries) == [keys[2], keys[0], keys[1]]
+    cache.clear()
+    with pytest.raises(ValueError, match="generation"):
+        cache.reprioritize_ready({}, generation=0)
 
 
 def test_native_lingbot_selector_trains_mask_router_and_expert_coefficients():

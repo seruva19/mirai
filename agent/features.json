@@ -860,14 +860,17 @@
         "documentation"
       ],
       "symbols": [
-        "MaskCoFT"
+        "MaskCoFT",
+        "ReusePredictorArtifact"
       ],
       "config_keys": [
         "model.params.cache_aware_routing_mode",
-        "model.params.cache_aware_working_set"
+        "model.params.cache_aware_working_set",
+        "inference.cecar_predictor_path"
       ],
       "disabled_config": {
-        "model.params.cache_aware_routing_mode": "off"
+        "model.params.cache_aware_routing_mode": "off",
+        "inference.cecar_predictor_path": ""
       },
       "contract_paths": [
         "mirai/core/moe/contracts/cache_aware_router.py"

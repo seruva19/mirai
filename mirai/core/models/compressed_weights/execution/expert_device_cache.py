@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from functools import wraps
+import math
 from threading import RLock
 from typing import Any, Callable
 
@@ -133,6 +134,29 @@ class ExpertDeviceCache:
         """
         with self._generation_lock:
             return self._generation, frozenset(self._entries.keys() - self._pending.keys())
+
+    @_synchronized
+    def reprioritize_ready(self, priorities: dict[ExpertDeviceCacheKey, float], *, generation: int) -> None:
+        """Reorder ready LRU entries within their existing positions after access.
+
+        Larger predicted eviction distances move toward eviction. Unrelated
+        cache entries retain their positions; no entry is loaded or evicted.
+        """
+        if self._admission_policy != "lru" or generation != self._generation:
+            raise ValueError("CECAR replacement requires the original LRU cache generation.")
+        if any(key not in self._entries or key in self._pending
+               or not math.isfinite(float(value)) or float(value) < 0
+               for key, value in priorities.items()):
+            raise ValueError("CECAR replacement requires finite scores for ready entries.")
+        positions = list(self._entries)
+        selected = sorted((key for key in positions if key in priorities),
+                          key=lambda key: -float(priorities[key]))
+        ordered = iter(selected)
+        self._entries = OrderedDict(
+            (replacement, self._entries[replacement])
+            for key in positions
+            for replacement in (next(ordered) if key in priorities else key,)
+        )
 
     @_synchronized
     def acquire(

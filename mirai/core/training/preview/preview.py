@@ -203,6 +203,7 @@ def run_native_denoise_loop(
     diffusion_cache: DiffusionPredictionCache | None = None,
     sparse_cache_coupling: Any = None,
     temporal_expert_run: Any = None,
+    cecar_run: Any = None,
     block_sparse_run: Any = None,
     esea_schedule: Any = None,
     esea_provider: Any = None,
@@ -236,7 +237,10 @@ def run_native_denoise_loop(
     cfg_mode_key = requested_cfg_mode or "sequential"
     if cfg_mode_key not in {"sequential", "batched", "paired"}:
         raise ValueError(f"Unknown CFG mode '{cfg_mode}'.")
-    if temporal_expert_run is not None and (
+    if temporal_expert_run is not None and cecar_run is not None:
+        raise ValueError("CECAR cannot share temporal expert execution.")
+    expert_run = temporal_expert_run if temporal_expert_run is not None else cecar_run
+    if expert_run is not None and (
         cfg_mode_key != "sequential" or (cfg_schedule is not None and cfg_schedule.enabled)
         or diffusion_cache is not None or sparse_cache_coupling is not None
         or esea_schedule is not None or esea_calibration is not None
@@ -279,7 +283,7 @@ def run_native_denoise_loop(
                 or request.task != TEXT_TO_VIDEO or cfg_mode_key != "sequential"
                 or solver_name != "euler" or forward_fn is not None
                 or diffusion_cache is not None or sparse_cache_coupling is not None
-                or temporal_expert_run is not None or block_sparse_run is not None
+                or expert_run is not None or block_sparse_run is not None
                 or esea_schedule is not None or esea_calibration is not None
                 or allot_plan is not None or allot_probe is not None
                 or cfg_schedule is not None and cfg_schedule.enabled
@@ -298,7 +302,7 @@ def run_native_denoise_loop(
     if allot_plan is not None or allot_probe is not None:
         if (allot_plan is not None and allot_probe is not None or allot_consumer is None
                 or esea_schedule is not None or esea_calibration is not None
-                or temporal_expert_run is not None or request.task != TEXT_TO_VIDEO
+                or expert_run is not None or request.task != TEXT_TO_VIDEO
                 or cfg_mode_key != "sequential" or forward_fn is not None
                 or diffusion_cache is not None or sparse_cache_coupling is not None
                 or (cfg_schedule is not None and cfg_schedule.enabled)
@@ -394,7 +398,7 @@ def run_native_denoise_loop(
 
     if block_sparse_run is not None and (
         cfg_mode_key != "sequential" or diffusion_cache is not None or sparse_cache_coupling is not None
-        or temporal_expert_run is not None or cfg_schedule is not None and cfg_schedule.enabled
+        or expert_run is not None or cfg_schedule is not None and cfg_schedule.enabled
     ):
         raise ValueError("Block-sparse reference requires sequential CFG and competing caches and schedules off.")
     conditioned_sampler = getattr(pipeline, "sample_native_conditioned_media", None)
@@ -597,10 +601,10 @@ def run_native_denoise_loop(
         if block_sparse_run is not None:
             block_sparse_run.begin_branch(idx, branch)
         try:
-            if temporal_expert_run is not None:
-                temporal_expert_run.begin_branch(idx, branch)
+            if expert_run is not None:
+                expert_run.begin_branch(idx, branch)
                 result = scoped_fwd(sample, timestep, text, **kwargs)
-                temporal_expert_run.end_branch()
+                expert_run.end_branch()
                 return result
             if sparse_cache_coupling is None:
                 return scoped_fwd(sample, timestep, text, **kwargs)

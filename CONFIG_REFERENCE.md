@@ -1127,6 +1127,14 @@ Strategy-owned options; must be a table and unknown keys fail. `text_to_video` a
 
 ## `[inference]` — InferenceConfig
 
+### `cecar_predictor_path`
+
+- **Type:** str
+- **Default:** `""`
+- **Allowed / range:** empty, or a trained CECAR predictor artifact path
+
+Enables experimental CECAR reuse-distance routing for LingBot-Video. Produce a predictor with `train_reuse_predictor` from observed physical reuse features and hot/cold distance targets, passing the loaded pipeline's `cecar_lineage(device=..., scope=...)`, then save the returned artifact. The scope contains `task`, `frames`, `height`, `width`, `steps`, `scheduler`, `cfg_scale`, and `dtype` exactly as used for generation. The artifact binds the model tensors, adapter scaling, expert layout, cache capacity and sampling scope; missing or incompatible artifacts fail. Each generation starts with an empty expert cache and keeps separate conditioned and unconditioned histories; cache priorities change only after expert access. The supported path uses eager sequential text-to-video inference, dense attention, materialized packed INT8 experts, the direct `torch_chunked` backend, and an enabled LRU expert device cache. MaskCoFT, temporal expert policies, expert deletion and competing routing selectors cannot be combined. This feature changes native routes and remains experimental; compare held-out video quality and physical transfer misses before use.
+
 ### `esea_schedule_path`
 
 - **Type:** str
