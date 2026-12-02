@@ -282,10 +282,13 @@ def run_native_denoise_loop(
     if rhymeflow_enabled:
         from mirai.core.inference.rhymeflow_scheduler import RhymeFlowJointSampler
         joint_rhymeflow = (isinstance(pipeline, RhymeFlowJointSampler)
-                           and callable(getattr(pipeline, "sample_native_rhymeflow", None))
-                           and getattr(pipeline, "owns_native_conditioned_sampling", False))
+                           and callable(getattr(pipeline, "sample_native_rhymeflow", None)))
+        if joint_rhymeflow and requested_cfg_mode is None:
+            cfg_mode_key = getattr(pipeline, "rhymeflow_default_cfg_mode", "sequential")
+        supported_cfg_modes = getattr(pipeline, "rhymeflow_cfg_modes", ("sequential",))
         if (not 0 < float(rhymeflow_keyframe_density) < 1
-                or (not joint_rhymeflow and request.task != TEXT_TO_VIDEO) or cfg_mode_key != "sequential"
+                or (not joint_rhymeflow and request.task != TEXT_TO_VIDEO)
+                or cfg_mode_key not in (supported_cfg_modes if joint_rhymeflow else ("sequential",))
                 or solver_name != "euler" or forward_fn is not None
                 or diffusion_cache is not None or sparse_cache_coupling is not None
                 or expert_run is not None or block_sparse_run is not None
@@ -297,7 +300,7 @@ def run_native_denoise_loop(
                 or (not joint_rhymeflow and callable(getattr(pipeline, "sample_native_preview", None)))
                 or getattr(pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
                 or getattr(pipeline, "high_noise_model", None) is not None):
-            raise ValueError("Partial RhymeFlow requires Euler with unscheduled sequential CFG and competing caches and policies off; video-only providers require text-to-video.")
+            raise ValueError("Partial RhymeFlow requires Euler with a supported unscheduled CFG mode and competing caches and policies off; video-only providers require text-to-video.")
         if not joint_rhymeflow and not getattr(pipeline, "supports_rhymeflow_subset", False):
             raise ValueError("The model provider does not implement full-context selected-frame evaluation for RhymeFlow.")
         if not joint_rhymeflow and getattr(pipeline, "rhymeflow_media_type", None) != "video":

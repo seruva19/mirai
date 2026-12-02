@@ -6032,7 +6032,8 @@
       "contract_paths": [
         "mirai/core/inference/contracts/rhymeflow_scheduler.py",
         "mirai/core/models/lingbot_video/contracts/rhymeflow.py",
-        "mirai/core/models/agnes_video/contracts/rhymeflow.py"
+        "mirai/core/models/agnes_video/contracts/rhymeflow.py",
+        "mirai/core/models/magi2_preview/contracts/rhymeflow.py"
       ],
       "default_off": true,
       "stateful": false,

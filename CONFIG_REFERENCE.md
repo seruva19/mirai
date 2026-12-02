@@ -1800,6 +1800,19 @@ sequential unscheduled CFG, dense `auto` attention and eager resident execution
 without competing caches, block swapping or sampling policies. Unsupported
 providers and stateful or stochastic solvers fail explicitly.
 
+MAGI-2 Preview supports partial text-to-video with `euler` and `cfg_mode="batched"`.
+Its native shifted sigma grid, integer source timesteps, per-frame video CFG
+trick, dynamic CFG cutoff, separate video/audio scales and two packed CFG
+documents are retained. All audio, text and reference-image tokens remain
+queries on every visit. The first layer uses current full-context K/V; deeper
+layers retain skipped video K/V from the most recent dense visit. Original
+coordinates and document boundaries are preserved. Only selected video queries
+enter attention and the MLP on partial visits. CFG rescale and skimming,
+alternative attention backends, block swapping, token chunking, and competing
+caches are unsupported. The evaluator preserves reference-image packing, while
+the public MAGI-2 Preview request remains text-to-video. This path requires an
+eager resident single-device model and nonempty audio.
+
 The per-clip K/V state contains at most one pair per deeper layer and CFG
 branch. Before the first visit, a conservative estimate includes both branches,
 four bytes or more per element, and two full-layer K/V work pairs; it fails
@@ -1809,6 +1822,8 @@ if that estimate exceeds the fixed 24 GiB K/V budget. For a 48-layer,
 or all attention workspace and does not guarantee available VRAM. Agnes also
 enforces a conservative 24 GiB K/V reservation using its grouped-query width,
 both possible CFG branches, all audio/text tokens and full video geometry.
+MAGI-2 reserves up to 24 GiB for both packed branches and K/V workspace, using
+the native per-layer head widths and full video, audio, text and reference tokens.
 Cache pairs
 are replaced one layer at a time and released after sampling. Quality, latency
 and memory benefits are unmeasured. Evaluate
@@ -1818,7 +1833,8 @@ quality and synchronization separately. No A/V synchronization claim is
 made. ([RhymeFlow](https://arxiv.org/abs/2606.06309),
 [`rhymeflow_scheduler.py`](mirai/core/inference/rhymeflow_scheduler.py),
 [`rhymeflow.py`](mirai/core/models/lingbot_video/rhymeflow.py),
-[`Agnes evaluator`](mirai/core/models/agnes_video/rhymeflow.py)).
+[`Agnes evaluator`](mirai/core/models/agnes_video/rhymeflow.py),
+[`MAGI-2 evaluator`](mirai/core/models/magi2_preview/rhymeflow.py)).
 
 ### `cfg_mode`
 

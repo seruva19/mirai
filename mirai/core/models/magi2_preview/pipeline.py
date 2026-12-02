@@ -252,6 +252,13 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     supports_native_cfg_schedule = True
     supports_native_diffusion_cache = True
+    rhymeflow_cfg_modes = ("batched",)
+    rhymeflow_default_cfg_mode = "batched"
+
+    def sample_native_rhymeflow(self, **kwargs):
+        from mirai.core.models.magi2_preview.rhymeflow import sample_magi2_rhymeflow
+
+        return sample_magi2_rhymeflow(self, **kwargs)
 
     def configure_sparse_attention(self, policy) -> None:
         if policy.mode != "basa":

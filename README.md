@@ -83,7 +83,8 @@ configuration and compatibility rules are documented in
 - **SAGE CFG alignment** — Experimental, default-off training-time MoE write
   alignment for supported providers. [(paper)](https://arxiv.org/abs/2609.34525)
 - **RhymeFlow Euler reference** — Experimental selected-frame scheduling for
-  LingBot video and Agnes joint audio/video, with causal full-context approximations.
+  LingBot video, Agnes joint audio/video, and MAGI-2 Preview with its joint audio
+  latent, using causal full-context approximations.
   [(paper)](https://arxiv.org/abs/2606.06309)
 - **Dataset bucketing** — Resolution and frame buckets.
 - **Sequential text-encoder staging** — Inference can encode prompts before

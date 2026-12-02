@@ -48,7 +48,7 @@
         "name": "magi2_preview",
         "root": "mirai/core/models/magi2_preview",
         "authority": "mirai/core/models/magi2_preview/pipeline.py",
-        "search_terms": ["Magi2PreviewPipeline", "Magi2PreviewModelFamilyProvider"]
+        "search_terms": ["Magi2PreviewPipeline", "Magi2PreviewModelFamilyProvider", "Magi2RhymeFlowEvaluator", "sample_magi2_rhymeflow"]
       },
       {
         "name": "agnes_video",
