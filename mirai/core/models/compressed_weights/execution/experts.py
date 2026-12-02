@@ -865,7 +865,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                     f"Physical weight provider returned invalid shape for {key!r}: {shape}."
                 )
             self._loaded_dense_keys.add(key)
-        if bool(getattr(provider, "ragged_intermediate_widths", False)) and (
+        if (bool(getattr(provider, "ragged_intermediate_widths", False))
+            or getattr(provider, "representation", "") == "svd_u_vt.v1") and (
             self.expert_weight_access == "full_dequant"
         ):
             raise ValueError(
@@ -1974,6 +1975,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise RuntimeError(
                 f"compressed_weights grouped experts are missing weights: {missing}."
             )
+        if getattr(self._physical_weight_provider, "representation", "") == "svd_u_vt.v1":
+            from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+            from .expert_svd import run_expert_svd_sorted
+
+            return run_expert_svd_sorted(self, tokens, counts, get_active_moe_optimization_policy())
         count_list = [int(v) for v in counts.detach().cpu().tolist()]
         splits = torch.split(tokens, count_list, dim=0)
         outputs: list[torch.Tensor] = []
@@ -2137,6 +2143,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 return result
         elif self._expert_device_cache.admission_policy in {"oled_temporal", "mira_hot_stage"}:
             raise RuntimeError("oled_temporal or mira_hot_stage requires an active native inference generation.")
+        if getattr(self._physical_weight_provider, "representation", "") == "svd_u_vt.v1":
+            from .expert_svd import run_expert_svd_routed
+
+            return run_expert_svd_routed(self, tokens, top_scores, top_indices, policy)
         if policy.moe_expert_autograd == "relay_per_expert":
             if _force_reference:
                 raise RuntimeError("FlashInfer training reference does not support relay autograd.")

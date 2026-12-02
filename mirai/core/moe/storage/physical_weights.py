@@ -44,6 +44,18 @@ class PhysicalExpertWeightProvider(Protocol):
     def packed_tensors(self) -> Mapping[str, Any]: ...
 
 
+@runtime_checkable
+class PhysicalExpertPairSource(Protocol):
+    """Immutable two-tensor physical operands indexed by projection and expert."""
+
+    @property
+    def representation(self) -> str: ...
+
+    def physical_pair(self, key: str, expert_index: int) -> tuple[Any, Any]: ...
+
+    def physical_tensors(self, key: str) -> tuple[Any, Any]: ...
+
+
 PhysicalWeightProviderBuilder = Callable[
     [PhysicalWeightProviderContext], PhysicalExpertWeightProvider
 ]
@@ -114,6 +126,7 @@ def build_physical_weight_provider(
 
 __all__ = [
     "PhysicalExpertWeightProvider",
+    "PhysicalExpertPairSource",
     "PhysicalWeightProviderBuilder",
     "PhysicalWeightProviderContext",
     "PhysicalWeightProviderRegistry",

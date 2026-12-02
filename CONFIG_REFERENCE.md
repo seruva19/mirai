@@ -995,9 +995,26 @@ Root seed for stable per-module channel masks, replacement samples, and added ro
 
 - **Type:** str
 - **Default:** `"off"`
-- **Allowed / range:** `off`, `flexmoe_nested`, `mixture_basis`, `shared_basis`, `stun_sparse24`, `paged_bitplane`
+- **Allowed / range:** `off`, `flexmoe_nested`, `mixture_basis`, `shared_basis`, `expert_svd`, `stun_sparse24`, `paged_bitplane`
 
 Exact gate for registered physical expert-weight providers in packed artifacts. `off` preserves schema-v1/v2/v3 packed behavior and rejects provider-bearing artifacts. `flexmoe_nested` permits a completed artifact from [`compress_experts_flexmoe.py`](scripts/tools/compress_experts_flexmoe.py): the shared `w1/w3` row and `w2` column permutation is applied, every rejected suffix is physically removed, and ragged rowwise-INT8 payloads execute in equal-width expert buckets. `shared_basis` permits schema-v4 per-module shared-basis SVD factors. `mixture_basis` permits an artifact created by [`factorize_experts_mixture_basis.py`](scripts/tools/factorize_experts_mixture_basis.py): Adam minimizes data-free reconstruction error over expert-specific transformations, softmax coefficients, and shared nonlinear (`silu`, `tanh`, or `gelu`) bases for `w1/w3`; scale normalization is folded into the transformations and the original packed `w2` tensors remain byte-preserved. The tool requires rank and basis count, defaults to 1000 steps at learning rate 0.07, and exposes expert-batch, row-chunk, checkpoint-interval, covariance-memory, optimizer-memory, storage-dtype, and maximum-error bounds. It records the exact source fingerprint and rejects a result that is not smaller than its source. `stun_sparse24` permits an artifact created by [`compress_experts_stun_sparse24.py`](scripts/tools/compress_experts_stun_sparse24.py): router-row agglomeration and centroid-nearest representative selection follow STUN's structured stage, while the published Wanda/OWL stage is deliberately replaced with compact quantized 2:4 storage and on-demand dense decode. The STUN transform additionally requires `expert_pruning="prune"`, preserves `experts_per_token` as a hard lower bound, rejects a payload that is not smaller than its source, and never overwrites its source artifact. `paged_bitplane` selects the prefix artifact described under [`packed_bitplane_streaming`](#packed_bitplane_streaming). Runtime activation remains separately opt-in through `memory.frozen_weight_packed_state_path`; unsupported providers and schema combinations fail explicitly.
+
+`expert_svd` is an experimental schema-v4 artifact with an independent rank for
+each expert and projection. [`factorize_experts_svd.py`](scripts/tools/factorize_experts_svd.py)
+accepts an unaliased, unrotated schema-v1/v2/v3 INT8 packed source, a JSON rank
+map of `{module_name: {"w1": [ranks], "w2": [ranks], "w3": [ranks]}}`, and
+`--max-factor-bytes`. It performs CPU SVD on one matrix at a time; the complete
+source and result coexist in host memory. The default rejects a module whose
+factor payload is no smaller than its packed source. `--allow-noncompressing`
+allows full-rank parity experiments. The artifact records its source fingerprint
+and reports per-expert reconstruction errors. Runtime uses the exact factor
+order `W = U @ Vt`, with two matmuls per projection and no rank padding.
+Standard token-choice or sorted expert reference execution supports expert LoRA;
+unsupported execution overrides fail explicitly. Backward requires preloaded
+factors, rereads them for the input gradient, and rejects normal factor mutation
+or provider rebinding. Compare reconstructed-weight output, loss, input and
+adapter gradients and evaluate paired video quality, traffic, latency and peak
+host/device memory for the intended ranks.
 
 ### `flexmoe_calibration`
 
@@ -4862,7 +4879,7 @@ gradient agreement.
 - **Default:** `"lru"`
 - **Allowed / range:** `lru`, `routing_frequency`, `oled_temporal`, `mira_hot_stage`
 
-Admission and eviction policy for the global INT8 expert-device cache. `lru`
+Admission and eviction policy for the global expert-device cache. `lru`
 preserves recency eviction. `routing_frequency` tracks a bounded recent set of
 expert identities, rejects a cold candidate when it would displace a more
 frequently routed resident, and admits a recurrent candidate once its observed
@@ -4889,11 +4906,12 @@ prefetch partition inside the existing expert-cache reservation. Measured H2D
 time, previous-visit demand and physical row size determine savings per byte;
 ties use the physical key. A demand hit promotes a staged pair without copying
 or reserving it twice; pending transfers and leased readers cannot be evicted.
-It requires the pinned INT8 temporal-weight path described above, a matching
-cost profile, and sequential native LingBot inference. Feature reuse, learned
-prefetch, CPU miss execution, LoRA expert adapters, physical weight providers,
-and ragged expert layouts are unsupported. The policy does not provide
-heterogeneous-rank SVD execution; it scores individual physical INT8 rows only.
+It requires the pinned temporal-weight path described above, a matching cost
+profile, and sequential native LingBot inference. It supports ordinary INT8
+rows and the `expert_svd` physical pair provider; factor pairs are stored and
+accounted at their actual per-expert rank. Feature reuse, learned prefetch, CPU
+miss execution, LoRA expert adapters, other physical weight providers, and
+ragged intermediate-width layouts are unsupported.
 Compare identical seeds and geometry with `lru` and `oled_temporal`, recording
 output parity, transferred bytes, hit rate, latency, peak VRAM and host RAM.
 
@@ -4911,7 +4929,7 @@ partitions must hold at least one byte. Other policies require the default.
 
 - **Type:** string
 - **Default:** `""`
-- **Allowed / range:** empty or a `mirai.expert_tier_cost.v1` JSON file
+- **Allowed / range:** empty or a `mirai.expert_tier_cost.v1` / `mirai.expert_tier_cost.v2` JSON file
 
 Required with `mira_hot_stage` and empty for other policies. The profile must
 come from measurements on the target device and exactly cover the current
@@ -4929,6 +4947,38 @@ generation; a changed layout or device requires a new profile.
 During a generation, normal in-place changes or rebinding of the pinned source
 tensors are rejected. Mutations through `.data` can bypass PyTorch version
 tracking and are unsupported.
+
+For `expert_svd`, v2 entries additionally contain `representation` equal to
+`"svd_u_vt.v1"`; the two tensor descriptors describe contiguous `U[out,rank]`
+and `Vt[rank,in]` factors. The `measurement` object contains
+`activation_dtype="torch.bfloat16"`, `rows`, `warmup`, and `repeats`.
+After loading the pipeline with pinned factors and binding its expert cache,
+capture measurements on the target GPU under the configured exclusive GPU
+lease (here `pipeline` is the loaded LingBot pipeline):
+
+```python
+import json
+from mirai.core.models.lingbot_video.pipeline import LingBotVideoSparseMoeBlock
+from mirai.core.moe.runtime.expert_tier_cache import measure_svd_tier_profile
+from mirai.core.moe.runtime.temporal_expert_cache import TemporalExpertLayer
+
+layers = tuple(
+    TemporalExpertLayer(f"blocks.{i}.ffn.experts", block.ffn.experts)
+    for i, block in enumerate(pipeline.transformer.blocks)
+    if isinstance(block.ffn, LingBotVideoSparseMoeBlock)
+)
+profile = measure_svd_tier_profile(layers, device="cuda:0", rows=128,
+                                   warmup=3, repeats=10, max_sample_bytes=1 << 30)
+with open("expert-tier-profile.json", "w", encoding="utf-8") as handle:
+    json.dump(profile, handle)
+```
+
+The helper measures pinned-pair transfer and resident factor multiplication
+separately with CUDA events. `max_sample_bytes` bounds its estimated live tensor
+payload per projection, including casts and activations; framework workspaces and
+allocator overhead are additional. Demand is a previous-visit forecast, while
+the measured transfer time divided by physical bytes determines the per-access
+saving. The cache exposes demand and prefetch transfer bytes separately.
 
 ### `expert_transfer_profile_path`
 

@@ -20,6 +20,29 @@ from mirai.core.models.compressed_weights.execution.expert_device_cache import (
     ExpertDeviceCacheValue,
 )
 from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
+from mirai.core.moe.storage.physical_weights import PhysicalExpertPairSource
+
+
+class _PackedInt8PairSource:
+    """Expose existing row-wise INT8 storage through the physical pair contract."""
+
+    representation = "int8_row_scale.v1"
+
+    def __init__(self, owner: Any) -> None:
+        self.owner = owner
+
+    def physical_tensors(self, key: str) -> tuple[Any, Any]:
+        owner = self.owner
+        cached = getattr(owner._packed_source, "cached_tensor", None)
+        return tuple(
+            cached(owner._packed_tensor_names[name])
+            if callable(cached) and name in owner._packed_tensor_names else getattr(owner, name, None)
+            for name in (f"{key}_int8", f"{key}_scale")
+        )  # type: ignore[return-value]
+
+    def physical_pair(self, key: str, expert_index: int) -> tuple[Any, Any]:
+        pair = self.physical_tensors(key)
+        return pair[0][expert_index], pair[1][expert_index]
 
 
 @dataclass(frozen=True)
@@ -274,6 +297,8 @@ class TemporalExpertRun:
         self._history = None
         self._prefetcher = None
         self._host_sources: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._physical_sources: dict[tuple[str, str], PhysicalExpertPairSource] = {}
+        self._tier_provider_bindings: dict[str, Any] = {}
         self._tier_source_versions: dict[tuple[str, str], tuple[tuple[int, int, int], ...]] = {}
         self._pending: dict[str, tuple[int, torch.Tensor, torch.cuda.Event]] = {}
         self._tables: dict[str, torch.Tensor] = {}
@@ -308,31 +333,36 @@ class TemporalExpertRun:
             self._prefetcher.begin_clip(self.clip)
             for layer in layers:
                 owner = layer.owner
+                provider = getattr(owner, "_physical_weight_provider", None)
+                if provider is not None:
+                    if (prefetch_cache.admission_policy != "mira_hot_stage"
+                            or not isinstance(provider, PhysicalExpertPairSource)
+                            or provider.representation != "svd_u_vt.v1"):
+                        raise ValueError("Temporal weight prefetch does not support this physical provider.")
+                    pair_source = provider
+                    self._tier_provider_bindings[layer.name] = provider
+                else:
+                    pair_source = _PackedInt8PairSource(owner)
                 for projection in owner.expert_mlp_spec.tensor_names:
-                    source = owner._packed_source
-                    cached = getattr(source, "cached_tensor", None)
-                    pair = []
-                    for suffix in ("int8", "scale"):
-                        name = f"{projection}_{suffix}"
-                        value = (
-                            cached(owner._packed_tensor_names[name])
-                            if callable(cached) and name in owner._packed_tensor_names
-                            else getattr(owner, name, None)
-                        )
+                    pair = pair_source.physical_tensors(projection)
+                    for value in pair:
                         if not isinstance(value, torch.Tensor) or value.device.type != "cpu" or not value.is_pinned():
                             raise ValueError("Temporal weight prefetch requires pinned CPU expert tensors.")
-                        pair.append(value)
                     self._host_sources[(layer.name, projection)] = (pair[0], pair[1])
+                    self._physical_sources[(layer.name, projection)] = pair_source
             if prefetch_cache.admission_policy == "mira_hot_stage":
                 from .expert_tier_cache import ExpertTierCostProfile, ExpertTierTensorLayout
 
                 if not tier_profile_path or not route_history or feature_threshold is not None or cpu_max_misses:
                     raise ValueError("HOT/STAGE requires a profile and previous-route history without feature reuse.")
                 layout = {}
+                representations = {}
                 for layer in layers:
                     for projection in layer.owner.expert_mlp_spec.tensor_names:
-                        pair = self._host_sources[(layer.name, projection)]
-                        if any(tensor.shape[0] != int(layer.owner.num_experts) for tensor in pair):
+                        pair_source = self._physical_sources[(layer.name, projection)]
+                        pair = pair_source.physical_tensors(projection)
+                        if (pair_source.representation == "int8_row_scale.v1"
+                                and any(tensor.shape[0] != int(layer.owner.num_experts) for tensor in pair)):
                             raise ValueError("HOT/STAGE physical expert dimensions do not match the host.")
                         for expert in range(int(layer.owner.num_experts)):
                             key = prefetch_cache.key(
@@ -340,10 +370,13 @@ class TemporalExpertRun:
                             )
                             if key in layout:
                                 raise ValueError("HOT/STAGE physical cache keys must be unique.")
-                            layout[key] = tuple(ExpertTierTensorLayout.from_tensor(tensor[expert]) for tensor in pair)
+                            layout[key] = tuple(ExpertTierTensorLayout.from_tensor(tensor)
+                                                for tensor in pair_source.physical_pair(projection, expert))
+                            representations[key] = pair_source.representation
                 profile = ExpertTierCostProfile.load(
                     tier_profile_path, device=str(self.device), device_name=torch.cuda.get_device_name(self.device),
                     capability=torch.cuda.get_device_capability(self.device), layout=layout,
+                    representations=(representations if self._tier_provider_bindings else None),
                 )
                 self._prefetcher.configure_tier_profile(profile)
                 self._tier_source_versions = {
@@ -453,13 +486,10 @@ class TemporalExpertRun:
             if layer_name is not None and name != layer_name:
                 continue
             owner = self._layer_by_name[name].owner
-            source = owner._packed_source
-            cached = getattr(source, "cached_tensor", None)
-            values = tuple(
-                cached(owner._packed_tensor_names[tensor_name])
-                if callable(cached) and tensor_name in owner._packed_tensor_names else getattr(owner, tensor_name, None)
-                for tensor_name in (f"{projection}_int8", f"{projection}_scale")
-            )
+            binding = self._tier_provider_bindings.get(name)
+            if binding is not None and owner._physical_weight_provider is not binding:
+                raise RuntimeError("HOT/STAGE physical provider changed during the generation.")
+            values = self._physical_sources[(name, projection)].physical_tensors(projection)
             if any(not isinstance(value, torch.Tensor) for value in values) or tuple(
                 (id(value), value._version, value.data_ptr()) for value in values
             ) != signature:
@@ -528,8 +558,7 @@ class TemporalExpertRun:
             )
 
         def source(lineage: TemporalExpertLineage, expert: int, projection: str):
-            pair = self._host_sources[(lineage.layer, projection)]
-            return pair[0][expert], pair[1][expert]
+            return self._physical_sources[(lineage.layer, projection)].physical_pair(projection, expert)
 
         return self._prefetcher.schedule(
             predictions, projections=projections, key_for=key_for,

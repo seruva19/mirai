@@ -4583,6 +4583,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                                   scope: dict[str, Any] | None = None, pair_observer: Any = None):
         """Bind one generation to the supported packed expert execution seam."""
         from mirai.core.moe.runtime.temporal_expert_cache import TemporalExpertLayer, TemporalExpertRun
+        from mirai.core.moe.storage.physical_weights import PhysicalExpertPairSource
 
         target = torch.device(device)
         if target.type != "cuda":
@@ -4648,13 +4649,20 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             if not isinstance(ffn, LingBotVideoSparseMoeBlock):
                 continue
             owner = ffn.experts
+            if type(owner) is not CompressedGroupedExperts:
+                raise ValueError("Temporal expert execution requires compressed grouped experts.")
+            physical_source = owner._physical_weight_provider
+            factor_source = (isinstance(physical_source, PhysicalExpertPairSource)
+                             and physical_source.representation == "svd_u_vt.v1"
+                             and policy.expert_device_cache_policy == "mira_hot_stage"
+                             and not use_pruning and not use_features and not use_learned)
             if (type(owner) is not CompressedGroupedExperts
                     or owner._quant_format != "int8"
                     or owner.expert_weight_access != "chunked_dequant"
                     or int(owner.expert_dequant_chunk_size) < 2
                     or getattr(ffn._mirai_moe_kernel_backend, "name", "") != "torch_chunked"
                     or (owner.expert_lora and not use_learned) or owner._routed_adapter_gate is not None
-                    or owner._physical_weight_provider is not None
+                    or (physical_source is not None and not factor_source)
                     or owner.has_logical_expert_aliases() or owner._expert_deletion_plan is not None
                     or owner._expert_rotation_keys or owner.has_ragged_intermediate_widths()
                     or owner._flexmoe_channel_mask is not None
@@ -4674,7 +4682,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                         "_mirai_expert_intermediate_observer"))
                     or not owner.expert_mlp_spec.uses_gated_product
                     or owner.expert_mlp_spec.activation != "silu"):
-                raise ValueError("Temporal expert execution requires unmodified direct packed INT8 SwiGLU experts.")
+                raise ValueError("Temporal expert execution requires compatible packed INT8 or SVD SwiGLU experts.")
             if use_pruning and owner._packed_source is not None:
                 raise ValueError("Video warmup pruning requires materialized packed model tensors.")
             names = tuple(owner.expert_mlp_spec.tensor_names)

@@ -87,6 +87,7 @@ from .factorization.shared_basis import (
     SharedBasisPhysicalWeightProvider,
     factorize_dense_experts,
 )
+from .factorization.expert_svd import ExpertSVDPhysicalWeightProvider
 from .factorization.mixture_basis import (
     MIXTURE_BASIS_ACTIVATIONS,
     MIXTURE_BASIS_PROJECTIONS,

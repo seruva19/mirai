@@ -528,10 +528,13 @@ configuration and compatibility rules are documented in
   request-local CPU work runs. A model- and policy-matched artifact and paired
   held-out evidence are required; see `inference.expert_miss_surrogate_path`.
 - **Measured HOT/STAGE expert cache** — Experimental, default-off LingBot
-  pinned-INT8 inference divides the existing expert cache into demand and
+  pinned-INT8 or heterogeneous-rank SVD inference divides the expert cache into demand and
   prefetch partitions. A device- and layout-matched timing profile ranks
   predicted physical projections by saved transfer time per byte. Evaluate
   paired runs for output parity, traffic, latency and peak memory.
+- **Per-expert SVD factors** — Experimental, default-off packed artifacts store
+  each expert projection with its own rank and execute a reference factor pair.
+  See `model.params.expert_weight_compression` for conversion and evaluation.
 - **Learned expert prefetch** — Experimental, default-off LingBot inference uses
   checkpointed joint cache scorers to prefetch pinned expert weights without
   changing native routes. An optional predictor calibrated on same-branch

@@ -2944,13 +2944,14 @@ class TrainingConfig:
             "flexmoe_nested",
             "mixture_basis",
             "shared_basis",
+            "expert_svd",
             "stun_sparse24",
             "paged_bitplane",
         }:
             raise ConfigError(
                 "model.params.expert_weight_compression must be 'off' (default) "
                 "'flexmoe_nested', 'mixture_basis', 'shared_basis', or "
-                "'stun_sparse24', or 'paged_bitplane'."
+                "'expert_svd', 'stun_sparse24', or 'paged_bitplane'."
             )
         if str(_mp.flexmoe_calibration).strip().lower() not in {
             "off",

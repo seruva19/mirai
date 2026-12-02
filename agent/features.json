@@ -8058,6 +8058,41 @@
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2402.09353",
       "promotion_evidence": ""
+    },
+    {
+      "name": "per_expert_svd_factors",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/factorization/expert_svd.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ExpertSVDPhysicalWeightProvider"
+      ],
+      "config_keys": [
+        "model.params.expert_weight_compression"
+      ],
+      "disabled_config": {
+        "model.params.expert_weight_compression": "off"
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/expert_svd.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/models/compressed_weights/execution/expert_svd.py",
+      "readme_claim": "Per-expert SVD factors",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.31869",
+      "promotion_evidence": ""
     }
   ]
 }

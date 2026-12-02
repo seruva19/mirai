@@ -88,6 +88,7 @@ class ExpertDeviceCache:
         self._unique_transferred_rows = 0
         self._deduplicated_miss_rows = 0
         self._transferred_bytes = 0
+        self._prefetch_transferred_bytes = 0
         self._coalesced_requests = 0
         self._transfer_fallback_requests = 0
 
@@ -366,6 +367,7 @@ class ExpertDeviceCache:
         self._async_entries.add(key)
         self._resident_bytes += size
         self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
+        self._prefetch_transferred_bytes += size
         return True
 
     @_synchronized
@@ -557,6 +559,7 @@ class ExpertDeviceCache:
             "transfer_unique_rows": self._unique_transferred_rows,
             "transfer_deduplicated_rows": self._deduplicated_miss_rows,
             "transfer_bytes": self._transferred_bytes,
+            "prefetch_transfer_bytes": self._prefetch_transferred_bytes,
             "transfer_coalesced_requests": self._coalesced_requests,
             "transfer_fallback_requests": self._transfer_fallback_requests,
         }
