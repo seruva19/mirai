@@ -2424,7 +2424,7 @@ described under [`policy_options`](#policy_options).
 - **Type / default:** str / `"off"`
 - **Allowed:** `off`, `lrmoe`, `token_hypothesis`
 
-Experimental single-device references inspired by [LRMoE](https://arxiv.org/abs/2610.37720)
+Experimental single-device policies inspired by [LRMoE](https://arxiv.org/abs/2610.37720)
 and [Token Hypothesis](https://arxiv.org/abs/2611.40111). Both leave the forward
 and reported loss unchanged. `lrmoe` retains a per-expert fraction of rows for
 each LoRA factor or selected dense expert projection's parameter gradient,
@@ -2432,8 +2432,25 @@ ordered by the norm of its actual activation/grad-output outer product. Equal
 scores retain the earlier route slot. Retained outer products are summed without
 rescaling; full input and router gradients are preserved. Each projection is
 scored separately. Nonselected expert weight gradients remain dense, including
-their contribution to gradient-norm telemetry and clipping. The reference uses
-per-expert matrix products and does not implement an accelerated grouped kernel.
+their contribution to gradient-norm telemetry and clipping. The LoRA path and
+CPU native path use per-expert reference matrix products. The sub-full CUDA
+native selected-expert path groups experts by the exact retained row count and
+uses bounded `torch.bmm` tiles for selected parameter gradients. Each projection
+is selected independently; native forward, input gradients, and nonselected
+expert gradients use the original operations. Full budget retains the original
+native backward. The replay uses the forward execution dtype for its saved
+activations (float16, bfloat16, float32 or float64), then computes scores in
+FP32 and dW in FP32 (FP64 for FP64 activations), with autocast disabled.
+Reduction tiles can change FP32 summation order. The path does not establish a
+speed or memory improvement.
+
+The CUDA grouped path bounds explicit scoring, selected-index, packed-operand,
+cast/gather and matrix-product staging to 64 MiB per projection. Its limit does
+not include saved activations, the dense parameter-gradient result, other
+autograd tensors, the CUDA allocator, or PyTorch sort and GEMM workspace. A
+single unsupported scoring geometry is rejected rather than exceeding the
+staging limit. Grouped backward supports first-order gradients only. Saved
+activations and dense gradients can still dominate peak memory.
 
 `lrmoe` requires `model.params.moe_expert_backend="loop"`,
 `memory.moe_expert_autograd="standard"`, `memory.moe_routed_gemm="disabled"`,
@@ -2467,7 +2484,24 @@ provides a deterministic paired synthetic reference; it does not establish model
 quality, latency or memory savings. The selected-expert CPU contract is
 `python -m pytest mirai/core/training/objectives/contracts/backward_compaction.py -q`;
 its CUDA contract is `python -m pytest mirai/core/training/objectives/contracts/backward_compaction_gpu.py -q`
-in the configured remote GPU environment with an exclusive lease. For profiling,
+in the configured remote GPU environment with an exclusive lease. The following
+commands run the same seeded native routed-expert workload in separate processes;
+`loop` is the per-expert sub-full reference, `grouped` is the CUDA grouped path,
+and `full` retains the enabled binding at budget one:
+
+```bash
+python scripts/agent/probe_native_expert_compaction.py --mode off --warmup 20 --iterations 100
+python scripts/agent/probe_native_expert_compaction.py --mode full --warmup 20 --iterations 100
+python scripts/agent/probe_native_expert_compaction.py --mode loop --fraction 0.5 --warmup 20 --iterations 100
+python scripts/agent/probe_native_expert_compaction.py --mode grouped --fraction 0.5 --warmup 20 --iterations 100 --trace compaction-trace.json
+```
+
+The probe reports synchronized forward/backward median times, peak CUDA allocated
+and reserved bytes, and process RSS sampled every 10 ms. Its trace records shapes
+and memory; inspect sort, norm, gather/copy, batched dW and full dX operations.
+The default routed counts include equal-size, unequal-size and empty experts;
+set `--counts`, `--selected`, `--hidden` and `--intermediate` to the workload
+being studied. Run the CPU and CUDA contracts above first. For model profiling,
 compare `off`, `lrmoe` at fraction `1.0`, and a sub-full fraction on identical
 resident weights, optimizer state, routed batches and seeds. Warm each case for
 20 steps, then record at least 100 synchronized steps with forward and backward

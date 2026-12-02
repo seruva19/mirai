@@ -149,6 +149,140 @@ class NativeExpertBank:
     selected_ids: tuple[int, ...]
 
 
+_GROUPED_STAGING_BYTES = 64 * 1024 * 1024
+_GROUPED_BATCH_LIMIT = 16
+_GROUPED_MATRIX_TILE = 512
+
+
+def _rank_native_rows(activation, grad_output, keep, reserved_bytes):
+    """Rank one stably routed expert while bounding explicit scoring buffers."""
+    rows = activation.shape[0]
+    # Existing selections, scores, sort indices and the new compact indices can
+    # coexist. PyTorch's internal sort workspace is outside this bound.
+    fixed = reserved_bytes + rows * (4 + 8) + keep * 8
+    row_bytes = (max(activation.shape[1], grad_output.shape[1]) + 3) * 4
+    chunk = (_GROUPED_STAGING_BYTES - fixed) // row_bytes
+    if chunk < 1:
+        raise ValueError("LRMoE grouped scoring exceeds the staging buffer limit")
+    scores = torch.empty(rows, dtype=torch.float32, device=activation.device)
+    for start in range(0, rows, chunk):
+        stop = min(rows, start + chunk)
+        scores[start:stop] = (activation[start:stop].float().norm(dim=1)
+                              * grad_output[start:stop].float().norm(dim=1))
+    # Native dispatch is stable, so a stable score sort breaks ties by the
+    # original flattened assignment slot, including duplicate routes.
+    return torch.argsort(scores, descending=True, stable=True)[:keep].clone()
+
+
+def _grouped_native_weight_gradient(
+    activations, grad_outputs, expert_ids, fraction, weight_shape, weight_dtype, device,
+):
+    """Compute selected native rows with bounded, equal-length batched GEMMs."""
+    result = torch.zeros(weight_shape, dtype=weight_dtype, device=device)
+    if fraction == 0:
+        return result
+    active = [(expert, x, dy) for expert, x, dy in zip(expert_ids, activations, grad_outputs)
+              if dy is not None and x.shape[0]]
+    if not active:
+        return result
+    in_features, out_features = active[0][1].shape[1], active[0][2].shape[1]
+    if active[0][1].dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        raise ValueError("LRMoE grouped projections require a floating-point execution dtype")
+    dtype = torch.float64 if active[0][1].dtype == torch.float64 else torch.float32
+    if any(x.ndim != 2 or dy.ndim != 2 or x.shape[0] != dy.shape[0]
+           or x.shape[1] != in_features or dy.shape[1] != out_features
+           or x.dtype != active[0][1].dtype or dy.dtype != x.dtype
+           or dy.device != x.device or x.device != device for _, x, dy in active):
+        raise ValueError("LRMoE grouped projection operands are incompatible")
+    buckets = {}
+    for entry in active:
+        keep = min(entry[1].shape[0], math.ceil(entry[1].shape[0] * fraction))
+        buckets.setdefault(keep, []).append(entry)
+    element_bytes = torch.empty((), dtype=dtype).element_size()
+    tile_in = min(in_features, _GROUPED_MATRIX_TILE)
+    tile_out = min(out_features, _GROUPED_MATRIX_TILE)
+    if not tile_in or not tile_out:
+        raise ValueError("LRMoE grouped projection dimensions must be nonempty")
+
+    for keep, entries in buckets.items():
+        offset = 0
+        while offset < len(entries):
+            size = min(_GROUPED_BATCH_LIMIT, len(entries) - offset)
+            while size:
+                group = entries[offset:offset + size]
+                index_bytes = size * keep * 8
+                product_bytes = 2 * size * tile_in * tile_out * element_bytes
+                row_bytes = (size * (tile_in + tile_out) + max(tile_in, tile_out)) * element_bytes
+                score_fixed = index_bytes + max(x.shape[0] for _, x, _ in group) * 12
+                score_row = (max(in_features, out_features) + 3) * 4
+                if (index_bytes + product_bytes + row_bytes <= _GROUPED_STAGING_BYTES
+                        and score_fixed + score_row <= _GROUPED_STAGING_BYTES):
+                    break
+                size //= 2
+            if not size:
+                raise ValueError("LRMoE grouped projection exceeds the staging buffer limit")
+            selected = []
+            for _, x, dy in group:
+                selected.append(_rank_native_rows(x, dy, keep, len(selected) * keep * 8))
+            # Bounded slices avoid padding experts with different retained counts.
+            row_chunk = (_GROUPED_STAGING_BYTES - index_bytes - product_bytes) // row_bytes
+            for out_start in range(0, out_features, tile_out):
+                out_stop = min(out_features, out_start + tile_out)
+                for in_start in range(0, in_features, tile_in):
+                    in_stop = min(in_features, in_start + tile_in)
+                    total = None
+                    for row_start in range(0, keep, row_chunk):
+                        row_stop = min(keep, row_start + row_chunk)
+                        rows = row_stop - row_start
+                        x_batch = torch.empty((size, rows, in_stop - in_start),
+                                              device=device, dtype=dtype)
+                        dy_batch = torch.empty((size, rows, out_stop - out_start),
+                                               device=device, dtype=dtype)
+                        for index, (_, x, dy) in enumerate(group):
+                            chosen = selected[index][row_start:row_stop]
+                            x_batch[index].copy_(x[:, in_start:in_stop].index_select(0, chosen))
+                            dy_batch[index].copy_(dy[:, out_start:out_stop].index_select(0, chosen))
+                        product = torch.bmm(dy_batch.transpose(1, 2), x_batch)
+                        if total is None:
+                            total = product
+                        else:
+                            total.add_(product)
+                        del product, x_batch, dy_batch
+                    for index, (expert, _, _) in enumerate(group):
+                        result[expert, out_start:out_stop, in_start:in_stop].copy_(total[index])
+                    del total
+            del selected
+            offset += size
+    return result
+
+
+class _NativeGroupedGradient(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, weight, expert_ids, fraction, *operands):
+        activations, outputs = operands[::2], operands[1::2]
+        ctx.save_for_backward(*(x.to(dtype=y.dtype) for x, y in zip(activations, outputs)))
+        ctx.expert_ids = expert_ids
+        ctx.fraction = fraction
+        ctx.weight_shape = weight.shape
+        ctx.weight_dtype = weight.dtype
+        ctx.weight_device = weight.device
+        ctx.set_materialize_grads(False)
+        return tuple(outputs)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        if torch.is_grad_enabled():
+            raise RuntimeError("LRMoE grouped projection supports first-order backward only")
+        activations = ctx.saved_tensors
+        with torch.autocast(device_type=ctx.weight_device.type, enabled=False):
+            grad_weight = _grouped_native_weight_gradient(
+                activations, grad_outputs, ctx.expert_ids, ctx.fraction,
+                ctx.weight_shape, ctx.weight_dtype, ctx.weight_device,
+            )
+        input_grads = tuple(value for grad in grad_outputs for value in (None, grad))
+        return (grad_weight, None, None, *input_grads)
+
+
 def _validate_native_weight(weight: torch.Tensor) -> None:
     if (not isinstance(weight, torch.nn.Parameter) or not weight.is_leaf
             or not weight.requires_grad or weight.ndim != 3
@@ -164,7 +298,7 @@ def _storage_key(weight: torch.Tensor) -> tuple[torch.device, int]:
 
 
 class NativeExpertCompaction:
-    """Bounded native loop reference; only selected expert dW is compacted."""
+    """Native loop execution with compact selected expert weight gradients."""
 
     requires_native_loop = True
     requires_stable_route_sort = True
@@ -183,6 +317,46 @@ class NativeExpertCompaction:
             _validate_native_weight(weight)
             if (weight.device, weight.dtype, _storage_key(weight)) != location:
                 raise RuntimeError("LRMoE expert parameter residency or dtype changed")
+
+    @staticmethod
+    def _grouped_cuda(tokens):
+        return tokens.device.type == "cuda"
+
+    @staticmethod
+    def _run_grouped(owner, splits, selected, fraction):
+        active = [(expert, rows) for expert, rows in enumerate(splits) if rows.numel()]
+        if not active:
+            return splits[0].new_zeros((0, owner.w2.shape[1]))
+        gates, ups = [], []
+        for expert, rows in active:
+            w1, w3 = owner.w1[expert], owner.w3[expert]
+            if expert in selected:
+                w1, w3 = w1.detach(), w3.detach()
+            gates.append(rows @ w1.transpose(-2, -1))
+            ups.append(rows @ w3.transpose(-2, -1))
+
+        def bind(weight, inputs, outputs):
+            positions = [i for i, (expert, _) in enumerate(active) if expert in selected]
+            if not positions:
+                return outputs
+            ids = tuple(active[i][0] for i in positions)
+            operands = tuple(value for i in positions for value in (inputs[i], outputs[i]))
+            replaced = _NativeGroupedGradient.apply(weight, ids, fraction, *operands)
+            for position, output in zip(positions, replaced):
+                outputs[position] = output
+            return outputs
+
+        inputs = [rows for _, rows in active]
+        gates = bind(owner.w1, inputs, gates)
+        ups = bind(owner.w3, inputs, ups)
+        hidden = [F.silu(gate) * up for gate, up in zip(gates, ups)]
+        outputs = []
+        for (expert, _), rows in zip(active, hidden):
+            weight = owner.w2[expert]
+            if expert in selected:
+                weight = weight.detach()
+            outputs.append(rows @ weight.transpose(-2, -1))
+        return torch.cat(bind(owner.w2, hidden, outputs), dim=0)
 
     def run_for_loop(self, owner, tokens, counts, *, route_token_indices=None):
         del route_token_indices
@@ -205,6 +379,9 @@ class NativeExpertCompaction:
             policy.projections += 1
         fraction = policy.effective_fraction if training else 1.0
         selected = frozenset(self.bank.selected_ids)
+        splits = torch.split(tokens, count_list, dim=0)
+        if training and fraction < 1 and self._grouped_cuda(tokens):
+            return self._run_grouped(owner, splits, selected, fraction)
 
         def linear(x, weight, expert):
             row = weight[expert]
@@ -214,7 +391,7 @@ class NativeExpertCompaction:
             return _ParameterGradient.apply(output, x, row, fraction)
 
         outputs = []
-        for expert, rows in enumerate(torch.split(tokens, count_list, dim=0)):
+        for expert, rows in enumerate(splits):
             if rows.numel() == 0:
                 continue
             hidden = F.silu(linear(rows, owner.w1, expert))

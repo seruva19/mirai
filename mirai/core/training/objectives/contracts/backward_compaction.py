@@ -261,7 +261,7 @@ def test_config_guards_warmup_and_unsupported_combinations():
         })
 
 
-def _native_block(*, enabled, dtype=torch.float32, device="cpu"):
+def _native_block(*, enabled, dtype=torch.float32, device="cpu", selected_ids=(1,)):
     from mirai.core.training.optim.selected_expert_adamw import SelectedExpertAdamW
     from mirai.vendors.lingbot_video.transformer_lingbot_video import (
         LingBotVideoRuntimeOptions, LingBotVideoSparseMoeBlock, set_lingbot_video_runtime_options,
@@ -278,9 +278,9 @@ def _native_block(*, enabled, dtype=torch.float32, device="cpu"):
             weight = getattr(block.experts, key)
             weight.copy_(torch.linspace(.05 + index * .02, .8, weight.numel()).reshape_as(weight))
     weights = tuple(getattr(block.experts, key) for key in ("w1", "w2", "w3"))
-    optimizer = SelectedExpertAdamW(weights, expert_ids=(1,), lr=.01, weight_decay=.1)
+    optimizer = SelectedExpertAdamW(weights, expert_ids=selected_ids, lr=.01, weight_decay=.1)
     if enabled:
-        bank = NativeExpertBank(weights, (1,))
+        bank = NativeExpertBank(weights, selected_ids)
         executor = bind_native_expert_compaction(optimizer, {"experts": bank})["experts"]
         block.experts.set_linear_extension(executor)
     return block, optimizer
@@ -323,8 +323,11 @@ def test_native_selected_rows_preserve_forward_input_router_and_dense_other_rows
         torch.testing.assert_close(old[[0, 2]], weight[[0, 2]], rtol=0, atol=0)
 
 
-def test_native_duplicate_routes_break_equal_scores_by_assignment_order():
+@pytest.mark.parametrize("grouped", [False, True])
+def test_native_duplicate_routes_break_equal_scores_by_assignment_order(grouped):
     block, _ = _native_block(enabled=True)
+    if grouped:
+        block.experts.linear_extension()._grouped_cuda = lambda _: True
     with torch.no_grad():
         for weight in block.experts.parameters():
             weight.fill_(1.)
@@ -337,6 +340,112 @@ def test_native_duplicate_routes_break_equal_scores_by_assignment_order():
         grad = getattr(block.experts, key).grad[1]
         assert torch.count_nonzero(grad[:, 0]) > 0
         assert torch.count_nonzero(grad[:, 1:]) == 0
+
+
+def _multi_expert_pass(block, fraction):
+    device, dtype = block.experts.w1.device, block.experts.w1.dtype
+    values = torch.tensor([[1., 0., -.5, .2], [0., 1., .3, -.4],
+                           [.4, -.1, 1., .5], [-.1, .6, .3, .8],
+                           [.2, -.7, .4, .9]], device=device, dtype=dtype).requires_grad_()
+    scores = torch.tensor([[.4, .6], [.3, .7], [.8, .2], [.6, .4], [.5, .5]],
+                          device=device, dtype=dtype).requires_grad_()
+    indices = torch.tensor([[0, 1], [0, 1], [0, 2], [1, 2], [0, 1]], device=device)
+    with active_backward_compaction(BackwardCompaction("lrmoe", fraction)):
+        output = block._run_selected_experts(values, scores, indices, drop_slots=False)
+        loss = output.float().square().sum()
+        loss.backward()
+    grads = tuple(getattr(block.experts, key).grad.detach().clone() for key in ("w1", "w2", "w3"))
+    return output.detach(), loss.detach(), values.grad, scores.grad, grads
+
+
+@pytest.mark.parametrize("fraction", [0., .5, 1.])
+@pytest.mark.parametrize("selected_ids", [(0, 1), (0, 1, 2)])
+def test_native_grouped_projection_matches_loop_and_batches_equal_counts(monkeypatch, fraction, selected_ids):
+    reference, _ = _native_block(enabled=True, selected_ids=selected_ids)
+    grouped, _ = _native_block(enabled=True, selected_ids=selected_ids)
+    expected = _multi_expert_pass(reference, fraction)
+    grouped.experts.linear_extension()._grouped_cuda = lambda _: True
+    batches = []
+    original_bmm = torch.bmm
+
+    def record_bmm(left, right):
+        batches.append((tuple(left.shape), tuple(right.shape)))
+        return original_bmm(left, right)
+
+    monkeypatch.setattr(torch, "bmm", record_bmm)
+    actual = _multi_expert_pass(grouped, fraction)
+    for left, right in zip(expected[:4], actual[:4]):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    for left, right in zip(expected[4], actual[4]):
+        torch.testing.assert_close(left, right, rtol=1e-6, atol=1e-7)
+    if fraction == .5:
+        assert sum(left[0] == 2 for left, _ in batches) >= 3
+        if len(selected_ids) == 3:
+            assert any(left[0] == 1 for left, _ in batches)
+    else:
+        assert not batches
+
+
+def test_native_grouped_projection_uses_forward_autocast_dtype():
+    reference, _ = _native_block(enabled=True, selected_ids=(0, 1))
+    grouped, _ = _native_block(enabled=True, selected_ids=(0, 1))
+    grouped.experts.linear_extension()._grouped_cuda = lambda _: True
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        expected = _multi_expert_pass(reference, .5)
+        actual = _multi_expert_pass(grouped, .5)
+    for left, right in zip(expected[:4], actual[:4]):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    for left, right in zip(expected[4], actual[4]):
+        torch.testing.assert_close(left, right, rtol=.02, atol=.02)
+
+
+def test_native_grouped_projection_rejects_higher_order_backward():
+    block, _ = _native_block(enabled=True, selected_ids=(0, 1))
+    block.experts.linear_extension()._grouped_cuda = lambda _: True
+    values = torch.ones(4, 4, requires_grad=True)
+    with active_backward_compaction(BackwardCompaction("lrmoe", .5)):
+        output = block.experts.linear_extension().run_for_loop(
+            block.experts, values, torch.tensor([2, 2, 0]),
+        )
+        with pytest.raises(RuntimeError, match="first-order"):
+            torch.autograd.grad(output.sum(), values, create_graph=True)
+
+
+def test_grouped_weight_gradient_chunks_rows_and_matrix_tiles(monkeypatch):
+    from mirai.core.training.objectives import backward_compaction as compaction
+
+    monkeypatch.setattr(compaction, "_GROUPED_STAGING_BYTES", 1024)
+    monkeypatch.setattr(compaction, "_GROUPED_MATRIX_TILE", 2)
+    generator = torch.Generator().manual_seed(19)
+    activation = torch.randn(80, 4, generator=generator)
+    grad_output = torch.randn(80, 6, generator=generator)
+    layout = RoutedGroupLayout(torch.tensor([40, 80]), torch.arange(80), 80, 1, 2)
+    expected = grouped_weight_gradient(activation, grad_output, layout, .5)
+    batch_rows = []
+    original_bmm = torch.bmm
+
+    def record_bmm(left, right):
+        batch_rows.append((left.shape[0], right.shape[1]))
+        return original_bmm(left, right)
+
+    monkeypatch.setattr(torch, "bmm", record_bmm)
+    actual = compaction._grouped_native_weight_gradient(
+        tuple(activation.split(40)), tuple(grad_output.split(40)), (0, 1), .5,
+        (2, 6, 4), activation.dtype, activation.device,
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+    assert any(batch == 2 and rows < 20 for batch, rows in batch_rows)
+
+
+def test_grouped_weight_gradient_rejects_unbounded_scoring(monkeypatch):
+    from mirai.core.training.objectives import backward_compaction as compaction
+
+    monkeypatch.setattr(compaction, "_GROUPED_STAGING_BYTES", 64)
+    with pytest.raises(ValueError, match="staging buffer limit"):
+        compaction._grouped_native_weight_gradient(
+            (torch.ones(2, 16),), (torch.ones(2, 16),), (0,), .5,
+            (1, 16, 16), torch.float32, torch.device("cpu"),
+        )
 
 
 def test_native_selected_projection_gradients_match_independent_outer_products():

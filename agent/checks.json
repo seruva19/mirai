@@ -94,6 +94,7 @@
     {"path": "mirai/core/models/contracts/lazy_sparse_backward_attention.py", "checks": ["model_family", "static", "training_lifecycle"]},
     {"path": "mirai/core/models/contracts/lazy_sparse_backward_attention_gpu.py", "checks": ["model_family", "static"]},
     {"path": "mirai/core/training/objectives/contracts/backward_compaction_gpu.py", "checks": ["model_family", "static"]},
+    {"path": "scripts/agent/probe_native_expert_compaction.py", "checks": ["model_family", "static", "training_lifecycle"]},
     {"path": "scripts/agent/probe_lazy_sparse_backward_attention.py", "checks": ["model_family", "static"]},
     {"path": "mirai/core/models/block_sparse_video_attention.py", "checks": ["inference", "static"]},
     {"path": "mirai/core/models/bsa_selector_names.py", "checks": ["inference", "static"]},
@@ -480,7 +481,8 @@
         "scripts/tools/repair_router_kd.py",
         "scripts/tools/reconstruct_posthoc_ema.py",
         "scripts/tools/lr_find.py",
-        "scripts/tools/evaluate_backward_compaction.py"
+        "scripts/tools/evaluate_backward_compaction.py",
+        "scripts/agent/probe_native_expert_compaction.py"
       ],
       "commands": [
         "python -m pytest mirai/core/training/runtime/contracts/compilation.py -q",
@@ -547,6 +549,7 @@
         "mirai/core/training/policies/contracts/theseus_qad_gpu.py",
         "mirai/core/training/optim/contracts/selected_expert_mesh_gpu.py",
         "mirai/core/training/objectives/contracts/backward_compaction_gpu.py",
+        "scripts/agent/probe_native_expert_compaction.py",
         "mirai/core/models/flashinfer_dit_ops.py",
         "mirai/core/models/contracts/flashinfer_dit_ops.py",
         "scripts/agent/probe_lazy_sparse_backward_attention.py",
