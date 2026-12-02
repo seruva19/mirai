@@ -1841,6 +1841,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         fused_int4: bool = False,
         persistent_packed: bool = False,
         packed_graph_cache_size: int = 0,
+        paged_graph_provider: Any | None = None,
     ) -> None:
         super().__init__(
             plan,
@@ -1882,6 +1883,15 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             from .packed_mlp_graph import PackedMlpGraphCache
 
             self._packed_graph_cache = PackedMlpGraphCache(packed_graph_cache_size)
+        self._paged_graph_provider = paged_graph_provider
+        if paged_graph_provider is not None:
+            from .packed_mlp_graph import Magi2PackedPageBinding
+
+            if (not isinstance(paged_graph_provider, Magi2PackedPageBinding) or not persistent_packed
+                    or packed_graph_cache_size or expert_autograd != "standard" or plan.routed_gemm != "disabled"
+                    or cpu_expert_max_tokens or cpu_roofline_profile is not None or int8_expert_checkpoint
+                    or paged_graph_provider.activation_backend != activation_backend):
+                raise Magi2GroupedMoEPolicyError("Paged MAGI graphs require a compatible persistent packed backend.")
         if self.fused_formats and (
             self.expert_autograd != "standard" or plan.routed_gemm != "disabled"
             or cpu_expert_max_tokens or cpu_roofline_profile is not None or plan.forward_backend == "scaled_mm_fp4"
@@ -2149,6 +2159,21 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         dx_backend: str,
     ) -> torch.Tensor:
         adapters = getattr(module, "_mirai_expert_lora", None)
+        if self._paged_graph_provider is not None:
+            if adapters is not None or getattr(module, "_mirai_expert_alias_indices", None) is not None:
+                raise Magi2GroupedMoEPolicyError("Paged MAGI graphs do not support expert adapters or aliases.")
+            if torch.is_grad_enabled() or not x_heads.is_cuda or x_heads.device != self._paged_graph_provider.device:
+                raise Magi2GroupedMoEPolicyError("Paged MAGI graphs require no-grad CUDA execution outside another capture.")
+            with torch.cuda.device(x_heads.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise Magi2GroupedMoEPolicyError("Paged MAGI graphs cannot run inside another CUDA capture.")
+            store = self._store(module)
+            if not isinstance(store, Magi2PackedExpertStore) or store.quant_format not in self.fused_formats:
+                raise Magi2GroupedMoEPolicyError("Paged MAGI graphs require the selected uniform packed format.")
+            if not sorted_rows.numel():
+                return x_heads.new_empty((0, x_heads.shape[-1]))
+            x_sorted = x_heads.reshape(-1, x_heads.shape[-1]).index_select(0, sorted_rows)
+            return self._paged_graph_provider.run(store, x_sorted, offsets)
         if adapters is not None:
             if self.fused_formats:
                 forward_backend = self.fused_backend

@@ -907,27 +907,35 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         )
 
     def fused_packed_projection(self, key, start, stop, x, ends, *, max_group_rows, transposed, group_ids=None, persistent=False):
+        with ExitStack() as leases:
+            packed = self._packed_segment(key, start, stop, device=x.device, group_ids=group_ids, leases=leases)
+            return self.fused_packed_projection_from_fields(
+                key, packed, x, ends, max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
+            )
+
+    def fused_packed_projection_from_fields(self, key, packed, x, ends, *, max_group_rows, transposed, persistent=False):
+        """Project from explicit packed fields with the store's codec and layout."""
         from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import (
             grouped_fp4_projection, grouped_gguf_projection, grouped_int4_projection,
         )
 
         _, rows, columns = self.expert_weight_shape(key)
-        with ExitStack() as leases:
-            packed = self._packed_segment(key, start, stop, device=x.device, group_ids=group_ids, leases=leases)
-            if self.quant_format == "int4":
-                return grouped_int4_projection(
-                    x, *packed, ends, columns=rows if transposed else columns,
-                    max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
-                )
-            if self.quant_format in MAGI2_FUSED_GGUF_FORMATS:
-                return grouped_gguf_projection(
-                    x, packed[0], ends, columns=rows if transposed else columns,
-                    max_group_rows=max_group_rows, transposed=transposed, format=self.quant_format, persistent=persistent,
-                )
-            return grouped_fp4_projection(
-                x, *packed, ends, columns=rows if transposed else columns, max_group_rows=max_group_rows,
-                transposed_storage=self.has_native_fp4_layout != transposed, format=self.quant_format, persistent=persistent,
+        if self.quant_format == "int4":
+            return grouped_int4_projection(
+                x, *packed, ends, columns=rows if transposed else columns,
+                max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
             )
+        if self.quant_format in MAGI2_FUSED_GGUF_FORMATS:
+            return grouped_gguf_projection(
+                x, packed[0], ends, columns=rows if transposed else columns,
+                max_group_rows=max_group_rows, transposed=transposed, format=self.quant_format, persistent=persistent,
+            )
+        if self.quant_format not in {"nvfp4", "mxfp4"}:
+            raise Magi2QuantizedExpertError("The packed format has no fused projection.")
+        return grouped_fp4_projection(
+            x, *packed, ends, columns=rows if transposed else columns, max_group_rows=max_group_rows,
+            transposed_storage=self.has_native_fp4_layout != transposed, format=self.quant_format, persistent=persistent,
+        )
 
     def _packed_segment(self, key, group_start, group_stop, *, device, group_ids=None, leases=None):
         self._require_loaded(key)

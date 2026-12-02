@@ -83,6 +83,10 @@ class Magi2RhymeFlowEvaluator:
             raise ValueError("MAGI-2 RhymeFlow requires temporal patch size one.")
         for layer in model.block.layers:
             attn = layer.attention
+            experts = getattr(layer.mlp, "moe_mlp", None)
+            backend = getattr(experts, "_mirai_moe_kernel_backend", None)
+            if getattr(backend, "_paged_graph_provider", None) is not None:
+                raise ValueError("MAGI-2 RhymeFlow requires resident experts without paged graphs.")
             if (type(layer) is not TransformerLayer or type(attn) is not Attention
                     or attn._mirai_attention_backend is not None
                     or getattr(attn, "_mirai_basa_execute", None) is not None

@@ -43,7 +43,10 @@ class PagedGraphExecutor(Protocol):
 
     def publish(self, handles: tuple[PageHandle, ...], *, stream: Any) -> None: ...
 
-    def capture(self, handles: tuple[PageHandle, ...], workspace: PageHandle, *, stream: Any) -> Any: ...
+    def capture(
+        self, handles: tuple[PageHandle, ...], workspace: PageHandle, *, stream: Any,
+        compute: Callable[[tuple[Any, ...]], Any] | None = None,
+    ) -> Any: ...
 
     def replay(self, graph: Any, handles: tuple[PageHandle, ...], *, stream: Any) -> Any: ...
 
@@ -60,6 +63,7 @@ class _CapturedPages:
     workspace_lease: PageWriteLease
     output: Any
     sizes: tuple[int, ...]
+    computation: Any = None
     valid: bool = True
     failed: bool = False
 
@@ -77,6 +81,13 @@ class PagedGraphOutput:
         if type(index) is not int or not 0 <= index < len(self._capture.sizes):
             raise IndexError("Paged graph output index is out of range.")
         return self._capture.output[index].reshape(-1)[:self._capture.sizes[index]]
+
+    def result(self) -> Any:
+        if self._released or not self._capture.valid:
+            raise RuntimeError("The paged graph output is no longer leased.")
+        if self._capture.computation is None:
+            raise RuntimeError("The paged graph has no captured computation.")
+        return self._capture.computation
 
     def release(self) -> None:
         if self._released:
@@ -270,7 +281,10 @@ class DevicePagedGraphExecutor:
                     self._host_table_events[slot] = event
             raise
 
-    def capture(self, handles: tuple[PageHandle, ...], workspace: PageHandle, *, stream: Any) -> Any:
+    def capture(
+        self, handles: tuple[PageHandle, ...], workspace: PageHandle, *, stream: Any,
+        compute: Callable[[tuple[Any, ...]], Any] | None = None,
+    ) -> Any:
         import torch
 
         self._check(stream)
@@ -298,19 +312,30 @@ class DevicePagedGraphExecutor:
             self._acquire(handles, stream, leases)
             source = self.pool._storage[:limit]
             output = self.pool._storage[limit:limit + self._rows]
+            views = output.view(self.spec.max_handles, self.spec.max_pages_per_handle, self.pool.page_bytes)
+            payload = tuple(views[index].reshape(-1)[:handle.size_bytes] for index, handle in enumerate(handles))
             with torch.cuda.stream(stream):
-                # Warm-up is explicit; capture and replay below are mandatory.
                 torch.index_select(source, 0, self._device_table, out=output)
+                if compute is not None:
+                    warm_result = compute(payload)
+                    if not isinstance(warm_result, torch.Tensor) or warm_result.device != self.pool.device:
+                        raise ValueError("Paged graph computation must return a tensor on the pool device.")
                 graph = torch.cuda.CUDAGraph()
                 graph.capture_begin()
                 try:
                     torch.index_select(source, 0, self._device_table, out=output)
+                    computation = compute(payload) if compute is not None else None
                 finally:
                     graph.capture_end()
+                if compute is not None and (
+                    not isinstance(computation, torch.Tensor)
+                    or computation.device != warm_result.device
+                    or computation.dtype != warm_result.dtype
+                    or computation.shape != warm_result.shape
+                ):
+                    raise ValueError("Captured paged graph computation must match its warm-up tensor.")
             result = _CapturedPages(self, graph, workspace, workspace_lease,
-                                    output.view(self.spec.max_handles, self.spec.max_pages_per_handle,
-                                                self.pool.page_bytes),
-                                    tuple(handle.size_bytes for handle in handles))
+                                    views, tuple(handle.size_bytes for handle in handles), computation)
             self._finish(stream, leases)
         except BaseException:
             leases.append(workspace_lease)

@@ -345,3 +345,43 @@ def test_paged_runtime_config_is_default_off_and_unavailable_fails_closed():
         TrainingConfig.from_dict({"memory": {"unified_paged_vram_pool": True}})
     with pytest.raises(ConfigError, match="must be a boolean"):
         MemoryConfig(unified_paged_vram_pool=1)
+
+
+def test_magi_paged_binding_requires_explicit_budget_and_supported_backend():
+    from mirai.core.models.magi2_preview.grouped_moe import (
+        Magi2GroupedMoEPlan, Magi2GroupedMoEPolicyError, Magi2QuantizedGroupedMoEBackend,
+    )
+    from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
+
+    with pytest.raises(ValueError, match="enabled shared residency planner"):
+        Magi2PackedPageBinding(planner=DeviceResidencyPlanner(), owner="probe", max_arena_bytes=4096,
+                               page_bytes=256, device="cuda:0")
+    planner = DeviceResidencyPlanner(4096)
+    with pytest.raises(ValueError, match="arena byte limit"):
+        Magi2PackedPageBinding(planner=planner, owner="probe", max_arena_bytes=0,
+                               page_bytes=256, device="cuda:0")
+    with pytest.raises(ValueError, match="explicit CUDA device index"):
+        Magi2PackedPageBinding(planner=planner, owner="probe", max_arena_bytes=4096,
+                               page_bytes=256, device="cuda")
+    binding = Magi2PackedPageBinding(planner=planner, owner="probe", max_arena_bytes=4096,
+                                     page_bytes=256, device="cuda:0")
+    backend = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan())
+    assert backend._paged_graph_provider is None
+    with pytest.raises(Magi2GroupedMoEPolicyError, match="compatible persistent"):
+        Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan(), paged_graph_provider=binding)
+    assert planner.snapshot()["reserved_bytes"] == 0
+    binding.close()
+
+
+def test_magi_paged_binding_rejects_untracked_inference_fields():
+    from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
+    from mirai.core.models.magi2_preview.quantized_experts import (
+        MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+    )
+
+    store = Magi2PackedExpertStore(num_groups=2, quant_format="int4")
+    with torch.inference_mode():
+        for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+            store.quantize_dense(key, torch.randn(2, 32, 32, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="outside torch.inference_mode"):
+        Magi2PackedPageBinding._describe(store)

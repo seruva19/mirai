@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 from threading import Lock
+from typing import Any
 
 import torch
 
@@ -95,3 +96,255 @@ class PackedMlpGraphCache:
         with torch.cuda.graph(graph, stream=warm):
             output = execute(static_rows, static_ends)
         return _CapturedMlp(static_rows, static_ends, output, graph, weights, torch.cuda.Event())
+
+
+@dataclass(frozen=True)
+class _PackedField:
+    projection: str
+    name: str
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class _PackedLayout:
+    format: str
+    native_fp4_layout: bool
+    scale_rule: str
+    groups: int
+    weight_shapes: tuple[tuple[int, ...], ...]
+    weight_dtypes: tuple[torch.dtype, ...]
+    fields: tuple[_PackedField, ...]
+
+
+class Magi2PackedPageBinding:
+    """One explicitly budgeted page arena shared by sequential MAGI expert layers.
+
+    Packed fields stay on the host. The arena accounts for the page table,
+    padded gather workspace and one full layer of packed weights. CUDA Graph
+    allocations, activations and temporary pinned host copies are separate.
+    Calls and teardown are serialized by this object. Each call waits on the
+    previous completion event before reclaiming pages or host staging and
+    copies group boundaries to the host for validation.
+    """
+
+    def __init__(self, *, planner: Any, owner: str, max_arena_bytes: int,
+                 page_bytes: int, device: torch.device | str, activation_backend: str = "torch",
+                 spare_pages: int = 0) -> None:
+        from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
+
+        if not isinstance(planner, DeviceResidencyPlanner) or not planner.enabled:
+            raise ValueError("Paged MAGI experts require an enabled shared residency planner.")
+        if type(max_arena_bytes) is not int or max_arena_bytes <= 0:
+            raise ValueError("Paged MAGI experts require a positive arena byte limit.")
+        if type(page_bytes) is not int or page_bytes <= 0 or page_bytes % 8:
+            raise ValueError("Paged MAGI expert page size must be positive and divisible by eight.")
+        if type(spare_pages) is not int or spare_pages < 0:
+            raise ValueError("Paged MAGI spare pages must be a non-negative integer.")
+        target = torch.device(device)
+        if target.type != "cuda" or target.index is None:
+            raise ValueError("Paged MAGI experts require an explicit CUDA device index.")
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("Paged MAGI expert reservation needs a non-empty owner.")
+        if activation_backend not in {"torch", "triton"}:
+            raise ValueError("Paged MAGI experts require the torch or triton activation backend.")
+        self.planner, self.owner = planner, owner.strip()
+        self.max_arena_bytes, self.page_bytes, self.device = max_arena_bytes, page_bytes, target
+        self.spare_pages = spare_pages
+        self.activation_backend = activation_backend
+        self._lock = Lock()
+        self._pool = self._executor = self._workspace = self._layout = None
+        self._stream = self._capture = self._capture_key = None
+        self._static_rows = self._static_ends = None
+        self._source_identity: dict[tuple[int, int, int], torch.Tensor] = {}
+        self._failed = self._closed = False
+
+    @staticmethod
+    def _describe(store: Any) -> tuple[_PackedLayout, tuple[torch.Tensor, ...]]:
+        from .quantized_experts import (
+            MAGI2_FUSED_GGUF_FORMATS, MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+        )
+
+        if type(store) is not Magi2PackedExpertStore or store.quant_format not in (
+            "int4", "nvfp4", "mxfp4", *MAGI2_FUSED_GGUF_FORMATS,
+        ):
+            raise ValueError("Paged MAGI graphs require a supported uniform packed expert store.")
+        if (not store.is_fully_loaded() or store.expert_weight_access != "full_dequant"
+                or getattr(store, "_packed_range_reader", None) is not None or store.has_fused_gate_up
+                or getattr(store, "rotation_group_size", 0)):
+            raise ValueError("Paged MAGI graphs require complete host-resident, untransformed expert fields.")
+        fields, tensors = [], []
+        for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+            for name in store._buffer_names(key):
+                tensor = getattr(store, name)
+                if (not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
+                        or not tensor.is_contiguous() or tensor.requires_grad or tensor.numel() == 0):
+                    raise ValueError("Paged MAGI expert fields must be nonempty contiguous frozen CPU tensors.")
+                if tensor.is_inference():
+                    raise ValueError("Load paged MAGI expert fields outside torch.inference_mode() to track mutations.")
+                fields.append(_PackedField(key, name, tuple(tensor.shape), tensor.dtype,
+                                           tensor.numel() * tensor.element_size()))
+                tensors.append(tensor)
+        layout = _PackedLayout(
+            store.quant_format, store.has_native_fp4_layout, store.nvfp4_scale_rule, store.num_groups,
+            tuple(store.expert_weight_shape(key) for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES),
+            tuple(store.expert_weight_dtype(key) for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES), tuple(fields),
+        )
+        return layout, tuple(tensors)
+
+    def _initialize(self, layout: _PackedLayout) -> None:
+        from mirai.core.moe.runtime.graph_compatible_offload import GraphPageSpec, require_paged_graph_executor
+        from mirai.core.training.residency.unified_paged_pool import UnifiedPagedPool
+
+        pages = tuple((field.size_bytes + self.page_bytes - 1) // self.page_bytes for field in layout.fields)
+        rows = len(pages) * max(pages)
+        table_pages = (rows * 8 + self.page_bytes - 1) // self.page_bytes
+        required = (sum(pages) + rows + table_pages + self.spare_pages) * self.page_bytes
+        if required > self.max_arena_bytes:
+            raise MemoryError(f"Paged MAGI arena requires {required} bytes, limit is {self.max_arena_bytes}.")
+        pool = UnifiedPagedPool(planner=self.planner, owner=self.owner, capacity_bytes=required,
+                                page_bytes=self.page_bytes, device=self.device)
+        try:
+            executor = require_paged_graph_executor(pool, GraphPageSpec(len(pages), max(pages), self.page_bytes))
+            workspace, _ = pool.request_contiguous_workspace("magi-packed-gather", rows * self.page_bytes, suffix=True)
+            stream = torch.cuda.Stream(device=self.device)
+        except BaseException:
+            if "executor" in locals():
+                executor.close()
+            pool.close()
+            raise
+        self._pool, self._executor, self._workspace = pool, executor, workspace
+        self._stream, self._layout = stream, layout
+
+    def _stage(self, tensors: tuple[torch.Tensor, ...]) -> tuple[Any, ...]:
+        from mirai.core.training.residency.unified_paged_pool import PageKind
+
+        for key in tuple(self._source_identity):
+            if self._pool.current_handle(key) is None:
+                del self._source_identity[key]
+        keys = tuple((id(tensor), tensor.data_ptr(), tensor._version) for tensor in tensors)
+        if len(set(keys)) != len(keys):
+            raise ValueError("Paged MAGI expert fields must have distinct tensor identities.")
+        handles = []
+        for field, tensor, key in zip(self._layout.fields, tensors, keys, strict=True):
+            if tensor._version != key[2]:
+                raise RuntimeError("Paged MAGI expert fields changed during staging.")
+            handle = self._pool.current_handle(key)
+            if handle is None:
+                version = tensor._version
+                source = torch.empty_like(tensor, device="cpu", pin_memory=True)
+                source.copy_(tensor)
+                if tensor._version != version:
+                    raise RuntimeError("Paged MAGI expert fields changed during staging.")
+                handle, created = self._pool.request(key, field.size_bytes, kind=PageKind.WEIGHT, forecast=keys)
+                if not created:
+                    raise RuntimeError("Paged MAGI field ownership changed during staging.")
+                try:
+                    self._executor.queue(handle, (source,), stream=self._stream)
+                except BaseException:
+                    try:
+                        self._pool.invalidate(handle)
+                    except RuntimeError:
+                        pass
+                    raise
+                self._source_identity[key] = tensor
+            handles.append(handle)
+        if any(tensor._version != key[2] for tensor, key in zip(tensors, keys, strict=True)):
+            raise RuntimeError("Paged MAGI expert fields changed during staging.")
+        return tuple(handles)
+
+    def _compute(self, store: Any, payload: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        from .grouped_moe import _ConfiguredSwiGlu7
+
+        fields: dict[str, list[torch.Tensor]] = {key: [] for key in ("W_gate", "W_up", "W_down")}
+        for descriptor, value in zip(self._layout.fields, payload, strict=True):
+            fields[descriptor.projection].append(value.view(descriptor.dtype).reshape(descriptor.shape))
+
+        def project(key: str, values: torch.Tensor) -> torch.Tensor:
+            return store.fused_packed_projection_from_fields(
+                key, fields[key], values, self._static_ends, max_group_rows=self._static_rows.shape[0],
+                transposed=False, persistent=True,
+            )
+
+        gate, up = project("W_gate", self._static_rows), project("W_up", self._static_rows)
+        hidden = _ConfiguredSwiGlu7.apply(gate, up, store.expert_weight_dtype("W_down"), self.activation_backend)
+        return project("W_down", hidden)
+
+    def run(self, store: Any, rows: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
+        if (torch.is_grad_enabled() or not rows.is_cuda or rows.device != self.device
+                or rows.dtype not in (torch.float16, torch.bfloat16) or rows.ndim != 2
+                or rows.shape[0] == 0 or ends.device != self.device or ends.ndim != 1
+                or ends.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("Paged MAGI graphs require nonempty no-grad CUDA rows outside another capture.")
+        with torch.cuda.device(self.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise ValueError("Paged MAGI graphs cannot run inside another CUDA capture.")
+        layout, tensors = self._describe(store)
+        if ends.numel() != layout.groups or rows.shape[1] != layout.weight_shapes[0][1]:
+            raise ValueError("Paged MAGI graph input does not match the packed expert layout.")
+        boundaries = ends.tolist()
+        if (boundaries[-1] != rows.shape[0] or boundaries[0] < 0
+                or any(left > right for left, right in zip(boundaries, boundaries[1:]))):
+            raise ValueError("Paged MAGI group ends must be cumulative and cover all rows.")
+        bucket = 1 << (rows.shape[0] - 1).bit_length()
+        key = (rows.dtype, rows.shape[1], bucket, ends.dtype, ends.numel())
+        with self._lock:
+            if self._closed or self._failed:
+                raise RuntimeError("Paged MAGI binding is closed or its completion could not be verified.")
+            if self._layout is None:
+                self._initialize(layout)
+            elif self._layout != layout:
+                raise ValueError("Paged MAGI layers must share the captured codec and field layout.")
+            current = torch.cuda.current_stream(self.device)
+            try:
+                if self._executor._last_use is not None:
+                    self._executor._last_use.synchronize()
+                self._pool.reap()
+                self._stream.wait_stream(current)
+                handles = self._stage(tensors)
+                self._executor.publish(handles, stream=self._stream)
+                with torch.cuda.stream(self._stream):
+                    if self._capture is not None and self._capture_key != key:
+                        self._executor.invalidate(self._capture, stream=self._stream)
+                        self._executor._last_use.synchronize()
+                        self._pool.reap()
+                        self._capture = None
+                    if self._capture is None:
+                        self._static_rows = rows.new_empty((bucket, rows.shape[1]))
+                        self._static_ends = ends.new_empty(ends.shape)
+                    self._static_rows.zero_()
+                    self._static_rows[:rows.shape[0]].copy_(rows)
+                    self._static_ends.copy_(ends)
+                    self._static_ends[-1:].fill_(bucket)
+                    if self._capture is None:
+                        self._capture = self._executor.capture(
+                            handles, self._workspace, stream=self._stream,
+                            compute=lambda payload: self._compute(store, payload),
+                        )
+                        self._capture_key = key
+                    result_lease = self._executor.replay(self._capture, handles, stream=self._stream)
+                    try:
+                        result = result_lease.result()[:rows.shape[0]].clone()
+                    finally:
+                        result_lease.release()
+                current.wait_stream(self._stream)
+                result.record_stream(current)
+                return result
+            except BaseException:
+                self._failed = True
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if self._executor is not None:
+                self._stream.synchronize()
+                self._pool.reap()
+                if self._capture is not None:
+                    self._executor.invalidate(self._capture, stream=self._stream)
+                self._executor.close()
+                self._pool.close()
+            self._source_identity.clear()
+            self._closed = True

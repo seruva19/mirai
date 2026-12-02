@@ -186,3 +186,84 @@ def test_gpu_workspace_pressure_respects_inflight_reader_leases():
     finished.synchronize()
     pool.reap()
     pool.close()
+
+
+@pytest.mark.parametrize("format,native_layout", [
+    ("int4", False), ("nvfp4", False), ("nvfp4", True), ("mxfp4", False),
+    ("gguf_iq2", False), ("gguf_iq3", False), ("gguf_iq4", False),
+])
+def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native_layout):
+    import copy
+
+    pytest.importorskip("triton")
+    from mirai.core.models.magi2_preview.grouped_moe import (
+        Magi2GroupedMoEPlan, Magi2QuantizedGroupedMoEBackend,
+    )
+    from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
+    from mirai.core.models.magi2_preview.quantized_experts import (
+        MAGI2_NF4_STORE_ATTR, MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+    )
+
+    torch.manual_seed(211)
+    device = torch.device("cuda", torch.cuda.current_device())
+    stores = []
+    for _ in range(2):
+        store = Magi2PackedExpertStore(num_groups=4, quant_format=format, native_nvfp4_layout=native_layout)
+        for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+            shape = (4, 32, 64) if key != "W_down" else (4, 64, 32)
+            store.quantize_dense(key, torch.randn(shape, dtype=torch.bfloat16))
+        stores.append(store)
+    planner = DeviceResidencyPlanner(16 * 1024**2)
+    binding = Magi2PackedPageBinding(planner=planner, owner="magi-paged-contract",
+                                     max_arena_bytes=16 * 1024**2, page_bytes=256,
+                                     spare_pages=1, device=device)
+    options = dict(fused_int4=format == "int4", fused_fp4=format in {"nvfp4", "mxfp4"},
+                   fused_gguf=format.startswith("gguf_"), persistent_packed=True)
+    plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+    paged = Magi2QuantizedGroupedMoEBackend(plan, paged_graph_provider=binding, **options)
+    eager = Magi2QuantizedGroupedMoEBackend(plan, **options)
+    rows = torch.randn(13, 1, 32, device=device, dtype=torch.bfloat16)
+    indices = torch.arange(13, device=device)
+    ends = torch.tensor([2, 5, 9, 13], device=device, dtype=torch.int32)
+
+    def evaluate(store):
+        resident = copy.deepcopy(store).to(device)
+        module, reference = torch.nn.Module(), torch.nn.Module()
+        setattr(module, MAGI2_NF4_STORE_ATTR, store)
+        setattr(reference, MAGI2_NF4_STORE_ATTR, resident)
+        with torch.no_grad():
+            expected = eager.branch_features(reference, rows, indices, ends, "bmm", "bmm")
+            actual = paged.branch_features(module, rows, indices, ends, "bmm", "bmm")
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert all(t.device.type == "cpu" for t in store.buffers())
+        return actual
+
+    first = evaluate(stores[0])
+    graph = binding._capture
+    pool, stream = binding._pool, binding._stream
+    stream.synchronize()
+    pool.reap()
+    first_tensor = getattr(stores[0], stores[0]._buffer_names("W_gate")[0])
+    first_key = (id(first_tensor), first_tensor.data_ptr(), first_tensor._version)
+    first_handle = pool.current_handle(first_key)
+    first_pages = first_handle.pages
+    pool.invalidate(first_handle)
+    filler, _ = pool.request("remap-filler", pool.page_bytes, kind=PageKind.WEIGHT)
+    binding._executor.queue(filler, (torch.zeros(pool.page_bytes, dtype=torch.uint8, pin_memory=True),), stream=stream)
+    stream.synchronize()
+    pool.reap()
+    filler_lease = pool.acquire(filler)
+    second = evaluate(stores[1])
+    second_tensor = getattr(stores[1], stores[1]._buffer_names("W_gate")[0])
+    second_key = (id(second_tensor), second_tensor.data_ptr(), second_tensor._version)
+    assert pool.current_handle(second_key).pages != first_pages
+    assert binding._capture is graph
+    assert not torch.equal(first, second)
+    assert planner.snapshot()["reserved_bytes"] == pool.capacity_bytes <= binding.max_arena_bytes
+    finished = torch.cuda.Event()
+    finished.record(stream)
+    filler_lease.release(finished)
+    finished.synchronize()
+    pool.reap()
+    binding.close()
+    assert planner.snapshot()["reserved_bytes"] == 0

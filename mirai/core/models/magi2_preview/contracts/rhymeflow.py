@@ -177,6 +177,17 @@ def test_fail_closed_on_unsupported_state_and_cache_budget(monkeypatch):
         Magi2RhymeFlowEvaluator(pipeline, **kwargs)
 
 
+def test_paged_expert_graph_is_rejected(monkeypatch):
+    pipeline = make_pipeline(monkeypatch)
+    _, _, cond, uncond = media()
+    experts = next(layer.mlp.moe_mlp for layer in pipeline.transformer.block.layers
+                   if getattr(layer.mlp, "moe_mlp", None) is not None)
+    experts._mirai_moe_kernel_backend = SimpleNamespace(_paged_graph_provider=object())
+    with pytest.raises(ValueError, match="paged graphs"):
+        Magi2RhymeFlowEvaluator(pipeline, context=cond, unconditional_context=uncond,
+                                cfg=cfg(), sigmas=(.9,), timesteps=(900,))
+
+
 def test_public_preview_dispatch_and_density_one_native_path(monkeypatch):
     pipeline = make_pipeline(monkeypatch)
     video, _audio, cond, uncond = media()
