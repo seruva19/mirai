@@ -5889,7 +5889,8 @@
         "inference.rhymeflow_keyframe_density": 1.0
       },
       "contract_paths": [
-        "mirai/core/inference/contracts/rhymeflow_scheduler.py"
+        "mirai/core/inference/contracts/rhymeflow_scheduler.py",
+        "mirai/core/models/lingbot_video/contracts/rhymeflow.py"
       ],
       "default_off": true,
       "stateful": false,

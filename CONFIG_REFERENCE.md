@@ -1658,23 +1658,42 @@ Optional audio source path used by `audio_to_video`, or as an additional source 
 - **Type:** float in `(0, 1]`
 - **Default:** `1.0`
 
-Experimental RhymeFlow-style asynchronous Euler reference for providers that
-implement full-context selected-frame evaluation. `1.0` uses the ordinary
-native solver unchanged, including its random-number consumption and state.
-For a value below `1`, uniform keyframes include the first and last latent
-frames; all frames update during two warm-up steps and at rhythmic points.
-Non-keyframes advance with Euler velocity over a progressively chosen stride
-and are linearly projected in solver sigma between endpoints. Evaluations of
-selected queries must still attend to the complete projected video context.
-The reference accepts `[B,C,T,H,W]` video latents, leaves frame order and
-duration unchanged, and requires text-to-video, the built-in Euler solver,
-sequential unscheduled CFG, eager execution, and caches off. It rejects audio,
-joint A/V, conditioned media, and stateful or stochastic solvers. No bundled
-model provider currently exposes the required evaluator, so partial density
-fails explicitly. Compare paired videos and wall time under identical prompts,
-seeds, geometry, model and adapter after a provider implements the contract.
-([RhymeFlow](https://arxiv.org/abs/2606.06309),
-[`rhymeflow_scheduler.py`](mirai/core/inference/rhymeflow_scheduler.py)).
+Experimental RhymeFlow-style asynchronous Euler scheduling. `1.0` uses the
+ordinary native solver unchanged, including random-number consumption and
+state. At a value below `1`, uniform keyframes include the first and last
+latent frames; all frames update during two warm-up steps and at rhythmic
+points. Non-keyframes advance using their latest Euler velocity and are
+projected in solver sigma; the projected endpoint is calculated from that
+already observed velocity, without a future denoiser evaluation.
+
+The native LingBot video-only evaluator retains all text queries on partial
+visits. Its first attention layer uses current projected-frame K/V; deeper
+layers retain non-key K/V from the last dense visit, while refreshing selected
+frame and text K/V. Full-sequence RoPE positions and independent conditional
+and unconditional histories are preserved. This causal stale-hidden-state
+approximation and uniform keyframe selection differ mathematically from the
+paper's full-context computation and content-aware selection. It accepts B=1
+`[B,C,T,H,W]` video latents with temporal patch size 1 and native-compatible
+spatial geometry. It requires text-to-video, the built-in Euler solver,
+sequential unscheduled CFG, eager resident execution, token-choice routing,
+dense `auto` attention, and other inference caches off. Unsupported providers,
+audio and joint A/V, conditioned media, timestep-dependent adapter policies,
+and stateful or stochastic solvers fail explicitly.
+
+The per-clip K/V state contains at most one pair per deeper layer and CFG
+branch. Before the first visit, a conservative estimate includes both branches,
+four bytes or more per element, and two full-layer K/V work pairs; it fails
+if that estimate exceeds the fixed 24 GiB K/V budget. For a 48-layer,
+2048-wide model, the 33-frame 480×832 geometry fits this estimate with up to
+512 text tokens per branch. The bound does not include model weights, activations
+or all attention workspace and does not guarantee available VRAM. Cache pairs
+are replaced one layer at a time and released after sampling. Quality, latency
+and memory benefits are unmeasured. Evaluate
+paired full/partial videos, wall time, peak VRAM and host RAM using identical
+prompts, seeds, geometry, model and adapter. No A/V synchronization claim is
+made. ([RhymeFlow](https://arxiv.org/abs/2606.06309),
+[`rhymeflow_scheduler.py`](mirai/core/inference/rhymeflow_scheduler.py),
+[`rhymeflow.py`](mirai/core/models/lingbot_video/rhymeflow.py)).
 
 ### `cfg_mode`
 

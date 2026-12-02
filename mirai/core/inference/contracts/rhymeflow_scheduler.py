@@ -121,6 +121,7 @@ def test_stock_provider_rejects_partial_mode_before_denoising():
 def test_supported_provider_is_called_with_full_context_and_cfg_inputs():
     class Provider(_Pipeline):
         supports_rhymeflow_subset = True
+        rhymeflow_media_type = "video"
         def build_rhymeflow_evaluator(self, *, context, unconditional_context, guidance_scale):
             assert context.shape == unconditional_context.shape
             assert guidance_scale == 1.
@@ -133,3 +134,26 @@ def test_supported_provider_is_called_with_full_context_and_cfg_inputs():
     assert result.shape == (1, 5, 1, 1)
     assert all(shape == (1, 1, 5, 1, 1) for shape, _ in pipeline.calls)
     assert any(frames == (0, 4) for _, frames in pipeline.calls)
+
+
+def test_audio_or_undeclared_provider_fails_before_sampling():
+    class JointProvider(_Pipeline):
+        supports_rhymeflow_subset = True
+        rhymeflow_media_type = "audio_video"
+    pipeline = JointProvider()
+    with pytest.raises(ValueError, match="video-only provider"):
+        _run(pipeline, rhymeflow_keyframe_density=.4)
+    assert not pipeline.calls
+
+
+def test_non_euler_solver_is_rejected_before_sampling():
+    pipeline = _Pipeline()
+    pipeline.supports_rhymeflow_subset = True
+    pipeline.rhymeflow_media_type = "video"
+    with pytest.raises(ValueError, match="Euler"):
+        run_native_denoise_loop(pipeline=pipeline, prompt="p", negative_prompt="",
+            cfg_scale=1., seed=123, step=0, denoise_steps=5, scheduler="unipc",
+            frame_count=17, height=16, width=16, solver_name="unipc",
+            encoded_context=(torch.zeros(1, 1, 1), torch.zeros(1, 1, 1)),
+            rhymeflow_keyframe_density=.4)
+    assert not pipeline.calls

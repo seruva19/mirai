@@ -82,9 +82,9 @@ configuration and compatibility rules are documented in
 
 - **SAGE CFG alignment** — Experimental, default-off training-time MoE write
   alignment for supported providers. [(paper)](https://arxiv.org/abs/2609.34525)
-- **RhymeFlow Euler reference** — Experimental selected-frame scheduling
-  contract; partial density requires a provider full-context evaluator, which
-  bundled models do not currently implement. [(paper)](https://arxiv.org/abs/2606.06309)
+- **RhymeFlow Euler reference** — Experimental video-only selected-frame
+  scheduling with a causal LingBot full-context approximation.
+  [(paper)](https://arxiv.org/abs/2606.06309)
 - **Dataset bucketing** — Resolution and frame buckets.
 - **Sequential text-encoder staging** — Inference can encode prompts before
   placing the denoiser, with optional INT8 or NF4 encoder weights, so the two

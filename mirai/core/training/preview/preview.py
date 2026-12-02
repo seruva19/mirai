@@ -295,6 +295,8 @@ def run_native_denoise_loop(
             raise ValueError("Partial RhymeFlow requires independent Euler text-to-video sampling with unscheduled sequential CFG and caches off.")
         if not getattr(pipeline, "supports_rhymeflow_subset", False):
             raise ValueError("The model provider does not implement full-context selected-frame evaluation for RhymeFlow.")
+        if getattr(pipeline, "rhymeflow_media_type", None) != "video":
+            raise ValueError("Partial RhymeFlow requires a video-only provider; audio requires an audio-compatible evaluator.")
 
     if allot_measurement is not None and allot_plan is None and allot_probe is None:
         raise ValueError("ALLOT timing requires a bound plan or calibration probe.")
@@ -431,6 +433,8 @@ def run_native_denoise_loop(
     native_sampler = getattr(pipeline, "sample_native_preview", None)
     from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
     bitplane_streaming = get_active_moe_optimization_policy().packed_bitplane_streaming
+    if bitplane_streaming and rhymeflow_enabled:
+        raise ValueError("Partial RhymeFlow does not support paged bitplane streaming.")
     if bitplane_streaming and callable(native_sampler) and request.task == TEXT_TO_VIDEO:
         raise ValueError("Paged bitplane requires a denoising step scope from the native sampler.")
     if block_sparse_run is not None and callable(native_sampler):
@@ -550,21 +554,26 @@ def run_native_denoise_loop(
         from mirai.core.inference.solvers.flow import EulerFlowSolver
         if type(solver) is not EulerFlowSolver:
             raise ValueError("Partial RhymeFlow requires the built-in Euler solver.")
+        sigmas = tuple(float(value) for value in solver.timesteps.detach().cpu().tolist()) + (0.0,)
+        keys = uniform_keyframes(int(latents[0].shape[1]), float(rhymeflow_keyframe_density))
         evaluator = pipeline.build_rhymeflow_evaluator(
             context=context, unconditional_context=context_null, guidance_scale=scale,
         )
         if not callable(evaluator):
             raise ValueError("The model provider did not supply a RhymeFlow evaluator.")
-        sigmas = tuple(float(value) for value in solver.timesteps.detach().cpu().tolist()) + (0.0,)
-        keys = uniform_keyframes(int(latents[0].shape[1]), float(rhymeflow_keyframe_density))
         autocast = (torch.amp.autocast("cuda", dtype=model_dtype)
                     if device.type == "cuda" and model_dtype in {torch.float16, torch.bfloat16}
                     else contextlib.nullcontext())
-        with autocast:
-            result = run_rhymeflow_euler(
-                sample=latents[0].unsqueeze(0), sigmas=sigmas, evaluator=evaluator,
-                schedule=RhymeFlowSchedule(keyframes=keys, warmup_steps=min(2, len(sigmas) - 1)),
-            )
+        try:
+            with autocast:
+                result = run_rhymeflow_euler(
+                    sample=latents[0].unsqueeze(0), sigmas=sigmas, evaluator=evaluator,
+                    schedule=RhymeFlowSchedule(keyframes=keys, warmup_steps=min(2, len(sigmas) - 1)),
+                )
+        finally:
+            close = getattr(evaluator, "close", None)
+            if callable(close):
+                close()
         return result.squeeze(0), []
 
     # Accumulate scalar statistics on device and transfer them together after

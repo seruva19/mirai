@@ -1384,6 +1384,16 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
     """Native LingBot-Video denoiser training pipeline for cached latents/text."""
 
     supports_sparse_cache_coupling = True
+    supports_rhymeflow_subset = True
+    rhymeflow_media_type = "video"
+
+    def build_rhymeflow_evaluator(self, *, context, unconditional_context, guidance_scale):
+        from mirai.core.models.lingbot_video.rhymeflow import LingBotRhymeFlowEvaluator
+
+        return LingBotRhymeFlowEvaluator(
+            self, context=context, unconditional_context=unconditional_context,
+            guidance_scale=guidance_scale,
+        )
 
     def configure_lazy_sparse_backward(self, policy) -> None:
         from mirai.core.models.lazy_sparse_backward_attention import LazySparseBackwardPolicy
