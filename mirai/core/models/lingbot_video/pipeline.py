@@ -4772,6 +4772,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         use_features = bool(inference.temporal_expert_feature_cache)
         use_prefetch = self._moe_optimization_policy.expert_device_cache_policy in {"oled_temporal", "mira_hot_stage"}
         use_learned = bool(getattr(inference, "learned_expert_prefetch", False))
+        spec_path = str(getattr(inference, "spec_prefetch_artifact_path", "") or "").strip()
         predictor_path = str(getattr(inference, "learned_expert_prefetch_predictor_path", "") or "").strip()
         if (predictor_path or pair_observer is not None) and not use_learned:
             raise ValueError("Cross-step prediction requires learned expert prefetch.")
@@ -4802,6 +4803,12 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             or not self._joint_cache_checkpoint_loaded
         ):
             raise ValueError("Learned prefetch requires matching loaded joint scorer state and temporal weights without feature reuse or pruning.")
+        if spec_path and (
+            not use_prefetch or self._moe_optimization_policy.expert_device_cache_policy != "oled_temporal"
+            or use_features or use_pruning or use_learned or recovery_path
+            or self._cache_aware_routing_mode != "off"
+        ):
+            raise ValueError("Speculative prefetch requires OLED weights and unmodified native routing.")
         if not (use_features or use_prefetch or use_pruning):
             raise ValueError("Temporal expert execution requires an enabled temporal policy.")
         if use_features and use_pruning:
@@ -4864,6 +4871,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 raise ValueError("Temporal expert execution requires compatible packed INT8 or SVD SwiGLU experts.")
             if use_pruning and owner._packed_source is not None:
                 raise ValueError("Video warmup pruning requires materialized packed model tensors.")
+            if spec_path and owner._packed_source is not None:
+                raise ValueError("Speculative prefetch requires materialized packed expert tensors.")
             names = tuple(owner.expert_mlp_spec.tensor_names)
             if projection_names is not None and names != projection_names:
                 raise ValueError("Temporal expert layers must share projection identities.")
@@ -4904,6 +4913,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             tier_profile_path=policy.expert_device_cache_cost_profile_path,
         )
         learned_run = None
+        spec_run = None
         try:
             if recovery_path:
                 from mirai.core.models.lingbot_video.expert_miss_surrogate import (
@@ -4933,9 +4943,19 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 learned_run = LearnedExpertPrefetchRun(self.transformer, run, predictor=predictor,
                                                        pair_observer=pair_observer)
                 learned_run.attach()
-            yield learned_run if learned_run is not None else run
+            if spec_path:
+                from mirai.core.models.lingbot_video.spec_prefetch import SpecPrefetchRun, spec_prefetch_lineage
+                from mirai.core.moe.runtime.spec_prefetch import SpecPrefetchArtifact
+
+                lineage = spec_prefetch_lineage(self, tuple(layers), target, scope)
+                artifact = SpecPrefetchArtifact.load(spec_path, expected_lineage=lineage)
+                spec_run = SpecPrefetchRun(self.transformer, run, artifact, self._device_residency_planner)
+                spec_run.attach()
+            yield spec_run if spec_run is not None else (learned_run if learned_run is not None else run)
         finally:
             try:
+                if spec_run is not None:
+                    spec_run.close()
                 if learned_run is not None:
                     learned_run.close()
             finally:

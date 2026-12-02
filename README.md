@@ -550,6 +550,10 @@ configuration and compatibility rules are documented in
   changing native routes. An optional predictor calibrated on same-branch
   denoising trajectories can prefetch the first layer on the next step.
   Evaluate traffic and resource cost with paired runs.
+- **Window-budgeted expert prefetch** — Experimental, default-off LingBot inference
+  can use a lineage-bound adjacent-layer predictor and measured transfer window
+  to schedule pinned CPU expert weights into the device cache. See
+  `inference.spec_prefetch_artifact_path` for artifact inputs and evaluation.
 - **Cache-aware expert miss coalescing** — Batched gather resolves device-cache
   hits without transfer, deduplicates repeated routed misses, and moves the
   supported unique miss set as one exact batch with a per-expert fallback. Its

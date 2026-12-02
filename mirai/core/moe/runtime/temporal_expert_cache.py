@@ -565,6 +565,50 @@ class TemporalExpertRun:
             source=source, stream=self._prefetch_stream,
         )
 
+    def schedule_speculative(self, layer_name: str, experts: tuple[int, ...], window: Any) -> int:
+        """Queue budgeted next-layer transfers without replacing temporal demand."""
+        from .spec_prefetch import TransferCandidate, TransferWindow, plan_window
+
+        if (not self._branch or self._prefetcher is None or self._prefetch_stream is None
+                or self._prefetcher.cache.admission_policy != "oled_temporal"
+                or layer_name not in self._layer_by_name or not isinstance(window, TransferWindow)):
+            raise RuntimeError("Speculative prefetch requires an active OLED temporal branch.")
+        owner = self._layer_by_name[layer_name].owner
+        if (not isinstance(experts, tuple) or len(experts) > int(owner.num_experts)
+                or len(set(experts)) != len(experts)
+                or any(type(expert) is not int or not 0 <= expert < int(owner.num_experts)
+                       for expert in experts)):
+            raise ValueError("Invalid speculative expert ranking.")
+        names = tuple(owner.expert_mlp_spec.tensor_names)
+        keys = {}
+        sources = {}
+        candidates = []
+        for expert in experts:
+            sizes = []
+            for name in names:
+                key = self._prefetcher.cache.key(
+                    f"{owner._expert_device_cache_namespace}:{name}", expert, self.device
+                )
+                keys[(expert, name)] = key
+                if self._prefetcher.cache.contains(key):
+                    sizes.append(0)
+                else:
+                    pair = self._physical_sources[(layer_name, name)].physical_pair(name, expert)
+                    sources[(expert, name)] = pair
+                    sizes.append(sum(value.numel() * value.element_size() for value in pair))
+            candidates.append(TransferCandidate(expert, tuple(sizes)))
+        selected = plan_window(tuple(candidates), window, projection_limit=self.prefetch_limit)
+        queued = 0
+        for candidate in selected:
+            for name, size in zip(names, candidate.sizes):
+                if size and self._prefetcher.cache.prefetch(
+                    keys[(candidate.expert, name)],
+                    lambda pair=sources[(candidate.expert, name)]: pair,
+                    device=self.device, stream=self._prefetch_stream,
+                ):
+                    queued += 1
+        return queued
+
     def begin_branch(self, step: int, branch: str) -> None:
         if self._branch or branch not in {"cond", "uncond"} or type(step) is not int or step < 0:
             raise ValueError("Temporal branch boundaries are invalid or nested.")

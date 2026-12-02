@@ -403,6 +403,7 @@ class InferenceSession:
             if (str(cfg.inference.expert_feature_cache) != "off"
                     or cfg.inference.temporal_expert_feature_cache
                     or cfg.inference.learned_expert_prefetch
+                    or cfg.inference.spec_prefetch_artifact_path
                     or cfg.inference.cecar_predictor_path
                     or cfg.inference.expert_miss_surrogate_path
                     or str(cfg.inference.expert_folding_mode) != "off"
@@ -953,6 +954,17 @@ class InferenceSession:
             or int(getattr(self.cfg.inference, "moe_token_chunk_size", 0)) != 0
         ):
             raise ValueError("Learned expert prefetch requires the original dense token layout and temporal weight cache.")
+        spec_prefetch_path = str(getattr(self.cfg.inference, "spec_prefetch_artifact_path", "") or "").strip()
+        if spec_prefetch_path and (
+            not temporal_requested or decode_latent_path
+            or str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense"
+            or str(getattr(self.cfg.inference, "esea_schedule_path", "") or "").strip()
+            or str(getattr(self.cfg.inference, "allot_plan_path", "") or "").strip()
+            or str(getattr(self.cfg.inference, "cecar_predictor_path", "") or "").strip()
+            or float(getattr(self.cfg.inference, "rhymeflow_keyframe_density", 1.0)) != 1.0
+            or int(getattr(self.cfg.inference, "moe_token_chunk_size", 0)) != 0
+        ):
+            raise ValueError("Speculative expert prefetch requires dense temporal expert inference without competing selectors.")
         esea_path = str(getattr(self.cfg.inference, "esea_schedule_path", "") or "").strip()
         allot_path = str(getattr(self.cfg.inference, "allot_plan_path", "") or "").strip()
         block_sparse_requested = str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) in {
@@ -1160,8 +1172,8 @@ class InferenceSession:
                 temporal_binding = (
                     self.pipeline.temporal_expert_execution(
                         self.cfg.inference, self._compute_device,
-                        **({"scope": cecar_scope} if getattr(
-                            self.cfg.inference, "learned_expert_prefetch_predictor_path", "") else {}),
+                        **({"scope": cecar_scope} if (spec_prefetch_path or getattr(
+                            self.cfg.inference, "learned_expert_prefetch_predictor_path", "")) else {}),
                     ) if temporal_requested else nullcontext(None)
                 )
                 block_binding = (self.pipeline.block_sparse_attention_run(seed)

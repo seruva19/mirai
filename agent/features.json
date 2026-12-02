@@ -7460,6 +7460,44 @@
       "promotion_evidence": ""
     },
     {
+      "name": "spec_prefetch",
+      "kind": "residency",
+      "owner": "mirai/core/moe/runtime/spec_prefetch.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "SpecPrefetchArtifact",
+        "TransferWindow",
+        "plan_window"
+      ],
+      "config_keys": [
+        "inference.spec_prefetch_artifact_path"
+      ],
+      "disabled_config": {
+        "inference.spec_prefetch_artifact_path": ""
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/spec_prefetch.py",
+        "mirai/core/moe/contracts/spec_prefetch_gpu.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/temporal_expert_cache.py",
+      "readme_claim": "Window-budgeted expert prefetch",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2607.24787",
+      "promotion_evidence": ""
+    },
+    {
       "name": "spectral_lora_optimization",
       "kind": "adapter",
       "owner": "mirai/core/training/optim/lora_muon.py",

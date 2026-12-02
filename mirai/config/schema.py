@@ -386,6 +386,7 @@ class InferenceConfig:
     task: str = "text_to_video"
     flashinfer_dit_ops: bool = False
     cecar_predictor_path: str = ""
+    spec_prefetch_artifact_path: str = ""
     learned_expert_prefetch: bool = False
     learned_expert_prefetch_predictor_path: str = ""
     rhymeflow_keyframe_density: float = 1.0
@@ -883,6 +884,7 @@ class TrainingConfig:
                 "task",
                 "flashinfer_dit_ops",
                 "cecar_predictor_path",
+                "spec_prefetch_artifact_path",
                 "learned_expert_prefetch",
                 "learned_expert_prefetch_predictor_path",
                 "rhymeflow_keyframe_density",
@@ -1010,6 +1012,12 @@ class TrainingConfig:
         if not isinstance(learned_predictor_path, str):
             raise ConfigError("inference.learned_expert_prefetch_predictor_path must be a string.")
         learned_predictor_path = learned_predictor_path.strip()
+        spec_prefetch_path = inference_table.get("spec_prefetch_artifact_path", "")
+        if not isinstance(spec_prefetch_path, str):
+            raise ConfigError("inference.spec_prefetch_artifact_path must be a string.")
+        spec_prefetch_path = _validate_no_control_path(
+            "inference.spec_prefetch_artifact_path", spec_prefetch_path.strip()
+        )
         if learned_predictor_path and not learned_expert_prefetch:
             raise ConfigError("Cross-step expert prediction requires learned_expert_prefetch.")
         if learned_expert_prefetch and (
@@ -4027,6 +4035,13 @@ class TrainingConfig:
             or _cache_aware_mode not in {"joint_aux", "joint_spatiotemporal"}
         ):
             raise ConfigError("Learned expert prefetch requires oled_temporal and a joint auxiliary model configuration.")
+        if spec_prefetch_path and (
+            temporal_device_policy != "oled_temporal" or _cache_aware_mode != "off"
+            or learned_expert_prefetch or temporal_feature_cache or temporal_cpu_max_misses
+            or recovery_path or expert_folding_mode != "off" or inference_moe_token_chunk_size
+            or cecar_predictor_path
+        ):
+            raise ConfigError("Speculative expert prefetch requires oled_temporal and excludes competing expert policies.")
         if temporal_cpu_max_misses and temporal_device_policy != "oled_temporal":
             raise ConfigError("inference.temporal_expert_cpu_max_misses requires oled_temporal weights.")
         if recovery_path and temporal_device_policy != "oled_temporal":
@@ -4361,6 +4376,7 @@ class TrainingConfig:
                 task=inference_task,
                 flashinfer_dit_ops=bool(inference_table.get("flashinfer_dit_ops", False)),
                 cecar_predictor_path=cecar_predictor_path,
+                spec_prefetch_artifact_path=spec_prefetch_path,
                 rhymeflow_keyframe_density=float(rhymeflow_density),
                 esea_schedule_path=esea_schedule_path,
                 allot_plan_path=allot_plan_path,

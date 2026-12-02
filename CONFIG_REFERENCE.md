@@ -2134,6 +2134,92 @@ It is consumed only when `vae_tiling=true`.
 
 `>= 1`. Cache entries held per MoE layer. Sequential classifier-free guidance visits each layer twice per timestep along two unrelated trajectories, so the default of `2` keeps them in separate entries; `1` halves cache residency and makes those visits evict each other ([`expert_feature_cache.py`](mirai/core/moe/runtime/expert_feature_cache.py)).
 
+### `spec_prefetch_artifact_path`
+
+- **Type:** str
+- **Default:** `""`
+
+A nonempty path enables experimental next-layer transfer prediction for native
+LingBot text-to-video inference. It requires eager BF16 execution with
+sequential unscheduled CFG, dense tokens and attention, materialized pinned CPU
+INT8 experts, the direct `torch_chunked` backend and a positive
+`oled_temporal` device cache. Learned prefetch, CECAR, feature reuse, recovery,
+folding, expert aliases, token chunking and routing extensions are excluded.
+The original router determines all executed experts and weights. Predictions are
+separate for each branch and only the immediately following MoE layer is eligible.
+
+Each pair uses a low-rank `down`/`up` predictor on the current router input and
+sums per-token softmax probabilities in chunks of at most 1024 tokens. Ranking
+copies the aggregate to the CPU and synchronizes before queuing pinned CPU to
+CUDA copies on the existing expert-cache stream. Already resident and in-flight
+projections are excluded. The predictor queues missing projections of ranked
+experts within the recorded byte, expert-count, projection-count and estimated
+overlap-time limits. Cache admission may reject individual transfers. The
+previous-visit temporal demand table remains owned by the temporal scheduler;
+speculative requests do not replace it. The shared cache remains bounded by its
+configured capacity. Predictor weights and a bounded scoring workspace reserve
+device residency separately. Estimates do not guarantee transfer completion
+before use; demand loads wait for pending transfers as usual.
+
+Artifacts use `mirai.spec_prefetch` version 1. Capture and training are not
+provided by Mirai; an external producer must record the same generation's
+ordered current-router input rows and next-router native probability rows for
+each adjacent layer pair, CFG branch and denoising step. Exclude padding and
+match token order and layouts, never pairing across branches or trajectories.
+Fit per-pair `down` and `up` matrices of shapes `[rank, input_dim]` and
+`[next_num_experts, rank]` against the next router's probability distribution,
+and reserve disjoint prompts for held-out evaluation. All tensors in the
+artifact must be finite floating-point CPU tensors, with at most 4,000,000
+coefficients in total. The trace and held-out split are supplied and retained
+by the producer; the artifact records their aggregate row counts and a SHA-256
+of the trace, but does not independently attest training quality.
+
+Profile each adjacent pair on the same device, model, execution settings and
+sampling scope. Measure the interval from completed prediction to the next
+layer's expert execution, the sustained pinned-host-to-device throughput and
+per-projection transfer overhead. Choose conservative values from the observed
+distribution and retain the profile used for the SHA-256 below. `window_us`
+is the available interval, `bytes_per_second` is throughput,
+`transfer_overhead_us` is charged for each missing projection, and `max_bytes`
+and `max_experts` are additional explicit caps. Total estimated time is
+`missing_bytes * 1e6 / bytes_per_second + missing_projections * transfer_overhead_us`.
+The measured values are estimates, not timing guarantees.
+
+After loading the same pipeline and config with this path empty, an external
+producer can obtain the exact runtime lineage and export without overwriting an
+existing file. The matrices, trace digest, profile digest and measured values
+below must come from that producer:
+
+```python
+from mirai.core.models.lingbot_video.spec_prefetch import spec_prefetch_lineage
+from mirai.core.moe.runtime.spec_prefetch import export_spec_prefetch_artifact
+
+scope = {"task": "text_to_video", "frames": frames, "height": height, "width": width,
+         "steps": steps, "scheduler": scheduler, "cfg_scale": cfg_scale, "dtype": "torch.bfloat16"}
+with pipeline.temporal_expert_execution(cfg.inference, device) as temporal:
+    lineage = spec_prefetch_lineage(pipeline, temporal.layers, temporal.device, scope)
+    adapters = [{"source": temporal.layers[i].name, "target": temporal.layers[i + 1].name,
+                 "down": down[i].cpu(), "up": up[i].cpu(), "window": windows[i]}
+                for i in range(len(temporal.layers) - 1)]
+payload = {"format": "mirai.spec_prefetch", "version": 1, "lineage": lineage,
+           "training": {"trace_sha256": trace_sha256, "profile_sha256": profile_sha256,
+                        "train_rows": train_rows, "held_out_rows": held_out_rows},
+           "adapters": adapters}
+export_spec_prefetch_artifact("spec-prefetch.pt", payload, expected_lineage=lineage)
+```
+
+Every entry of `windows` is a dictionary containing `max_experts`, `max_bytes`,
+`window_us`, `bytes_per_second` and `transfer_overhead_us`. The model tensors,
+adapter scaling, cache topology and capacity, sampling scope, device and expert
+execution settings must match when the artifact is loaded. Changes or malformed
+artifacts fail closed. Verify with `python -m pytest
+mirai/core/moe/contracts/spec_prefetch.py -q` and, on the configured exclusive
+SM80+ GPU, `MIRAI_REMOTE_GPU_TESTS=1 python -m pytest
+mirai/core/moe/contracts/spec_prefetch_gpu.py -q`. Compare separate cold-start
+baseline and candidate runs with matching prompts, seeds and settings for
+routes, scores, output tensors, transferred bytes, latency, peak VRAM and peak
+host RAM. No performance benefit is assumed.
+
 ### `learned_expert_prefetch`
 
 - **Type:** bool
