@@ -112,6 +112,26 @@ def require_bitplane_cuda_provider(*, device: torch.device, geometry: Any, depth
     return provider
 
 
+def _device_payload_contract(
+    native: Any, *, device: torch.device, geometry: Any, depth: int, required: bool,
+) -> tuple[bool, Any]:
+    """Keep the host-payload provider ABI unless device support is explicit."""
+    supports = getattr(native, "supports_device_payload", None)
+    if not callable(supports):
+        if required:
+            raise RuntimeError("GDS prefixes require a provider supporting device-resident payloads.")
+        return False, None
+    accepted = supports(device=device, geometry=geometry, depth=depth)
+    if type(accepted) is not bool:
+        raise RuntimeError("The device-payload capability must return a boolean.")
+    if required and not accepted:
+        raise RuntimeError("The bitplane CUDA provider does not accept this device-resident payload.")
+    verifier = getattr(native, "sha256_device", None)
+    if required and not callable(verifier):
+        raise RuntimeError("GDS prefixes require a CUDA SHA-256 verifier.")
+    return accepted, verifier
+
+
 def routed_prefix_mlp(owner: Any, tokens: torch.Tensor, scores: torch.Tensor, experts: torch.Tensor) -> torch.Tensor:
     """Execute a physical prefix provider at each route's selected precision."""
     from mirai.core.models.compressed_weights.packed.bitplane_streaming import active_bitplane_step
@@ -147,15 +167,23 @@ def routed_prefix_mlp(owner: Any, tokens: torch.Tensor, scores: torch.Tensor, ex
         selected = tokens.index_select(0, token_indices)
 
         def linear(key: str, inputs: torch.Tensor, expert: int = expert, depth: int = depth) -> torch.Tensor:
-            payload = provider.read(key, expert, depth)
             if inputs.device.type == "cpu":
+                payload = provider.read(key, expert, depth)
                 value = prefix_linear(inputs, payload)
             else:
-                native = require_bitplane_cuda_provider(device=inputs.device, geometry=payload.geometry, depth=depth)
                 if torch.is_grad_enabled():
                     raise RuntimeError("The bitplane CUDA provider does not declare a training backward contract.")
+                geometry = provider.projection_geometry(key)
+                native = require_bitplane_cuda_provider(device=inputs.device, geometry=geometry, depth=depth)
+                device_payload, verifier = _device_payload_contract(
+                    native, device=inputs.device, geometry=geometry, depth=depth, required=provider.requires_device_read,
+                )
+                payload = provider.read(
+                    key, expert, depth, device=inputs.device if device_payload else None, sha256_device=verifier,
+                )
                 value = native.linear(inputs, payload)
-                if not isinstance(value, torch.Tensor) or value.shape != (*inputs.shape[:-1], payload.geometry.rows):
+                if (not isinstance(value, torch.Tensor) or value.device != inputs.device or not value.is_floating_point()
+                        or value.shape != (*inputs.shape[:-1], payload.geometry.rows)):
                     raise RuntimeError("The bitplane CUDA provider returned an invalid output layout.")
             adapter = owner.expert_lora[key] if key in owner.expert_lora else None
             if adapter is not None:

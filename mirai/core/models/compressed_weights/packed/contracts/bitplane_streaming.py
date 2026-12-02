@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,6 +14,7 @@ import torch.nn.functional as F
 
 from mirai.config.schema import TrainingConfig
 from mirai.core.models.compressed_weights.execution.bitplane_gemm_triton import (
+    _device_payload_contract,
     prefix_linear,
     routed_prefix_linear,
 )
@@ -24,6 +26,7 @@ from mirai.core.models.compressed_weights.packed.bitplane_streaming import (
     pack_prefix_weights,
     precision_for_route,
     read_prefix,
+    read_prefix_device,
     validate_prefix_spec,
 )
 from mirai.core.models.compressed_weights.packed.hyperquant_cold import (
@@ -81,6 +84,63 @@ def test_geometry_and_finite_extreme_values():
     bad["version"] = 2
     with pytest.raises(ValueError, match="version"):
         validate_prefix_spec(bad, tensors)
+
+
+def test_gds_prefix_requires_device_read_and_verifier_before_payload_io():
+    class GdsSource(dict):
+        stream_backend = "gds"
+
+        def get_slice(self, *_args):
+            raise AssertionError("host range read must not be used")
+
+        def get_slices_to_device(self, *_args, **_kwargs):
+            raise AssertionError("device range read must not start")
+
+    source = GdsSource()
+    with pytest.raises(RuntimeError, match="authenticated CUDA"):
+        read_prefix(source, {}, 0, 1)
+    with pytest.raises(RuntimeError, match="SHA-256 verifier"):
+        read_prefix_device(source, {}, 0, 1, device="cuda:0", sha256_device=None)
+    with pytest.raises(ValueError, match="CUDA target"):
+        read_prefix_device(source, {}, 0, 1, device="cpu", sha256_device=lambda value: value)
+
+
+def test_cuda_provider_device_payload_capability_is_explicit_and_fail_closed():
+    geometry = object()
+    request = dict(device=torch.device("cuda:0"), geometry=geometry, depth=2)
+    old_provider = SimpleNamespace()
+    assert _device_payload_contract(old_provider, **request, required=False) == (False, None)
+    with pytest.raises(RuntimeError, match="device-resident"):
+        _device_payload_contract(old_provider, **request, required=True)
+    rejects = SimpleNamespace(supports_device_payload=lambda **_kwargs: False)
+    with pytest.raises(RuntimeError, match="does not accept"):
+        _device_payload_contract(rejects, **request, required=True)
+    malformed = SimpleNamespace(supports_device_payload=lambda **_kwargs: 1)
+    with pytest.raises(RuntimeError, match="boolean"):
+        _device_payload_contract(malformed, **request, required=True)
+    accepts = SimpleNamespace(supports_device_payload=lambda **_kwargs: True)
+    assert _device_payload_contract(accepts, **request, required=False) == (True, None)
+    with pytest.raises(RuntimeError, match="SHA-256 verifier"):
+        _device_payload_contract(accepts, **request, required=True)
+    accepts.sha256_device = lambda value: value
+    assert _device_payload_contract(accepts, **request, required=True) == (True, accepts.sha256_device)
+
+
+@pytest.mark.parametrize("backend", ("staged", "direct_io", "io_uring", "gds"))
+def test_bitplane_config_accepts_each_explicit_disk_backend(backend):
+    config = TrainingConfig.from_dict({
+        "model": {"params": {"expert_weight_compression": "paged_bitplane"}},
+        "memory": {
+            "packed_bitplane_streaming": True,
+            "packed_state_preload": "off",
+            "packed_stream_backend": backend,
+            "frozen_weight_packed_state_path": "experts.safetensors",
+            "frozen_weight_quantization": "int8",
+            "frozen_weight_quantization_strategy": "compressed_weights",
+            "expert_weight_access": "active_dequant",
+        },
+    })
+    assert config.memory.packed_stream_backend == backend
 
 
 def test_cold_store_reads_include_headers_books_and_cached_repeats(tmp_path):

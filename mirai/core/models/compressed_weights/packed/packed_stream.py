@@ -208,6 +208,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         region = self._region(key)
         return region.shape, region.dtype_name
 
+    @property
+    def stream_backend(self) -> str:
+        """Expose the selected storage path to consumers with strict I/O contracts."""
+        return self._backend
+
     def invalidate_cache(self) -> None:
         """Discard all cached ranges after an integrity or lineage failure."""
         self._cache.clear()

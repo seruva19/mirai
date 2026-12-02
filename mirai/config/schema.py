@@ -4056,7 +4056,6 @@ class TrainingConfig:
             or memory_cfg.frozen_weight_quantization != "int8"
             or not memory_cfg.frozen_weight_packed_state_path.strip()
             or memory_cfg.packed_state_preload.strip().lower() != "off"
-            or memory_cfg.packed_stream_backend.strip().lower() == "gds"
             or memory_cfg.packed_stream_prefetch_depth != 0
             or memory_cfg.expert_weight_access.strip().lower() != "active_dequant"
             or memory_cfg.moe_kernel_backend.strip().lower() not in {"auto", "torch"}
