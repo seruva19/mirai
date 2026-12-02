@@ -1,8 +1,7 @@
-"""Packed SHq expert weights with optional calibrated Prism weight rotation.
+"""Packed SHq expert weights with optional calibrated Prism rotation.
 
-Prism rotation here changes the basis used to quantize weights. Materialization
-returns weights in the original basis; it does not quantize activations. The
-separate ``prism_linear`` reference defines Prism activation quantization.
+Original-basis materialization remains available for physical-weight consumers;
+the opt-in activation path decodes the stored transformed-basis weights directly.
 
 Sources: https://arxiv.org/abs/2611.02966 and https://arxiv.org/abs/2609.32429
 """
@@ -31,6 +30,7 @@ from mirai.core.moe.storage.physical_weights import (
 
 SHQ_PRISM_PROVIDER_NAME = "shq_prism"
 SHQ_PRISM_SCHEMA_VERSION = 1
+SHQ_PRISM_ACTIVATION_SCHEMA_VERSION = 2
 _PROJECTIONS = ("w1", "w2", "w3")
 
 
@@ -70,10 +70,16 @@ class SHQPrismPhysicalWeightProvider:
 
     def __init__(self, context: PhysicalWeightProviderContext) -> None:
         spec = context.spec
-        if (set(spec) != {"name", "schema_version", "bits", "projections", "source_fingerprint", "calibration_fingerprint"}
-                or spec["name"] != self.name or type(spec["schema_version"]) is not int
-                or spec["schema_version"] != SHQ_PRISM_SCHEMA_VERSION):
+        version = spec.get("schema_version")
+        fields = {"name", "schema_version", "bits", "projections", "source_fingerprint", "calibration_fingerprint"}
+        if version == SHQ_PRISM_ACTIVATION_SCHEMA_VERSION:
+            fields.add("activation_quantization")
+        if (set(spec) != fields or spec.get("name") != self.name or type(version) is not int
+                or version not in {SHQ_PRISM_SCHEMA_VERSION, SHQ_PRISM_ACTIVATION_SCHEMA_VERSION}
+                or (version == SHQ_PRISM_ACTIVATION_SCHEMA_VERSION
+                    and spec.get("activation_quantization") != "affine_int4")):
             raise ValueError("Unsupported SHq/Prism provider descriptor.")
+        self._activation_int4 = version == SHQ_PRISM_ACTIVATION_SCHEMA_VERSION
         if (not _fingerprint(spec["source_fingerprint"])
                 or (spec["calibration_fingerprint"] is not None and not _fingerprint(spec["calibration_fingerprint"]))):
             raise ValueError("Invalid SHq/Prism provider lineage.")
@@ -138,11 +144,17 @@ class SHQPrismPhysicalWeightProvider:
                 if actual_shape != shape or dtype not in dtypes:
                     raise ValueError(f"SHq tensor {name!r} has an invalid shape or dtype.")
                 names.add(name)
-            self._projections[key] = raw
+            self._projections[key] = self._spec["projections"][key]
         self._names = frozenset(names)
         rotated = [self._projections[key]["rotation"] is not None for key in _PROJECTIONS]
         if (any(rotated) != (spec["calibration_fingerprint"] is not None)) or (any(rotated) and not all(rotated)):
             raise ValueError("SHq/Prism rotation and calibration lineage mismatch.")
+        if self.activation_int4 and not all(rotated):
+            raise ValueError("Prism activation INT4 requires calibrated rotations for every projection.")
+
+    @property
+    def activation_int4(self) -> bool:
+        return self._activation_int4
 
     def expert_weight_shape(self, key: str) -> tuple[int, ...]:
         return self._shapes[str(key)]
@@ -176,7 +188,17 @@ class SHQPrismPhysicalWeightProvider:
         get_slice = getattr(self._tensors, "get_slice", None)
         return get_slice(name, expert) if callable(get_slice) else self._tensors[name][expert]
 
-    def materialize_expert(self, key: str, expert_index: int, *, dtype: Any, device: Any) -> torch.Tensor:
+    def prism_rotation(self, key: str, *, device: Any) -> PrismRotation:
+        rotation = self._projections[str(key)]["rotation"]
+        if rotation is None:
+            raise ValueError("Prism activation INT4 requires a calibrated rotation.")
+        return PrismRotation(
+            self._tensors[rotation["w"]].to(device=device),
+            self._tensors[rotation["y"]].to(device=device), rotation["group_size"],
+        )
+
+    def _materialize_expert(self, key: str, expert_index: int, *, dtype: Any, device: Any,
+                            original_basis: bool) -> torch.Tensor:
         key = str(key)
         if key not in self._projections:
             raise KeyError(f"Unknown SHq/Prism projection {key!r}.")
@@ -196,14 +218,15 @@ class SHQPrismPhysicalWeightProvider:
             )
             # Keep reconstruction in float64 until the requested output cast.
             weight = shq_dequantize(payload, dtype=torch.float64)
-            rotation = raw["rotation"]
-            if rotation is not None:
-                state = PrismRotation(
-                    self._tensors[rotation["w"]].to(device=device),
-                    self._tensors[rotation["y"]].to(device=device), rotation["group_size"],
-                )
-                weight = prism_rotate(weight, state, inverse=True)
+            if original_basis and raw["rotation"] is not None:
+                weight = prism_rotate(weight, self.prism_rotation(key, device=device), inverse=True)
             return weight.to(dtype=dtype).detach()
+
+    def materialize_expert(self, key: str, expert_index: int, *, dtype: Any, device: Any) -> torch.Tensor:
+        return self._materialize_expert(key, expert_index, dtype=dtype, device=device, original_basis=True)
+
+    def materialize_rotated_expert(self, key: str, expert_index: int, *, dtype: Any, device: Any) -> torch.Tensor:
+        return self._materialize_expert(key, expert_index, dtype=dtype, device=device, original_basis=False)
 
 
 @register_physical_weight_provider(SHQ_PRISM_PROVIDER_NAME)
@@ -214,7 +237,7 @@ def _build_shq_prism(context: PhysicalWeightProviderContext) -> SHQPrismPhysical
 def transform_packed_state_shq_prism(
     tensors: Mapping[str, Any], manifest: Mapping[str, Any], *, source_fingerprint: str,
     bits: int = 4, alpha: float = 1.75, offset: float = -0.1875, placement: float = 1.0,
-    calibration: PrismCalibration | None = None, max_artifact_bytes: int,
+    calibration: PrismCalibration | None = None, activation_int4: bool = False, max_artifact_bytes: int,
     max_projection_elements: int, allow_noncompressing: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Quantize one expert projection at a time without mutating the source."""
@@ -224,6 +247,8 @@ def transform_packed_state_shq_prism(
         raise ValueError("SHq/Prism requires a schema-v1/v2/v3 packed source.")
     if not _fingerprint(source_fingerprint):
         raise ValueError("SHq/Prism requires a lowercase SHA-256 source fingerprint.")
+    if type(activation_int4) is not bool or (activation_int4 and calibration is None):
+        raise ValueError("Prism activation INT4 requires explicit calibrated rotations.")
     if (type(bits) is not int or not 2 <= bits <= 6 or not math.isfinite(alpha)
             or not 0 < alpha <= 20 or not math.isfinite(offset) or offset > 0
             or not any(math.isclose(placement, 2 ** (i / 4), rel_tol=1e-7) for i in range(4))):
@@ -355,9 +380,12 @@ def transform_packed_state_shq_prism(
             projected[key] = {**field_names, "rotation": rotation_spec}
         for key in source_keys:
             del result[key]
-        provider_spec = {"name": SHQ_PRISM_PROVIDER_NAME, "schema_version": SHQ_PRISM_SCHEMA_VERSION,
+        provider_spec = {"name": SHQ_PRISM_PROVIDER_NAME,
+                         "schema_version": SHQ_PRISM_ACTIVATION_SCHEMA_VERSION if activation_int4 else SHQ_PRISM_SCHEMA_VERSION,
                          "bits": bits, "projections": projected, "source_fingerprint": source_fingerprint,
                          "calibration_fingerprint": None if calibration is None else calibration.calibration_fingerprint}
+        if activation_int4:
+            provider_spec["activation_quantization"] = "affine_int4"
         target = output["modules"][name]
         target["physical_weight_provider"] = provider_spec
         target["tensors"] = {value: value for value in SHQPrismPhysicalWeightProvider(
@@ -369,11 +397,13 @@ def transform_packed_state_shq_prism(
         reports[name] = {"source_bytes": source_bytes, "packed_bytes": module_bytes[name]}
     output["physical_weight_providers"] = [SHQ_PRISM_PROVIDER_NAME]
     output["shq_prism_transform"] = {
-        "format": "mirai.moe.shq_prism_transform", "schema_version": 1,
+        "format": "mirai.moe.shq_prism_transform", "schema_version": 2 if activation_int4 else 1,
         "source_fingerprint": source_fingerprint,
         "calibration_fingerprint": None if calibration is None else calibration.calibration_fingerprint,
         "bits": bits, "alpha": alpha, "offset": offset, "placement": placement,
     }
+    if activation_int4:
+        output["shq_prism_transform"]["activation_quantization"] = "affine_int4"
     return result, output, {"modules": reports, "packed_bytes": expected_bytes}
 
 

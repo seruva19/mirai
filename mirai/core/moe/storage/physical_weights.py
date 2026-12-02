@@ -86,6 +86,42 @@ def physical_weight_provider_names(
     return frozenset(providers)
 
 
+def validate_shq_prism_lineage(manifest: Mapping[str, Any]) -> None:
+    """Reject mixed SHq/Prism execution modes and provenance across experts."""
+    modules = manifest.get("modules")
+    if not isinstance(modules, Mapping):
+        raise ValueError("Packed state manifest has no modules object.")
+    if not any(
+        isinstance(module, Mapping)
+        and isinstance(module.get("physical_weight_provider"), Mapping)
+        and module["physical_weight_provider"].get("name") == "shq_prism"
+        for module in modules.values()
+    ):
+        return
+    lineage = None
+    for module_name, module in modules.items():
+        if not isinstance(module, Mapping) or module.get("kind") != "grouped_experts":
+            continue
+        spec = module.get("physical_weight_provider")
+        if not isinstance(spec, Mapping) or spec.get("name") != "shq_prism":
+            raise ValueError(f"SHq/Prism must cover grouped expert module {module_name!r}.")
+        current = tuple(spec.get(key) for key in (
+            "source_fingerprint", "calibration_fingerprint", "bits", "schema_version", "activation_quantization"
+        ))
+        if lineage is not None and current != lineage:
+            raise ValueError("SHq/Prism grouped modules must have matching artifact lineage and execution mode.")
+        lineage = current
+        transform = manifest.get("shq_prism_transform")
+        if transform is not None and (
+            not isinstance(transform, Mapping)
+            or transform.get("format") != "mirai.moe.shq_prism_transform"
+            or any(transform.get(key) != spec.get(key) for key in (
+                "source_fingerprint", "calibration_fingerprint", "bits", "schema_version", "activation_quantization"
+            ))
+        ):
+            raise ValueError("SHq/Prism artifact and provider lineage mismatch.")
+
+
 def validate_physical_weight_provider_selection(
     manifest: Mapping[str, Any],
     configured: str,
@@ -104,17 +140,7 @@ def validate_physical_weight_provider_selection(
             f"{selected!r}, artifact contains {sorted(providers)!r}."
         )
     if selected == "shq_prism":
-        lineage = None
-        for module_name, module in manifest["modules"].items():
-            if not isinstance(module, Mapping) or module.get("kind") != "grouped_experts":
-                continue
-            spec = module.get("physical_weight_provider")
-            if not isinstance(spec, Mapping) or spec.get("name") != selected:
-                raise ValueError(f"SHq/Prism must cover grouped expert module {module_name!r}.")
-            current = tuple(spec.get(key) for key in ("source_fingerprint", "calibration_fingerprint", "bits"))
-            if lineage is not None and current != lineage:
-                raise ValueError("SHq/Prism grouped modules must have matching artifact lineage.")
-            lineage = current
+        validate_shq_prism_lineage(manifest)
     return providers
 
 
@@ -145,5 +171,6 @@ __all__ = [
     "build_physical_weight_provider",
     "physical_weight_provider_names",
     "register_physical_weight_provider",
+    "validate_shq_prism_lineage",
     "validate_physical_weight_provider_selection",
 ]

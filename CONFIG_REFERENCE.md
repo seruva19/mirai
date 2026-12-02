@@ -1122,16 +1122,26 @@ The group size must be a power of two dividing the input width. The tool checks
 the source lineage, records the calibration-file SHA-256, and preserves both
 fingerprints in the provider descriptor, including on packed-state re-export.
 
-At runtime SHq weights are reconstructed in the original basis before the
-standard expert matmul. Optional Prism rotation therefore changes weight
-quantization only; it does not apply Prism's activation INT4 quantization. The
-separate `PrismLinear` reference provides that activation behavior. This runtime
-requires preloaded packed tensors, `active_dequant`, standard reference expert
-execution, and no competing expert caches or execution overrides. Backward
-reconstructs weights rather than retaining dense frozen weights, and rejects
-tracked in-place packed tensor mutation or provider rebinding. Compare reconstructed-weight
-outputs, input and adapter gradients, paired video quality, latency, peak host
-RAM, and peak device memory for the intended artifact before adoption.
+By default, the schema-v1 provider reconstructs SHq weights in the original
+basis before the expert matmul, including when weight rotation is calibrated.
+Adding `--prism-activation-int4` at conversion requires `--prism-calibration`
+and creates a schema-v2 provider with `activation_quantization="affine_int4"`.
+For each projection it decodes weights directly in the rotated basis, rotates
+the input, and applies asymmetric per-row group INT4 quantization with a
+straight-through derivative. This is a PyTorch reference path: activations are
+dequantized before floating-point matmul. FP16 and BF16 matmuls accumulate in
+FP32, then cast to the input dtype. LoRA uses the original, unquantized input
+to each projection. Provider version, activation mode, bit width, source and
+calibration lineage must agree across all grouped modules and remain attached
+to providers after re-export. Existing schema-v1 artifacts retain their behavior.
+
+Both modes require preloaded packed tensors, `active_dequant`, standard
+reference expert execution, and no competing expert caches or execution
+overrides. Backward reconstructs weights rather than retaining dense frozen
+weights, and rejects tracked in-place packed tensor mutation or provider
+rebinding. Compare output, loss, input and adapter gradients against the
+reference, then evaluate paired video quality, latency, peak host RAM, and peak
+device memory for the intended artifact before adoption.
 
 ### `flexmoe_calibration`
 

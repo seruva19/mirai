@@ -804,8 +804,8 @@ configuration and compatibility rules are documented in
   [(PrismQuant)](https://arxiv.org/abs/2609.32429)
   [(integer-exact microscaling)](https://arxiv.org/abs/2611.00486)
 - **SHq and Prism expert artifacts** — Experimental, default-off packed SHq
-  expert weights with optional calibrated Prism weight rotation and a reference
-  executor. See [`expert_weight_compression`](CONFIG_REFERENCE.md#expert_weight_compression)
+  expert weights with optional calibrated Prism weight rotation and activation
+  INT4 in the reference executor. See [`expert_weight_compression`](CONFIG_REFERENCE.md#expert_weight_compression)
   for artifact lineage, supported execution, and evaluation requirements.
 - **Paged expert prefixes and HyperQuant cold reference** — Experimental,
   default-off authenticated bitplanes and scalar-lattice cold coding. See

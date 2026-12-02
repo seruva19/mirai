@@ -7,6 +7,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from ..quantization.shq_prism_int8mx import prism_affine_int4, prism_rotate
+
 
 class _FrozenSHQPrismLinear(torch.autograd.Function):
     """Reconstruct the frozen weight again for dX instead of saving it."""
@@ -15,9 +17,16 @@ class _FrozenSHQPrismLinear(torch.autograd.Function):
     def forward(ctx, inputs, owner, key, expert):
         provider = owner._physical_weight_provider
         guard = provider.weight_guard(key) if inputs.requires_grad else None
-        weight = provider.materialize_expert(key, expert, dtype=inputs.dtype, device=inputs.device)
         with torch.autocast(device_type=inputs.device.type, enabled=False):
-            output = F.linear(inputs, weight)
+            if provider.activation_int4:
+                rotation = provider.prism_rotation(key, device=inputs.device)
+                weight = provider.materialize_rotated_expert(key, expert, dtype=inputs.dtype, device=inputs.device)
+                rows = prism_affine_int4(prism_rotate(inputs, rotation), rotation.group_size)
+                work_dtype = torch.float32 if inputs.dtype in (torch.float16, torch.bfloat16) else inputs.dtype
+                output = (rows.to(work_dtype) @ weight.to(work_dtype).T).to(inputs.dtype)
+            else:
+                weight = provider.materialize_expert(key, expert, dtype=inputs.dtype, device=inputs.device)
+                output = F.linear(inputs, weight)
         ctx.owner, ctx.provider = owner, provider
         ctx.key, ctx.expert, ctx.input_dtype, ctx.guard = key, expert, inputs.dtype, guard
         return output
@@ -28,11 +37,20 @@ class _FrozenSHQPrismLinear(torch.autograd.Function):
             raise RuntimeError("SHq/Prism provider changed between forward and backward.")
         if ctx.provider.weight_guard(ctx.key) != ctx.guard:
             raise RuntimeError("SHq/Prism packed weights changed between forward and backward.")
-        weight = ctx.provider.materialize_expert(
-            ctx.key, ctx.expert, dtype=ctx.input_dtype, device=grad_output.device,
-        )
         with torch.autocast(device_type=grad_output.device.type, enabled=False):
-            grad_input = grad_output.to(dtype=ctx.input_dtype) @ weight
+            if ctx.provider.activation_int4:
+                rotation = ctx.provider.prism_rotation(ctx.key, device=grad_output.device)
+                weight = ctx.provider.materialize_rotated_expert(
+                    ctx.key, ctx.expert, dtype=ctx.input_dtype, device=grad_output.device,
+                )
+                work_dtype = torch.float32 if ctx.input_dtype in (torch.float16, torch.bfloat16) else ctx.input_dtype
+                grad_rotated = (grad_output.to(work_dtype) @ weight.to(work_dtype)).to(ctx.input_dtype)
+                grad_input = prism_rotate(grad_rotated, rotation, inverse=True)
+            else:
+                weight = ctx.provider.materialize_expert(
+                    ctx.key, ctx.expert, dtype=ctx.input_dtype, device=grad_output.device,
+                )
+                grad_input = grad_output.to(dtype=ctx.input_dtype) @ weight
         return grad_input, None, None, None
 
 

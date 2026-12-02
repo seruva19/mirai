@@ -90,11 +90,15 @@ def main() -> int:
     parser.add_argument("--offset", type=float, default=-0.1875)
     parser.add_argument("--placement", type=float, default=1.0)
     parser.add_argument("--prism-calibration", help="lineage-bound Prism calibration safetensors")
+    parser.add_argument("--prism-activation-int4", action="store_true",
+                        help="use calibrated Prism affine INT4 activations at runtime")
     parser.add_argument("--max-calibration-bytes", type=int, default=512 * 1024 * 1024)
     parser.add_argument("--max-artifact-bytes", type=int, required=True)
     parser.add_argument("--max-projection-elements", type=int, required=True)
     parser.add_argument("--allow-noncompressing", action="store_true", help="allow parity-only layouts")
     args = parser.parse_args()
+    if args.prism_activation_int4 and not args.prism_calibration:
+        parser.error("--prism-activation-int4 requires --prism-calibration")
     cfg, _ = load_runtime_config(args.config, entrypoint="shq-prism-compression")
     if str(cfg.model.params.expert_weight_compression).strip().lower() != "shq_prism":
         raise ValueError("SHq/Prism compression requires model.params.expert_weight_compression='shq_prism'.")
@@ -113,6 +117,7 @@ def main() -> int:
     converted, result_manifest, report = transform_packed_state_shq_prism(
         tensors, manifest, source_fingerprint=fingerprint, bits=args.bits,
         alpha=args.alpha, offset=args.offset, placement=args.placement, calibration=calibration,
+        activation_int4=args.prism_activation_int4,
         max_artifact_bytes=args.max_artifact_bytes, max_projection_elements=args.max_projection_elements,
         allow_noncompressing=args.allow_noncompressing,
     )

@@ -159,7 +159,7 @@ def test_prism_asymmetric_offsets_gradients_and_module_state():
     torch.testing.assert_close(module(x), clone(x), rtol=0, atol=0)
 
 
-def _shq_expert_artifact(*, rotated=False, bits=4):
+def _shq_expert_artifact(*, rotated=False, bits=4, activation_int4=False):
     from mirai.core.models.compressed_weights.packed.packed_state import export_compressed_weights_packed_state
     from mirai.core.models.compressed_weights.quantization.shq_prism_artifact import (
         PrismCalibration, transform_packed_state_shq_prism,
@@ -167,7 +167,8 @@ def _shq_expert_artifact(*, rotated=False, bits=4):
 
     torch.manual_seed(29)
     source = CompressedGroupedExperts.from_empty(num_experts=2, group_sizes=4, quant_format="int8")
-    shapes = {"w1": (2, 6, 4), "w2": (2, 4, 6), "w3": (2, 6, 4)}
+    hidden = 8 if activation_int4 else 6
+    shapes = {"w1": (2, hidden, 4), "w2": (2, 4, hidden), "w3": (2, hidden, 4)}
     for key, shape in shapes.items():
         source.load_dense_weight(key, torch.randn(shape))
     root = torch.nn.Module()
@@ -180,10 +181,11 @@ def _shq_expert_artifact(*, rotated=False, bits=4):
         for key, shape in shapes.items():
             v = torch.arange(1, shape[-1] + 1, dtype=torch.float64).unsqueeze(1)
             v = v / torch.linalg.vector_norm(v)
-            rotations[key] = PrismRotation(2 * v, v, 2)
+            rotations[key] = PrismRotation(2 * v, v, 4 if activation_int4 else 2)
         calibration = PrismCalibration(fingerprint, "sha256:" + "b" * 64, {"experts": rotations})
     packed, result_manifest, report = transform_packed_state_shq_prism(
         tensors, manifest, source_fingerprint=fingerprint, bits=bits, calibration=calibration,
+        activation_int4=activation_int4,
         max_artifact_bytes=100000, max_projection_elements=1000, allow_noncompressing=True,
     )
     return source, tensors, manifest, packed, result_manifest, report, calibration

@@ -19,6 +19,7 @@ from mirai.core.moe.runtime.specs import (
 from mirai.core.moe.storage.physical_weights import PhysicalWeightProviderContext
 from mirai.core.moe.storage.physical_weights import build_physical_weight_provider
 from mirai.core.moe.storage.physical_weights import physical_weight_provider_names as get_compressed_weights_physical_weight_providers
+from mirai.core.moe.storage.physical_weights import validate_shq_prism_lineage
 
 try:
     import torch
@@ -73,6 +74,7 @@ def prepare_compressed_weights_modules_from_manifest(
     modules = manifest.get("modules")
     if not isinstance(modules, dict) or not modules:
         raise ValueError("compressed_weights packed state manifest must include a non-empty modules object.")
+    validate_shq_prism_lineage(manifest)
 
     linear_modules = 0
     grouped_modules = 0
@@ -609,6 +611,7 @@ def _packed_state_inventory(
             "schema_version": 1,
             "modules": learned_rotation_reports,
         }
+    validate_shq_prism_lineage(manifest)
     inventory.sort(key=lambda item: item[0])
     return inventory, manifest
 
@@ -637,6 +640,7 @@ def load_compressed_weights_packed_state(
     modules = manifest.get("modules")
     if not isinstance(modules, dict) or not modules:
         raise ValueError("compressed_weights packed state manifest must include a non-empty modules object.")
+    validate_shq_prism_lineage(manifest)
 
     used_tensor_keys: set[str] = set()
     linear_modules = 0
@@ -825,16 +829,6 @@ def load_compressed_weights_packed_state(
                     from ..quantization import shq_prism_artifact  # noqa: F401
                     if quant_format != "int8" or module._quant_format != "int8":
                         raise ValueError("SHq/Prism physical weights require INT8 container modules.")
-                    lineage = manifest.get("shq_prism_transform")
-                    if lineage is not None and (
-                        not isinstance(lineage, Mapping)
-                        or lineage.get("format") != "mirai.moe.shq_prism_transform"
-                        or lineage.get("schema_version") != 1
-                        or any(lineage.get(key) != provider_spec.get(key) for key in (
-                            "source_fingerprint", "calibration_fingerprint", "bits"
-                        ))
-                    ):
-                        raise ValueError("SHq/Prism artifact and provider lineage mismatch.")
                 provider = build_physical_weight_provider(
                     str(provider_spec.get("name", "")),
                     PhysicalWeightProviderContext(

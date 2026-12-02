@@ -7119,7 +7119,9 @@
       },
       "contract_paths": [
         "mirai/core/models/compressed_weights/contracts/shq_prism_int8mx.py",
-        "mirai/core/models/compressed_weights/contracts/shq_prism_int8mx_gpu.py"
+        "mirai/core/models/compressed_weights/contracts/shq_prism_int8mx_gpu.py",
+        "mirai/core/models/compressed_weights/contracts/shq_prism_activation.py",
+        "mirai/core/models/compressed_weights/contracts/shq_prism_activation_gpu.py"
       ],
       "default_off": true,
       "stateful": true,
