@@ -419,6 +419,206 @@ def test_cecar_replacement_preserves_ties_and_rejects_stale_generation():
         cache.reprioritize_ready({}, generation=0)
 
 
+def _trace_fixture(path, *, held_out=(1, 0, 1)):
+    from mirai.core.models.lingbot_video.cecar import CecarTraceRun
+    from mirai.core.moe.calibration.cecar import ReuseTraceWriter
+
+    class Router(torch.nn.Module):
+        def forward(self, indices):
+            return indices, torch.ones_like(indices, dtype=torch.float32)
+
+    class FFN(torch.nn.Module):
+        def __init__(self, cache, layout):
+            super().__init__()
+            self.router, self.cache, self.layout = Router(), cache, layout
+
+        def forward(self, indices):
+            selected, scores = self.router(indices)
+            for expert in selected.unique().tolist():
+                for key in self.layout.keys(expert, "cpu"):
+                    if self.cache.get(key) is None:
+                        self.cache.put(key, (torch.ones(1), torch.ones(1)))
+            return selected.float() * scores
+
+    layout = ExpertCacheLayout("layer", ("w1", "w2"), (0, 1, 2))
+    cache = ExpertDeviceCache(1024)
+    owner = SimpleNamespace(expert_cache_availability=lambda device: capture_cache_availability(cache, layout, device),
+                            has_logical_expert_aliases=lambda: False)
+    ffn = FFN(cache, layout).eval()
+    lineage = {"model_sha256": "a" * 64, "adapter_sha256": "b" * 64,
+               "scope": {"steps": 3, "cfg_scale": 1.0,
+                         "layers": [{"name": "layer", "mapping": [0, 1, 2]}]}}
+    trajectories = [{"split": "train", "prompt_sha256": "c" * 64, "request_sha256": "e" * 64, "seed": 7},
+                    {"split": "held_out", "prompt_sha256": "d" * 64, "request_sha256": "f" * 64, "seed": 8}]
+    execution = {"format": "mirai.cecar.execution", "version": 1, "dispatch": "vectorized",
+                 "preprocess": "host", "batched_dequant": True, "pair_dequant": False,
+                 "batched_gather": False, "gemm_forward": "auto",
+                 "layers": {"layer": {"access": "chunked_dequant", "chunk_size": 2}}}
+    writer = ReuseTraceWriter(path, lineage=lineage, trajectories=trajectories,
+                              transfer_accounting="cache_loads_only", execution=execution,
+                              max_bytes=100000, max_visits=6)
+    try:
+        for trajectory, routes in enumerate(((0, 1, 0), held_out)):
+            # Compare the same cold-start native execution with and without hooks.
+            cache.clear()
+            with torch.no_grad():
+                baseline = [ffn(torch.tensor([[expert]])) for expert in routes]
+            baseline_keys = tuple(cache._entries)
+            cache.clear()
+            run = CecarTraceRun([("layer", ffn, owner)], writer=writer, trajectory=trajectory,
+                                device=torch.device("cpu"), cache=cache, steps=3, branches=("cond",))
+            run.attach()
+            try:
+                with torch.no_grad():
+                    for step, expert in enumerate(routes):
+                        run.begin_branch(step, "cond")
+                        torch.testing.assert_close(ffn(torch.tensor([[expert]])), baseline[step], rtol=0, atol=0)
+                        run.end_branch()
+                run.finish()
+                assert tuple(cache._entries) == baseline_keys
+            finally:
+                run.close()
+            assert not ffn._forward_hooks and not ffn.router._forward_hooks
+        writer.finish(expected_visits=6)
+    finally:
+        writer.close()
+    return lineage
+
+
+def test_cecar_trace_causal_labels_censoring_split_seed_and_lineage(tmp_path):
+    from mirai.core.models.lingbot_video.cecar import require_cecar_execution_signature
+    from mirai.core.moe.calibration.cecar import fit_reuse_trace, inspect_reuse_trace, labeled_reuse_samples
+
+    path = tmp_path / "trace.jsonl"
+    lineage = _trace_fixture(path)
+    info = inspect_reuse_trace(path)
+    samples = list(labeled_reuse_samples(path, info))
+    assert ("train", [0.0, 0.0], False, 2) in samples
+    assert ("train", [0.0, 0.0], False, None) in samples
+    assert any(split == "train" and hot and distance == 1 for split, _, hot, distance in samples)
+    rng = torch.random.get_rng_state().clone()
+    options = dict(seed=19, capacity=2, capacity_scale=4, margin_index=1, strength=0.1,
+                   hidden_size=4, epochs=2, batch_size=3)
+    artifact, stats = fit_reuse_trace(path, **options)
+    assert torch.equal(torch.random.get_rng_state(), rng)
+    again, _ = fit_reuse_trace(path, **options)
+    assert artifact.weights == again.weights
+    assert stats["train"]["censored"] > 0 and stats["held_out"]["censored"] > 0
+    assert artifact.training["seed"] == 19
+    policy = SimpleNamespace(moe_dispatch="vectorized", moe_dispatch_preprocess="host", moe_batched_dequant=True,
+                             moe_pair_dequant=False, moe_batched_gather=False, moe_gemm_backend_forward="",
+                             moe_gemm_backend="auto")
+    pipeline = SimpleNamespace(_moe_optimization_policy=policy)
+    owner = SimpleNamespace(expert_weight_access="chunked_dequant", expert_dequant_chunk_size=2)
+    layers = [("layer", None, owner)]
+    require_cecar_execution_signature(artifact, pipeline, layers)
+    policy.moe_pair_dequant = True
+    with pytest.raises(ValueError, match="execution settings"):
+        require_cecar_execution_signature(artifact, pipeline, layers)
+    owner.expert_dequant_chunk_size = 3
+    policy.moe_pair_dequant = False
+    with pytest.raises(ValueError, match="execution settings"):
+        require_cecar_execution_signature(artifact, pipeline, layers)
+    require_cecar_execution_signature(_trained_artifact(), pipeline, layers)
+    damaged = copy.deepcopy(artifact.training)
+    damaged["execution"]["version"] = 2
+    with pytest.raises(ValueError, match="execution signature"):
+        ReusePredictorArtifact(**{**artifact.__dict__, "training": damaged}).validate()
+    artifact_path = tmp_path / "predictor.json"
+    artifact.save(artifact_path)
+    assert ReusePredictorArtifact.load(artifact_path, expected_lineage=lineage).weights == artifact.weights
+    with pytest.raises(ValueError, match="lineage"):
+        ReusePredictorArtifact.load(artifact_path, expected_lineage={**lineage, "adapter_sha256": "e" * 64})
+    other = tmp_path / "other.jsonl"
+    _trace_fixture(other, held_out=(0, 0, 0))
+    other_artifact, _ = fit_reuse_trace(other, **options)
+    assert artifact.weights == other_artifact.weights
+
+
+def test_cecar_trace_rejects_incomplete_tampered_and_replaced_inputs(tmp_path):
+    from mirai.core.moe.calibration.cecar import ReuseTraceWriter, inspect_reuse_trace, labeled_reuse_samples
+
+    path = tmp_path / "trace.jsonl"
+    _trace_fixture(path)
+    info = inspect_reuse_trace(path)
+    original = path.read_bytes()
+    path.write_bytes(original.replace(b'"selected_logical":[0]', b'"selected_logical":[1]', 1))
+    with pytest.raises(ValueError):
+        inspect_reuse_trace(path)
+    with pytest.raises(ValueError, match="changed"):
+        list(labeled_reuse_samples(path, info))
+    path.write_bytes(original.rsplit(b"\n", 2)[0] + b"\n")
+    with pytest.raises(ValueError, match="footer"):
+        inspect_reuse_trace(path)
+    overlap = tmp_path / "overlap.jsonl"
+    duplicate = [{"split": split, "prompt_sha256": "a" * 64, "request_sha256": "b" * 64, "seed": 1}
+                 for split in ("train", "held_out")]
+    writer = ReuseTraceWriter(overlap, lineage=info.lineage, trajectories=duplicate,
+                              transfer_accounting="cache_loads_only", execution=info.execution,
+                              max_bytes=100000, max_visits=6)
+    writer.close()
+    with pytest.raises(ValueError, match="disjoint"):
+        inspect_reuse_trace(overlap)
+    with pytest.raises(ValueError, match="size or visit bound"):
+        ReuseTraceWriter(tmp_path / "too-large.jsonl", lineage=info.lineage, trajectories=duplicate,
+                         transfer_accounting="cache_loads_only", execution=info.execution,
+                         max_bytes=2**31, max_visits=6)
+
+
+def test_cecar_trace_uses_physical_aliases_and_branch_local_histories():
+    from mirai.core.models.lingbot_video.cecar import CecarTraceRun
+
+    class Router(torch.nn.Module):
+        def forward(self, indices, scores, *, valid_token_mask):
+            return indices, scores
+
+    class FFN(torch.nn.Module):
+        def __init__(self, cache, layout):
+            super().__init__()
+            self.router, self.cache, self.layout = Router(), cache, layout
+
+        def forward(self, indices, scores, valid):
+            selected, weights = self.router(indices, scores, valid_token_mask=valid)
+            active = (weights != 0) & valid.reshape(-1, 1)
+            for logical in selected[active].unique().tolist():
+                physical = self.layout.logical_to_physical[logical]
+                for key in self.layout.keys(physical, "cpu"):
+                    if self.cache.get(key) is None:
+                        self.cache.put(key, (torch.ones(1), torch.ones(1)))
+            return weights
+
+    layout = ExpertCacheLayout("layer", ("w1", "w2"), (0, 0, 1))
+    cache = ExpertDeviceCache(1024)
+    owner = SimpleNamespace(expert_cache_availability=lambda device: capture_cache_availability(cache, layout, device),
+                            has_logical_expert_aliases=lambda: True)
+    ffn = FFN(cache, layout).eval()
+    rows = []
+    writer = SimpleNamespace(append=rows.append)
+    run = CecarTraceRun([("layer", ffn, owner)], writer=writer, trajectory=0,
+                        device=torch.device("cpu"), cache=cache, steps=2, branches=("cond", "uncond"))
+    run.attach()
+    try:
+        with torch.no_grad():
+            for step in range(2):
+                for branch in ("cond", "uncond"):
+                    run.begin_branch(step, branch)
+                    indices = torch.tensor([[0, 2], [1, 2]])
+                    scores = torch.tensor([[1.0, 0.0], [1.0, 1.0]])
+                    valid = torch.tensor([True, branch == "uncond"])
+                    ffn(indices, scores, valid)
+                    run.end_branch()
+        run.finish()
+    finally:
+        run.close()
+    assert rows[0]["selected_logical"] == [0, 1, 2]
+    assert rows[0]["executed_physical"] == [0]
+    assert rows[1]["executed_physical"] == [0, 1]
+    assert rows[1]["features"] == [[0.0, 0.0], [0.0, 0.0]]
+    assert rows[1]["hot"] == [True, False]
+    assert rows[2]["features"][0] == [1.0, 1.0]
+    assert rows[2]["features"][1] == [0.0, 0.0]
+
+
 def test_native_lingbot_selector_trains_mask_router_and_expert_coefficients():
     from mirai.core.models.lingbot_video.route_extensions import bind_lingbot_route_extensions
     from mirai.vendors.lingbot_video.transformer_lingbot_video import LingBotVideoRouter

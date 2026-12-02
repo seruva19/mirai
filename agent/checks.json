@@ -5,6 +5,11 @@
     {"path": "scripts/tools/calibrate_esea.py", "checks": ["moe_routing", "static", "training_lifecycle"]},
     {"path": "scripts/tools/calibrate_allot.py", "checks": ["inference", "static"]},
     {"path": "scripts/tools/calibrate_west.py", "checks": ["inference", "static"]},
+    {"path": "scripts/tools/calibrate_cecar.py", "checks": ["moe_adaptation", "model_family", "static"]},
+    {"path": "mirai/core/moe/calibration/cecar.py", "checks": ["moe_adaptation", "static"]},
+    {"path": "mirai/core/models/lingbot_video/cecar.py", "checks": ["moe_adaptation", "model_family", "static"]},
+    {"path": "mirai/core/models/lingbot_video/cecar_calibration.py", "checks": ["moe_adaptation", "model_family", "static"]},
+    {"path": "mirai/core/models/lingbot_video/contracts/cecar_trace_gpu.py", "checks": ["model_family", "residency", "static"]},
     {"path": "mirai/core/training/calibration/allot.py", "checks": ["inference", "static"]},
     {"path": "mirai/core/training/calibration/esea.py", "checks": ["moe_routing", "static", "training_lifecycle"]},
     {"path": "mirai/core/moe/calibration/diet.py", "checks": ["compressed_weights", "moe_routing", "static"]},
@@ -286,7 +291,7 @@
     },
     {
       "name": "moe_adaptation",
-      "paths": ["mirai/core/training/policies/", "mirai/core/moe/adaptation/cache_aware_router.py", "mirai/core/moe/contracts/cache_aware_router.py"],
+      "paths": ["mirai/core/training/policies/", "mirai/core/moe/adaptation/cache_aware_router.py", "mirai/core/moe/calibration/cecar.py", "mirai/core/models/lingbot_video/cecar.py", "mirai/core/models/lingbot_video/cecar_calibration.py", "scripts/tools/calibrate_cecar.py", "mirai/core/moe/contracts/cache_aware_router.py"],
       "commands": [
         "python -m pytest mirai/core/moe/contracts/cache_aware_router.py -q",
         "python -m pytest mirai/core/training/policies/contracts/specialization.py mirai/core/training/policies/contracts/dispersive_loss.py mirai/core/training/policies/contracts/simbal.py mirai/core/moe/contracts/selective_sinkhorn.py mirai/core/moe/contracts/prototypical_routing.py mirai/core/moe/contracts/sharp_moe.py mirai/core/moe/contracts/mixture_of_depths.py mirai/core/training/policies/contracts/diversity.py mirai/core/training/policies/contracts/expert_dropout.py mirai/core/training/policies/contracts/router_temperature.py mirai/core/training/policies/contracts/distillation.py mirai/core/training/policies/contracts/stage_schedule.py mirai/core/training/policies/contracts/domain_specialization.py mirai/core/training/policies/contracts/moe_token_chunking.py mirai/core/training/policies/contracts/representation_preservation.py -q"
@@ -368,7 +373,7 @@
         "python -m pytest mirai/core/moe/contracts/fused_gated_moe_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/temporal_expert_cache.py -q",
         "python -m pytest mirai/core/moe/contracts/expert_miss_surrogate.py mirai/core/moe/contracts/expert_miss_surrogate_gpu.py -q",
-        "python -m pytest mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py -q",
+        "python -m pytest mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py mirai/core/models/lingbot_video/contracts/cecar_trace_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/dynamic_expert_folding.py mirai/core/moe/contracts/dynamic_expert_folding_gpu.py -q",
         "python -m pytest mirai/core/training/residency/contracts/unified_paged_pool.py mirai/core/training/residency/contracts/unified_paged_pool_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/hetero_cpu_gpu_balance.py mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py -q"

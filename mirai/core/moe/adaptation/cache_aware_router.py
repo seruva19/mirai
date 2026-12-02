@@ -543,6 +543,27 @@ def _cecar_digest(value: Any) -> str:
                                      allow_nan=False).encode()).hexdigest()
 
 
+def validate_cecar_execution_signature(value: Any) -> None:
+    """Validate the versioned execution settings affecting cache observations."""
+    if (not isinstance(value, dict)
+            or set(value) != {"format", "version", "dispatch", "preprocess", "batched_dequant",
+                              "pair_dequant", "batched_gather", "gemm_forward", "layers"}
+            or value["format"] != "mirai.cecar.execution" or type(value["version"]) is not int
+            or value["version"] != 1 or not isinstance(value["dispatch"], str)
+            or value["dispatch"] not in {"vectorized", "legacy"} or value["preprocess"] != "host"
+            or any(type(value[key]) is not bool for key in ("batched_dequant", "pair_dequant", "batched_gather"))
+            or not isinstance(value["gemm_forward"], str) or value["gemm_forward"] not in {"auto", "bmm"}
+            or not isinstance(value["layers"], dict) or not 1 <= len(value["layers"]) <= 4096):
+        raise ValueError("Invalid CECAR trace execution signature.")
+    for name, layer in value["layers"].items():
+        if (not isinstance(name, str) or not name or not isinstance(layer, dict)
+                or set(layer) != {"access", "chunk_size"} or not isinstance(layer["access"], str)
+                or layer["access"] not in {"active_dequant", "chunked_dequant"}
+                or type(layer["chunk_size"]) is not int or layer["chunk_size"] < 0
+                or (layer["access"] == "chunked_dequant" and layer["chunk_size"] < 1)):
+            raise ValueError("Invalid CECAR trace expert execution settings.")
+
+
 @dataclass(frozen=True)
 class ReusePredictorArtifact:
     """Trained predictor and the exact model and inference scope of its traces."""
@@ -577,14 +598,36 @@ class ReusePredictorArtifact:
                 or type(self.strength) not in (int, float) or not math.isfinite(self.strength)
                 or self.strength < 0):
             raise ValueError("CECAR artifact lineage or predictor parameters are invalid.")
+        legacy_keys = {"examples", "steps", "data_sha256"}
+        trace_keys = legacy_keys | {"seed", "epochs", "batch_size", "learning_rate",
+                                    "censored", "trace_sha256", "held_out_sha256", "execution"}
         if (not isinstance(self.training, dict)
-                or set(self.training) != {"examples", "steps", "data_sha256"}
+                or set(self.training) not in (legacy_keys, trace_keys)
                 or type(self.training["examples"]) is not int or self.training["examples"] < 1
                 or type(self.training["steps"]) is not int or self.training["steps"] < 1
                 or not isinstance(self.training["data_sha256"], str)
                 or len(self.training["data_sha256"]) != 64
                 or any(c not in "0123456789abcdef" for c in self.training["data_sha256"])):
             raise ValueError("CECAR artifact requires trained predictor provenance.")
+        if set(self.training) == trace_keys and (
+                any(type(self.training[key]) is not int or self.training[key] < 0
+                    for key in ("seed", "censored"))
+                or any(type(self.training[key]) is not int or self.training[key] < 1
+                       for key in ("epochs", "batch_size"))
+                or type(self.training["learning_rate"]) not in (int, float)
+                or not math.isfinite(self.training["learning_rate"])
+                or self.training["learning_rate"] <= 0
+                or any(not isinstance(self.training[key], str) or len(self.training[key]) != 64
+                       or any(c not in "0123456789abcdef" for c in self.training[key])
+                       for key in ("trace_sha256", "held_out_sha256"))):
+            raise ValueError("CECAR trace training provenance is invalid.")
+        if set(self.training) == trace_keys:
+            validate_cecar_execution_signature(self.training["execution"])
+            layers = self.lineage["scope"].get("layers")
+            if (not isinstance(layers, list) or any(not isinstance(layer, dict) or not isinstance(layer.get("name"), str)
+                                                    for layer in layers)
+                    or {layer["name"] for layer in layers} != set(self.training["execution"]["layers"])):
+                raise ValueError("CECAR execution signature does not match artifact topology.")
         _cecar_digest(self.lineage)
         with torch.random.fork_rng(devices=[]):
             scorer = ReuseDistanceScorer(self.hidden_size)
@@ -639,7 +682,7 @@ def train_reuse_predictor(*, features: torch.Tensor, hot_targets: torch.Tensor,
                           cold_targets: torch.Tensor, lineage: dict[str, Any],
                           capacity: int, capacity_scale: int, margin_index: int,
                           strength: float, hidden_size: int = 32, steps: int = 100,
-                          learning_rate: float = 0.001) -> ReusePredictorArtifact:
+                          learning_rate: float = 0.001, seed: int = 0) -> ReusePredictorArtifact:
     """Fit regressors to measured physical reuse-distance observations.
 
     Features use the inverse-recency and normalized-frequency columns returned
@@ -649,7 +692,7 @@ def train_reuse_predictor(*, features: torch.Tensor, hot_targets: torch.Tensor,
     if (features.ndim != 2 or features.shape[1] != 2 or features.shape[0] < 1
             or hot_targets.shape != (features.shape[0],) or cold_targets.shape != hot_targets.shape
             or type(steps) is not int or steps < 1 or not math.isfinite(float(learning_rate))
-            or learning_rate <= 0):
+            or learning_rate <= 0 or type(seed) is not int or not 0 <= seed < 2**63):
         raise ValueError("Invalid CECAR training observations or optimizer settings.")
     values = tuple(t.detach().to(device="cpu", dtype=torch.float32).contiguous()
                    for t in (features, hot_targets, cold_targets))
@@ -660,7 +703,9 @@ def train_reuse_predictor(*, features: torch.Tensor, hot_targets: torch.Tensor,
     for value in values:
         digest.update(str(tuple(value.shape)).encode())
         digest.update(value.numpy().tobytes())
-    scorer = ReuseDistanceScorer(hidden_size)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(seed)
+        scorer = ReuseDistanceScorer(hidden_size)
     optimizer = torch.optim.Adam(scorer.parameters(), lr=float(learning_rate))
     for _ in range(steps):
         optimizer.zero_grad()

@@ -15,7 +15,9 @@ from mirai.core.moe.adaptation.cache_aware_router import (
     ReuseHistory,
     ReusePredictorArtifact,
     cecar_logit_selection,
+    validate_cecar_execution_signature,
 )
+from mirai.core.moe.calibration.cecar import ReuseTraceWriter
 from mirai.core.moe.routing.esea_schedule import fingerprint_model
 from mirai.vendors.lingbot_video.transformer_lingbot_video import LingBotVideoSparseMoeBlock
 
@@ -89,6 +91,30 @@ def cecar_lineage(pipeline: Any, *, device: Any, scope: dict[str, Any]) -> dict[
             "adapter_sha256": west_adapter_signature(pipeline.transformer),
             "scope": {**scope, "cache_bytes": int(pipeline._expert_device_cache.snapshot()["capacity_bytes"]),
                       "layers": topology}}
+
+
+def cecar_execution_signature(pipeline: Any, layers: list[tuple[str, Any, Any]]) -> dict[str, Any]:
+    """Record the expert paths that determine physical cache observations."""
+    policy = pipeline._moe_optimization_policy
+    signature = {
+        "format": "mirai.cecar.execution", "version": 1,
+        "dispatch": policy.moe_dispatch, "preprocess": policy.moe_dispatch_preprocess,
+        "batched_dequant": policy.moe_batched_dequant, "pair_dequant": policy.moe_pair_dequant,
+        "batched_gather": policy.moe_batched_gather,
+        "gemm_forward": policy.moe_gemm_backend_forward or policy.moe_gemm_backend,
+        "layers": {name: {"access": owner.expert_weight_access,
+                          "chunk_size": owner.expert_dequant_chunk_size}
+                   for name, _ffn, owner in layers},
+    }
+    validate_cecar_execution_signature(signature)
+    return signature
+
+
+def require_cecar_execution_signature(artifact: ReusePredictorArtifact, pipeline: Any,
+                                      layers: list[tuple[str, Any, Any]]) -> None:
+    expected = artifact.training.get("execution")
+    if expected is not None and expected != cecar_execution_signature(pipeline, layers):
+        raise ValueError("CECAR predictor expert execution settings do not match its training traces.")
 
 
 class CecarRun:
@@ -185,6 +211,7 @@ def cecar_execution(pipeline: Any, *, device: Any, scope: dict[str, Any],
     layers = _layers(pipeline, target)
     lineage = cecar_lineage(pipeline, device=target, scope=scope)
     artifact = ReusePredictorArtifact.load(artifact_path, expected_lineage=lineage)
+    require_cecar_execution_signature(artifact, pipeline, layers)
     if any(artifact.margin_index > int(ffn.router.num_experts) for _, ffn, _ in layers):
         raise ValueError("CECAR margin exceeds router expert count.")
     pipeline._expert_device_cache.clear()
@@ -210,3 +237,135 @@ def cecar_execution(pipeline: Any, *, device: Any, scope: dict[str, Any],
             handle.remove()
         for router, name in installed:
             router.set_route_selection_extension(layer_name=name, selector=None)
+
+
+_TRANSFER_COUNTERS = {
+    "requests": "transfer_request_calls", "requested_rows": "transfer_requested_rows",
+    "hit_rows": "transfer_hit_rows", "miss_rows": "transfer_miss_rows",
+    "unique_rows": "transfer_unique_rows", "bytes": "transfer_bytes",
+}
+
+
+class CecarTraceRun:
+    """Observe a single native trajectory without selecting routes or changing LRU."""
+
+    def __init__(self, layers: list[tuple[str, Any, Any]], *, writer: ReuseTraceWriter,
+                 trajectory: int, device: torch.device, cache: Any, steps: int, branches: tuple[str, ...]) -> None:
+        self.layers, self.writer, self.trajectory = layers, writer, trajectory
+        self.device, self.cache, self.steps, self.branches = device, cache, steps, branches
+        self.generation, ready = cache.availability_snapshot()
+        if ready:
+            raise ValueError("CECAR trace requires a cold expert cache for every prompt.")
+        self.histories: dict[tuple[str, str], ReuseHistory] = {}
+        self.handles: list[Any] = []
+        self.branch = ""
+        self.step = -1
+        self.next_call = 0
+        self.next_layer = 0
+        self.pending: tuple[Any, ...] | None = None
+
+    def attach(self) -> None:
+        if self.handles:
+            raise RuntimeError("CECAR trace hooks are already attached.")
+        try:
+            for index, (_name, ffn, _owner) in enumerate(self.layers):
+                def router_hook(_module, _args, kwargs, output, index=index):
+                    self._routed(index, kwargs, output)
+                self.handles.append(ffn.router.register_forward_hook(router_hook, with_kwargs=True))
+                self.handles.append(ffn.register_forward_hook(
+                    lambda _module, _args, _output, index=index: self._executed(index)))
+        except BaseException:
+            self.close()
+            raise
+
+    def begin_branch(self, step: int, branch: str) -> None:
+        expected = (self.next_call // len(self.branches), self.branches[self.next_call % len(self.branches)])
+        if (self.branch or (step, branch) != expected or step >= self.steps
+                or self.cache.availability_snapshot()[0] != self.generation):
+            raise ValueError("CECAR trace branch or cache generation changed.")
+        self.branch, self.step, self.next_layer = branch, step, 0
+
+    def _routed(self, index: int, kwargs: dict[str, Any], output: Any) -> None:
+        if (torch.is_grad_enabled() or not self.branch or self.pending is not None or index != self.next_layer
+                or not isinstance(output, tuple) or len(output) < 2):
+            raise RuntimeError("CECAR trace needs one ordered inference visit per layer.")
+        name, _ffn, owner = self.layers[index]
+        indices, scores = output[:2]
+        if (not isinstance(indices, torch.Tensor) or not isinstance(scores, torch.Tensor)
+                or indices.ndim != 2 or scores.shape != indices.shape
+                or indices.device != self.device or not bool(torch.isfinite(scores).all())
+                or bool((scores < 0).any())):
+            raise ValueError("CECAR trace received invalid native routes.")
+        before = owner.expert_cache_availability(self.device)
+        mapping = before.layout.logical_to_physical
+        count = max((x for x in mapping if x is not None), default=-1) + 1
+        if before.generation != self.generation or count < 1 or any(x is None for x in mapping):
+            raise ValueError("CECAR trace expert layout or cache generation changed.")
+        selected = sorted(int(x) for x in indices.unique().cpu().tolist())
+        if any(not 0 <= x < len(mapping) for x in selected):
+            raise ValueError("CECAR trace selected an invalid logical expert.")
+        if owner.has_logical_expert_aliases():
+            # Aliased dispatch suppresses zero-score routes after the padding mask.
+            active = scores != 0
+            valid = kwargs.get("valid_token_mask")
+            if valid is not None:
+                active = active & torch.as_tensor(valid, device=indices.device, dtype=torch.bool).reshape(-1, 1)
+            active_ids = indices[active].unique().cpu().tolist()
+        else:
+            active_ids = selected
+        physical = sorted({mapping[int(x)] for x in active_ids})
+        sequence = f"{name}/{self.branch}"
+        history = self.histories.setdefault((name, self.branch), ReuseHistory(
+            sequence=sequence, generation=self.generation, physical_experts=count))
+        hot = [all(key in before.ready_keys for key in before.layout.keys(i, before.device))
+               for i in range(count)]
+        counters = self.cache.snapshot()
+        self.pending = (before, history, history.features().tolist(), hot, selected, physical,
+                        {key: int(counters[value]) for key, value in _TRANSFER_COUNTERS.items()})
+
+    def _executed(self, index: int) -> None:
+        if self.pending is None or index != self.next_layer or not self.branch:
+            raise RuntimeError("CECAR trace observed an unpaired expert execution.")
+        name, _ffn, owner = self.layers[index]
+        before, history, features, hot, selected, physical, counters = self.pending
+        after = owner.expert_cache_availability(self.device)
+        mapping = before.layout.logical_to_physical
+        representatives = [next(i for i in selected if mapping[i] == p) for p in physical]
+        history.record_executed(representatives, before=before, after=after, sequence=f"{name}/{self.branch}")
+        snapshot = self.cache.snapshot()
+        loads = {key: int(snapshot[value]) - counters[key] for key, value in _TRANSFER_COUNTERS.items()}
+        if any(value < 0 for value in loads.values()):
+            raise ValueError("CECAR cache counters changed unexpectedly.")
+        self.writer.append({"trajectory": self.trajectory, "step": self.step, "branch": self.branch,
+                            "layer": name, "features": features, "hot": hot,
+                            "selected_logical": selected, "executed_physical": physical,
+                            "cache_loads": loads})
+        self.pending = None
+        self.next_layer += 1
+
+    def end_branch(self) -> None:
+        if not self.branch or self.pending is not None or self.next_layer != len(self.layers):
+            raise RuntimeError("CECAR trace branch is incomplete.")
+        self.next_call += 1
+        self.branch = ""
+
+    def finish(self) -> None:
+        if (self.branch or self.pending is not None or self.next_call != self.steps * len(self.branches)
+                or self.cache.availability_snapshot()[0] != self.generation):
+            raise ValueError("CECAR trace trajectory is incomplete.")
+
+    def close(self) -> None:
+        for handle in self.handles:
+            handle.remove()
+        self.handles.clear()
+
+
+def trace_transfer_accounting(layers: list[tuple[str, Any, Any]], device: torch.device) -> str:
+    """Classify counted cache loads; direct and singleton transfers can bypass the counters."""
+    if device.type == "cuda" and all(
+            getattr(owner, f"{p}_int8").device.type == "cpu"
+            and getattr(owner, f"{p}_scale").device.type == "cpu"
+            and getattr(owner, f"{p}_scale").dtype == torch.float32
+            for _, _, owner in layers for p in owner.expert_mlp_spec.tensor_names):
+        return "cpu_to_cuda_cache_load_subset"
+    return "cache_loads_only"
