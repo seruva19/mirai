@@ -6,6 +6,7 @@
     {"path": "scripts/tools/calibrate_allot.py", "checks": ["inference", "static"]},
     {"path": "scripts/tools/calibrate_west.py", "checks": ["inference", "static"]},
     {"path": "scripts/tools/calibrate_cecar.py", "checks": ["moe_adaptation", "model_family", "static"]},
+    {"path": "scripts/tools/calibrate_learned_expert_prefetch.py", "checks": ["residency", "static"]},
     {"path": "mirai/core/moe/calibration/cecar.py", "checks": ["moe_adaptation", "static"]},
     {"path": "mirai/core/models/lingbot_video/cecar.py", "checks": ["moe_adaptation", "model_family", "static"]},
     {"path": "mirai/core/models/lingbot_video/cecar_calibration.py", "checks": ["moe_adaptation", "model_family", "static"]},
@@ -42,6 +43,8 @@
     {"path": "mirai/core/moe/runtime/expert_tier_cache.py", "checks": ["residency", "static"]},
     {"path": "mirai/core/moe/contracts/temporal_expert_cache.py", "checks": ["residency", "static"]},
     {"path": "mirai/core/models/lingbot_video/learned_expert_prefetch.py", "checks": ["model_family", "residency", "static"]},
+    {"path": "mirai/core/models/lingbot_video/learned_expert_predictor.py", "checks": ["model_family", "residency", "static"]},
+    {"path": "mirai/core/models/lingbot_video/learned_expert_calibration.py", "checks": ["model_family", "residency", "static"]},
     {"path": "mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py", "checks": ["model_family", "residency", "static"]},
     {"path": "mirai/core/moe/runtime/dynamic_expert_folding.py", "checks": ["moe_routing", "residency", "static"]},
     {"path": "mirai/core/moe/contracts/dynamic_expert_folding.py", "checks": ["moe_routing", "residency", "static"]},
@@ -365,7 +368,7 @@
     },
     {
       "name": "residency",
-      "paths": ["mirai/core/training/residency/", "mirai/core/models/compressed_weights/packed/", "scripts/agent/probe_moe_runtime.py", "scripts/agent/calibrate_hetero_experts.py", "mirai/core/moe/runtime/relay_recompute.py", "mirai/core/moe/contracts/relay_recompute.py", "mirai/core/moe/contracts/relay_recompute_gpu.py", "mirai/core/moe/runtime/temporal_expert_cache.py", "mirai/core/moe/runtime/expert_tier_cache.py", "mirai/core/moe/contracts/temporal_expert_cache.py", "mirai/core/moe/runtime/hetero_cpu_gpu_balance.py", "mirai/core/moe/contracts/hetero_cpu_gpu_balance.py", "mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py", "mirai/core/models/compressed_weights/execution/fp8_cpu.py", "mirai/core/models/compressed_weights/execution/fp8_cpu_avx512.cpp"],
+      "paths": ["mirai/core/training/residency/", "mirai/core/models/compressed_weights/packed/", "scripts/agent/probe_moe_runtime.py", "scripts/agent/calibrate_hetero_experts.py", "scripts/tools/calibrate_learned_expert_prefetch.py", "mirai/core/models/lingbot_video/learned_expert_prefetch.py", "mirai/core/models/lingbot_video/learned_expert_predictor.py", "mirai/core/models/lingbot_video/learned_expert_calibration.py", "mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py", "mirai/core/moe/runtime/relay_recompute.py", "mirai/core/moe/contracts/relay_recompute.py", "mirai/core/moe/contracts/relay_recompute_gpu.py", "mirai/core/moe/runtime/temporal_expert_cache.py", "mirai/core/moe/runtime/expert_tier_cache.py", "mirai/core/moe/contracts/temporal_expert_cache.py", "mirai/core/moe/runtime/hetero_cpu_gpu_balance.py", "mirai/core/moe/contracts/hetero_cpu_gpu_balance.py", "mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py", "mirai/core/models/compressed_weights/execution/fp8_cpu.py", "mirai/core/models/compressed_weights/execution/fp8_cpu_avx512.cpp"],
       "commands": [
         "python -m pytest tests/test_block_swap_release.py mirai/core/training/residency/contracts/block_swap.py mirai/core/training/residency/contracts/tape_sac.py mirai/core/training/residency/contracts/tape_sac_gpu.py mirai/core/training/residency/contracts/h2d_ring.py mirai/core/training/residency/contracts/device_residency.py mirai/core/training/residency/contracts/pinned_host_budget.py mirai/core/models/compressed_weights/packed/contracts/residency.py -q",
         "python -m pytest mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming.py mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming_gpu.py -q",

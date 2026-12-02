@@ -4579,7 +4579,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         return cecar_execution(self, device=device, scope=scope, artifact_path=artifact_path)
 
     @contextmanager
-    def temporal_expert_execution(self, inference: Any, device: Any):
+    def temporal_expert_execution(self, inference: Any, device: Any, *,
+                                  scope: dict[str, Any] | None = None, pair_observer: Any = None):
         """Bind one generation to the supported packed expert execution seam."""
         from mirai.core.moe.runtime.temporal_expert_cache import TemporalExpertLayer, TemporalExpertRun
 
@@ -4591,6 +4592,11 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         use_features = bool(inference.temporal_expert_feature_cache)
         use_prefetch = self._moe_optimization_policy.expert_device_cache_policy in {"oled_temporal", "mira_hot_stage"}
         use_learned = bool(getattr(inference, "learned_expert_prefetch", False))
+        predictor_path = str(getattr(inference, "learned_expert_prefetch_predictor_path", "") or "").strip()
+        if (predictor_path or pair_observer is not None) and not use_learned:
+            raise ValueError("Cross-step prediction requires learned expert prefetch.")
+        if predictor_path and pair_observer is not None:
+            raise ValueError("Cross-step calibration requires an empty predictor path.")
         recovery_path = str(getattr(inference, "expert_miss_surrogate_path", "") or "").strip()
         folding_mode = str(getattr(inference, "expert_folding_mode", "off")).strip().lower()
         if folding_mode not in {"off", "video_warmup_pruning", "scalar_folding"}:
@@ -4729,7 +4735,16 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             if use_learned:
                 from mirai.core.models.lingbot_video.learned_expert_prefetch import LearnedExpertPrefetchRun
 
-                learned_run = LearnedExpertPrefetchRun(self.transformer, run)
+                predictor = None
+                if predictor_path:
+                    from mirai.core.models.lingbot_video.learned_expert_predictor import (
+                        load_predictor, predictor_lineage,
+                    )
+
+                    lineage = predictor_lineage(self, tuple(layers), target, scope)
+                    predictor = load_predictor(predictor_path, lineage=lineage, device=target)
+                learned_run = LearnedExpertPrefetchRun(self.transformer, run, predictor=predictor,
+                                                       pair_observer=pair_observer)
                 learned_run.attach()
             yield learned_run if learned_run is not None else run
         finally:

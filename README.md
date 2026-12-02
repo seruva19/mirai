@@ -534,7 +534,9 @@ configuration and compatibility rules are documented in
   paired runs for output parity, traffic, latency and peak memory.
 - **Learned expert prefetch** — Experimental, default-off LingBot inference uses
   checkpointed joint cache scorers to prefetch pinned expert weights without
-  changing native routes. Evaluate traffic and resource cost with paired runs.
+  changing native routes. An optional predictor calibrated on same-branch
+  denoising trajectories can prefetch the first layer on the next step.
+  Evaluate traffic and resource cost with paired runs.
 - **Cache-aware expert miss coalescing** — Batched gather resolves device-cache
   hits without transfer, deduplicates repeated routed misses, and moves the
   supported unique miss set as one exact batch with a per-expert fallback. Its

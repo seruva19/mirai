@@ -217,6 +217,8 @@ class TemporalExpertLayer:
 class TemporalExpertRun:
     """Per-generation owner of branch feature state and route-count transfers."""
 
+    PREFETCH_LIMIT = 64
+
     def __init__(
         self,
         layers: tuple[TemporalExpertLayer, ...],
@@ -301,7 +303,7 @@ class TemporalExpertRun:
                 self._history = TemporalRouteHistory(max_layers=2 * len(layers), max_experts=max_experts)
                 self._history.begin_clip(self.clip)
             self._prefetcher = TemporalWeightPrefetcher(
-                prefetch_cache, planner, max_prefetch=64
+                prefetch_cache, planner, max_prefetch=self.PREFETCH_LIMIT
             )
             self._prefetcher.begin_clip(self.clip)
             for layer in layers:
@@ -477,6 +479,12 @@ class TemporalExpertRun:
     @property
     def prefetch_limit(self) -> int:
         return 0 if self._prefetcher is None else self._prefetcher.max_prefetch
+
+    def prediction_generation(self) -> int:
+        """Return the physical cache generation used by prediction state."""
+        if self._prefetcher is None:
+            raise RuntimeError("Expert weight prefetch is not active.")
+        return self._prefetcher.cache.generation()
 
     def active_lineage(self, layer_name: str) -> TemporalExpertLineage:
         if not self._branch or layer_name not in self._layer_by_name:

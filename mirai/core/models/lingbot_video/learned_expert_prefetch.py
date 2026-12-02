@@ -38,6 +38,15 @@ def _spatial_priority(tokens, successors, weight):
     return result
 
 
+def _mean_pairs(values: torch.Tensor, offsets: torch.Tensor, *, probabilities: bool = False) -> torch.Tensor:
+    """Pool paired video tokens without retaining token-sized intermediates."""
+    result = torch.zeros(values.shape[1], dtype=torch.float32, device=values.device)
+    for start in range(0, offsets.numel(), _PAIR_CHUNK):
+        chunk = values.index_select(0, offsets[start:start + _PAIR_CHUNK]).float()
+        result.add_((chunk.softmax(dim=-1) if probabilities else chunk).sum(dim=0))
+    return result / offsets.numel()
+
+
 def _rank_scores(scores: torch.Tensor, count: int, *, base: int) -> tuple[tuple[int, int], ...]:
     """Use deterministic expert-id tie breaking and integer cache priorities."""
     if scores.ndim != 1 or type(count) is not int or count < 0:
@@ -52,7 +61,9 @@ def _rank_scores(scores: torch.Tensor, count: int, *, base: int) -> tuple[tuple[
 class LearnedExpertPrefetchRun:
     """One generation's branch-local predictions and router-hook lifetime."""
 
-    def __init__(self, transformer: torch.nn.Module, residency: Any) -> None:
+    def __init__(self, transformer: torch.nn.Module, residency: Any, *,
+                 predictor: tuple[torch.Tensor, torch.Tensor] | None = None,
+                 pair_observer: Any = None) -> None:
         self.transformer = transformer
         self.residency = residency
         self._signature = module_version_signature(transformer)
@@ -62,6 +73,12 @@ class LearnedExpertPrefetchRun:
         self._layout = None
         self._next_index = 0
         self._ahead = None
+        self._predictor = predictor
+        self._pair_observer = pair_observer
+        self._carry: dict[str, tuple[Any, ...]] = {}
+        self._matched = None
+        self._produced = None
+        self._observation = None
         self._routers = []
         modules = dict(transformer.named_modules())
         for layer in residency.layers:
@@ -85,6 +102,15 @@ class LearnedExpertPrefetchRun:
             for index, (_, _router, _temporal, spatial) in enumerate(self._routers):
                 if spatial.target_layer != self._routers[(index + 1) % len(self._routers)][0]:
                     raise ValueError("Learned spatial scorer target topology does not match.")
+        if predictor is not None:
+            weight, bias = predictor
+            first = self._routers[0][2]
+            last = self._routers[-1][2]
+            if (weight.shape != (first.weight.shape[0], last.weight.shape[1])
+                    or bias.shape != (first.weight.shape[0],)
+                    or weight.device != residency.device or bias.device != residency.device
+                    or not bool(torch.isfinite(weight).all()) or not bool(torch.isfinite(bias).all())):
+                raise ValueError("Cross-step predictor does not match the expert topology.")
 
     def attach(self) -> None:
         if self._handles or getattr(self.transformer, "_mirai_learned_prefetch_run", None) is not None:
@@ -115,6 +141,9 @@ class LearnedExpertPrefetchRun:
         self._layout = None
         self._next_index = 0
         self._ahead = None
+        self._matched = None
+        self._produced = None
+        self._observation = None
 
     def set_layout(self, token_count: int, predecessors: torch.Tensor, successors: torch.Tensor) -> None:
         if (not self._branch or self._layout is not None or type(token_count) is not int or token_count < 1
@@ -123,6 +152,25 @@ class LearnedExpertPrefetchRun:
                 or predecessors.device != self.residency.device or successors.device != self.residency.device):
             raise ValueError("Learned prefetch received an invalid or repeated native token layout.")
         self._layout = (token_count, predecessors, successors)
+        prior = self._carry.pop(self._branch, None)
+        if prior is None:
+            return
+        previous_step, previous_layout, generation, features, scores = prior
+        same_layout = (previous_layout[0] == token_count
+                       and torch.equal(previous_layout[1], predecessors)
+                       and torch.equal(previous_layout[2], successors))
+        if (previous_step != self._step - 1 or not same_layout or predecessors.numel() == 0
+                or generation != self.residency.prediction_generation()):
+            return
+        self._matched = features
+        if scores is not None:
+            projections = self.residency.layers[0].owner.expert_mlp_spec.tensor_names
+            budget = self.residency.prefetch_limit // len(projections)
+            if budget < 1:
+                raise ValueError("The prefetch bound cannot hold one complete expert.")
+            count = min(budget, self._routers[0][2].capacity, int(scores.numel()))
+            lineage = self.residency.active_lineage(self.residency.layers[0].name)
+            self.residency.schedule_predictions({lineage: _rank_scores(scores, count, base=2 * budget + 1)})
 
     def _observe(self, index: int, inputs: tuple[Any, ...], output: Any) -> None:
         if (not self._branch or self._layout is None or index != self._next_index
@@ -141,6 +189,19 @@ class LearnedExpertPrefetchRun:
         if predecessors.numel() == 0:
             self._ahead = None
             return
+
+        if index == 0 and self._matched is not None and self._pair_observer is not None:
+            self._observation = (self._branch, self._step, self._matched,
+                                 _mean_pairs(logits, successors, probabilities=True), self._layout)
+        if index == len(self._routers) - 1 and (self._predictor is not None or self._pair_observer is not None):
+            features = _mean_pairs(tokens, predecessors)
+            scores = None
+            if self._predictor is not None:
+                weight, bias = self._predictor
+                with torch.amp.autocast(tokens.device.type, enabled=False):
+                    scores = F.linear(features, weight, bias)
+            layout = (token_count, predecessors.clone(), successors.clone())
+            self._produced = (self._step, layout, self.residency.prediction_generation(), features, scores)
 
         current = _temporal_priority(tokens, logits, predecessors, temporal.weight)
         if self._ahead is not None:
@@ -176,10 +237,17 @@ class LearnedExpertPrefetchRun:
             raise RuntimeError("Learned prefetch did not visit every native expert layer.")
         self._check_version()
         self.residency.end_branch()
+        if self._observation is not None:
+            self._pair_observer(*self._observation)
+        if self._produced is not None:
+            self._carry[self._branch] = self._produced
         self._last_steps[self._branch] = self._step
         self._branch = ""
         self._layout = None
         self._ahead = None
+        self._matched = None
+        self._produced = None
+        self._observation = None
 
     def close(self) -> None:
         for handle in self._handles:
@@ -189,6 +257,10 @@ class LearnedExpertPrefetchRun:
             del self.transformer._mirai_learned_prefetch_run
         self._layout = None
         self._ahead = None
+        self._carry.clear()
+        self._matched = None
+        self._produced = None
+        self._observation = None
         self._branch = ""
 
 

@@ -55,6 +55,7 @@ class _Residency:
         self.prefetch_limit = 6
         self.branch = ""
         self.requests = []
+        self.generation = 0
 
     def begin_branch(self, step, branch):
         self.branch = branch
@@ -64,6 +65,9 @@ class _Residency:
 
     def schedule_predictions(self, predictions):
         self.requests.append(predictions)
+
+    def prediction_generation(self):
+        return self.generation
 
     def end_branch(self):
         self.branch = ""
@@ -88,6 +92,9 @@ def test_learned_prefetch_config_is_explicit_and_excludes_other_residency_polici
         "inference": {"learned_expert_prefetch": True},
     }
     assert TrainingConfig.from_dict(config).inference.learned_expert_prefetch is True
+    assert TrainingConfig.from_dict(config).inference.learned_expert_prefetch_predictor_path == ""
+    with pytest.raises(ConfigError, match="requires learned_expert_prefetch"):
+        TrainingConfig.from_dict({"inference": {"learned_expert_prefetch_predictor_path": "model.pt"}})
     with pytest.raises(ConfigError, match="excludes feature reuse"):
         TrainingConfig.from_dict({**config, "inference": {
             "learned_expert_prefetch": True, "temporal_expert_feature_cache": True,
@@ -167,6 +174,134 @@ def test_learned_hook_rejects_out_of_order_visits_and_cleans_up():
     assert all(not block.ffn.router._forward_hooks for block in model.blocks)
 
 
+def test_cross_step_prefetch_pairs_same_cfg_branch_after_layout_before_first_router():
+    model, layers = _model_and_layers()
+    residency = _Residency(layers)
+    observations = []
+    weight = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]])
+    run = LearnedExpertPrefetchRun(model, residency, predictor=(weight, torch.zeros(3)),
+                                   pair_observer=lambda *args: observations.append(args))
+    previous, following = torch.tensor([0, 1]), torch.tensor([2, 3])
+    cond = torch.tensor([[2.0, 0.0]] * 5)
+    uncond = torch.tensor([[0.0, 2.0]] * 5)
+    run.attach()
+    try:
+        with torch.no_grad():
+            for branch, tokens in (("cond", cond), ("uncond", uncond)):
+                before = len(residency.requests)
+                run.begin_branch(0, branch)
+                run.set_layout(5, previous, following)
+                assert len(residency.requests) == before
+                for block in model.blocks:
+                    block.ffn.router(tokens)
+                run.end_branch()
+            for branch, tokens, expected in (("cond", cond, (0, 1)), ("uncond", uncond, (1, 0))):
+                before = len(residency.requests)
+                run.begin_branch(1, branch)
+                assert len(residency.requests) == before
+                run.set_layout(5, previous, following)
+                assert len(residency.requests) == before + 1
+                early = residency.requests[-1]
+                assert list(early) == [(branch, layers[0].name)]
+                assert tuple(expert for expert, _ in next(iter(early.values()))) == expected
+                model.blocks[0].ffn.router(tokens)
+                assert len(observations) == (0 if branch == "cond" else 1)
+                model.blocks[1].ffn.router(tokens)
+                run.end_branch()
+            assert [item[:2] for item in observations] == [("cond", 1), ("uncond", 1)]
+            torch.testing.assert_close(observations[0][2], cond[previous].mean(0))
+            logits = F.linear(cond[following], model.blocks[0].ffn.router.weight)
+            torch.testing.assert_close(observations[0][3], logits.softmax(-1).mean(0))
+    finally:
+        run.close()
+
+
+def test_cross_step_discards_changed_layout_generation_empty_and_failed_branch():
+    model, layers = _model_and_layers()
+    for block in model.blocks:
+        del block.ffn.router.cache_aware_joint_spatial
+    residency, observations = _Residency(layers), []
+    run = LearnedExpertPrefetchRun(model, residency, predictor=(torch.ones(3, 2), torch.zeros(3)),
+                                   pair_observer=lambda *args: observations.append(args))
+    run.attach()
+    previous, following, tokens = torch.tensor([0, 1]), torch.tensor([2, 3]), torch.ones(5, 2)
+    try:
+        with torch.no_grad():
+            run.begin_branch(0, "cond")
+            run.set_layout(5, previous, following)
+            for block in model.blocks:
+                block.ffn.router(tokens)
+            run.end_branch()
+            before = len(residency.requests)
+            run.begin_branch(1, "cond")
+            run.set_layout(5, torch.tensor([0]), torch.tensor([2]))
+            assert len(residency.requests) == before
+            for block in model.blocks:
+                block.ffn.router(tokens)
+            run.end_branch()
+            assert not observations
+            residency.generation += 1
+            before = len(residency.requests)
+            run.begin_branch(2, "cond")
+            run.set_layout(5, torch.tensor([0]), torch.tensor([2]))
+            assert len(residency.requests) == before
+            for block in model.blocks:
+                block.ffn.router(tokens)
+            run.end_branch()
+            run.begin_branch(3, "cond")
+            run.set_layout(5, torch.tensor([], dtype=torch.long), torch.tensor([], dtype=torch.long))
+            for block in model.blocks:
+                block.ffn.router(tokens)
+            run.end_branch()
+            before = len(residency.requests)
+            run.begin_branch(4, "cond")
+            run.set_layout(5, previous, following)
+            assert len(residency.requests) == before
+            for block in model.blocks:
+                block.ffn.router(tokens)
+            run.end_branch()
+            run.begin_branch(5, "cond")
+            run.set_layout(5, previous, following)
+            model.blocks[0].ffn.router(tokens)
+            assert not observations
+    finally:
+        run.close()
+    assert not observations
+
+
+def test_cross_step_fit_is_split_bound_and_artifact_loads_only_matching_lineage(tmp_path):
+    from mirai.core.models.lingbot_video.learned_expert_predictor import (
+        fit_predictor, load_predictor, save_exclusive, validate_trace,
+    )
+
+    lineage = {"model_sha256": "a" * 64, "adapter_sha256": "b" * 64,
+               "scope": {"steps": 3}, "cache": {"capacity_bytes": 128},
+               "execution": {"backend": "torch"}, "device": {"name": "test"},
+               "pairing": "same-branch-next-step-video-predecessor-to-successor-mean/v1"}
+    trajectories = [{"split": "train" if index < 2 else "held_out",
+                     "prompt_sha256": f"{index + 1:x}" * 64, "request_sha256": f"{index + 5:x}" * 64}
+                    for index in range(4)]
+    features = torch.tensor([[1.0, 0.0], [0.0, 1.0]] * 4)
+    targets = F.linear(features, torch.tensor([[2.0, 0.0], [0.0, 2.0], [-1.0, -1.0]])).softmax(-1)
+    trace = {"format": "mirai.learned_expert_prefetch.trace", "version": 1, "lineage": lineage,
+             "trajectories": trajectories, "features": features, "targets": targets,
+             "trajectory": [0, 0, 1, 1, 2, 2, 3, 3], "step": [1, 2] * 4,
+             "branch": ["cond"] * 8, "layout_sha256": ["f" * 64] * 8}
+    path, artifact = tmp_path / "trace.pt", tmp_path / "predictor.pt"
+    save_exclusive(path, trace)
+    stats = fit_predictor(path, artifact, steps=80, learning_rate=0.1)
+    assert stats["held_out_loss"] < stats["held_out_prior_loss"]
+    weight, bias = load_predictor(artifact, lineage=lineage, device=torch.device("cpu"))
+    assert weight.shape == (3, 2) and bias.shape == (3,)
+    with pytest.raises(ValueError, match="lineage"):
+        load_predictor(artifact, lineage={**lineage, "adapter_sha256": "c" * 64}, device=torch.device("cpu"))
+    with pytest.raises(FileExistsError):
+        save_exclusive(artifact, trace)
+    trace["trajectories"][2]["prompt_sha256"] = trace["trajectories"][0]["prompt_sha256"]
+    with pytest.raises(ValueError, match="disjoint"):
+        validate_trace(trace)
+
+
 @pytest.mark.skipif(
     os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires the configured exclusive remote CUDA environment",
@@ -214,6 +349,77 @@ def test_cuda_learned_prefetch_uses_pinned_sources_and_bounded_cache():
         run.close()
         residency.close()
     assert cache.snapshot()["resident_bytes"] == 0
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote CUDA environment",
+)
+def test_cuda_cross_step_prefetch_starts_before_first_router_and_deduplicates():
+    from mirai.core.models.compressed_weights.execution.expert_device_cache import ExpertDeviceCache
+    from mirai.core.moe.runtime.temporal_expert_cache import TemporalExpertRun
+    from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("learned expert prefetch requires SM80+")
+    model, layers = _model_and_layers(device)
+    for index, layer in enumerate(layers):
+        owner = layer.owner
+        owner._packed_source = None
+        owner._packed_tensor_names = {}
+        owner._expert_device_cache_namespace = f"layer{index}"
+        for projection in owner.expert_mlp_spec.tensor_names:
+            setattr(owner, f"{projection}_int8", torch.ones((3, 2, 2), dtype=torch.int8).pin_memory())
+            setattr(owner, f"{projection}_scale", torch.ones((3, 2, 1)).pin_memory())
+    cache = ExpertDeviceCache(1024, admission_policy="oled_temporal")
+    residency = TemporalExpertRun(
+        layers, model="model", device=device, planner=DeviceResidencyPlanner(4096),
+        feature_threshold=None, feature_span=0, feature_capacity_bytes=0,
+        prefetch_cache=cache, route_history=False,
+    )
+    scheduled = []
+    original = residency.schedule_predictions
+
+    def observe_schedule(predictions):
+        queued = original(predictions)
+        scheduled.append((predictions, queued))
+        return queued
+
+    residency.schedule_predictions = observe_schedule
+    predictor = (torch.zeros((3, 2), device=device), torch.tensor([0.0, 0.0, 10.0], device=device))
+    run = LearnedExpertPrefetchRun(model, residency, predictor=predictor)
+    run.attach()
+    tokens = torch.tensor([[2.0, 0.0]] * 5, device=device, dtype=torch.bfloat16)
+    previous, following = _lingbot_video_temporal_pairs(
+        grid=(2, 1, 2), text_lengths=[1], packed_batch=False, device=device,
+    )
+    try:
+        with torch.no_grad():
+            run.begin_branch(0, "cond")
+            run.set_layout(5, previous, following)
+            for block, layer in zip(model.blocks, layers):
+                indices, scores, *_ = block.ffn.router(tokens)
+                assert residency.execute(layer.owner, tokens, scores, indices) is None
+            run.end_branch()
+            count = len(scheduled)
+            run.begin_branch(1, "cond")
+            assert len(scheduled) == count
+            run.set_layout(5, previous, following)
+            assert len(scheduled) == count + 1
+            prediction, queued = scheduled[-1]
+            assert len(prediction) == 1 and next(iter(prediction)).layer == layers[0].name
+            assert next(iter(prediction.values()))[0][0] == 2
+            assert queued > 0
+            assert original(prediction) == 0
+            for block, layer in zip(model.blocks, layers):
+                indices, scores, *_ = block.ffn.router(tokens)
+                assert residency.execute(layer.owner, tokens, scores, indices) is None
+            run.end_branch()
+            assert cache.snapshot()["resident_bytes"] <= 1024
+    finally:
+        run.close()
+        residency.close()
 
 
 @pytest.mark.skipif(

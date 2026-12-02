@@ -3745,22 +3745,25 @@
         "default_path",
         "reference_parity",
         "resource_bound",
+        "persistence",
         "documentation"
       ],
       "symbols": [
         "LearnedExpertPrefetchRun"
       ],
       "config_keys": [
-        "inference.learned_expert_prefetch"
+        "inference.learned_expert_prefetch",
+        "inference.learned_expert_prefetch_predictor_path"
       ],
       "disabled_config": {
-        "inference.learned_expert_prefetch": false
+        "inference.learned_expert_prefetch": false,
+        "inference.learned_expert_prefetch_predictor_path": ""
       },
       "contract_paths": [
         "mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py"
       ],
       "default_off": true,
-      "stateful": false,
+      "stateful": true,
       "optimized": true,
       "reference_path": "mirai/core/moe/runtime/temporal_expert_cache.py",
       "readme_claim": "Learned expert prefetch",

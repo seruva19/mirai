@@ -1054,17 +1054,20 @@ class InferenceSession:
                     height=int(height),
                     width=int(width),
                 ).validate()
-                temporal_binding = (
-                    self.pipeline.temporal_expert_execution(self.cfg.inference, self._compute_device)
-                    if temporal_requested else nullcontext(None)
-                )
-                block_binding = (self.pipeline.block_sparse_attention_run(seed)
-                                 if block_sparse_requested else nullcontext(None))
                 cecar_scope = {
                     "task": task_key, "frames": effective_frames, "height": int(height),
                     "width": int(width), "steps": int(steps), "scheduler": str(scheduler),
                     "cfg_scale": float(cfg_scale), "dtype": str(self._compute_dtype),
                 }
+                temporal_binding = (
+                    self.pipeline.temporal_expert_execution(
+                        self.cfg.inference, self._compute_device,
+                        **({"scope": cecar_scope} if getattr(
+                            self.cfg.inference, "learned_expert_prefetch_predictor_path", "") else {}),
+                    ) if temporal_requested else nullcontext(None)
+                )
+                block_binding = (self.pipeline.block_sparse_attention_run(seed)
+                                 if block_sparse_requested else nullcontext(None))
                 cecar_binding = (self.pipeline.cecar_execution(
                     device=self._compute_device, scope=cecar_scope, artifact_path=cecar_path
                 ) if cecar_path else nullcontext(None))

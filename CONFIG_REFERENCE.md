@@ -1950,9 +1950,10 @@ the next layer's same-sample video successor tokens before the previous layer's
 experts run. After the target router runs and before its experts execute,
 the target's previous-frame native logits and temporal scorer refine that
 layer's request. The first layer uses temporal scores only; a last-to-first
-spatial prediction is unavailable in the same forward. Single-frame video,
-text and padding do not form prediction pairs. This is within-forward
-prediction, with no cross-step prediction or reuse of CFG activations. It does
+spatial prediction is unavailable in the same forward. The final spatial scorer
+is trained on adjacent frames of the same forward, not adjacent denoising steps.
+Single-frame video, text and padding do not form prediction pairs. This is within-forward
+prediction unless a separate cross-step predictor is supplied. It does
 not alter native Top-K. Each scheduling call considers at most 64 projection
 identities, subject to the existing byte-bounded cache; scoring processes at most
 1024 token pairs per chunk. Ranking copies small score vectors to the CPU and
@@ -1961,6 +1962,48 @@ Generation cleanup removes hooks, waits for in-flight transfers and clears the
 cache even after a failed forward. Compare paired runs for output parity,
 transferred bytes, latency, peak VRAM and peak host RAM; no benefit is claimed
 ([`learned_expert_prefetch.py`](mirai/core/models/lingbot_video/learned_expert_prefetch.py)).
+
+### `learned_expert_prefetch_predictor_path`
+
+- **Type:** str
+- **Default:** `""`
+
+An optional cross-step predictor artifact for `learned_expert_prefetch`. It
+requires the same model, adapter, sampler, geometry, CFG scale, attention and
+expert execution settings, device, and cache layout and capacity recorded during
+calibration. A missing or mismatched artifact is rejected. Predictions remain
+inside one generation and one CFG branch. The final MoE layer's mean hidden
+state over predecessor video tokens predicts the mean native first-router
+softmax distribution over successor video tokens in the next denoising step.
+This pooled linear model approximates aggregate successor-video demand; it does
+not predict text, padding, the first video frame or individual routes.
+
+After the next branch's token count and pair offsets match exactly and the cache
+generation remains unchanged, the first layer's predicted expert projections
+are scheduled before its router executes. The first step, empty video-pair
+layouts, changed layouts, and stale cache generations have no cross-step
+prediction. The same 64-projection and byte-capacity bounds apply. Native
+Top-K remains unchanged.
+
+For calibration, use a config with `learned_expert_prefetch=true` and an empty
+predictor path. Prepare a JSON manifest with nonempty `train` and `held_out`
+arrays of objects containing `prompt`, `negative_prompt`, `seed`, `steps`,
+`cfg_scale`, `frames`, `height`, `width` and `scheduler` (`euler` or `unipc`).
+All requests must share sampling settings and geometry, have at least two
+steps, and use disjoint prompt texts across splits. Use the same checkpoint,
+adapter and LoRA options for capture and inference:
+
+```bash
+python scripts/tools/calibrate_learned_expert_prefetch.py capture --config config.toml --manifest requests.json --trace pairs.pt --adapter adapter.safetensors
+python scripts/tools/calibrate_learned_expert_prefetch.py fit --trace pairs.pt --output predictor.pt
+```
+
+Capture runs with an exclusive GPU lease and explicit trajectory, pair and
+memory bounds. Fitting is CPU-only and reports held-out cross-entropy alongside
+the training-set empirical-prior baseline; a lower loss does not establish a
+transfer or latency benefit. Set this key to the resulting artifact path and
+evaluate paired native runs for output parity, physical transfers, latency and
+peak memory. Traces and artifacts are created without replacing existing files.
 
 ### `temporal_expert_feature_cache`
 

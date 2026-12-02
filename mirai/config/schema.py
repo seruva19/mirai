@@ -345,6 +345,7 @@ class InferenceConfig:
     task: str = "text_to_video"
     cecar_predictor_path: str = ""
     learned_expert_prefetch: bool = False
+    learned_expert_prefetch_predictor_path: str = ""
     rhymeflow_keyframe_density: float = 1.0
     esea_schedule_path: str = ""
     allot_plan_path: str = ""
@@ -834,6 +835,7 @@ class TrainingConfig:
                 "task",
                 "cecar_predictor_path",
                 "learned_expert_prefetch",
+                "learned_expert_prefetch_predictor_path",
                 "rhymeflow_keyframe_density",
                 "esea_schedule_path",
                 "allot_plan_path",
@@ -953,6 +955,12 @@ class TrainingConfig:
         learned_expert_prefetch = inference_table.get("learned_expert_prefetch", False)
         if type(learned_expert_prefetch) is not bool:
             raise ConfigError("inference.learned_expert_prefetch must be a boolean.")
+        learned_predictor_path = inference_table.get("learned_expert_prefetch_predictor_path", "")
+        if not isinstance(learned_predictor_path, str):
+            raise ConfigError("inference.learned_expert_prefetch_predictor_path must be a string.")
+        learned_predictor_path = learned_predictor_path.strip()
+        if learned_predictor_path and not learned_expert_prefetch:
+            raise ConfigError("Cross-step expert prediction requires learned_expert_prefetch.")
         if learned_expert_prefetch and (
             temporal_feature_cache or expert_folding_mode != "off"
             or inference_moe_token_chunk_size > 0
@@ -4295,6 +4303,7 @@ class TrainingConfig:
                 expert_feature_cache_slots=expert_feature_cache_policy.slots,
                 temporal_expert_feature_cache=temporal_feature_cache,
                 learned_expert_prefetch=learned_expert_prefetch,
+                learned_expert_prefetch_predictor_path=learned_predictor_path,
                 temporal_expert_feature_cache_cosine_threshold=temporal_threshold,
                 temporal_expert_feature_cache_max_reuse_span=temporal_max_reuse_span,
                 temporal_expert_feature_cache_capacity_gib=temporal_capacity,

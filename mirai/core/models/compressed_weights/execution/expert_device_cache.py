@@ -150,6 +150,11 @@ class ExpertDeviceCache:
         with self._generation_lock:
             return self._generation, frozenset(self._entries.keys() - self._pending.keys())
 
+    def generation(self) -> int:
+        """Return the cache lineage without enumerating resident entries."""
+        with self._generation_lock:
+            return self._generation
+
     @_synchronized
     def reprioritize_ready(self, priorities: dict[ExpertDeviceCacheKey, float], *, generation: int) -> None:
         """Reorder ready LRU entries within their existing positions after access.
