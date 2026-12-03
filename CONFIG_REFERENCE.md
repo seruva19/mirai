@@ -3488,11 +3488,16 @@ Built-in `training.policy_options.sage_cfg_alignment` enables experimental
 [SAGE](https://arxiv.org/abs/2609.34525) training with `enabled=true` and a
 finite positive `weight`. It defaults off. `split_factor` is an integer at least
 2 (default 4), and `epsilon` is finite and positive (default `1e-12`). LingBot
-exposes complete named MoE writes. Paired conditional and unconditional passes
-share the identical noisy sample and timestep; the unconditional text uses
+exposes complete named MoE writes; its unconditional text uses
 `strategy.params.empty_text_embed` and the same mask as the training strategy.
-For each layer, SAGE samples `min(B*T, hidden/split_factor)` conditional token
-columns, detaches them, computes a thin QR, and adds `weight` times the sum of
+MAGI-2 Preview uses its native zero-token null context and pairs video and audio
+writes by sample, modality, and coordinates. Its two passes use the same noisy
+video, timestep, audio noise and starting process RNG state. The conditional
+forward determines the continuing RNG and proxy state. MAGI-2 checkpoints
+include the independent audio and projection-sampling generator states.
+For each layer, SAGE samples `min(N, hidden/split_factor)` conditional token
+columns (`N=B*T` for LingBot and the total paired media tokens for MAGI-2),
+detaches them, computes a thin QR, and adds `weight` times the sum of
 normalized squared unconditional projection residuals. The unconditional
 operand and its norm remain differentiable; rank-deficient sampled columns fail.
 The conditional pass also supplies the normal flow-matching loss.
@@ -3501,8 +3506,11 @@ This reference requires `text_to_video`, `conditioning_dropout_p=0`, flow
 matching, no compilation or activation checkpointing, resident weights,
 microbatch routing balance, zero router bias update rate, backward compaction
 off, no token chunking, routing-health monitor, dataset routing or custom policy,
-and no LoRA activation, rank or parameter dropout. Other model families must expose the
-same named MoE-write contract. It does not run during inference or validation.
+and no LoRA activation, rank or parameter dropout. MAGI-2 additionally requires
+resident dense native experts, attention-only or attention/router LoRA, complete
+media patches, nonempty conditional text, and ordinary activation and backward
+execution. Packed routed-expert LoRA, caches, stochastic routing and time-token
+layouts are unsupported. It does not run during inference or validation.
 Compare adapter baseline and candidate on held-out prompts, guidance scales,
 training cost, and peak device/host memory before adopting it.
 

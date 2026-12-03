@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol
 
 from mirai.core.moe.routing.contracts import SparseMoECapabilities
 from mirai.core.moe.runtime.specs import ExpertTensorSpec
@@ -39,6 +39,18 @@ if TYPE_CHECKING:
         CompilationRegion,
         TokenBucketPlan,
     )
+
+
+class SageAlignmentRuntime(Protocol):
+    """Provider-owned paired prediction and alignment state."""
+
+    def predict(self, inputs: Any, predict: Callable[[Any], Any]) -> tuple[Any, Any]: ...
+
+    def state_dict(self) -> Mapping[str, Any]: ...
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None: ...
+
+    def checkpoint_metadata(self) -> Mapping[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -261,6 +273,13 @@ class BasePipeline(ABC):
     def sage_alignment_layers(self) -> tuple[tuple[str, Any], ...]:
         """Return named modules whose outputs are complete MoE layer writes."""
         return ()
+
+    def build_sage_alignment_runtime(
+        self, *, config: Any, split_factor: int, epsilon: float
+    ) -> SageAlignmentRuntime | None:
+        """Build a family-owned paired runtime, or use ordinary layer capture."""
+        _ = config, split_factor, epsilon
+        return None
 
     def build_rhymeflow_evaluator(
         self, *, context: Any, unconditional_context: Any, guidance_scale: float

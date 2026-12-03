@@ -6694,7 +6694,8 @@
         "owner",
         "config",
         "default_path",
-        "documentation"
+        "documentation",
+        "persistence"
       ],
       "symbols": [
         "SageCfgAlignmentPolicy",
@@ -6708,10 +6709,12 @@
       },
       "contract_paths": [
         "mirai/core/training/policies/contracts/sage_cfg_alignment.py",
+        "mirai/core/models/magi2_preview/contracts/sage_alignment.py",
+        "mirai/core/models/magi2_preview/contracts/sage_runtime.py",
         "mirai/core/models/magi2_preview/contracts/empty_conditioning.py"
       ],
       "default_off": true,
-      "stateful": false,
+      "stateful": true,
       "optimized": false,
       "reference_path": "mirai/core/training/policies/sage_cfg_alignment.py",
       "readme_claim": "SAGE CFG alignment",

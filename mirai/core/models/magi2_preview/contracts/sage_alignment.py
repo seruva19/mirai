@@ -113,9 +113,17 @@ def test_native_pair_rejects_unsupported_packed_metadata(corruption):
         pair_magi2_sage_media_writes(conditional, unconditional)
 
 
-def test_magi2_sage_provider_remains_disabled():
+def test_native_proxy_pairs_official_zero_token_context():
+    conditional, _ = _native_write((3,))
+    unconditional, _ = _native_write((0,))
+    first, second = pair_magi2_sage_media_writes(conditional, unconditional)
+    assert first.shape == second.shape == (1, 4, 4)
+    assert not bool((unconditional.dispatcher.modality_mapping == 2).any())
+
+
+def test_magi2_sage_runtime_requires_training_configuration():
     assert Magi2PreviewPipeline.sage_alignment_layers is BasePipeline.sage_alignment_layers
     pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
     policy = SageCfgAlignmentPolicy(weight=.1, split_factor=4, epsilon=1e-12, empty_value=0.)
-    with pytest.raises(ValueError, match="provider-declared"):
+    with pytest.raises(ValueError, match="training configuration"):
         policy.configure_pipeline(pipeline)

@@ -2122,6 +2122,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
         return observe_magi2_expert_ids(self.transformer)
 
+    def build_sage_alignment_runtime(self, *, config: Any, split_factor: int, epsilon: float):
+        from .sage_runtime import Magi2SageRuntime
+
+        return Magi2SageRuntime(self, config=config, split_factor=split_factor, epsilon=epsilon)
+
     def forward(self, noisy_latents: Any, timesteps: Any, text_embeds: Any, **kwargs: Any) -> Any:
         if getattr(self, "_sampler_graph_mode", "off") != "off":
             raise ValueError("MAGI sampler graph requires the native batched preview sampler.")

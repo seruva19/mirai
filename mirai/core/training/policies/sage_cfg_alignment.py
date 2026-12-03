@@ -140,9 +140,12 @@ class SageCfgAlignmentPolicy(TrainingPolicy):
     name = POLICY_NAME
     priority = 140
 
-    def __init__(self, *, weight: float, split_factor: int, epsilon: float, empty_value: float):
+    def __init__(self, *, weight: float, split_factor: int, epsilon: float, empty_value: float,
+                 runtime_config: Any = None):
         self.weight, self.split_factor, self.epsilon = weight, split_factor, epsilon
         self.empty_value = empty_value
+        self.runtime_config = runtime_config
+        self.runtime = None
         self.layers: tuple[tuple[str, Any], ...] = ()
         self._active = False
         self._loss: torch.Tensor | None = None
@@ -151,6 +154,13 @@ class SageCfgAlignmentPolicy(TrainingPolicy):
         return True
 
     def configure_pipeline(self, pipeline: Any) -> None:
+        build_runtime = getattr(pipeline, "build_sage_alignment_runtime", None)
+        if callable(build_runtime):
+            self.runtime = build_runtime(
+                config=self.runtime_config, split_factor=self.split_factor, epsilon=self.epsilon,
+            )
+        if self.runtime is not None:
+            return
         self.layers = tuple(pipeline.sage_alignment_layers())
         if not self.layers or len({name for name, _ in self.layers}) != len(self.layers):
             raise ValueError("SAGE requires provider-declared, uniquely named MoE layers.")
@@ -162,6 +172,10 @@ class SageCfgAlignmentPolicy(TrainingPolicy):
     def predict(self, *, pipeline: Any, inputs: Any, predict: Callable[[Any], Any], training: bool) -> Any:
         if not training or not self._active:
             return predict(inputs)
+        if self.runtime is not None:
+            prediction, loss = self.runtime.predict(inputs, predict)
+            self._loss = self.weight * loss
+            return prediction
         if not isinstance(inputs, TrainingInputs) or not isinstance(inputs.text_embeds.get("t5"), torch.Tensor):
             raise TypeError("SAGE requires standard tensor text-to-video training inputs.")
         if inputs.extra_forward_kwargs:
@@ -192,8 +206,20 @@ class SageCfgAlignmentPolicy(TrainingPolicy):
         return {POLICY_NAME: value}
 
     def checkpoint_metadata(self) -> Mapping[str, Any]:
-        return {"weight": self.weight, "split_factor": self.split_factor,
-                "epsilon": self.epsilon, "empty_text_embed": self.empty_value}
+        metadata = {"weight": self.weight, "split_factor": self.split_factor,
+                    "epsilon": self.epsilon, "empty_text_embed": self.empty_value}
+        if self.runtime is not None:
+            metadata["provider_runtime"] = dict(self.runtime.checkpoint_metadata())
+        return metadata
+
+    def state_dict(self) -> Mapping[str, Any]:
+        return {} if self.runtime is None else dict(self.runtime.state_dict())
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if self.runtime is None:
+            super().load_state_dict(state)
+        else:
+            self.runtime.load_state_dict(state)
 
 
 @register_training_policy(POLICY_NAME, validate_config=_validate_config)
@@ -207,4 +233,5 @@ def build_sage_cfg_alignment_policy(config: Any) -> SageCfgAlignmentPolicy | Non
     return SageCfgAlignmentPolicy(weight=float(options["weight"]),
                                   split_factor=int(options.get("split_factor", 4)),
                                   epsilon=float(options.get("epsilon", 1e-12)),
-                                  empty_value=float(config.strategy.params.get("empty_text_embed", 0.0)))
+                                  empty_value=float(config.strategy.params.get("empty_text_embed", 0.0)),
+                                  runtime_config=config)
