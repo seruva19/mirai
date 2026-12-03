@@ -2754,20 +2754,31 @@ Per-step batch (training_step*.py).
 
 The experimental `*_grad` modes approximate per-microbatch parameter gradients. After each
 backward, gradients are quantized with stochastic E2M1 rounding in 32-element
-MXFP4 or 16-element NVFP4 blocks, reconstructed, and accumulated in a separate
-FP32 buffer. The buffer is converted once to the parameter dtype when handed to
-the optimizer. Non-finite inputs, FP32 accumulation overflow, or overflow at
-that final conversion discard the window and follow `non_finite_grad_policy`.
+MXFP4 or 16-element NVFP4 blocks and accumulated in a separate FP32 buffer.
+Reconstruction and accumulation use bounded block-aligned chunks; the NVFP4
+global scale covers the whole parameter gradient. A full padded random draw
+preserves the reference stream and element order. The buffer is converted once
+to the parameter dtype when handed to the optimizer. Non-finite inputs, FP32
+accumulation overflow, or overflow at that final conversion discard the window
+and follow `non_finite_grad_policy`.
 Only whole optimizer-step checkpoints are supported; the configured seed,
 completed step and skipped-step count determine the named per-parameter random
 streams on resume without consuming the model's RNG stream.
 
-This reference materializes gradients and does not fuse a gradient producer,
-perform FP4 GEMMs, or retain an on-chip accumulator. It requires deferred
+This route materializes the producer's gradients and does not fuse a gradient
+producer, perform FP4 GEMMs, or retain an on-chip accumulator. It requires deferred
 optimizer updates, device-resident gradients and optimizer state, and excludes
 `relay_per_expert` autograd. Sparse parameter gradients are rejected. Compare
 against BF16 with paired seeds, including gradient accumulation and resume;
-no model-quality or resource improvement is established.
+no model-quality or resource improvement is established. The CPU contract is
+`python -m pytest mirai/core/training/objectives/contracts/fp4_training_recipe.py -q`.
+In the configured remote GPU environment with an exclusive lease, run
+`python -m pytest mirai/core/training/objectives/contracts/fp4_training_recipe_gpu.py -q`.
+It compares each microbatch and final optimizer gradient to the materialized
+`quantize_gradient` reference with matching stream counters across both formats,
+partial blocks, noncontiguous inputs, overflow and selected-expert updates.
+Measure warmed step latency, peak VRAM and peak host RAM for matched reference
+and chunked runs using representative parameter sizes and accumulation counts.
 
 The experimental `*_hybrid` modes run a materialized PyTorch FP4 reference in
 resident LingBot routed-expert projections. Every routed physical expert uses

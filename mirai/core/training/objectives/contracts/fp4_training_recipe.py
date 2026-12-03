@@ -12,6 +12,7 @@ from torch.utils.checkpoint import checkpoint
 
 from mirai.config.schema import ConfigError, TrainingConfig
 from mirai.core.training.objectives.engine import TrainingLossResult
+from mirai.core.training.objectives import fp4_training_recipe as fp4_recipe
 from mirai.core.training.objectives.fp4_training_recipe import (
     AltoDeoscillation,
     FP32GradientAccumulator,
@@ -91,6 +92,92 @@ def test_fp32_accumulation_uses_each_quantized_microbatch_and_resets(format):
     accumulator.discard()
     accumulator.add(parts[0])
     assert not accumulator.overflow and accumulator.count == 1
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
+def test_chunked_gradient_accumulation_matches_reference_and_streams(monkeypatch, format, dtype):
+    exercise_chunked_gradient_accumulation(monkeypatch, format, dtype, device="cpu")
+
+
+def exercise_chunked_gradient_accumulation(monkeypatch, format, dtype, *, device):
+    monkeypatch.setattr(fp4_recipe, "_GRADIENT_CHUNK_ELEMENTS", 64)
+    first = torch.linspace(-1, 1, 9 * 19, dtype=dtype, device=device).reshape(9, 19).t()
+    first[-1, -1] = 123456
+    parts = [first, first * -0.125, first * 0.03125]
+    reference_streams = RandomStreams(89)
+    reference = None
+    expected = []
+    model_rng = torch.random.get_rng_state().clone()
+    cuda_rng = torch.cuda.get_rng_state(device) if device != "cpu" else None
+    for part in parts:
+        quantized = quantize_gradient(part, reference_streams, format=format, stream="p")
+        reference = quantized if reference is None else reference + quantized
+        expected.append(reference)
+
+    streams = RandomStreams(89)
+    draws = []
+    uniform = streams.uniform
+    def observe_uniform(shape, **kwargs):
+        draws.append(tuple(shape))
+        return uniform(shape, **kwargs)
+    monkeypatch.setattr(streams, "uniform", observe_uniform)
+    decoded_sizes = []
+    decode = fp4_recipe._decode_e2m1
+    def observe_decode(codes):
+        decoded_sizes.append(codes.numel())
+        return decode(codes)
+    monkeypatch.setattr(fp4_recipe, "_decode_e2m1", observe_decode)
+
+    accumulator = FP32GradientAccumulator(format, streams, "p")
+    for index, part in enumerate(parts):
+        accumulator.add(part)
+        assert torch.equal(accumulator.buffer.view(torch.int32), expected[index].view(torch.int32))
+        assert accumulator.count == index + 1 and not accumulator.overflow
+    size = 32 if format == "mxfp4" else 16
+    assert draws == [((first.numel() + size - 1) // size, size)] * len(parts)
+    assert decoded_sizes and max(decoded_sizes) <= 64
+    assert streams.state_dict() == reference_streams.state_dict()
+    assert torch.equal(streams.uniform((7,), device=first.device, stream="other"),
+                       reference_streams.uniform((7,), device=first.device, stream="other"))
+    assert torch.equal(torch.random.get_rng_state(), model_rng)
+    if cuda_rng is not None:
+        assert torch.equal(torch.cuda.get_rng_state(device), cuda_rng)
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+def test_chunked_gradient_failure_preserves_previous_buffer(monkeypatch, format):
+    exercise_chunked_gradient_failure(monkeypatch, format, device="cpu")
+
+
+def exercise_chunked_gradient_failure(monkeypatch, format, *, device):
+    monkeypatch.setattr(fp4_recipe, "_GRADIENT_CHUNK_ELEMENTS", 64)
+    streams = RandomStreams(12)
+    accumulator = FP32GradientAccumulator(format, streams, "p")
+    gradient = torch.linspace(-1, 1, 145, device=device)
+    accumulator.add(gradient)
+    saved_buffer, saved_state = accumulator.buffer.clone(), streams.state_dict()
+    with pytest.raises(ValueError, match="layout changed"):
+        accumulator.add(torch.zeros(2, device=device))
+    assert torch.equal(accumulator.buffer, saved_buffer) and streams.state_dict() == saved_state
+    with pytest.raises(FloatingPointError, match="non-finite gradient"):
+        accumulator.add(torch.full((145,), 1e100, dtype=torch.float64, device=device))
+    assert torch.equal(accumulator.buffer, saved_buffer) and streams.state_dict() == saved_state
+
+    decode = fp4_recipe._decode_e2m1
+    calls = 0
+    def fail_after_one_chunk(codes):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("injected chunk failure")
+        return decode(codes)
+    monkeypatch.setattr(fp4_recipe, "_decode_e2m1", fail_after_one_chunk)
+    with pytest.raises(RuntimeError, match="injected chunk failure"):
+        accumulator.add(gradient)
+    assert torch.equal(accumulator.buffer, saved_buffer)
+    assert accumulator.count == 1 and not accumulator.overflow
+    assert streams.counters["p"] == saved_state["counters"]["p"] + 1
 
 
 def test_hadamard_inverse_and_shared_reduction_cancellation():
@@ -242,6 +329,68 @@ def test_configured_gradient_route_discards_overflow():
     result = accumulate_training_gradients(trainer=SimpleNamespace(config=config, compute_loss_result=compute),
         grad_accum=2, build_batch=lambda _: {}, params=[p], gradient_cpu_offload=False, fp4_seed=12)
     assert result.non_finite_gradient and p.grad is None
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+def test_configured_gradient_route_rolls_back_all_commits_on_dtype_overflow(format):
+    exercise_configured_gradient_overflow(format, device="cpu")
+
+
+def exercise_configured_gradient_overflow(format, *, device):
+    first = nn.Parameter(torch.ones(1, device=device))
+    second = nn.Parameter(torch.zeros(1, dtype=torch.float16, device=device))
+    config = SimpleNamespace(training=SimpleNamespace(fp4_training_recipe=f"{format}_grad"))
+    def compute(_batch):
+        loss = first.sum() + second.float().sum() * 40000
+        return TrainingLossResult(loss, loss.detach(), [], [], [], [], [], diagnostics={})
+    result = accumulate_training_gradients(
+        trainer=SimpleNamespace(config=config, compute_loss_result=compute),
+        grad_accum=2, build_batch=lambda _: {}, params=[first, second],
+        gradient_cpu_offload=False, fp4_seed=12,
+    )
+    assert result.non_finite_gradient
+    assert first.grad is None and second.grad is None
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+def test_chunked_gradient_route_preserves_selected_expert_optimizer(monkeypatch, format):
+    exercise_chunked_selected_expert_optimizer(monkeypatch, format, device="cpu")
+
+
+def exercise_chunked_selected_expert_optimizer(monkeypatch, format, *, device):
+    from mirai.core.training.optim.selected_expert_adamw import SelectedExpertAdamW
+
+    monkeypatch.setattr(fp4_recipe, "_GRADIENT_CHUNK_ELEMENTS", 64)
+    initial = torch.full((3, 5, 11), 0.5, device=device)
+    actual = nn.Parameter(initial.clone())
+    reference = nn.Parameter(initial.clone())
+    base = torch.linspace(-1, 1, initial.numel(), device=device).reshape_as(initial)
+    batches = [base, base * -0.5, base * 0.125]
+    config = SimpleNamespace(training=SimpleNamespace(fp4_training_recipe=f"{format}_grad"))
+    def compute(batch):
+        loss = (actual * batch).sum()
+        return TrainingLossResult(loss, loss.detach(), [], [], [], [], [], diagnostics={})
+    result = accumulate_training_gradients(
+        trainer=SimpleNamespace(config=config, compute_loss_result=compute),
+        grad_accum=len(batches), build_batch=lambda index: batches[index], params=[actual],
+        gradient_cpu_offload=False, fp4_seed=45,
+    )
+    streams = RandomStreams(45)
+    expected = None
+    for batch in batches:
+        part = quantize_gradient(batch, streams, format=format, stream="parameter.0")
+        expected = part if expected is None else expected + part
+    reference.grad = expected
+    assert not result.non_finite_gradient and torch.equal(actual.grad, reference.grad)
+    actual_optimizer = SelectedExpertAdamW([actual], expert_ids=(1,), lr=0.01)
+    reference_optimizer = SelectedExpertAdamW([reference], expert_ids=(1,), lr=0.01)
+    actual_optimizer.step()
+    reference_optimizer.step()
+    assert torch.equal(actual, reference)
+    assert torch.equal(actual[[0, 2]], initial[[0, 2]])
+    assert not torch.equal(actual[1], initial[1])
+    for key in ("exp_avg", "exp_avg_sq"):
+        assert torch.equal(actual_optimizer.state[actual][key], reference_optimizer.state[reference][key])
 
 
 def test_fp4_config_is_default_off_and_rejects_unsupported_combinations():

@@ -237,6 +237,56 @@ def quantize_gradient(value: torch.Tensor, streams: RandomStreams, *, format: st
     return (_decode_e2m1(codes) * scale[:, None]).reshape(-1)[:flat.numel()].reshape(x.shape).float()
 
 
+_GRADIENT_CHUNK_ELEMENTS = 65536
+
+
+def _gradient_chunk(flat: torch.Tensor, start: int, end: int, size: int) -> torch.Tensor:
+    chunk = flat[start:end].float()
+    return F.pad(chunk, (0, (-chunk.numel()) % size)).reshape(-1, size)
+
+
+def _accumulate_gradient_chunks(gradient: torch.Tensor, previous: torch.Tensor | None,
+                                streams: RandomStreams, *, format: str, stream: str) -> torch.Tensor:
+    """Quantize into a new FP32 buffer without a full decoded gradient tensor."""
+    flat = gradient.detach().reshape(-1)
+    if not flat.numel():
+        raise ValueError("gradient format must be mxfp4 or nvfp4 and input nonempty")
+    size = 32 if format == "mxfp4" else 16
+    chunk_size = max(size, (_GRADIENT_CHUNK_ELEMENTS // size) * size)
+    blocks = (flat.numel() + size - 1) // size
+    maxima = torch.empty((blocks,), device=flat.device, dtype=torch.float32)
+    for start in range(0, flat.numel(), chunk_size):
+        end = min(start + chunk_size, flat.numel())
+        chunk = _gradient_chunk(flat, start, end, size)
+        first = start // size
+        maxima[first:first + chunk.shape[0]] = chunk.abs().amax(dim=1)
+    if not bool(torch.isfinite(maxima).all().item()):
+        raise FloatingPointError("non-finite gradient")
+    if format == "mxfp4":
+        scale = _decode_e8m0(_encode_e8m0((maxima / 6).clamp(min=2.0**-127)))
+    else:
+        global_scale = _nvfp4_global_scale(maxima.amax())
+        local = _ceil_e4m3(maxima.double() / (6 * global_scale.double()))
+        scale = _decode_e4m3(local).double() * global_scale.double()
+    safe = torch.where(scale > 0, scale, torch.ones_like(scale))
+
+    # One draw preserves the reference generator shape, seed and element order.
+    random = streams.uniform((blocks, size), device=flat.device, stream=stream)
+    result = torch.empty(gradient.shape, device=flat.device, dtype=torch.float32)
+    output = result.reshape(-1)
+    prior = None if previous is None else previous.reshape(-1)
+    for start in range(0, flat.numel(), chunk_size):
+        end = min(start + chunk_size, flat.numel())
+        chunk = _gradient_chunk(flat, start, end, size)
+        first = start // size
+        last = first + chunk.shape[0]
+        normalized = (chunk / safe[first:last, None]).float()
+        codes = stochastic_e2m1(normalized, random[first:last])
+        decoded = (_decode_e2m1(codes) * scale[first:last, None]).reshape(-1)[:end - start].float()
+        output[start:end] = decoded if prior is None else prior[start:end] + decoded
+    return result
+
+
 class FP32GradientAccumulator:
     """Own one FP32 buffer until commit or overflow; inputs are per microbatch."""
 
@@ -256,8 +306,8 @@ class FP32GradientAccumulator:
             return
         if self.buffer is not None and (self.buffer.shape != gradient.shape or self.buffer.device != gradient.device):
             raise ValueError("microbatch gradient layout changed")
-        part = quantize_gradient(gradient, self.streams, format=self.format, stream=self.stream)
-        self.buffer = part if self.buffer is None else self.buffer + part
+        self.buffer = _accumulate_gradient_chunks(gradient, self.buffer, self.streams,
+                                                  format=self.format, stream=self.stream)
         self.count += 1
         if not bool(torch.isfinite(self.buffer).all().item()):
             self.buffer, self.count, self.overflow = None, 0, True
