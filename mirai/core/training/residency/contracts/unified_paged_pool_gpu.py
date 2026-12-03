@@ -321,7 +321,7 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
     planner = DeviceResidencyPlanner(16 * 1024**2)
     binding = Magi2PackedPageBinding(planner=planner, owner="magi-paged-contract",
                                      max_arena_bytes=16 * 1024**2, page_bytes=256,
-                                     spare_pages=8 if pooled_inputs else 1, device=device,
+                                     spare_pages=9 if pooled_inputs else 1, device=device,
                                      pool_graph_inputs=pooled_inputs)
     options = dict(fused_int4=format == "int4", fused_fp4=format in {"nvfp4", "mxfp4"},
                    fused_gguf=format.startswith("gguf_"), persistent_packed=True)
@@ -388,6 +388,36 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
     filler_lease.release(finished)
     finished.synchronize()
     pool.reap()
+    if pooled_inputs:
+        free = pool.snapshot()["free_bytes"]
+        if free:
+            cold, _ = pool.request("cold-growth-fill", free, kind=PageKind.WEIGHT)
+            payload = torch.zeros(free, dtype=torch.uint8, pin_memory=True)
+            binding._executor.queue(cold, (payload,), stream=stream)
+            stream.synchronize()
+            pool.reap()
+        assert pool.snapshot()["free_bytes"] == 0
+        before = pool.snapshot()["weight_bytes"]
+        reserve = pool.request_contiguous_workspace
+        evicted_bytes = []
+
+        def observe_reservation(*args, **kwargs):
+            result = reserve(*args, **kwargs)
+            evicted_bytes.append(before - pool.snapshot()["weight_bytes"])
+            return result
+
+        rows = torch.randn(17, 1, 32, device=device, dtype=torch.bfloat16)
+        indices = torch.arange(17, device=device)
+        ends = torch.tensor([3, 7, 11, 17], device=device, dtype=torch.int32)
+        with mock.patch.object(pool, "request_contiguous_workspace", side_effect=observe_reservation):
+            evaluate(stores[1])
+        assert len(evicted_bytes) == 1 and evicted_bytes[0] >= 4 * pool.page_bytes
+        assert binding._capture is not graph
+        grown_graph = binding._capture
+        grown_ptrs = (binding._static_rows.data_ptr(), binding._static_ends.data_ptr())
+        evaluate(stores[0])
+        assert binding._capture is grown_graph
+        assert (binding._static_rows.data_ptr(), binding._static_ends.data_ptr()) == grown_ptrs
     binding.close()
     assert planner.snapshot()["reserved_bytes"] == 0
 
