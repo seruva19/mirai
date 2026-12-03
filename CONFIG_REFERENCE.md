@@ -6342,6 +6342,14 @@ the activation to FP32 accumulators, which can differ numerically from
 applying it to separately rounded BF16 projections. This backend requires
 no-grad execution and rejects LoRA, autocast, and CUDA graph capture.
 
+The `"cudnn_packed"` backend uses packed MXFP4 or NVFP4 gate and up weights
+with matching activation quantization. It has the same device, activation,
+and no-grad requirements as `"cudnn"`. Each launch handles one active expert
+and pads its rows to 256. Input and intermediate widths must be divisible by 32.
+NVFP4 requires the standard scale rule and identical global scales for gate and
+up for each expert. The down projection uses the existing BF16 path. The
+packed option quantizes activations before the fused projection.
+
 ### `pytorch_grouped_mm_dw`
 
 - **Type:** bool

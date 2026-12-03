@@ -5,8 +5,15 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from mirai.core.moe.runtime.cudnn_gated_moe import CudnnBf16GatedKernel
+from mirai.core.moe.runtime.cudnn_gated_moe import CudnnBf16GatedKernel, CudnnPackedFP4GatedKernel
 from mirai.core.moe.runtime.fused_gated_moe import GatedKernelMode, run_gated_kernel
+
+from .flashinfer_moe import (
+    _nvfp4_projection_view,
+    _projection_view,
+    _source_nvfp4_projection,
+    _source_projection,
+)
 
 
 def run_cudnn_gated_routed(owner, tokens, top_scores, top_indices, policy):
@@ -65,7 +72,27 @@ def run_cudnn_gated_routed(owner, tokens, top_scores, top_indices, policy):
     if torch.is_autocast_enabled("cuda"):
         raise RuntimeError("cuDNN gated experts do not support CUDA autocast")
 
-    kernel = CudnnBf16GatedKernel(owner.expert_mlp_spec.activation)
+    packed = policy.moe_fused_gated_mlp_backend == "cudnn_packed"
+    if packed:
+        if owner._quant_format not in {"mxfp4", "nvfp4"}:
+            raise RuntimeError("cuDNN packed gated experts require resident MXFP4 or NVFP4 storage")
+        if owner._quant_format == "nvfp4" and getattr(owner, "_nvfp4_scale_rule", "standard") != "standard":
+            raise RuntimeError("cuDNN packed NVFP4 supports only the standard NVFP4 scale rule")
+        if shapes[0][2] % 32:
+            raise ValueError("cuDNN packed FP4 requires input K divisible by 32")
+        if owner._quant_format == "mxfp4":
+            projections = tuple(_source_projection(owner, name) for name in names)
+            views = tuple(_projection_view(projection, tokens.device) for projection in projections)
+            if any(bool((view[1] == 0xFF).any().item()) for view in views):
+                raise ValueError("cuDNN packed MXFP4 rejects NaN E8M0 scale byte 255")
+        else:
+            projections = tuple(_source_nvfp4_projection(owner, name) for name in names)
+            views = tuple(_nvfp4_projection_view(projection, tokens.device, mode="nvfp4") for projection in projections)
+            if any(bool(((view[1] & 0x7F) == 0x7F).any().item()) for view in views):
+                raise ValueError("cuDNN packed NVFP4 rejects NaN E4M3 scale bytes")
+        kernel = CudnnPackedFP4GatedKernel(owner.expert_mlp_spec.activation, owner._quant_format)
+    else:
+        kernel = CudnnBf16GatedKernel(owner.expert_mlp_spec.activation)
     output = torch.zeros((tokens.shape[0], shapes[2][1]), device=tokens.device, dtype=torch.float32)
     with torch.cuda.device(tokens.device):
         kernel.check_available()
@@ -75,14 +102,23 @@ def run_cudnn_gated_routed(owner, tokens, top_scores, top_indices, policy):
                 continue
             token_ids, slots = assignments[:, 0], assignments[:, 1]
             rows = tokens.index_select(0, token_ids)
-            gate = owner._dequantize_expert(names[0], expert, dtype=torch.bfloat16, device=tokens.device)
-            up = owner._dequantize_expert(names[1], expert, dtype=torch.bfloat16, device=tokens.device)
-            hidden = run_gated_kernel(
-                kernel, mode=GatedKernelMode.FUSED, activation=owner.expert_mlp_spec.activation,
-                device=tokens.device, training=False, masked=False, ragged=False,
-                rows=rows, gate_weight=gate, up_weight=up,
-            )
-            del gate, up
+            if packed:
+                hidden = kernel.run(
+                    rows=rows,
+                    gate_codes=views[0][0][expert], up_codes=views[1][0][expert],
+                    gate_scales=views[0][1][expert], up_scales=views[1][1][expert],
+                    gate_global_scale=(projections[0].global_scales[expert] if owner._quant_format == "nvfp4" else None),
+                    up_global_scale=(projections[1].global_scales[expert] if owner._quant_format == "nvfp4" else None),
+                )
+            else:
+                gate = owner._dequantize_expert(names[0], expert, dtype=torch.bfloat16, device=tokens.device)
+                up = owner._dequantize_expert(names[1], expert, dtype=torch.bfloat16, device=tokens.device)
+                hidden = run_gated_kernel(
+                    kernel, mode=GatedKernelMode.FUSED, activation=owner.expert_mlp_spec.activation,
+                    device=tokens.device, training=False, masked=False, ragged=False,
+                    rows=rows, gate_weight=gate, up_weight=up,
+                )
+                del gate, up
             down = owner._dequantize_expert(names[2], expert, dtype=torch.bfloat16, device=tokens.device)
             value = F.linear(hidden, down)
             weighted = value.float() * top_scores[token_ids, slots].float().unsqueeze(1)

@@ -128,3 +128,67 @@ def test_invalid_grad_dtype_activation_and_adapter_gates():
         with pytest.raises(ValueError, match="width divisible by 32"):
             _produce("silu", rows, torch.zeros((33, 64), device="cuda", dtype=torch.bfloat16),
                      torch.zeros((33, 64), device="cuda", dtype=torch.bfloat16))
+
+
+def _packed_activation_reference(rows, quant_format):
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import MicroscalingMeta, dequantize_microscaling
+    from mirai.core.moe.runtime.cudnn_gated_moe import quantize_cudnn_fp4_activation
+
+    quantized = quantize_cudnn_fp4_activation(rows, quant_format)
+    meta = MicroscalingMeta(quant_format, 32 if quant_format == "mxfp4" else 16, tuple(rows.shape), 0)
+    packed = quantized.codes.reshape(rows.shape[0], rows.shape[1] // meta.block_size, meta.block_size // 2).reshape(-1, meta.block_size // 2)
+    scales = quantized.scales.reshape(-1)
+    return dequantize_microscaling(packed, scales, quantized.global_scale, meta, dtype=torch.float32, device=rows.device)
+
+
+@pytest.mark.parametrize("quant_format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("activation", ["silu", "swiglu7"])
+def test_packed_fp4_routed_matches_quantized_activation_reference(quant_format, activation):
+    torch.manual_seed(337)
+    host = CompressedGroupedExperts.from_empty(
+        num_experts=3, group_sizes=16, quant_format=quant_format,
+        expert_weight_access="active_dequant", execution_spec=_spec(activation),
+    )
+    for key, shape in (("w1", (3, 64, 64)), ("w3", (3, 64, 64)), ("w2", (3, 64, 64))):
+        host.load_dense_weight(key, torch.randn(shape) * 0.1)
+    host = host.to("cuda")
+    tokens = torch.randn((131, 64), device="cuda", dtype=torch.bfloat16)
+    indices = torch.zeros((131, 2), device="cuda", dtype=torch.long)
+    indices[-1] = 1
+    scores = torch.randn((131, 2), device="cuda") * 0.4
+    policy = MoEOptimizationPolicy(moe_fused_gated_mlp=True, moe_fused_gated_mlp_backend="cudnn_packed")
+    with torch.no_grad(), active_moe_optimization_policy(policy):
+        actual = host.run_direct_routed(tokens, scores, indices)
+        expected = torch.zeros_like(tokens, dtype=torch.float32)
+        for expert in range(2):
+            selected = torch.nonzero(indices == expert, as_tuple=False)
+            row_ids, slots = selected[:, 0], selected[:, 1]
+            rows = tokens.index_select(0, row_ids)
+            quantized_rows = _packed_activation_reference(rows, quant_format)
+            gate, up, down = (host._dequantize_expert(key, expert, dtype=torch.bfloat16, device=tokens.device)
+                              for key in ("w1", "w3", "w2"))
+            gate_acc = (quantized_rows.double() @ gate.double().T).float()
+            up_acc = (quantized_rows.double() @ up.double().T).float()
+            hidden = gated_activation(gate_acc, up_acc, activation, output_dtype=torch.bfloat16)
+            values = F.linear(hidden, down).float() * scores[row_ids, slots].unsqueeze(1)
+            expected.index_add_(0, row_ids, values)
+    torch.testing.assert_close(actual.float(), expected.to(torch.bfloat16).float(), rtol=5e-2, atol=8e-2)
+
+
+def test_packed_nvfp4_rejects_mismatched_gate_up_global_scales():
+    torch.manual_seed(338)
+    host = CompressedGroupedExperts.from_empty(
+        num_experts=1, group_sizes=16, quant_format="nvfp4",
+        expert_weight_access="active_dequant", execution_spec=_spec("silu"),
+    )
+    for key in ("w1", "w3", "w2"):
+        host.load_dense_weight(key, torch.randn(1, 64, 64) * 0.1)
+    host = host.to("cuda")
+    host.w3_mx_global[0] = host.w3_mx_global[0] * 2
+    rows = torch.ones((1, 64), device="cuda", dtype=torch.bfloat16)
+    indices = torch.zeros((1, 1), device="cuda", dtype=torch.long)
+    scores = torch.ones((1, 1), device="cuda")
+    policy = MoEOptimizationPolicy(moe_fused_gated_mlp=True, moe_fused_gated_mlp_backend="cudnn_packed")
+    with torch.no_grad(), active_moe_optimization_policy(policy):
+        with pytest.raises(RuntimeError, match="identical gate/up global scales"):
+            host.run_direct_routed(rows, scores, indices)
