@@ -5531,7 +5531,8 @@
         "adapter.pact_nvfp4_compiled_backward": false
       },
       "contract_paths": [
-        "mirai/core/models/adapters/contracts/pact_nvfp4.py"
+        "mirai/core/models/adapters/contracts/pact_nvfp4.py",
+        "mirai/core/models/adapters/contracts/pact_gptq_cli.py"
       ],
       "default_off": true,
       "stateful": true,

@@ -4314,6 +4314,65 @@ The forward activation cache is limited to 64 MiB per invocation. Cached transpo
 
 Offline `calibrate_pact_gptq` fits E2M1 codes and E4M3 scales using Hessian statistics from reconstructed NVFP4 activations; `PactCalibrationArtifact` validates source and calibration fingerprints, and `install_pact_gptq_experts` loads a complete per-expert set into the packed owner. Calibration data and Hessians are not stored. Quantized-reference FP32 checks use `rtol=1e-5, atol=1e-5`; the SM120 BF16 probe uses `rtol=0.03, atol=0.125`. A seeded linear fixture checks normalized L2 error below `0.65` for output and gradients versus dense weights and activations; that fixture bound is not a general accuracy guarantee. Compare loss, trainable gradients, peak VRAM, step time, and held-out task quality on the intended model before relying on this experimental path.
 
+For offline calibration, prepare a local safetensors file with one frozen
+projection `[out_features, in_features]` and its matching captured activation
+rows `[samples, in_features]`. Both tensors must be nonempty, finite floating
+point; both weight dimensions must be multiples of 16, `in_features` must be at
+most 4096, and the number of rows must be at most 16384. The captured rows must
+have nonzero input energy. The tool runs on CPU using the standard PACT recipe;
+its Hessian has `in_features × in_features` elements. For example:
+
+```bash
+python scripts/tools/calibrate_pact_gptq.py --input expert-0.safetensors \
+  --weight-key block.2.experts.0.w1 --activations-key block.2.experts.0.rows \
+  --output expert-0-w1.pt
+```
+
+The keys default to `weight` and `activations`; `--damping-fraction` defaults to
+`0.01` and must be positive and finite. Each invocation saves one projection as
+the versioned `PactCalibrationArtifact.to_state()` dictionary. The output must
+not already exist. Publication uses a hard link to a completed temporary file in
+the output directory, so the filesystem must support hard links. Input tensors
+and Hessians are not included in the output.
+
+Load the saved state with `weights_only=True` and compute the expected
+fingerprints from the independently retained source weight and calibration
+rows. Collect one artifact per expert in the target owner's expert order before
+installation; all must match the target projection shape and scale recipe. For
+example, given an existing NVFP4 `CompressedGroupedExperts` instance `owner`
+and its target `device`:
+
+```python
+import torch
+from safetensors import safe_open
+from mirai.core.models.compressed_weights.quantization.pact_gptq import (
+    PactCalibrationArtifact, install_pact_gptq_experts, pact_calibration_fingerprint,
+)
+
+# Include one entry for every expert in owner, in expert order.
+inputs = [("expert-0.safetensors", "expert-0-w1.pt",
+           "block.2.experts.0.w1", "block.2.experts.0.rows")]
+artifacts, source_digests, calibration_digests = [], [], []
+for capture, result, weight_key, rows_key in inputs:
+    with safe_open(capture, framework="pt", device="cpu") as tensors:
+        source = pact_calibration_fingerprint(tensors.get_tensor(weight_key))
+        calibration = pact_calibration_fingerprint(tensors.get_tensor(rows_key))
+    state = torch.load(result, map_location="cpu", weights_only=True)
+    artifacts.append(PactCalibrationArtifact.from_state(
+        state, expected_source_digest=source, expected_calibration_digest=calibration,
+    ))
+    source_digests.append(source)
+    calibration_digests.append(calibration)
+install_pact_gptq_experts(
+    owner, "w1", tuple(artifacts), source_digests=tuple(source_digests),
+    calibration_digests=tuple(calibration_digests), device=device,
+)
+```
+
+Installation is an explicit Python operation on the packed owner; enabling the
+PACT config does not automatically load these files. The CLI persistence and
+lineage contract is `python -m pytest mirai/core/models/adapters/contracts/pact_gptq_cli.py -q`.
+
 ### `pact_nvfp4_compiled_backward`
 
 - **Type / default:** bool / `false`

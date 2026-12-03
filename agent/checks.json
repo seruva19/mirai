@@ -2,6 +2,7 @@
   "schema_version": 1,
   "contract_budget": 16,
   "routing_cases": [
+    {"path": "scripts/tools/calibrate_pact_gptq.py", "checks": ["adapters", "static"]},
     {"path": "scripts/tools/calibrate_esea.py", "checks": ["moe_routing", "static", "training_lifecycle"]},
     {"path": "scripts/tools/calibrate_allot.py", "checks": ["inference", "static"]},
     {"path": "scripts/tools/calibrate_west.py", "checks": ["inference", "static"]},
@@ -448,9 +449,9 @@
     },
     {
       "name": "adapters",
-      "paths": ["mirai/core/models/adapters/", "scripts/export_adapter.py", "scripts/tools/compress_adapter_para.py"],
+      "paths": ["mirai/core/models/adapters/", "scripts/export_adapter.py", "scripts/tools/compress_adapter_para.py", "scripts/tools/calibrate_pact_gptq.py"],
       "commands": [
-        "python -m pytest mirai/core/models/adapters/contracts/allocation.py mirai/core/models/adapters/contracts/dropout.py mirai/core/models/adapters/contracts/expert_tensor.py mirai/core/models/adapters/contracts/gora.py mirai/core/models/adapters/contracts/para.py mirai/core/models/adapters/contracts/timestep.py mirai/core/models/adapters/contracts/interchange.py mirai/core/models/adapters/contracts/host.py mirai/core/models/adapters/contracts/pact_nvfp4.py -q",
+        "python -m pytest mirai/core/models/adapters/contracts/allocation.py mirai/core/models/adapters/contracts/dropout.py mirai/core/models/adapters/contracts/expert_tensor.py mirai/core/models/adapters/contracts/gora.py mirai/core/models/adapters/contracts/para.py mirai/core/models/adapters/contracts/timestep.py mirai/core/models/adapters/contracts/interchange.py mirai/core/models/adapters/contracts/host.py mirai/core/models/adapters/contracts/pact_nvfp4.py mirai/core/models/adapters/contracts/pact_gptq_cli.py -q",
         "python -m pytest mirai/core/models/adapters/contracts/vsqa_training.py -q"
       ],
       "invariants": [
