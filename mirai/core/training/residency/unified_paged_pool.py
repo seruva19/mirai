@@ -400,30 +400,51 @@ class UnifiedPagedPool:
             raise MemoryError("Workspace request violates the weight admission floor.")
         if count > total:
             raise MemoryError("Contiguous workspace exceeds the pool capacity.")
-        starts = (total - count,) if suffix else range(total - count + 1)
-        pages = next((tuple(range(start, start + count)) for start in starts
-                      if all(page in self._free for page in range(start, start + count))), None)
-        if pages is None and evict_weights:
-            entries = tuple(self._entries.values())
-            weight_pages = sum(len(e.handle.pages) for e in entries if e.handle.kind is PageKind.WEIGHT)
-            eligible = {
-                page: e.handle.key for e in entries
-                if e.handle.kind is PageKind.WEIGHT and e.state == "ready"
-                and not e.readers and not e.reuse_fences
-                for page in e.handle.pages
-            }
-            best_victims: set[Hashable] = set()
-            best_cost = total + 1
-            for start in starts:
-                candidate = range(start, start + count)
-                if any(page not in self._free and page not in eligible for page in candidate):
-                    continue
-                victims = {eligible[page] for page in candidate if page in eligible}
-                cost = sum(len(self._entries[victim].handle.pages) for victim in victims)
-                if cost < best_cost and weight_pages - cost >= self.weight_floor_pages:
-                    pages, best_victims, best_cost = tuple(candidate), victims, cost
-            for victim in best_victims:
-                self._remove(self._entries[victim])
+        first_page = total - count if suffix else 0
+        weight_pages = sum(len(e.handle.pages) for e in self._entries.values() if e.handle.kind is PageKind.WEIGHT)
+        owners = {
+            page: e.handle.slot for e in self._entries.values()
+            if evict_weights and e.handle.kind is PageKind.WEIGHT and e.state == "ready"
+            and not e.readers and not e.reuse_fences
+            for page in e.handle.pages
+        }
+        entries = {e.handle.slot: e for e in self._entries.values()}
+        window: dict[int, int] = {}
+        blocked = cost = 0
+        best_start = None
+        best_cost = total + 1
+
+        def update(page: int, delta: int) -> None:
+            nonlocal blocked, cost
+            if page in self._free:
+                return
+            owner = owners.get(page)
+            if owner is None:
+                blocked += delta
+                return
+            before = window.get(owner, 0)
+            after = before + delta
+            if not before or not after:
+                cost += delta * len(entries[owner].handle.pages)
+            if after:
+                window[owner] = after
+            else:
+                del window[owner]
+
+        for page in range(first_page, total):
+            update(page, 1)
+            start = page - count + 1
+            if start < first_page:
+                continue
+            if blocked == 0 and cost < best_cost and (cost == 0 or weight_pages - cost >= self.weight_floor_pages):
+                best_start, best_cost = start, cost
+                if cost == 0:
+                    break
+            update(start, -1)
+        pages = None if best_start is None else tuple(range(best_start, best_start + count))
+        if pages is not None and best_cost:
+            for owner in {owners[page] for page in pages if page in owners}:
+                self._remove(entries[owner])
         if pages is None:
             raise MemoryError("No free contiguous pages satisfy the workspace request.")
         occupied_slots = {entry.handle.slot for entry in self._entries.values()}

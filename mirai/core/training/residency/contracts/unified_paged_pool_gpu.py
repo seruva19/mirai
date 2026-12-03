@@ -484,6 +484,7 @@ def test_magi_paged_pipeline_placement_release_and_rebind(monkeypatch):
     pipe._persistent_packed_experts = pipe._fused_int4_experts = True
     pipe._fused_fp4_experts = pipe._fused_gguf_experts = False
     pipe._packed_graph_cache_size = 0
+    pipe._paged_graph_input_workspace_pages = 0
     pipe._moe_optimization_policy = MoEOptimizationPolicy()
     monkeypatch.setattr(family, "iter_magi2_moe_layers", lambda _: iter(layers))
 
