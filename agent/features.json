@@ -3982,7 +3982,8 @@
         "model.attention_backend": "auto"
       },
       "contract_paths": [
-        "mirai/core/inference/contracts/lowbit_dit_attention.py"
+        "mirai/core/inference/contracts/lowbit_dit_attention.py",
+        "mirai/core/inference/contracts/open_vc_attention.py"
       ],
       "default_off": true,
       "stateful": false,

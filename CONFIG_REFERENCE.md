@@ -166,6 +166,14 @@ the target workload; the reference is not a fused kernel.
 LingBot rejects a separate mask on its packed path and rejects combinations with
 sparse attention policies, sparse caches, or attention-score capture.
 
+The experimental `mirai.core.models.open_vc_attention.open_vc_attention` Python
+interface uses the pinned Open-VC implementation and normalizes by decoded
+ExpCast probabilities. It requires a caller-supplied key/value permutation,
+BF16 dense self-MHA with head dimension 128, and an SM100 or SM103 Linux
+environment with CUDA 13 and PyTorch 2.9 or newer. Masks, sinks, softcap, local
+windows, grouped-query attention, and training are unsupported. This interface
+is explicitly invoked from Python.
+
 `vc_fp8_cuda` and `mx_fp4_cuda` select an explicitly registered kernel provider.
 They fail if none is registered or if the provider does not advertise the mode,
 actual CUDA capability, and requested mask/GQA/sink/softcap features. No such
