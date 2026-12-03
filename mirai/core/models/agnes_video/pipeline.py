@@ -67,7 +67,7 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
 
     def block_sparse_attention_run(self, seed):
         from mirai.core.models.agnes_video.basa import bind_agnes_block_sparse_run
-        return bind_agnes_block_sparse_run(self.transformer, seed)
+        return bind_agnes_block_sparse_run(self, seed)
 
     def __init__(self, model_config: Any, memory_config: Any = None, *, seed: int = 0,
                  transformer: AgnesDiT | None = None) -> None:
@@ -407,6 +407,17 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
                 return JointMediaLatents(video=source[0], audio=audio[0], fps=fps, sample_rate=rate,
                                          requested_frame_count=frames)
             video = blend_source_with_noise(source, video, video_solver.timesteps[0])
+        if block_sparse_run is not None and getattr(block_sparse_run, "requires_sampling_lineage", False):
+            if request is None:
+                raise ValueError("WEST Agnes inference requires an explicit text-to-video geometry.")
+            if prepared is not None and set(prepared.forward_media) - {"audio_noise"}:
+                raise ValueError("WEST Agnes inference does not support conditioned or modified audio.")
+            if (not torch.equal(video_solver.timesteps, audio_solver.timesteps)
+                    or not torch.equal(video_solver.source_timesteps, audio_solver.source_timesteps)):
+                raise ValueError("WEST Agnes audio and video sampling schedules differ.")
+            block_sparse_run.configure_sampling(
+                sampler=solver_name, geometry=(int(request.frame_count), int(request.height), int(request.width)),
+                cfg_scale=float(guidance_scale), solver=video_solver)
         if block_sparse_run is not None:
             block_sparse_run.configure_timesteps(video_solver.timesteps)
         def branch_forward(branch, text, video, timestep, kwargs, step_index):
@@ -810,6 +821,13 @@ class AgnesVideoModelFamilyProvider(ModelFamilyProvider):
     def build_native_cache_encoder(self, config):
         from mirai.core.models.agnes_video.cache import AgnesNativeCacheEncoder
         return AgnesNativeCacheEncoder(config)
+
+    def west_capture_consumer(self, pipeline):
+        from mirai.core.models.agnes_video.basa import AgnesWestCaptureConsumer
+
+        if not isinstance(pipeline, AgnesVideoPipeline):
+            raise ValueError("WEST Agnes capture requires an Agnes pipeline.")
+        return AgnesWestCaptureConsumer(pipeline)
 
 
 register_model_family_provider("agnes-video", AgnesVideoModelFamilyProvider())

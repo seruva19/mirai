@@ -103,17 +103,11 @@ def calibrate_native_west(
     if output.exists() and not overwrite:
         raise FileExistsError(f"WEST prior already exists: {output}.")
 
-    from mirai.core.inference.solvers.flow import EulerFlowSolver, FlowUniPCMultistepSolver
     from mirai.core.training.preview.preview import run_native_denoise_loop
-    from mirai.core.training.preview.preview_solvers import PreviewSolverSpec, resolve_preview_solver
 
     geometry = (first.frames, first.height, first.width)
-    target = pipeline.preview_latent_geometry(frame_count=first.frames, height=first.height, width=first.width)
-    shift = float(pipeline.resolve_flow_shift_for_latent_shape((1, *target)))
-    solver = resolve_preview_solver(first.scheduler, PreviewSolverSpec(
-        num_inference_steps=first.steps, flow_shift=shift, device=str(parameter.device), num_train_timesteps=1000))
-    if type(solver) is not {"euler": EulerFlowSolver, "unipc": FlowUniPCMultistepSolver}[first.scheduler]:
-        raise ValueError("WEST calibration requires the built-in Euler or UniPC sampler.")
+    solver = consumer.calibration_solver(sampler=first.scheduler, steps=first.steps, geometry=geometry,
+                                         cfg_scale=float(first.cfg_scale), device=str(parameter.device))
     sigmas = tuple(float(v) for v in solver.timesteps.detach().cpu().tolist())
     branches = ("cond", "uncond") if first.cfg_scale > 1 else ("cond",)
     expected = len(requests) * len(sigmas) * len(branches) * consumer.layer_count()

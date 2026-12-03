@@ -449,6 +449,20 @@ class LingBotWestCaptureConsumer:
     def layer_count(self):
         return len(self._model().blocks)
 
+    def calibration_solver(self, *, sampler, steps, geometry, cfg_scale, device):
+        from mirai.core.inference.solvers.flow import EulerFlowSolver, FlowUniPCMultistepSolver
+        from mirai.core.training.preview.preview_solvers import PreviewSolverSpec, resolve_preview_solver
+
+        del cfg_scale
+        target = self.pipeline.preview_latent_geometry(
+            frame_count=geometry[0], height=geometry[1], width=geometry[2])
+        shift = float(self.pipeline.resolve_flow_shift_for_latent_shape((1, *target)))
+        solver = resolve_preview_solver(sampler, PreviewSolverSpec(
+            num_inference_steps=steps, flow_shift=shift, device=device, num_train_timesteps=1000))
+        if type(solver) is not {"euler": EulerFlowSolver, "unipc": FlowUniPCMultistepSolver}[sampler]:
+            raise ValueError("WEST calibration requires the built-in Euler or UniPC sampler.")
+        return solver
+
     def capture_shape(self, geometry):
         model = self._model()
         latent = self.pipeline.preview_latent_geometry(

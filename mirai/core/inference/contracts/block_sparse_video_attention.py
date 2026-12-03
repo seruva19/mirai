@@ -376,10 +376,6 @@ def test_unsupported_provider_policies_fail_before_binding():
     agnes_attention = SimpleNamespace(backend="auto")
     agnes_transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=agnes_attention)]))
     agnes = SimpleNamespace(transformer=agnes_transformer, model_config=SimpleNamespace(attention_backend="auto"))
-    with pytest.raises(ValueError, match="without Agnes calibration"):
-        AgnesVideoPipeline.configure_sparse_attention(agnes, BlockSparsePolicy("hva", selector="west",
-                                                                                west_prior_path="agnes.json"))
-    assert not hasattr(agnes_transformer, "_mirai_basa_layout_factory")
     agnes.model_config.attention_backend = "flex"
     with pytest.raises(ValueError, match="automatic backend"):
         AgnesVideoPipeline.configure_sparse_attention(agnes, policy)
@@ -462,6 +458,187 @@ def _agnes_sparse_pipeline():
     pipeline._assets = SimpleNamespace(audio_geometry=lambda: (30, 1, 2), offload_audio_vae=lambda: None)
     pipeline.prepare_inference_runtime()
     return pipeline
+
+
+def _agnes_west_pipeline(monkeypatch):
+    pipeline = _agnes_sparse_pipeline()
+    pipeline.model_config.params.flow_shift = 3.0
+    monkeypatch.setattr(pipeline, "preview_latent_geometry", lambda **kwargs: (1, 1, 4, 4))
+    monkeypatch.setattr(pipeline, "load_text_encoder", lambda **kwargs: None)
+    monkeypatch.setattr(pipeline, "offload_text_encoder", lambda: None)
+    monkeypatch.setattr(pipeline, "encode_prompt", lambda text, **kwargs:
+                        torch.full((1, 3 if text == "positive" else 2, 6),
+                                   1.0 if text == "positive" else -1.0))
+    return pipeline
+
+
+def _agnes_west_session(pipeline):
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace(inference=SimpleNamespace(), model=SimpleNamespace(type="agnes-video", path=""),
+                          memory=SimpleNamespace(frozen_weight_packed_state_path=""))
+    return SimpleNamespace(cfg=cfg, use_native=True, pipeline=pipeline)
+
+
+def test_agnes_west_capture_preserves_packed_attention_and_gqa(monkeypatch):
+    from mirai.core.models.agnes_video.basa import AgnesWestCaptureConsumer
+    from mirai.core.models.bsa_selectors import WestCalibrationAccumulator
+    from mirai.core.training.preview.preview import run_native_denoise_loop
+
+    torch.manual_seed(101)
+    pipeline = _agnes_west_pipeline(monkeypatch)
+    consumer = AgnesWestCaptureConsumer(pipeline)
+    geometry = (1, 32, 32)
+    solver = consumer.calibration_solver(sampler="unipc", steps=3, geometry=geometry,
+                                         cfg_scale=2., device="cpu")
+    sigmas = tuple(float(value) for value in solver.timesteps.tolist())
+    accumulator = WestCalibrationAccumulator(
+        model_sha256=consumer.source_fingerprint(), calibration_sha256="b" * 64,
+        sigmas=sigmas, block_size=2, branches=("cond", "uncond"), sampler="unipc",
+        geometry=geometry, cfg_scale=2., adapter_sha256=consumer.adapter_signature())
+    grid, heads = consumer.capture_shape(geometry)
+    accumulator.preflight(grid, heads)
+    observed = []
+    observe = accumulator.observe
+
+    def capture(request):
+        observed.append((request.step, request.branch, request.layer, request.query.shape,
+                         request.key.shape, request.layout.tokens, request.layout.samples[0].grid))
+        observe(request)
+
+    monkeypatch.setattr(accumulator, "observe", capture)
+    kwargs = dict(pipeline=pipeline, prompt="positive", negative_prompt="negative", cfg_scale=2.,
+                  seed=21, step=0, denoise_steps=3, scheduler="unipc", solver_name="unipc",
+                  frame_count=1, height=32, width=32, cfg_mode="sequential")
+    dense, _ = run_native_denoise_loop(**kwargs)
+    with consumer.bind(accumulator, 21) as run:
+        captured, _ = run_native_denoise_loop(**kwargs, block_sparse_run=run)
+        run.finish()
+    assert torch.equal(dense.video, captured.video)
+    assert torch.equal(dense.audio, captured.audio)
+    assert [(step, branch, layer) for step, branch, layer, *_ in observed] == [
+        (step, branch, layer) for step in range(3) for branch in ("cond", "uncond") for layer in range(2)]
+    assert all(q[1] == 4 and k[1] == 2 and shape == (1, 2, 2)
+               for _, _, _, q, k, _, shape in observed)
+    assert {tokens for _, _, _, _, _, tokens, _ in observed} == {7, 8}
+    assert not hasattr(pipeline.transformer, "_mirai_block_sparse_run")
+    assert not hasattr(pipeline.transformer, "_mirai_basa_layout_factory")
+    assert all(not hasattr(layer.attention, "_mirai_west_capture_run")
+               for layer in pipeline.transformer.block.layers)
+    with consumer.bind(accumulator, 21) as run:
+        with pytest.raises(ValueError, match="order"):
+            run.begin_branch(0, "cond")
+        with pytest.raises(ValueError, match="incomplete"):
+            run.finish()
+    with pytest.raises(RuntimeError, match="interrupt"):
+        with consumer.bind(accumulator, 21):
+            raise RuntimeError("interrupt")
+    assert not hasattr(pipeline.transformer, "_mirai_block_sparse_policy")
+
+
+def test_agnes_west_native_calibration_lineage_and_runtime_rejections(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from mirai.core.models.agnes_video.basa import AgnesWestCaptureConsumer
+    from mirai.core.models.agnes_video.sampler import _agnes_schedule
+    from mirai.core.models.bsa_selectors import fingerprint_west_model
+    from mirai.core.training.calibration.west import WestCalibrationRequest, calibrate_native_west
+    from mirai.core.training.preview.preview import run_native_denoise_loop
+
+    torch.manual_seed(103)
+    pipeline = _agnes_west_pipeline(monkeypatch)
+    request = WestCalibrationRequest("positive", "negative", 21, 3, 2., 1, 32, 32, "unipc")
+    path = tmp_path / "agnes-west.json"
+    result = calibrate_native_west(_agnes_west_session(pipeline), requests=[request],
+                                   output_path=path, block_size=2)
+    prior = result.prior
+    expected_sigmas, _ = _agnes_schedule(3, shift=3., device="cpu")
+    assert prior.sigmas == tuple(float(value) for value in expected_sigmas.tolist())
+    assert prior.block_size == 2 and prior.grid == (1, 2, 2) and result.observations == 12
+    assert set(prior.maps) == {f"{branch}:{layer}:{step}" for branch in ("cond", "uncond")
+                               for layer in range(2) for step in range(3)}
+    pipeline.configure_sparse_attention(BlockSparsePolicy("hva", density=1., selector="west",
+                                                          west_prior_path=str(path)))
+    kwargs = dict(pipeline=pipeline, prompt="positive", negative_prompt="negative", cfg_scale=2.,
+                  seed=21, step=0, denoise_steps=3, scheduler="unipc", solver_name="unipc",
+                  frame_count=1, height=32, width=32, cfg_mode="sequential")
+    with pipeline.block_sparse_attention_run(21) as run:
+        run_native_denoise_loop(**kwargs, block_sparse_run=run)
+        assert run.selector.block_size == 2
+        pipeline.options["fps"] = 24
+        with pytest.raises(ValueError, match="settings changed"):
+            run.west_adapter_guard()
+        pipeline.options["fps"] = 30
+    assert not run.selector.states and not run.selector.schedule
+    with pipeline.block_sparse_attention_run(21) as run:
+        with pytest.raises(ValueError, match="geometry"):
+            run_native_denoise_loop(**{**kwargs, "height": 64}, block_sparse_run=run)
+    with pipeline.block_sparse_attention_run(21) as run:
+        with pytest.raises(ValueError, match="schedule"):
+            run_native_denoise_loop(**{**kwargs, "denoise_steps": 2}, block_sparse_run=run)
+    pipeline.options["fps"] = 24
+    with pytest.raises(ValueError, match="fingerprint"):
+        with pipeline.block_sparse_attention_run(21):
+            pass
+    pipeline.options["fps"] = 30
+    replace(prior, model_sha256="a" * 64).save(path)
+    with pytest.raises(ValueError, match="fingerprint"):
+        with pipeline.block_sparse_attention_run(21):
+            pass
+    replace(prior, model_sha256=fingerprint_west_model(pipeline.transformer)).save(path)
+    with pytest.raises(ValueError, match="fingerprint"):
+        with pipeline.block_sparse_attention_run(21):
+            pass
+    legacy_maps = {f"{layer}:{step}": prior.maps[f"cond:{layer}:{step}"]
+                   for layer in range(2) for step in range(3)}
+    replace(prior, maps=legacy_maps, branches=(), sampler="", geometry=(),
+            cfg_scale=None, adapter_sha256="").save(path)
+    with pytest.raises(ValueError, match="family or attention topology"):
+        with pipeline.block_sparse_attention_run(21):
+            pass
+
+    consumer = AgnesWestCaptureConsumer(pipeline)
+    pipeline.options.update(audio_guidance_scale=1., guidance_low_scale=1.)
+    with pytest.raises(ValueError, match="branch inventory"):
+        consumer.calibration_solver(sampler="unipc", steps=4, geometry=(1, 32, 32), cfg_scale=2., device="cpu")
+    with pytest.raises(ValueError, match="CFG"):
+        consumer.calibration_solver(sampler="unipc", steps=3, geometry=(1, 32, 32), cfg_scale=.5, device="cpu")
+
+
+def test_agnes_west_incomplete_capture_is_not_published(tmp_path, monkeypatch):
+    from mirai.core.models.agnes_video.basa import AgnesWestCaptureRun
+    from mirai.core.training.calibration.west import WestCalibrationRequest, calibrate_native_west
+
+    pipeline = _agnes_west_pipeline(monkeypatch)
+    original = AgnesWestCaptureRun.observe
+
+    def omit_layer(self, query, key, *, layout, layer):
+        if layer != 1:
+            original(self, query, key, layout=layout, layer=layer)
+
+    monkeypatch.setattr(AgnesWestCaptureRun, "observe", omit_layer)
+    path = tmp_path / "incomplete.json"
+    request = WestCalibrationRequest("positive", "negative", 21, 2, 2., 1, 32, 32, "unipc")
+    with pytest.raises(ValueError, match="order|incomplete"):
+        calibrate_native_west(_agnes_west_session(pipeline), requests=[request], output_path=path, block_size=2)
+    assert not path.exists()
+    assert not hasattr(pipeline.transformer, "_mirai_block_sparse_run")
+    assert all(not hasattr(layer.attention, "_mirai_west_capture_run")
+               for layer in pipeline.transformer.block.layers)
+
+
+def test_agnes_west_modality_adapter_scale_is_in_lineage(monkeypatch):
+    from mirai.core.models.agnes_video.basa import AgnesWestCaptureConsumer
+    from mirai.core.models.agnes_video.lora import ModalityLoRALinear
+
+    pipeline = _agnes_west_pipeline(monkeypatch)
+    attention = pipeline.transformer.block.layers[0].attention
+    attention.linear_qkv = ModalityLoRALinear(attention.linear_qkv, rank=2, alpha=2.).eval()
+    consumer = AgnesWestCaptureConsumer(pipeline)
+    signature, fingerprint = consumer.adapter_signature(), consumer.source_fingerprint()
+    attention.linear_qkv.runtime_scale = .5
+    assert consumer.adapter_signature() != signature
+    assert consumer.source_fingerprint() != fingerprint
 
 
 @pytest.mark.parametrize("mode", ["ab_sparse", "hva", "spade"])

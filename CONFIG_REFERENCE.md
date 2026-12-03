@@ -1614,7 +1614,7 @@ Agnes and
 MAGI-2 retain grouped-query attention; MAGI-2 also retains per-head sink logits
 and softcap. Separate refiners,
 compiled execution, competing caches, MAGI-2 sampler graphs and ESEA are
-unsupported. Agnes supports the modular selectors other than WEST. MAGI-2
+unsupported. Agnes supports the modular selectors. MAGI-2
 requires `sparse_attention_selector = "none"`. ALLOT remains LingBot-only and supports the built-in selectors
 under the restrictions below. The default executor is eager; an optional
 FlexAttention executor is described under `bsa_execution_planner`.
@@ -1682,10 +1682,10 @@ all sample-local visual and valid global keys.
 Selects an experimental eager reference on top of a block-sparse mode. `none`
 uses that mode's existing selector. Each non-`none` value replaces its selector
 and uses the shared block-sparse executor with up to 1024 packed tokens. LingBot
-supports all seven selectors. Agnes supports PARK, GSRS, iCATS, MC-Sparse, PSA
-and EG-Sparse in sequential text-to-video inference. Agnes configures each
+supports all seven selectors. Agnes supports all seven selectors in sequential
+text-to-video inference. Agnes configures each
 clip's selector from its active UniPC sigma schedule and keeps state by CFG
-branch and layer. WEST requires an Agnes calibration workflow before use.
+branch and layer. WEST requires a matching Agnes calibration artifact.
 Valid conditioning keys remain visible to visual queries;
 conditioning queries see all valid keys, and padding is excluded from key sets.
 
@@ -1714,7 +1714,7 @@ overhead or quality claim follows from the reference implementation.
 
 WEST requires a versioned offline threshold-map artifact and does no online
 search. `scripts/tools/calibrate_west.py` captures post-projection,
-post-position-encoding attention from complete native LingBot denoising
+post-position-encoding attention from complete native LingBot or Agnes denoising
 trajectories. Use a dense native inference configuration and a disjoint JSON
 calibration split; for example:
 
@@ -1730,16 +1730,20 @@ python scripts/tools/calibrate_west.py --config dense.toml --manifest calibratio
 
 Use the same `--checkpoint`, `--adapter`, `--lora-scale`, `--lora-format`, and
 `--merge` settings as inference, when applicable. The native producer requires
-resident eager inference, sequential CFG, one denoiser and caches off. It uses
-the dense eager block-attention reference and is limited to 1,024 packed
-video-and-text tokens. It streams observations rather than retaining Q/K, and
+resident eager inference, sequential CFG, one denoiser and caches off. LingBot
+uses the dense eager block-attention reference; Agnes keeps its native packed
+attention path. Capture is limited to 1,024 packed tokens, including video,
+audio and text. Agnes requires `scheduler="unipc"`, CFG scale at least 1, and
+the same CFG branch inventory at every step; model options, audio geometry and
+adapter scales must match calibration. It streams observations rather than retaining Q/K, and
 checks a configurable budget for the estimated map-materialization working set
 before capture. Its report gives retained CPU map tensor bytes and the estimate;
 neither is a measurement of total process or GPU memory. File and map value
 limits also apply. The artifact binds model tensors, adapter settings, the
 calibration split, grid, layer and head topology, sampler, exact timestep
 schedule, geometry, CFG scale, branch and block size. Version 1 artifacts with
-shared branch maps remain readable. The lower-level `build_west_prior` accepts
+shared branch maps remain readable by LingBot. Agnes requires its branch-specific
+native artifact. The lower-level `build_west_prior` accepts
 an iterable of `BlockSparseRequest` observations and produces that shared-map
 format. Runtime rejects lineage mismatches and rows with no block below the
 configured density. The path must be empty unless

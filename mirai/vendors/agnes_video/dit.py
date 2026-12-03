@@ -324,6 +324,12 @@ class Attention(nn.Module):
                 policy=basa_policy, layer=self._mirai_basa_layer, backend=self.backend,
             )
         else:
+            capture = getattr(self, "_mirai_west_capture_run", None)
+            if capture is not None:
+                if self.training or torch.is_grad_enabled():
+                    raise ValueError("Agnes WEST capture requires inference mode without gradients.")
+                capture.observe(q, k, layout=dispatcher._mirai_basa_layout,
+                                layer=self._mirai_west_capture_layer)
             out = self._packed_attention(q, k, v.to(torch.bfloat16), cu_seqlens)
         out = out[dispatcher.permute_mapping]
         if self.gating_size:
