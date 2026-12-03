@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import json
 import math
 import os
@@ -25,21 +25,33 @@ from mirai.vendors.lingbot_video.transformer_lingbot_video import LingBotVideoSp
 
 _MAX_ROWS = 8192
 _MAX_PROBE_BYTES = 256 * 1024 * 1024
+_MAX_PROBE_EXPERTS = 64
 _MAX_REPORT_BYTES = 16 * 1024 * 1024
 
 
 def _window_from_measurements(
     projection_bytes: tuple[int, ...], trials: tuple[dict[str, Any], ...],
     samples: tuple[dict[str, Any], ...], *, capacity: int, prefetch_limit: int,
+    measured_experts: int = 1,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Use only one whole expert whose in-generation copies met every deadline."""
+    """Fit only the complete expert batch measured during generation."""
     if (not projection_bytes or any(type(n) is not int or n <= 0 for n in projection_bytes)
-            or not samples or not trials or type(capacity) is not int or type(prefetch_limit) is not int):
+            or not samples or not trials or type(capacity) is not int or type(prefetch_limit) is not int
+            or type(measured_experts) is not int or not 1 <= measured_experts <= _MAX_PROBE_EXPERTS):
         raise ValueError("Invalid speculative transfer measurements.")
-    group_bytes = sum(projection_bytes)
-    if group_bytes > capacity or len(projection_bytes) > prefetch_limit:
-        return None, "one expert exceeds the cache capacity or prefetch limit"
+    group_bytes = measured_experts * sum(projection_bytes)
+    transfers = measured_experts * len(projection_bytes)
+    if group_bytes > capacity or transfers > prefetch_limit:
+        return None, "measured expert batch exceeds the cache capacity or prefetch limit"
     for row in samples:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid speculative generation timing.")
+        # Legacy single-expert measurements did not record batch metadata.
+        expected = {"probe_experts": measured_experts, "probe_pairs": transfers, "probe_bytes": group_bytes}
+        has_metadata = any(key in row for key in expected)
+        if (has_metadata or measured_experts != 1) and any(
+                type(row.get(key)) is not int or row[key] != value for key, value in expected.items()):
+            raise ValueError("Speculative generation timing does not match the measured expert batch.")
         for key in ("deadline_us", "probe_us"):
             value = row.get(key)
             if type(value) not in (int, float) or not math.isfinite(value):
@@ -47,30 +59,55 @@ def _window_from_measurements(
             if value <= 0:
                 return None, "a generation timing is below the event timer resolution"
         if row["probe_us"] > row["deadline_us"]:
-            return None, "an in-generation expert transfer missed the earlier router deadline"
+            return None, "an in-generation expert batch missed the earlier router deadline"
+    pair_counts: dict[tuple[int, int], int] = {}
+    projection_names: dict[int, str] = {}
+    if any(not isinstance(row, dict) for row in trials):
+        raise ValueError("Invalid speculative transfer trial.")
+    identified = any("expert" in row or "projection_index" in row for row in trials)
+    if measured_experts > 1 and not identified:
+        raise ValueError("Speculative transfer trials must identify each measured expert projection pair.")
     for row in trials:
-        if (row.get("bytes") not in projection_bytes
+        if (type(row.get("bytes")) is not int or row["bytes"] not in projection_bytes
                 or any(type(row.get(key)) not in (int, float) or not math.isfinite(row[key])
                        for key in ("copy_us", "submit_us"))):
             raise ValueError("Invalid speculative transfer trial.")
+        if identified:
+            expert, projection, name = row.get("expert"), row.get("projection_index"), row.get("projection")
+            if (type(expert) is not int or not 0 <= expert < measured_experts
+                    or type(projection) is not int or not 0 <= projection < len(projection_bytes)
+                    or not isinstance(name, str) or not name
+                    or projection_names.get(projection, name) != name
+                    or row["bytes"] != projection_bytes[projection]):
+                raise ValueError("Invalid speculative expert projection trial identity.")
+            projection_names[projection] = name
+            key = (expert, projection)
+            pair_counts[key] = pair_counts.get(key, 0) + 1
         if row["copy_us"] <= 0 or row["submit_us"] <= 0:
             return None, "a transfer timing is below the timer resolution"
-    if {row["bytes"] for row in trials} != set(projection_bytes):
+    if identified:
+        expected_pairs = {(expert, projection) for expert in range(measured_experts)
+                          for projection in range(len(projection_bytes))}
+        if (set(pair_counts) != expected_pairs or len(set(pair_counts.values())) != 1
+                or len(set(projection_names.values())) != len(projection_bytes)
+                or min(pair_counts.values(), default=0) < 3):
+            raise ValueError("Speculative transfer trials do not cover every projection pair equally.")
+    elif {row["bytes"] for row in trials} != set(projection_bytes):
         raise ValueError("Speculative transfer trials do not cover every projection size.")
     # The per-pair estimate dominates every isolated sample, with extra room for
     # host submission and for contention measured during real generation.
     rate = 0.9 * min(row["bytes"] * 1_000_000.0 / row["copy_us"] for row in trials)
     overhead = max(row["submit_us"] for row in trials)
-    base = len(projection_bytes) * overhead + group_bytes * 1_000_000.0 / rate
+    base = transfers * overhead + group_bytes * 1_000_000.0 / rate
     worst_probe = max(row["probe_us"] for row in samples)
-    overhead += max(0.0, worst_probe - base) / len(projection_bytes)
-    cost = len(projection_bytes) * overhead + group_bytes * 1_000_000.0 / rate
+    overhead += max(0.0, worst_probe - base) / transfers
+    cost = transfers * overhead + group_bytes * 1_000_000.0 / rate
     window_us = cost * 1.1
     if not math.isfinite(window_us) or window_us > min(row["deadline_us"] for row in samples):
         return None, "conservative measured transfer cost exceeds the earliest router deadline"
-    window = TransferWindow(max_experts=1, max_bytes=group_bytes, window_us=window_us,
+    window = TransferWindow(max_experts=measured_experts, max_bytes=group_bytes, window_us=window_us,
                             bytes_per_second=rate, transfer_overhead_us=overhead)
-    if not window.fits(size=group_bytes, transfers=len(projection_bytes)):
+    if not window.fits(size=group_bytes, transfers=transfers):
         raise ValueError("Speculative transfer estimate is internally inconsistent.")
     return asdict(window), ""
 
@@ -85,14 +122,33 @@ def _write_exclusive(path: Path, payload: dict[str, Any], limit: int) -> None:
         os.fsync(stream.fileno())
 
 
-def _projection_sources(residency: Any, layers: tuple[Any, ...], max_probe_bytes: int):
+@dataclass(frozen=True)
+class _ProjectionProbe:
+    expert: int
+    projection_index: int
+    name: str
+    pair: tuple[torch.Tensor, torch.Tensor]
+    size: int
+
+
+def _projection_sources(residency: Any, layers: tuple[Any, ...], max_probe_bytes: int,
+                        max_probe_experts: int, capacity: int) -> tuple[tuple[_ProjectionProbe, ...], ...]:
+    if (len(layers) < 2 or len({layer.name for layer in layers}) != len(layers)
+            or type(max_probe_experts) is not int or not 1 <= max_probe_experts <= _MAX_PROBE_EXPERTS
+            or type(max_probe_bytes) is not int or not 1 <= max_probe_bytes <= _MAX_PROBE_BYTES
+            or type(capacity) is not int or capacity < 1
+            or type(residency.prefetch_limit) is not int or residency.prefetch_limit < 1):
+        raise ValueError("Invalid speculative profile topology or probe bounds.")
     groups = []
     for layer in layers[1:]:
         owner = layer.owner
         names = tuple(owner.expert_mlp_spec.tensor_names)
-        if not names or len(names) > residency.prefetch_limit:
-            raise ValueError("Speculative profiling needs a bounded complete expert projection group.")
+        if (not names or any(not isinstance(name, str) or not name for name in names)
+                or len(set(names)) != len(names) or max_probe_experts > int(owner.num_experts)
+                or len(names) * max_probe_experts > residency.prefetch_limit):
+            raise ValueError("Speculative profiling needs a complete expert batch within the prefetch limit.")
         group = []
+        sources = []
         for name in names:
             source = residency._physical_sources[(layer.name, name)]
             if source.representation != "int8_row_scale.v1":
@@ -103,14 +159,34 @@ def _projection_sources(residency: Any, layers: tuple[Any, ...], max_probe_bytes
                                      or value.ndim < 1 or value.shape[0] != int(owner.num_experts)
                                      for value in full)):
                 raise ValueError("Speculative profiling needs uniform pinned expert projection tensors.")
-            pair = source.physical_pair(name, 0)
-            if (len(pair) != 2 or any(not isinstance(value, torch.Tensor) or not value.is_contiguous()
-                                     or not value.is_pinned() or value.numel() < 1 for value in pair)):
-                raise ValueError("Speculative profiling encountered an invalid expert projection pair.")
-            size = sum(value.numel() * value.element_size() for value in pair)
-            group.append((name, pair, size))
+            sources.append((source, full))
+        seen_pairs = set()
+        sizes = []
+        for expert in range(max_probe_experts):
+            expert_sizes = []
+            for projection_index, (name, (source, full)) in enumerate(zip(names, sources)):
+                pair = source.physical_pair(name, expert)
+                if (len(pair) != 2 or any(
+                        not isinstance(value, torch.Tensor) or value.device.type != "cpu"
+                        or not value.is_contiguous() or not value.is_pinned() or value.numel() < 1
+                        or value.dtype != parent.dtype or value.shape != parent.shape[1:]
+                        or value.data_ptr() != parent[expert].data_ptr()
+                        for value, parent in zip(pair, full))):
+                    raise ValueError("Speculative profiling encountered an invalid expert projection pair.")
+                identity = tuple(value.data_ptr() for value in pair)
+                if identity in seen_pairs:
+                    raise ValueError("Speculative profiling requires distinct physical expert projection pairs.")
+                seen_pairs.add(identity)
+                size = sum(value.numel() * value.element_size() for value in pair)
+                expert_sizes.append(size)
+                group.append(_ProjectionProbe(expert, projection_index, name, pair, size))
+            if sizes and expert_sizes != sizes:
+                raise ValueError("Speculative profiling requires uniform expert projection sizes.")
+            sizes = expert_sizes
+        if sum(item.size for item in group) > capacity:
+            raise ValueError("Speculative profile expert batch exceeds cache capacity.")
         groups.append(tuple(group))
-    if sum(size for group in groups for _, _, size in group) > max_probe_bytes:
+    if sum(item.size for group in groups for item in group) > max_probe_bytes:
         raise ValueError("Speculative profiling exceeds its in-flight device byte bound.")
     return tuple(groups)
 
@@ -122,20 +198,21 @@ def _transfer_trials(residency: Any, groups: tuple[Any, ...], count: int) -> tup
         raise ValueError("Speculative profiling requires the OLED prefetch stream.")
     for group in groups:
         rows = []
-        for name, pair, size in group:
+        for item in group:
             for trial in range(count + 1):
                 start = torch.cuda.Event(enable_timing=True)
                 end = torch.cuda.Event(enable_timing=True)
                 with torch.cuda.stream(stream):
                     start.record(stream)
                     before = time.perf_counter_ns()
-                    copied = tuple(value.detach().to(device=device, non_blocking=True) for value in pair)
+                    copied = tuple(value.detach().to(device=device, non_blocking=True) for value in item.pair)
                     end.record(stream)
                     submit_us = (time.perf_counter_ns() - before) / 1000.0
                 end.synchronize()
                 elapsed = float(start.elapsed_time(end)) * 1000.0
                 if trial:
-                    rows.append({"projection": name, "bytes": size, "copy_us": elapsed,
+                    rows.append({"expert": item.expert, "projection_index": item.projection_index,
+                                 "projection": item.name, "bytes": item.size, "copy_us": elapsed,
                                  "submit_us": submit_us})
                 del copied
         trials.append(tuple(rows))
@@ -236,11 +313,14 @@ class SpecPrefetchProfileCapture:
             transfer_stream.wait_event(start)
             queue_start = time.perf_counter_ns()
             copied = tuple(value.detach().to(device=self.residency.device, non_blocking=True)
-                           for _, pair, _ in self.groups[index] for value in pair)
+                           for item in self.groups[index] for value in item.pair)
             end.record(transfer_stream)
             queue_us = (time.perf_counter_ns() - queue_start) / 1000.0
         self._pending = {"index": index, "before": before, "start": start, "end": end,
                          "copied": copied, "tokens": int(args[0].shape[0]),
+                         "probe_experts": len({item.expert for item in self.groups[index]}),
+                         "probe_pairs": len(self.groups[index]),
+                         "probe_bytes": sum(item.size for item in self.groups[index]),
                          "predict_host_us": predict_host_us, "queue_us": queue_us}
 
     def end_branch(self) -> None:
@@ -257,6 +337,8 @@ class SpecPrefetchProfileCapture:
                 "step": self._step, "branch": self._branch,
                 "source": self.layers[event["index"]].name, "target": self.layers[event["index"] + 1].name,
                 "tokens": event["tokens"], "predict_host_us": event["predict_host_us"],
+                "probe_experts": event["probe_experts"], "probe_pairs": event["probe_pairs"],
+                "probe_bytes": event["probe_bytes"],
                 "probe_queue_us": event["queue_us"],
                 "predict_elapsed_us": float(event["before"].elapsed_time(start)) * 1000.0,
                 "deadline_us": float(start.elapsed_time(event["deadline"])) * 1000.0,
@@ -320,13 +402,15 @@ def profile_spec_prefetch(
     session: Any, *, requests: Sequence[WestCalibrationRequest], trace_path: str | Path,
     output_path: str | Path, measurements_path: str | Path, rank: int = 16,
     transfer_trials: int = 8, max_rows: int = _MAX_ROWS, max_probe_bytes: int = _MAX_PROBE_BYTES,
+    max_probe_experts: int = 1,
 ) -> dict[str, Any]:
     """Profile the exact trace trajectories; leave raw timings if a window cannot be justified."""
     requests = tuple(requests)
     if (not requests or len(requests) > 1024 or type(rank) is not int or not 1 <= rank <= 1024
             or type(transfer_trials) is not int or not 3 <= transfer_trials <= 32
             or type(max_rows) is not int or not 1 <= max_rows <= _MAX_ROWS
-            or type(max_probe_bytes) is not int or not 1 <= max_probe_bytes <= _MAX_PROBE_BYTES):
+            or type(max_probe_bytes) is not int or not 1 <= max_probe_bytes <= _MAX_PROBE_BYTES
+            or type(max_probe_experts) is not int or not 1 <= max_probe_experts <= _MAX_PROBE_EXPERTS):
         raise ValueError("Speculative profile bounds are invalid.")
     for request in requests:
         request.validate()
@@ -388,24 +472,29 @@ def profile_spec_prefetch(
     observations: list[dict[str, Any]] = []
     trials = None
     group_sizes = None
+    group_layout = None
     prefetch_limit = 0
     for request, (trajectory_id, prompt_hash) in zip(requests, identities):
         with pipeline.temporal_expert_execution(cfg.inference, device, scope=scope) as residency:
             if (len(residency.layers) != len(layers)
                     or any(a.name != b.name or a.owner is not b.owner for a, b in zip(residency.layers, layers))):
                 raise ValueError("Speculative profile temporal layer topology changed.")
-            groups = _projection_sources(residency, layers, max_probe_bytes)
-            current_sizes = tuple(tuple(size for _, _, size in group) for group in groups)
+            groups = _projection_sources(residency, layers, max_probe_bytes, max_probe_experts,
+                                         int(lineage["cache"]["capacity_bytes"]))
+            current_sizes = tuple(tuple(item.size for item in group if item.expert == 0) for group in groups)
+            current_layout = tuple(tuple((item.expert, item.projection_index, item.name, item.size)
+                                         for item in group) for group in groups)
             if sum(len(group) for group in groups) * transfer_trials > _MAX_ROWS:
                 raise ValueError("Speculative profile exceeds its transfer trial count bound.")
             reservation = f"spec_prefetch_profile:{id(residency)}"
             residency._planner.reserve_new(reservation, weights_bytes + scratch_bytes
-                                           + sum(sum(sizes) for sizes in current_sizes))
+                                           + sum(item.size for group in groups for item in group))
             try:
                 if trials is None:
                     trials = _transfer_trials(residency, groups, transfer_trials)
-                    group_sizes, prefetch_limit = current_sizes, residency.prefetch_limit
-                elif current_sizes != group_sizes or residency.prefetch_limit != prefetch_limit:
+                    group_sizes, group_layout, prefetch_limit = current_sizes, current_layout, residency.prefetch_limit
+                elif (current_sizes != group_sizes or current_layout != group_layout
+                      or residency.prefetch_limit != prefetch_limit):
                     raise ValueError("Speculative profile projection layout changed between trajectories.")
                 capture = SpecPrefetchProfileCapture(
                     pipeline.transformer, residency, trajectory_id=trajectory_id, prompt_sha256=prompt_hash,
@@ -437,12 +526,14 @@ def profile_spec_prefetch(
         samples = tuple(row for row in observations if row["source"] == source.name and row["target"] == target.name)
         window, reason = _window_from_measurements(group_sizes[index], trials[index], samples,
                                                    capacity=int(lineage["cache"]["capacity_bytes"]),
-                                                   prefetch_limit=prefetch_limit)
+                                                   prefetch_limit=prefetch_limit,
+                                                   measured_experts=max_probe_experts)
         diagnostics.append({"source": source.name, "target": target.name, "reason": reason})
         if window is not None:
             windows.append({"source": source.name, "target": target.name, "window": window})
-    report = {"format": "mirai.spec_prefetch.profile_measurements", "version": 1,
+    report = {"format": "mirai.spec_prefetch.profile_measurements", "version": 2,
               "trace_sha256": trace.sha256, "lineage": lineage, "rank": rank,
+              "max_probe_experts": max_probe_experts,
               "deadline": "before-next-router", "transfer_trials": [list(rows) for rows in trials],
               "projection_bytes": [list(sizes) for sizes in group_sizes],
               "observations": observations, "diagnostics": diagnostics}

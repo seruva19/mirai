@@ -2396,16 +2396,23 @@ python scripts/tools/profile_spec_prefetch.py --config config.toml --manifest re
 ```
 
 The profiler runs native denoising with a same-shape synthetic predictor and
-records CUDA events after prediction and before the next router. It copies one
-actual pinned-host expert's projection pairs on the OLED prefetch stream in
-each observed interval, and separately times repeated projection-sized copies.
-It emits a profile only if every observed copy meets that earlier router deadline
-and conservative transfer costs fit the shortest recorded interval. It limits
-each pair to one whole expert. The measurements file retains per-branch and
-per-step event timings, transfer trials and failure reasons; an insufficient
-measurement produces that file without a profile. These estimates do not
-guarantee completion in other runs or include all runtime cache-management costs.
-Probe memory and observation counts are bounded, and output files are exclusive.
+records CUDA events after prediction and before the next router. By default it
+copies one actual pinned-host expert's projection pairs on the OLED prefetch
+stream in each observed interval. Set `--max-probe-experts` to a value from 1
+to 64 to measure a larger batch of distinct experts, in expert and projection
+order. The complete batch must fit the runtime projection limit and cache
+capacity. Probe buffers retained across adjacent layers are bounded in total by
+`--max-probe-mib` (at most 256 MiB). Each pair is also timed separately with
+`--transfer-trials` repetitions; a pair consists of the weight and scale copy.
+The profile includes the measured expert count only if every batch meets the
+earlier router deadline and conservative transfer costs fit the shortest
+recorded interval. A missed deadline produces no smaller unmeasured window.
+The version 2 measurements file retains per-branch and per-step event timings,
+batch counts and bytes, pair-specific transfer trials and failure reasons; an
+insufficient timing measurement produces that file without a profile. These
+estimates do not guarantee completion in other runs or include all runtime
+cache-management costs. Observation counts are bounded, and output files are
+exclusive. Deployable profiles retain version 1 compatibility.
 
 Artifacts use `mirai.spec_prefetch` version 1. Fit them on CPU from the
 weights-only trace and the measured transfer-window profile:

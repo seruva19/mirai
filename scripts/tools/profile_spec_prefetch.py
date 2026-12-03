@@ -29,6 +29,8 @@ def main() -> int:
     parser.add_argument("--transfer-trials", type=int, default=8)
     parser.add_argument("--max-rows", type=int, default=8192)
     parser.add_argument("--max-probe-mib", type=int, default=256)
+    parser.add_argument("--max-probe-experts", type=int, default=1,
+                        help="distinct experts to transfer in each measured batch (1-64)")
     args = parser.parse_args()
 
     config, manifest, trace, profile, measurements = map(
@@ -47,7 +49,8 @@ def main() -> int:
             or any(not isinstance(row, dict) for row in payload["requests"])):
         raise ValueError("Speculative profile manifest requires a bounded requests array.")
     if (not 1 <= args.rank <= 1024 or not 3 <= args.transfer_trials <= 32
-            or not 1 <= args.max_rows <= 8192 or not 1 <= args.max_probe_mib <= 256):
+            or not 1 <= args.max_rows <= 8192 or not 1 <= args.max_probe_mib <= 256
+            or not 1 <= args.max_probe_experts <= 64):
         raise ValueError("Speculative profile bounds are invalid.")
     from mirai.core.training.calibration.west import WestCalibrationRequest
 
@@ -66,6 +69,7 @@ def main() -> int:
                 session, requests=requests, trace_path=trace, output_path=profile,
                 measurements_path=measurements, rank=args.rank, transfer_trials=args.transfer_trials,
                 max_rows=args.max_rows, max_probe_bytes=args.max_probe_mib * 1024 * 1024,
+                max_probe_experts=args.max_probe_experts,
             )
         finally:
             session.close()
