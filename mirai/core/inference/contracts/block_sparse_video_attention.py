@@ -361,11 +361,24 @@ def test_unsupported_provider_policies_fail_before_binding():
     from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
 
     policy = BlockSparsePolicy("hva")
+    for selector in ("park", "gsrs", "icats", "mc_sparse", "psa", "eg_sparse"):
+        layers = [SimpleNamespace(attention=SimpleNamespace(backend="auto")) for _ in range(2)]
+        agnes_transformer = SimpleNamespace(block=SimpleNamespace(layers=layers))
+        agnes = SimpleNamespace(transformer=agnes_transformer,
+                                 model_config=SimpleNamespace(attention_backend="auto"))
+        selected = BlockSparsePolicy("hva", selector=selector)
+        AgnesVideoPipeline.configure_sparse_attention(agnes, selected)
+        assert agnes_transformer._mirai_block_sparse_policy is selected
+        assert all(layer.attention._mirai_block_sparse_policy is selected for layer in layers)
+        assert all(layer.attention._mirai_block_sparse_layer == index
+                   for index, layer in enumerate(layers))
+
     agnes_attention = SimpleNamespace(backend="auto")
     agnes_transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=agnes_attention)]))
     agnes = SimpleNamespace(transformer=agnes_transformer, model_config=SimpleNamespace(attention_backend="auto"))
-    with pytest.raises(ValueError, match="built-in selectors"):
-        AgnesVideoPipeline.configure_sparse_attention(agnes, BlockSparsePolicy("hva", selector="park"))
+    with pytest.raises(ValueError, match="without Agnes calibration"):
+        AgnesVideoPipeline.configure_sparse_attention(agnes, BlockSparsePolicy("hva", selector="west",
+                                                                                west_prior_path="agnes.json"))
     assert not hasattr(agnes_transformer, "_mirai_basa_layout_factory")
     agnes.model_config.attention_backend = "flex"
     with pytest.raises(ValueError, match="automatic backend"):
@@ -381,6 +394,58 @@ def test_unsupported_provider_policies_fail_before_binding():
     with pytest.raises(ValueError, match="automatic backend"):
         Magi2PreviewPipeline.configure_sparse_attention(pipeline, policy)
     assert not hasattr(transformer, "_mirai_basa_layout_factory")
+
+
+def test_agnes_native_selector_uses_active_release_sigmas_and_matches_dense(monkeypatch):
+    from mirai.core.models.agnes_video import sampler as agnes_sampler
+
+    pipeline = _agnes_sparse_pipeline()
+    noise = torch.randn(1, 1, 4, 4, generator=torch.Generator().manual_seed(11))
+    context = (torch.randn(1, 3, 6, generator=torch.Generator().manual_seed(12)),
+               torch.randn(1, 2, 6, generator=torch.Generator().manual_seed(13)))
+    options = dict(noise=noise, context=context[0], context_null=context[1], denoise_steps=3,
+                   guidance_scale=2.0, solver_name="unipc", cfg_mode="sequential")
+
+    original_build = agnes_sampler.build_agnes_solver
+    active_schedules = []
+
+    def build_post_slice(**kwargs):
+        solver = original_build(**kwargs)
+        solver.set_begin_index(1)
+        active_schedules.append(solver.timesteps.detach().clone())
+        return solver
+
+    monkeypatch.setattr(agnes_sampler, "build_agnes_solver", build_post_slice)
+    dense = pipeline.sample_native_preview(generator=torch.Generator().manual_seed(17), **options)
+    expected_sigmas = active_schedules[-2]
+
+    pipeline.configure_sparse_attention(BlockSparsePolicy("hva", density=1.0, selector="park"))
+    visits, configured = [], []
+    with pipeline.block_sparse_attention_run(17) as run:
+        original_configure = run.configure_timesteps
+        original_attention = run.selector.attention
+
+        def capture_timesteps(timesteps):
+            configured.append(timesteps.detach().clone())
+            return original_configure(timesteps)
+
+        def capture_attention(request, value, *, scheduler=None):
+            visits.append((request.step, request.branch, request.layer, request.clip))
+            return original_attention(request, value, scheduler=scheduler)
+
+        monkeypatch.setattr(run, "configure_timesteps", capture_timesteps)
+        monkeypatch.setattr(run.selector, "attention", capture_attention)
+        sparse = pipeline.sample_native_preview(generator=torch.Generator().manual_seed(17),
+                                                block_sparse_run=run, **options)
+        torch.testing.assert_close(sparse.video, dense.video, rtol=2e-5, atol=2e-5)
+        torch.testing.assert_close(sparse.audio, dense.audio, rtol=2e-5, atol=2e-5)
+        assert len(configured) == 1
+        torch.testing.assert_close(configured[0], expected_sigmas, rtol=0, atol=0)
+        assert [(step, branch, layer) for step, branch, layer, _ in visits] == [
+            (step, branch, layer) for step in range(len(expected_sigmas))
+            for branch in ("cond", "uncond") for layer in range(2)]
+        assert {clip for _, _, _, clip in visits} == {run.clip}
+    assert not run.selector.states and not run.selector.schedule
 
 
 def _agnes_sparse_pipeline():

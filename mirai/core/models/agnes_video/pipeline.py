@@ -405,6 +405,8 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
                 return JointMediaLatents(video=source[0], audio=audio[0], fps=fps, sample_rate=rate,
                                          requested_frame_count=frames)
             video = blend_source_with_noise(source, video, video_solver.timesteps[0])
+        if block_sparse_run is not None:
+            block_sparse_run.configure_timesteps(video_solver.timesteps)
         def branch_forward(branch, text, video, timestep, kwargs, step_index):
             if block_sparse_run is None:
                 return self(video, timestep.reshape(1), {"t5": text}, **kwargs)

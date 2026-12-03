@@ -19,8 +19,8 @@ def bind_agnes_basa(transformer, policy):
 
 
 def bind_agnes_block_sparse(transformer, policy):
-    if policy.selector != "none":
-        raise ValueError("Agnes block-sparse attention supports only the built-in selectors.")
+    if policy.selector == "west":
+        raise ValueError("Agnes block-sparse attention cannot use WEST without Agnes calibration.")
     layers = tuple(transformer.block.layers)
     if (not layers or getattr(transformer, "_mirai_basa_layout_factory", None) is not None
             or getattr(transformer, "_mirai_block_sparse_policy", None) is not None
@@ -47,6 +47,10 @@ def bind_agnes_block_sparse_run(transformer, seed):
                    or str(layer.attention.backend).strip().lower() != "auto" for layer in layers)):
         raise ValueError("Agnes block-sparse attention requires an unshared configured inference run.")
     run = BlockSparseRun(policy, seed)
+    if policy.selector != "none":
+        from mirai.core.models.bsa_selectors import SelectorRun
+
+        run.selector = SelectorRun(policy.selector, run.clip)
     transformer._mirai_block_sparse_run = run
     try:
         for layer in layers:
