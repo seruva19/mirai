@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import sys
+from dataclasses import asdict, replace
 
 import pytest
 import torch
 
-from mirai.core.moe.contracts.hetero_cpu_gpu_balance import _write_fp8_checkpoint_fixture, profile
+from mirai.core.moe.contracts.hetero_cpu_gpu_balance import (
+    _bound_checkpoint_pipeline, _roofline_policy, _write_fp8_checkpoint_fixture, profile,
+)
 from mirai.core.moe.runtime.hetero_cpu_gpu_balance import canonical_slot_reduce, load_hetero_expert_profile
 
 
@@ -48,6 +52,51 @@ def test_checkpoint_calibration_writes_loadable_measured_profile(tmp_path, monke
     with pytest.raises(FileExistsError):
         calibration.main()
     assert output.read_bytes() == original
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote CUDA environment",
+)
+def test_checkpoint_profile_binds_to_streamed_magi_expert_execution(tmp_path):
+    from mirai.core.models.magi2_preview.grouped_moe import _hybrid_expert_features
+    from scripts.agent.calibrate_hetero_experts import _load_checkpoint_expert
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("BF16 requires SM80+")
+    packed = tmp_path / "packed"
+    _write_fp8_checkpoint_fixture(packed)
+    _, source = _load_checkpoint_expert(packed, "block.moe", 1, max_rows=16)
+    measured = replace(profile(), gpu_name=torch.cuda.get_device_name(device),
+                       cpu_name=platform.processor() or platform.machine(), cpu_threads=torch.get_num_threads(),
+                       expert_bytes=108, protocol=json.dumps({"source": source}))
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(asdict(measured)), encoding="utf-8")
+    pipeline, layer = _bound_checkpoint_pipeline(packed)
+    store = pipeline._expert_stores["block.moe"]
+    try:
+        pipeline.configure_moe_optimization_policy(_roofline_policy(path))
+        backend = layer._mirai_moe_kernel_backend
+        assert backend.cpu_roofline_profile == measured
+        x = torch.randn(4, 1, 4, dtype=torch.bfloat16, device=device)
+        rows = torch.arange(4, device=device)
+        offsets = torch.tensor([2, 4], dtype=torch.int32, device=device)
+        with torch.inference_mode():
+            actual = backend.branch_features(layer, x, rows, offsets, "bmm", "bmm")
+            reference = _hybrid_expert_features(
+                x.reshape(4, 4), offsets, store, cpu_max_tokens=0, forward_backend="bmm",
+                dx_backend="bmm", activation_backend="torch",
+            )
+        torch.testing.assert_close(actual, reference, rtol=0.03, atol=0.01)
+        broken = {**source, "group_payload_sha256": "0" * 64}
+        path.write_text(json.dumps(asdict(replace(measured, protocol=json.dumps({"source": broken})))),
+                        encoding="utf-8")
+        with pytest.raises(ValueError, match="payload fingerprint"):
+            pipeline.configure_moe_optimization_policy(_roofline_policy(path))
+        assert layer._mirai_moe_kernel_backend is backend
+    finally:
+        store._packed_range_reader.reader.close()
 
 
 @pytest.mark.skipif(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ _SHARED_BASIS_SCHEMA_VERSION = 7
 _MIXTURE_BASIS_SCHEMA_VERSION = 8
 _NATIVE_NVFP4_SCHEMA_VERSION = 9
 _MANIFEST_FILE = "manifest.json"
+_CHECKPOINT_PROFILE_MANIFEST_LIMIT = 4 * 1024**2
 _PRUNING_DIGEST_KEY = "head_expert_pruning_digest"
 _CONSOLIDATION_DIGEST_KEY = "head_expert_consolidation_digest"
 
@@ -180,6 +182,155 @@ def save_magi2_nf4_packed_state(
     return target
 
 
+def validate_magi2_fp8_calibration_shape(width: int, hidden: int, max_rows: int) -> None:
+    if (type(width) is not int or type(hidden) is not int
+            or not 1 <= width <= 4096 or not 1 <= hidden <= 16384
+            or 3 * width * hidden > 8_388_608
+            or max_rows * max(width, hidden) > 4_194_304):
+        raise ValueError("Expert shape or row allocation exceeds the bounded calibration limit.")
+
+
+def _fp8_group_payload_sha256(buffers: dict[str, torch.Tensor]) -> str:
+    digest = hashlib.sha256()
+    for name in sorted(buffers):
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update(memoryview(buffers[name].view(torch.uint8).numpy()).cast("B"))
+    return digest.hexdigest()
+
+
+def load_magi2_fp8_checkpoint_group(
+    path: Path, layer: str, group: int, *, max_rows: int,
+) -> tuple[Magi2PackedExpertStore, dict[str, object]]:
+    """Restore one physical FP8 group without loading the complete layer shard."""
+    from safetensors import safe_open
+
+    if not isinstance(layer, str) or not layer or len(layer) > 512 or type(group) is not int or group < 0:
+        raise ValueError("A bounded layer name and nonnegative physical group are required.")
+    manifest_path = path.expanduser() / "manifest.json"
+    with manifest_path.open("rb") as manifest_file:
+        manifest_bytes = manifest_file.read(_CHECKPOINT_PROFILE_MANIFEST_LIMIT + 1)
+    if len(manifest_bytes) > _CHECKPOINT_PROFILE_MANIFEST_LIMIT:
+        raise ValueError("Packed expert manifest exceeds the calibration limit.")
+    manifest = json.loads(manifest_bytes)
+    if (not isinstance(manifest, dict) or manifest.get("schema") != MAGI2_PACKED_EXPERT_SCHEMA
+            or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 4
+            or manifest.get("quant_format") != "fp8"
+            or not isinstance(manifest.get("metadata"), dict)):
+        raise ValueError("Calibration requires a uniform, unfused FP8 MAGI-2 packed artifact.")
+    layers = manifest.get("layers")
+    spec = layers.get(layer) if isinstance(layers, dict) else None
+    if not isinstance(spec, dict) or spec.get("fused_gate_up", False) is not False:
+        raise ValueError("The selected packed layer is missing or has a fused layout.")
+    groups = spec.get("num_groups")
+    shapes = spec.get("expert_shapes")
+    keys = ("W_gate", "W_up", "W_down")
+    if (type(groups) is not int or not 1 <= groups <= 65536 or group >= groups
+            or not isinstance(shapes, dict) or set(shapes) != set(keys)
+            or any(not isinstance(shapes[key], list) or len(shapes[key]) != 3
+                   or any(type(value) is not int or value <= 0 for value in shapes[key])
+                   for key in keys)):
+        raise ValueError("The selected packed layer has invalid groups or projection shapes.")
+    _, width, hidden = shapes["W_gate"]
+    if (shapes["W_gate"] != [groups, width, hidden]
+            or shapes["W_up"] != [groups, width, hidden]
+            or shapes["W_down"] != [groups, hidden, width]):
+        raise ValueError("The selected packed layer has incompatible projection shapes.")
+    validate_magi2_fp8_calibration_shape(width, hidden, max_rows)
+    store = Magi2PackedExpertStore(num_groups=1, quant_format="fp8")
+    expected_buffers = store.expected_buffers()
+    inventory = spec.get("buffers")
+    shard = spec.get("shard")
+    if (not isinstance(inventory, list) or len(inventory) != len(expected_buffers)
+            or any(not isinstance(name, str) for name in inventory)
+            or set(inventory) != expected_buffers or not isinstance(shard, str) or not shard
+            or any(char in shard for char in "/\\:") or shard in {".", ".."}):
+        raise ValueError("The selected packed layer has an invalid shard or buffer inventory.")
+    buffers = {}
+    with safe_open(str(manifest_path.parent / shard), framework="pt", device="cpu") as handle:
+        if set(handle.keys()) != expected_buffers:
+            raise ValueError("The selected packed shard has an invalid buffer inventory.")
+        for key in keys:
+            _, rows, columns = shapes[key]
+            for suffix, shape in (("codes", (groups, rows, columns)),
+                                  ("scales", (groups, (rows + 127) // 128, (columns + 127) // 128))):
+                name = f"{key}_{suffix}"
+                view = handle.get_slice(name)
+                if tuple(view.get_shape()) != shape:
+                    raise ValueError(f"Packed buffer '{name}' does not match the declared shape.")
+                buffers[name] = view[group:group + 1].clone().contiguous()
+    descriptor = {
+        "num_groups": 1,
+        "expert_shapes": {key: [1, *shapes[key][1:]] for key in keys},
+        "expert_dtypes": spec.get("expert_dtypes"),
+    }
+    store.restore_packed_state(descriptor=descriptor, buffers=buffers)
+    return store, {
+        "kind": "packed_checkpoint_group", "layer": layer, "physical_group": group,
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "group_payload_sha256": _fp8_group_payload_sha256(buffers),
+    }
+
+
+def verify_magi2_fp8_checkpoint_group(
+    transformer: torch.nn.Module, stores: dict[str, Magi2Nf4ExpertStore], *,
+    layer: str, group: int, manifest_sha256: str, group_payload_sha256: str,
+) -> None:
+    """Verify one group through the same bound host reader used for execution."""
+    from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+
+    layers = dict(iter_magi2_moe_layers(transformer))
+    if not stores or set(stores) != set(layers) or layer not in stores:
+        raise ValueError("Checkpoint profile layer does not match the bound MAGI-2 stores.")
+    store = stores[layer]
+    view = getattr(store, "_packed_range_reader", None)
+    if (type(store) is not Magi2PackedExpertStore or store.quant_format != "fp8"
+            or not isinstance(view, PackedExpertRangeView)
+            or not isinstance(view.reader, StreamingPackedTensorMapping)
+            or view.reader.stream_backend not in {"staged", "direct_io", "io_uring"}):
+        raise ValueError("Checkpoint profile requires a bound host-backed FP8 packed stream.")
+    for name, candidate in stores.items():
+        candidate_view = getattr(candidate, "_packed_range_reader", None)
+        if (magi2_expert_store(layers[name]) is not candidate
+                or not isinstance(candidate_view, PackedExpertRangeView)
+                or candidate_view.reader is not view.reader or candidate_view.prefix != f"{name}:"
+                or candidate_view.manifest_sha256 != view.manifest_sha256
+                or candidate_view.manifest_size != view.manifest_size):
+            raise ValueError("Checkpoint profile requires one bound packed artifact for all MAGI-2 layers.")
+    if (type(view.manifest_size) is not int
+            or not 1 <= view.manifest_size <= _CHECKPOINT_PROFILE_MANIFEST_LIMIT):
+        raise ValueError("Bound packed manifest exceeds the checkpoint profile limit.")
+    if view.manifest_sha256 != manifest_sha256:
+        raise ValueError("Checkpoint profile manifest fingerprint mismatch.")
+    if type(group) is not int or not 0 <= group < store.num_groups <= 65536:
+        raise ValueError("Checkpoint profile physical group is outside the bound layer.")
+    keys = ("W_gate", "W_up", "W_down")
+    shapes = {key: store.expert_weight_shape(key) for key in keys}
+    _, width, hidden = shapes["W_gate"]
+    if (shapes["W_gate"] != (store.num_groups, width, hidden)
+            or shapes["W_up"] != (store.num_groups, width, hidden)
+            or shapes["W_down"] != (store.num_groups, hidden, width)):
+        raise ValueError("Checkpoint profile bound projection shapes are incompatible.")
+    validate_magi2_fp8_calibration_shape(width, hidden, 1)
+    buffers = {}
+    for key in keys:
+        _, rows, columns = shapes[key]
+        for suffix, shape, dtype in (
+            ("codes", (store.num_groups, rows, columns), "U8"),
+            ("scales", (store.num_groups, (rows + 127) // 128, (columns + 127) // 128), "F32"),
+        ):
+            name = f"{key}_{suffix}"
+            if view.reader.tensor_shape_dtype(view.prefix + name) != (shape, dtype):
+                raise ValueError(f"Checkpoint profile bound buffer '{name}' has an invalid layout.")
+            buffers[name] = view.get_slice(name, group).unsqueeze(0).contiguous()
+    descriptor = store.packed_state_descriptor()
+    descriptor["num_groups"] = 1
+    descriptor["expert_shapes"] = {key: [1, *shapes[key][1:]] for key in keys}
+    selected = Magi2PackedExpertStore(num_groups=1, quant_format="fp8")
+    selected.restore_packed_state(descriptor=descriptor, buffers=buffers)
+    if _fp8_group_payload_sha256(buffers) != group_payload_sha256:
+        raise ValueError("Checkpoint profile group payload fingerprint mismatch.")
+
+
 def load_magi2_nf4_packed_state(
     path: str | Path,
     transformer: torch.nn.Module,
@@ -211,7 +362,8 @@ def load_magi2_nf4_packed_state(
         raise Magi2PackedExpertStateError(
             "Packed MAGI-2 expert state has no versioned manifest."
         )
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
     from mirai.core.models.compressed_weights.quantization.microscaling_quant import normalize_nvfp4_scale_rule
 
     artifact_rule = normalize_nvfp4_scale_rule(manifest.get("nvfp4_scale_rule", "standard"))
@@ -392,9 +544,14 @@ def load_magi2_nf4_packed_state(
             staging_capacity_bytes=stream_staging_bytes,
             prefetch_depth=stream_prefetch_depth, backend=range_read_backend, cache_expert_slices=True,
         )
+        manifest_sha256 = (hashlib.sha256(manifest_bytes).hexdigest()
+                           if len(manifest_bytes) <= _CHECKPOINT_PROFILE_MANIFEST_LIMIT else None)
         try:
             for module_name, store in stores.items():
-                store.bind_packed_range_reader(PackedExpertRangeView(reader, f"{module_name}:"))
+                store.bind_packed_range_reader(PackedExpertRangeView(
+                    reader, f"{module_name}:", manifest_sha256=manifest_sha256,
+                    manifest_size=len(manifest_bytes),
+                ))
         except Exception:
             reader.close()
             raise
@@ -410,6 +567,9 @@ __all__ = [
     "MAGI2_PACKED_EXPERT_SCHEMA",
     "MAGI2_PACKED_EXPERT_SCHEMA_VERSION",
     "Magi2PackedExpertStateError",
+    "load_magi2_fp8_checkpoint_group",
     "load_magi2_nf4_packed_state",
     "save_magi2_nf4_packed_state",
+    "validate_magi2_fp8_calibration_shape",
+    "verify_magi2_fp8_checkpoint_group",
 ]

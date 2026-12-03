@@ -94,15 +94,20 @@ class Magi2QuantizedExpertError(ValueError):
     """Raised when quantized MAGI-2 expert storage cannot be built or served."""
 
 class PackedExpertRangeView:
-    def __init__(self, reader, prefix):
+    def __init__(self, reader, prefix, *, manifest_sha256=None, manifest_size=None):
         self.reader = reader
         self.prefix = prefix
+        self.manifest_sha256 = manifest_sha256
+        self.manifest_size = manifest_size
 
     def __iter__(self):
         return (key.removeprefix(self.prefix) for key in self.reader if key.startswith(self.prefix))
 
     def __getitem__(self, key):
         return self.reader[self.prefix + key]
+
+    def get_slice(self, key, index):
+        return self.reader.get_slice(self.prefix + key, index)
 
     def get_slices_to_device(self, key, indices, **kwargs):
         return self.reader.get_slices_to_device(self.prefix + key, indices, **kwargs)

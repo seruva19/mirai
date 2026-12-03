@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 import sys
@@ -18,6 +18,7 @@ from mirai.core.models.compressed_weights.quantization.blockwise_fp8 import (
 from mirai.core.moe.runtime.hetero_cpu_gpu_balance import (
     HeteroExpertProfile,
     canonical_slot_reduce,
+    hetero_checkpoint_source,
     load_hetero_expert_profile,
     plan_hetero_experts,
 )
@@ -35,7 +36,7 @@ def profile() -> HeteroExpertProfile:
     )
 
 
-def _write_fp8_checkpoint_fixture(path, *, invalid_scales=False):
+def _write_fp8_checkpoint_fixture(path, *, invalid_scales=False, second_code=2):
     from safetensors.torch import save_file
 
     from mirai.core.models.magi2_preview.packed_experts import MAGI2_PACKED_EXPERT_SCHEMA
@@ -46,7 +47,7 @@ def _write_fp8_checkpoint_fixture(path, *, invalid_scales=False):
     for key, shape in shapes.items():
         codes = torch.empty(shape, dtype=torch.uint8)
         codes[0].fill_(1)
-        codes[1].fill_(2)
+        codes[1].fill_(second_code)
         buffers[f"{key}_codes"] = codes
         buffers[f"{key}_scales"] = torch.ones((2, 1, 1), dtype=torch.float32)
     if invalid_scales:
@@ -59,6 +60,43 @@ def _write_fp8_checkpoint_fixture(path, *, invalid_scales=False):
                 "metadata": {}, "layers": {"block.moe": spec}}
     (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return manifest
+
+
+def _bound_checkpoint_pipeline(path):
+    from mirai.core.models.magi2_preview.packed_experts import load_magi2_nf4_packed_state
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+    from mirai.vendors.magi2_preview.model.magi2_preview import CoreMultiHeadMoE, CoreMultiHeadMoEConfig
+
+    layer = CoreMultiHeadMoE(CoreMultiHeadMoEConfig(
+        hidden_size=4, num_heads=1, num_experts=2, top_k=1, expert_intermediate_size=8,
+        num_layers=1, params_dtype=torch.bfloat16, score_func="sigmoid", route_norm=True, route_scale=4.9,
+    ))
+    transformer = torch.nn.Module()
+    transformer.block = torch.nn.Module()
+    transformer.block.moe = layer
+    stores = load_magi2_nf4_packed_state(path, transformer, blocksize=64, quant_format="fp8",
+                                         range_read_backend="staged")
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = transformer
+    pipeline._expert_stores = stores
+    pipeline._cpu_expert_max_tokens = 0
+    pipeline._stream_expert_artifact = True
+    pipeline._packed_expert_state_path = str(path)
+    pipeline._packed_stream_backend = "staged"
+    return pipeline, layer
+
+
+def _write_roofline_profile(path, protocol):
+    path.write_text(json.dumps(asdict(replace(profile(), protocol=protocol))), encoding="utf-8")
+
+
+def _roofline_policy(path):
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
+
+    return MoEOptimizationPolicy(expert_cpu_offload_policy="roofline",
+                                 expert_cpu_roofline_profile_path=str(path),
+                                 moe_expert_autograd="segmented_recompute")
 
 
 def test_calibration_selects_and_validates_one_packed_checkpoint_group(tmp_path):
@@ -81,6 +119,95 @@ def test_calibration_selects_and_validates_one_packed_checkpoint_group(tmp_path)
         _load_checkpoint_expert(path, "block.moe", 2, max_rows=16)
     with pytest.raises(ValueError, match="layer"):
         _load_checkpoint_expert(path, "missing", 0, max_rows=16)
+
+
+def test_checkpoint_profile_verifies_the_bound_reader_before_policy_attachment(tmp_path, monkeypatch):
+    from mirai.core.models.magi2_preview.quantized_experts import MAGI2_NF4_STORE_ATTR
+    from scripts.agent.calibrate_hetero_experts import _load_checkpoint_expert
+
+    bound, other = tmp_path / "bound", tmp_path / "other"
+    _write_fp8_checkpoint_fixture(bound)
+    _write_fp8_checkpoint_fixture(other, second_code=3)
+    _, correct = _load_checkpoint_expert(bound, "block.moe", 1, max_rows=16)
+    _, incorrect = _load_checkpoint_expert(other, "block.moe", 1, max_rows=16)
+    pipeline, layer = _bound_checkpoint_pipeline(bound)
+    pipeline._packed_expert_state_path = str(other)
+    attached, reads = [], []
+    monkeypatch.setattr(pipeline, "_attach_moe_execution", lambda: attached.append(pipeline._cpu_roofline_profile))
+    view = pipeline._expert_stores["block.moe"]._packed_range_reader
+    get_slice = view.get_slice
+
+    def record_slice(name, group):
+        reads.append((name, group))
+        return get_slice(name, group)
+
+    monkeypatch.setattr(view, "get_slice", record_slice)
+    path = tmp_path / "profile.json"
+    try:
+        _write_roofline_profile(path, json.dumps({"source": correct}))
+        pipeline.configure_moe_optimization_policy(_roofline_policy(path))
+        assert len(attached) == 1
+        assert set(reads) == {(f"{key}_{suffix}", 1) for key in ("W_gate", "W_up", "W_down")
+                              for suffix in ("codes", "scales")}
+        assert len(reads) == 6
+        for bad, message in (
+            ({**correct, "manifest_sha256": "0" * 64}, "manifest fingerprint"),
+            (incorrect, "payload fingerprint"),
+            ({**correct, "physical_group": 0}, "payload fingerprint"),
+            ({**correct, "physical_group": 2}, "physical group"),
+            ({**correct, "layer": "missing"}, "layer"),
+        ):
+            _write_roofline_profile(path, json.dumps({"source": bad}))
+            with pytest.raises(ValueError, match=message):
+                pipeline.configure_moe_optimization_policy(_roofline_policy(path))
+        assert len(attached) == 1
+        setattr(layer, MAGI2_NF4_STORE_ATTR, None)
+        _write_roofline_profile(path, json.dumps({"source": correct}))
+        with pytest.raises(ValueError, match="bound packed artifact"):
+            pipeline.configure_moe_optimization_policy(_roofline_policy(path))
+    finally:
+        view.reader.close()
+
+
+@pytest.mark.parametrize("protocol", [
+    "old free-form hardware measurement",
+    "[benchmark] legacy measurement",
+    '{"rows":[1,4],"samples":3}',
+    '{"source":{"kind":"synthetic","seed":813}}',
+])
+def test_legacy_and_synthetic_protocols_do_not_require_checkpoint_io(tmp_path, monkeypatch, protocol):
+    path = tmp_path / "profile.json"
+    _write_roofline_profile(path, protocol)
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._cpu_expert_max_tokens = 0
+    pipeline._stream_expert_artifact = True
+    pipeline._packed_expert_state_path = "bound"
+    pipeline._packed_stream_backend = "staged"
+    monkeypatch.setattr(pipeline, "_attach_moe_execution", lambda: None)
+    pipeline.configure_moe_optimization_policy(_roofline_policy(path))
+    assert pipeline._cpu_roofline_profile.protocol == protocol
+
+
+@pytest.mark.parametrize("protocol", [
+    '{"source":{"kind":"packed_checkpoint_group"',
+    '{"source":{"kind":"packed_checkpoint_group"}}',
+    '{"source":{"kind":"packed_checkpoint_group","kind":"synthetic"}}',
+    '{"source":{"kind":"synthetic","manifest_sha256":"abc"}}',
+    '{"source":null}',
+    '{"source":{"kind":"unknown"}}',
+    '{"manifest_sha256":"abc"}',
+    '[{"kind":"packed_checkpoint_group"}]',
+    '{"source":{"kind":"packed_checkpoint_group","layer":"x","physical_group":true,'
+    '"manifest_sha256":"' + "0" * 64 + '","group_payload_sha256":"' + "1" * 64 + '"}}',
+    '{"source":{"kind":"packed_checkpoint_group","layer":"x","physical_group":0,'
+    '"manifest_sha256":"' + "A" * 64 + '","group_payload_sha256":"' + "1" * 64 + '"}}',
+])
+def test_malformed_or_ambiguous_checkpoint_protocols_are_rejected(protocol):
+    with pytest.raises(ValueError):
+        hetero_checkpoint_source(protocol)
 
 
 def test_calibration_rejects_invalid_selected_fp8_payload(tmp_path):

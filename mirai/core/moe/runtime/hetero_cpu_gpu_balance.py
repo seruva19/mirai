@@ -133,6 +133,76 @@ def load_hetero_expert_profile(path: str | Path) -> HeteroExpertProfile:
 
 
 @dataclass(frozen=True)
+class HeteroCheckpointSource:
+    layer: str
+    physical_group: int
+    manifest_sha256: str
+    group_payload_sha256: str
+
+
+def hetero_checkpoint_source(protocol: str) -> HeteroCheckpointSource | None:
+    """Extract a strict checkpoint claim while retaining legacy free-text protocols."""
+    claim_keys = {"physical_group", "manifest_sha256", "group_payload_sha256"}
+
+    def reject_duplicate_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate protocol key '{key}'.")
+            result[key] = value
+        return result
+
+    def has_claim(value):
+        if isinstance(value, dict):
+            return bool(claim_keys & value.keys()) or any(has_claim(item) for item in value.values())
+        if isinstance(value, list):
+            return any(has_claim(item) for item in value)
+        return isinstance(value, str) and "packed_checkpoint_group" in value
+
+    stripped = protocol.strip()
+    markers = {"packed_checkpoint_group", *claim_keys}
+    if not stripped.startswith(("{", "[")) and not any(marker in stripped for marker in markers):
+        return None
+    try:
+        payload = json.loads(stripped, object_pairs_hook=reject_duplicate_keys)
+    except (json.JSONDecodeError, ValueError) as exc:
+        if any(marker in stripped for marker in markers) or '"source' in stripped:
+            raise ValueError("Invalid heterogeneous profile JSON protocol.") from exc
+        return None
+    if not isinstance(payload, dict):
+        if has_claim(payload):
+            raise ValueError("Checkpoint profile source must be a protocol object.")
+        return None
+    if claim_keys & payload.keys():
+        raise ValueError("Checkpoint profile source fields must appear inside source.")
+    if "source" not in payload:
+        if has_claim(payload):
+            raise ValueError("Checkpoint profile source is missing or ambiguous.")
+        return None
+    source = payload["source"]
+    if not isinstance(source, dict) or not isinstance(source.get("kind"), str):
+        raise ValueError("Heterogeneous profile source must declare its kind.")
+    if source["kind"] == "synthetic":
+        if has_claim(source) or has_claim({key: value for key, value in payload.items() if key != "source"}):
+            raise ValueError("Synthetic profile contains an ambiguous checkpoint claim.")
+        return None
+    if source["kind"] != "packed_checkpoint_group":
+        raise ValueError("Unsupported heterogeneous profile source kind.")
+    if (set(source) != {"kind", "layer", *claim_keys}
+            or has_claim({key: value for key, value in payload.items() if key != "source"})):
+        raise ValueError("Checkpoint profile source is incomplete or ambiguous.")
+    layer, group = source["layer"], source["physical_group"]
+    if not isinstance(layer, str) or not layer or len(layer) > 512 or type(group) is not int or group < 0:
+        raise ValueError("Checkpoint profile requires a bounded layer and nonnegative physical group.")
+    for key in ("manifest_sha256", "group_payload_sha256"):
+        value = source[key]
+        if (not isinstance(value, str) or len(value) != 64
+                or any(char not in "0123456789abcdef" for char in value)):
+            raise ValueError(f"Checkpoint profile {key} must be a lowercase SHA-256 digest.")
+    return HeteroCheckpointSource(layer, group, source["manifest_sha256"], source["group_payload_sha256"])
+
+
+@dataclass(frozen=True)
 class HeteroPlacement:
     cpu: tuple[int, ...]
     cached_gpu: tuple[int, ...]

@@ -1224,9 +1224,19 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 or self._packed_stream_backend not in {"staged", "direct_io", "io_uring"}
             ):
                 raise ValueError("MAGI-2 roofline scheduling requires a host-backed packed stream.")
-            from mirai.core.moe.runtime.hetero_cpu_gpu_balance import load_hetero_expert_profile
+            from mirai.core.moe.runtime.hetero_cpu_gpu_balance import (
+                hetero_checkpoint_source, load_hetero_expert_profile,
+            )
 
             profile = load_hetero_expert_profile(policy.expert_cpu_roofline_profile_path)
+            source = hetero_checkpoint_source(profile.protocol)
+            if source is not None:
+                from mirai.core.models.magi2_preview.packed_experts import verify_magi2_fp8_checkpoint_group
+
+                verify_magi2_fp8_checkpoint_group(
+                    self.transformer, self._expert_stores, layer=source.layer, group=source.physical_group,
+                    manifest_sha256=source.manifest_sha256, group_payload_sha256=source.group_payload_sha256,
+                )
             if getattr(policy, "expert_cpu_fp8_library_path", ""):
                 if profile.expert_format != "fp8":
                     raise ValueError("The FP8 CPU lane requires an FP8 expert profile.")

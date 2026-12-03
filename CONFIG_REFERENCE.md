@@ -5575,10 +5575,17 @@ python scripts/agent/calibrate_hetero_experts.py --device cuda:0 --packed-state 
 
 The probe reads only the selected group's FP8 code and scale slices, derives
 dimensions from the artifact, and records the manifest and selected payload
-SHA-256 digests in `protocol`. These digests document the measured source;
-runtime compatibility checks hardware, format, backend, threads and shapes,
-but do not compare checkpoint hashes. Use a representative group and regenerate
-the profile when relevant hardware, software, shape or workload conditions change.
+SHA-256 digests in `protocol`. Before binding a checkpoint-backed profile,
+MAGI-2 verifies the manifest used by the bound host stream and hashes the six
+code and scale slices of the selected physical group through that same stream.
+Manifest or payload mismatches, malformed source declarations, and ambiguous
+checkpoint claims fail explicitly. The manifest is limited to 4 MiB and the
+selected group to the calibration shape bounds; verification occurs once per
+profile binding, without per-layer payload reads. Legacy free-text and synthetic
+profiles remain supported without checkpoint verification. Hardware, format,
+backend, threads and shapes must also match at execution. Use a representative
+group and regenerate the profile when relevant hardware, software, shape or
+workload conditions change.
 Mixed, fused and non-FP8 packed artifacts are not supported by this producer.
 The probe measures a single-expert MLP on both devices, a host copy, and a
 pinned H2D tensor copy, recording the transfer bytes and median seconds. The
