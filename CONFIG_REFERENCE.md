@@ -132,7 +132,7 @@ Compute/param dtype ([`base.py`](mirai/core/models/base.py), models/*).
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `open_vc`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `qk4v8_mpfa`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
+- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `open_vc`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `qk4v8_mpfa`, `qk4v8_mpfa_native`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
 
 Model-agnostic attention kernel policy. `auto` uses PyTorch SDPA for
 dense/masked attention; for packed variable-length attention it selects an
@@ -209,6 +209,25 @@ centered, block-scaled NVFP4 Q/K, rank-one score compensation, FP8 probability
 and value operands, and FP32 accumulation. The score row constant is retained
 for sink and softcap semantics. Packed documents, GQA, masks, and MAGI-2 sink
 logits use the same logical contracts as the other low-bit references.
+
+`qk4v8_mpfa_native` is a separate experimental, inference-only SM120 backend.
+It uses PyTorch block-scaled NVFP4 QK and tensorwise E4M3 PV matmuls with the
+same Q/K centering, rank-one correction, full-sequence per-head V scale, and
+logical probability blocks as the reference. The online denominator uses the
+unrounded exponential; only the numerator operand is rounded to E4M3. Packed
+documents are evaluated separately, and masks, GQA, sink logits, softcap and
+output dtype follow the reference. Physical FP8 dimensions are zero-padded and
+trimmed. The reference score limit applies; quantized payloads and physical
+padding are additional workspace. CUDA graph capture, gradients and an empty
+value dimension are unsupported. Both the NVFP4 and FP8 PyTorch backends must
+be available; incompatible operators fail on use without a fallback. The
+synthetic fake-provider contract is `python -m pytest
+mirai/core/inference/contracts/nvfp4_sparse_attention.py -k native_mpfa -q`.
+On an exclusive SM120 device, the strict synthetic parity contract is
+`python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py
+-k native_mpfa_strict_reference_parity -q`; it checks FP32 at 2e-4 and BF16 at
+8e-3 absolute and relative tolerances. Target-workload quality and resource
+measurements require a separate evaluation.
 
 `nvfp4_vsqa` selects an experimental inference-only reference with 3-D cube
 pooling, deterministic top-k selection, a model-provided gated coarse branch,

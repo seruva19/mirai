@@ -5326,7 +5326,8 @@
       "symbols": [
         "VSQARequest",
         "nvfp4_attention_reference",
-        "native_vsqa_qk_attention"
+        "native_vsqa_qk_attention",
+        "native_mpfa_attention"
       ],
       "config_keys": [
         "model.attention_backend",

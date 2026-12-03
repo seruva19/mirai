@@ -802,6 +802,12 @@ def lowbit_varlen_attention(
 ) -> torch.Tensor:
     if any(t.ndim != 3 for t in (query, key, value)):
         raise ValueError("packed low-bit attention requires THD tensors")
+    if kernel == "native_mpfa":
+        from mirai.core.models.nvfp4_sparse_attention import native_mpfa_status
+
+        available, reason = native_mpfa_status(query.device)
+        if not available:
+            raise RuntimeError(f"native MpFA unavailable: {reason}")
     if query.is_cuda and torch.cuda.is_current_stream_capturing():
         raise ValueError("packed low-bit attention does not support CUDA graph capture")
     if cu_seqlens_q.ndim != 1 or cu_seqlens_k.ndim != 1:
@@ -824,6 +830,9 @@ def lowbit_varlen_attention(
             function = mxfp4_native_qk_attention
         elif kernel == "native_sequence_v":
             function = mxfp4_sequence_v_native_attention
+        elif kernel == "native_mpfa":
+            from mirai.core.models.nvfp4_sparse_attention import native_mpfa_attention
+            function = native_mpfa_attention
         elif kernel is True:
             function = execute_lowbit_kernel
         elif kernel is False:

@@ -95,6 +95,7 @@ ATTENTION_BACKEND_SPECS = {
     "nvfp4_vsqa": AttentionBackendSpec("nvfp4_vsqa", "lowbit_reference"),
     "nvfp4_vsqa_native_qk": AttentionBackendSpec("nvfp4_vsqa_native_qk", "lowbit_native_qk"),
     "qk4v8_mpfa": AttentionBackendSpec("qk4v8_mpfa", "lowbit_reference"),
+    "qk4v8_mpfa_native": AttentionBackendSpec("qk4v8_mpfa_native", "lowbit_native_mpfa"),
     "nvfp4_vsqa_cuda": AttentionBackendSpec("nvfp4_vsqa_cuda", "lowbit_kernel"),
     "qk4v8_mpfa_cuda": AttentionBackendSpec("qk4v8_mpfa_cuda", "lowbit_kernel"),
     "flex": AttentionBackendSpec(
@@ -114,7 +115,7 @@ _SAGE_CAPABILITIES = {
 _LOWBIT_BACKENDS = frozenset({"vc_fp8", "mx_fp4", "mx_fp4_native_qk",
                               "mx_fp4_sequence_v", "mx_fp4_sequence_v_native",
                               "vc_fp8_cuda", "mx_fp4_cuda",
-                              "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa",
+                              "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa", "qk4v8_mpfa_native",
                               "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"})
 
 
@@ -127,6 +128,8 @@ def _lowbit_policy(name: str, *, vsqa: VSQARequest | None = None):
         mode = "mx_fp4"
     elif name in {"mx_fp4_sequence_v", "mx_fp4_sequence_v_native"}:
         mode = "mx_fp4_sequence_v"
+    elif name == "qk4v8_mpfa_native":
+        mode = "qk4v8_mpfa"
     else:
         mode = name.removesuffix("_cuda")
     return LowBitAttentionPolicy(LowBitMode(mode), vsqa=vsqa)
@@ -231,6 +234,11 @@ def attention_backend_status(
         from mirai.core.models.lowbit_dit_attention import native_mxfp4_attention_status
 
         available, reason = native_mxfp4_attention_status(torch.device(device))
+        return AttentionBackendStatus(resolved, available, reason, capability)
+    if spec.engine == "lowbit_native_mpfa":
+        from mirai.core.models.nvfp4_sparse_attention import native_mpfa_status
+
+        available, reason = native_mpfa_status(torch.device(device))
         return AttentionBackendStatus(resolved, available, reason, capability)
     if spec.engine == "lowbit_kernel":
         from mirai.core.models.lowbit_dit_attention import lowbit_kernel_status
@@ -579,6 +587,9 @@ def dispatch_attention(
         if name == "nvfp4_vsqa_native_qk":
             from mirai.core.models.nvfp4_sparse_attention import native_vsqa_qk_attention
             function = native_vsqa_qk_attention
+        elif name == "qk4v8_mpfa_native":
+            from mirai.core.models.nvfp4_sparse_attention import native_mpfa_attention
+            function = native_mpfa_attention
         elif name == "mx_fp4_native_qk":
             function = mxfp4_native_qk_attention
         elif name == "mx_fp4_sequence_v_native":
@@ -718,6 +729,8 @@ def dispatch_varlen_attention(
             kernel = "native_qk"
         elif name == "mx_fp4_sequence_v_native":
             kernel = "native_sequence_v"
+        elif name == "qk4v8_mpfa_native":
+            kernel = "native_mpfa"
         return lowbit_varlen_attention(
             query, key, value, cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,

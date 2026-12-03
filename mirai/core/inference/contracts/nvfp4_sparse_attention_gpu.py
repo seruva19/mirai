@@ -8,7 +8,7 @@ import torch
 from mirai.core.models.lowbit_dit_attention import LowBitAttentionPolicy, LowBitMode, lowbit_attention_reference
 from mirai.core.models.nvfp4_sparse_attention import (
     VSQALayout, VSQARequest, _native_vsqa_qk, _nvfp4_rows,
-    native_vsqa_qk_attention, native_vsqa_qk_status,
+    native_mpfa_attention, native_mpfa_status, native_vsqa_qk_attention, native_vsqa_qk_status,
 )
 
 
@@ -109,3 +109,36 @@ def test_lingbot_loaded_gate_native_qk_matches_eager_inference(sm120, tmp_path):
     finally:
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
     torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tile", [7, 16, 128])
+def test_native_mpfa_strict_reference_parity(sm120, dtype, tile):
+    available, reason = native_mpfa_status(sm120)
+    assert available, reason
+    generator = torch.Generator(device=sm120).manual_seed(941 + tile)
+    q = torch.randn(2, 9, 2, 17, device=sm120, dtype=dtype, generator=generator)
+    k = torch.randn(2, 19, 1, 17, device=sm120, dtype=dtype, generator=generator)
+    v = torch.randn(2, 19, 1, 13, device=sm120, dtype=dtype, generator=generator)
+    v[:, :2] *= 32
+    v[1] = 0
+    mask = torch.zeros(2, 2, 9, 19, device=sm120)
+    mask[..., 1::4] = -torch.inf
+    mask[..., -1, :] = -torch.inf
+    sink = torch.tensor([[-torch.inf, .5], [-torch.inf, -.7], [-torch.inf, -2.],
+                         [-torch.inf, -1.]], device=sm120)
+    policy = LowBitAttentionPolicy(LowBitMode.QK4V8_MPFA, value_block_size=tile)
+    options = dict(policy=policy, attn_mask=mask, sink=sink, softcap=.7, causal=True, window=(4, 2))
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with torch.no_grad():
+            expected = lowbit_attention_reference(q, k, v, **options)
+            actual = native_mpfa_attention(q, k, v, **options)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    assert actual.shape == (2, 9, 2, 13) and actual.dtype == dtype
+    assert torch.count_nonzero(actual[:, -1, 0]) == 0
+    assert torch.count_nonzero(actual[1]) == 0
+    tolerance = 8e-3 if dtype == torch.bfloat16 else 2e-4
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)

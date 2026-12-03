@@ -561,3 +561,141 @@ def test_native_vsqa_qk_rejects_unsupported_dispatch_and_gradients(monkeypatch):
     monkeypatch.setattr(torch, "_scaled_mm", None, raising=False)
     available, reason = owner.native_vsqa_qk_status(torch.device("cuda"))
     assert not available and "packed E2M1" in reason
+
+
+def test_native_mpfa_fake_scaled_matmuls_preserve_reference_and_dispatch(monkeypatch):
+    from mirai.core.models import nvfp4_sparse_attention as owner
+    from mirai.core.models.compressed_weights.quantization import native_fp4
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+        MicroscalingMeta, dequantize_microscaling,
+    )
+
+    def fake_payload(codes, scales, rows, columns, *, block_size, scale_dtype,
+                     padded_rows, padded_columns):
+        assert block_size == 16 and padded_rows % 32 == 0 and padded_columns % 128 == 0
+        meta = MicroscalingMeta("nvfp4", 16, (rows, columns), 0)
+        decoded = dequantize_microscaling(codes, scales, torch.ones(()), meta,
+                                         dtype=torch.float32, device=codes.device)
+        return F.pad(decoded, (0, padded_columns - columns, 0, padded_rows - rows)), None
+
+    calls = []
+
+    def fake_mm(a, b, *scales, out_dtype, use_fast_accum, **kwargs):
+        assert out_dtype == torch.float32 and not use_fast_accum
+        if scales:
+            assert scales == (None, None)
+            calls.append("qk")
+        else:
+            assert a.dtype == b.dtype == torch.float8_e4m3fn
+            assert all(dim % 16 == 0 for dim in (*a.shape, *b.shape))
+            assert a.is_contiguous() and b.t().is_contiguous()
+            assert torch.equal(kwargs["scale_a"], torch.ones(1))
+            assert torch.equal(kwargs["scale_b"], torch.ones(1))
+            calls.append("pv")
+        return a.float() @ b.float()
+
+    scopes = []
+    quantize_rows = owner._nvfp4_rows
+
+    def capture_scope(value):
+        scopes.append(value.clone())
+        return quantize_rows(value)
+
+    monkeypatch.setattr(owner, "native_mpfa_status", lambda device: (True, "mock"))
+    monkeypatch.setattr(owner, "_nvfp4_rows", capture_scope)
+    monkeypatch.setattr(native_fp4, "_native_payload", fake_payload)
+    monkeypatch.setattr(torch, "_scaled_mm", fake_mm, raising=False)
+    torch.manual_seed(919)
+    q = torch.randn(1, 7, 2, 17, dtype=torch.bfloat16)
+    k = torch.randn(1, 19, 1, 17, dtype=torch.bfloat16)
+    v = torch.randn(1, 19, 1, 13, dtype=torch.bfloat16)
+    v[:, :2] *= 32
+    mask = torch.ones(1, 2, 7, 19, dtype=torch.bool)
+    mask[..., 1::3] = False
+    mask[:, :, -1] = False
+    sink = torch.tensor([[-torch.inf, .5], [-torch.inf, -.7]])
+    policy = LowBitAttentionPolicy(LowBitMode.QK4V8_MPFA, value_block_size=7)
+    options = dict(policy=policy, attn_mask=mask, sink=sink, softcap=.7, causal=True, window=(4, 2))
+    expected = lowbit_attention_reference(q, k, v, **options)
+    actual = owner.native_mpfa_attention(q, k, v, **options)
+    torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
+    assert actual.dtype == q.dtype and torch.count_nonzero(actual[0, -1, 0]) == 0
+    assert "qk" in calls and "pv" in calls
+    qh = q.float().transpose(1, 2)
+    kh = k.float().transpose(1, 2).repeat_interleave(2, 1)
+    torch.testing.assert_close(scopes[0], qh - qh.mean(-2, keepdim=True), rtol=0, atol=0)
+    torch.testing.assert_close(scopes[1], kh - kh.mean(-2, keepdim=True), rtol=0, atol=0)
+
+    torch.testing.assert_close(dispatch_attention(q, k, v, backend="qk4v8_mpfa_native", attn_mask=mask),
+                               dispatch_attention(q, k, v, backend="qk4v8_mpfa", attn_mask=mask),
+                               rtol=2e-3, atol=2e-3)
+    q_offsets, k_offsets = torch.tensor([0, 3, 7]), torch.tensor([0, 9, 19])
+    kwargs = dict(cu_seqlens_q=q_offsets, cu_seqlens_k=k_offsets, max_seqlen_q=4, max_seqlen_k=10)
+    packed = dispatch_varlen_attention(q[0], k[0], v[0], backend="qk4v8_mpfa_native", **kwargs)
+    reference = dispatch_varlen_attention(q[0], k[0], v[0], backend="qk4v8_mpfa", **kwargs)
+    torch.testing.assert_close(packed, reference, rtol=2e-3, atol=2e-3)
+    adapter = resolve_magi2_flex_attention(SimpleNamespace(attention_backend="qk4v8_mpfa_native"))
+    reference_adapter = resolve_magi2_flex_attention(SimpleNamespace(attention_backend="qk4v8_mpfa"))
+    kwargs = dict(cu_seqlens_q=q_offsets, cu_seqlens_k=k_offsets, softcap=.7, sink=sink)
+    torch.testing.assert_close(adapter.execute(q, k, v, **kwargs), reference_adapter.execute(q, k, v, **kwargs),
+                               rtol=2e-3, atol=2e-3)
+
+
+def test_native_mpfa_pv_padding_and_exact_online_denominator(monkeypatch):
+    from mirai.core.models import nvfp4_sparse_attention as owner
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import _encode_e4m3
+
+    def fake_mm(a, b, *, scale_a, scale_b, out_dtype, use_fast_accum):
+        assert a.shape == b.shape == (16, 16)
+        assert torch.count_nonzero(a.view(torch.uint8)[3:, :]) == 0
+        assert torch.count_nonzero(a.view(torch.uint8)[:, 7:]) == 0
+        right = b.t().contiguous().view(torch.uint8)
+        assert torch.count_nonzero(right[5:, :]) == 0
+        assert torch.count_nonzero(right[:, 7:]) == 0
+        return a.float() @ b.float()
+
+    monkeypatch.setattr(torch, "_scaled_mm", fake_mm, raising=False)
+    scores = torch.tensor([[[[0., -.2, -1., -2., -3., -4., -torch.inf]]]]).expand(1, 1, 3, 7)
+    values = torch.arange(-17, 18, dtype=torch.float32).reshape(1, 1, 7, 5) / 7
+    scale = values.abs().amax(dim=(-2, -1), keepdim=True) / 448
+    codes = _encode_e4m3(values / scale)
+    initial = _state(3, 5)
+    native = online_attention_update(initial, scores, codes, probability="fp8", native_value_scale=scale)
+    reference = online_attention_update(initial, scores, _quant_e4m3(values, scale), probability="fp8")
+    torch.testing.assert_close(native.denominator, torch.exp(scores).sum(-1, keepdim=True), rtol=0, atol=0)
+    torch.testing.assert_close(native.numerator, reference.numerator, rtol=2e-5, atol=2e-5)
+
+    monkeypatch.setattr(torch, "_scaled_mm", lambda *args, **kwargs: torch.zeros(1))
+    with pytest.raises(RuntimeError, match="invalid shape, dtype, or device"):
+        owner._native_mpfa_pv(torch.exp(scores), codes, scale)
+
+
+def test_native_mpfa_fails_closed_for_unsupported_backend_and_inputs(monkeypatch):
+    from mirai.core.models import nvfp4_sparse_attention as owner
+    from mirai.core.moe.runtime import gemm
+
+    q = torch.ones(1, 2, 1, 3)
+    policy = LowBitAttentionPolicy(LowBitMode.QK4V8_MPFA)
+    assert not attention_backend_status("qk4v8_mpfa_native", device=torch.device("cpu")).available
+    with pytest.raises(RuntimeError, match="CUDA device required"):
+        dispatch_attention(q, q, q, backend="qk4v8_mpfa_native")
+    with pytest.raises(RuntimeError, match="CUDA device required"):
+        dispatch_varlen_attention(q[0, :0], q[0], q[0], backend="qk4v8_mpfa_native",
+                                  cu_seqlens_q=torch.tensor([0, 0]), cu_seqlens_k=torch.tensor([0, 2]),
+                                  max_seqlen_q=0, max_seqlen_k=2)
+    monkeypatch.setattr(owner, "native_vsqa_qk_status", lambda device: (True, "mock"))
+    monkeypatch.setattr(gemm, "probe_backend", lambda name, device: SimpleNamespace(available=False, reason="no FP8"))
+    assert owner.native_mpfa_status(torch.device("cuda")) == (False, "no FP8")
+    monkeypatch.setattr(owner, "native_mpfa_status", lambda device: (True, "mock"))
+    layout = VSQALayout((1, 1, 2), (1, 1, 1), "wrong-mode", 2)
+    request = VSQARequest(layout, .5, torch.zeros_like(q), "wrong-mode")
+    with pytest.raises(ValueError, match="requires quantized qk4v8_mpfa mode"):
+        owner.native_mpfa_attention(q, q, q, policy=LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, vsqa=request))
+    with pytest.raises(ValueError, match="nonempty value dimension"):
+        owner.native_mpfa_attention(q, q, torch.empty(1, 2, 1, 0), policy=policy)
+    with pytest.raises(ValueError, match="representable in FP32"):
+        owner.native_mpfa_attention(q.double(), q.double(), torch.full_like(q.double(), 1e100), policy=policy)
+    with pytest.raises(ValueError, match="inference-only"):
+        owner.native_mpfa_attention(q.requires_grad_(), q, q, policy=policy)
+    with pytest.raises(ValueError, match="inference-only"):
+        dispatch_attention(q.detach(), q.detach(), q.detach(), backend="qk4v8_mpfa_native", training=True)

@@ -2,7 +2,7 @@
 
 Algorithms: https://arxiv.org/abs/2611.33268, https://arxiv.org/abs/2611.35314,
 https://arxiv.org/abs/2609.33135 and https://arxiv.org/abs/2609.09721.
-Only the opt-in sparse QK product uses native matmul; there is no fused
+Opt-in native products retain eager attention normalization; there is no fused
 attention kernel or streaming KV-cache tier here.
 """
 
@@ -119,7 +119,8 @@ def efq_unnormalized(shifted: torch.Tensor, params: EFQParameters = DEFAULT_EFQ_
 
 
 def online_attention_update(state: OnlineAttentionState, scores: torch.Tensor, values: torch.Tensor,
-                            *, probability: str, efq: EFQParameters = DEFAULT_EFQ_PARAMETERS) -> OnlineAttentionState:
+                            *, probability: str, efq: EFQParameters = DEFAULT_EFQ_PARAMETERS,
+                            native_value_scale: torch.Tensor | None = None) -> OnlineAttentionState:
     """Accumulate one logical KV block, including all-masked and empty blocks."""
     from mirai.core.models.lowbit_dit_attention import _quant_e4m3
 
@@ -142,13 +143,20 @@ def online_attention_update(state: OnlineAttentionState, scores: torch.Tensor, v
         denominator_operand = operand
     elif probability == "fp8":
         denominator_operand = torch.exp(shifted)
-        operand = _quant_e4m3(denominator_operand, denominator_operand.new_tensor(1 / 448))
+        operand = (None if native_value_scale is not None else
+                   _quant_e4m3(denominator_operand, denominator_operand.new_tensor(1 / 448)))
     elif probability == "exact":
         operand = denominator_operand = torch.exp(shifted)
     else:
         raise ValueError("unsupported online probability format")
+    if native_value_scale is not None:
+        if probability != "fp8":
+            raise ValueError("native PV requires FP8 probability operands")
+        product = _native_mpfa_pv(denominator_operand, values, native_value_scale)
+    else:
+        product = torch.matmul(operand, values)
     return OnlineAttentionState(new_max, factor * state.denominator + denominator_operand.sum(-1, keepdim=True),
-                                factor * state.numerator + torch.matmul(operand, values))
+                                factor * state.numerator + product)
 
 
 def _nvfp4(value: torch.Tensor) -> torch.Tensor:
@@ -233,6 +241,52 @@ def _native_vsqa_qk(query: _NVFP4Rows, key: _NVFP4Rows, *, batch: int, head: int
             return result.unsqueeze(0).unsqueeze(0)
         raise ValueError("native VSQA QK global scale product is not representable in FP32")
     return (result * scale).unsqueeze(0).unsqueeze(0)
+
+
+def native_mpfa_status(device: torch.device) -> tuple[bool, str]:
+    """Require both SM120 NVFP4 QK and scaled E4M3 PV support."""
+    available, reason = native_vsqa_qk_status(device)
+    if not available:
+        return available, reason
+    from mirai.core.moe.runtime.gemm import probe_backend
+
+    status = probe_backend("scaled_mm_fp8", device=torch.device(device))
+    if not status.available:
+        return False, status.reason
+    return True, "PyTorch SM120 NVFP4 QK and E4M3 PV with eager MpFA normalization"
+
+
+def _native_mpfa_pv(probability: torch.Tensor, value_codes: torch.Tensor,
+                    value_scale: torch.Tensor) -> torch.Tensor:
+    """Multiply one logical block using zero-padded tensorwise E4M3 operands."""
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import _encode_e4m3
+
+    batch, heads, rows, columns = probability.shape
+    width = value_codes.shape[-1]
+    if (value_codes.dtype != torch.uint8 or value_codes.shape[:3] != (batch, heads, columns)
+            or value_scale.shape != (batch, heads, 1, 1)):
+        raise ValueError("native MpFA PV payload shapes do not match")
+    padded_rows = rows + (-rows) % 16
+    padded_columns = columns + (-columns) % 16
+    padded_width = width + (-width) % 16
+    probability_scale = probability.new_tensor(1 / 448)
+    probability_codes = _encode_e4m3(probability / probability_scale)
+    unit_scale = torch.ones(1, device=probability.device, dtype=torch.float32)
+    output = probability.new_empty((batch, heads, rows, width))
+    for b in range(batch):
+        for h in range(heads):
+            left = F.pad(probability_codes[b, h], (0, padded_columns - columns, 0, padded_rows - rows))
+            right = F.pad(value_codes[b, h].transpose(0, 1),
+                          (0, padded_columns - columns, 0, padded_width - width))
+            left = left.contiguous().view(torch.float8_e4m3fn)
+            right = right.contiguous().view(torch.float8_e4m3fn).transpose(0, 1)
+            result = torch._scaled_mm(left, right, scale_a=unit_scale, scale_b=unit_scale,
+                                      out_dtype=torch.float32, use_fast_accum=False)
+            if (not isinstance(result, torch.Tensor) or result.shape != (padded_rows, padded_width)
+                    or result.dtype != torch.float32 or result.device != probability.device):
+                raise RuntimeError("native MpFA PV returned an invalid shape, dtype, or device")
+            output[b, h] = (result[:rows, :width] * probability_scale) * value_scale[b, h]
+    return output
 
 
 def _zen_inputs(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -471,7 +525,7 @@ def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, valu
                               policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
                               sink: torch.Tensor | None = None, softcap: float = 0.0,
                               causal: bool = False, window: tuple[int, int] | None = None,
-                              quantized: bool = True) -> torch.Tensor:
+                              quantized: bool = True, native_mpfa: bool = False) -> torch.Tensor:
     from mirai.core.models.lowbit_dit_attention import LowBitMode, _logits, _quant_e4m3, _validate_inputs
 
     if query.is_cuda and torch.cuda.is_current_stream_capturing():
@@ -483,6 +537,8 @@ def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, valu
         raise ValueError("low-bit attention references are inference-only")
     if (torch.is_grad_enabled() and policy.vsqa is not None and policy.vsqa.gate.requires_grad):
         raise ValueError("low-bit attention references are inference-only")
+    if native_mpfa and (not quantized or policy.mode != LowBitMode.QK4V8_MPFA):
+        raise ValueError("native MpFA requires quantized qk4v8_mpfa mode")
     batch, nq, heads, dim = query.shape
     nk, kvheads = key.shape[1:3]
     if sink is not None and (sink.ndim != 2 or sink.shape[1] != heads or sink.device != query.device
@@ -496,23 +552,53 @@ def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, valu
             return _sparse_vsqa_reference(query, key, value, policy=policy, quantized=quantized)
     if batch * heads * nq * (nk + sink_count) > policy.max_score_elements:
         raise ValueError("low-bit attention reference score budget exceeded")
+    if native_mpfa:
+        if value.shape[-1] == 0:
+            raise ValueError("native MpFA requires a nonempty value dimension")
+        available, reason = native_mpfa_status(query.device)
+        if not available:
+            raise RuntimeError(f"native MpFA unavailable: {reason}")
     q = query.float().transpose(1, 2)
     k = key.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
     v = value.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
+    if native_mpfa and not bool(torch.isfinite(v).all()):
+        raise ValueError("native MpFA values must be representable in FP32")
     bias = None
+    native_scores = None
+    native_value_scale = None
     if quantized and policy.mode == LowBitMode.NVFP4_VSQA:
         qscore, kscore, bias = _zen_inputs(q, k)
         v = _nvfp4(v)
     elif quantized and policy.mode == LowBitMode.QK4V8_MPFA:
         qmean, kmean = q.mean(-2, keepdim=True), k.mean(-2, keepdim=True)
         qc, kc = q - qmean, k - kmean
-        qscore, kscore = _nvfp4(qc), _nvfp4(kc)
+        if native_mpfa:
+            qscore, q_payload = _nvfp4_rows(qc)
+            kscore, k_payload = _nvfp4_rows(kc)
+            rows = torch.arange(nq, device=query.device)
+            positions = torch.arange(nk, device=query.device)
+            native_scores = q.new_empty((batch, heads, nq, nk))
+            for b in range(batch):
+                for h in range(heads):
+                    native_scores[b, h] = _native_vsqa_qk(
+                        q_payload, k_payload, batch=b, head=h, rows=rows, positions=positions,
+                    )[0, 0] / math.sqrt(dim)
+        else:
+            qscore, kscore = _nvfp4(qc), _nvfp4(kc)
         bias = (qmean @ kc.transpose(-1, -2) + q @ kmean.transpose(-1, -2)) / math.sqrt(dim)
-        v = _quant_e4m3(v, v.abs().amax(dim=(-2, -1), keepdim=True) / 448)
+        value_scale = v.abs().amax(dim=(-2, -1), keepdim=True) / 448
+        if native_mpfa:
+            from mirai.core.models.compressed_weights.quantization.microscaling_quant import _encode_e4m3
+
+            native_value_scale = torch.where(value_scale > 0, value_scale, torch.ones_like(value_scale))
+            v = _encode_e4m3(v / native_value_scale)
+        else:
+            v = _quant_e4m3(v, value_scale)
     else:
         qscore, kscore = q, k
     scores = _logits(qscore, kscore, original_dim=dim, attn_mask=attn_mask, permutation=None,
-                     causal=causal, window=window, softcap=softcap, score_bias=bias)
+                     causal=causal, window=window, softcap=softcap, score_bias=bias,
+                     precomputed_scores=native_scores)
     if sink_count:
         extra = sink.float().T.view(1, heads, 1, -1).expand(batch, -1, nq, -1)
         scores = torch.cat((scores, extra), dim=-1)
@@ -524,7 +610,7 @@ def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, valu
     for start in range(0, scores.shape[-1], policy.value_block_size):
         stop = min(start + policy.value_block_size, scores.shape[-1])
         state = online_attention_update(state, scores[..., start:stop], v[..., start:stop, :],
-                                        probability=probability)
+                                        probability=probability, native_value_scale=native_value_scale)
     output = state.numerator / torch.where(state.denominator > 0, state.denominator,
                                             torch.ones_like(state.denominator))
     return output.transpose(1, 2).to(query.dtype)
@@ -539,6 +625,18 @@ def nvfp4_attention_reference(query: torch.Tensor, key: torch.Tensor, value: tor
         return _nvfp4_attention_reference_impl(
             query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
             softcap=softcap, causal=causal, window=window, quantized=quantized,
+        )
+
+
+def native_mpfa_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+                          policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
+                          sink: torch.Tensor | None = None, softcap: float = 0.0,
+                          causal: bool = False, window: tuple[int, int] | None = None) -> torch.Tensor:
+    """Use native NVFP4 QK and E4M3 PV in the bounded MpFA recurrence."""
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _nvfp4_attention_reference_impl(
+            query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
+            softcap=softcap, causal=causal, window=window, native_mpfa=True,
         )
 
 
