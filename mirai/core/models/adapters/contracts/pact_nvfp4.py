@@ -306,6 +306,40 @@ def test_resident_generations_invalidate_all_experts_and_move_clears():
     assert pact_cache_residency(host).owners == 0
 
 
+def test_direct_route_stable_order_matches_masked_assignments(monkeypatch):
+    host = _host()
+    indices = torch.tensor([[1, 0, 1], [0, 0, 1], [1, 1, 0]], dtype=torch.int32)
+    x_base = torch.randn(3, 16)
+    score_base = torch.rand(indices.shape)
+
+    def run():
+        x = x_base.clone().requires_grad_()
+        scores = score_base.clone().requires_grad_()
+        with active_moe_optimization_policy(MoEOptimizationPolicy(pact_nvfp4_dataflow=True)):
+            output = host.run_direct_routed(x, scores, indices)
+            loss = output.square().mean()
+            grads = torch.autograd.grad(loss, (x, scores, *host.parameters()))
+        return output, loss, grads
+
+    actual = run()
+    masked_order = torch.cat([
+        torch.nonzero(indices.reshape(-1) == expert, as_tuple=True)[0]
+        for expert in range(host.num_experts)
+    ])
+    original_argsort = torch.Tensor.argsort
+    oracle_calls = []
+
+    def masked_argsort(tensor, *args, **kwargs):
+        if tensor.shape == (indices.numel(),) and tensor.data_ptr() == indices.data_ptr():
+            oracle_calls.append(True)
+            return masked_order
+        return original_argsort(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "argsort", masked_argsort)
+    torch.testing.assert_close(actual, run(), rtol=0, atol=0)
+    assert oracle_calls == [True]
+
+
 def test_direct_route_is_opt_in_and_empty_groups_are_supported():
     host = _host()
     x = torch.randn(4, 16, requires_grad=True)

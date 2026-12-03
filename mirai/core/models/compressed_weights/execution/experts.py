@@ -2365,12 +2365,21 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         recipe = PactRecipe(self._nvfp4_scale_rule)
         anchor = tokens.reshape(-1)[:0].sum().float() + top_scores.reshape(-1)[:0].sum().float()
         output = torch.zeros_like(tokens, dtype=torch.float32) + anchor
+        top_k = top_indices.shape[1]
+        flat_experts = top_indices.reshape(-1)
+        # Stable grouping preserves the token/slot order within each expert.
+        sorted_assignments = flat_experts.argsort(stable=True)
+        counts = torch.bincount(flat_experts, minlength=self.num_experts).tolist()
+        start = 0
         with PactForwardCache(64 * 1024 * 1024) as cache:
-            for expert in range(self.num_experts):
-                assignments = torch.nonzero(top_indices == expert, as_tuple=False)
-                if not assignments.numel():
+            for expert, count in enumerate(counts):
+                if not count:
                     continue
-                token_ids, slots = assignments[:, 0], assignments[:, 1]
+                end = start + count
+                assignments = sorted_assignments[start:end]
+                start = end
+                token_ids = torch.div(assignments, top_k, rounding_mode="floor")
+                slots = assignments.remainder(top_k)
                 rows = tokens.index_select(0, token_ids)
 
                 def project(name, value, expert=expert):
