@@ -2215,7 +2215,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             "auto" if _force_reference
             else resolve_moe_gemm_backend("forward", device=tokens.device)
         )
-        native_quantized = not _force_reference and forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
+        native_quantized = not _force_reference and forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
         if get_active_moe_optimization_policy().moe_dispatch_counting_sort and (
             chunk_size <= 1 or self._whitening_calibration_observer is not None
@@ -2761,7 +2761,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             runner = self._run_direct_routed_batched_torch_grouped
         elif forward_backend == "deepgemm_fp8":
             runner = self._run_direct_routed_deepgemm_fp8
-        elif forward_backend in {"grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}:
+        elif forward_backend in {"grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}:
             runner = self._run_direct_routed_fp8_fp4
         else:  # auto or a format-owned primitive -> dispatch selects token layout
             mode = resolve_moe_dispatch_mode()
@@ -2850,7 +2850,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         from ..quantization.deepgemm_fp8 import routed_weighted_combine
         from ..quantization.sm120_grouped_fp4 import (
             GroupedFP4Payload, grouped_fp8_fp4_native, grouped_fp8_fp4_reference,
-            grouped_mxfp8_mxfp4_flashinfer_sm120,
+            grouped_mxfp8_mxfp4_flashinfer_sm120, grouped_nvfp4_flashinfer_sm120,
         )
 
         forward_backend = resolve_moe_gemm_backend("forward", device=tokens.device)
@@ -2876,6 +2876,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             implementation = {
                 "sm120_grouped_fp8_fp4": grouped_fp8_fp4_native,
                 "sm120_flashinfer_mxfp8_mxfp4": grouped_mxfp8_mxfp4_flashinfer_sm120,
+                "sm120_flashinfer_nvfp4": grouped_nvfp4_flashinfer_sm120,
                 "grouped_fp8_fp4_ref": grouped_fp8_fp4_reference,
             }[forward_backend]
 

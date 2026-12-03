@@ -6172,7 +6172,7 @@ Grouped-GEMM primitive below `moe_dispatch`. `auto` inherits dispatch selection;
 
 - **Type:** str
 - **Default:** `""`
-- **Allowed / range:** `""` (inherit), `auto`, `bmm`, `persistent`, `torch_grouped`, `deepgemm_fp8`, `scaled_mm_fp8`, `scaled_mm_fp4`, `triton_nf4_w4a16`, `grouped_fp8_fp4_ref`, `sm120_grouped_fp8_fp4`, `sm120_flashinfer_mxfp8_mxfp4`, `sharq_nvfp4_sm120`, `sharq_nvfp4_dense_sm120`
+- **Allowed / range:** `""` (inherit), `auto`, `bmm`, `persistent`, `torch_grouped`, `deepgemm_fp8`, `scaled_mm_fp8`, `scaled_mm_fp4`, `triton_nf4_w4a16`, `grouped_fp8_fp4_ref`, `sm120_grouped_fp8_fp4`, `sm120_flashinfer_mxfp8_mxfp4`, `sm120_flashinfer_nvfp4`, `sharq_nvfp4_sm120`, `sharq_nvfp4_dense_sm120`
 
 Forward matmul override. `deepgemm_fp8` uses stored 128×128 FP8 weights and online 1×128 activation scales; it requires `frozen_weight_quantization="fp8"`, DeepGEMM, CUDA SM90, and expert widths divisible by 128. Routed execution accepts stable unequal group boundaries, including empty groups, gathers token rows before the role-specific FP8 projection, and combines grouped output rows directly into weighted token results without an assignment-order output buffer. Input gradients remain high precision, and routing-coefficient and adapter gradients remain differentiable through the adjacent combine and adapter seams.
 
@@ -6217,6 +6217,15 @@ unavailable or different version fails explicitly. The remote SM120 contract in
 `mirai/core/models/compressed_weights/contracts/sm120_grouped_fp4_gpu.py`
 compares output, loss, and input and adapter gradients against the reference;
 latency and memory must be evaluated on a representative routed workload.
+
+`sm120_flashinfer_nvfp4` is an experimental forward backend for grouped
+NVFP4-by-NVFP4 GEMM through [FlashInfer 0.7.6](https://docs.flashinfer.ai/generated/flashinfer.gemm.group_gemm_nvfp4_nt_groupwise.html).
+It requires CUDA SM120, BF16 input and output, NVFP4 frozen weights, and K divisible
+by 128. It quantizes activations to NVFP4 per nonempty expert and applies the
+product of the activation and weight global scales during GEMM. It retains the
+frozen-weight straight-through input gradient, host-routing constraints, and
+resident expert payload requirement. CUDA Graph capture is unsupported. An
+unavailable FlashInfer backend fails explicitly.
 
 `sharq_nvfp4_sm120` requests the optional SharQ SM120 provider, independently
 of the CUTLASS mixed FP8/FP4 backend. Its selector, scale-view and artifact

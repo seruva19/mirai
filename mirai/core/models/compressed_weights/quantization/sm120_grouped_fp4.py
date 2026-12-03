@@ -280,6 +280,68 @@ def _flashinfer_forward(inputs, codes, scales, meta, ends):
     ])
 
 
+def _flashinfer_nvfp4_inputs(inputs, codes, scales, global_scales, meta, ends):
+    """Prepare active groups for the FlashInfer 0.7.6 NVFP4 scale ABI."""
+    k, n = int(meta.shape[1]), int(meta.shape[0])
+    columns = k // 16
+    active = [(g, a, b) for g, (a, b) in enumerate(zip((0, *ends[:-1]), ends)) if b > a]
+    boundaries = [0]
+    for _, start, stop in active:
+        boundaries.append(boundaries[-1] + (stop - start + 3) // 4 * 4)
+    if boundaries[-1] > 2**31 - 1:
+        raise RuntimeError("FlashInfer grouped NVFP4 boundaries exceed int32")
+    x_parts, x_atoms, alpha = [], [], []
+    scale_rows = 0
+    for i, (group, start, stop) in enumerate(active):
+        length = boundaries[i + 1] - boundaries[i]
+        # The provider computes this physical offset from the padded CSR.
+        offset = (boundaries[i] + i * 127) // 128 * 128
+        if offset > scale_rows:
+            x_atoms.append(scales.new_zeros((offset - scale_rows) * columns))
+        rows = torch.nn.functional.pad(inputs[start:stop], (0, 0, 0, length - (stop - start)))
+        x_codes, x_scales, x_global, _ = quantize_microscaling("nvfp4", rows)
+        atoms, _ = grouped_scale_atoms((x_scales.reshape(length, columns),))
+        x_parts.append(x_codes.reshape(length, k // 2))
+        x_atoms.append(atoms)
+        alpha.append(x_global * global_scales[group])
+        scale_rows = offset + (length + 127) // 128 * 128
+    padded_n = (n + 31) // 32 * 32
+    weights = torch.stack([codes[g].reshape(n, k // 2) for g, _, _ in active])
+    weights = torch.nn.functional.pad(weights, (0, 0, 0, padded_n - n)).contiguous()
+    weight_atoms, _ = grouped_scale_atoms(tuple(scales[g].reshape(n, columns) for g, _, _ in active))
+    return (
+        torch.cat(x_parts), weights, torch.cat(x_atoms).view(scale_rows, columns),
+        weight_atoms.view(len(active), (padded_n + 127) // 128 * 128, columns),
+        torch.tensor(boundaries, dtype=torch.int32, device=inputs.device), torch.stack(alpha), active, boundaries,
+    )
+
+
+def _flashinfer_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
+    """Run the separate native NVFP4 activation and weight contract."""
+    if inputs.device.type != "cuda" or torch.cuda.get_device_capability(inputs.device) != (12, 0):
+        raise RuntimeError("FlashInfer grouped NVFP4 requires CUDA SM120")
+    if inputs.dtype != torch.bfloat16 or meta.format != "nvfp4" or meta.shape[1] % 128:
+        raise RuntimeError("FlashInfer grouped NVFP4 requires BF16 activations, NVFP4 weights and K divisible by 128")
+    try:
+        import flashinfer
+        from flashinfer.gemm import group_gemm_nvfp4_nt_groupwise
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("FlashInfer 0.7.6 grouped NVFP4 is required") from exc
+    if getattr(flashinfer, "__version__", None) != "0.7.6" or not callable(group_gemm_nvfp4_nt_groupwise):
+        raise RuntimeError("FlashInfer 0.7.6 grouped NVFP4 is required")
+    if not inputs.shape[0]:
+        return inputs.new_empty((0, meta.shape[0]))
+    x, w, xs, ws, indptr, alpha, active, boundaries = _flashinfer_nvfp4_inputs(
+        inputs, codes, scales, global_scales, meta, ends,
+    )
+    output = group_gemm_nvfp4_nt_groupwise(x, w, xs, ws, indptr, alpha, out_dtype=inputs.dtype)
+    if output.shape != (boundaries[-1], w.shape[1]) or output.dtype != inputs.dtype or output.device != inputs.device:
+        raise RuntimeError("FlashInfer grouped NVFP4 returned an incompatible output")
+    n = meta.shape[0]
+    return torch.cat([output[boundaries[i]:boundaries[i] + stop - start, :n]
+                      for i, (_, start, stop) in enumerate(active)])
+
+
 class _GroupedFP8FP4Reference(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inputs, codes, scales, global_scales, meta, ends, native):
@@ -287,8 +349,11 @@ class _GroupedFP8FP4Reference(torch.autograd.Function):
         ctx.meta, ctx.ends, ctx.input_dtype = meta, ends, inputs.dtype
         if native == "flashinfer":
             return _flashinfer_forward(inputs, codes, scales, meta, ends)
-        if native:
+        if native == "flashinfer_nvfp4":
+            return _flashinfer_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends)
+        if native is True:
             return _native_forward(inputs, codes, scales, global_scales, meta, ends)
+        activation_format = "nvfp4" if native == "nvfp4_reference" else "mxfp8_e4m3"
         pieces = []
         start = 0
         for group, stop in enumerate(ends):
@@ -296,7 +361,7 @@ class _GroupedFP8FP4Reference(torch.autograd.Function):
                 rows = inputs[start:stop]
                 k = int(rows.shape[1])
                 padded = torch.nn.functional.pad(rows, (0, (-k) % 32))
-                x_codes = quantize_microscaling("mxfp8_e4m3", padded)
+                x_codes = quantize_microscaling(activation_format, padded)
                 x = dequantize_microscaling(*x_codes, dtype=torch.float32, device=inputs.device)[:, :k]
                 weight = dequantize_microscaling(
                     codes[group], scales[group], global_scales[group], meta,
@@ -351,8 +416,28 @@ def grouped_mxfp8_mxfp4_flashinfer_sm120(
     return _grouped_fp8_fp4(inputs, payload, boundaries, native="flashinfer")
 
 
-def _grouped_fp8_fp4(inputs, payload, boundaries, *, native: bool | Literal["flashinfer"]):
+def grouped_nvfp4_reference(inputs: torch.Tensor, payload: GroupedFP4Payload, boundaries: torch.Tensor) -> torch.Tensor:
+    """Use NVFP4 activation quantization and a frozen-weight straight-through gradient."""
+    return _grouped_fp8_fp4(inputs, payload, boundaries, native="nvfp4_reference")
+
+
+def grouped_nvfp4_flashinfer_sm120(
+    inputs: torch.Tensor, payload: GroupedFP4Payload, boundaries: torch.Tensor,
+) -> torch.Tensor:
+    """Use FlashInfer's native NVFP4 grouped GEMM without fallback."""
+    if inputs.device.type == "cuda":
+        with torch.cuda.device(inputs.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("FlashInfer grouped NVFP4 does not support CUDA graph capture")
+    return _grouped_fp8_fp4(inputs, payload, boundaries, native="flashinfer_nvfp4")
+
+
+def _grouped_fp8_fp4(
+    inputs, payload, boundaries, *, native: bool | Literal["flashinfer", "flashinfer_nvfp4", "nvfp4_reference"],
+):
     payload.validate()
+    if native in ("flashinfer_nvfp4", "nvfp4_reference") and payload.meta.format != "nvfp4":
+        raise ValueError("Grouped NVFP4 requires NVFP4 weights")
     if inputs.ndim != 2 or not inputs.is_floating_point():
         raise ValueError("grouped input must be a floating-point matrix")
     if boundaries.device != inputs.device:

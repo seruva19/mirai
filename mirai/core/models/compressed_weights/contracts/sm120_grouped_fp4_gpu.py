@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from mirai.core.models.compressed_weights.quantization.microscaling_quant import quantize_microscaling
 from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import (
     GroupedFP4Payload, grouped_fp8_fp4_native, grouped_fp8_fp4_reference,
-    grouped_mxfp8_mxfp4_flashinfer_sm120,
+    grouped_mxfp8_mxfp4_flashinfer_sm120, grouped_nvfp4_flashinfer_sm120, grouped_nvfp4_reference,
 )
 
 
@@ -212,3 +212,34 @@ def test_sm120_grouped_fp8_fp4_benchmark(record_property):
             times.append(start.elapsed_time(end))
         record_property(f"{label}_median_ms", sorted(times)[len(times) // 2])
         record_property(f"{label}_peak_allocated_bytes", torch.cuda.max_memory_allocated(device))
+
+
+@pytest.mark.parametrize("ends", [(3, 3, 137), (127, 132, 140)])
+def test_sm120_flashinfer_nvfp4_output_loss_and_gradients(ends):
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("exact SM120 required")
+    torch.manual_seed(515)
+    device = torch.device("cuda")
+    weights = torch.randn(3, 33, 128, device=device) * torch.tensor([1, 3, 0.25], device=device)[:, None, None]
+    items = [quantize_microscaling("nvfp4", w) for w in weights]
+    payload = GroupedFP4Payload(*(torch.stack([item[i] for item in items]) for i in range(3)), items[0][3])
+    x = torch.randn(ends[-1], 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+    a = (torch.randn(128, 4, device=device) / 128).requires_grad_()
+    b = (torch.randn(4, 33, device=device) / 16).requires_grad_()
+    xr, ar, br = (t.detach().clone().requires_grad_() for t in (x, a, b))
+    offsets = torch.tensor(ends, device=device, dtype=torch.int32)
+    try:
+        actual = grouped_nvfp4_flashinfer_sm120(x, payload, offsets).float() + x.float() @ a @ b
+    except RuntimeError as exc:
+        if "FlashInfer 0.7.6 grouped NVFP4 is required" not in str(exc):
+            raise
+        if os.environ.get("MIRAI_REQUIRE_SM120_FLASHINFER_NVFP4") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+    expected = grouped_nvfp4_reference(xr, payload, offsets).float() + xr.float() @ ar @ br
+    torch.testing.assert_close(actual, expected, rtol=0.04, atol=0.4)
+    loss, reference_loss = actual.square().mean(), expected.square().mean()
+    torch.testing.assert_close(loss, reference_loss, rtol=0.02, atol=0.02)
+    for actual_grad, expected_grad in zip(torch.autograd.grad(loss, (x, a, b)),
+                                          torch.autograd.grad(reference_loss, (xr, ar, br)), strict=True):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0.06, atol=0.01)

@@ -4230,6 +4230,9 @@ class TrainingConfig:
         if (memory_cfg.moe_gemm_backend_forward.strip().lower() in {"sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
                 and not memory_cfg.sharq_activation_decomp):
             raise ConfigError("SharQ SM120 backend requires memory.sharq_activation_decomp=true.")
+        if (memory_cfg.moe_gemm_backend_forward.strip().lower() == "sm120_flashinfer_nvfp4"
+                and memory_cfg.frozen_weight_quantization != "nvfp4"):
+            raise ConfigError("sm120_flashinfer_nvfp4 requires memory.frozen_weight_quantization='nvfp4'.")
         if memory_cfg.quant_grid_rotation_mode not in {"off", "int8_mxfp4_ref", "int8_mxfp4_sm80"}:
             raise ConfigError("memory.quant_grid_rotation_mode must be off, int8_mxfp4_ref, or int8_mxfp4_sm80.")
         if memory_cfg.quant_grid_rotation_mode != "off" and (

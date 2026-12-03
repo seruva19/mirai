@@ -13,8 +13,11 @@ from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import 
     GroupedFP4Layout,
     GroupedFP4Payload,
     _flashinfer_mxfp8_mxfp4_inputs,
+    _flashinfer_nvfp4_inputs,
     grouped_fp8_fp4_reference,
     grouped_mxfp8_mxfp4_flashinfer_sm120,
+    grouped_nvfp4_flashinfer_sm120,
+    grouped_nvfp4_reference,
     grouped_scale_atoms,
 )
 
@@ -229,3 +232,44 @@ def test_flashinfer_backend_is_explicit_and_requires_mxfp4():
         grouped_mxfp8_mxfp4_flashinfer_sm120(
             torch.randn(3, 128, dtype=torch.bfloat16), payload, torch.tensor([1, 1, 3]),
         )
+
+
+@pytest.mark.parametrize("rule", ["standard", "4over6_mse", "4over6_mae"])
+def test_flashinfer_nvfp4_group_layout_and_reference(rule):
+    torch.manual_seed(515)
+    payload = _payload("nvfp4", rule, device="cpu", k=128, n=33)
+    x = torch.randn(137, 128, requires_grad=True)
+    ends = (3, 3, 137)
+    boundaries = torch.tensor(ends, dtype=torch.int32)
+    with torch.no_grad():
+        a, b, sa, sb, indptr, alpha, active, padded = _flashinfer_nvfp4_inputs(
+            x, payload.codes, payload.scales, payload.global_scales, payload.meta, ends,
+        )
+        assert active == [(0, 0, 3), (2, 3, 137)]
+        assert padded == indptr.tolist() == [0, 4, 140]
+        assert a.shape == (140, 64) and b.shape == (2, 64, 64)
+        assert sa.shape == (384, 8) and sb.shape == (2, 128, 8)
+        assert not a[3].any() and not a[138:].any() and not b[:, 33:].any()
+        for i, (g, start, stop) in enumerate(active):
+            codes, scales, scale, _ = quantize_microscaling("nvfp4", x[start:stop])
+            expected_atoms, _ = grouped_scale_atoms((scales.reshape(stop - start, 8),))
+            offset = (padded[i] + i * 127) // 128 * 128
+            assert torch.equal(a[padded[i]:padded[i] + stop - start], codes.reshape(-1, 64))
+            assert torch.equal(sa[offset:].reshape(-1)[:expected_atoms.numel()], expected_atoms)
+            assert alpha[i] == scale * payload.global_scales[g]
+    actual = grouped_nvfp4_reference(x, payload, boundaries)
+    expected, weights = [], []
+    for group, start, stop in active:
+        quantized = dequantize_microscaling(*quantize_microscaling("nvfp4", x.detach()[start:stop]), dtype=torch.float32)
+        weight = dequantize_microscaling(
+            payload.codes[group], payload.scales[group], payload.global_scales[group], payload.meta, dtype=torch.float32,
+        )
+        expected.append(quantized @ weight.t())
+        weights.append(weight)
+    torch.testing.assert_close(actual, torch.cat(expected), rtol=0, atol=0)
+    grad, = torch.autograd.grad(actual.sum(), x)
+    torch.testing.assert_close(grad, torch.cat([
+        torch.ones(stop - start, 33) @ weight for (_, start, stop), weight in zip(active, weights, strict=True)
+    ]), rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="requires CUDA SM120"):
+        grouped_nvfp4_flashinfer_sm120(x, payload, boundaries)
