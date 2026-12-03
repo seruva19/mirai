@@ -328,12 +328,19 @@ def _memory_bounded_swiglu7(
     up: torch.Tensor,
     *,
     output_dtype: torch.dtype,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     from mirai.core.moe.runtime.fused_gated_moe import gated_activation
 
     gate_rows = gate.reshape(-1, int(gate.shape[-1]))
     up_rows = up.reshape_as(gate_rows)
-    output = torch.empty(gate.shape, dtype=output_dtype, device=gate.device)
+    if out is None:
+        output = torch.empty(gate.shape, dtype=output_dtype, device=gate.device)
+    else:
+        from mirai.core.models.compressed_weights.quantization.output_buffer import validate_output_buffer
+
+        validate_output_buffer(out, shape=tuple(gate.shape), dtype=output_dtype, device=gate.device, inputs=(gate, up))
+        output = out
     output_rows = output.reshape_as(gate_rows)
     for start in range(0, int(gate_rows.shape[0]), _SWIGLU7_ROW_CHUNK):
         stop = min(start + _SWIGLU7_ROW_CHUNK, int(gate_rows.shape[0]))
@@ -381,12 +388,17 @@ def _swiglu7_forward(
     *,
     output_dtype: torch.dtype,
     backend: str,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if out is not None:
+        from mirai.core.models.compressed_weights.quantization.output_buffer import validate_output_buffer
+
+        validate_output_buffer(out, shape=tuple(gate.shape), dtype=output_dtype, device=gate.device, inputs=(gate, up))
     if backend == "triton":
         from mirai.core.models.magi2_preview.triton_swiglu import triton_swiglu7
 
-        return triton_swiglu7(gate.contiguous(), up.contiguous(), output_dtype=output_dtype)
-    return _memory_bounded_swiglu7(gate, up, output_dtype=output_dtype)
+        return triton_swiglu7(gate.contiguous(), up.contiguous(), output_dtype=output_dtype, out=out)
+    return _memory_bounded_swiglu7(gate, up, output_dtype=output_dtype, out=out)
 
 
 def _swiglu7_backward(

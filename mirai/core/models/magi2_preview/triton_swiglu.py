@@ -85,15 +85,21 @@ def _validate(gate: Any, up: Any) -> None:
         raise AssertionError("unreachable")
     if gate.shape != up.shape:
         raise ValueError("MAGI-2 SwiGLU7 gate/up shapes must match.")
-    if not gate.is_cuda or not up.is_cuda:
-        raise ValueError("MAGI-2 Triton SwiGLU7 requires CUDA tensors.")
+    if not gate.is_cuda or not up.is_cuda or gate.device != up.device:
+        raise ValueError("MAGI-2 Triton SwiGLU7 requires CUDA tensors on one device.")
     if not gate.is_contiguous() or not up.is_contiguous():
         raise ValueError("MAGI-2 Triton SwiGLU7 requires contiguous tensors.")
 
 
-def triton_swiglu7(gate: Any, up: Any, *, output_dtype: Any) -> Any:
+def triton_swiglu7(gate: Any, up: Any, *, output_dtype: Any, out: Any = None) -> Any:
     _validate(gate, up)
-    output = _torch.empty(gate.shape, dtype=output_dtype, device=gate.device)
+    if out is None:
+        output = _torch.empty(gate.shape, dtype=output_dtype, device=gate.device)
+    else:
+        from mirai.core.models.compressed_weights.quantization.output_buffer import validate_output_buffer
+
+        validate_output_buffer(out, shape=tuple(gate.shape), dtype=output_dtype, device=gate.device, inputs=(gate, up))
+        output = out
     elements = int(gate.numel())
     _swiglu7_forward_kernel[(_triton.cdiv(elements, 256),)](
         gate,

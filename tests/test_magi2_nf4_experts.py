@@ -3690,3 +3690,51 @@ def test_magi2_backend_packed_graph_cache_matches_eager() -> None:
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert cached_backend._packed_graph_cache is not None
     assert len(cached_backend._packed_graph_cache._entries) == 2
+
+
+def test_packed_output_buffer_checks_byte_overlap_and_layout() -> None:
+    from mirai.core.models.compressed_weights.quantization.output_buffer import validate_output_buffer
+
+    storage = torch.empty(80, dtype=torch.float16)
+    source = storage[:24].view(4, 6)
+    target = storage[24:48].view(4, 6)
+    options = dict(shape=(4, 6), dtype=torch.float16, device=storage.device, inputs=(source,))
+    validate_output_buffer(target, **options)
+    with pytest.raises(ValueError, match="overlap"):
+        validate_output_buffer(storage[12:36].view(4, 6), **options)
+    with pytest.raises(ValueError, match="layout"):
+        validate_output_buffer(target.t(), **options)
+    with pytest.raises(ValueError, match="dtype"):
+        validate_output_buffer(target.float(), **options)
+    with pytest.raises(ValueError, match="overlap"):
+        validate_output_buffer(storage[20:44].view(4, 6), **{**options, "inputs": (storage[::2],)})
+    with pytest.raises(ValueError, match="no-grad"):
+        validate_output_buffer(target, **{**options, "inputs": (source.requires_grad_(),)})
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_swiglu7_caller_owned_output_preserves_values(dtype) -> None:
+    values = torch.linspace(-10, 10, 48, dtype=dtype).view(4, 12)
+    gate, up = values[:, :6].contiguous(), values[:, 6:].contiguous()
+    expected = _memory_bounded_swiglu7(gate, up, output_dtype=dtype)
+    out = torch.empty_like(gate)
+    actual = _memory_bounded_swiglu7(gate, up, output_dtype=dtype, out=out)
+    assert actual is out
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="overlap"):
+        _memory_bounded_swiglu7(gate, up, output_dtype=dtype, out=gate)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_persistent_tile_ends_reuse_caller_scratch(dtype) -> None:
+    pytest.importorskip("triton")
+    from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import prepare_persistent_tile_ends
+
+    ends = torch.tensor([0, 16, 16, 33], dtype=dtype)
+    rows = torch.empty_like(ends)
+    output = torch.empty(4, dtype=torch.int32)
+    assert prepare_persistent_tile_ends(ends, rows, output) is output
+    assert rows.tolist() == [0, 1, 0, 2]
+    assert output.tolist() == [0, 1, 1, 3]
+    with pytest.raises(ValueError, match="overlap"):
+        prepare_persistent_tile_ends(ends, ends, output)

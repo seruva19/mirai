@@ -537,6 +537,52 @@ def test_magi_paged_binding_requires_explicit_budget_and_supported_backend():
     binding.close()
 
 
+def test_magi_graph_workspace_budget_layout_and_release():
+    from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
+
+    planner = DeviceResidencyPlanner(4096)
+    pool = UnifiedPagedPool(planner=planner, owner="graph-buffers", capacity_bytes=4096, page_bytes=64)
+    binding = object.__new__(Magi2PackedPageBinding)
+    binding._pool_graph_inputs = True
+    binding._pool = pool
+    binding._input_lease = None
+    binding._static_rows = binding._static_ends = binding._mlp_workspace = None
+    binding._layout = SimpleNamespace(
+        weight_shapes=((4, 3, 7), (4, 3, 7), (4, 7, 3)),
+        weight_dtypes=(torch.float16, torch.float16, torch.bfloat16),
+    )
+    binding.spare_pages, binding.page_bytes = 7, 64
+    rows = torch.empty((5, 3), dtype=torch.float16)
+    ends = torch.empty(4, dtype=torch.int64)
+    with pytest.raises(MemoryError, match="workspace budget"):
+        binding._allocate_graph_inputs(rows, ends, 8)
+    assert pool.snapshot()["workspace_bytes"] == 0
+    binding.spare_pages = 8
+    binding._allocate_graph_inputs(rows, ends, 8)
+    workspace = binding._mlp_workspace
+    buffers = (binding._static_rows, binding._static_ends, workspace.gate, workspace.up,
+               workspace.hidden, workspace.output, workspace.tile_rows, workspace.tile_ends)
+    assert [tensor.shape for tensor in buffers] == [
+        (8, 3), (4,), (8, 7), (8, 7), (8, 7), (8, 3), (4,), (4,),
+    ]
+    assert [tensor.dtype for tensor in buffers] == [
+        torch.float16, torch.int64, torch.float16, torch.float16, torch.bfloat16,
+        torch.bfloat16, torch.int64, torch.int32,
+    ]
+    start = binding._input_lease.contiguous_bytes().data_ptr()
+    offset = 0
+    for tensor in buffers:
+        size = tensor.element_size()
+        offset = ((offset + size - 1) // size) * size
+        assert tensor.data_ptr() == start + offset
+        offset += tensor.numel() * size
+    assert offset == binding._input_lease.handle.size_bytes == 512
+    binding._release_graph_inputs()
+    assert pool.snapshot()["workspace_bytes"] == 0
+    pool.close()
+    assert planner.snapshot()["reserved_bytes"] == 0
+
+
 def test_magi_paged_binding_rejects_untracked_inference_fields():
     from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
     from mirai.core.models.magi2_preview.quantized_experts import (

@@ -918,7 +918,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
                 key, packed, x, ends, max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
             )
 
-    def fused_packed_projection_from_fields(self, key, packed, x, ends, *, max_group_rows, transposed, persistent=False):
+    def fused_packed_projection_from_fields(
+        self, key, packed, x, ends, *, max_group_rows, transposed, persistent=False, out=None, tile_ends=None,
+    ):
         """Project from explicit packed fields with the store's codec and layout."""
         from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import (
             grouped_fp4_projection, grouped_gguf_projection, grouped_int4_projection,
@@ -928,18 +930,21 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         if self.quant_format == "int4":
             return grouped_int4_projection(
                 x, *packed, ends, columns=rows if transposed else columns,
-                max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
+                max_group_rows=max_group_rows, transposed=transposed, persistent=persistent, out=out,
+                tile_ends=tile_ends,
             )
         if self.quant_format in MAGI2_FUSED_GGUF_FORMATS:
             return grouped_gguf_projection(
                 x, packed[0], ends, columns=rows if transposed else columns,
                 max_group_rows=max_group_rows, transposed=transposed, format=self.quant_format, persistent=persistent,
+                out=out, tile_ends=tile_ends,
             )
         if self.quant_format not in {"nvfp4", "mxfp4"}:
             raise Magi2QuantizedExpertError("The packed format has no fused projection.")
         return grouped_fp4_projection(
             x, *packed, ends, columns=rows if transposed else columns, max_group_rows=max_group_rows,
             transposed_storage=self.has_native_fp4_layout != transposed, format=self.quant_format, persistent=persistent,
+            out=out, tile_ends=tile_ends,
         )
 
     def _packed_segment(self, key, group_start, group_stop, *, device, group_ids=None, leases=None):

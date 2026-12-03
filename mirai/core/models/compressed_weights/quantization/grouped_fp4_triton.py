@@ -8,6 +8,7 @@ import torch
 
 from .gguf_quant import GGUF_TYPE_SIZE, _table, gguf_num_superblocks
 from .int4_quant import INT4_BLOCK_SIZE, validate_int4_layout
+from .output_buffer import validate_output_buffer
 
 
 @triton.jit
@@ -158,28 +159,47 @@ def _persistent_grouped_packed(
         )
 
 
+def prepare_persistent_tile_ends(ends, rows, out):
+    """Prepare BM=16 cumulative tile counts in caller-owned scratch buffers."""
+    if ends.ndim != 1 or ends.dtype not in {torch.int32, torch.int64} or not ends.numel():
+        raise ValueError("Persistent packed group ends must be a nonempty integer vector.")
+    validate_output_buffer(rows, shape=tuple(ends.shape), dtype=ends.dtype, device=ends.device, inputs=(ends, out))
+    validate_output_buffer(out, shape=tuple(ends.shape), dtype=torch.int32, device=ends.device, inputs=(ends, rows))
+    rows[:1].copy_(ends[:1])
+    torch.sub(ends[1:], ends[:-1], out=rows[1:])
+    rows.add_(15).floor_divide_(16)
+    torch.cumsum(rows, dim=0, dtype=torch.int32, out=out)
+    return out
+
+
 def _launch_packed_projection(
     x, codes, scales, global_scales, ends, result, *, columns, blocks, width,
-    transposed, mx=False, gguf_bytes=0, int4=False, max_group_rows, persistent,
+    transposed, mx=False, gguf_bytes=0, int4=False, max_group_rows, persistent, tile_ends=None,
 ):
     groups = ends.numel()
     args = (x.contiguous(), codes.contiguous(), scales.contiguous(), global_scales.contiguous(), ends.contiguous())
     dimensions = (x.shape[1], columns, blocks, width, transposed, mx, 16, 32, 32, gguf_bytes, int4)
     if persistent:
-        rows = ends.diff(prepend=ends.new_zeros(1))
-        tile_ends = torch.cumsum((rows + 15) // 16, dim=0, dtype=torch.int32)
+        if tile_ends is None:
+            rows = ends.diff(prepend=ends.new_zeros(1))
+            tile_ends = torch.cumsum((rows + 15) // 16, dim=0, dtype=torch.int32)
+        elif (tile_ends.shape != ends.shape or tile_ends.dtype != torch.int32
+              or tile_ends.device != ends.device or not tile_ends.is_contiguous()):
+            raise ValueError("Persistent packed tile ends must be a contiguous int32 group vector.")
         programs = min(x.shape[0] * triton.cdiv(columns, 32), torch.cuda.get_device_properties(x.device).multi_processor_count)
         _persistent_grouped_packed[(programs,)](
             *args, tile_ends, result, groups, *dimensions, num_warps=4, enable_fp_fusion=not gguf_bytes,
         )
     else:
+        if tile_ends is not None:
+            raise ValueError("Packed tile ends require persistent execution.")
         grid = (groups, triton.cdiv(max_group_rows, 16), triton.cdiv(columns, 32))
         _grouped_fp4[grid](*args, result, *dimensions, num_warps=4, enable_fp_fusion=not gguf_bytes)
 
 
 def grouped_fp4_projection(
     x, codes, scales, global_scales, ends, *, columns: int, max_group_rows: int,
-    transposed_storage: bool, format: str, persistent: bool = False,
+    transposed_storage: bool, format: str, persistent: bool = False, out=None, tile_ends=None,
 ):
     """Apply packed FP4 matrices to sorted rows delimited by cumulative group ends."""
     if format not in {"nvfp4", "mxfp4"}:
@@ -197,7 +217,12 @@ def grouped_fp4_projection(
         or any(tensor.device != x.device for tensor in (codes, scales, global_scales, ends))
     ):
         raise ValueError("Grouped FP4 payload layout does not match the projection.")
-    result = x.new_empty((x.shape[0], columns))
+    if out is None:
+        result = x.new_empty((x.shape[0], columns))
+    else:
+        inputs = (x, codes, scales, global_scales, ends) + (() if tile_ends is None else (tile_ends,))
+        validate_output_buffer(out, shape=(x.shape[0], columns), dtype=x.dtype, device=x.device, inputs=inputs)
+        result = out
     if x.shape[0] == 0:
         return result
     if min(groups, columns, x.shape[1]) <= 0 or (not persistent and max_group_rows <= 0):
@@ -205,11 +230,14 @@ def grouped_fp4_projection(
     _launch_packed_projection(
         x, codes, scales, global_scales, ends, result, columns=columns, blocks=blocks, width=width,
         transposed=transposed_storage, mx=format == "mxfp4", max_group_rows=max_group_rows, persistent=persistent,
+        tile_ends=tile_ends,
     )
     return result
 
 
-def grouped_gguf_projection(x, codes, ends, *, columns, max_group_rows, transposed, format, persistent=False):
+def grouped_gguf_projection(
+    x, codes, ends, *, columns, max_group_rows, transposed, format, persistent=False, out=None, tile_ends=None,
+):
     """Apply IQ2_XS, IQ3_XXS or IQ4_XS blocks to sorted expert rows."""
     grids = {"gguf_iq2": "grid_iq2xs", "gguf_iq3": "grid", "gguf_iq4": "kvalues"}
     if format not in grids:
@@ -225,7 +253,12 @@ def grouped_gguf_projection(x, codes, ends, *, columns, max_group_rows, transpos
         or codes.device != x.device or ends.device != x.device
     ):
         raise ValueError("Grouped GGUF payload layout does not match the projection.")
-    result = x.new_empty((x.shape[0], columns))
+    if out is None:
+        result = x.new_empty((x.shape[0], columns))
+    else:
+        inputs = (x, codes, ends) + (() if tile_ends is None else (tile_ends,))
+        validate_output_buffer(out, shape=(x.shape[0], columns), dtype=x.dtype, device=x.device, inputs=inputs)
+        result = out
     if not x.shape[0]:
         return result
     if min(groups, columns, x.shape[1]) <= 0 or (not persistent and max_group_rows <= 0):
@@ -233,14 +266,18 @@ def grouped_gguf_projection(x, codes, ends, *, columns, max_group_rows, transpos
     table = _table(grids[format], x.device)
     # IQ4 carries signed magnitudes in the codebook itself.
     signs = table if format == "gguf_iq4" else _table("ksigns", x.device)
+    if out is not None:
+        validate_output_buffer(out, shape=(x.shape[0], columns), dtype=x.dtype, device=x.device, inputs=(table, signs))
     _launch_packed_projection(
         x, codes, table, signs, ends, result, columns=columns, blocks=blocks, width=256, transposed=transposed,
-        gguf_bytes=width, max_group_rows=max_group_rows, persistent=persistent,
+        gguf_bytes=width, max_group_rows=max_group_rows, persistent=persistent, tile_ends=tile_ends,
     )
     return result
 
 
-def grouped_int4_projection(x, codes, scales, ends, *, columns, max_group_rows, transposed, persistent=False):
+def grouped_int4_projection(
+    x, codes, scales, ends, *, columns, max_group_rows, transposed, persistent=False, out=None, tile_ends=None,
+):
     """Apply signed block-scaled INT4 to sorted expert rows."""
     if not x.is_cuda or x.ndim != 2 or x.dtype not in {torch.float16, torch.bfloat16}:
         raise ValueError("Grouped INT4 needs a CUDA FP16 or BF16 activation matrix.")
@@ -252,7 +289,12 @@ def grouped_int4_projection(x, codes, scales, ends, *, columns, max_group_rows, 
         or any(tensor.device != x.device for tensor in (codes, scales, ends))
     ):
         raise ValueError("Grouped INT4 payload layout does not match the projection.")
-    result = x.new_empty((x.shape[0], columns))
+    if out is None:
+        result = x.new_empty((x.shape[0], columns))
+    else:
+        inputs = (x, codes, scales, ends) + (() if tile_ends is None else (tile_ends,))
+        validate_output_buffer(out, shape=(x.shape[0], columns), dtype=x.dtype, device=x.device, inputs=inputs)
+        result = out
     if not x.shape[0]:
         return result
     if min(groups, columns, x.shape[1]) <= 0 or (not persistent and max_group_rows <= 0):
@@ -260,5 +302,6 @@ def grouped_int4_projection(x, codes, scales, ends, *, columns, max_group_rows, 
     _launch_packed_projection(
         x, codes, scales, scales, ends, result, columns=columns, blocks=codes.shape[1],
         width=INT4_BLOCK_SIZE, transposed=transposed, int4=True, max_group_rows=max_group_rows, persistent=persistent,
+        tile_ends=tile_ends,
     )
     return result

@@ -118,22 +118,47 @@ class _PackedLayout:
     fields: tuple[_PackedField, ...]
 
 
+@dataclass(frozen=True)
+class _PackedMlpWorkspace:
+    gate: torch.Tensor
+    up: torch.Tensor
+    hidden: torch.Tensor
+    output: torch.Tensor
+    tile_rows: torch.Tensor
+    tile_ends: torch.Tensor
+
+
 def _execute_packed_mlp(
     store: Any, layout: _PackedLayout, payload: tuple[torch.Tensor, ...],
     rows: torch.Tensor, ends: torch.Tensor, activation_backend: str,
+    workspace: _PackedMlpWorkspace | None = None,
 ) -> torch.Tensor:
-    from .grouped_moe import _ConfiguredSwiGlu7
+    from .grouped_moe import _ConfiguredSwiGlu7, _swiglu7_forward
 
     fields: dict[str, list[torch.Tensor]] = {key: [] for key in ("W_gate", "W_up", "W_down")}
     for descriptor, value in zip(layout.fields, payload, strict=True):
         fields[descriptor.projection].append(value.view(descriptor.dtype).reshape(descriptor.shape))
 
-    def project(key: str, values: torch.Tensor) -> torch.Tensor:
+    if workspace is not None:
+        from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import prepare_persistent_tile_ends
+
+        prepare_persistent_tile_ends(ends, workspace.tile_rows, workspace.tile_ends)
+
+    def project(key: str, values: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         return store.fused_packed_projection_from_fields(
             key, fields[key], values, ends, max_group_rows=rows.shape[0],
-            transposed=False, persistent=True,
+            transposed=False, persistent=True, out=out,
+            tile_ends=None if workspace is None else workspace.tile_ends,
         )
 
+    if workspace is not None:
+        gate = project("W_gate", rows, workspace.gate)
+        up = project("W_up", rows, workspace.up)
+        hidden = _swiglu7_forward(
+            gate, up, output_dtype=store.expert_weight_dtype("W_down"), backend=activation_backend,
+            out=workspace.hidden,
+        )
+        return project("W_down", hidden, workspace.output)
     gate, up = project("W_gate", rows), project("W_up", rows)
     hidden = _ConfiguredSwiGlu7.apply(gate, up, store.expert_weight_dtype("W_down"), activation_backend)
     return project("W_down", hidden)
@@ -143,8 +168,9 @@ class Magi2PackedPageBinding:
     """One explicitly budgeted page arena shared by sequential MAGI expert layers.
 
     Packed fields stay on the host. The arena accounts for the page table,
-    padded gather workspace and one full layer of packed weights. CUDA Graph
-    allocations, activations and temporary pinned host copies are separate.
+    padded gather workspace and one full layer of packed weights. If enabled,
+    fixed graph inputs and named MLP buffers also use an arena workspace. Other
+    CUDA Graph allocations and temporary pinned host copies are separate.
     Calls and teardown are serialized by this object. Page reuse is ordered on
     the execution stream, and a bounded queue limits outstanding host staging.
     Group boundaries are validated on the device before graph replay.
@@ -179,7 +205,7 @@ class Magi2PackedPageBinding:
         self._lock = Lock()
         self._pool = self._executor = self._workspace = self._layout = None
         self._stream = self._capture = self._capture_key = None
-        self._static_rows = self._static_ends = None
+        self._static_rows = self._static_ends = self._mlp_workspace = None
         self._source_identity: dict[tuple[int, int, int], torch.Tensor] = {}
         self._inflight: deque[Any] = deque()
         self._failed = self._closed = False
@@ -304,12 +330,21 @@ class Magi2PackedPageBinding:
 
     def _compute(self, store: Any, payload: tuple[torch.Tensor, ...]) -> torch.Tensor:
         return _execute_packed_mlp(store, self._layout, payload, self._static_rows,
-                                   self._static_ends, self.activation_backend)
+                                   self._static_ends, self.activation_backend, self._mlp_workspace)
 
     def _release_graph_inputs(self) -> None:
-        self._static_rows = self._static_ends = None
+        self._static_rows = self._static_ends = self._mlp_workspace = None
         if self._input_lease is not None:
-            self._input_lease.release()
+            if self._pool.device.type == "cuda":
+                fence = self._executor._last_use
+                if fence is None:
+                    raise RuntimeError("Paged MAGI graph workspace has no completion fence.")
+                if not fence.query():
+                    fence.synchronize()
+                self._input_lease.release(fence)
+                self._pool.reap()
+            else:
+                self._input_lease.release()
             self._pool.invalidate(self._input_lease.handle)
             self._input_lease = None
 
@@ -319,17 +354,42 @@ class Magi2PackedPageBinding:
             self._static_rows = rows.new_empty(shape)
             self._static_ends = ends.new_empty(ends.shape)
             return
-        row_bytes = bucket * rows.shape[1] * rows.element_size()
-        index_size = ends.element_size()
-        index_offset = (row_bytes + index_size - 1) // index_size * index_size
-        size = index_offset + ends.numel() * index_size
+        gate_shape, up_shape, down_shape = self._layout.weight_shapes
+        if gate_shape[2] != up_shape[2] or gate_shape[2] != down_shape[1]:
+            raise ValueError("Paged MAGI expert projections must share the gated intermediate width.")
+        hidden_dtype = self._layout.weight_dtypes[2]
+        specs = (
+            ("rows", shape, rows.dtype),
+            ("ends", tuple(ends.shape), ends.dtype),
+            ("gate", (bucket, gate_shape[2]), rows.dtype),
+            ("up", (bucket, up_shape[2]), rows.dtype),
+            ("hidden", (bucket, down_shape[1]), hidden_dtype),
+            ("output", (bucket, down_shape[2]), hidden_dtype),
+            ("tile_rows", tuple(ends.shape), ends.dtype),
+            ("tile_ends", tuple(ends.shape), torch.int32),
+        )
+        slices = []
+        size = 0
+        for name, view_shape, dtype in specs:
+            element_size = torch.empty((), dtype=dtype).element_size()
+            size = (size + element_size - 1) // element_size * element_size
+            count = 1
+            for dimension in view_shape:
+                count *= dimension
+            stop = size + count * element_size
+            slices.append((name, view_shape, dtype, size, stop))
+            size = stop
         if size > self.spare_pages * self.page_bytes:
-            raise MemoryError("Paged MAGI graph inputs exceed the configured workspace budget.")
+            raise MemoryError("Paged MAGI graph buffers exceed the configured workspace budget.")
         handle, _ = self._pool.request_contiguous_workspace("magi-graph-inputs", size, evict_weights=True)
         self._input_lease = self._pool.acquire_workspace(handle)
         storage = self._input_lease.contiguous_bytes()
-        self._static_rows = storage[:row_bytes].view(rows.dtype).view(shape)
-        self._static_ends = storage[index_offset:].view(ends.dtype).view(ends.shape)
+        views = {name: storage[start:stop].view(dtype).view(view_shape)
+                 for name, view_shape, dtype, start, stop in slices}
+        self._static_rows, self._static_ends = views["rows"], views["ends"]
+        self._mlp_workspace = _PackedMlpWorkspace(*(views[name] for name in (
+            "gate", "up", "hidden", "output", "tile_rows", "tile_ends",
+        )))
 
     def run(self, store: Any, rows: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
         if (torch.is_grad_enabled() or not rows.is_cuda or rows.device != self.device
@@ -408,7 +468,7 @@ class Magi2PackedPageBinding:
             self._source_identity.clear()
             self._inflight.clear()
             self._capture = self._capture_key = None
-            self._static_rows = self._static_ends = None
+            self._static_rows = self._static_ends = self._mlp_workspace = None
             self._pool = self._executor = self._workspace = self._layout = None
             self._stream = None
             self._closed = True

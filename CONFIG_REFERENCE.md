@@ -5725,8 +5725,9 @@ entries, base block swapping, disk streaming, expert device and feature caches,
 RhymeFlow and compilation are unsupported. Other model families and training
 reject this setting. A separately loaded refiner may still use
 `inference.refiner_blocks_to_swap` after the base transformer and arena have
-been released. The arena excludes graph allocations, activations,
-temporary pinned host copies, and all other model tensors. Transfers and page
+been released. Except for explicitly pooled graph buffers described below, the
+arena excludes graph allocations, activations, temporary pinned host copies,
+and all other model tensors. Transfers and page
 reuse are ordered on the execution stream, with at most two invocations in
 flight before host backpressure. Changing the graph input bucket and teardown
 also wait for completion. Group boundaries are checked on the device; invalid
@@ -5750,10 +5751,22 @@ The required fixed-size pages must fit both limits before device placement.
 
 With the paged arena enabled, MAGI-2 `family_params.paged_graph_input_workspace_pages`
 can reserve additional 64 KiB pages inside these limits. The default `0` keeps
-routed input rows and group ends in separate tensors. A positive integer lets
-the fixed graph inputs share pages with cached expert weights. Larger input
-buckets can evict idle weights before new graph capture. The page count bounds
-these explicit buffers. CUDA allocator intermediates use separate memory.
+routed input rows, group ends and packed MLP intermediates in separate tensors.
+A positive integer places fixed graph rows, group ends, gate, up, hidden,
+output and persistent-kernel tile metadata in one contiguous workspace sharing
+pages with cached expert weights. Larger input buckets can evict idle weights
+before new graph capture. The configured pages must cover every listed buffer;
+insufficient space raises an error.
+
+For bucket size `B`, input width `D`, intermediate width `H`, output width `O`,
+group count `G`, input element size `R`, hidden/output element size `W` and
+group-end element size `I`, the successive buffer sizes are `B*D*R`, `G*I`,
+`B*H*R`, `B*H*R`, `B*H*W`, `B*O*W`, `G*I` and `G*4` bytes. Each buffer
+starts at the next address aligned to its own element size; round the total up
+to 64 KiB pages. The returned result is cloned outside this workspace. Other
+CUDA allocator memory, including possible cumulative-sum scratch and contiguous
+copies, remains separate. The `torch` activation backend also uses temporary
+FP32 tensors for its SwiGLU7 calculation.
 
 ### `quantize_experts_on_load`
 

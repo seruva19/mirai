@@ -297,7 +297,11 @@ def test_sequential_packed_graph_records_transfers_and_replays_changed_inputs():
     ("gguf_iq2", False), ("gguf_iq3", False), ("gguf_iq4", False),
 ])
 @pytest.mark.parametrize("pooled_inputs", [False, True])
-def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native_layout, pooled_inputs):
+@pytest.mark.parametrize("activation_backend", ["torch", "triton"])
+@pytest.mark.parametrize("row_dtype,index_dtype", [(torch.bfloat16, torch.int32), (torch.float16, torch.int64)])
+def test_magi_grouped_paged_graph_replays_remapped_packed_weights(
+    format, native_layout, pooled_inputs, activation_backend, row_dtype, index_dtype,
+):
     import copy
 
     pytest.importorskip("triton")
@@ -321,16 +325,17 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
     planner = DeviceResidencyPlanner(16 * 1024**2)
     binding = Magi2PackedPageBinding(planner=planner, owner="magi-paged-contract",
                                      max_arena_bytes=16 * 1024**2, page_bytes=256,
-                                     spare_pages=9 if pooled_inputs else 1, device=device,
-                                     pool_graph_inputs=pooled_inputs)
+                                     spare_pages=80 if pooled_inputs else 1, device=device,
+                                     pool_graph_inputs=pooled_inputs, activation_backend=activation_backend)
     options = dict(fused_int4=format == "int4", fused_fp4=format in {"nvfp4", "mxfp4"},
-                   fused_gguf=format.startswith("gguf_"), persistent_packed=True)
+                   fused_gguf=format.startswith("gguf_"), persistent_packed=True,
+                   activation_backend=activation_backend)
     plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
     paged = Magi2QuantizedGroupedMoEBackend(plan, paged_graph_provider=binding, **options)
     eager = Magi2QuantizedGroupedMoEBackend(plan, **options)
-    rows = torch.randn(13, 1, 32, device=device, dtype=torch.bfloat16)
+    rows = torch.randn(13, 1, 32, device=device, dtype=row_dtype)
     indices = torch.arange(13, device=device)
-    ends = torch.tensor([2, 5, 9, 13], device=device, dtype=torch.int32)
+    ends = torch.tensor([2, 5, 9, 13], device=device, dtype=index_dtype)
 
     def evaluate(store):
         resident = copy.deepcopy(store).to(device)
@@ -345,8 +350,74 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
         return actual
 
     first = evaluate(stores[0])
+    first_saved = first.clone()
     input_pointers = (binding._static_rows.data_ptr(), binding._static_ends.data_ptr())
     assert (binding._input_lease is not None) is pooled_inputs
+    if pooled_inputs:
+        from mirai.core.models.magi2_preview.grouped_moe import _swiglu7_forward
+
+        workspace = binding._mlp_workspace
+        buffers = (binding._static_rows, binding._static_ends, workspace.gate, workspace.up,
+                   workspace.hidden, workspace.output, workspace.tile_rows, workspace.tile_ends)
+        lease = binding._input_lease
+        start = lease.contiguous_bytes().data_ptr()
+        offset = 0
+        for tensor in buffers:
+            alignment = tensor.element_size()
+            offset = ((offset + alignment - 1) // alignment) * alignment
+            assert tensor.data_ptr() == start + offset
+            assert tensor.data_ptr() % alignment == 0
+            offset += tensor.numel() * alignment
+        assert lease.handle.size_bytes == offset
+        assert offset <= binding.spare_pages * binding.page_bytes
+        assert binding._capture.computation is workspace.output
+        assert not start <= first.data_ptr() < start + offset
+        # rows, ends, gate, up, hidden, output, tile counts, cumulative tiles
+        sizes = (16 * 32 * 2, 4 * torch.empty((), dtype=index_dtype).element_size(),
+                 16 * 64 * 2, 16 * 64 * 2, 16 * 64 * 2, 16 * 32 * 2,
+                 4 * torch.empty((), dtype=index_dtype).element_size(), 4 * 4)
+        expected = 0
+        for size, tensor in zip(sizes, buffers, strict=True):
+            alignment = tensor.element_size()
+            expected = ((expected + alignment - 1) // alignment) * alignment + size
+        assert offset == expected
+        assert workspace.tile_ends.tolist() == [1, 2, 3, 4]
+        resident = copy.deepcopy(stores[0]).to(device)
+
+        def direct(key, values, out=None):
+            return resident.fused_packed_projection(
+                key, 0, 4, values, binding._static_ends,
+                max_group_rows=16, transposed=False, persistent=True,
+            ) if out is None else resident.fused_packed_projection_from_fields(
+                key, resident._packed_segment(key, 0, 4, device=device), values, binding._static_ends,
+                max_group_rows=16, transposed=False, persistent=True, out=out,
+            )
+
+        with torch.no_grad():
+            expected_gate = direct("W_gate", binding._static_rows)
+            expected_up = direct("W_up", binding._static_rows)
+            expected_hidden = _swiglu7_forward(
+                expected_gate, expected_up, output_dtype=torch.bfloat16, backend=activation_backend,
+            )
+            expected_output = direct("W_down", expected_hidden)
+            for actual, reference in ((workspace.gate, expected_gate), (workspace.up, expected_up),
+                                      (workspace.hidden, expected_hidden), (workspace.output, expected_output)):
+                torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+            separate = torch.empty_like(workspace.gate)
+            assert direct("W_gate", binding._static_rows, out=separate) is separate
+            torch.testing.assert_close(separate, expected_gate, rtol=0, atol=0)
+            alias_storage = torch.empty(16 * 64, dtype=row_dtype, device=device)
+            alias_input = alias_storage[:16 * 32].view(16, 32)
+            alias_output = alias_storage.view(16, 64)
+            with pytest.raises(ValueError, match="overlap"):
+                direct("W_gate", alias_input, out=alias_output)
+            with pytest.raises(ValueError, match="dtype"):
+                direct("W_gate", binding._static_rows, out=workspace.gate.float())
+            with pytest.raises(ValueError, match="overlap"):
+                _swiglu7_forward(workspace.gate, workspace.up, output_dtype=row_dtype,
+                                 backend=activation_backend, out=workspace.gate)
+    else:
+        assert binding._mlp_workspace is None
     graph = binding._capture
     pool, stream = binding._pool, binding._stream
     stream.synchronize()
@@ -368,6 +439,7 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
     assert binding._capture is graph
     assert (binding._static_rows.data_ptr(), binding._static_ends.data_ptr()) == input_pointers
     assert not torch.equal(first, second)
+    torch.testing.assert_close(first, first_saved, rtol=0, atol=0)
 
     module, reference = torch.nn.Module(), torch.nn.Module()
     module.num_experts = reference.num_experts = 4
@@ -381,6 +453,8 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
             actual = paged.execute(module, rows, scores, selected)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert binding._capture is graph
+        if pooled_inputs and route == [3] * 13:
+            assert binding._mlp_workspace.tile_ends.tolist() == [0, 0, 0, 1]
 
     assert planner.snapshot()["reserved_bytes"] == pool.capacity_bytes <= binding.max_arena_bytes
     finished = torch.cuda.Event()
@@ -406,9 +480,9 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
             evicted_bytes.append(before - pool.snapshot()["weight_bytes"])
             return result
 
-        rows = torch.randn(17, 1, 32, device=device, dtype=torch.bfloat16)
+        rows = torch.randn(17, 1, 32, device=device, dtype=row_dtype)
         indices = torch.arange(17, device=device)
-        ends = torch.tensor([3, 7, 11, 17], device=device, dtype=torch.int32)
+        ends = torch.tensor([3, 7, 11, 17], device=device, dtype=index_dtype)
         with mock.patch.object(pool, "request_contiguous_workspace", side_effect=observe_reservation):
             evaluate(stores[1])
         assert len(evicted_bytes) == 1 and evicted_bytes[0] >= 4 * pool.page_bytes
@@ -418,6 +492,7 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
         evaluate(stores[0])
         assert binding._capture is grown_graph
         assert (binding._static_rows.data_ptr(), binding._static_ends.data_ptr()) == grown_ptrs
+        assert binding._mlp_workspace.tile_ends.tolist() == [1, 2, 3, 5]
     binding.close()
     assert planner.snapshot()["reserved_bytes"] == 0
 
