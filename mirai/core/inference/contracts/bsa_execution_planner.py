@@ -588,6 +588,146 @@ def test_flex_execution_rejects_cpu_and_oversized_metadata_without_fallback():
         scheduler(plan)
 
 
+def _large_flex_case(device="cpu", dtype=torch.float32):
+    tokens = 1032
+    q = torch.zeros(tokens, 2, 16, device=device, dtype=dtype)
+    k = torch.zeros(tokens, 1, 16, device=device, dtype=dtype)
+    value = torch.zeros_like(k)
+    samples = tuple(BasaSample(torch.arange(start, start + 512, device=device),
+                               torch.arange(start + 512, start + 516, device=device),
+                               torch.arange(start + 512, start + 515, device=device), (1, 16, 32))
+                    for start in (0, 516))
+    request = BlockSparseRequest(q, k, BasaLayout(samples, tokens), density=.4, clip="flex")
+    rows = []
+    for sample_index, sample in enumerate(samples):
+        for head in range(2):
+            for index, queries in enumerate(sample.video.split(128)):
+                selected = sample.video[index * 32:index * 32 + 32].flip(0)
+                keys = torch.cat((selected, sample.global_keys))
+                weights = torch.cat((torch.linspace(.1, 1.1, 32, device=device),
+                                     torch.zeros(sample.global_keys.numel(), device=device)))
+                rows.append(_row(sample_index, head, queries, keys, weights))
+            rows.extend(_global_row(sample_index, head, sample))
+    return request, value, BlockSparsePlan(tuple(rows))
+
+
+def test_flex_large_metadata_preserves_segments_and_weighted_rows():
+    from mirai.core.models.block_sparse_video_attention import _admit_flex_selector
+
+    request, _, plan = _large_flex_case()
+    for mode in ("ab_sparse", "hva", "spade"):
+        _admit_flex_selector(request, mode)
+    mapped = map_flex_plan(request, plan)
+    assert mapped.query_rows.shape == (2, 1032)
+    assert mapped.kv_indices.shape == (1, 2, 9, 9)
+    for index, row in enumerate(plan.rows):
+        assert bool((mapped.query_rows[row.head, row.queries] == index).all())
+        start, end = int(mapped.offsets[index]), int(mapped.offsets[index + 1])
+        assert dict(zip(mapped.keys[start:end].tolist(), mapped.weights[start:end].tolist())) == dict(
+            zip(row.keys.tolist(), row.log_weights.tolist()))
+        sample = request.layout.samples[row.sample]
+        assert bool(torch.isin(mapped.keys[start:end], torch.cat((sample.video, sample.global_keys))).all())
+
+
+def test_flex_capacity_rejects_before_validation_or_mapping_allocation(monkeypatch):
+    import mirai.core.models.block_sparse_video_attention as attention
+    from mirai.core.models.bsa_execution_planner import _flex_plan_capacity, _flex_shape_capacity
+
+    request, value, plan = _large_flex_case()
+    row = replace(plan.rows[0], queries=torch.zeros(1, dtype=torch.long).expand(1_048_577))
+    oversized = BlockSparsePlan((row,))
+    monkeypatch.setattr(attention, "_validate_plan", lambda *_: pytest.fail("allocated validation before admission"))
+    with pytest.raises(ValueError, match="metadata capacity"):
+        block_sparse_attention(request, value, lambda _: oversized, scheduler=BSAExecutionPlanner("flex", "cpu"))
+    with pytest.raises(ValueError, match="metadata capacity"):
+        map_flex_plan(request, oversized)
+    with pytest.raises(ValueError, match="metadata capacity"):
+        map_flex_plan(request, BlockSparsePlan(plan.rows * 600))
+    with pytest.raises(ValueError, match="metadata capacity"):
+        _flex_shape_capacity(replace(request, layout=BasaLayout((), 65_537)))
+    expanded = torch.zeros(1, 1, 16).expand(32_768, 1, 16)
+    wide_request = replace(request, query=expanded, layout=BasaLayout((), 32_768))
+    indices = torch.zeros(1024, dtype=torch.long)
+    wide_row = replace(plan.rows[0], queries=indices, keys=indices, log_weights=indices.float())
+    with pytest.raises(ValueError, match="metadata build work"):
+        _flex_plan_capacity(wide_request, BlockSparsePlan((wide_row,) * 1024))
+
+
+def test_large_run_rejects_eager_modular_and_custom_executors():
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+
+    request, value, _ = _large_flex_case()
+    for planner in ("off", "wavealign"):
+        run = BlockSparseRun(BlockSparsePolicy("spade", execution_planner=planner), 1)
+        run.begin_branch(0, "cond")
+        with pytest.raises(ValueError, match="1024"):
+            run.attention(request.query, request.key, value, layout=request.layout, layer=0)
+    run = BlockSparseRun(BlockSparsePolicy("spade", execution_planner="flex"), 1)
+    run.selector = object()
+    run.begin_branch(0, "cond")
+    with pytest.raises(ValueError, match="1024"):
+        run.attention(request.query, request.key, value, layout=request.layout, layer=0)
+    run.selector = None
+    run.scheduler, run.scheduler_device = object(), request.query.device
+    with pytest.raises(ValueError, match="built-in Flex executor"):
+        run.attention(request.query, request.key, value, layout=request.layout, layer=0)
+
+
+def test_flex_hva_token_center_admission_rejects_before_state_update():
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+
+    tokens = 4097
+    q = torch.zeros(tokens, 1, 16)
+    empty = torch.empty(0, dtype=torch.long)
+    sample = BasaSample(torch.arange(tokens), empty, empty, (1, 1, tokens))
+    request = BlockSparseRequest(q, q, BasaLayout((sample,), tokens), clip="flex")
+    run = BlockSparseRun(BlockSparsePolicy("hva", execution_planner="flex"), 1)
+    run.begin_branch(0, "cond")
+    marker = object()
+    run.state._states[("uncond", 0)] = marker
+    with pytest.raises(ValueError, match="token-center capacity"):
+        run.attention(q, q, q, layout=request.layout, layer=0)
+    assert run.state._states == {("uncond", 0): marker}
+    assert not run.generators
+
+
+@pytest.mark.parametrize("mode", ["ab_sparse", "hva"])
+@pytest.mark.parametrize("stage", ["capacity", "execution"])
+def test_flex_large_failure_restores_branch_state_and_rng(monkeypatch, mode, stage):
+    from mirai.core.models.block_sparse_video_attention import ABPicker, BlockSparseRun, HVAPicker
+
+    request, value, plan = _large_flex_case()
+    run = BlockSparseRun(BlockSparsePolicy(mode, density=.4, execution_planner="flex"), 17)
+    run.begin_branch(0, "cond")
+    marker = object()
+    run.state._states[("uncond", 0)] = marker
+    generator_key = ("cond", 0, "cpu")
+    run.generators[generator_key] = torch.Generator().manual_seed(7)
+    generator_before = run.generators[generator_key].get_state().clone()
+    if stage == "capacity":
+        oversized = torch.zeros(1, dtype=torch.long).expand(1_048_577)
+        plan = BlockSparsePlan((replace(plan.rows[0], queries=oversized),))
+
+    def fake_ab(self, _request):
+        torch.rand((), generator=self.generator)
+        return plan
+
+    def fake_hva(self, _request):
+        self.state._states[("cond", 0)] = object()
+        return plan
+
+    def fail(*_args, **_kwargs):
+        raise ValueError("planned execution failure")
+
+    monkeypatch.setattr(ABPicker, "__call__", fake_ab)
+    monkeypatch.setattr(HVAPicker, "__call__", fake_hva)
+    monkeypatch.setattr(BSAExecutionPlanner, "execute_tiles", fail)
+    with pytest.raises(ValueError, match="metadata capacity|planned execution failure"):
+        run.attention(request.query, request.key, value, layout=request.layout, layer=0)
+    assert run.state._states == {("uncond", 0): marker}
+    assert torch.equal(run.generators[generator_key].get_state(), generator_before)
+
+
 @pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
                     reason="requires an exclusive GPU lease")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -645,6 +785,52 @@ def test_cuda_flex_selector_plan_parity_with_lease(selector):
         actual = block_sparse_attention(request, value, lambda _: plan,
                                         scheduler=BSAExecutionPlanner("flex", "cuda-test"), **options)
         torch.testing.assert_close(actual, expected, rtol=.03, atol=.03)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+@pytest.mark.parametrize("mode", ["ab_sparse", "hva", "spade"])
+def test_cuda_flex_large_builtin_run_parity_with_lease(monkeypatch, mode):
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0), torch.no_grad():
+        request, _, _ = _large_flex_case("cuda", torch.bfloat16)
+        generator = torch.Generator(device="cuda").manual_seed(411)
+        q = torch.randn(request.query.shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+        k = torch.randn(request.key.shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+        value = torch.randn(request.key.shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+        sink = torch.tensor([[.2, -.3], [-.8, .7]], device="cuda")
+        run = BlockSparseRun(BlockSparsePolicy(mode, density=.4, execution_planner="flex"), 41)
+        captured = []
+        execute = BSAExecutionPlanner.execute_tiles
+
+        def capture(self, selected_request, selected_value, plan, **kwargs):
+            captured.append((selected_request, plan))
+            return execute(self, selected_request, selected_value, plan, **kwargs)
+
+        monkeypatch.setattr(BSAExecutionPlanner, "execute_tiles", capture)
+        for step, branch in ((0, "cond"), (0, "uncond"), (1, "cond")):
+            run.begin_branch(step, branch)
+            actual = run.attention(q, k, value, layout=request.layout, layer=0, sink_logits=sink, softcap=.8)
+            run.end_branch()
+            selected_request, plan = captured[-1]
+            expected = block_sparse_attention(selected_request, value, lambda _, plan=plan: plan,
+                                              sink_logits=sink, softcap=.8)
+            torch.testing.assert_close(actual, expected, rtol=.03, atol=.03)
+        if mode == "hva":
+            assert run.state._states[("cond", 0, 0, 0, "q")].step == 1
+            assert run.state._states[("uncond", 0, 0, 0, "q")].step == 0
+        if mode == "ab_sparse":
+            assert any(bool((row.log_weights != 0).any()) for row in plan.rows)
+            mask = torch.ones((1032, 1032), dtype=torch.bool, device="cuda")
+            mask[:, 7::11] = False
+            options = dict(attn_mask=mask, is_causal=True, sink_logits=sink, softcap=.8)
+            expected = block_sparse_attention(selected_request, value, lambda _: plan, **options)
+            actual = block_sparse_attention(selected_request, value, lambda _: plan,
+                                            scheduler=run.scheduler, **options)
+            torch.testing.assert_close(actual, expected, rtol=.03, atol=.03)
 
 
 @pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),

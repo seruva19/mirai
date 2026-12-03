@@ -210,21 +210,56 @@ class _PlanCapacityError(ValueError):
     pass
 
 
-def _logical_signature(plan: BlockSparsePlan) -> tuple[str, tuple[int, int, int]]:
-    if not plan.rows or len(plan.rows) > 8192:
+_MAX_PLAN_ROWS = 8192
+_MAX_PLAN_MEMBERSHIPS = 1_048_576
+_MAX_FLEX_BLOCK_METADATA = 262_144
+_MAX_FLEX_BUILD_WORK = 16_777_216
+
+
+def _plan_capacity(plan: BlockSparsePlan) -> tuple[int, int, int]:
+    if not plan.rows or len(plan.rows) > _MAX_PLAN_ROWS:
         raise _PlanCapacityError("Block-sparse planner row limit exceeded or plan is empty.")
-    digest = hashlib.sha256()
     queries = keys = 0
     for row in plan.rows:
         queries += row.queries.numel()
         keys += row.keys.numel()
-        if queries > 1048576 or keys > 1048576:
+        if queries > _MAX_PLAN_MEMBERSHIPS or keys > _MAX_PLAN_MEMBERSHIPS:
             raise _PlanCapacityError("Block-sparse planner token-index limit exceeded.")
+    return len(plan.rows), queries, keys
+
+
+def _flex_shape_capacity(request: BlockSparseRequest) -> int:
+    tokens = request.layout.tokens
+    if type(tokens) is not int or tokens < 1 or request.query.ndim != 3:
+        raise ValueError("Flex sparse plan exceeds its bounded metadata capacity.")
+    heads = request.query.shape[1]
+    blocks = (tokens + 127) // 128
+    if (heads < 1 or heads * tokens > _MAX_PLAN_MEMBERSHIPS
+            or heads * blocks * blocks > _MAX_FLEX_BLOCK_METADATA):
+        raise ValueError("Flex sparse plan exceeds its bounded metadata capacity.")
+    return blocks
+
+
+def _flex_plan_capacity(request: BlockSparseRequest, plan: BlockSparsePlan) -> None:
+    blocks = _flex_shape_capacity(request)
+    try:
+        _plan_capacity(plan)
+    except _PlanCapacityError as exc:
+        raise ValueError("Flex sparse plan exceeds its bounded metadata capacity.") from exc
+    work = sum(min(row.queries.numel(), blocks) * min(row.keys.numel(), blocks) for row in plan.rows)
+    if work > _MAX_FLEX_BUILD_WORK:
+        raise ValueError("Flex sparse plan exceeds its bounded metadata build work.")
+
+
+def _logical_signature(plan: BlockSparsePlan) -> tuple[str, tuple[int, int, int]]:
+    shape = _plan_capacity(plan)
+    digest = hashlib.sha256()
+    for row in plan.rows:
         digest.update(repr((row.sample, row.head, row.queries.tolist(), str(row.queries.dtype), row.queries.stride(),
                             row.keys.tolist(), str(row.keys.dtype), row.keys.stride(),
                             str(row.log_weights.dtype), row.log_weights.stride(),
                             row.log_weights.requires_grad)).encode("ascii"))
-    return digest.hexdigest(), (len(plan.rows), queries, keys)
+    return digest.hexdigest(), shape
 
 
 def _tensor_signature(tensor: torch.Tensor | None) -> tuple | None:
@@ -406,10 +441,7 @@ def map_flex_plan(request: BlockSparseRequest, plan: BlockSparsePlan) -> FlexSpa
     tokens, heads = request.layout.tokens, request.query.shape[1]
     block_size = 128
     blocks = math.ceil(tokens / block_size)
-    if (tokens < 1 or tokens > 1024 or len(plan.rows) > 8192
-            or sum(row.keys.numel() for row in plan.rows) > 1_048_576
-            or heads * blocks * blocks > 262_144):
-        raise ValueError("Flex sparse plan exceeds its bounded metadata capacity.")
+    _flex_plan_capacity(request, plan)
     query_rows = [[-1] * tokens for _ in range(heads)]
     block_rows = [[set() for _ in range(blocks)] for _ in range(heads)]
     offsets = [0]
@@ -432,11 +464,14 @@ def map_flex_plan(request: BlockSparseRequest, plan: BlockSparsePlan) -> FlexSpa
         offsets.append(len(keys))
         longest = max(longest, len(row_keys))
         key_blocks = {key // block_size for key in row_keys}
+        query_blocks = set()
         for query in queries:
             if query_rows[row.head][query] != -1:
                 raise ValueError("Flex sparse rows overlap.")
             query_rows[row.head][query] = row_index
-            block_rows[row.head][query // block_size].update(key_blocks)
+            query_blocks.add(query // block_size)
+        for query_block in query_blocks:
+            block_rows[row.head][query_block].update(key_blocks)
     if any(row == -1 for head in query_rows for row in head):
         raise ValueError("Flex sparse rows must cover every query and head.")
     counts = torch.empty((1, heads, blocks), dtype=torch.int32)

@@ -1607,8 +1607,10 @@ require sequential CFG; Agnes uses its native UniPC sampler, joint video/audio
 denoising and per-head gating. MAGI-2 requires `cfg_mode = "batched"` and its
 native UniPC sampler. MAGI-2 executes the conditional and unconditional
 samples separately at each step, then combines their video and audio predictions
-in the native CFG order. The reference accepts up to 1024 packed tokens per
-branch, including video, text, audio and other conditioning tokens. Agnes and
+in the native CFG order. The eager reference accepts up to 1024 packed tokens per
+branch, including video, text, audio and other conditioning tokens. The built-in
+selectors also support larger admitted plans with the explicit Flex executor.
+Agnes and
 MAGI-2 retain grouped-query attention; MAGI-2 also retains per-head sink logits
 and softcap. Separate refiners,
 compiled execution, competing caches, MAGI-2 sampler graphs and ESEA are
@@ -1771,12 +1773,21 @@ bounded PyTorch implementation and makes no performance guarantee.
 CUDA SM80+. It builds block-level unions and a compact per-row key lookup;
 partial blocks still apply each query's exact key set and sampling correction.
 It supports grouped-query heads, causal and supplied boolean or additive masks,
-softcap before correction, and multiple sink logits. The existing limit of 1024
-packed tokens applies. Execution requires finite Q/K/V and sink logits,
+softcap before correction, and multiple sink logits. Built-in `ab_sparse`, `hva`
+and `spade` selectors may exceed 1024 packed tokens when their plan is admitted;
+the 1024-token limit remains for eager execution and modular selectors. Execution
+requires finite Q/K/V and sink logits,
 FP16/BF16/FP32 inputs, head dimension 16, 32, 64, 128 or 256, and no active
 gradient requirements. Additive masks may contain negative infinity, but not
 NaN or positive infinity, and must use FP16/BF16/FP32. Plans are limited to
-8192 rows, 1,048,576 selected key entries and 262,144 block metadata entries.
+8192 rows, 1,048,576 query memberships and key memberships each, 1,048,576
+head-token lookup entries, and 262,144 head-by-query-block-by-key-block metadata
+entries. Metadata construction is limited to 16,777,216 block-union work units.
+For plans above 1024 tokens, conservative selector estimates also bound rows,
+key memberships and 16,777,216 selector work units before plan construction;
+HVA additionally limits each token-by-center matrix to 1,048,576 entries and
+counts its actual merge work against a separate 16,777,216-unit limit. These
+estimates can reject a plan that would fit after selection.
 Unsupported inputs or an unavailable backend raise an error instead of falling
 back to eager execution. The planner copies selection metadata to the host;
 no speed or memory reduction is implied without measuring the target workload.
@@ -1787,6 +1798,7 @@ remote GPU environment after acquiring its exclusive lease:
 ```bash
 MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k 'cuda_scheduler_parity_with_lease or cuda_tiled_attention_gradients_with_lease' -q
 MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k cuda_flex -q
+MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k cuda_flex_large_builtin_run_parity_with_lease -q
 python scripts/agent/probe_bsa_execution_planner.py --planner off --selector ab_sparse --warmup 3 --iterations 10
 python scripts/agent/probe_bsa_execution_planner.py --planner flex --selector ab_sparse --warmup 3 --iterations 10
 python scripts/agent/probe_bsa_execution_planner.py --planner wavealign --selector ab_sparse --warmup 3 --iterations 10 --cold

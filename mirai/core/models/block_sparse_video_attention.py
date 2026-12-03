@@ -428,6 +428,7 @@ class HVAPicker:
     subset_fraction: float = 0.25
     query_tile: int = 128
     key_tile: int = 128
+    merge_work_limit: int | None = None
 
     def __call__(self, request: BlockSparseRequest) -> BlockSparsePlan:
         saved = self.state._states.copy()
@@ -442,10 +443,13 @@ class HVAPicker:
         if (request.clip != self.state.clip or not request.clip or type(self.anchor_interval) is not int
                 or self.anchor_interval < 1 or not 0 < self.subset_fraction <= 1
                 or type(self.query_tile) is not int or type(self.key_tile) is not int
-                or min(self.query_tile, self.key_tile) < 1):
+                or min(self.query_tile, self.key_tile) < 1
+                or self.merge_work_limit is not None and (type(self.merge_work_limit) is not int
+                                                          or self.merge_work_limit < 1)):
             raise ValueError("HVA requires matching clip lineage and valid refresh, subset, and tile settings.")
         _blocks(request.layout.samples[0].video, request.layout.samples[0].grid, self.block)
         rows = []
+        merge_work = 0
         for sample_id, sample in enumerate(request.layout.samples):
             for head in range(request.query.shape[1]):
                 kh = head // (request.query.shape[1] // request.key.shape[1])
@@ -480,6 +484,10 @@ class HVAPicker:
                         for j in range(i + 1, len(groups)):
                             qi, ki = groups[i]
                             qj, kj = groups[j]
+                            if self.merge_work_limit is not None:
+                                merge_work += qi.numel() + qj.numel() + 4 * (len(ki) + len(kj)) + 1
+                                if merge_work > self.merge_work_limit:
+                                    raise ValueError("Flex sparse selector exceeds its bounded merge work.")
                             merged_q, merged_k = torch.cat((qi, qj)), ki | kj
                             if cost(merged_q, merged_k) < cost(qi, ki) + cost(qj, kj):
                                 groups[i] = (merged_q, merged_k)
@@ -543,7 +551,18 @@ def block_sparse_attention(
                                   or attn_mask.ndim == 3 and attn_mask.shape[0] not in (1, q.shape[1])
                                   or attn_mask.dtype != torch.bool and not attn_mask.is_floating_point()):
         raise ValueError("Attention mask must be bool or additive [tokens, tokens] or [heads, tokens, tokens].")
+    flex = False
+    if scheduler is not None:
+        from mirai.core.models.bsa_execution_planner import BSAExecutionPlanner, _flex_shape_capacity
+
+        flex = isinstance(scheduler, BSAExecutionPlanner) and scheduler.mode == "flex"
+        if flex:
+            _flex_shape_capacity(request)
     plan = picker(request)
+    if flex:
+        from mirai.core.models.bsa_execution_planner import _flex_plan_capacity
+
+        _flex_plan_capacity(request, plan)
     _validate_plan(request, plan)
     if isinstance(scheduler, BlockSparsePhysicalExecutor):
         tiled = scheduler.execute_tiles(request, value, plan, attn_mask=attn_mask, is_causal=is_causal,
@@ -570,6 +589,49 @@ def block_sparse_attention(
             probabilities = torch.softmax(safe_scores, dim=-1).masked_fill(fully_masked, 0)[:, :key_count]
             result[queries, row.head] = (probabilities @ value[row.keys, kh].to(probabilities.dtype)).to(q.dtype)
     return result
+
+
+def _admit_flex_selector(request: BlockSparseRequest, mode: str) -> None:
+    """Bound built-in selector construction before creating a large logical plan."""
+    from mirai.core.models.bsa_execution_planner import (
+        _MAX_FLEX_BUILD_WORK, _MAX_PLAN_MEMBERSHIPS, _MAX_PLAN_ROWS, _flex_shape_capacity,
+    )
+
+    _flex_shape_capacity(request)
+    request.validate()
+    if request.query.shape[-1] not in (16, 32, 64, 128, 256):
+        raise ValueError("Flex sparse execution requires head dimension 16, 32, 64, 128 or 256.")
+    rows = keys = work = 0
+    heads = request.query.shape[1]
+    ab = ABPicker()
+    spade = SPADEPicker()
+    for sample in request.layout.samples:
+        video = sample.video.numel()
+        globals_ = sample.global_keys.numel()
+        global_row = bool(sample.global_queries.numel())
+        if mode == "ab_sparse":
+            groups = (video + ab.query_block - 1) // ab.query_block
+            blocks = (video + ab.key_block - 1) // ab.key_block
+            budget = math.ceil(request.density * blocks)
+            selected = min(video, ab.key_block * budget)
+            # PPS saturation can visit every key block once per iteration.
+            work += heads * groups * (blocks * blocks if budget < blocks else 1)
+        elif mode == "hva":
+            block = HVAPicker.block
+            groups = math.prod((size + tile - 1) // tile for size, tile in zip(sample.grid, block))
+            selected = video
+            if video * groups > _MAX_PLAN_MEMBERSHIPS:
+                raise ValueError("Flex sparse HVA token-center capacity exceeded.")
+            work += heads * (2 * video * groups + groups * groups)
+        else:
+            groups = max(math.prod((size + tile - 1) // tile for size, tile in zip(sample.grid, shape))
+                         for shape in spade.candidates)
+            selected = video
+            work += heads * (groups * groups + len(spade.candidates) * video)
+        rows += heads * (groups + global_row)
+        keys += heads * (groups * (selected + globals_) + global_row * (video + globals_))
+        if rows > _MAX_PLAN_ROWS or keys > _MAX_PLAN_MEMBERSHIPS or work > _MAX_FLEX_BUILD_WORK:
+            raise ValueError("Flex sparse selector exceeds its bounded plan or build work capacity.")
 
 
 class BlockSparseRun:
@@ -624,7 +686,9 @@ class BlockSparseRun:
     def attention(self, query, key, value, *, layout, layer, sink_logits=None, softcap=0.0):
         if self.branch is None or self.step is None:
             raise ValueError("Block-sparse attention requires a clip-scoped step and CFG branch.")
-        if layout.tokens > 1024:
+        builtin_flex = (self.policy.execution_planner == "flex" and self.policy.selector == "none"
+                        and self.selector is None)
+        if layout.tokens > 1024 and not builtin_flex:
             raise ValueError("Block-sparse eager reference is limited to 1024 packed tokens.")
         density = self.policy.density
         if self.allot_densities is not None:
@@ -634,6 +698,8 @@ class BlockSparseRun:
             density = self.allot_densities[self.step][layer]
         request = BlockSparseRequest(query, key, layout, density=density,
                                      step=self.step, branch=self.branch, layer=layer, clip=self.clip)
+        if builtin_flex and layout.tokens > 1024:
+            _admit_flex_selector(request, self.policy.mode)
         if self.policy.execution_planner != "off" and self.scheduler is None:
             from mirai.core.models.bsa_execution_planner import (
                 BSAExecutionPlanner, CalibrationProfile, execution_architecture,
@@ -646,26 +712,53 @@ class BlockSparseRun:
             self.scheduler_device = query.device
         if self.scheduler is not None and query.device != self.scheduler_device:
             raise ValueError("Block-sparse execution planner cannot change devices during a clip.")
+        if layout.tokens > 1024:
+            from mirai.core.models.bsa_execution_planner import BSAExecutionPlanner
+
+            if type(self.scheduler) is not BSAExecutionPlanner or self.scheduler.mode != "flex":
+                raise ValueError("Large block-sparse plans require the built-in Flex executor.")
         if self.selector is not None:
             if sink_logits is not None or softcap:
                 raise ValueError("Block-sparse selector does not support sink logits or softcap.")
             if self.west_adapter_guard is not None:
                 self.west_adapter_guard()
             return self.selector.attention(request, value, scheduler=self.scheduler)
+        saved_states = self.state._states.copy() if builtin_flex else None
+        generator_key = None
+        generator_state = None
+        generator_existed = False
         if self.policy.mode == "ab_sparse":
             generator_key = (self.branch, layer, str(query.device))
+            generator_existed = generator_key in self.generators
             if generator_key not in self.generators:
                 digest = hashlib.sha256(f"{self.seed}:{self.branch}:{layer}".encode()).digest()
                 generator = torch.Generator(device=query.device)
                 generator.manual_seed(int.from_bytes(digest[:8], "little"))
                 self.generators[generator_key] = generator
+            if builtin_flex:
+                generator_state = self.generators[generator_key].get_state()
             picker = ABPicker(generator=self.generators[generator_key])
         elif self.policy.mode == "hva":
-            picker = HVAPicker(self.state)
+            if builtin_flex and layout.tokens > 1024:
+                from mirai.core.models.bsa_execution_planner import _MAX_FLEX_BUILD_WORK
+
+                picker = HVAPicker(self.state, merge_work_limit=_MAX_FLEX_BUILD_WORK)
+            else:
+                picker = HVAPicker(self.state)
         else:
             picker = SPADEPicker()
-        return block_sparse_attention(request, value, picker, scheduler=self.scheduler,
-                                      sink_logits=sink_logits, softcap=softcap)
+        try:
+            return block_sparse_attention(request, value, picker, scheduler=self.scheduler,
+                                          sink_logits=sink_logits, softcap=softcap)
+        except Exception:
+            if builtin_flex:
+                self.state._states = saved_states
+                if generator_key is not None:
+                    if generator_existed:
+                        self.generators[generator_key].set_state(generator_state)
+                    else:
+                        del self.generators[generator_key]
+            raise
 
     def clear(self):
         self.state.clear()

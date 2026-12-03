@@ -606,6 +606,7 @@
         "MAGI-2 block-sparse preview preserves CFG branch order, GQA, sinks, softcap, and per-clip state",
         "selector plans preserve conditioning, clip isolation, calibration lineage, and dense parity",
         "block-sparse scheduling preserves logical connectivity and only selects executor-supported physical plans",
+        "large built-in Flex plans retain bounded metadata, selection work and failure-atomic clip state",
         "ALLOT plans preserve lineage and apply only representable per-step densities within measured budgets, including the exact ESEA policy when composed",
         "LingBot VSQA uses complete checkpoint-bound per-layer gates and preserves global text visibility",
         "retained-mass masks preserve legal sample keys and RECAP refreshes corrected per-clip predictions",
@@ -687,6 +688,7 @@
       "invariants": [
         "runtime is native-only",
         "latent and conditioning layouts are validated",
+        "large built-in Flex plans match their exact selected-row reference across CFG branches",
         "released shards and components match",
         "native loss and adapter gradients are finite"
       ],
