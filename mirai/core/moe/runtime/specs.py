@@ -320,8 +320,8 @@ class MoEOptimizationPolicy:
         if sharq_selector not in {"element24", "pair48"}:
             raise ValueError("memory.sharq_selector must be element24 or pair48.")
         quant_grid_rotation_mode = str(self.quant_grid_rotation_mode).strip().lower()
-        if quant_grid_rotation_mode not in {"off", "int8_mxfp4_ref", "int8_mxfp4_sm80"}:
-            raise ValueError("memory.quant_grid_rotation_mode must be off, int8_mxfp4_ref, or int8_mxfp4_sm80.")
+        if quant_grid_rotation_mode not in {"off", "int8_mxfp4_ref", "int8_mxfp4_sm80", "int8_mxfp4_torch_sm80"}:
+            raise ValueError("memory.quant_grid_rotation_mode must be off, int8_mxfp4_ref, int8_mxfp4_sm80, or int8_mxfp4_torch_sm80.")
         gated_backend = str(self.moe_fused_gated_mlp_backend).strip().lower()
         if gated_backend not in {"reference", "cudnn", "cudnn_packed"}:
             raise ValueError("memory.moe_fused_gated_mlp_backend must be reference, cudnn, or cudnn_packed.")

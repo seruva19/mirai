@@ -2928,12 +2928,13 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             def implementation(inputs, payload, boundaries):
                 return sharq_grouped_fp4(inputs, payload, boundaries, selector=policy.sharq_selector,
                                          backend=backend)
-        elif policy.quant_grid_rotation_mode in {"int8_mxfp4_ref", "int8_mxfp4_sm80"}:
+        elif policy.quant_grid_rotation_mode in {"int8_mxfp4_ref", "int8_mxfp4_sm80", "int8_mxfp4_torch_sm80"}:
             from ..quantization.shq_prism_int8mx import grouped_int8_mxfp4
 
             def implementation(inputs, payload, boundaries):
                 return grouped_int8_mxfp4(inputs, payload, boundaries,
-                                         native=policy.quant_grid_rotation_mode == "int8_mxfp4_sm80")
+                                         native=policy.quant_grid_rotation_mode == "int8_mxfp4_sm80",
+                                         torch_sm80=policy.quant_grid_rotation_mode == "int8_mxfp4_torch_sm80")
         else:
             implementation = {
                 "sm120_grouped_fp8_fp4": grouped_fp8_fp4_native,

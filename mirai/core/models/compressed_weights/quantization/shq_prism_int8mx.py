@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn.functional as F
@@ -357,6 +357,10 @@ def doubled_e2m1(codes: torch.Tensor) -> torch.Tensor:
     """Decode every E2M1 nibble to its exact doubled integer, including +/-0."""
     if codes.dtype != torch.uint8 or bool((codes > 15).any().item()):
         raise ValueError("E2M1 codes must be uint8 nibbles")
+    return _doubled_e2m1_unchecked(codes)
+
+
+def _doubled_e2m1_unchecked(codes: torch.Tensor) -> torch.Tensor:
     table = torch.tensor((0, 1, 2, 3, 4, 6, 8, 12), dtype=torch.int8, device=codes.device)
     magnitude = table[(codes & 7).long()]
     return torch.where((codes & 8) != 0, -magnitude, magnitude)
@@ -427,13 +431,75 @@ def _int8_mx_native(inputs: torch.Tensor, codes: torch.Tensor, scales: torch.Ten
     return output
 
 
+def _int8_mx_torch_math(inputs: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor,
+                        meta: MicroscalingMeta, ends: tuple[int, ...],
+                        int_mm: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+                        *, row_chunk: int = 256) -> torch.Tensor:
+    """Blockwise integer dots using a PyTorch-compatible INT8 matmul callable."""
+    n, k = meta.shape
+    if k % 32:
+        raise RuntimeError("PyTorch INT8 MXFP4 requires K divisible by 32")
+    if row_chunk <= 0:
+        raise ValueError("INT8 MXFP4 row chunk must be positive")
+    result = torch.empty((inputs.shape[0], n), dtype=inputs.dtype, device=inputs.device)
+    padded_n = (n + 15) // 16 * 16
+    blocks = k // 32
+    start = 0
+    for expert, stop in enumerate(ends):
+        if stop == start:
+            continue
+        expert_codes = codes[expert].reshape(n, blocks, 16)
+        expert_scales = scales[expert].reshape(n, blocks)
+        for row_start in range(start, stop, row_chunk):
+            row_stop = min(row_start + row_chunk, stop)
+            rows = row_stop - row_start
+            padded_rows = max(32, (rows + 15) // 16 * 16)
+            total = torch.zeros((rows, n), dtype=torch.float64, device=inputs.device)
+            for block in range(blocks):
+                x = inputs[row_start:row_stop, block * 32:(block + 1) * 32].double()
+                xs = x.abs().amax(dim=-1) / 127.0
+                safe = torch.where(xs > 0, xs, torch.ones_like(xs))
+                qx = torch.round(x / safe.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+                lhs = F.pad(qx, (0, 0, 0, padded_rows - rows)).contiguous()
+                qw = _doubled_e2m1_unchecked(_unpack_nibbles(expert_codes[:, block]))
+                rhs = F.pad(qw, (0, 0, 0, padded_n - n)).contiguous().T
+                partial = int_mm(lhs, rhs)
+                if (not isinstance(partial, torch.Tensor) or partial.dtype != torch.int32
+                        or partial.device != inputs.device or partial.shape != (padded_rows, padded_n)):
+                    raise RuntimeError("PyTorch INT8 MXFP4 matmul returned an invalid result")
+                exponent = expert_scales[:, block].to(torch.int32) - 128
+                total += torch.ldexp(partial[:rows, :n].double() * xs[:, None], exponent[None, :])
+            result[row_start:row_stop] = total.to(inputs.dtype)
+        start = stop
+    return result
+
+
+def _int8_mx_torch(inputs: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor,
+                   meta: MicroscalingMeta, ends: tuple[int, ...]) -> torch.Tensor:
+    if inputs.device.type != "cuda" or torch.cuda.get_device_capability(inputs.device) not in {(8, 0), (8, 6)}:
+        raise RuntimeError("PyTorch INT8 MXFP4 requires CUDA SM80 or SM86")
+    if meta.shape[1] % 32:
+        raise RuntimeError("PyTorch INT8 MXFP4 requires K divisible by 32")
+    int_mm = getattr(torch, "_int_mm", None)
+    if not callable(int_mm):
+        raise RuntimeError("PyTorch INT8 MXFP4 requires torch._int_mm")
+    try:
+        return _int8_mx_torch_math(inputs, codes, scales, meta, ends, int_mm)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (NotImplementedError, RuntimeError) as exc:
+        raise RuntimeError("PyTorch INT8 MXFP4 torch._int_mm execution failed") from exc
+
+
 class _Int8MX(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inputs, codes, scales, meta, ends, native):
+    def forward(ctx, inputs, codes, scales, meta, ends, native, torch_sm80):
         ctx.save_for_backward(codes, scales)
         ctx.meta, ctx.ends, ctx.input_dtype = meta, ends, inputs.dtype
         if native:
             return _int8_mx_native(inputs, codes, scales, meta, ends)
+        if torch_sm80:
+            return _int8_mx_torch(inputs, codes, scales, meta, ends)
         return _int8_mx_reference(inputs, codes, scales, meta, ends)
 
     @staticmethod
@@ -447,12 +513,14 @@ class _Int8MX(torch.autograd.Function):
                 pieces.append(grad_output[start:stop].double() @ weight)
             start = stop
         dx = torch.cat(pieces) if pieces else grad_output.new_empty((0, ctx.meta.shape[1]))
-        return dx.to(ctx.input_dtype), None, None, None, None, None
+        return dx.to(ctx.input_dtype), None, None, None, None, None, None
 
 
 def grouped_int8_mxfp4(inputs: torch.Tensor, payload: GroupedFP4Payload, boundaries: torch.Tensor,
-                       *, native: bool = False) -> torch.Tensor:
+                       *, native: bool = False, torch_sm80: bool = False) -> torch.Tensor:
     """Execute grouped per-block INT8 x doubled-E2M1 with activation STE."""
+    if native and torch_sm80:
+        raise ValueError("INT8 MXFP4 execution backends are mutually exclusive")
     payload.validate()
     if payload.meta.format != "mxfp4":
         raise ValueError("INT8 MXFP4 requires the canonical MXFP4 payload")
@@ -465,4 +533,4 @@ def grouped_int8_mxfp4(inputs: torch.Tensor, payload: GroupedFP4Payload, boundar
     layout = _ends(boundaries, rows=int(inputs.shape[0]), columns=int(inputs.shape[1]), fmt="mxfp4")
     if len(layout.ends) != payload.codes.shape[0]:
         raise ValueError("INT8 MXFP4 group count must match the payload")
-    return _Int8MX.apply(inputs, payload.codes, payload.scales, payload.meta, layout.ends, native)
+    return _Int8MX.apply(inputs, payload.codes, payload.scales, payload.meta, layout.ends, native, torch_sm80)

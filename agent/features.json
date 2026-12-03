@@ -7159,6 +7159,7 @@
         "owner",
         "config",
         "default_path",
+        "reference_parity",
         "gradients",
         "persistence",
         "resource_bound",
@@ -7167,7 +7168,8 @@
       "symbols": [
         "SHQLinear",
         "PrismLinear",
-        "grouped_int8_mxfp4"
+        "grouped_int8_mxfp4",
+        "_int8_mx_torch_math"
       ],
       "config_keys": [
         "memory.quant_grid_rotation_mode"
@@ -7181,7 +7183,7 @@
       ],
       "default_off": true,
       "stateful": true,
-      "optimized": false,
+      "optimized": true,
       "reference_path": "mirai/core/models/compressed_weights/quantization/shq_prism_int8mx.py",
       "readme_claim": "SHq, PrismQuant and INT8 MXFP4 references",
       "readme_claims": [],

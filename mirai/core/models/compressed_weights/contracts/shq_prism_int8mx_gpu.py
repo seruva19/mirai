@@ -1,4 +1,4 @@
-"""Exact SM80/SM86 output and gradient probes for the optional provider."""
+"""Exact SM80/SM86 output and gradient probes for INT8 MXFP4 execution."""
 
 from __future__ import annotations
 
@@ -70,6 +70,100 @@ def test_sm80_sm86_provider_extreme_scale_products():
     reference = grouped_int8_mxfp4(inputs, payload, offsets)
     actual = grouped_int8_mxfp4(inputs, payload, offsets, native=True)
     assert torch.isfinite(reference).all() and torch.equal(actual, reference)
+
+
+@pytest.mark.parametrize("n,k,ends", [(7, 32, (0, 0, 0)), (7, 64, (1, 1, 33)),
+                                       (17, 96, (2, 19, 53)), (16, 32, (0, 1, 258))])
+def test_sm80_sm86_torch_int8_mx_exact_output_and_input_gradients(n, k, ends):
+    if torch.cuda.get_device_capability() not in {(8, 0), (8, 6)}:
+        pytest.skip("exact SM80 or SM86 required")
+    device = torch.device("cuda")
+    payload = _payload(n=n, k=k, groups=3, device=device)
+    torch.manual_seed(195)
+    inputs = torch.randn(ends[-1], 2 * k, dtype=torch.bfloat16, device=device)[:, ::2].detach().requires_grad_()
+    reference_inputs = inputs.detach().clone().requires_grad_()
+    offsets = torch.tensor(ends, dtype=torch.int32, device=device)
+    actual = grouped_int8_mxfp4(inputs, payload, offsets, torch_sm80=True)
+    reference = grouped_int8_mxfp4(reference_inputs, payload, offsets)
+    assert torch.equal(actual, reference)
+    actual.float().square().sum().backward()
+    reference.float().square().sum().backward()
+    assert torch.equal(inputs.grad, reference_inputs.grad)
+
+
+def test_sm80_sm86_torch_int8_mx_extreme_scale_cancellation():
+    if torch.cuda.get_device_capability() not in {(8, 0), (8, 6)}:
+        pytest.skip("exact SM80 or SM86 required")
+    original = _payload(n=7, k=64, groups=1, device="cuda")
+    codes = torch.full((1, 14, 32), 7, dtype=torch.uint8, device="cuda")
+    scales = torch.full((1, 14), 254, dtype=torch.uint8, device="cuda")
+    payload = GroupedFP4Payload(_pack_nibbles(codes), scales, original.global_scales, original.meta)
+    inputs = torch.cat((torch.full((1, 32), 2.0 ** 100, device="cuda"),
+                        torch.full((1, 32), -(2.0 ** 100), device="cuda")), dim=1).to(torch.bfloat16)
+    offsets = torch.tensor([1], dtype=torch.int32, device="cuda")
+    actual = grouped_int8_mxfp4(inputs, payload, offsets, torch_sm80=True)
+    reference = grouped_int8_mxfp4(inputs, payload, offsets)
+    assert torch.equal(actual, reference) and torch.isfinite(actual).all() and torch.count_nonzero(actual) == 0
+
+
+def test_sm80_sm86_torch_int8_mx_rejects_unsupported_and_propagates_oom(monkeypatch):
+    if torch.cuda.get_device_capability() not in {(8, 0), (8, 6)}:
+        pytest.skip("exact SM80 or SM86 required")
+    inputs = torch.ones(1, 32, device="cuda", dtype=torch.bfloat16)
+    payload = _payload(n=7, k=32, groups=1, device="cuda")
+    offsets = torch.tensor([1], device="cuda")
+    partial = _payload(n=7, k=33, groups=1, device="cuda")
+    with pytest.raises(RuntimeError, match="K divisible by 32"):
+        grouped_int8_mxfp4(torch.ones(1, 33, device="cuda"), partial, offsets, torch_sm80=True)
+    monkeypatch.setattr(torch, "_int_mm", None, raising=False)
+    with pytest.raises(RuntimeError, match="requires torch._int_mm"):
+        grouped_int8_mxfp4(inputs, payload, offsets, torch_sm80=True)
+
+    def oom(*args):
+        raise torch.cuda.OutOfMemoryError("intentional OOM")
+
+    monkeypatch.setattr(torch, "_int_mm", oom)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="intentional OOM"):
+        grouped_int8_mxfp4(inputs, payload, offsets, torch_sm80=True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (8, 9))
+    with pytest.raises(RuntimeError, match="SM80 or SM86"):
+        grouped_int8_mxfp4(inputs, payload, offsets, torch_sm80=True)
+
+
+def test_sm80_sm86_torch_int8_mx_direct_routed_mlp_and_adapter_gradients():
+    if torch.cuda.get_device_capability() not in {(8, 0), (8, 6)}:
+        pytest.skip("exact SM80 or SM86 required")
+    from mirai.core.models.compressed_weights import CompressedGroupedExperts
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
+
+    torch.manual_seed(196)
+    device = torch.device("cuda")
+    host = CompressedGroupedExperts.from_empty(num_experts=3, quant_format="mxfp4", expert_weight_access="active_dequant")
+    for key in ("w1", "w2", "w3"):
+        host.load_dense_weight(key, torch.randn(3, 32, 32, device=device) / 8)
+    adapter = host.attach_expert_lora(tensor_name="w1", adapter_name="default", rank=2, alpha=2).to(device)
+    with torch.no_grad():
+        adapter.lora_a.normal_(std=0.1)
+        adapter.lora_b.normal_(std=0.1)
+    inputs = torch.randn(5, 32, dtype=torch.bfloat16, device=device, requires_grad=True)
+    ref_inputs = inputs.detach().clone().requires_grad_()
+    scores = torch.randn(5, 2, device=device, requires_grad=True)
+    ref_scores = scores.detach().clone().requires_grad_()
+    routes = torch.tensor([[0, 2], [2, 0], [0, 2], [2, 0], [2, 0]], device=device)
+    policy = dict(moe_gemm_backend_forward="grouped_fp8_fp4_ref")
+    with active_moe_optimization_policy(MoEOptimizationPolicy(**policy, quant_grid_rotation_mode="int8_mxfp4_torch_sm80")):
+        actual = host.run_direct_routed(inputs, scores, routes)
+    with active_moe_optimization_policy(MoEOptimizationPolicy(**policy, quant_grid_rotation_mode="int8_mxfp4_ref")):
+        reference = host.run_direct_routed(ref_inputs, ref_scores, routes)
+    assert torch.equal(actual, reference)
+    loss = actual.float().square().mean()
+    reference_loss = reference.float().square().mean()
+    assert torch.equal(loss, reference_loss)
+    params = tuple(adapter.parameters())
+    gradients = torch.autograd.grad(loss, (inputs, scores, *params))
+    reference_gradients = torch.autograd.grad(reference_loss, (ref_inputs, ref_scores, *params))
+    for actual_grad, expected_grad in zip(gradients, reference_gradients):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("rotated", [False, True])

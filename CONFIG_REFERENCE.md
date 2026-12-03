@@ -6443,10 +6443,10 @@ accumulates in FP32. Frozen-weight input gradients use the reference decoder.
 
 - **Type:** str
 - **Default:** `"off"`
-- **Allowed / range:** `off`, `int8_mxfp4_ref`, `int8_mxfp4_sm80`
+- **Allowed / range:** `off`, `int8_mxfp4_ref`, `int8_mxfp4_sm80`, `int8_mxfp4_torch_sm80`
 
 Selects an experimental INT8-activation by MXFP4-weight grouped expert
-reference or its optional native provider. Both require uniform resident MXFP4
+reference, optional external provider, or PyTorch implementation. All require uniform resident MXFP4
 `compressed_weights`, `active_dequant` or `chunked_dequant`,
 `moe_gemm_backend_forward="grouped_fp8_fp4_ref"`, host routing, standard
 autograd and no conflicting expert overrides. The canonical weight payload is
@@ -6460,7 +6460,13 @@ separate gradient path.
 inputs, K divisible by 32, N divisible by 16, and an installed
 `mirai_int8_mxfp4_provider` that declares support for the exact geometry and
 implements `grouped_int8_mxfp4_v1`. No provider is bundled; unavailable or
-unsupported requests fail explicitly. A representative routed-expert output,
+unsupported requests fail explicitly.
+
+`int8_mxfp4_torch_sm80` requires CUDA SM80 or SM86, PyTorch's `torch._int_mm`
+operator, and K divisible by 32. It pads row and output dimensions to the
+operator's alignment, applies the scales and accumulates the block results in
+FP64, and bounds temporary row workspace in chunks of 256. An unavailable or
+unsupported operator fails explicitly. A representative routed-expert output,
 gradient, latency, peak VRAM and peak host-memory comparison against the
 default path is required to evaluate this option on either GPU architecture.
 

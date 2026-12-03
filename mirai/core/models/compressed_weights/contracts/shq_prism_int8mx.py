@@ -14,6 +14,7 @@ from mirai.core.models.compressed_weights.execution.experts import CompressedGro
 from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
     MicroscalingMeta, _decode_e4m3, _pack_nibbles, dequantize_microscaling, quantize_microscaling,
 )
+from mirai.core.models.compressed_weights.quantization import shq_prism_int8mx as int8mx
 from mirai.core.models.compressed_weights.quantization.shq_prism_int8mx import (
     PrismLinear, PrismRotation, SHQArtifact, SHQLinear, _pack_indices, _unpack_indices,
     doubled_e2m1, grouped_int8_mxfp4, prism_affine_int4, prism_fit, prism_linear,
@@ -467,6 +468,64 @@ def test_mx_native_selection_rejects_cpu_without_fallback():
     payload = _payload()
     with pytest.raises(RuntimeError, match="SM80 or SM86"):
         grouped_int8_mxfp4(torch.zeros(1, 33), payload, torch.tensor([1, 1, 1]), native=True)
+    with pytest.raises(RuntimeError, match="SM80 or SM86"):
+        grouped_int8_mxfp4(torch.zeros(1, 33), payload, torch.tensor([1, 1, 1]), torch_sm80=True)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        grouped_int8_mxfp4(torch.zeros(1, 33), payload, torch.tensor([1, 1, 1]), native=True, torch_sm80=True)
+
+
+def _checked_cpu_int_mm(lhs, rhs):
+    assert lhs.dtype == rhs.dtype == torch.int8
+    assert lhs.is_contiguous() and rhs.T.is_contiguous()
+    assert lhs.shape[0] >= 32 and lhs.shape[0] % 16 == 0
+    assert lhs.shape[1] == rhs.shape[0] == 32 and rhs.shape[1] % 16 == 0
+    assert rhs.stride() == (1, 32)
+    return lhs.int() @ rhs.int()
+
+
+@pytest.mark.parametrize("n,k,ends", [(1, 32, (0, 0, 0)), (7, 64, (1, 1, 258)),
+                                       (17, 96, (2, 5, 6)), (16, 32, (0, 17, 33))])
+def test_torch_int8_mx_cpu_integer_layout_and_block_reference(n, k, ends):
+    torch.manual_seed(187)
+    payload = _payload(n=n, k=k)
+    inputs = torch.randn(ends[-1], k, dtype=torch.bfloat16)
+    if inputs.shape[0]:
+        inputs[0] = 0
+        if inputs.shape[0] > 1:
+            inputs[1, :6] = torch.tensor([127, 0.5, 1.5, 2.5, -0.5, -1.5], dtype=inputs.dtype)
+    calls = []
+
+    def checked(lhs, rhs):
+        calls.append((lhs.shape, rhs.shape))
+        return _checked_cpu_int_mm(lhs, rhs)
+
+    actual = int8mx._int8_mx_torch_math(inputs, payload.codes, payload.scales, payload.meta, ends, checked)
+    expected = grouped_int8_mxfp4(inputs, payload, torch.tensor(ends))
+    assert torch.equal(actual, expected)
+    assert len(calls) == sum((b - a + 255) // 256 for a, b in zip((0, *ends[:-1]), ends)) * (k // 32)
+    assert all(shape[0] <= 256 for shape, _ in calls)
+
+
+def test_torch_int8_mx_cpu_extreme_exponents_and_layout_rejection():
+    original = _payload(n=3, k=64, groups=1)
+    codes = torch.full((1, 6, 32), 7, dtype=torch.uint8)
+    scales = torch.full((1, 6), 254, dtype=torch.uint8)
+    payload = GroupedFP4Payload(_pack_nibbles(codes), scales, original.global_scales, original.meta)
+    inputs = torch.cat((torch.full((1, 32), 2.0 ** 100), torch.full((1, 32), -(2.0 ** 100))), dim=1)
+    actual = int8mx._int8_mx_torch_math(inputs, payload.codes, payload.scales, payload.meta, (1,), _checked_cpu_int_mm)
+    assert torch.equal(actual, grouped_int8_mxfp4(inputs, payload, torch.tensor([1])))
+    assert torch.isfinite(actual).all() and torch.count_nonzero(actual) == 0
+    partial = _payload(n=3, k=33, groups=1)
+    with pytest.raises(RuntimeError, match="K divisible by 32"):
+        int8mx._int8_mx_torch_math(torch.ones(1, 33), partial.codes, partial.scales, partial.meta,
+                                   (1,), _checked_cpu_int_mm)
+
+
+def _install_torch_int_mm_oracle(monkeypatch):
+    def execute(inputs, codes, scales, meta, ends):
+        return int8mx._int8_mx_torch_math(inputs, codes, scales, meta, ends, _checked_cpu_int_mm)
+
+    monkeypatch.setattr(int8mx, "_int8_mx_torch", execute)
 
 
 def test_mode_is_default_off_and_rejects_other_quantizers():
@@ -482,11 +541,17 @@ def test_mode_is_default_off_and_rejects_other_quantizers():
               "quant_grid_rotation_mode": "int8_mxfp4_ref"}
     config = TrainingConfig.from_dict({"memory": memory})
     assert MoEOptimizationPolicy.from_memory_config(config.memory).quant_grid_rotation_mode == "int8_mxfp4_ref"
+    for mode in ("int8_mxfp4_sm80", "int8_mxfp4_torch_sm80"):
+        config = TrainingConfig.from_dict({"memory": {**memory, "quant_grid_rotation_mode": mode}})
+        assert MoEOptimizationPolicy.from_memory_config(config.memory).quant_grid_rotation_mode == mode
     with pytest.raises(ValueError):
         TrainingConfig.from_dict({"memory": {**memory, "frozen_weight_quantization": "nvfp4"}})
 
 
-def test_full_int8_mx_routed_mlp_and_gradient_contract():
+@pytest.mark.parametrize("mode", ["int8_mxfp4_ref", "int8_mxfp4_torch_sm80"])
+def test_full_int8_mx_routed_mlp_and_gradient_contract(mode, monkeypatch):
+    if mode == "int8_mxfp4_torch_sm80":
+        _install_torch_int_mm_oracle(monkeypatch)
     torch.manual_seed(47)
     host = CompressedGroupedExperts.from_empty(num_experts=3, quant_format="mxfp4", expert_weight_access="active_dequant")
     weights = {key: torch.randn(3, 32, 32) / 8 for key in ("w1", "w2", "w3")}
@@ -505,7 +570,7 @@ def test_full_int8_mx_routed_mlp_and_gradient_contract():
     indices = torch.tensor([[0, 2], [2, 0], [0, 2], [2, 0], [2, 0]])
     xr, sr = x.detach().clone().requires_grad_(), scores.detach().clone().requires_grad_()
     ar, br = adapter.lora_a.detach().clone().requires_grad_(), adapter.lora_b.detach().clone().requires_grad_()
-    policy = MoEOptimizationPolicy(moe_gemm_backend_forward="grouped_fp8_fp4_ref", quant_grid_rotation_mode="int8_mxfp4_ref")
+    policy = MoEOptimizationPolicy(moe_gemm_backend_forward="grouped_fp8_fp4_ref", quant_grid_rotation_mode=mode)
     default_policy = MoEOptimizationPolicy(moe_gemm_backend_forward="grouped_fp8_fp4_ref")
     explicit_off = MoEOptimizationPolicy(moe_gemm_backend_forward="grouped_fp8_fp4_ref", quant_grid_rotation_mode="off")
     with active_moe_optimization_policy(default_policy):
@@ -534,12 +599,15 @@ def test_full_int8_mx_routed_mlp_and_gradient_contract():
         torch.testing.assert_close(actual_grad, expected_grad, rtol=3e-5, atol=3e-5)
 
 
-def test_mx_forward_saves_no_decoded_bf16_weight():
+@pytest.mark.parametrize("torch_sm80", [False, True])
+def test_mx_forward_saves_no_decoded_bf16_weight(torch_sm80, monkeypatch):
+    if torch_sm80:
+        _install_torch_int_mm_oracle(monkeypatch)
     payload = _payload(k=32)
     x = torch.randn(3, 32, dtype=torch.bfloat16, requires_grad=True)
     saved = []
     with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t) or t, lambda t: t):
-        result = grouped_int8_mxfp4(x, payload, torch.tensor([1, 1, 3]))
+        result = grouped_int8_mxfp4(x, payload, torch.tensor([1, 1, 3]), torch_sm80=torch_sm80)
     assert not any(t.dtype == torch.bfloat16 and tuple(t.shape) == (7, 32) for t in saved)
     result.float().sum().backward()
     assert x.grad is not None
