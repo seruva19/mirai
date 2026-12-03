@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
+import math
 from typing import Any, Callable, Mapping
 
 import torch
@@ -52,23 +53,53 @@ class Magi2SageRuntime:
         training, memory, params, adapter = (
             self.config.training, self.config.memory, self.config.model.params, self.config.adapter
         )
+        preset = str(adapter.target_preset).strip().lower()
         if (str(adapter.type).strip().lower() != "lora"
-                or str(adapter.target_preset).strip().lower() not in {"attn_only", "attn_router"}):
-            raise ValueError(
-                "MAGI-2 SAGE requires attention or attention/router LoRA; routed-expert LoRA "
-                "requires packed expert stores, whose paired execution is not supported."
-            )
+                or preset not in {"attn_only", "attn_router", "attn_router_routed_experts"}):
+            raise ValueError("MAGI-2 SAGE requires a supported native LoRA preset.")
         if (bool(training.activation_compression) or bool(training.activation_cpu_offload)
                 or bool(training.lazy_sparse_attention_backward)
                 or str(training.fp4_training_recipe).strip().lower() != "off"):
             raise ValueError("MAGI-2 SAGE requires ordinary activation and backward execution.")
-        if (str(memory.frozen_weight_quantization).strip().lower() != "none"
+        if preset == "attn_router_routed_experts":
+            main = str(memory.moe_gemm_backend).strip().lower()
+            forward = str(memory.moe_gemm_backend_forward).strip().lower() or main
+            dx = str(memory.moe_gemm_backend_dx).strip().lower() or main
+            if (str(memory.frozen_weight_quantization).strip().lower() != "fp8"
+                    or not (bool(memory.quantize_experts_on_load) or bool(memory.frozen_weight_packed_state_path))
+                    or str(memory.moe_kernel_backend).strip().lower() not in {"auto", "grouped"}
+                    or forward != "bmm" or dx != "bmm"
+                    or str(memory.moe_routed_gemm).strip().lower() != "disabled"
+                    or str(memory.expert_weight_access).strip().lower() not in {"auto", "full_dequant"}
+                    or int(memory.expert_dequant_chunk_size) != 0
+                    or str(memory.router_quantization).strip().lower() != "disabled"
+                    or bool(memory.microbatch_weight_cache) or bool(memory.packed_bitplane_streaming)
+                    or (bool(memory.frozen_weight_packed_state_path)
+                        and str(memory.packed_state_preload).strip().lower() == "off")):
+                raise ValueError("MAGI-2 SAGE packed LoRA requires resident FP8 experts and BMM execution.")
+            if (str(adapter.expert_selection).strip().lower() != "all"
+                    or bool(adapter.use_lora_fa) or bool(adapter.use_dora) or int(adapter.condenser_rank) != 0
+                    or int(adapter.rank_schedule_start) != 0 or int(adapter.rank_schedule_end) != 0
+                    or str(adapter.timestep_rank_schedule).strip().lower() != "none"
+                    or float(adapter.timestep_band_min) != 0.0 or float(adapter.timestep_band_max) != 1.0
+                    or bool(params.moe_chain_of_experts) or bool(params.moe_layer_router_policy)
+                    or bool(params.moe_progressive_sparsification_policy)
+                    or int(params.moe_progressive_sparsification_transition_step) != 0
+                    or int(params.moe_dynamic_topk_min) != 0 or float(params.moe_dynamic_topk_average) != 0
+                    or float(params.moe_router_timestep_weight) != 0
+                    or any(int(value) != 0 for value in (
+                        params.moe_zero_experts, params.moe_copy_experts, params.moe_constant_experts,
+                        params.moe_lightweight_top_k,
+                    )) or bool(params.moe_adjugate_experts)):
+                raise ValueError("MAGI-2 SAGE packed LoRA requires fixed routing and adapter policies.")
+        elif (str(memory.frozen_weight_quantization).strip().lower() != "none"
                 or bool(memory.quantize_experts_on_load)
                 or bool(memory.frozen_weight_packed_state_path)
-                or str(memory.moe_kernel_backend).strip().lower() not in {"auto", "torch"}
-                or str(memory.moe_expert_autograd).strip().lower() != "standard"
-                or str(memory.hardware_policy).strip().lower() != "disabled"):
+                or str(memory.moe_kernel_backend).strip().lower() not in {"auto", "torch"}):
             raise ValueError("MAGI-2 SAGE requires resident dense native expert execution.")
+        if (str(memory.moe_expert_autograd).strip().lower() != "standard"
+                or str(memory.hardware_policy).strip().lower() != "disabled"):
+            raise ValueError("MAGI-2 SAGE requires standard resident expert execution.")
         if (float(params.expert_subset_fraction) != 1.0
                 or str(params.moe_routing_mode).strip().lower() != "token_choice"
                 or str(params.cache_aware_routing_mode).strip().lower() != "off"):
@@ -118,17 +149,32 @@ class Magi2SageRuntime:
                 or getattr(pipeline, "_moe_token_chunk_policy", None) is not None
                 or getattr(pipeline, "_routing_collapse", None) is not None
                 or getattr(pipeline, "_sampler_graph_mode", "off") != "off"
-                or getattr(pipeline, "_expert_stores", None)
                 or getattr(pipeline, "_packed_companion_linears", None)
                 or getattr(pipeline._expert_working_set, "fraction", 1.0) != 1.0):
             raise ValueError("MAGI-2 SAGE does not support parallel, cached, streamed, or mutable execution.")
+        packed = str(self.config.adapter.target_preset).strip().lower() == "attn_router_routed_experts"
+        if (not packed and getattr(pipeline, "_expert_stores", None)) or (
+            packed and (getattr(pipeline, "_packed_norms", None)
+                        or getattr(pipeline, "_router_int8_enabled", False))
+        ):
+            raise ValueError("MAGI-2 SAGE requires its configured native expert layout.")
+        if any(type(layer) is not native.TransformerLayer
+               or type(layer.attention) is not native.Attention
+               or type(layer.mlp) not in (native.MLP, native.MultiHeadMoELayer)
+               for layer in model.block.layers):
+            raise ValueError("MAGI-2 SAGE requires native transformer layer layouts.")
+        layers = tuple((f"block.layers.{index}.mlp", layer.mlp)
+                       for index, layer in enumerate(model.block.layers)
+                       if type(layer.mlp) is native.MultiHeadMoELayer)
+        if not layers:
+            raise ValueError("MAGI-2 SAGE requires at least one native MoE layer.")
+        packed_modules = self._validate_packed_experts(layers, latents.device) if packed else set()
         unsupported = (
             "_mirai_basa_layout_factory", "_mirai_basa_execute", "_mirai_attention_backend",
-            "_mirai_expert_lookahead", "_mirai_moe_kernel_backend", "_mirai_int8_router_executor",
+            "_mirai_expert_lookahead", "_mirai_int8_router_executor",
             "_mirai_inference_router", "_mirai_importance_observer", "_mirai_pruning_observer",
             "_mirai_expert_selection_observer", "_mirai_prototype_callbacks", "_mirai_diet_callbacks",
             "_mirai_router_candidates", "_mirai_expert_aliases", "_mirai_expert_alias_indices",
-            "_mirai_expert_lora",
         )
         global_hooks = nn.modules.module
         if any(getattr(global_hooks, name, None) for name in (
@@ -140,23 +186,106 @@ class Magi2SageRuntime:
             if (module._forward_hooks or module._forward_pre_hooks or module._backward_hooks
                     or getattr(module, "_mirai_experts_pruned", False)
                     or any(getattr(module, name, None) is not None for name in unsupported)
+                    or (module not in packed_modules and (
+                        getattr(module, "_mirai_moe_kernel_backend", None) is not None
+                        or getattr(module, "_mirai_expert_lora", None) is not None))
                     or (isinstance(module, nn.modules.dropout._DropoutNd) and module.training and module.p > 0)):
                 raise ValueError("MAGI-2 SAGE requires unmodified, deterministic native layers.")
-        if any(type(layer) is not native.TransformerLayer
-               or type(layer.attention) is not native.Attention
-               or type(layer.mlp) not in (native.MLP, native.MultiHeadMoELayer)
-               for layer in model.block.layers):
-            raise ValueError("MAGI-2 SAGE requires native transformer layer layouts.")
-        layers = tuple((f"block.layers.{index}.mlp", layer.mlp)
-                       for index, layer in enumerate(model.block.layers)
-                       if type(layer.mlp) is native.MultiHeadMoELayer)
-        if not layers:
-            raise ValueError("MAGI-2 SAGE requires at least one native MoE layer.")
         if latents.is_cuda:
             with torch.cuda.device(latents.device):
                 if torch.cuda.is_current_stream_capturing():
                     raise ValueError("MAGI-2 SAGE does not support CUDA graph capture.")
         return layers
+
+    def _validate_packed_experts(
+        self, layers: tuple[tuple[str, nn.Module], ...], device: torch.device,
+    ) -> set[nn.Module]:
+        from mirai.core.models.magi2_preview.expert_lora import Magi2ExpertLoRA
+        from mirai.core.models.magi2_preview.grouped_moe import (
+            Magi2GroupedMoEPlan, Magi2QuantizedGroupedMoEBackend,
+        )
+        from mirai.core.models.magi2_preview.lora_execution import execute_router_lora
+        from mirai.core.models.magi2_preview.pipeline import LowRankWeight
+        from mirai.core.models.magi2_preview.quantized_experts import (
+            MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore, magi2_expert_store,
+        )
+        from torch.nn.utils import parametrize
+
+        stores = getattr(self.pipeline, "_expert_stores", None)
+        names = {f"{name}.moe_mlp" for name, _ in layers}
+        if type(stores) is not dict or set(stores) != names:
+            raise ValueError("MAGI-2 SAGE requires one resident packed store per native MoE layer.")
+        modules = set()
+        for name, layer in layers:
+            module = layer.moe_mlp
+            if (type(module).__bases__ != (native.CoreMultiHeadMoE,)
+                    or not parametrize.is_parametrized(module, "gate")
+                    or set(module.parametrizations) != {"gate"}
+                    or len(module.parametrizations.gate) != 1
+                    or type(module.parametrizations.gate[0]) is not LowRankWeight
+                    or module.parametrizations.gate.original.requires_grad
+                    or module._mirai_router_lora_executor is not execute_router_lora):
+                raise ValueError("MAGI-2 SAGE requires native packed MoE layers.")
+            router_adapter = module.parametrizations.gate[0]
+            if (not math.isfinite(router_adapter.scale) or router_adapter.runtime_scale != 1.0):
+                raise ValueError("MAGI-2 SAGE requires a stable native router LoRA scale.")
+            store = magi2_expert_store(module)
+            expected_shapes = {
+                "W_gate": (module.local_flatten_num_experts, module.d_head, module.d_expert),
+                "W_up": (module.local_flatten_num_experts, module.d_head, module.d_expert),
+                "W_down": (module.local_flatten_num_experts, module.d_expert, module.d_head),
+            }
+            if (type(store) is not Magi2PackedExpertStore or stores[f"{name}.moe_mlp"] is not store
+                    or store.quant_format != "fp8" or not store.is_fully_loaded()
+                    or getattr(store, "_packed_range_reader", None) is not None
+                    or store.expert_weight_access != "full_dequant" or store.expert_dequant_chunk_size != 0
+                    or store.num_groups != module.local_flatten_num_experts
+                    or store._shapes != expected_shapes
+                    or set(store._buffers) != store.expected_buffers()
+                    or any(value is None or value.device != device or value.requires_grad or not value.is_contiguous()
+                           for value in store._buffers.values())
+                    or any(True for _ in store.parameters())):
+                raise ValueError("MAGI-2 SAGE requires complete, frozen, device-resident FP8 expert stores.")
+            backend = getattr(module, "_mirai_moe_kernel_backend", None)
+            if (type(backend) is not Magi2QuantizedGroupedMoEBackend
+                    or type(backend.plan) is not Magi2GroupedMoEPlan
+                    or backend.plan != Magi2GroupedMoEPlan("bmm", "bmm", "disabled")
+                    or backend.token_chunk_size != 0 or backend.expert_autograd != "standard"
+                    or backend.activation_backend != "torch" or backend.cpu_expert_max_tokens
+                    or backend.cpu_roofline_profile is not None or backend.cpu_fp8 is not None
+                    or backend.int8_expert_checkpoint or backend.int8_expert_checkpoint_offload
+                    or backend.int8_expert_checkpoint_lz4 or backend.int8_expert_checkpoint_bitpack
+                    or backend.fused_formats or backend._packed_graph_cache is not None
+                    or backend._paged_graph_provider is not None
+                    or any(value != ("bmm", "bmm") for value in backend._resolved.values())):
+                raise ValueError("MAGI-2 SAGE requires the resident packed BMM autograd backend.")
+            adapters = getattr(module, "_mirai_expert_lora", None)
+            if type(adapters) is not nn.ModuleDict or set(adapters) != set(MAGI2_ROUTED_EXPERT_TENSOR_NAMES):
+                raise ValueError("MAGI-2 SAGE requires all three packed expert LoRA projections.")
+            for key, adapter in adapters.items():
+                groups, inputs, outputs = store.expert_weight_shape(key)
+                if (type(adapter) is not Magi2ExpertLoRA or not adapter.training or adapter.rank < 1
+                        or tuple(adapter.lora_a.shape) != (groups, adapter.rank, inputs)
+                        or tuple(adapter.lora_b.shape) != (groups, outputs, adapter.rank)
+                        or not adapter.lora_a.requires_grad or not adapter.lora_b.requires_grad
+                        or adapter.lora_a._backward_hooks or adapter.lora_b._backward_hooks
+                        or getattr(adapter.lora_a, "_post_accumulate_grad_hooks", None)
+                        or getattr(adapter.lora_b, "_post_accumulate_grad_hooks", None)
+                        or adapter.compact_expert_ids() is not None or adapter._expert_selection_active
+                        or tuple(adapter.active_expert_mask.shape) != (groups,) or adapter.lora_alpha.numel() != 1
+                        or not bool(torch.all(adapter.active_expert_mask == 1))
+                        or adapter._rank_dropout != 0 or adapter._lora_parameter_dropout != 0
+                        or adapter._lora_scale != 1 or adapter._rank_schedule_scale != 1
+                        or adapter._lora_fa_enabled or adapter.has_condenser()
+                        or adapter._timestep_mask_per_sample is not None or adapter._timestep_mask_uniform is not None
+                        or adapter._tc_gate_hypernet is not None or adapter._tc_gate_sigma is not None
+                        or adapter._activation_calibration_observer is not None):
+                    raise ValueError("MAGI-2 SAGE requires unmodified, fully trainable expert LoRA factors.")
+                alpha = float(adapter.lora_alpha.detach().float().item())
+                if not math.isfinite(alpha) or (adapter._alpha_value is not None and adapter._alpha_value != alpha):
+                    raise ValueError("MAGI-2 SAGE requires a stable expert LoRA scale.")
+            modules.add(module)
+        return modules
 
     @contextmanager
     def _capture(self, layers: tuple[tuple[str, nn.Module], ...], batch_size: int):

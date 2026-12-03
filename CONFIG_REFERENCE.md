@@ -3507,10 +3507,20 @@ matching, no compilation or activation checkpointing, resident weights,
 microbatch routing balance, zero router bias update rate, backward compaction
 off, no token chunking, routing-health monitor, dataset routing or custom policy,
 and no LoRA activation, rank or parameter dropout. MAGI-2 additionally requires
-resident dense native experts, attention-only or attention/router LoRA, complete
-media patches, nonempty conditional text, and ordinary activation and backward
-execution. Packed routed-expert LoRA, caches, stochastic routing and time-token
-layouts are unsupported. It does not run during inference or validation.
+complete media patches, nonempty conditional text, and ordinary activation and
+backward execution. Attention-only and attention/router LoRA use resident dense
+native experts. Routed-expert LoRA uses `adapter.target_preset="attn_router_routed_experts"`,
+resident FP8 expert stores (`memory.frozen_weight_quantization="fp8"`),
+loaded before adapters via `memory.quantize_experts_on_load=true` or a resident
+`memory.frozen_weight_packed_state_path`,
+`memory.moe_kernel_backend="auto"` or `"grouped"`, and BMM for both forward and
+input gradients (for example `memory.moe_gemm_backend="bmm"`). Expert access must
+be `"auto"` or `"full_dequant"` with zero dequantization chunk size. All expert
+LoRA factors must remain trainable, without expert selection, compact factors,
+condenser, LoRA-FA, timestep masks, or rank scheduling. The runtime validates
+the actual backend and store attached to every native MoE layer. Runtime expert
+streaming, caches, packed companion weights, stochastic or changing routing,
+and time-token layouts are unsupported. It does not run during inference or validation.
 Compare adapter baseline and candidate on held-out prompts, guidance scales,
 training cost, and peak device/host memory before adopting it.
 

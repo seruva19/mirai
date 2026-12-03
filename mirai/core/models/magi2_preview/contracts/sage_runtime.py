@@ -97,11 +97,185 @@ def test_runtime_checkpoint_preserves_audio_and_projection_generators():
         second.load_state_dict({})
 
 
-def test_routed_expert_lora_requires_unavailable_packed_execution():
+def test_routed_expert_lora_rejects_dense_execution():
     config = _config()
     config.adapter.target_preset = "attn_router_routed_experts"
-    with pytest.raises(ValueError, match="packed expert stores"):
+    with pytest.raises(ValueError, match="resident FP8"):
         Magi2SageRuntime(object(), config=config, split_factor=64, epsilon=1e-12)
+
+
+def _packed_fixture(device="cpu"):
+    from mirai.core.models.magi2_preview.grouped_moe import (
+        Magi2GroupedMoEPlan, Magi2QuantizedGroupedMoEBackend, attach_grouped_moe_backend,
+    )
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+    from mirai.core.models.magi2_preview.quantized_experts import quantize_magi2_experts_in_place
+    from mirai.vendors.magi2_preview.common.magi2_config import DataProxyConfig, MHCConfig, ModelConfig, MoEConfig
+    from mirai.vendors.magi2_preview.model import magi2_preview as native
+    from mirai.vendors.magi2_preview.pipeline.preview_data_proxy import Magi2DataProxy
+
+    architecture = ModelConfig(
+        num_layers=2, hidden_size=64, head_dim=16, num_heads_q=4, num_heads_kv=1,
+        num_query_groups=1, video_in_channels=48, audio_in_channels=64, text_in_channels=5120,
+        mm_layers=[0, 1], mhc_config=MHCConfig(num_stream=2),
+        moe_config=MoEConfig(
+            moe_layers=[1], num_heads=2, num_experts=3, top_k=2,
+            expert_intermediate_size=64, shared_expert_intermediate_size=64,
+            modality_specific_expert_intermediate_size=64,
+        ),
+    )
+    model = native.Transformer(architecture)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.normal_(std=.03)
+            parameter.requires_grad_(False)
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = model
+    pipeline.data_proxy = Magi2DataProxy(DataProxyConfig(time_channel_dim=0))
+    pipeline.options = SimpleNamespace(audio_tokens=3)
+    pipeline._expert_stores = quantize_magi2_experts_in_place(model, quant_format="fp8")
+    pipeline._packed_companion_linears = ()
+    pipeline._expert_working_set = SimpleNamespace(fraction=1.0)
+    pipeline._audio_noise_generator = torch.Generator().manual_seed(153)
+    pipeline._lora_scale = 1.0
+    pipeline._last_audio_prediction = None
+    pipeline._last_diagnostics = {}
+    pipeline._routing_collapse = None
+    config = _config()
+    config.adapter.target_preset = "attn_router_routed_experts"
+    config.adapter.rank = 2
+    config.adapter.alpha = 2.0
+    config.memory.frozen_weight_quantization = "fp8"
+    config.memory.quantize_experts_on_load = True
+    config.memory.moe_gemm_backend = "bmm"
+    pipeline.set_adapter_config(config.adapter)
+    backend = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan("bmm", "bmm"))
+    attach_grouped_moe_backend(model, backend)
+    model.to(device).train()
+    latent = torch.randn(1, 48, 1, 2, 2, device=device)
+    inputs = TrainingInputs(latent, torch.full((1,), .5, device=device), latent, latent,
+                            {"t5": torch.randn(1, 3, 5120, device=device)})
+    runtime = Magi2SageRuntime(pipeline, config=config, split_factor=64, epsilon=1e-12)
+    return pipeline, runtime, inputs, backend
+
+
+@pytest.mark.parametrize("field,value", [
+    ("moe_gemm_backend", "auto"), ("moe_kernel_backend", "torch"),
+    ("moe_routed_gemm", "auto"), ("expert_weight_access", "chunked_dequant"),
+    ("microbatch_weight_cache", True), ("packed_bitplane_streaming", True),
+    ("router_quantization", "int8_per_channel"), ("quantize_experts_on_load", False),
+])
+def test_packed_config_rejects_unsupported_execution(field, value):
+    config = _config()
+    config.adapter.target_preset = "attn_router_routed_experts"
+    config.memory.frozen_weight_quantization = "fp8"
+    config.memory.quantize_experts_on_load = True
+    config.memory.moe_gemm_backend = "bmm"
+    setattr(config.memory, field, value)
+    with pytest.raises(ValueError, match="resident FP8"):
+        Magi2SageRuntime(object(), config=config, split_factor=64, epsilon=1e-12)
+
+
+def test_packed_config_rejects_disk_streamed_artifact():
+    config = _config()
+    config.adapter.target_preset = "attn_router_routed_experts"
+    config.memory.frozen_weight_quantization = "fp8"
+    config.memory.frozen_weight_packed_state_path = "packed"
+    config.memory.packed_state_preload = "off"
+    config.memory.moe_gemm_backend = "bmm"
+    with pytest.raises(ValueError, match="resident FP8"):
+        Magi2SageRuntime(object(), config=config, split_factor=64, epsilon=1e-12)
+
+
+@pytest.mark.parametrize("owner,field,value", [
+    ("adapter", "expert_selection", "routing_topk"),
+    ("adapter", "rank_schedule_end", 10),
+    ("adapter", "timestep_rank_schedule", "tlora"),
+    ("adapter", "use_lora_fa", True),
+    ("adapter", "condenser_rank", 2),
+    ("params", "moe_dynamic_topk_min", 1),
+    ("params", "moe_progressive_sparsification_transition_step", 1),
+])
+def test_packed_config_rejects_changing_adapter_and_routing_policies(owner, field, value):
+    config = _config()
+    config.adapter.target_preset = "attn_router_routed_experts"
+    config.memory.frozen_weight_quantization = "fp8"
+    config.memory.quantize_experts_on_load = True
+    config.memory.moe_gemm_backend = "bmm"
+    target = config.adapter if owner == "adapter" else config.model.params
+    setattr(target, field, value)
+    with pytest.raises(ValueError, match="fixed routing"):
+        Magi2SageRuntime(object(), config=config, split_factor=64, epsilon=1e-12)
+
+
+def test_disabled_sage_does_not_enter_packed_runtime():
+    from mirai.core.training.policies.sage_cfg_alignment import build_sage_cfg_alignment_policy
+    from mirai.core.training.training_policy import TrainingPolicySet
+
+    pipeline, runtime, inputs, backend = _packed_fixture()
+    runtime.config.training.policy_options = {}
+    before = {(name, key): value.clone() for name, store in pipeline._expert_stores.items()
+              for key, value in store.named_buffers()}
+    rng = torch.get_rng_state()
+    audio = pipeline._audio_noise_generator.get_state()
+    projection = runtime._projection_generator.get_state()
+    calls = []
+    result = object()
+    assert build_sage_cfg_alignment_policy(runtime.config) is None
+    assert TrainingPolicySet().predict(pipeline=pipeline, inputs=inputs, training=True,
+                                       predict=lambda value: calls.append(value) or result) is result
+    assert calls == [inputs] and not backend._resolved
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert torch.equal(pipeline._audio_noise_generator.get_state(), audio)
+    assert torch.equal(runtime._projection_generator.get_state(), projection)
+    for name, store in pipeline._expert_stores.items():
+        for key, value in store.named_buffers():
+            assert torch.equal(value, before[name, key])
+
+
+@pytest.mark.parametrize("unsafe", [
+    "missing_store", "stream", "format", "access", "graph_cache", "backend", "autograd",
+    "selection", "mask", "compact", "frozen_factor", "rank_scale", "observer", "route", "stale_alpha",
+])
+def test_packed_runtime_allows_only_static_resident_expert_lora(unsafe):
+    pipeline, runtime, inputs, backend = _packed_fixture()
+    layers = runtime._validate_runtime(inputs)
+    module = layers[0][1].moe_mlp
+    store = next(iter(pipeline._expert_stores.values()))
+    adapter = module._mirai_expert_lora["W_gate"]
+    if unsafe == "missing_store":
+        pipeline._expert_stores.clear()
+    elif unsafe == "stream":
+        store._packed_range_reader = object()
+    elif unsafe == "format":
+        store.quant_format = "int4"
+    elif unsafe == "access":
+        store.expert_weight_access = "active_group_dequant"
+    elif unsafe == "graph_cache":
+        backend._packed_graph_cache = object()
+    elif unsafe == "backend":
+        module._mirai_moe_kernel_backend = object()
+    elif unsafe == "autograd":
+        backend.expert_autograd = "segmented_recompute"
+    elif unsafe == "selection":
+        adapter._expert_selection_active = True
+    elif unsafe == "mask":
+        adapter.active_expert_mask[0] = 0
+    elif unsafe == "compact":
+        adapter._expert_rows = {0: 0}
+    elif unsafe == "frozen_factor":
+        adapter.lora_a.requires_grad_(False)
+    elif unsafe == "rank_scale":
+        adapter._rank_schedule_scale = .5
+    elif unsafe == "observer":
+        adapter._activation_calibration_observer = (object(),)
+    elif unsafe == "route":
+        module._mirai_router_candidates = torch.zeros(2, 1, dtype=torch.long)
+    else:
+        adapter._alpha_value = -1.
+    with pytest.raises(ValueError):
+        runtime._validate_runtime(inputs)
 
 
 @pytest.mark.parametrize("unsupported", ["checkpoint", "route", "cache", "dropout", "mask", "time_token", "extra"])
