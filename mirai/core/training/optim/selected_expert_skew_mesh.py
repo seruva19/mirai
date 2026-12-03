@@ -59,31 +59,38 @@ def _skew_direction(gradient, state, *, role, betas, eps):
     factored = gradient.ndim >= 2 and role != OptimizerParameterRole.ROUTER
     if factored:
         if "v_row" not in state:
-            state["v_row"] = torch.zeros_like(gradient.mean(dim=-1, keepdim=True))
-            state["v_col"] = torch.zeros_like(gradient.mean(dim=-2, keepdim=True))
+            state["v_row"] = gradient.new_zeros((*gradient.shape[:-1], 1))
+            state["v_col"] = gradient.new_zeros((*gradient.shape[:-2], 1, gradient.shape[-1]))
         row, col = state["v_row"], state["v_col"]
         squared = gradient.square()
         row.mul_(beta2).add_(squared.mean(dim=-1, keepdim=True), alpha=1 - beta2)
         col.mul_(beta2).add_(squared.mean(dim=-2, keepdim=True), alpha=1 - beta2)
-        row_mean = row.mean(dim=-2, keepdim=True).clamp_min(1e-15)
-        denominator = (row / row_mean).clamp_min(eps).sqrt() * col.clamp_min(eps).sqrt()
+        row_mean = row.mean(dim=-2, keepdim=True).clamp_min_(1e-15)
+        # Both reductions have consumed the square, which owns its storage even
+        # when the source gradient is a noncontiguous or expanded view.
+        denominator = torch.mul(
+            (row / row_mean).clamp_min_(eps).sqrt_(),
+            col.clamp_min(eps).sqrt_(),
+            out=squared,
+        )
     else:
         if "v" not in state:
             state["v"] = torch.zeros_like(gradient)
         second = state["v"]
         second.mul_(beta2).addcmul_(gradient, gradient, value=1 - beta2)
-        denominator = second.clamp_min(eps).sqrt()
+        denominator = second.clamp_min(eps).sqrt_()
     if role == OptimizerParameterRole.BACKBONE:
         if "m" not in state:
             state["m"] = torch.zeros_like(gradient)
         momentum = state["m"]
         momentum.mul_(beta1).add_(gradient, alpha=1 - beta1)
-        numerator = momentum / (1 - beta1 ** step)
+        direction = momentum / (1 - beta1 ** step)
+        direction.mul_(math.sqrt(1 - beta2 ** step))
     else:
-        numerator = gradient
-    direction = numerator * math.sqrt(1 - beta2 ** step) / denominator
+        direction = gradient * math.sqrt(1 - beta2 ** step)
+    direction.div_(denominator)
     rms = torch.linalg.vector_norm(direction) / math.sqrt(direction.numel())
-    return direction / rms.clamp_min(1.0)
+    return direction.div_(rms.clamp_min_(1.0))
 
 
 def _clone_state(value, device):

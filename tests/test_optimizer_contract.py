@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -54,8 +55,10 @@ from mirai.core.training.optim.low_bit_state import (
 )
 from mirai.core.training.optim.selected_expert_adamw import SelectedExpertAdamW
 from mirai.core.training.optim.selected_expert_skew_mesh import (
+    OptimizerParameterRole,
     SelectedExpertMESHFull,
     SelectedExpertSkewAdam,
+    _skew_direction,
     optimizer_owned_tensor_bytes,
 )
 from mirai.core.training.optim.selected_expert_adam_mini import (
@@ -1539,6 +1542,40 @@ class SkewMeshContractTests(unittest.TestCase):
         return direction / direction.square().mean().sqrt().clamp_min(1.0)
 
     @staticmethod
+    def _previous_skew_direction(gradient, state, role, betas, eps):
+        # Checkpoint continuation depends on this operation and rounding order.
+        beta1, beta2 = betas
+        state["step"] = int(state.get("step", 0)) + 1
+        step = state["step"]
+        if gradient.ndim >= 2 and role != OptimizerParameterRole.ROUTER:
+            if "v_row" not in state:
+                state["v_row"] = torch.zeros_like(gradient.mean(dim=-1, keepdim=True))
+                state["v_col"] = torch.zeros_like(gradient.mean(dim=-2, keepdim=True))
+            row, col = state["v_row"], state["v_col"]
+            squared = gradient.square()
+            row.mul_(beta2).add_(squared.mean(dim=-1, keepdim=True), alpha=1 - beta2)
+            col.mul_(beta2).add_(squared.mean(dim=-2, keepdim=True), alpha=1 - beta2)
+            row_mean = row.mean(dim=-2, keepdim=True).clamp_min(1e-15)
+            denominator = (row / row_mean).clamp_min(eps).sqrt() * col.clamp_min(eps).sqrt()
+        else:
+            if "v" not in state:
+                state["v"] = torch.zeros_like(gradient)
+            second = state["v"]
+            second.mul_(beta2).addcmul_(gradient, gradient, value=1 - beta2)
+            denominator = second.clamp_min(eps).sqrt()
+        if role == OptimizerParameterRole.BACKBONE:
+            if "m" not in state:
+                state["m"] = torch.zeros_like(gradient)
+            momentum = state["m"]
+            momentum.mul_(beta1).add_(gradient, alpha=1 - beta1)
+            numerator = momentum / (1 - beta1 ** step)
+        else:
+            numerator = gradient
+        direction = numerator * math.sqrt(1 - beta2 ** step) / denominator
+        rms = torch.linalg.vector_norm(direction) / math.sqrt(direction.numel())
+        return direction / rms.clamp_min(1.0)
+
+    @staticmethod
     def _sinkhorn_reference(value, rounds, eps):
         result = value.float().clone()
         if result.ndim < 2:
@@ -1547,6 +1584,106 @@ class SkewMeshContractTests(unittest.TestCase):
             result = result / (result.square().sum(-1, keepdim=True).sqrt() + eps)
             result = result / (result.square().sum(-2, keepdim=True).sqrt() + eps)
         return result.reshape(value.shape)
+
+    def test_skew_previous_formula_and_gradient_views_are_exact(self):
+        layouts = (
+            ("matrix", lambda value: value.reshape(10, 12)),
+            ("transpose", lambda value: value.reshape(10, 12).t()),
+            ("permuted", lambda value: value.reshape(4, 5, 6).permute(2, 0, 1)),
+            ("slice", lambda value: value.reshape(10, 12)[1::2, ::2]),
+            ("expanded", lambda value: value[:12].reshape(1, 12).expand(4, 12)),
+            (
+                "channels_last",
+                lambda value: value.reshape(2, 3, 4, 5).contiguous(memory_format=torch.channels_last),
+            ),
+            ("one_row", lambda value: value[:12].reshape(1, 12)),
+            ("one_column", lambda value: value[:12].reshape(12, 1)),
+            ("zero", lambda value: value[:20].reshape(4, 5) * 0),
+            ("tiny", lambda value: value[:20].reshape(4, 5) * 1e-11),
+            ("strided_vector", lambda value: value[1::5]),
+            ("scalar", lambda value: value[1]),
+        )
+        noncontiguous = {"transpose", "permuted", "slice", "expanded", "channels_last", "strided_vector"}
+        betas, eps = (0.61, 0.83), 1e-7
+        for layout, view in layouts:
+            for dtype in (torch.float32, torch.bfloat16, torch.float16, torch.float64):
+                for role in OptimizerParameterRole:
+                    with self.subTest(layout=layout, dtype=dtype, role=role):
+                        reference_state, actual_state = {}, {}
+                        for step in range(3):
+                            values = torch.linspace(-2.5, 3.0, 120).roll(17 * step) * (step + 1)
+                            values[::13] = 0
+                            values[::11] = 1e-11
+                            storage = values.to(dtype=dtype)
+                            storage_before = storage.clone()
+                            source = view(storage)
+                            if layout in noncontiguous:
+                                self.assertFalse(source.is_contiguous())
+                            source_before = source.clone()
+                            gradient = source.float()
+                            gradient_before = gradient.clone()
+                            expected = self._previous_skew_direction(
+                                gradient, reference_state, role, betas, eps
+                            )
+                            actual = _skew_direction(
+                                gradient, actual_state, role=role, betas=betas, eps=eps
+                            )
+                            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                            torch.testing.assert_close(gradient, gradient_before, rtol=0, atol=0)
+                            torch.testing.assert_close(source, source_before, rtol=0, atol=0)
+                            torch.testing.assert_close(storage, storage_before, rtol=0, atol=0)
+                            self.assertEqual(actual_state.keys(), reference_state.keys())
+                            for key, expected_value in reference_state.items():
+                                if torch.is_tensor(expected_value):
+                                    torch.testing.assert_close(
+                                        actual_state[key], expected_value, rtol=0, atol=0
+                                    )
+                                else:
+                                    self.assertEqual(actual_state[key], expected_value)
+
+    def test_skew_legacy_checkpoint_resume_preserves_gradient_view(self):
+        betas, eps, lr, weight_decay = (0.61, 0.83), 1e-7, 0.03, 0.2
+        parameter = torch.nn.Parameter(
+            torch.linspace(0.2, 1.4, 60).reshape(3, 4, 5).transpose(-2, -1)
+        )
+        optimizer = SelectedExpertSkewAdam(
+            [parameter], expert_ids=(1,), lr=lr, weight_decay=weight_decay,
+            betas=betas, eps=eps,
+        )
+        legacy_state = {}
+        legacy_gradient = torch.linspace(-1.25, 0.9, 20).reshape(4, 5).t()
+        self._previous_skew_direction(
+            legacy_gradient, legacy_state, OptimizerParameterRole.EXPERT, betas, eps
+        )
+        checkpoint = optimizer.state_dict()
+        parameter_id = checkpoint["param_groups"][0]["params"][0]
+        checkpoint["state"][parameter_id] = {"expert_rows": {1: legacy_state}}
+        optimizer.load_state_dict(checkpoint)
+
+        storage = torch.linspace(-2, 3, 60).reshape(3, 4, 5)
+        parameter.grad = storage.transpose(-2, -1)
+        self.assertFalse(parameter.is_contiguous())
+        self.assertFalse(parameter.grad.is_contiguous())
+        storage_before = storage.clone()
+        gradient_before = parameter.grad.clone()
+        before = parameter.detach().clone()
+        direction = self._previous_skew_direction(
+            parameter.grad[1], legacy_state, OptimizerParameterRole.EXPERT, betas, eps
+        )
+        expected = before.clone()
+        expected[1] = before[1].float().mul(1 - lr * weight_decay).add_(direction, alpha=-lr)
+        optimizer.step()
+
+        torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
+        torch.testing.assert_close(parameter.grad, gradient_before, rtol=0, atol=0)
+        torch.testing.assert_close(storage, storage_before, rtol=0, atol=0)
+        restored_state = optimizer.state[parameter]["expert_rows"][1]
+        self.assertEqual(restored_state.keys(), legacy_state.keys())
+        for key, expected_value in legacy_state.items():
+            if torch.is_tensor(expected_value):
+                torch.testing.assert_close(restored_state[key], expected_value, rtol=0, atol=0)
+            else:
+                self.assertEqual(restored_state[key], expected_value)
 
     def test_skew_roles_axes_and_bias_correction(self):
         expert = torch.nn.Parameter(torch.ones(3, 2, 3, 4))
