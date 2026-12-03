@@ -213,6 +213,129 @@ def vsqa_mask_and_coarse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return mask, coarse * request.gate.float().transpose(1, 2)
 
 
+def _vsqa_chunk_size(batch: int, heads: int, tokens: int, dim: int, value_dim: int,
+                     cubes: int, tile: int, budget: int) -> int:
+    """Bound score-dependent workspace in FP32-element equivalents."""
+    cube_pairs = batch * heads * cubes * cubes
+    # Include sorting indices, softmax, masks, and pooled/coarse feature tensors.
+    coarse_peak = 8 * cube_pairs + 6 * batch * heads * cubes * (dim + value_dim + 1)
+    resident = cube_pairs + batch * heads * cubes * value_dim
+    tile = min(tile, tokens)
+    padded_tile = ((tile + DEFAULT_EFQ_PARAMETERS.microscale - 1)
+                   // DEFAULT_EFQ_PARAMETERS.microscale * DEFAULT_EFQ_PARAMETERS.microscale)
+    # Selected K/V and indices, plus score, correction, EFQ and row-state temporaries.
+    fixed = 2 * tokens + 2 * tile * (dim + value_dim + 8)
+    per_row = 32 * padded_tile + 8 * (dim + value_dim + 1)
+    available = budget - resident - fixed
+    if coarse_peak > budget or available < per_row:
+        raise ValueError("low-bit attention reference score budget exceeded")
+    return min(128, available // per_row)
+
+
+def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+                           policy: LowBitAttentionPolicy, quantized: bool) -> torch.Tensor:
+    """Evaluate selected keys in their original online-attention tiles."""
+    request = policy.vsqa
+    batch, tokens, heads, dim = query.shape
+    value_dim = value.shape[-1]
+    chunk_size = _vsqa_chunk_size(batch, heads, tokens, dim, value_dim,
+                                  request.layout.cube_count, policy.value_block_size,
+                                  policy.max_score_elements)
+    q = query.float().transpose(1, 2)
+    repeats = heads // key.shape[2]
+    k = key.float().transpose(1, 2).repeat_interleave(repeats, 1)
+    v = value.float().transpose(1, 2).repeat_interleave(repeats, 1)
+    ids, count = _cube_ids(request.layout, query.device)
+
+    def pool(x: torch.Tensor) -> torch.Tensor:
+        return torch.stack([x[..., ids == i, :].mean(dim=-2) for i in range(count)], dim=-2)
+
+    qp, kp, vp = pool(q), pool(k), pool(v)
+    cube_scores = qp @ kp.transpose(-1, -2) / math.sqrt(dim)
+    count_keep = max(1, math.ceil((1 - request.sparsity) * count))
+    selected = torch.argsort(cube_scores, dim=-1, descending=True, stable=True)[..., :count_keep]
+    cube_mask = torch.zeros_like(cube_scores, dtype=torch.bool).scatter(-1, selected, True)
+    coarse = torch.softmax(cube_scores, dim=-1) @ vp
+    del qp, kp, vp, cube_scores, selected
+
+    if quantized:
+        kmean = k.mean(dim=-2, keepdim=True)
+        kres = k - kmean
+        khat = _nvfp4(kres)
+        kdot = (khat * kres).sum(-1, keepdim=True)
+        knorm = kres.square().sum(-1, keepdim=True)
+        if bool(((knorm > 0) & (kdot <= 0)).any()):
+            raise ValueError("Zen key shrinkage correction is undefined")
+        beta = torch.where(knorm > 0, knorm / kdot.clamp_min(1e-30), torch.ones_like(knorm))
+        kscore = beta * khat
+        khat_norm = khat.square().sum(-1)
+        kerror = (khat - kres).square().sum(-1)
+        v = _nvfp4(v)
+    else:
+        kscore = k
+
+    output = q.new_empty((batch, heads, tokens, value_dim))
+    probability = "efq" if quantized else "exact"
+    gate = request.gate.float().transpose(1, 2)
+    for qstart in range(0, tokens, 128):
+        block = q[..., qstart:qstart + 128, :]
+        block_ids = ids[qstart:qstart + block.shape[-2]]
+        if quantized:
+            qmean = block.mean(dim=-2, keepdim=True)
+            qres = block - qmean
+            qhat = _nvfp4(qres)
+            qnorm = qres.square().sum(-1, keepdim=True)
+            qdot = (qhat * qres).sum(-1, keepdim=True)
+            if bool(((qnorm > 0) & (qdot <= 0)).any()):
+                raise ValueError("Zen query shrinkage correction is undefined")
+            alpha = torch.where(qnorm > 0, qdot / qnorm.clamp_min(1e-30), torch.ones_like(qnorm))
+            qscore = qhat / alpha
+            qerror = (qhat - qres).square().sum(-1, keepdim=True)
+            block_norm = block.square().sum(-1, keepdim=True)
+        else:
+            qscore = block
+        for b in range(batch):
+            for h in range(heads):
+                for cube in block_ids.unique(sorted=True).tolist():
+                    rows = torch.nonzero(block_ids == cube, as_tuple=False).flatten()
+                    for offset in range(0, rows.numel(), chunk_size):
+                        local = rows[offset:offset + chunk_size]
+                        logical = local + qstart
+                        qs = qscore[b:b + 1, h:h + 1].index_select(-2, local)
+                        shape = (1, 1, local.numel(), 1)
+                        state = OnlineAttentionState(q.new_full(shape, -torch.inf), q.new_zeros(shape),
+                                                     q.new_zeros((*shape[:-1], value_dim)))
+                        for kstart in range(0, tokens, policy.value_block_size):
+                            stop = min(kstart + policy.value_block_size, tokens)
+                            keep = cube_mask[b, h, cube].index_select(0, ids[kstart:stop])
+                            positions = torch.nonzero(keep, as_tuple=False).flatten()
+                            if positions.numel() == 0:
+                                continue
+                            ks = kscore[b:b + 1, h:h + 1, kstart:stop].index_select(-2, positions)
+                            fine = qs @ ks.transpose(-1, -2) / math.sqrt(dim)
+                            if quantized:
+                                qb = block[b:b + 1, h:h + 1].index_select(-2, local)
+                                qe = qerror[b:b + 1, h:h + 1].index_select(-2, local)
+                                qn = block_norm[b:b + 1, h:h + 1].index_select(-2, local)
+                                kn = khat_norm[b:b + 1, h:h + 1, kstart:stop].index_select(-1, positions)
+                                ke = kerror[b:b + 1, h:h + 1, kstart:stop].index_select(-1, positions)
+                                variance = (qe @ kn.unsqueeze(-2) + qn @ ke.unsqueeze(-2)) / dim**2
+                                compensation = (qmean[b:b + 1, h:h + 1] @ ks.transpose(-1, -2)
+                                                + qb @ kmean[b:b + 1, h:h + 1].transpose(-1, -2)) / math.sqrt(dim)
+                                fine = fine + (compensation - .5 * variance)
+                            scores = q.new_full((1, 1, local.numel(), stop - kstart), -torch.inf)
+                            scores.index_copy_(-1, positions, fine)
+                            state = online_attention_update(
+                                state, scores, v[b:b + 1, h:h + 1, kstart:stop], probability=probability,
+                            )
+                        denominator = torch.where(state.denominator > 0, state.denominator,
+                                                  torch.ones_like(state.denominator))
+                        gated_coarse = (coarse[b, h, cube] * gate[b, h].index_select(0, logical))
+                        result = state.numerator / denominator + gated_coarse
+                        output[b, h].index_copy_(0, logical, result[0, 0])
+    return output.transpose(1, 2).to(query.dtype)
+
+
 def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
                               policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
                               sink: torch.Tensor | None = None, softcap: float = 0.0,
@@ -235,17 +358,16 @@ def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, valu
                              or bool((torch.isnan(sink) | torch.isposinf(sink)).any())):
         raise ValueError("sink must be [sink_tokens, query_heads] with finite or -inf logits")
     sink_count = 0 if sink is None else sink.shape[0]
+    if policy.mode == LowBitMode.NVFP4_VSQA:
+        validate_vsqa_request(query, key, value, policy.vsqa, attn_mask=attn_mask, sink=sink,
+                              softcap=softcap, causal=causal, window=window)
+        if policy.vsqa.sparsity > 0:
+            return _sparse_vsqa_reference(query, key, value, policy=policy, quantized=quantized)
     if batch * heads * nq * (nk + sink_count) > policy.max_score_elements:
         raise ValueError("low-bit attention reference score budget exceeded")
     q = query.float().transpose(1, 2)
     k = key.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
     v = value.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
-    coarse = None
-    if policy.mode == LowBitMode.NVFP4_VSQA:
-        validate_vsqa_request(query, key, value, policy.vsqa, attn_mask=attn_mask, sink=sink,
-                              softcap=softcap, causal=causal, window=window)
-        if policy.vsqa.sparsity > 0:
-            attn_mask, coarse = vsqa_mask_and_coarse(q, k, v, policy.vsqa)
     bias = None
     if quantized and policy.mode == LowBitMode.NVFP4_VSQA:
         qscore, kscore, bias = _zen_inputs(q, k)
@@ -274,8 +396,6 @@ def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, valu
                                         probability=probability)
     output = state.numerator / torch.where(state.denominator > 0, state.denominator,
                                             torch.ones_like(state.denominator))
-    if coarse is not None:
-        output = output + coarse
     return output.transpose(1, 2).to(query.dtype)
 
 

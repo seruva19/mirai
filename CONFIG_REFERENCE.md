@@ -192,6 +192,11 @@ illustrative operating point, not calibration for a Mirai model. The same EFQ
 operand updates both the numerator and denominator; block partition affects
 approximation. A zero-sparsity request omits the coarse branch and provides a
 full-budget limit. With quantization disabled this limit equals dense attention.
+Sparse requests evaluate selected keys in bounded query chunks while retaining
+the original key-tile and EFQ grouping. The policy's `max_score_elements` bounds
+score-dependent workspace, including coarse routing and fine-score temporaries,
+in FP32-element equivalents; input-sized Q/K/V and quantization buffers are
+separate. This eager reference does not imply a native sparse kernel.
 
 VSQA requires an explicit `VSQARequest` at fixed-length dispatch containing a
 row-major video `VSQALayout` with its expected cube count, matching gate lineage,

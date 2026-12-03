@@ -1,6 +1,7 @@
 """Behavioral contracts for bounded NVFP4 video-attention references."""
 
 import math
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +30,46 @@ def _run_blocks(scores, values, chunks, *, probability):
         state = online_attention_update(state, scores[..., start:stop], values[..., start:stop, :],
                                         probability=probability)
     return state
+
+
+def _dense_sparse_vsqa_oracle(query, key, value, request, *, tile, quantized):
+    """The dense token-mask and full-score formulation of sparse VSQA."""
+    q = query.float().transpose(1, 2)
+    repeats = query.shape[2] // key.shape[2]
+    k = key.float().transpose(1, 2).repeat_interleave(repeats, 1)
+    v = value.float().transpose(1, 2).repeat_interleave(repeats, 1)
+    mask, coarse = vsqa_mask_and_coarse(q, k, v, request)
+    if quantized:
+        qscore, kscore, bias = _zen_inputs(q, k)
+        v = _nvfp4(v)
+    else:
+        qscore, kscore, bias = q, k, None
+    scores = qscore @ kscore.transpose(-1, -2) / math.sqrt(query.shape[-1])
+    if bias is not None:
+        scores = scores + bias
+    scores = scores.masked_fill(~mask, -torch.inf)
+    shape = (*scores.shape[:-1], 1)
+    state = OnlineAttentionState(scores.new_full(shape, -torch.inf), scores.new_zeros(shape),
+                                 scores.new_zeros((*shape[:-1], value.shape[-1])))
+    for start in range(0, scores.shape[-1], tile):
+        stop = min(start + tile, scores.shape[-1])
+        state = online_attention_update(state, scores[..., start:stop], v[..., start:stop, :],
+                                        probability="efq" if quantized else "exact")
+    denominator = torch.where(state.denominator > 0, state.denominator,
+                              torch.ones_like(state.denominator))
+    return (state.numerator / denominator + coarse).transpose(1, 2).to(query.dtype)
+
+
+def _sparse_vsqa_inputs(device, grid, cube, *, heads=2, kvheads=1, dtype=torch.float32):
+    torch.manual_seed(121)
+    tokens = math.prod(grid)
+    q = torch.randn(1, tokens, heads, 3, device=device, dtype=dtype)
+    k = torch.randn(1, tokens, kvheads, 3, device=device, dtype=dtype)
+    v = torch.randn(1, tokens, kvheads, 4, device=device, dtype=dtype)
+    gate = torch.randn(1, tokens, heads, 4, device=device, dtype=dtype)
+    count = math.prod((g + c - 1) // c for g, c in zip(grid, cube))
+    request = VSQARequest(VSQALayout(grid, cube, "parity", count), .5, gate, "parity")
+    return q, k, v, request
 
 
 def test_online_exact_partitions_and_empty_masked_blocks():
@@ -177,6 +218,87 @@ def test_vsqa_ties_select_lower_logical_cube():
     request = VSQARequest(layout, .5, torch.zeros(1, 4, 1, 1), "a")
     mask, _ = vsqa_mask_and_coarse(q, q, q, request)
     assert torch.equal(mask[0, 0], torch.tensor([[True, True, False, False]]).expand(4, -1))
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("tile", [7, 33])
+def test_sparse_vsqa_matches_dense_oracle_with_ragged_cubes_and_gqa(quantized, tile):
+    q, k, v, request = _sparse_vsqa_inputs("cpu", (2, 3, 5), (1, 2, 2), dtype=torch.bfloat16)
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, value_block_size=tile, vsqa=request)
+    actual = lowbit_attention_reference(q, k, v, policy=policy, quantized=quantized)
+    expected = _dense_sparse_vsqa_oracle(q, k, v, request, tile=tile, quantized=quantized)
+    assert actual.dtype == q.dtype
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_sparse_vsqa_preserves_zen_query_groups_and_key_tile_boundaries():
+    q, k, v, request = _sparse_vsqa_inputs("cpu", (1, 1, 132), (1, 1, 40), heads=1)
+    tile = 33
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, value_block_size=tile, vsqa=request)
+    actual = lowbit_attention_reference(q, k, v, policy=policy)
+    expected = _dense_sparse_vsqa_oracle(q, k, v, request, tile=tile, quantized=True)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_sparse_vsqa_stable_ties_and_per_token_gates(quantized):
+    q = torch.zeros(1, 6, 1, 1)
+    k = torch.arange(6.).view_as(q)
+    v = torch.arange(6.).view_as(q)
+    gate = torch.tensor([0., .2, -.3, 1., 0., .5]).view_as(q)
+    request = VSQARequest(VSQALayout((1, 1, 6), (1, 1, 2), "ties", 3),
+                          .67, gate, "ties")
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, value_block_size=4, vsqa=request)
+    actual = lowbit_attention_reference(q, k, v, policy=policy, quantized=quantized)
+    expected = _dense_sparse_vsqa_oracle(q, k, v, request, tile=4, quantized=quantized)
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+    if not quantized:
+        torch.testing.assert_close(actual.flatten(), .5 + 2.5 * gate.flatten())
+
+
+def test_sparse_vsqa_budget_bounds_chunks_before_allocating_scores(monkeypatch):
+    from mirai.core.models import nvfp4_sparse_attention as owner
+
+    q, k, v, request = _sparse_vsqa_inputs("cpu", (1, 1, 48), (1, 1, 12), heads=1)
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, value_block_size=8,
+                                   max_score_elements=2000, vsqa=request)
+    assert q.shape[1] ** 2 > policy.max_score_elements
+    expected = _dense_sparse_vsqa_oracle(q, k, v, request, tile=8, quantized=False)
+    real_update = owner.online_attention_update
+    seen = []
+
+    def update(state, scores, values, **kwargs):
+        seen.append(scores.shape[-2:])
+        return real_update(state, scores, values, **kwargs)
+
+    monkeypatch.setattr(owner, "online_attention_update", update)
+    monkeypatch.setattr(owner, "vsqa_mask_and_coarse", lambda *a, **k: pytest.fail("expanded token mask"))
+    monkeypatch.setattr(owner, "_zen_inputs", lambda *a, **k: pytest.fail("expanded Zen scores"))
+    actual = lowbit_attention_reference(q, k, v, policy=policy, quantized=False)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    assert seen and all(rows == 1 and keys == 8 for rows, keys in seen)
+
+    monkeypatch.setattr(owner, "_cube_ids", lambda *a, **k: pytest.fail("allocated before budget check"))
+    with pytest.raises(ValueError, match="score budget"):
+        lowbit_attention_reference(q, k, v, policy=LowBitAttentionPolicy(
+            LowBitMode.NVFP4_VSQA, value_block_size=8, max_score_elements=500, vsqa=request))
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_VSQA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an explicitly leased CUDA device")
+@pytest.mark.parametrize("quantized", [False, True])
+def test_sparse_vsqa_cuda_matches_dense_reference(quantized):
+    q, k, v, request = _sparse_vsqa_inputs("cuda", (2, 3, 5), (1, 2, 2))
+    tile = 33
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, value_block_size=tile, vsqa=request)
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        actual = lowbit_attention_reference(q, k, v, policy=policy, quantized=quantized)
+        expected = _dense_sparse_vsqa_oracle(q, k, v, request, tile=tile, quantized=quantized)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
 
 
 def test_vsqa_requires_model_layout_gate_lineage_and_compatible_semantics():

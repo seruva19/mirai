@@ -34,6 +34,12 @@ class VSQAKernelNumerics(str, Enum):
 
 @dataclass(frozen=True)
 class LowBitAttentionPolicy:
+    """Numerical policy and reference workspace limits.
+
+    For sparse VSQA, ``max_score_elements`` bounds score-dependent workspace in
+    FP32-element equivalents; linear Q/K/V and quantization buffers are separate.
+    """
+
     mode: LowBitMode
     value_block_size: int = 128
     cluster_iterations: int = 3
