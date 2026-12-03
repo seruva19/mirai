@@ -355,6 +355,19 @@ the graph owner and paged arena are released before the separate refiner
 checkpoint is loaded, and the refiner executes eagerly outside CUDA graph
 capture.
 
+The separate experimental MAGI-2 `refiner_cuda_graph` family parameter accepts
+`"off"` (default), `"resident"`, or `"staged"`. Both graph modes require
+CUDA and `refiner_weight_quantization = "none"`, and reject refiner block
+swapping. The resident mode keeps weights on the device. The staged mode
+keeps dense layer weights on the host and copies them into one fixed CUDA
+slot. Each used CFG branch has a batch-one layout. The graph covers transformer
+compute, with the proxy, scheduler, and CFG blend outside capture.
+
+`refiner_cuda_graph_memory_report()` reports logical and page-padded weight
+staging bytes, pinned host bytes, fixed tensor sizes, and allocator deltas for
+the current or most recent capture. The allocator deltas and workspace estimate
+are diagnostics. Total VRAM use also depends on allocations outside the graph.
+
 ### `variant`
 
 - **Type:** str

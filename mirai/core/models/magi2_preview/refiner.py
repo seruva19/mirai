@@ -61,6 +61,10 @@ from mirai.core.models.magi2_preview.refiner_attention import (
     MAGI2_REFINER_ATTENTION_BACKEND_DEFAULT,
     normalize_refiner_attention_backend,
 )
+from mirai.core.models.magi2_preview.refiner_cuda_graph import (
+    Magi2RefinerGraphMode,
+    parse_refiner_cuda_graph_mode,
+)
 
 
 # Subfolder of the released snapshot holding the refiner shards. The upstream
@@ -647,6 +651,7 @@ class Magi2Refiner:
         attention_backend: str = MAGI2_REFINER_ATTENTION_BACKEND_DEFAULT,
         query_chunk_size: int = 0,
         weight_quantization: str = "none",
+        cuda_graph: Any = Magi2RefinerGraphMode.OFF,
     ) -> None:
         self.model_config = model_config
         self.config_path = str(config_path)
@@ -656,6 +661,15 @@ class Magi2Refiner:
         if weight_quantization not in {"none", "fp8", "nf4"}:
             raise ValueError("Refiner weight quantization must be 'none', 'fp8', or 'nf4'.")
         self.weight_quantization = weight_quantization
+        self.cuda_graph_mode = parse_refiner_cuda_graph_mode(cuda_graph)
+        if self.cuda_graph_mode is not Magi2RefinerGraphMode.OFF and weight_quantization != "none":
+            raise ValueError(
+                "MAGI-2 refiner CUDA graphs fail closed for compressed refiner weights; "
+                "use refiner_weight_quantization='none' or refiner_cuda_graph='off'."
+            )
+        self._attention_backend_is_native_flex = False
+        self._cuda_graph_owner: Any | None = None
+        self._last_cuda_graph_memory_report: dict[str, int | None] = {}
         self._transformer: Any | None = None
         self._data_proxy: Any | None = None
         self._runtime_config: Any | None = None
@@ -800,6 +814,16 @@ class Magi2Refiner:
             raise RuntimeError("MAGI-2 refiner is not loaded; call load() first.")
         return self._data_proxy
 
+    @property
+    def cuda_graph_enabled(self) -> bool:
+        return self.cuda_graph_mode is not Magi2RefinerGraphMode.OFF
+
+    def cuda_graph_memory_report(self) -> dict[str, int | None]:
+        owner = self._cuda_graph_owner
+        if owner is not None:
+            return owner.memory_report()
+        return dict(self._last_cuda_graph_memory_report)
+
     def _bind_fixed_attention(
         self, packeds: tuple[tuple[Any, Any, Any, Any, Any], ...]
     ) -> Any:
@@ -831,6 +855,11 @@ class Magi2Refiner:
     @torch.compiler.disable
     def forward(self, packed: tuple[Any, Any, Any, Any, Any]) -> torch.Tensor:
         """Evaluate one packed branch through the vendored transformer forward."""
+        owner = self._cuda_graph_owner
+        if owner is not None:
+            if self._block_swap_manager is not None:
+                raise RuntimeError("MAGI-2 refiner CUDA graphs fail closed for block swapping.")
+            return owner.forward(packed)
         with self._bind_fixed_attention((packed,)) as (frozen,):
             return self.transformer(*frozen)
 
@@ -841,6 +870,11 @@ class Magi2Refiner:
         second: tuple[Any, Any, Any, Any, Any],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Evaluate two CFG branches while staging each transformer layer once."""
+        owner = self._cuda_graph_owner
+        if owner is not None:
+            if self._block_swap_manager is not None:
+                raise RuntimeError("MAGI-2 refiner CUDA graphs fail closed for block swapping.")
+            return owner.forward_pair(first, second)
         transformer = self.transformer
         with self._bind_fixed_attention((first, second)) as frozen:
             branches = [
@@ -906,6 +940,9 @@ class Magi2Refiner:
         backend = resolve_magi2_refiner_attention(
             self.attention_backend, query_chunk_size=self.query_chunk_size
         )
+        self._attention_backend_is_native_flex = isinstance(
+            backend, Magi2RefinerFlexAttentionBackend
+        )
         if isinstance(backend, Magi2RefinerFlexAttentionBackend):
             validate_refiner_flex_support()
         elif isinstance(backend, Magi2RefinerRangeFlash4Backend):
@@ -953,7 +990,27 @@ class Magi2Refiner:
         attach_refiner_mlp_chunking(self._transformer)
         attach_refiner_attention_backend(self._transformer, backend)
         attach_refiner_attention_chunking(self._transformer)
-        self._place(device=device, residency=residency)
+        try:
+            self._place(device=device, residency=residency)
+            if self.cuda_graph_enabled:
+                if not self._attention_backend_is_native_flex:
+                    raise ValueError(
+                        "MAGI-2 refiner CUDA graphs require the effective native_flex "
+                        "attention backend. vendor_eager, range_flash4, and auto modes "
+                        "that resolve to vendor operators are not capturable owners."
+                    )
+                validate_refiner_flex_support(torch.device(device))
+                from mirai.core.models.magi2_preview.refiner_cuda_graph import Magi2RefinerGraph
+
+                self._cuda_graph_owner = Magi2RefinerGraph(
+                    self.transformer,
+                    mode=self.cuda_graph_mode,
+                    device=torch.device(device),
+                    query_chunk_size=self.query_chunk_size,
+                )
+        except BaseException:
+            self.release()
+            raise
 
     def _place(self, *, device: str, residency: Any | None) -> None:
         """Place the refiner using the family's own residency mechanism.
@@ -966,6 +1023,27 @@ class Magi2Refiner:
         """
         target = torch.device(device)
         transformer = self.transformer
+        graph_mode = self.cuda_graph_mode
+        if graph_mode is not Magi2RefinerGraphMode.OFF:
+            if target.type != "cuda":
+                raise ValueError("MAGI-2 refiner CUDA graphs require a CUDA compute device.")
+            if residency is not None and bool(getattr(residency, "enabled", False)):
+                raise ValueError(
+                    "MAGI-2 refiner CUDA graphs fail closed for block swapping; disable "
+                    "refiner block residency or use refiner_cuda_graph='off'."
+                )
+            if graph_mode is Magi2RefinerGraphMode.STAGED:
+                from mirai.core.training.residency.tensor_residency import (
+                    move_tensors_outside_modules,
+                )
+
+                layers = list(transformer.block.layers)
+                move_tensors_outside_modules(
+                    transformer, excluded_modules=layers, device=target
+                )
+            else:
+                transformer.to(target)
+            return
         if residency is None or not bool(getattr(residency, "enabled", False)):
             transformer.to(target)
             return
@@ -1033,6 +1111,16 @@ class Magi2Refiner:
 
     def release(self) -> None:
         """Drop the refiner off the compute device and free its VRAM."""
+        owner = self._cuda_graph_owner
+        self._cuda_graph_owner = None
+        if owner is not None:
+            self._last_cuda_graph_memory_report = owner.memory_report()
+        close_error = None
+        if owner is not None:
+            try:
+                owner.close()
+            except BaseException as error:
+                close_error = error
         self._release_hooks()
         manager = self._block_swap_manager
         if manager is not None:
@@ -1045,6 +1133,8 @@ class Magi2Refiner:
         self._data_proxy = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        if close_error is not None:
+            raise close_error
 
 
 # --------------------------------------------------------------------------- #
@@ -1150,7 +1240,13 @@ def run_refine(
             residency=pipeline.refiner_residency_request(),
         )
         scale = float(settings.cfg_scale)
-        with torch.inference_mode():
+        # CUDA-graph inputs and staged source validation require versioned
+        # non-inference tensors. The graph path therefore uses plain no-grad;
+        # it performs no RNG operation and keeps the solver outside capture.
+        execution_context = (
+            torch.no_grad() if refiner.cuda_graph_enabled else torch.inference_mode()
+        )
+        with execution_context:
             for timestep in scheduler.timesteps:
                 # The refiner evaluates the conditional and unconditional
                 # branches as two separate forwards. Unlike the preview sampler

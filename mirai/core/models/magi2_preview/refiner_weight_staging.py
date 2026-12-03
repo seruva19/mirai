@@ -125,7 +125,9 @@ def _check_layer_module(module: torch.nn.Module, native: Any) -> None:
             raise ValueError("Refiner weight staging requires native layer forwards.")
 
 
-def _inspect_weights(transformer: torch.nn.Module) -> _InspectedWeights:
+def _inspect_weights(
+    transformer: torch.nn.Module, *, require_cpu_layers: bool = True
+) -> _InspectedWeights:
     from mirai.vendors.magi2_preview.model import magi2_refiner as native
 
     _check_global_hooks()
@@ -134,6 +136,10 @@ def _inspect_weights(transformer: torch.nn.Module) -> _InspectedWeights:
     layers = tuple(transformer.block.layers)
     if not layers or any(type(layer) is not native.TransformerLayer for layer in layers):
         raise ValueError("Refiner weight staging requires native transformer layers.")
+    if type(transformer.pre_adapter) is not native.Adapter or type(transformer.post_adapter) is not native.PostAdapter:
+        raise ValueError("Refiner weight staging requires native pre/post adapters.")
+    if vars(transformer.pre_adapter).get("forward") is not None or vars(transformer.post_adapter).get("forward") is not None:
+        raise ValueError("Refiner weight staging does not support replaced adapter forwards.")
     all_modules = tuple(transformer.named_modules(remove_duplicate=False))
     if len({id(module) for _name, module in all_modules}) != len(all_modules):
         raise ValueError("Refiner weight staging does not support shared modules.")
@@ -177,7 +183,7 @@ def _inspect_weights(transformer: torch.nn.Module) -> _InspectedWeights:
             _check_layer_module(module, native)
         named = tuple(layer.named_parameters(remove_duplicate=False))
         tensors = tuple(value for _name, value in named)
-        if not tensors or any(value.device.type != "cpu" for value in tensors):
+        if not tensors or (require_cpu_layers and any(value.device.type != "cpu" for value in tensors)):
             raise ValueError("Refiner staging sources must be frozen CPU layer parameters.")
         offsets, size = SequentialGraphStaging._layout(tensors)
         layout = RefinerLayerWeightLayout(
@@ -200,7 +206,9 @@ def _inspect_weights(transformer: torch.nn.Module) -> _InspectedWeights:
         slot_bytes=max(item.size_bytes for item in layouts),
     )
     model_structure = tuple((name, id(module), type(module)) for name, module in all_modules)
-    parameter_structure = tuple((name, id(value), value.data_ptr()) for name, value in parameters)
+    parameter_structure = tuple(
+        (name, id(value), value.data_ptr(), value._version) for name, value in parameters
+    )
     return _InspectedWeights(layout, layers, tuple(sources), (model_structure, parameter_structure, tuple(structure)))
 
 

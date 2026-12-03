@@ -43,6 +43,10 @@ from mirai.core.models.magi2_preview.refiner_attention import (
     Magi2RefinerAttentionUnsupported,
     normalize_refiner_attention_backend,
 )
+from mirai.core.models.magi2_preview.refiner_cuda_graph import (
+    Magi2RefinerGraphMode,
+    parse_refiner_cuda_graph_mode,
+)
 from mirai.core.models.native_video import NativeVideoPipeline, VideoLatentLayout
 from mirai.core.models.providers import (
     FamilyGenerationDefaults,
@@ -223,6 +227,7 @@ class Magi2RuntimeOptions:
     refiner_attention_backend: str = MAGI2_REFINER_ATTENTION_BACKEND_DEFAULT
     refiner_query_chunk_size: int = 0
     refiner_weight_quantization: str = "none"
+    refiner_cuda_graph: Magi2RefinerGraphMode = Magi2RefinerGraphMode.OFF
     refiner_block_swap_mode: str = "sync"
     vae_decode_chunk_size: int = 0
     vae_decode_tile_size: int = 0
@@ -561,6 +566,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             ),
             refiner_query_chunk_size=int(family.get("refiner_query_chunk_size", 0)),
             refiner_weight_quantization=str(family.get("refiner_weight_quantization", "none")).strip().lower(),
+            refiner_cuda_graph=parse_refiner_cuda_graph_mode(
+                family.get("refiner_cuda_graph", "off")
+            ),
             refiner_block_swap_mode=str(
                 family.get("refiner_block_swap_mode", "sync") or "sync"
             ).strip().lower(),
@@ -2456,6 +2464,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 attention_backend=self.options.refiner_attention_backend,
                 query_chunk_size=self.options.refiner_query_chunk_size,
                 weight_quantization=self.options.refiner_weight_quantization,
+                cuda_graph=self.options.refiner_cuda_graph,
             )
         return self._refiner
 
@@ -2528,6 +2537,12 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
     def release_refiner(self) -> None:
         if self._refiner is not None:
             self._refiner.release()
+
+    def refiner_cuda_graph_memory_report(self) -> dict[str, int | None]:
+        """Exact/measured memory terms for the current or most recent graph owner."""
+        if self._refiner is None:
+            return {}
+        return self._refiner.cuda_graph_memory_report()
 
     def release_base_transformer(self) -> None:
         """Move the preview transformer off the compute device for the refiner.
@@ -2906,6 +2921,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "refiner_attention_backend",
         "refiner_query_chunk_size",
         "refiner_weight_quantization",
+        "refiner_cuda_graph",
         "refiner_block_swap_mode",
         "vae_decode_chunk_size",
         "vae_decode_tile_size",
@@ -3080,6 +3096,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             "refiner_config_path",
             "refiner_subfolder",
             "refiner_attention_backend",
+            "refiner_cuda_graph",
             "refiner_block_swap_mode",
         ):
             value = params.get(name)
@@ -3090,6 +3107,24 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         quantization = params.get("refiner_weight_quantization", "none")
         if not isinstance(quantization, str) or quantization.strip().lower() not in {"none", "fp8", "nf4"}:
             errors.append("MAGI-2 family_params.refiner_weight_quantization must be 'none', 'fp8', or 'nf4'.")
+        graph_mode = params.get("refiner_cuda_graph", "off")
+        parsed_graph_mode = Magi2RefinerGraphMode.OFF
+        try:
+            parsed_graph_mode = parse_refiner_cuda_graph_mode(graph_mode)
+        except ValueError as exc:
+            errors.append(str(exc))
+        if parsed_graph_mode is not Magi2RefinerGraphMode.OFF and (
+            not isinstance(quantization, str) or quantization.strip().lower() != "none"
+        ):
+            errors.append(
+                "MAGI-2 family_params.refiner_cuda_graph requires refiner_weight_quantization='none'."
+            )
+        if parsed_graph_mode is not Magi2RefinerGraphMode.OFF and isinstance(attention, str) and (
+            attention.strip().lower() in {"vendor_eager", "range_flash4"}
+        ):
+            errors.append(
+                "MAGI-2 family_params.refiner_cuda_graph requires native_flex or an auto resolution that reaches native_flex."
+            )
         if type(chunk) is not int or chunk < 0:
             errors.append("MAGI-2 family_params.refiner_query_chunk_size must be a nonnegative integer.")
         elif chunk and str(attention).strip().lower() != "native_flex":

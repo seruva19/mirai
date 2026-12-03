@@ -3139,6 +3139,26 @@ def test_magi2_provider_accepts_and_validates_refiner_family_params() -> None:
     }) == []
     assert provider.validate_family_params({"refiner_query_chunk_size": 17})
     assert provider.validate_family_params({"refiner_query_chunk_size": True})
+    assert provider.validate_family_params({"refiner_cuda_graph": "off"}) == []
+    assert provider.validate_family_params({
+        "refiner_cuda_graph": "staged",
+        "refiner_attention_backend": "native_flex",
+    }) == []
+    assert provider.validate_family_params({
+        "refiner_cuda_graph": "resident",
+        "refiner_attention_backend": "native_flex",
+    }) == []
+    assert provider.validate_family_params({"refiner_cuda_graph": "auto"})
+    assert provider.validate_family_params({"refiner_cuda_graph": None})
+    assert provider.validate_family_params({
+        "refiner_cuda_graph": "staged", "refiner_weight_quantization": "fp8"
+    })
+    assert provider.validate_family_params({
+        "refiner_cuda_graph": "staged", "refiner_attention_backend": "range_flash4"
+    })
+    assert provider.validate_family_params({
+        "refiner_cuda_graph": "resident", "refiner_attention_backend": "vendor_eager"
+    })
 
 
 _REFINER_DEFAULT_OFF_PROBE = """
