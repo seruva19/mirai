@@ -327,7 +327,8 @@ def _flashinfer_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
         from flashinfer.gemm import group_gemm_nvfp4_nt_groupwise
     except (ImportError, OSError) as exc:
         raise RuntimeError("FlashInfer 0.7.6 grouped NVFP4 is required") from exc
-    if getattr(flashinfer, "__version__", None) != "0.7.6" or not callable(group_gemm_nvfp4_nt_groupwise):
+    version = str(getattr(flashinfer, "__version__", "")).split("+", 1)[0]
+    if version != "0.7.6" or not callable(group_gemm_nvfp4_nt_groupwise):
         raise RuntimeError("FlashInfer 0.7.6 grouped NVFP4 is required")
     if not inputs.shape[0]:
         return inputs.new_empty((0, meta.shape[0]))

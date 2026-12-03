@@ -2895,7 +2895,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         ends = tuple(int(value) for value in boundaries.detach().cpu().tolist())
 
         def project(key: str, inputs: torch.Tensor) -> torch.Tensor:
-            if (policy.sharq_activation_decomp or policy.quant_grid_rotation_mode != "off") and any(
+            if (policy.sharq_activation_decomp or policy.quant_grid_rotation_mode != "off"
+                    or forward_backend == "sm120_flashinfer_nvfp4") and any(
                 getattr(self, f"{key}_{suffix}").device != tokens.device
                 for suffix in ("mx", "mx_scale", "mx_global")
             ):

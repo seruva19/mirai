@@ -139,29 +139,36 @@ def test_sm120_flashinfer_rejects_nvfp4_and_unaligned_k():
             )
 
 
-def test_sm120_flashinfer_direct_routed_mlp_and_adapter_gradients():
+@pytest.mark.parametrize("quant_format", ["mxfp4", pytest.param("nvfp4", id="flashinfer_nvfp4")])
+def test_sm120_flashinfer_direct_routed_mlp_and_adapter_gradients(quant_format, monkeypatch):
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("exact SM120 required")
+    nvfp4 = quant_format == "nvfp4"
+    backend = "sm120_flashinfer_nvfp4" if nvfp4 else "sm120_flashinfer_mxfp8_mxfp4"
+    symbol = "group_gemm_nvfp4_nt_groupwise" if nvfp4 else "group_gemm_mxfp8_mxfp4_nt_groupwise"
+    require_flag = "MIRAI_REQUIRE_SM120_FLASHINFER_NVFP4" if nvfp4 else "MIRAI_REQUIRE_SM120_FLASHINFER_MXFP8_MXFP4"
     try:
         import flashinfer
-        from flashinfer.gemm import group_gemm_mxfp8_mxfp4_nt_groupwise  # noqa: F401
-        compatible = str(flashinfer.__version__).split("+", 1)[0] == "0.7.6"
+        from flashinfer import gemm
+        compatible = str(flashinfer.__version__).split("+", 1)[0] == "0.7.6" and callable(getattr(gemm, symbol, None))
     except (ImportError, OSError):
         compatible = False
     if not compatible:
-        if os.environ.get("MIRAI_REQUIRE_SM120_FLASHINFER_MXFP8_MXFP4") == "1":
-            pytest.fail("FlashInfer 0.7.6 grouped MXFP8/MXFP4 is required")
-        pytest.skip("FlashInfer 0.7.6 grouped MXFP8/MXFP4 unavailable")
+        if os.environ.get(require_flag) == "1":
+            pytest.fail(f"FlashInfer 0.7.6 {symbol} is required")
+        pytest.skip(f"FlashInfer 0.7.6 {symbol} unavailable")
     from mirai.core.models.compressed_weights import CompressedGroupedExperts
     from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
 
     torch.manual_seed(763)
     device = torch.device("cuda")
     host = CompressedGroupedExperts.from_empty(
-        num_experts=4, quant_format="mxfp4", expert_weight_access="active_dequant",
+        num_experts=4, quant_format=quant_format, expert_weight_access="active_dequant",
     )
     for key in ("w1", "w2", "w3"):
         host.load_dense_weight(key, torch.randn(4, 128, 128, device=device) / 32)
+    if nvfp4:
+        host.to(device)
     adapter = host.attach_expert_lora(tensor_name="w1", adapter_name="default", rank=2, alpha=2).to(device)
     with torch.no_grad():
         adapter.lora_b.normal_(std=0.01)
@@ -170,9 +177,14 @@ def test_sm120_flashinfer_direct_routed_mlp_and_adapter_gradients():
     scores = torch.randn(5, 1, device=device, requires_grad=True)
     sr = scores.detach().clone().requires_grad_()
     routes = torch.tensor([[0], [2], [0], [3], [3]], device=device)
-    with active_moe_optimization_policy(MoEOptimizationPolicy(moe_gemm_backend_forward="sm120_flashinfer_mxfp8_mxfp4")):
+    with active_moe_optimization_policy(MoEOptimizationPolicy(moe_gemm_backend_forward=backend)):
         actual = host.run_direct_routed(x, scores, routes)
-    with active_moe_optimization_policy(MoEOptimizationPolicy(moe_gemm_backend_forward="grouped_fp8_fp4_ref")):
+    if nvfp4:
+        from mirai.core.models.compressed_weights.quantization import sm120_grouped_fp4
+
+        monkeypatch.setattr(sm120_grouped_fp4, "grouped_nvfp4_flashinfer_sm120", grouped_nvfp4_reference)
+    reference_backend = backend if nvfp4 else "grouped_fp8_fp4_ref"
+    with active_moe_optimization_policy(MoEOptimizationPolicy(moe_gemm_backend_forward=reference_backend)):
         reference = host.run_direct_routed(xr, sr, routes)
     torch.testing.assert_close(actual, reference, rtol=0.08, atol=0.03)
     loss, reference_loss = actual.float().square().mean(), reference.float().square().mean()
