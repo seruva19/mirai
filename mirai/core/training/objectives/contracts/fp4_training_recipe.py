@@ -717,6 +717,204 @@ def test_canonical_tile_accumulation_bitwise_matches_dense_reference(format, sha
 
 
 @pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
+@pytest.mark.parametrize("chunk_rows", [1, 2])
+def test_canonical_chunks_reassemble_fragmented_tiles_and_match_dense(monkeypatch, format, dtype, chunk_rows):
+    from mirai.core.training.objectives.fp4_training_recipe import CanonicalGradientTile
+
+    size = 32 if format == "mxfp4" else 16
+    cap = 1 if chunk_rows == 1 else 2 * size + 1
+    monkeypatch.setattr(fp4_recipe, "_GRADIENT_CHUNK_ELEMENTS", cap)
+    first = torch.linspace(-1, 1, 7 * size + 3).reshape(1, -1).to(dtype)
+    first[:, 2 * size:3 * size] = 0
+    first[:, -3:] = torch.tensor([-2.7, 0.4, 3.2], dtype=dtype)
+    parts = [first, first.flip(-1) * -0.25]
+    reference_streams = RandomStreams(391)
+    expected = []
+    running = None
+    for part in parts:
+        decoded = quantize_gradient(part, reference_streams, format=format, stream="p")
+        running = decoded if running is None else running + decoded
+        expected.append(running.clone())
+
+    class FragmentProducer(_DenseSliceProducer):
+        def __init__(self, gradient):
+            super().__init__(gradient, 2 * size)
+
+        def iter_tiles(self):
+            self.iterations += 1
+            lengths = (3, size + 5, 1, size - 2, 2 * size - 3, 5)
+            if self.iterations == 2:
+                lengths = lengths[::-1]
+            start = 0
+            index = 0
+            while start < self._flat.numel():
+                stop = min(start + lengths[index % len(lengths)], self._flat.numel())
+                yield CanonicalGradientTile(start, self._flat[start:stop].clone())
+                start = stop
+                index += 1
+
+    snapshots = []
+    original_reader = fp4_recipe._iter_canonical_chunks
+
+    def observe_chunks(*args, **kwargs):
+        for block, valid, rows in original_reader(*args, **kwargs):
+            snapshots.append((block, valid, rows.clone(), rows.data_ptr()))
+            yield block, valid, rows
+
+    monkeypatch.setattr(fp4_recipe, "_iter_canonical_chunks", observe_chunks)
+    shapes = []
+    original_round = fp4_recipe.stochastic_e2m1
+
+    def observe_round(values, random):
+        shapes.append((tuple(values.shape), tuple(random.shape)))
+        return original_round(values, random)
+
+    monkeypatch.setattr(fp4_recipe, "stochastic_e2m1", observe_round)
+    streams = RandomStreams(391)
+    draws = []
+    original_uniform = streams.uniform
+
+    def observe_uniform(shape, **kwargs):
+        draws.append(tuple(shape))
+        return original_uniform(shape, **kwargs)
+
+    monkeypatch.setattr(streams, "uniform", observe_uniform)
+    accumulator = FP32GradientAccumulator(format, streams, "p")
+    for index, part in enumerate(parts):
+        producer = FragmentProducer(part)
+        accumulator.add_tiles(producer)
+        assert producer.iterations == 2
+        assert torch.equal(accumulator.buffer.view(torch.int32), expected[index].view(torch.int32))
+        chunks_per_pass = 8 // chunk_rows
+        start = index * 2 * chunks_per_pass
+        for pass_index in range(2):
+            begin = start + pass_index * chunks_per_pass
+            chunks = snapshots[begin:begin + chunks_per_pass]
+            assert [chunk[0] for chunk in chunks] == list(range(0, 8, chunk_rows))
+            assert [chunk[1] for chunk in chunks] == [
+                min(chunk_rows * size, part.numel() - block * size)
+                for block in range(0, 8, chunk_rows)
+            ]
+            assert all(tuple(chunk[2].shape) == (chunk_rows, size) for chunk in chunks)
+            rebuilt = torch.cat([rows.reshape(-1)[:valid] for _, valid, rows, _ in chunks])
+            assert torch.equal(rebuilt, part.reshape(-1).float())
+            assert torch.count_nonzero(chunks[-1][2].reshape(-1)[chunks[-1][1]:]) == 0
+        assert len({chunk[3] for chunk in snapshots[start:start + 2 * chunks_per_pass]}) == 1
+    assert shapes == [((chunk_rows, size), (chunk_rows, size))] * (2 * chunks_per_pass)
+    assert draws == [(8, size)] * 2
+    assert streams.state_dict() == reference_streams.state_dict()
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize(("dtype", "bad_value"), [
+    (torch.float32, float("nan")), (torch.float32, float("inf")), (torch.float64, 1e100),
+])
+def test_canonical_first_pass_overflow_does_not_consume_random(monkeypatch, format, dtype, bad_value):
+    size = 32 if format == "mxfp4" else 16
+    monkeypatch.setattr(fp4_recipe, "_GRADIENT_CHUNK_ELEMENTS", 2 * size)
+    gradient = torch.linspace(-1, 1, 6 * size + 5)
+    streams = RandomStreams(51)
+    accumulator = FP32GradientAccumulator(format, streams, "p")
+    accumulator.add_tiles(_DenseSliceProducer(gradient, size + 3))
+    saved_state = streams.state_dict()
+    saved_version = accumulator.transaction_version
+    bad = gradient.to(dtype=dtype)
+    bad[-1] = bad_value
+    accumulator.add_tiles(_DenseSliceProducer(bad, size + 3))
+    assert accumulator.buffer is None and accumulator.count == 0 and accumulator.overflow
+    assert accumulator.transaction_version == saved_version + 1
+    assert streams.state_dict() == saved_state
+
+
+def test_canonical_first_pass_validates_coverage_after_nonfinite(monkeypatch):
+    from mirai.core.training.objectives.fp4_training_recipe import CanonicalGradientTile
+
+    monkeypatch.setattr(fp4_recipe, "_GRADIENT_CHUNK_ELEMENTS", 64)
+    gradient = torch.linspace(-1, 1, 70)
+    streams = RandomStreams(12)
+    accumulator = FP32GradientAccumulator("mxfp4", streams, "p")
+    accumulator.add_tiles(_DenseSliceProducer(gradient, 70))
+    saved_buffer = accumulator.buffer
+    saved_values = saved_buffer.clone()
+    saved_state = streams.state_dict()
+    saved_version = accumulator.transaction_version
+
+    class GapAfterNonfinite(_DenseSliceProducer):
+        def iter_tiles(self):
+            yield CanonicalGradientTile(0, torch.tensor([float("nan")]))
+            yield CanonicalGradientTile(2, self._flat[2:].clone())
+
+    with pytest.raises(ValueError, match="row-major order"):
+        accumulator.add_tiles(GapAfterNonfinite(gradient, 70))
+    assert accumulator.buffer is saved_buffer and torch.equal(accumulator.buffer, saved_values)
+    assert accumulator.count == 1 and not accumulator.overflow
+    assert accumulator.transaction_version == saved_version and streams.state_dict() == saved_state
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("failure", ["maximum", "nonfinite", "metadata"])
+def test_canonical_late_replay_failure_preserves_transaction(monkeypatch, format, failure):
+    from mirai.core.training.objectives.fp4_training_recipe import CanonicalGradientTile
+
+    size = 32 if format == "mxfp4" else 16
+    monkeypatch.setattr(fp4_recipe, "_GRADIENT_CHUNK_ELEMENTS", 2 * size)
+    gradient = torch.arange(1, 6 * size + 6, dtype=torch.float32) / (6 * size + 5)
+    streams = RandomStreams(71)
+    accumulator = FP32GradientAccumulator(format, streams, "p")
+    accumulator.add_tiles(_DenseSliceProducer(gradient * 0.5, size + 3))
+    saved_buffer = accumulator.buffer
+    saved_values = saved_buffer.clone()
+    saved_version = accumulator.transaction_version
+    saved_state = streams.state_dict()
+    draws = []
+    original_uniform = streams.uniform
+
+    def observe_uniform(shape, **kwargs):
+        draws.append(tuple(shape))
+        return original_uniform(shape, **kwargs)
+
+    monkeypatch.setattr(streams, "uniform", observe_uniform)
+    rounded = []
+    original_round = fp4_recipe.stochastic_e2m1
+
+    def observe_round(values, random):
+        rounded.append(tuple(values.shape))
+        return original_round(values, random)
+
+    monkeypatch.setattr(fp4_recipe, "stochastic_e2m1", observe_round)
+
+    class LateDivergingProducer(_DenseSliceProducer):
+        def iter_tiles(self):
+            self.iterations += 1
+            for start in range(0, self._flat.numel(), self.max_tile_elements):
+                stop = min(start + self.max_tile_elements, self._flat.numel())
+                values = self._flat[start:stop].clone()
+                if self.iterations == 2 and stop == self._flat.numel():
+                    if failure == "maximum":
+                        values[-1] *= 2
+                    elif failure == "nonfinite":
+                        values[-1] = float("inf")
+                yield CanonicalGradientTile(start, values)
+            if self.iterations == 2 and failure == "metadata":
+                self.max_tile_elements += 1
+
+    error = ValueError if failure == "metadata" else RuntimeError
+    message = "metadata changed" if failure == "metadata" else "replay diverged"
+    with pytest.raises(error, match=message):
+        accumulator.add_tiles(LateDivergingProducer(gradient, size + 3))
+    assert accumulator.buffer is saved_buffer
+    assert torch.equal(accumulator.buffer.view(torch.int32), saved_values.view(torch.int32))
+    assert accumulator.count == 1 and not accumulator.overflow
+    assert accumulator.transaction_version == saved_version
+    expected_state = copy.deepcopy(saved_state)
+    expected_state["counters"]["p"] += 1
+    assert streams.state_dict() == expected_state
+    assert draws == [(7, size)]
+    assert rounded == ([(2, size)] * 3 + ([(1, size)] if failure == "metadata" else []))
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
 def test_canonical_tile_producer_validates_coverage_dtype_and_replay(format):
     from mirai.core.training.objectives.fp4_training_recipe import (
         CanonicalGradientTile, FP32GradientAccumulator,

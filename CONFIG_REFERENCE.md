@@ -2888,9 +2888,10 @@ completed step and skipped-step count determine the named per-parameter random
 streams on resume without consuming the model's RNG stream.
 
 For supported native LRMoE selected-expert projections, the accumulator
-consumes dW in row-major tiles. A first pass checks finiteness and computes
-the global scale when needed. A second pass recomputes tiles, quantizes them
-and updates the FP32 buffer without a full raw dW buffer. Other parameters
+assembles row-major dW tiles into bounded, block-aligned chunks across tile
+boundaries. A first pass checks finiteness and computes the global scale when
+needed. A second pass recomputes and quantizes the chunks, checks their block
+maxima, and updates the FP32 buffer without a full raw dW buffer. Other parameters
 use the usual materialized-gradient path. Both paths use eager operations.
 The modes require deferred optimizer updates and device-resident gradients
 and optimizer state. They exclude

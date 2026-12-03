@@ -286,7 +286,7 @@ def _canonical_producer_metadata(
     return shape, device, dtype, tile_elements, math.prod(shape)
 
 
-def _iter_canonical_blocks(
+def _iter_canonical_chunks(
     producer: CanonicalGradientTileProducer,
     *,
     shape: tuple[int, ...],
@@ -295,11 +295,19 @@ def _iter_canonical_blocks(
     tile_elements: int,
     numel: int,
     size: int,
+    buffer: torch.Tensor,
 ) -> Iterator[tuple[int, int, torch.Tensor]]:
-    """Yield padded FP32 quantization blocks from contiguous canonical spans."""
+    """Yield block-aligned FP32 rows; each view is valid until the next iteration."""
+    metadata = (shape, device, dtype, tile_elements, numel)
+
+    def validate_metadata() -> None:
+        if _canonical_producer_metadata(producer) != metadata:
+            raise ValueError("canonical gradient producer metadata changed")
+
+    validate_metadata()
     expected = 0
     block_index = 0
-    pending = torch.empty((size,), device=device, dtype=torch.float32)
+    pending = buffer.reshape(-1)
     pending_len = 0
     for tile in producer.iter_tiles():
         if not isinstance(tile, CanonicalGradientTile) or type(tile.start) is not int:
@@ -313,24 +321,26 @@ def _iter_canonical_blocks(
             raise ValueError("canonical gradient tiles must exactly cover row-major order")
         offset = 0
         while offset < values.numel():
-            take = min(size - pending_len, values.numel() - offset)
+            take = min(pending.numel() - pending_len, values.numel() - offset)
             stop = pending_len + take
             pending[pending_len:stop].copy_(values[offset:offset + take])
             pending_len = stop
             offset += take
-            if pending_len == size:
-                yield block_index, size, pending
-                block_index += 1
+            if pending_len == pending.numel():
+                yield block_index, pending_len, buffer
+                block_index += buffer.shape[0]
                 pending_len = 0
         expected += values.numel()
     if expected != numel:
         raise ValueError("canonical gradient tiles ended before covering the gradient")
     if pending_len:
-        pending[pending_len:].zero_()
-        yield block_index, pending_len, pending
-        block_index += 1
+        rows = (pending_len + size - 1) // size
+        pending[pending_len:rows * size].zero_()
+        yield block_index, pending_len, buffer[:rows]
+        block_index += rows
     if block_index != (numel + size - 1) // size:
         raise ValueError("canonical gradient tile block coverage is inconsistent")
+    validate_metadata()
 
 
 def _gradient_scale_from_maxima(maxima: torch.Tensor, format: str) -> torch.Tensor:
@@ -351,13 +361,15 @@ def _accumulate_canonical_gradient_tiles(
 ) -> torch.Tensor | None:
     """Quantize replayed ordered tiles without materializing their full input.
 
-    The first pass performs the global scale reduction.  The second pass
-    recomputes the same ordered tiles for quantization; this is not a
-    register-fused producer.
+    Both passes reuse a bounded buffer of complete FP4 rows. The first pass
+    performs the global scale reduction; the second recomputes and quantizes
+    those rows. This is not a register-fused producer.
     """
     shape, device, dtype, tile_elements, numel = _canonical_producer_metadata(producer)
     size = 32 if format == "mxfp4" else 16
     blocks = (numel + size - 1) // size
+    chunk_rows = min(blocks, max(1, _GRADIENT_CHUNK_ELEMENTS // size))
+    buffer = torch.empty((chunk_rows, size), device=device, dtype=torch.float32)
     tile_reader = {
         "shape": shape,
         "device": device,
@@ -365,15 +377,13 @@ def _accumulate_canonical_gradient_tiles(
         "tile_elements": tile_elements,
         "numel": numel,
         "size": size,
+        "buffer": buffer,
     }
     maxima = torch.empty((blocks,), device=device, dtype=torch.float32)
-    nonfinite = False
-    for index, valid, block in _iter_canonical_blocks(producer, **tile_reader):
-        if not bool(torch.isfinite(block[:valid]).all().item()):
-            nonfinite = True
-            break
-        maxima[index] = block.abs().amax()
-    if nonfinite:
+    for first, _valid, rows in _iter_canonical_chunks(producer, **tile_reader):
+        last = first + rows.shape[0]
+        maxima[first:last] = rows.abs().amax(dim=1)
+    if not bool(torch.isfinite(maxima).all().item()):
         return None
     scale = _gradient_scale_from_maxima(maxima, format)
     safe = torch.where(scale > 0, scale, torch.ones_like(scale))
@@ -384,22 +394,21 @@ def _accumulate_canonical_gradient_tiles(
     output = result.reshape(-1)
     prior = None if previous is None else previous.reshape(-1)
     produced = 0
-    for index, valid, block in _iter_canonical_blocks(producer, **tile_reader):
-        if index != produced:
+    for first, valid, rows in _iter_canonical_chunks(producer, **tile_reader):
+        if first != produced:
             raise RuntimeError("canonical gradient producer replay diverged")
-        if (not bool(torch.isfinite(block[:valid]).all().item())
-                or not bool((block.abs().amax() == maxima[index]).item())):
+        last = first + rows.shape[0]
+        replay_ok = torch.isfinite(rows).all() & (rows.abs().amax(dim=1) == maxima[first:last]).all()
+        if not bool(replay_ok.item()):
             raise RuntimeError("canonical gradient producer replay diverged")
-        block_rows = block.reshape(1, size)
-        scale_row = safe[index].reshape(1, 1)
-        normalized = (block_rows / scale_row).float()
-        codes = stochastic_e2m1(normalized, random[index].reshape(1, size))
-        decoded = (_decode_e2m1(codes) * scale_row).reshape(-1)[:valid].float()
-        start = index * size
+        normalized = (rows / safe[first:last, None]).float()
+        codes = stochastic_e2m1(normalized, random[first:last])
+        decoded = (_decode_e2m1(codes) * scale[first:last, None]).reshape(-1)[:valid].float()
+        start = first * size
         output[start:start + valid] = (
             decoded if prior is None else prior[start:start + valid] + decoded
         )
-        produced += 1
+        produced = last
     if produced != blocks:
         raise RuntimeError("canonical gradient producer replay diverged")
     return result
