@@ -271,6 +271,7 @@ class MoEOptimizationPolicy:
     sharq_selector: str = "element24"
     quant_grid_rotation_mode: str = "off"
     moe_fused_gated_mlp: bool = False
+    moe_fused_gated_mlp_backend: str = "reference"
     pact_nvfp4_dataflow: bool = False
     pact_nvfp4_compiled_backward: bool = False
     pytorch_grouped_mm_dw: bool = False
@@ -321,6 +322,11 @@ class MoEOptimizationPolicy:
         quant_grid_rotation_mode = str(self.quant_grid_rotation_mode).strip().lower()
         if quant_grid_rotation_mode not in {"off", "int8_mxfp4_ref", "int8_mxfp4_sm80"}:
             raise ValueError("memory.quant_grid_rotation_mode must be off, int8_mxfp4_ref, or int8_mxfp4_sm80.")
+        gated_backend = str(self.moe_fused_gated_mlp_backend).strip().lower()
+        if gated_backend not in {"reference", "cudnn"}:
+            raise ValueError("memory.moe_fused_gated_mlp_backend must be reference or cudnn.")
+        if gated_backend == "cudnn" and not self.moe_fused_gated_mlp:
+            raise ValueError("memory.moe_fused_gated_mlp_backend='cudnn' requires memory.moe_fused_gated_mlp=true.")
         routed_gemm = normalize_routed_gemm_mode(self.moe_routed_gemm)
         routed_tuning = str(self.moe_routed_gemm_tuning).strip().lower()
         if routed_tuning not in {"off", "online", "warmup_only"}:
@@ -458,6 +464,7 @@ class MoEOptimizationPolicy:
         object.__setattr__(self, "sharq_selector", sharq_selector)
         object.__setattr__(self, "quant_grid_rotation_mode", quant_grid_rotation_mode)
         object.__setattr__(self, "moe_fused_gated_mlp", bool(self.moe_fused_gated_mlp))
+        object.__setattr__(self, "moe_fused_gated_mlp_backend", gated_backend)
         object.__setattr__(self, "pact_nvfp4_dataflow", bool(self.pact_nvfp4_dataflow))
         object.__setattr__(self, "pact_nvfp4_compiled_backward", bool(self.pact_nvfp4_compiled_backward))
         if self.pact_nvfp4_compiled_backward and not self.pact_nvfp4_dataflow:
@@ -536,6 +543,7 @@ class MoEOptimizationPolicy:
             sharq_selector=getattr(memory, "sharq_selector", "element24"),
             quant_grid_rotation_mode=getattr(memory, "quant_grid_rotation_mode", "off"),
             moe_fused_gated_mlp=bool(getattr(memory, "moe_fused_gated_mlp", False)),
+            moe_fused_gated_mlp_backend=getattr(memory, "moe_fused_gated_mlp_backend", "reference"),
             pytorch_grouped_mm_dw=bool(getattr(memory, "pytorch_grouped_mm_dw", False)),
             pytorch_scaled_addmm=bool(getattr(memory, "pytorch_scaled_addmm", False)),
             moe_routed_gemm=getattr(memory, "moe_routed_gemm", "disabled"),

@@ -2848,13 +2848,16 @@
         "gated_moe_recompute"
       ],
       "config_keys": [
-        "memory.moe_fused_gated_mlp"
+        "memory.moe_fused_gated_mlp",
+        "memory.moe_fused_gated_mlp_backend"
       ],
       "disabled_config": {
-        "memory.moe_fused_gated_mlp": false
+        "memory.moe_fused_gated_mlp": false,
+        "memory.moe_fused_gated_mlp_backend": "reference"
       },
       "contract_paths": [
-        "mirai/core/moe/contracts/fused_gated_moe.py"
+        "mirai/core/moe/contracts/fused_gated_moe.py",
+        "mirai/core/moe/contracts/cudnn_gated_moe.py"
       ],
       "default_off": true,
       "stateful": false,

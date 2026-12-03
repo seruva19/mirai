@@ -6326,6 +6326,21 @@ Packed streaming, physical aliases, ragged expert widths, rotation, expert or
 route masks, observers, temporal caching, and stochastic or gated LoRA are not
 supported by this setting.
 
+### `moe_fused_gated_mlp_backend`
+
+- **Type:** str
+- **Default:** `"reference"`
+
+The `"reference"` backend runs on CPU. The opt-in `"cudnn"` backend also
+requires `moe_fused_gated_mlp = true` and uses NVIDIA cuDNN Frontend
+`nvidia-cudnn-frontend[cutedsl]==1.33.0` on CUDA SM100/103 for BF16 inference
+with SiLU or SwiGLU7. It dequantizes one active expert at a time, interleaves
+gate and up weights, and pads the token group to 256 rows for the fused
+producer. cuDNN also allocates its own workspace. The fused epilogue applies
+the activation to FP32 accumulators, which can differ numerically from
+applying it to separately rounded BF16 projections. This backend requires
+no-grad execution and rejects LoRA, autocast, and CUDA graph capture.
+
 ### `pytorch_grouped_mm_dw`
 
 - **Type:** bool

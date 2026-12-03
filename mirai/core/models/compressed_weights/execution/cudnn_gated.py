@@ -1,0 +1,91 @@
+"""Bounded resident compressed-expert execution with the cuDNN gated producer."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+from mirai.core.moe.runtime.cudnn_gated_moe import CudnnBf16GatedKernel
+from mirai.core.moe.runtime.fused_gated_moe import GatedKernelMode, run_gated_kernel
+
+
+def run_cudnn_gated_routed(owner, tokens, top_scores, top_indices, policy):
+    """Materialize one active expert at a time; reduce weighted down projections."""
+    if torch.is_grad_enabled():
+        raise RuntimeError("cuDNN gated experts require torch.no_grad() or inference_mode()")
+    if tokens.device.type != "cuda" or tokens.dtype != torch.bfloat16 or tokens.ndim != 2:
+        raise ValueError("cuDNN gated experts require CUDA BF16 [tokens, hidden] input")
+    if tuple(torch.cuda.get_device_capability(tokens.device)) not in {(10, 0), (10, 3)}:
+        raise RuntimeError("cuDNN gated experts require SM100 or SM103")
+    with torch.cuda.device(tokens.device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("cuDNN gated experts do not support CUDA graph capture")
+    if (top_indices.ndim != 2 or top_scores.shape != top_indices.shape
+            or top_indices.shape[0] != tokens.shape[0] or top_indices.shape[1] <= 0
+            or top_indices.device != tokens.device or top_indices.dtype not in (torch.int32, torch.int64)
+            or top_scores.device != tokens.device or not top_scores.is_floating_point()):
+        raise ValueError("cuDNN gated experts need integer indices and floating scores on the token device")
+    if top_indices.numel() and (int(top_indices.min()) < 0 or int(top_indices.max()) >= owner.num_experts):
+        raise ValueError("cuDNN gated expert index is out of range")
+    if (owner._quant_format not in {"int8", "mxfp4", "nvfp4"} or not owner.is_fully_loaded()
+            or owner.expert_weight_access not in {"active_dequant", "chunked_dequant"}
+            or owner._packed_source is not None or owner._physical_weight_provider is not None
+            or owner.has_logical_expert_aliases() or owner.has_ragged_intermediate_widths()
+            or owner._expert_deletion_plan is not None or owner._expert_rotation_keys
+            or owner._routed_adapter_gate is not None or owner._flexmoe_channel_mask is not None
+            or owner._prototype_calibration_observer is not None or owner._whitening_calibration_observer is not None
+            or owner._flexmoe_taylor_observer is not None or owner.active_routed_output_observer() is not None
+            or owner.active_routed_intermediate_observer() is not None
+            or getattr(owner, "_temporal_expert_run", None) is not None
+            or getattr(owner, "_microbatch_weight_cache", None) is not None
+            or owner._expert_device_cache.enabled
+            or owner._expert_device_cache.admission_policy in {"oled_temporal", "mira_hot_stage"}
+            or len(owner.expert_lora)):
+        raise RuntimeError("cuDNN gated experts require resident unaliased INT8/MXFP4/NVFP4 bases without LoRA, caches, masks, or observers")
+    if (not owner.expert_mlp_spec.uses_gated_product
+            or owner.expert_mlp_spec.activation not in {"silu", "swiglu7"}
+            or policy.moe_expert_autograd != "standard" or policy.moe_routed_gemm != "disabled"
+            or policy.kernel_backend not in {"auto", "torch"} or policy.moe_gemm_backend != "auto"
+            or any((policy.moe_gemm_backend_forward, policy.moe_gemm_backend_dx, policy.moe_gemm_backend_dw))
+            or policy.moe_dispatch != "vectorized" or policy.moe_dispatch_preprocess != "host"
+            or policy.moe_dispatch_counting_sort or policy.moe_activation_backend != "torch"
+            or policy.pytorch_grouped_mm_dw or policy.pytorch_scaled_addmm):
+        raise RuntimeError("cuDNN gated experts require SiLU/SwiGLU7 without other expert execution overrides")
+
+    names = tuple(owner.projection_for_role(role) for role in ("gate", "up", "down"))
+    shapes = tuple(owner.expert_weight_shape(name) for name in names)
+    if (len(shapes[0]) != 3 or shapes[0] != shapes[1] or len(shapes[2]) != 3
+            or any(shape[0] != owner.num_experts for shape in shapes)
+            or shapes[0][2] != tokens.shape[1] or shapes[2][1] <= 0 or shapes[2][2] != shapes[0][1]
+            or shapes[0][1] <= 0 or shapes[0][1] % 32 or shapes[0][2] <= 0 or shapes[0][2] % 8):
+        raise ValueError("cuDNN gated projection shapes must have width divisible by 32 and input K by 8")
+    suffixes = ("int8", "scale") if owner._quant_format == "int8" else ("mx", "mx_scale", "mx_global")
+    if any(getattr(owner, f"{name}_{suffix}").device != tokens.device for name in names for suffix in suffixes):
+        raise RuntimeError("cuDNN gated packed weights must be resident on the input device")
+    if torch.is_autocast_enabled("cuda"):
+        raise RuntimeError("cuDNN gated experts do not support CUDA autocast")
+
+    kernel = CudnnBf16GatedKernel(owner.expert_mlp_spec.activation)
+    output = torch.zeros((tokens.shape[0], shapes[2][1]), device=tokens.device, dtype=torch.float32)
+    with torch.cuda.device(tokens.device):
+        kernel.check_available()
+        for expert in range(owner.num_experts):
+            assignments = torch.nonzero(top_indices == expert, as_tuple=False)
+            if not assignments.numel():
+                continue
+            token_ids, slots = assignments[:, 0], assignments[:, 1]
+            rows = tokens.index_select(0, token_ids)
+            gate = owner._dequantize_expert(names[0], expert, dtype=torch.bfloat16, device=tokens.device)
+            up = owner._dequantize_expert(names[1], expert, dtype=torch.bfloat16, device=tokens.device)
+            hidden = run_gated_kernel(
+                kernel, mode=GatedKernelMode.FUSED, activation=owner.expert_mlp_spec.activation,
+                device=tokens.device, training=False, masked=False, ragged=False,
+                rows=rows, gate_weight=gate, up_weight=up,
+            )
+            del gate, up
+            down = owner._dequantize_expert(names[2], expert, dtype=torch.bfloat16, device=tokens.device)
+            value = F.linear(hidden, down)
+            weighted = value.float() * top_scores[token_ids, slots].float().unsqueeze(1)
+            output.index_add_(0, token_ids, weighted)
+            del down, hidden, value, weighted, rows, assignments, token_ids, slots
+    return output.to(tokens.dtype)

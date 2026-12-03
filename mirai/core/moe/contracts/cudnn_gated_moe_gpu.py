@@ -1,0 +1,130 @@
+"""SM100/103 probes for the cuDNN BF16 gated producer and compressed route."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
+from mirai.core.moe.contracts.fused_gated_moe import _spec
+from mirai.core.moe.runtime.cudnn_gated_moe import CudnnBf16GatedKernel
+from mirai.core.moe.runtime.fused_gated_moe import GatedKernelMode, gated_activation, run_gated_kernel
+from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
+
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1",
+    reason="configured remote CUDA validation required",
+)
+
+
+@pytest.fixture(autouse=True)
+def require_sm100_or_sm103():
+    if tuple(torch.cuda.get_device_capability()) not in {(10, 0), (10, 3)}:
+        pytest.skip("cuDNN BF16 grouped GEMM GLU requires SM100 or SM103")
+
+
+def _produce(activation, rows, gate, up):
+    return run_gated_kernel(
+        CudnnBf16GatedKernel(activation), mode=GatedKernelMode.FUSED, activation=activation,
+        device=rows.device, training=False, masked=False, ragged=False,
+        rows=rows, gate_weight=gate, up_weight=up,
+    )
+
+
+@pytest.mark.parametrize("activation", ["silu", "swiglu7"])
+def test_interleaved_channels_and_clamp_on_current_stream(activation):
+    # Different halves distinguish [G0,U0,G1,U1] from concatenated [G0,G1,U0,U1].
+    gate_values = torch.tensor([-12, -8, -7, -1, 0, 7, 8, 12], device="cuda", dtype=torch.bfloat16)
+    up_values = torch.tensor([12, 8, 7, 0, -1, -7, -8, -12], device="cuda", dtype=torch.bfloat16)
+    gate = torch.zeros((64, 64), device="cuda", dtype=torch.bfloat16)
+    up = torch.zeros_like(gate)
+    gate[:, 0] = gate_values.repeat(8) + torch.arange(64, device="cuda").div(32, rounding_mode="floor")
+    up[:, 0] = up_values.repeat(8) - torch.arange(64, device="cuda").div(32, rounding_mode="floor")
+    rows = torch.zeros((3, 64), device="cuda", dtype=torch.bfloat16)
+    rows[:, 0] = torch.tensor([1, -1, 0.5], device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.no_grad(), torch.cuda.stream(stream):
+        got = _produce(activation, rows, gate, up)
+        gate_acc = rows.float() @ gate.float().T
+        up_acc = rows.float() @ up.float().T
+        expected = gated_activation(gate_acc, up_acc, activation, output_dtype=torch.bfloat16)
+    stream.synchronize()
+    torch.testing.assert_close(got.float(), expected.float(), rtol=2e-2, atol=4e-2)
+
+
+@pytest.mark.parametrize("quant_format", ["int8", "mxfp4", "nvfp4"])
+@pytest.mark.parametrize("activation", ["silu", "swiglu7"])
+def test_routed_compressed_matches_fp32_accumulator_reference(quant_format, activation):
+    torch.manual_seed(319)
+    host = CompressedGroupedExperts.from_empty(
+        num_experts=3, group_sizes=16, quant_format=quant_format,
+        expert_weight_access="active_dequant", execution_spec=_spec(activation),
+    )
+    for key, shape in (("w1", (3, 64, 64)), ("w3", (3, 64, 64)), ("w2", (3, 64, 64))):
+        host.load_dense_weight(key, torch.randn(shape) * 0.1)
+    host = host.to("cuda")
+    tokens = torch.randn((131, 64), device="cuda", dtype=torch.bfloat16)
+    indices = torch.zeros((131, 2), device="cuda", dtype=torch.long)
+    indices[-1] = 1  # 260 rows for expert 0, two for expert 1, expert 2 empty.
+    scores = torch.randn((131, 2), device="cuda") * 0.4
+    policy = MoEOptimizationPolicy(moe_fused_gated_mlp=True, moe_fused_gated_mlp_backend="cudnn")
+    with torch.no_grad(), active_moe_optimization_policy(policy):
+        actual = host.run_direct_routed(tokens, scores, indices)
+        expected = torch.zeros_like(tokens, dtype=torch.float32)
+        for expert in range(2):
+            selected = torch.nonzero(indices == expert, as_tuple=False)
+            row_ids, slots = selected[:, 0], selected[:, 1]
+            rows = tokens.index_select(0, row_ids)
+            gate, up, down = (host._dequantize_expert(key, expert, dtype=torch.bfloat16, device=tokens.device)
+                              for key in ("w1", "w3", "w2"))
+            # FP64 multiplication represents the BF16 products exactly for this K.
+            gate_acc = (rows.double() @ gate.double().T).float()
+            up_acc = (rows.double() @ up.double().T).float()
+            hidden = gated_activation(gate_acc, up_acc, activation, output_dtype=torch.bfloat16)
+            values = F.linear(hidden, down).float() * scores[row_ids, slots].unsqueeze(1)
+            expected.index_add_(0, row_ids, values)
+    torch.testing.assert_close(actual.float(), expected.to(torch.bfloat16).float(), rtol=4e-2, atol=5e-2)
+    with torch.no_grad(), active_moe_optimization_policy(MoEOptimizationPolicy()):
+        baseline = host.run_direct_routed(tokens, scores, indices)
+    torch.testing.assert_close(actual.float(), baseline.float(), rtol=4e-2, atol=5e-2)
+
+
+def test_invalid_grad_dtype_activation_and_adapter_gates():
+    policy = MoEOptimizationPolicy(moe_fused_gated_mlp=True, moe_fused_gated_mlp_backend="cudnn")
+    host = CompressedGroupedExperts.from_empty(
+        num_experts=1, group_sizes=16, quant_format="int8", expert_weight_access="active_dequant",
+    )
+    for key in ("w1", "w3", "w2"):
+        host.load_dense_weight(key, torch.randn(1, 64, 64) * 0.1)
+    host = host.to("cuda")
+    rows = torch.ones((1, 64), device="cuda", dtype=torch.bfloat16)
+    indices = torch.zeros((1, 1), device="cuda", dtype=torch.long)
+    scores = torch.ones((1, 1), device="cuda")
+    with active_moe_optimization_policy(policy):
+        with pytest.raises(RuntimeError, match="no_grad"):
+            host.run_direct_routed(rows, scores, indices)
+        with torch.no_grad(), pytest.raises(ValueError, match="CUDA BF16"):
+            host.run_direct_routed(rows.float(), scores, indices)
+        with torch.no_grad(), pytest.raises(ValueError, match="out of range"):
+            host.run_direct_routed(rows, scores, indices + 1)
+        host.attach_expert_lora(tensor_name="w1", adapter_name="w1", rank=2, alpha=2)
+        with torch.no_grad(), pytest.raises(RuntimeError, match="without LoRA"):
+            host.run_direct_routed(rows, scores, indices)
+    with pytest.raises(ValueError, match="silu and swiglu7"):
+        CudnnBf16GatedKernel("gelu")
+    kernel = CudnnBf16GatedKernel("silu")
+    with torch.no_grad():
+        with pytest.raises(RuntimeError, match="does not support"):
+            run_gated_kernel(kernel, mode=GatedKernelMode.FUSED, activation="silu", device=rows.device,
+                             training=True, masked=False, ragged=False)
+        with pytest.raises(RuntimeError, match="PDL"):
+            run_gated_kernel(kernel, mode=GatedKernelMode.FUSED, activation="silu", device=rows.device,
+                             training=False, masked=False, ragged=False, pdl=True)
+        with pytest.raises(ValueError, match="width divisible by 32"):
+            _produce("silu", rows, torch.zeros((33, 64), device="cuda", dtype=torch.bfloat16),
+                     torch.zeros((33, 64), device="cuda", dtype=torch.bfloat16))

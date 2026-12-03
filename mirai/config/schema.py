@@ -798,6 +798,7 @@ class MemoryConfig:
     sharq_selector: str = "element24"
     quant_grid_rotation_mode: str = "off"
     moe_fused_gated_mlp: bool = False
+    moe_fused_gated_mlp_backend: str = "reference"
     pytorch_grouped_mm_dw: bool = False
     pytorch_scaled_addmm: bool = False
     cudagraph_partition_memory_budget: int = 0
@@ -1852,6 +1853,7 @@ class TrainingConfig:
             "sharq_selector",
             "quant_grid_rotation_mode",
             "moe_fused_gated_mlp",
+            "moe_fused_gated_mlp_backend",
             "pytorch_grouped_mm_dw",
             "pytorch_scaled_addmm",
             "cudagraph_partition_memory_budget",
@@ -3974,6 +3976,7 @@ class TrainingConfig:
             sharq_selector=str(memory_table.get("sharq_selector", "element24")).strip().lower(),
             quant_grid_rotation_mode=str(memory_table.get("quant_grid_rotation_mode", "off")).strip().lower(),
             moe_fused_gated_mlp=bool(memory_table.get("moe_fused_gated_mlp", False)),
+            moe_fused_gated_mlp_backend=str(memory_table.get("moe_fused_gated_mlp_backend", "reference")).strip().lower(),
             pytorch_grouped_mm_dw=bool(memory_table.get("pytorch_grouped_mm_dw", False)),
             pytorch_scaled_addmm=bool(memory_table.get("pytorch_scaled_addmm", False)),
             cudagraph_partition_memory_budget=int(memory_table.get("cudagraph_partition_memory_budget", 0)),
@@ -4246,6 +4249,10 @@ class TrainingConfig:
             or optimizer.in_backward_expert_step or bool(memory_cfg.expert_precision_plan_path.strip())
         ):
             raise ConfigError("INT8 MXFP4 requires uniform compressed MXFP4 direct-routed experts, the grouped reference backend and standard autograd without conflicting expert overrides.")
+        if memory_cfg.moe_fused_gated_mlp_backend not in {"reference", "cudnn"}:
+            raise ConfigError("memory.moe_fused_gated_mlp_backend must be reference or cudnn.")
+        if memory_cfg.moe_fused_gated_mlp_backend == "cudnn" and not memory_cfg.moe_fused_gated_mlp:
+            raise ConfigError("memory.moe_fused_gated_mlp_backend='cudnn' requires memory.moe_fused_gated_mlp=true.")
         if memory_cfg.moe_fused_gated_mlp and (
             memory_cfg.frozen_weight_quantization.strip().lower() not in {"int8", "mxfp4", "nvfp4"}
             or memory_cfg.expert_weight_access.strip().lower() not in {"active_dequant", "chunked_dequant"}

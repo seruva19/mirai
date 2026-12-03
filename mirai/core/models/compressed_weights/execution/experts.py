@@ -2146,6 +2146,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         if policy.moe_fused_gated_mlp:
             if _force_reference:
                 raise RuntimeError("The gated MLP option is incompatible with another reference override.")
+            if policy.moe_fused_gated_mlp_backend == "cudnn":
+                from .cudnn_gated import run_cudnn_gated_routed
+
+                return run_cudnn_gated_routed(self, tokens, top_scores, top_indices, policy)
             return self._run_gated_reference(tokens, top_scores, top_indices, policy)
         temporal = getattr(self, "_temporal_expert_run", None)
         if temporal is not None:
