@@ -107,6 +107,7 @@ def initialize_trainer_runtime(*, config: TrainingConfig, pipeline: Any) -> Trai
     moe_optimization_policy = replace(
         MoEOptimizationPolicy.from_memory_config(config.memory),
         pact_nvfp4_dataflow=bool(config.adapter.pact_nvfp4_dataflow),
+        pact_nvfp4_compiled_backward=bool(config.adapter.pact_nvfp4_compiled_backward),
     )
     # Publish the config-derived MoE policy for compressed-weight execution.
     set_active_moe_optimization_policy(moe_optimization_policy)

@@ -2380,7 +2380,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
 
                 gate = project(names[0], rows)
                 up = project(names[1], rows)
-                hidden = pact_nonlinear(gate, up, self.expert_mlp_spec.activation, recipe)
+                hidden = pact_nonlinear(gate, up, self.expert_mlp_spec.activation, recipe,
+                                        compiled_backward=policy.pact_nvfp4_compiled_backward)
                 value = project(names[2], hidden)
                 weighted = value.float() * top_scores[token_ids, slots].float().unsqueeze(-1)
                 output = output.index_add(0, token_ids, weighted)

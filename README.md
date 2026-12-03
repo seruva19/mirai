@@ -778,8 +778,8 @@ configuration and compatibility rules are documented in
   [(paper)](https://arxiv.org/abs/2407.05000)
 - **PACT NVFP4 expert LoRA reference** — Experimental, default-off packed
   activation and frozen-weight execution for resident direct-routed experts.
-  Offline activation-aware calibration and a separately quantized backward
-  layout are available; see [`pact_nvfp4_dataflow`](CONFIG_REFERENCE.md#pact_nvfp4_dataflow)
+  Offline activation-aware calibration, a separately quantized backward
+  layout and an optional compiled nonlinear backward are available; see [`pact_nvfp4_dataflow`](CONFIG_REFERENCE.md#pact_nvfp4_dataflow)
   for supported hosts, numerical contracts and evaluation requirements.
   [(paper)](https://arxiv.org/abs/2610.25048)
 - **FP4 training references** — Experimental, default-off stochastic

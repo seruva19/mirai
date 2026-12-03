@@ -840,6 +840,8 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         MoEOptimizationPolicy.from_memory_config(config.memory)
     except ValueError as exc:
         errors.append(str(exc))
+    _check(not config.adapter.pact_nvfp4_compiled_backward or config.adapter.pact_nvfp4_dataflow,
+           "PACT compiled backward requires the PACT dataflow.")
     if config.adapter.pact_nvfp4_dataflow:
         _check(str(config.adapter.type).strip().lower() == "lora"
                and str(config.memory.frozen_weight_quantization).strip().lower() == "nvfp4"

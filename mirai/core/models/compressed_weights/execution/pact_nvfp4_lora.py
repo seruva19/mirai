@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import lru_cache
+import importlib.util
 from math import prod
 import math
 from typing import Any, Callable
@@ -20,6 +22,8 @@ from torch.autograd.function import once_differentiable
 
 from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
     MicroscalingMeta,
+    _decode_e2m1,
+    _decode_e4m3,
     dequantize_microscaling,
     normalize_nvfp4_scale_rule,
     quantize_microscaling,
@@ -405,9 +409,78 @@ def _unpack_branch(mask: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
             .reshape(shape).bool())
 
 
+def _pact_nonlinear_derivative(grad, gate, up, activation, gate_active, below, above):
+    """Apply the PACT surrogate derivative to decoded FP32 values and original masks."""
+    if activation == "silu":
+        sigmoid = torch.sigmoid(gate)
+        return (grad * up * (sigmoid + gate * sigmoid * (1 - sigmoid)),
+                grad * gate * sigmoid)
+    gate = torch.where(gate_active, gate.clamp(max=7.0), 7.0)
+    sigmoid = torch.sigmoid(1.702 * gate)
+    deriv = (sigmoid + 1.702 * gate * sigmoid * (1 - sigmoid)) * gate_active
+    if up is None:
+        return grad * deriv, None
+    up = torch.where(below, -7.0, torch.where(above, 7.0, up.clamp(-7.0, 7.0)))
+    return grad * deriv * (up + 1.0), grad * gate * sigmoid * ~(below | above)
+
+
+def _pact_nonlinear_decode(codes, scales, global_scale, shape):
+    # Interleave the low and high nibbles from each byte in NVFP4 block order.
+    values = torch.stack((codes & 0x0F, codes >> 4), dim=-1).reshape(-1, 16)
+    decoded_scale = _decode_e4m3(scales) * global_scale
+    return (_decode_e2m1(values) * decoded_scale.unsqueeze(-1)).reshape(shape)
+
+
+def _pact_nonlinear_mask(mask, shape):
+    # PACT's 16-aligned rows always fill every byte of the saved branch mask.
+    shifts = torch.arange(8, device=mask.device, dtype=torch.uint8)
+    return (((mask.unsqueeze(-1) >> shifts) & 1).reshape(shape).bool())
+
+
+def _pact_nonlinear_tensor_backward(grad_output, gate_codes, gate_scales, gate_global,
+                                    up_codes, up_scales, up_global, gate_mask, below_mask,
+                                    above_mask, activation):
+    shape = tuple(grad_output.shape)
+    gate = _pact_nonlinear_decode(gate_codes, gate_scales, gate_global, shape)
+    up = None if up_codes is None else _pact_nonlinear_decode(up_codes, up_scales, up_global, shape)
+    gate_active = None if gate_mask is None else _pact_nonlinear_mask(gate_mask, shape)
+    below = None if below_mask is None else _pact_nonlinear_mask(below_mask, shape)
+    above = None if above_mask is None else _pact_nonlinear_mask(above_mask, shape)
+    return _pact_nonlinear_derivative(grad_output.float(), gate, up, activation, gate_active, below, above)
+
+
+def _require_compiled_pact_runtime(device):
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 0):
+        raise RuntimeError("PACT compiled backward requires an SM120 CUDA device.")
+    if (not callable(getattr(torch, "compile", None)) or not hasattr(torch, "compiler")
+            or not callable(getattr(torch.compiler, "is_compiling", None))
+            or importlib.util.find_spec("triton") is None):
+        raise RuntimeError("PACT compiled backward requires torch.compile with CUDA Triton support.")
+    from torch import _dynamo
+
+    if _dynamo.config.suppress_errors:
+        raise RuntimeError("PACT compiled backward requires torch._dynamo.config.suppress_errors=False.")
+
+
+@lru_cache(maxsize=3)
+def _compiled_pact_nonlinear_backward(activation):
+    def graph(grad_output, gate_codes, gate_scales, gate_global, up_codes, up_scales,
+              up_global, gate_mask, below_mask, above_mask, output_dtype):
+        # A compiler fallback must never silently execute this graph eagerly.
+        if not torch.compiler.is_compiling():
+            raise RuntimeError("PACT compiled backward cannot fall back to eager execution.")
+        dg, du = _pact_nonlinear_tensor_backward(
+            grad_output, gate_codes, gate_scales, gate_global, up_codes, up_scales,
+            up_global, gate_mask, below_mask, above_mask, activation,
+        )
+        return dg.to(output_dtype), None if du is None else du.to(output_dtype)
+
+    return torch.compile(graph, backend="inductor", fullgraph=True, dynamic=True)
+
+
 class _PactNonlinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, gate, up, activation, recipe):
+    def forward(ctx, gate, up, activation, recipe, compiled_backward):
         g = gate.float()
         if activation == "silu":
             result = F.silu(g) * up.float()
@@ -425,40 +498,45 @@ class _PactNonlinear(torch.autograd.Function):
             masks.extend((_pack_branch(up < -7.0), _pack_branch(up > 7.0)))
         ctx.save_for_backward(*gp.tensors(), *(up_p.tensors() if up_p is not None else ()), *masks)
         ctx.meta, ctx.recipe, ctx.activation, ctx.dtype = gp.meta, recipe, activation, gate.dtype
+        ctx.compiled_backward = compiled_backward
         return result.to(gate.dtype)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output):
         saved = ctx.saved_tensors
-        gate = PactTensor(*saved[:3], ctx.meta, ctx.recipe).decode(dtype=torch.float32, device=grad_output.device)
         is_gated = ctx.activation != "gelu7"
-        up = (PactTensor(*saved[3:6], ctx.meta, ctx.recipe).decode(dtype=torch.float32, device=grad_output.device)
-              if is_gated else None)
         offset = 6 if is_gated else 3
-        grad = grad_output.float()
-        if ctx.activation == "silu":
-            sigmoid = torch.sigmoid(gate)
-            dg = grad * up * (sigmoid + gate * sigmoid * (1 - sigmoid))
-            du = grad * gate * sigmoid
+        gate_mask = saved[offset] if ctx.activation != "silu" else None
+        below = saved[offset + 1] if ctx.activation == "swiglu7" else None
+        above = saved[offset + 2] if ctx.activation == "swiglu7" else None
+        if ctx.compiled_backward:
+            # The flag may have changed since forward; never accept an eager fallback.
+            _require_compiled_pact_runtime(grad_output.device)
+            up_tensors = saved[3:6] if is_gated else (None, None, None)
+            try:
+                dg, du = _compiled_pact_nonlinear_backward(ctx.activation)(
+                    grad_output, *saved[:3], *up_tensors, gate_mask, below, above, ctx.dtype,
+                )
+            except Exception as exc:
+                raise RuntimeError("PACT compiled nonlinear backward failed; eager fallback is disabled.") from exc
         else:
-            gate_active = _unpack_branch(saved[offset], ctx.meta.shape)
-            gate = torch.where(gate_active, gate.clamp(max=7.0), 7.0)
-            sigmoid = torch.sigmoid(1.702 * gate)
-            deriv = (sigmoid + 1.702 * gate * sigmoid * (1 - sigmoid)) * gate_active
-            if up is None:
-                dg, du = grad * deriv, None
-            else:
-                below = _unpack_branch(saved[offset + 1], ctx.meta.shape)
-                above = _unpack_branch(saved[offset + 2], ctx.meta.shape)
-                up = torch.where(below, -7.0, torch.where(above, 7.0, up.clamp(-7.0, 7.0)))
-                dg = grad * deriv * (up + 1.0)
-                du = grad * gate * sigmoid * ~(below | above)
-        return dg.to(ctx.dtype), None if du is None else du.to(ctx.dtype), None, None
+            gate = PactTensor(*saved[:3], ctx.meta, ctx.recipe).decode(dtype=torch.float32, device=grad_output.device)
+            up = (PactTensor(*saved[3:6], ctx.meta, ctx.recipe).decode(dtype=torch.float32, device=grad_output.device)
+                  if is_gated else None)
+            dg, du = _pact_nonlinear_derivative(
+                grad_output.float(), gate, up, ctx.activation,
+                None if gate_mask is None else _unpack_branch(gate_mask, ctx.meta.shape),
+                None if below is None else _unpack_branch(below, ctx.meta.shape),
+                None if above is None else _unpack_branch(above, ctx.meta.shape),
+            )
+            dg = dg.to(ctx.dtype)
+            du = None if du is None else du.to(ctx.dtype)
+        return dg, du, None, None, None
 
 
 def pact_nonlinear(gate: torch.Tensor, up: torch.Tensor | None, activation: str,
-                   recipe: PactRecipe = DEFAULT_PACT_RECIPE) -> torch.Tensor:
+                   recipe: PactRecipe = DEFAULT_PACT_RECIPE, *, compiled_backward: bool = False) -> torch.Tensor:
     """BF16/FP32 forward with packed backward state and exact clamp-branch masks."""
     if activation not in {"silu", "swiglu7", "gelu7"}:
         raise ValueError("PACT activation must be silu, swiglu7 or gelu7")
@@ -466,6 +544,13 @@ def pact_nonlinear(gate: torch.Tensor, up: torch.Tensor | None, activation: str,
             or (activation == "gelu7") != (up is None)
             or (up is not None and (up.shape != gate.shape or up.dtype != gate.dtype or up.device != gate.device))):
         raise ValueError("PACT gate/up operands do not match the activation")
+    if compiled_backward:
+        if not gate.numel():
+            raise ValueError("PACT compiled backward requires nonempty gate/up tensors.")
+        _require_compiled_pact_runtime(gate.device)
+        if (gate.ndim != 2 or gate.dtype not in (torch.float32, torch.bfloat16)
+                or not gate.is_contiguous() or (up is not None and not up.is_contiguous())):
+            raise ValueError("PACT compiled backward requires contiguous 2-D FP32 or BF16 gate/up tensors.")
     if not gate.numel():
         return gate if up is None else gate * up
-    return _PactNonlinear.apply(gate, up, activation, recipe)
+    return _PactNonlinear.apply(gate, up, activation, recipe, bool(compiled_backward))

@@ -272,6 +272,7 @@ class MoEOptimizationPolicy:
     quant_grid_rotation_mode: str = "off"
     moe_fused_gated_mlp: bool = False
     pact_nvfp4_dataflow: bool = False
+    pact_nvfp4_compiled_backward: bool = False
     pytorch_grouped_mm_dw: bool = False
     pytorch_scaled_addmm: bool = False
     moe_routed_gemm: str = "disabled"
@@ -458,6 +459,9 @@ class MoEOptimizationPolicy:
         object.__setattr__(self, "quant_grid_rotation_mode", quant_grid_rotation_mode)
         object.__setattr__(self, "moe_fused_gated_mlp", bool(self.moe_fused_gated_mlp))
         object.__setattr__(self, "pact_nvfp4_dataflow", bool(self.pact_nvfp4_dataflow))
+        object.__setattr__(self, "pact_nvfp4_compiled_backward", bool(self.pact_nvfp4_compiled_backward))
+        if self.pact_nvfp4_compiled_backward and not self.pact_nvfp4_dataflow:
+            raise ValueError("PACT compiled backward requires the PACT dataflow.")
         object.__setattr__(self, "moe_routed_gemm", routed_gemm)
         object.__setattr__(self, "moe_routed_gemm_tuning", routed_tuning)
         object.__setattr__(self, "moe_routed_gemm_cache_path", routed_cache_path)

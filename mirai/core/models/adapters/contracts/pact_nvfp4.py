@@ -6,11 +6,13 @@ import weakref
 import pytest
 import torch
 
-from mirai.config.schema import TrainingConfig
+from mirai.config.schema import ConfigError, TrainingConfig
 from mirai.core.models.compressed_weights.execution.active_expert_lora import ActiveExpertLoRA
 from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
+from mirai.core.models.compressed_weights.execution import pact_nvfp4_lora as pact_execution
 from mirai.core.models.compressed_weights.execution.pact_nvfp4_lora import (
     PactForwardCache, PactRecipe, PactResidentWeightCache, PactWeightLayouts,
+    _compiled_pact_nonlinear_backward, _pact_nonlinear_tensor_backward,
     pact_cache_residency, pact_lora_linear, pact_nonlinear, pact_rmsnorm, pack_pact_tensor,
 )
 from mirai.core.models.compressed_weights.quantization.pact_gptq import (
@@ -150,6 +152,142 @@ def test_nonlinear_preserves_forward_and_clamp_branches(activation):
         if activation == "swiglu7":
             assert torch.all(grads[1][up.detach().abs() > 7] == 0)
             assert torch.all(grads[1][up.detach().abs() == 7] != 0)
+
+
+@pytest.mark.parametrize("activation", ["silu", "swiglu7", "gelu7"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(1, 16), (3, 32)])
+def test_nonlinear_packed_tensor_backward_matches_independent_gradient_oracle(activation, dtype, shape):
+    gate_values = torch.tensor([6.99, 7.0, 7.01, 8.0, -8.0, -0.5, 0.0, 1.0,
+                                3.0, -1.0, 7.0, 8.0, 6.0, -3.0, 2.0, 0.5])
+    up_values = torch.tensor([-7.01, -7.0, -6.99, -8.0, 6.99, 7.0, 7.01, 8.0,
+                              0.0, 2.0, -7.0, 7.0, -8.0, 8.0, -1.0, 3.0])
+    count = shape[0] * shape[1]
+    gate = gate_values.repeat((count + 15) // 16)[:count].reshape(shape).to(dtype).requires_grad_()
+    up = up_values.repeat((count + 15) // 16)[:count].reshape(shape).to(dtype).requires_grad_()
+    dy = torch.linspace(-1, 1, count).reshape(shape).to(dtype)
+    gated = activation != "gelu7"
+    output = pact_nonlinear(gate, up if gated else None, activation)
+    saved = output.grad_fn.saved_tensors
+    assert all(t.dtype != torch.bfloat16 for t in saved)
+    assert saved[0].dtype == saved[1].dtype == torch.uint8
+    assert saved[0].shape == (count // 16, 8)
+    offset = 6 if gated else 3
+    masks = ((saved[offset] if activation != "silu" else None),
+             (saved[offset + 1] if activation == "swiglu7" else None),
+             (saved[offset + 2] if activation == "swiglu7" else None))
+    raw = _pact_nonlinear_tensor_backward(dy, *saved[:3],
+                                          *(saved[3:6] if gated else (None, None, None)),
+                                          *masks, activation)
+    gate_hat = _decode(pack_pact_tensor(gate.detach()))
+    up_hat = _decode(pack_pact_tensor(up.detach())) if gated else None
+    grad = dy.float()
+    if activation == "silu":
+        sigmoid = gate_hat.sigmoid()
+        expected = (grad * up_hat * (sigmoid + gate_hat * sigmoid * (1 - sigmoid)),
+                    grad * gate_hat * sigmoid)
+    else:
+        active = gate.detach() <= 7.0
+        gate_hat = torch.where(active, gate_hat.clamp(max=7.0), 7.0)
+        sigmoid = (1.702 * gate_hat).sigmoid()
+        deriv = (sigmoid + 1.702 * gate_hat * sigmoid * (1 - sigmoid)) * active
+        if gated:
+            below, above = up.detach() < -7.0, up.detach() > 7.0
+            up_hat = torch.where(below, -7.0, torch.where(above, 7.0, up_hat.clamp(-7.0, 7.0)))
+            expected = (grad * deriv * (up_hat + 1.0), grad * gate_hat * sigmoid * ~(below | above))
+        else:
+            expected = (grad * deriv, None)
+    inputs = (gate, up) if gated else (gate,)
+    actual = torch.autograd.grad(output, inputs, dy)
+    for index, gradient in enumerate(actual):
+        torch.testing.assert_close(raw[index], expected[index], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(gradient, expected[index].to(dtype), rtol=1e-5, atol=1e-5)
+        assert gradient.dtype == dtype
+    if not gated:
+        assert raw[1] is None
+
+
+def test_nonlinear_once_differentiable_and_compilation_gates(monkeypatch):
+    gate = torch.ones(1, 16, requires_grad=True)
+    up = torch.ones_like(gate, requires_grad=True)
+    dy = torch.ones_like(gate, requires_grad=True)
+    output = pact_nonlinear(gate, up, "swiglu7")
+    (dg,) = torch.autograd.grad(output, gate, dy, create_graph=True)
+    with pytest.raises(RuntimeError, match="differentiate twice"):
+        torch.autograd.grad(dg.sum(), dy)
+    (plain_dg,) = torch.autograd.grad(pact_nonlinear(gate, up, "silu"), gate,
+                                      torch.ones_like(gate), create_graph=True)
+    assert not plain_dg.requires_grad
+    with torch.no_grad():
+        assert not pact_nonlinear(gate, up, "silu").requires_grad
+    with pytest.raises(RuntimeError, match="SM120"):
+        pact_nonlinear(gate, up, "silu", compiled_backward=True)
+    config = TrainingConfig.from_dict({})
+    assert not config.adapter.pact_nvfp4_compiled_backward
+    with pytest.raises(ConfigError, match="requires adapter.pact_nvfp4_dataflow"):
+        TrainingConfig.from_dict({"adapter": {"pact_nvfp4_compiled_backward": True}})
+    with pytest.raises(ConfigError, match="must be a boolean"):
+        TrainingConfig.from_dict({"adapter": {"pact_nvfp4_compiled_backward": "true"}})
+    with pytest.raises(ValueError, match="requires the PACT dataflow"):
+        MoEOptimizationPolicy(pact_nvfp4_compiled_backward=True)
+    enabled = TrainingConfig.from_dict({"adapter": {"pact_nvfp4_dataflow": True,
+                                                    "pact_nvfp4_compiled_backward": True}})
+    assert enabled.adapter.pact_nvfp4_compiled_backward
+
+    calls = []
+    monkeypatch.setattr(torch, "compile", lambda graph, **kwargs: calls.append(kwargs) or graph)
+    _compiled_pact_nonlinear_backward.cache_clear()
+    try:
+        compiled = _compiled_pact_nonlinear_backward("silu")
+        with pytest.raises(RuntimeError, match="cannot fall back"):
+            compiled(*([None] * 11))
+        assert calls == [{"backend": "inductor", "fullgraph": True, "dynamic": True}]
+    finally:
+        _compiled_pact_nonlinear_backward.cache_clear()
+
+
+def test_compiled_nonlinear_runtime_rejects_suppressed_errors(monkeypatch):
+    from torch import _dynamo
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (12, 0))
+    monkeypatch.setattr(pact_execution.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(_dynamo.config, "suppress_errors", True)
+    with pytest.raises(RuntimeError, match="suppress_errors=False"):
+        pact_execution._require_compiled_pact_runtime(torch.device("cuda"))
+
+
+def test_direct_route_passes_opt_in_to_nonlinear_backward(monkeypatch):
+    host = _host()
+    x_base = torch.randn(4, 16)
+    score_base = torch.rand(4, 1)
+    indices = torch.tensor([[0], [1], [1], [0]])
+    calls = []
+
+    def tensor_graph(activation):
+        calls.append(activation)
+        def run(*args):
+            dg, du = _pact_nonlinear_tensor_backward(*args[:-1], activation)
+            return dg.to(args[-1]), None if du is None else du.to(args[-1])
+        return run
+
+    monkeypatch.setattr(pact_execution, "_require_compiled_pact_runtime", lambda _device: None)
+    monkeypatch.setattr(pact_execution, "_compiled_pact_nonlinear_backward", tensor_graph)
+
+    def run(compiled):
+        x = x_base.clone().requires_grad_()
+        scores = score_base.clone().requires_grad_()
+        with active_moe_optimization_policy(MoEOptimizationPolicy(
+                pact_nvfp4_dataflow=True, pact_nvfp4_compiled_backward=compiled)):
+            output = host.run_direct_routed(x, scores, indices)
+            grads = torch.autograd.grad(output.square().mean(), (x, scores, *host.parameters()))
+        return output, grads
+
+    eager, eager_grads = run(False)
+    actual, actual_grads = run(True)
+    assert len(calls) == 2
+    torch.testing.assert_close(actual, eager, rtol=0, atol=0)
+    for left, right in zip(actual_grads, eager_grads):
+        torch.testing.assert_close(left, right, rtol=1e-5, atol=1e-5)
 
 
 def test_resident_generations_invalidate_all_experts_and_move_clears():

@@ -571,6 +571,7 @@ class AdapterConfig:
     use_lora_fa: bool = False
     use_dora: bool = False
     pact_nvfp4_dataflow: bool = False
+    pact_nvfp4_compiled_backward: bool = False
     expert_tensor_lora_backend: str = "weight_space"
     init_from: str = ""
     rank_dropout: float = 0.0
@@ -1631,6 +1632,7 @@ class TrainingConfig:
             "use_lora_fa",
             "use_dora",
             "pact_nvfp4_dataflow",
+            "pact_nvfp4_compiled_backward",
             "expert_tensor_lora_backend",
             "init_from",
             "rank_dropout",
@@ -1672,6 +1674,10 @@ class TrainingConfig:
             raise ConfigError("adapter.selected_expert_mixed_roles must be a boolean.")
         if not isinstance(adapter_table.get("pact_nvfp4_dataflow", False), bool):
             raise ConfigError("adapter.pact_nvfp4_dataflow must be a boolean.")
+        if not isinstance(adapter_table.get("pact_nvfp4_compiled_backward", False), bool):
+            raise ConfigError("adapter.pact_nvfp4_compiled_backward must be a boolean.")
+        if adapter_table.get("pact_nvfp4_compiled_backward", False) and not adapter_table.get("pact_nvfp4_dataflow", False):
+            raise ConfigError("adapter.pact_nvfp4_compiled_backward requires adapter.pact_nvfp4_dataflow.")
         lr_multipliers_raw = adapter_table.get("lr_multipliers", {})
         if not isinstance(lr_multipliers_raw, dict):
             raise ConfigError("Expected table at 'adapter.lr_multipliers'.")
@@ -3483,6 +3489,7 @@ class TrainingConfig:
             use_lora_fa=bool(adapter_table.get("use_lora_fa", False)),
             use_dora=bool(adapter_table.get("use_dora", False)),
             pact_nvfp4_dataflow=bool(adapter_table.get("pact_nvfp4_dataflow", False)),
+            pact_nvfp4_compiled_backward=bool(adapter_table.get("pact_nvfp4_compiled_backward", False)),
             expert_tensor_lora_backend=str(
                 adapter_table.get("expert_tensor_lora_backend", "weight_space")
             ).strip().lower(),
