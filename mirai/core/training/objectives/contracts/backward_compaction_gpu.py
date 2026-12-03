@@ -55,6 +55,33 @@ def test_native_grouped_cuda_matches_per_expert_compaction_and_batches(dtype, mo
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the configured remote GPU")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_native_grouped_cuda_streamed_ranking_preserves_gradients(dtype, monkeypatch):
+    from mirai.core.training.objectives import backward_compaction as compaction
+
+    monkeypatch.setattr(compaction, "_GROUPED_STAGING_BYTES", 200)
+    values = torch.ones((64, 1), dtype=dtype, device="cuda")
+    for row, score in ((6, 9), (18, 9), (24, 10), (29, 9), (43, 9), (49, 11), (58, 9)):
+        values[row] = score
+    grad_output = torch.ones_like(values)
+    selected = compaction._rank_native_rows(values, grad_output, 4, reserved_bytes=0)
+    assert selected.tolist() == [49, 24, 6, 18]
+
+    activations = tuple(values.clone().requires_grad_() for _ in range(4))
+    weight = torch.nn.Parameter(torch.full((4, 1, 1), 2.0, device="cuda"))
+    outputs = tuple(x @ weight[index].detach().to(dtype).t()
+                    for index, x in enumerate(activations))
+    operands = tuple(value for pair in zip(activations, outputs) for value in pair)
+    ranked_outputs = compaction._NativeGroupedGradient.apply(
+        weight, (0, 1, 2, 3), 4 / 64, False, *operands,
+    )
+    sum(output.sum() for output in ranked_outputs).backward()
+    torch.testing.assert_close(weight.grad, torch.full_like(weight, 39), rtol=0, atol=0)
+    for activation in activations:
+        torch.testing.assert_close(activation.grad, torch.full_like(activation, 2), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the configured remote GPU")
 @pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_native_grouped_tiled_fp4_matches_dense_harvest_cuda(format, dtype):

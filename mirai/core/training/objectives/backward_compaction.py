@@ -155,24 +155,82 @@ _GROUPED_MATRIX_TILE = 512
 _GROUPED_PRODUCER_TILE_ELEMENTS = 4096
 
 
+def _native_rank_plan(rows, keep, row_bytes, reserved_bytes):
+    """Choose a scoring chunk within the explicit score/index staging bound."""
+    full_fixed = reserved_bytes + rows * 12 + keep * 8
+    full_chunk = (_GROUPED_STAGING_BYTES - full_fixed) // row_bytes
+    if full_chunk >= 1:
+        return False, min(rows, full_chunk)
+
+    def fits(chunk):
+        selected = min(keep, chunk)
+        merged = keep + selected
+        # A frontier contains FP32 scores and int64 indices. Account for the
+        # score sort, compact chunk, concatenated merge, merge sort, and both
+        # new frontier tensors while their inputs still exist.
+        peak = max(
+            keep * 12 + chunk * row_bytes,
+            keep * 12 + chunk * 12 + selected * 8,
+            merged * 24,
+            merged * 20 + keep * 8,
+            merged * 12 + keep * 20,
+        )
+        return reserved_bytes + peak <= _GROUPED_STAGING_BYTES
+
+    low, high = 0, rows
+    while low < high:
+        chunk = (low + high + 1) // 2
+        if fits(chunk):
+            low = chunk
+        else:
+            high = chunk - 1
+    return (True, low) if low else None
+
+
 def _rank_native_rows(activation, grad_output, keep, reserved_bytes):
     """Rank one stably routed expert while bounding explicit scoring buffers."""
     rows = activation.shape[0]
-    # Existing selections, scores, sort indices and the new compact indices can
-    # coexist. PyTorch's internal sort workspace is outside this bound.
-    fixed = reserved_bytes + rows * (4 + 8) + keep * 8
+    if not keep:
+        return torch.empty(0, dtype=torch.int64, device=activation.device)
+    activation = activation.detach()
+    grad_output = grad_output.detach()
     row_bytes = (max(activation.shape[1], grad_output.shape[1]) + 3) * 4
-    chunk = (_GROUPED_STAGING_BYTES - fixed) // row_bytes
-    if chunk < 1:
+    plan = _native_rank_plan(rows, keep, row_bytes, reserved_bytes)
+    if plan is None:
         raise ValueError("LRMoE grouped scoring exceeds the staging buffer limit")
-    scores = torch.empty(rows, dtype=torch.float32, device=activation.device)
+    stream, chunk = plan
+    # PyTorch's internal sort workspace is outside the explicit staging bound.
+    if not stream:
+        scores = torch.empty(rows, dtype=torch.float32, device=activation.device)
+        for start in range(0, rows, chunk):
+            stop = min(rows, start + chunk)
+            scores[start:stop] = (activation[start:stop].float().norm(dim=1)
+                                  * grad_output[start:stop].float().norm(dim=1))
+        return torch.argsort(scores, descending=True, stable=True)[:keep].clone()
+
+    frontier = None
     for start in range(0, rows, chunk):
         stop = min(rows, start + chunk)
-        scores[start:stop] = (activation[start:stop].float().norm(dim=1)
-                              * grad_output[start:stop].float().norm(dim=1))
-    # Native dispatch is stable, so a stable score sort breaks ties by the
-    # original flattened assignment slot, including duplicate routes.
-    return torch.argsort(scores, descending=True, stable=True)[:keep].clone()
+        scores = (activation[start:stop].float().norm(dim=1)
+                  * grad_output[start:stop].float().norm(dim=1))
+        count = min(keep, stop - start)
+        indices = torch.argsort(scores, descending=True, stable=True)[:count].clone()
+        selected_scores = scores.index_select(0, indices)
+        indices.add_(start)
+        del scores
+        if frontier is None:
+            frontier = (selected_scores, indices)
+            del selected_scores, indices
+            continue
+
+        # Previous chunks precede this chunk on ties, preserving route order.
+        merged_scores = torch.cat((frontier[0], selected_scores))
+        merged_indices = torch.cat((frontier[1], indices))
+        del frontier, selected_scores, indices
+        order = torch.argsort(merged_scores, descending=True, stable=True)[:keep].clone()
+        frontier = (merged_scores.index_select(0, order), merged_indices.index_select(0, order))
+        del merged_scores, merged_indices, order
+    return frontier[1]
 
 
 def _validated_grouped_native_operands(activations, grad_outputs, expert_ids, device):
@@ -333,10 +391,13 @@ def _grouped_native_weight_gradient(
                 index_bytes = size * keep * 8
                 product_bytes = 2 * size * tile_in * tile_out * element_bytes
                 row_bytes = (size * (tile_in + tile_out) + max(tile_in, tile_out)) * element_bytes
-                score_fixed = index_bytes + max(x.shape[0] for _, x, _ in group) * 12
                 score_row = (max(in_features, out_features) + 3) * 4
+                score_fits = all(
+                    _native_rank_plan(x.shape[0], keep, score_row, (size - 1) * keep * 8)
+                    is not None for _, x, _ in group
+                )
                 if (index_bytes + product_bytes + row_bytes <= _GROUPED_STAGING_BYTES
-                        and score_fixed + score_row <= _GROUPED_STAGING_BYTES):
+                        and score_fits):
                     break
                 size //= 2
             if not size:
@@ -362,6 +423,7 @@ def _grouped_native_weight_gradient(
                             chosen = selected[index][row_start:row_stop]
                             x_batch[index].copy_(x[:, in_start:in_stop].index_select(0, chosen))
                             dy_batch[index].copy_(dy[:, out_start:out_stop].index_select(0, chosen))
+                            del chosen
                         product = torch.bmm(dy_batch.transpose(1, 2), x_batch)
                         if total is None:
                             total = product

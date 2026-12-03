@@ -2977,8 +2977,10 @@ Reduction tiles can change FP32 summation order. The path does not establish a
 speed or memory improvement.
 
 The CUDA grouped path bounds explicit scoring, selected-index, packed-operand,
-cast/gather and matrix-product staging to 64 MiB per projection. Its limit does
-not include saved activations, the dense parameter-gradient result, other
+cast/gather and matrix-product staging to 64 MiB per projection. Scoring ranks
+rows in bounded chunks when a full score sort does not fit, preserving stable
+score order across chunks. Its limit does not include saved activations, the
+dense parameter-gradient result, other
 autograd tensors, the CUDA allocator, or PyTorch sort and GEMM workspace. A
 single unsupported scoring geometry is rejected rather than exceeding the
 staging limit. Grouped backward supports first-order gradients only. Saved
