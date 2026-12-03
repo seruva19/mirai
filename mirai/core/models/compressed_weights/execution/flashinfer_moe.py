@@ -619,11 +619,86 @@ class _NVFP4Runtime:
     wrapper: Any
 
 
+@dataclass
+class _SM12xPDLRuntime:
+    key: tuple[Any, ...]
+    stream: int
+    weights: Any
+    layer: Any
+
+
+def _build_sm12x_pdl_layer(api: Any, projections, *, device, top_k, capacity):
+    gate, up, down = projections
+    experts, intermediate, hidden = gate.shape
+    if up.shape != gate.shape or down.shape != (experts, hidden, intermediate):
+        raise ValueError("FlashInfer SM12x PDL requires uniform gate, up and down projection geometry.")
+    if hidden % 128 or intermediate % 128:
+        raise ValueError("FlashInfer SM12x PDL requires hidden and intermediate widths divisible by 128.")
+    gate_codes, gate_scales = _nvfp4_projection_view(gate, device, mode="nvfp4")
+    up_codes, up_scales = _nvfp4_projection_view(up, device, mode="nvfp4")
+    down_codes, down_scales = _nvfp4_projection_view(down, device, mode="nvfp4")
+    if not torch.equal(gate.global_scales, up.global_scales):
+        raise ValueError("FlashInfer SM12x PDL requires equal gate/up global scales per expert.")
+    activation = api.SwiGLU()
+    backend = api.SM12xNvfp4Config()
+    view = backend.prepare_weights(
+        torch.cat((up_codes, gate_codes), dim=1),
+        torch.cat((up_scales, gate_scales), dim=1).view(torch.float8_e4m3fn),
+        gate.global_scales, down_codes, down_scales.view(torch.float8_e4m3fn), down.global_scales,
+        num_local_experts=experts, hidden_size=hidden, intermediate_size=intermediate,
+        activation=activation, source_format="modelopt", device=device,
+    )
+    weights = api.MoEWeightPack()
+    weights.prepare_for("sm12x_nvfp4", view)
+    config = api.MoEConfig(
+        routing=api.RoutingConfig(num_experts=experts, top_k=top_k),
+        quant=api.QuantConfig(weight=api.QuantFormat.NVFP4, activation=api.QuantFormat.NVFP4),
+        experts=api.ExpertConfig(intermediate_size=intermediate), activation=activation,
+        backend=api.BackendOptions(candidates=(backend,)),
+        execution=api.ExecutionConfig(enable_pdl=True, tune_max_num_tokens=capacity),
+    )
+    return weights, api.MoELayer(config, device=device)
+
+
+def _execute_sm12x_pdl(experts, tokens, scores, indices, projections):
+    device = tokens.device
+    if torch.cuda.get_device_capability(device) not in {(12, 0), (12, 1)}:
+        raise RuntimeError("FlashInfer SM12x NVFP4 PDL requires SM120 or SM121.")
+    try:
+        import flashinfer
+        from flashinfer import fused_moe as api
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("FlashInfer 0.7.6 SM12x NVFP4 PDL is required.") from exc
+    if (str(getattr(flashinfer, "__version__", "")).split("+", 1)[0] != "0.7.6"
+            or not callable(getattr(api, "SM12xNvfp4Config", None))):
+        raise RuntimeError("FlashInfer 0.7.6 SM12x NVFP4 PDL is required.")
+    version = _source_version(projections)
+    stream = int(torch.cuda.current_stream(device).cuda_stream)
+    capacity, top_k = tokens.shape[0], indices.shape[1]
+    key = (device, version, top_k, capacity)
+    runtime = getattr(experts, "_flashinfer_sm12x_pdl_runtime", None)
+    if runtime is not None and runtime.key[0] == device and runtime.stream != stream:
+        raise RuntimeError("FlashInfer SM12x PDL workspace is bound to a different CUDA stream.")
+    if runtime is None or version is None or runtime.key != key:
+        experts.__dict__.pop("_flashinfer_sm12x_pdl_runtime", None)
+        weights, layer = _build_sm12x_pdl_layer(api, projections, device=device, top_k=top_k, capacity=capacity)
+        runtime = _SM12xPDLRuntime(key, stream, weights, layer)
+        experts._flashinfer_sm12x_pdl_runtime = runtime
+    activations = api.MoEActivationPack(
+        hidden_states_q=tokens.contiguous(), hidden_states_scale=None,
+        topk_ids=indices.to(torch.int32).contiguous(), topk_weights=scores.float().contiguous(),
+    )
+    output = runtime.layer(activations, runtime.weights)
+    if output.shape != tokens.shape or output.dtype != tokens.dtype or output.device != device:
+        raise RuntimeError("FlashInfer SM12x PDL returned an incompatible output.")
+    return output
+
+
 def execute_nvfp4_experts(experts: Any, tokens: torch.Tensor, scores: torch.Tensor,
                           indices: torch.Tensor, *, mode: str,
                           graph_plan: B12xGraphPlan | None = None) -> torch.Tensor:
     """Execute a resident inference-only NVFP4 gated MLP using B12x."""
-    if mode not in {"nvfp4", "w4a16"} or experts._quant_format != "nvfp4":
+    if mode not in {"nvfp4", "w4a16", "sm12x_pdl"} or experts._quant_format != "nvfp4":
         raise RuntimeError("FlashInfer NVFP4 requires NVFP4 storage and a supported mode.")
     spec = experts.expert_mlp_spec
     if spec.activation != "silu" or not spec.uses_gated_product:
@@ -662,6 +737,10 @@ def execute_nvfp4_experts(experts: Any, tokens: torch.Tensor, scores: torch.Tens
     top_k = int(indices.shape[1])
     if nvfp4_preparation_bytes(gate.shape, int(tokens.shape[0]), top_k) > _MAX_NVFP4_PREPARATION_BYTES:
         raise RuntimeError("FlashInfer NVFP4 preparation estimate exceeds 4 GiB.")
+    if mode == "sm12x_pdl":
+        if graph_plan is not None:
+            raise RuntimeError("FlashInfer SM12x PDL does not support Mirai CUDA Graph replay.")
+        return _execute_sm12x_pdl(experts, tokens, scores, indices, projections)
     wrapper_type, convert = _flashinfer_api(tokens.device)
     if graph_plan is not None:
         result = graph_plan.try_run(experts, tokens, scores, indices, projections, mode=mode,

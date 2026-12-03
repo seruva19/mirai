@@ -5796,7 +5796,7 @@ Optional EAQuant calibration artifact consumed while frozen router INT8 storage 
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `torch`, `rotated_int8`, `w4a8_int8`, `compiled_packed`, `megablocks`, `grouped`, `flashinfer`, `flashinfer_nvfp4`, `flashinfer_nvfp4_w4a16`, `flashinfer_nvfp4_lora`, `flashinfer_grouped` ([`kernels.py`](mirai/core/moe/runtime/kernels.py))
+- **Allowed / range:** `auto`, `torch`, `rotated_int8`, `w4a8_int8`, `compiled_packed`, `megablocks`, `grouped`, `flashinfer`, `flashinfer_nvfp4`, `flashinfer_nvfp4_w4a16`, `flashinfer_nvfp4_sm12x_pdl`, `flashinfer_nvfp4_lora`, `flashinfer_grouped` ([`kernels.py`](mirai/core/moe/runtime/kernels.py))
 
 MoE execution backend. `rotated_int8` requires INT8 frozen weights with chunked access and moves the stored-weight rotation onto activations before batched multiplication. `compiled_packed` uses shape-specialized TorchInductor decode kernels for GGUF IQ4/IQ3 or microscaling storage (`mxfp8_e4m3`, MXFP4, NVFP4) before grouped GEMM and fails if compilation is unavailable. `megablocks` requires `megablocks.ops` and `grouped_gemm`. `grouped` selects a model-family-owned grouped-GEMM expert seam and has no generic implementation; MAGI-2 Preview implements it for training with frozen experts ([`grouped_moe.py`](mirai/core/models/magi2_preview/grouped_moe.py)) and other families reject it. With MAGI-2 NF4 experts, `auto` resolves to that seam and `torch` is rejected, because the vendored per-expert reference loop reads the dense expert tensors packed storage replaces.
 
@@ -5842,6 +5842,15 @@ from the per-expert reference. SM120/SM121 with expert LoRA, grouped FP8 and
 grouped MXFP8 are not supported by this option. On an exclusive supported GPU,
 run `MIRAI_REMOTE_GPU_TESTS=1 python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_moe.py -k real_bgmv_lora -q`
 for the BGMV/reference parity probe.
+
+`flashinfer_nvfp4_sm12x_pdl` selects the modular FlashInfer 0.7.6 NVFP4 expert
+backend with programmatic dependent launch enabled. It requires SM120 or SM121,
+CUDA 13 or later, CuTe DSL, resident NVFP4 experts with canonical SiLU gating,
+and hidden and intermediate widths divisible by 128. Gate and up weights must
+share the same global scale within each expert. The provider quantizes the
+BF16 input and gated intermediate to NVFP4. Training and gradient-bearing
+calls use the differentiable reference. Mirai CUDA Graph replay and fused expert
+LoRA are unsupported in this mode.
 
 `flashinfer_nvfp4` and `flashinfer_nvfp4_w4a16` explicitly select experimental
 B12x NVFP4 weight inference with FP4 and BF16 activations respectively. Both

@@ -217,6 +217,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             graph_plan.invalidate_owner(self)
         self.__dict__.pop("_flashinfer_mxfp4_runtime", None)
         self.__dict__.pop("_flashinfer_nvfp4_runtime", None)
+        self.__dict__.pop("_flashinfer_sm12x_pdl_runtime", None)
         self.__dict__.pop("_pact_weight_layout_cache", None)
         return super()._apply(fn, recurse=recurse)
 
@@ -2524,8 +2525,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         *, mode: str, graph_plan: Any | None = None,
     ) -> torch.Tensor:
         """Use the reference during training and B12x NVFP4 during inference."""
-        if mode not in {"nvfp4", "w4a16"}:
-            raise ValueError("FlashInfer NVFP4 mode must be nvfp4 or w4a16.")
+        if mode not in {"nvfp4", "w4a16", "sm12x_pdl"}:
+            raise ValueError("FlashInfer NVFP4 mode must be nvfp4, w4a16 or sm12x_pdl.")
         return self._run_direct_routed_flashinfer(
             tokens, top_scores, top_indices, grouped=False, nvfp4_mode=mode, graph_plan=graph_plan
         )

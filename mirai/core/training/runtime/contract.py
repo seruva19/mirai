@@ -1034,7 +1034,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                 "memory.moe_kernel_backend='compiled_packed' requires "
                 "active_dequant or chunked_dequant expert access.",
             )
-        if resolved_moe_kernel in {"flashinfer", "flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16", "flashinfer_nvfp4_lora"}:
+        if resolved_moe_kernel in {"flashinfer", "flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16", "flashinfer_nvfp4_sm12x_pdl", "flashinfer_nvfp4_lora"}:
             if int(config.memory.flashinfer_graph_max_tokens):
                 _check(not bool(config.training.compile),
                        "FlashInfer graph replay requires training.compile=false.")
@@ -1069,7 +1069,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                 f"memory.moe_kernel_backend='{resolved_moe_kernel}' requires standard expert autograd, disabled routed GEMM, "
                 "and host dispatch without counting sort.",
             )
-            if resolved_moe_kernel in {"flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16", "flashinfer_nvfp4_lora"}:
+            if resolved_moe_kernel in {"flashinfer_grouped", "flashinfer_nvfp4", "flashinfer_nvfp4_w4a16", "flashinfer_nvfp4_sm12x_pdl", "flashinfer_nvfp4_lora"}:
                 _check(
                     not bool(str(config.memory.expert_precision_plan_path).strip())
                     and str(config.memory.weight_residency_strategy).strip().lower() != "stream_disk",

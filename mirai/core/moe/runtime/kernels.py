@@ -18,6 +18,7 @@ MOE_KERNEL_BACKENDS = {
     "flashinfer",
     "flashinfer_nvfp4",
     "flashinfer_nvfp4_w4a16",
+    "flashinfer_nvfp4_sm12x_pdl",
     "flashinfer_nvfp4_lora",
     "flashinfer_grouped",
     # Selects a model-family-owned grouped-GEMM expert execution seam; it has no
@@ -257,7 +258,10 @@ class FlashinferNVFP4KernelBackend:
 
     def __init__(self, mode: str, *, graph_max_tokens: int = 0) -> None:
         self.mode = mode
-        self.name = "flashinfer_nvfp4" if mode == "nvfp4" else "flashinfer_nvfp4_w4a16"
+        self.name = {
+            "nvfp4": "flashinfer_nvfp4", "w4a16": "flashinfer_nvfp4_w4a16",
+            "sm12x_pdl": "flashinfer_nvfp4_sm12x_pdl",
+        }[mode]
         self._graph_plan = _flashinfer_graph_plan(graph_max_tokens)
 
     def close(self) -> None:
@@ -345,6 +349,8 @@ def build_moe_kernel_backend(
         if not direct_routed:
             raise ValueError("flashinfer requires direct-routed compressed experts.")
         return FlashinferKernelBackend(graph_max_tokens=flashinfer_graph_max_tokens)
+    if backend == "flashinfer_nvfp4_sm12x_pdl":
+        return FlashinferNVFP4KernelBackend("sm12x_pdl")
     if backend in {"flashinfer_nvfp4", "flashinfer_nvfp4_w4a16"}:
         if not direct_routed:
             raise ValueError(f"{backend} requires direct-routed compressed experts.")

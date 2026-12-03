@@ -465,6 +465,9 @@ configuration and compatibility rules are documented in
 - **FlashInfer grouped NVFP4 GEMM** — Experimental, default-off SM120
   forward backend for NVFP4 activations and resident NVFP4 expert weights.
   [(documentation)](https://docs.flashinfer.ai/generated/flashinfer.gemm.group_gemm_nvfp4_nt_groupwise.html)
+- **FlashInfer SM12x NVFP4 PDL** — Experimental, default-off fused routed
+  inference with programmatic dependent launch for eligible SM120/SM121 experts.
+  [(provider source)](https://github.com/flashinfer-ai/flashinfer/pull/6510)
 - **FlashInfer B12x graph replay** — Experimental, default-off fixed-capacity
   inference replay for one eligible expert layer per shared backend.
   [(documentation)](https://docs.flashinfer.ai/api/fused_moe.html)

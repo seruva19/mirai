@@ -4230,6 +4230,10 @@ class TrainingConfig:
         if (memory_cfg.moe_gemm_backend_forward.strip().lower() in {"sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
                 and not memory_cfg.sharq_activation_decomp):
             raise ConfigError("SharQ SM120 backend requires memory.sharq_activation_decomp=true.")
+        if memory_cfg.moe_kernel_backend.strip().lower() == "flashinfer_nvfp4_sm12x_pdl" and (
+            memory_cfg.frozen_weight_quantization != "nvfp4" or memory_cfg.flashinfer_graph_max_tokens
+        ):
+            raise ConfigError("flashinfer_nvfp4_sm12x_pdl requires NVFP4 frozen weights and disables Mirai graph replay.")
         if (memory_cfg.moe_gemm_backend_forward.strip().lower() == "sm120_flashinfer_nvfp4"
                 and memory_cfg.frozen_weight_quantization != "nvfp4"):
             raise ConfigError("sm120_flashinfer_nvfp4 requires memory.frozen_weight_quantization='nvfp4'.")

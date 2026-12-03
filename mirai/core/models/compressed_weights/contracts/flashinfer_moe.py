@@ -294,7 +294,10 @@ def test_nvfp4_disabled_backend_keeps_reference_without_flashinfer():
     assert torch.equal(actual, expected)
 
 
-@pytest.mark.parametrize("backend,mode", [("flashinfer_nvfp4", "nvfp4"), ("flashinfer_nvfp4_w4a16", "w4a16")])
+@pytest.mark.parametrize("backend,mode", [
+    ("flashinfer_nvfp4", "nvfp4"), ("flashinfer_nvfp4_w4a16", "w4a16"),
+    ("flashinfer_nvfp4_sm12x_pdl", "sm12x_pdl"),
+])
 def test_nvfp4_backend_config_and_training_reference(backend, mode):
     memory = {"frozen_weight_quantization": "nvfp4", "expert_weight_access": "active_dequant",
               "moe_kernel_backend": backend}
@@ -447,13 +450,14 @@ def _nvfp4_unit_activation_reference(x):
     return (levels[nearest] * scale.unsqueeze(-1)).reshape_as(x)
 
 
-@pytest.mark.parametrize("mode", ["nvfp4", "w4a16"])
+@pytest.mark.parametrize("mode", ["nvfp4", "w4a16", "sm12x_pdl"])
 def test_real_b12x_nvfp4_two_stage_reference(mode):
     if os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1":
         pytest.skip("configured remote CUDA validation required")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {(12, 0), (12, 1)}:
         pytest.skip("SM120 or SM121 required")
-    pytest.importorskip("flashinfer")
+    if mode != "sm12x_pdl" or os.environ.get("MIRAI_REQUIRE_FLASHINFER_SM12X_PDL") != "1":
+        pytest.importorskip("flashinfer")
     torch.manual_seed(92)
     model = _experts(hidden=128, intermediate=128, adapter=False, fmt="nvfp4")
     with torch.no_grad():
@@ -466,7 +470,13 @@ def test_real_b12x_nvfp4_two_stage_reference(mode):
     indices = torch.tensor([[2, 0], [0, -1], [2, 1], [-1, -1], [0, 1]], device="cuda")
     expected = torch.zeros_like(x, dtype=torch.float32)
     with torch.no_grad():
-        actual = model.run_direct_routed_flashinfer_nvfp4(x, scores, indices, mode=mode)
+        backend = build_moe_kernel_backend("flashinfer_nvfp4_sm12x_pdl", direct_routed=True) if mode == "sm12x_pdl" else None
+        if backend is not None:
+            actual = backend.execute_direct(model, x, scores, indices)
+            runtime = model._flashinfer_sm12x_pdl_runtime
+            assert runtime.layer.config.execution.enable_pdl is True
+        else:
+            actual = model.run_direct_routed_flashinfer_nvfp4(x, scores, indices, mode=mode)
         saved = actual.clone()
         for token in range(x.shape[0]):
             for slot in range(indices.shape[1]):
@@ -476,10 +486,10 @@ def test_real_b12x_nvfp4_two_stage_reference(mode):
                 gate, up, down = [model._dequantize_expert(key, expert, dtype=torch.float32, device=x.device)
                                   for key in ("w1", "w3", "w2")]
                 value = x[token:token + 1].float()
-                if mode == "nvfp4":
+                if mode != "w4a16":
                     value = _nvfp4_unit_activation_reference(value)
                 hidden = F.silu(F.linear(value, gate)) * F.linear(value, up)
-                if mode == "nvfp4":
+                if mode != "w4a16":
                     hidden = _nvfp4_unit_activation_reference(hidden)
                 else:
                     hidden = hidden.to(torch.bfloat16).float()
@@ -489,7 +499,7 @@ def test_real_b12x_nvfp4_two_stage_reference(mode):
     assert torch.equal(actual, saved)
     assert torch.count_nonzero(actual[3]) == 0
     relative_error = (actual.float() - expected).norm() / expected.norm().clamp(min=1e-8)
-    assert relative_error < (0.15 if mode == "nvfp4" else 0.08)
+    assert relative_error < (0.15 if mode != "w4a16" else 0.08)
 
 
 def test_b12x_graph_staging_replaces_routes_and_pads_shorter_inputs():
@@ -693,3 +703,13 @@ def test_real_b12x_graph_replay_changes_routes_rows_and_sources(mode):
             assert plan._entry is None and plan._owner is None
     finally:
         plan.close()
+
+
+def test_sm12x_pdl_rejects_graph_config_and_cpu_inference():
+    backend = "flashinfer_nvfp4_sm12x_pdl"
+    with pytest.raises(ValueError, match="graph replay"):
+        build_moe_kernel_backend(backend, direct_routed=True, flashinfer_graph_max_tokens=8)
+    model = _experts(adapter=False, fmt="nvfp4").eval()
+    runtime = build_moe_kernel_backend(backend, direct_routed=True)
+    with torch.no_grad(), pytest.raises(ValueError, match="CUDA BF16"):
+        runtime.execute_direct(model, torch.zeros(1, 32, dtype=torch.bfloat16), torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.long))
