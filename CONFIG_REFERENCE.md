@@ -207,8 +207,13 @@ not establish quality.
 `nvfp4_vsqa_cuda` and `qk4v8_mpfa_cuda` use the explicitly registered low-bit
 kernel provider. The provider must advertise the exact mode, actual CUDA device
 capability and all requested features; an SM100 declaration does not enable
-SM120. No such kernel is bundled. The reference contract is `python -m pytest
-mirai/core/inference/contracts/nvfp4_sparse_attention.py -q`. On an exclusive
+SM120. A VSQA provider must also set `LowBitKernelCapabilities.vsqa_numerics`
+to `VSQAKernelNumerics.ZEN_NVFP4_EFQ` and match the reference, including its
+requested block partition, Zen correction and EFQ probability operands for
+both numerator and denominator. [Sparse SageAttention3](https://github.com/hao-ai-lab/FastVideo/blob/da7e57344e8f2edc9f112c7c74ea7c89a3f674ec/fastvideo-kernel/attn_qat_infer/blackwell/softmax_fused.h#L75-L98)
+uses different FP4 quantization and an unrounded softmax denominator, so it
+cannot advertise that contract. No such kernel is bundled. The reference contract is
+`python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention.py -q`. On an exclusive
 CUDA device, `python scripts/agent/probe_lowbit_dit_attention.py --backend
 nvfp4_vsqa --backend qk4v8_mpfa --backend flash4 --backend sage2 --vsqa-grid 1
 16 32 --vsqa-cube 1 4 4 --vsqa-sparsity 0.9` measures synthetic error, latency,

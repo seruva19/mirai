@@ -26,6 +26,12 @@ class LowBitMode(str, Enum):
     QK4V8_MPFA = "qk4v8_mpfa"
 
 
+class VSQAKernelNumerics(str, Enum):
+    """The VSQA reference a kernel implements, including its block partition."""
+
+    ZEN_NVFP4_EFQ = "zen_nvfp4_efq"
+
+
 @dataclass(frozen=True)
 class LowBitAttentionPolicy:
     mode: LowBitMode
@@ -56,6 +62,7 @@ class LowBitKernelCapabilities:
     causal: bool = False
     window: bool = False
     vsqa: bool = False
+    vsqa_numerics: VSQAKernelNumerics | None = None
 
 
 class LowBitAttentionKernel(Protocol):
@@ -80,19 +87,37 @@ def register_lowbit_attention_kernel(kernel: LowBitAttentionKernel | None) -> No
     _KERNEL = kernel
 
 
-def lowbit_kernel_status(mode: LowBitMode, device: torch.device) -> tuple[bool, str]:
+def _lowbit_kernel_capabilities(
+    mode: LowBitMode, device: torch.device,
+) -> tuple[LowBitAttentionKernel | None, LowBitKernelCapabilities | None, str]:
     device = torch.device(device)
     if device.type != "cuda" or not torch.cuda.is_available():
-        return False, "CUDA device required"
-    if _KERNEL is None:
-        return False, "no low-bit attention kernel provider registered"
-    capabilities, reason = _KERNEL.availability(device)
+        return None, None, "CUDA device required"
+    kernel = _KERNEL
+    if kernel is None:
+        return None, None, "no low-bit attention kernel provider registered"
+    capabilities, reason = kernel.availability(device)
     if capabilities is None:
-        return False, reason
+        return None, None, reason
+    if not isinstance(capabilities, LowBitKernelCapabilities):
+        return None, None, "provider returned invalid low-bit kernel capabilities"
     capability = tuple(torch.cuda.get_device_capability(device))
     if mode not in capabilities.modes or capability not in capabilities.devices:
-        return False, "provider does not support this mode and CUDA capability"
-    return True, reason
+        return None, None, "provider does not support this mode and CUDA capability"
+    if mode == LowBitMode.NVFP4_VSQA:
+        if capabilities.vsqa is not True:
+            return None, None, "provider does not advertise VSQA support"
+        if capabilities.vsqa_numerics is not VSQAKernelNumerics.ZEN_NVFP4_EFQ:
+            return None, None, (
+                "VSQA provider must declare VSQAKernelNumerics.ZEN_NVFP4_EFQ; "
+                "sparse SageAttention3 uses different quantization and normalization"
+            )
+    return kernel, capabilities, reason
+
+
+def lowbit_kernel_status(mode: LowBitMode, device: torch.device) -> tuple[bool, str]:
+    _, capabilities, reason = _lowbit_kernel_capabilities(mode, device)
+    return capabilities is not None, reason
 
 
 def execute_lowbit_kernel(
@@ -114,11 +139,8 @@ def execute_lowbit_kernel(
         raise ValueError("low-bit attention kernels are inference-only")
     if torch.is_grad_enabled() and policy.vsqa is not None and policy.vsqa.gate.requires_grad:
         raise ValueError("low-bit attention kernels are inference-only")
-    available, reason = lowbit_kernel_status(policy.mode, query.device)
-    if not available or _KERNEL is None:
-        raise RuntimeError(f"low-bit attention kernel unavailable: {reason}")
-    caps, reason = _KERNEL.availability(query.device)
-    if caps is None:
+    kernel, caps, reason = _lowbit_kernel_capabilities(policy.mode, query.device)
+    if kernel is None or caps is None:
         raise RuntimeError(f"low-bit attention kernel unavailable: {reason}")
     requested = ((attn_mask is not None, caps.masks, "mask"),
                  (query.shape[2] != key.shape[2], caps.gqa, "GQA"),
@@ -130,8 +152,8 @@ def execute_lowbit_kernel(
     for active, supported, feature in requested:
         if active and not supported:
             raise ValueError(f"low-bit attention kernel does not support {feature}")
-    output = _KERNEL.execute(query, key, value, policy=policy, attn_mask=attn_mask,
-                             sink=sink, softcap=softcap, causal=causal, window=window)
+    output = kernel.execute(query, key, value, policy=policy, attn_mask=attn_mask,
+                            sink=sink, softcap=softcap, causal=causal, window=window)
     if (not isinstance(output, torch.Tensor)
             or output.shape != (*query.shape[:-1], value.shape[-1])
             or output.device != query.device or output.dtype != query.dtype):

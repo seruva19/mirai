@@ -8,7 +8,8 @@ import torch
 
 from mirai.core.models.attention_backends import attention_backend_status, dispatch_attention, dispatch_varlen_attention
 from mirai.core.models.lowbit_dit_attention import (
-    LowBitAttentionPolicy, LowBitKernelCapabilities, LowBitMode, _quant_e4m3, lowbit_attention_reference,
+    LowBitAttentionPolicy, LowBitKernelCapabilities, LowBitMode, VSQAKernelNumerics,
+    _quant_e4m3, lowbit_attention_reference,
 )
 from mirai.core.models.magi2_preview.flex_attention import resolve_magi2_flex_attention
 from mirai.core.models.nvfp4_sparse_attention import (
@@ -70,6 +71,21 @@ def test_efq_affine_operand_online_rescaling_and_row_shift_invariance():
     assert b.row_max.item() == pytest.approx(a.row_max.item() + 12.)
     assert torch.equal(efq_unnormalized(torch.full((1, 1, 2, 4), -torch.inf)),
                        torch.zeros(1, 1, 2, 4))
+
+
+def test_efq_denominator_differs_from_unrounded_softmax():
+    scores = torch.tensor([[[[0., -.7, -2.3, -torch.inf]]]])
+    values = torch.ones(1, 1, 4, 1)
+    params = EFQParameters(tau=-3.06, h=2.3, microscale=4)
+    state = online_attention_update(_state(1, 1), scores, values, probability="efq", efq=params)
+    torch.testing.assert_close(state.denominator, torch.full((1, 1, 1, 1), 1.6875))
+    torch.testing.assert_close(state.numerator, state.denominator)
+    efq_result = state.numerator / state.denominator
+    unrounded_result = state.numerator / torch.exp(scores).sum(-1, keepdim=True)
+    torch.testing.assert_close(efq_result, torch.ones_like(efq_result))
+    # Hold the numerator fixed to isolate the denominator used by sparse SageAttention3:
+    # https://github.com/hao-ai-lab/FastVideo/blob/da7e57344e8f2edc9f112c7c74ea7c89a3f674ec/fastvideo-kernel/attn_qat_infer/blackwell/softmax_fused.h#L95-L98
+    assert (unrounded_result - efq_result).item() > .05
 
 
 def test_zen_bidirectional_correction_recovers_exactly_representable_residuals():
@@ -213,3 +229,55 @@ def test_mpfa_dispatch_packed_magi_sink_and_actual_device_gate(monkeypatch):
     assert not attention_backend_status("qk4v8_mpfa_cuda", device=torch.device("cuda")).available
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
     assert attention_backend_status("qk4v8_mpfa_cuda", device=torch.device("cuda")).available
+
+
+def test_vsqa_kernel_requires_typed_numerical_contract(monkeypatch):
+    import mirai.core.models.lowbit_dit_attention as lowbit
+
+    class Provider:
+        def __init__(self, numerics):
+            self.numerics = numerics
+
+        def availability(self, device):
+            return LowBitKernelCapabilities(
+                frozenset({LowBitMode.NVFP4_VSQA}), frozenset({(12, 0)}),
+                vsqa=True, vsqa_numerics=self.numerics,
+            ), "test provider"
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    for numerics in (None, "zen_nvfp4_efq", "sageattention3_fp4"):
+        monkeypatch.setattr(lowbit, "_KERNEL", Provider(numerics))
+        status = attention_backend_status("nvfp4_vsqa_cuda", device=torch.device("cuda"))
+        assert not status.available
+        assert "ZEN_NVFP4_EFQ" in status.reason
+
+    monkeypatch.setattr(lowbit, "_KERNEL", Provider(VSQAKernelNumerics.ZEN_NVFP4_EFQ))
+    assert attention_backend_status("nvfp4_vsqa_cuda", device=torch.device("cuda")).available
+
+
+def test_vsqa_kernel_rejects_incompatible_numerics_before_execution(monkeypatch):
+    import mirai.core.models.lowbit_dit_attention as lowbit
+
+    class Provider:
+        def availability(self, device):
+            return LowBitKernelCapabilities(
+                frozenset({LowBitMode.NVFP4_VSQA}), frozenset({(12, 0)}),
+                vsqa=True, vsqa_numerics="sageattention3_fp4",
+            ), "test provider"
+
+        def execute(self, *args, **kwargs):
+            raise AssertionError("incompatible provider was invoked")
+
+    monkeypatch.setattr(lowbit, "_KERNEL", Provider())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    check = lowbit._lowbit_kernel_capabilities
+    monkeypatch.setattr(lowbit, "_lowbit_kernel_capabilities",
+                        lambda mode, device: check(mode, torch.device("cuda")))
+    q = torch.ones(1, 1, 1, 1)
+    layout = VSQALayout((1, 1, 1), (1, 1, 1), "a", 1)
+    request = VSQARequest(layout, .5, q, "a")
+    with pytest.raises(RuntimeError, match="ZEN_NVFP4_EFQ"):
+        lowbit.execute_lowbit_kernel(q, q, q, policy=LowBitAttentionPolicy(
+            LowBitMode.NVFP4_VSQA, vsqa=request))
