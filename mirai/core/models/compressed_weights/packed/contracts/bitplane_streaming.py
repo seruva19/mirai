@@ -20,8 +20,10 @@ from mirai.core.models.compressed_weights.execution.bitplane_gemm_triton import 
     prefix_linear,
     require_bitplane_cuda_provider,
     routed_prefix_linear,
+    routed_prefix_mlp,
 )
 from mirai.core.models.compressed_weights.packed.bitplane_streaming import (
+    PagedBitplanePhysicalWeightProvider,
     PrefixGeometry,
     PrefixSlice,
     active_bitplane_step,
@@ -44,6 +46,7 @@ from mirai.core.models.compressed_weights.packed.hyperquant_cold import (
 )
 from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
+from mirai.core.moe.storage.physical_weights import PhysicalWeightProviderContext
 
 
 def _fixture():
@@ -397,6 +400,101 @@ def test_routing_order_score_gradients_empty_and_scope_cleanup():
     assert precision_for_route(1.0, 2, 3) == 8
     assert not TrainingConfig.from_dict({}).memory.packed_bitplane_streaming
     assert not MoEOptimizationPolicy().packed_bitplane_streaming
+
+
+def test_routed_prefix_reuses_only_authenticated_planes_per_expert_and_invocation():
+    spec, tensors = pack_prefix_weights(torch.randn(2, 4, 4), group_size=4, prefix="w", iterations=2)
+
+    class CountingSource(dict):
+        def __init__(self, values):
+            super().__init__(values)
+            self.reads = []
+            self.invalidations = 0
+
+        def get_slice(self, name, expert):
+            self.reads.append((name, expert))
+            return self[name][expert]
+
+        def invalidate_cache(self):
+            self.invalidations += 1
+
+    source = CountingSource({name: value.clone() for name, value in tensors.items()})
+    x = torch.randn(4, 4)
+    scores = torch.tensor([[0.0], [0.5], [0.0], [0.5]])
+    experts = torch.tensor([[0], [0], [1], [1]])
+    depths = [precision_for_route(float(score), 1, 2) for score in scores.flatten()]
+    assert depths == [1, 4, 1, 4]
+    expected_reads = [
+        (name, expert)
+        for expert in range(2)
+        for name in (spec["names"]["planes"][0], spec["names"]["books"][0],
+                     *spec["names"]["planes"][1:4], spec["names"]["books"][3])
+    ]
+    actual = routed_prefix_linear(x, scores, experts, source, spec, step=1, steps=2)
+    assert source.reads == expected_reads
+    repeat = routed_prefix_linear(x, scores, experts, source, spec, step=1, steps=2)
+    assert source.reads == expected_reads * 2
+    torch.testing.assert_close(actual, repeat, rtol=0, atol=0)
+
+    source.reads.clear()
+    damaged = spec["names"]["planes"][2]
+    source[damaged][0, 0] ^= 1
+    with pytest.raises(ValueError, match="corrupt"):
+        routed_prefix_linear(x, scores, experts, source, spec, step=1, steps=2)
+    assert source.invalidations == 1
+    assert source.reads == expected_reads[:4]
+    source[damaged][0, 0] ^= 1
+    source.reads.clear()
+    recovered = routed_prefix_linear(x, scores, experts, source, spec, step=1, steps=2)
+    assert source.reads == expected_reads
+    torch.testing.assert_close(recovered, actual, rtol=0, atol=0)
+
+    projections, fields = {}, {}
+    for key in ("w1", "w2", "w3"):
+        projection = copy.deepcopy(spec)
+        for kind in ("planes", "books"):
+            names = []
+            for name in spec["names"][kind]:
+                new_name = f"{key}.{name}"
+                fields[new_name] = tensors[name].clone()
+                names.append(new_name)
+            projection["names"][kind] = names
+        projections[key] = projection
+    source = CountingSource(fields)
+    provider = PagedBitplanePhysicalWeightProvider(PhysicalWeightProviderContext(
+        module_name="experts", num_experts=2, shapes={key: (2, 4, 4) for key in projections},
+        spec={"name": "paged_bitplane", "schema_version": 1, "source_fingerprint": "sha256:" + "a" * 64,
+              "projections": projections}, tensors=source,
+    ))
+
+    class Owner:
+        _physical_weight_provider = provider
+        num_experts = 2
+        expert_lora = torch.nn.ModuleDict()
+        expert_mlp_spec = SimpleNamespace(uses_gated_product=True)
+
+        def has_logical_expert_aliases(self):
+            return False
+
+        def projection_for_role(self, role):
+            return {"gate": "w1", "up": "w3", "down": "w2"}[role]
+
+        def _combine_expert_inputs(self, gate, up):
+            return F.silu(gate) * up
+
+    with bitplane_denoising_step(1, 2):
+        first = routed_prefix_mlp(Owner(), x, scores, experts)
+        first_reads = list(source.reads)
+        second = routed_prefix_mlp(Owner(), x, scores, experts)
+    torch.testing.assert_close(first, second, rtol=0, atol=0)
+    assert source.reads == first_reads * 2
+    for key, projection in projections.items():
+        for expert in range(2):
+            for name in projection["names"]["planes"][:4]:
+                assert first_reads.count((name, expert)) == 1
+            for name in (projection["names"]["books"][0], projection["names"]["books"][3]):
+                assert first_reads.count((name, expert)) == 1
+        assert all(name.startswith(f"{key}.") for kind in projection["names"].values() for name in kind)
 
 
 def test_native_packed_artifact_checkpoint_reload_and_direct_route(tmp_path):

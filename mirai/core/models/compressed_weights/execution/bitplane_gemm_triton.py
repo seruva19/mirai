@@ -11,9 +11,10 @@ import torch.nn.functional as F
 from mirai.core.models.compressed_weights.packed.bitplane_streaming import (
     PrefixGeometry,
     PrefixSlice,
+    _ExpertPrefixReader,
     decode_prefix,
     precision_for_route,
-    read_prefix,
+    validate_prefix_spec,
 )
 
 
@@ -90,11 +91,19 @@ def routed_prefix_linear(
         for a, b, _scale in adapters.values():
             anchor = anchor + a.reshape(-1)[:0].sum().to(dtype=x.dtype) + b.reshape(-1)[:0].sum().to(dtype=x.dtype)
     output = x.new_zeros((x.shape[0], shape[1])) + anchor
+    current_expert = None
+    reader = None
+    geometry = None
     for (expert, depth), rows in sorted(requests.items()):
+        if expert != current_expert:
+            if geometry is None:
+                geometry = validate_prefix_spec(spec, source)
+            reader = _ExpertPrefixReader(source, spec, expert, geometry=geometry)
+            current_expert = expert
         token_indices = torch.tensor([row[0] for row in rows], dtype=torch.long)
         route_slots = torch.tensor([row[1] for row in rows], dtype=torch.long)
         selected = x.index_select(0, token_indices)
-        payload = read_prefix(source, spec, expert, depth)
+        payload = reader.read(depth)
         value = prefix_linear(selected, payload)
         if adapters and expert in adapters:
             a, b, scale = adapters[expert]
@@ -172,14 +181,24 @@ def routed_prefix_mlp(owner: Any, tokens: torch.Tensor, scores: torch.Tensor, ex
     secondary = owner.projection_for_role("up") if owner.expert_mlp_spec.uses_gated_product else None
     down = owner.projection_for_role("down")
 
+    current_expert = None
+    readers: dict[str, _ExpertPrefixReader] = {}
     for (expert, depth), rows in sorted(requests.items()):
+        if expert != current_expert:
+            readers = {}
+            current_expert = expert
         token_indices = torch.tensor([row[0] for row in rows], dtype=torch.long, device=tokens.device)
         route_slots = torch.tensor([row[1] for row in rows], dtype=torch.long, device=tokens.device)
         selected = tokens.index_select(0, token_indices)
 
-        def linear(key: str, inputs: torch.Tensor, expert: int = expert, depth: int = depth) -> torch.Tensor:
+        def linear(
+            key: str, inputs: torch.Tensor, expert: int = expert, depth: int = depth,
+            readers: dict[str, _ExpertPrefixReader] = readers,
+        ) -> torch.Tensor:
+            if key not in readers:
+                readers[key] = provider._reader(key, expert)
             if inputs.device.type == "cpu":
-                payload = provider.read(key, expert, depth)
+                payload = readers[key].read(depth)
                 value = prefix_linear(inputs, payload)
             else:
                 if torch.is_grad_enabled():
@@ -189,9 +208,14 @@ def routed_prefix_mlp(owner: Any, tokens: torch.Tensor, scores: torch.Tensor, ex
                 device_payload, verifier = _device_payload_contract(
                     native, device=inputs.device, geometry=geometry, depth=depth, required=provider.requires_device_read,
                 )
-                payload = provider.read(
-                    key, expert, depth, device=inputs.device if device_payload else None, sha256_device=verifier,
+                payload = readers[key].read(
+                    depth, device=inputs.device if device_payload else None, sha256_device=verifier,
                 )
+                from . import bitplane_cuda_triton
+
+                if native is not bitplane_cuda_triton:
+                    payload = PrefixSlice(payload.geometry, payload.depth, tuple(p.clone() for p in payload.planes),
+                                          payload.codebook)
                 value = native.linear(inputs, payload)
                 if (not isinstance(value, torch.Tensor) or value.device != inputs.device or not value.is_floating_point()
                         or value.shape != (*inputs.shape[:-1], payload.geometry.rows)):

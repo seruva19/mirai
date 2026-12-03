@@ -21,6 +21,7 @@ from mirai.core.models.compressed_weights.packed.bitplane_streaming import (
     PagedBitplanePhysicalWeightProvider,
     PrefixGeometry,
     PrefixSlice,
+    _ExpertPrefixReader,
     bitplane_denoising_step,
     decode_prefix,
     pack_prefix_weights,
@@ -61,6 +62,132 @@ def _synthetic_prefix(geometry, expert, depth):
         planes.append(plane)
     book = torch.randn(geometry.groups, 1 << depth, generator=generator)
     return PrefixSlice(geometry, depth, tuple(planes), book)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_CUDA_PROBE") != "1", reason="requires an exclusive CUDA lease")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_synthetic_gds_prefix_reuses_verified_planes_and_isolates_verifiers():
+    spec, tensors = pack_prefix_weights(torch.randn(1, 4, 4), group_size=4, prefix="prefix", iterations=2)
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    class DeviceSource(dict):
+        stream_backend = "gds"
+
+        def __init__(self, values):
+            super().__init__(values)
+            self.reads = []
+            self.invalidations = 0
+            self.corrupt = None
+
+        def get_slices_to_device(self, name, indices, *, device):
+            self.reads.append((name, tuple(indices), device))
+            value = self[name][list(indices)].to(device=device)
+            if name == self.corrupt:
+                value.view(torch.uint8).reshape(-1)[0] ^= 1
+            return value
+
+        def invalidate_cache(self):
+            self.invalidations += 1
+
+    source = DeviceSource(tensors)
+    hashes = []
+
+    def verifier_a(value):
+        hashes.append("a")
+        return bitplane_cuda_triton.sha256_device(value)
+
+    def verifier_b(value):
+        hashes.append("b")
+        return bitplane_cuda_triton.sha256_device(value)
+
+    reader = _ExpertPrefixReader(source, spec, 0)
+    shallow = reader.read(1, device=device, sha256_device=verifier_a)
+    deep = reader.read(4, device=device, sha256_device=verifier_a)
+    assert shallow.planes[0] is deep.planes[0]
+    other_verifier = reader.read(4, device=device, sha256_device=verifier_b)
+    assert other_verifier.planes[0] is not deep.planes[0]
+    names = spec["names"]
+    expected_names = [names["planes"][0], names["books"][0], *names["planes"][1:4], names["books"][3],
+                      *names["planes"][:4], names["books"][3]]
+    assert source.reads == [(name, (0,), device) for name in expected_names]
+    assert hashes == ["a"] * 6 + ["b"] * 5
+    torch.testing.assert_close(decode_prefix(deep, device=device),
+                               decode_prefix(read_prefix(tensors, spec, 0, 4), device=device))
+
+    source.reads.clear()
+    reader = _ExpertPrefixReader(source, spec, 0)
+    reader.read(1, device=device, sha256_device=verifier_a)
+    source.corrupt = names["planes"][2]
+    with pytest.raises(ValueError, match="corrupt"):
+        reader.read(4, device=device, sha256_device=verifier_a)
+    assert source.invalidations == 1
+    source.corrupt = None
+    source.reads.clear()
+    reader.read(4, device=device, sha256_device=verifier_a)
+    assert source.reads == [(name, (0,), device) for name in (*names["planes"][1:4], names["books"][3])]
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_CUDA_PROBE") != "1", reason="requires an exclusive CUDA lease")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("shallow_device_payload", (False, True))
+def test_external_cuda_provider_cannot_mutate_reused_planes(monkeypatch, shallow_device_payload):
+    from mirai.core.models.compressed_weights.execution import bitplane_gemm_triton
+    from mirai.core.moe.storage.physical_weights import PhysicalWeightProviderContext
+
+    spec, tensors = pack_prefix_weights(torch.randn(1, 4, 4), group_size=4, prefix="prefix", iterations=2)
+    provider = PagedBitplanePhysicalWeightProvider(PhysicalWeightProviderContext(
+        module_name="experts", num_experts=1, shapes={key: (1, 4, 4) for key in ("w1", "w2", "w3")},
+        spec={"name": "paged_bitplane", "schema_version": 1, "source_fingerprint": "sha256:" + "a" * 64,
+              "projections": {key: spec for key in ("w1", "w2", "w3")}}, tensors=tensors,
+    ))
+
+    class Owner:
+        _physical_weight_provider = provider
+        num_experts = 1
+        expert_lora = torch.nn.ModuleDict()
+        expert_mlp_spec = SimpleNamespace(uses_gated_product=True)
+
+        def has_logical_expert_aliases(self):
+            return False
+
+        def projection_for_role(self, role):
+            return {"gate": "w1", "up": "w3", "down": "w2"}[role]
+
+        def _combine_expert_inputs(self, gate, up):
+            return F.silu(gate) * up
+
+    class MutatingProvider:
+        def supports_device_payload(self, *, device, geometry, depth):
+            return shallow_device_payload if depth == 1 else True
+
+        def linear(self, inputs, payload):
+            weight = decode_prefix(payload, device=inputs.device, dtype=inputs.dtype)
+            result = F.linear(inputs, weight)
+            payload.planes[0].bitwise_xor_(0xFF)
+            return result
+
+    monkeypatch.setattr(bitplane_gemm_triton, "require_bitplane_cuda_provider", lambda **_kwargs: MutatingProvider())
+    device = torch.device("cuda", torch.cuda.current_device())
+    x = torch.randn(2, 4)
+    scores = torch.tensor([[0.0], [0.5]])
+    experts = torch.zeros((2, 1), dtype=torch.long)
+    with torch.no_grad(), bitplane_denoising_step(1, 2):
+        expected = routed_prefix_mlp(Owner(), x, scores, experts)
+        original_to = torch.Tensor.to
+        transfers = []
+
+        def count_transfers(value, *args, **kwargs):
+            if (value.device.type == "cpu" and value.dtype == torch.uint8 and kwargs.get("device") == device
+                    and "dtype" not in kwargs):
+                transfers.append(value)
+            return original_to(value, *args, **kwargs)
+
+        gpu_x, gpu_scores, gpu_experts = x.to(device), scores.to(device), experts.to(device)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "to", count_transfers)
+            actual = routed_prefix_mlp(Owner(), gpu_x, gpu_scores, gpu_experts)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
+    assert len(transfers) == 3 * 4
 
 
 @pytest.mark.skipif(os.environ.get("MIRAI_ENABLE_CUDA_PROBE") != "1", reason="requires an exclusive CUDA lease")

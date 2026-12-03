@@ -204,36 +204,119 @@ class PrefixSlice:
     codebook: torch.Tensor
 
 
+class _ExpertPrefixReader:
+    """Retain authenticated planes for one projection and expert, never codebooks."""
+
+    def __init__(
+        self, source: Mapping[str, Any], spec: Mapping[str, Any], expert: int,
+        *, geometry: PrefixGeometry | None = None,
+    ) -> None:
+        self._source = source
+        self._spec = spec
+        self._expert = expert
+        self._geometry = geometry
+        self._identity: tuple[Any, ...] | None = None
+        self._host_planes: list[torch.Tensor] = []
+        self._device_planes: dict[torch.device, tuple[Any, list[torch.Tensor]]] = {}
+
+    def read(
+        self, depth: int, *, device: Any = None,
+        sha256_device: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> PrefixSlice:
+        source, spec, expert = self._source, self._spec, self._expert
+        direct = getattr(source, "stream_backend", None) == "gds"
+        target = torch.device(device) if device is not None else None
+        get_device = getattr(source, "get_slices_to_device", None)
+        if direct:
+            if target is None or not callable(get_device) or not callable(sha256_device):
+                raise RuntimeError("GDS prefixes require device range reads and a CUDA SHA-256 verifier.")
+            if target.type != "cuda":
+                raise ValueError("GDS prefixes require a CUDA target device.")
+        if target is not None and target.type == "cuda" and target.index is None:
+            target = torch.device("cuda", torch.cuda.current_device())
+        geometry = self._geometry
+        if geometry is None:
+            geometry = validate_prefix_spec(spec, source)
+            self._geometry = geometry
+        if type(expert) is not int or not 0 <= expert < geometry.experts:
+            raise IndexError("Prefix expert index is out of range.")
+        if type(depth) is not int or not 1 <= depth <= 8:
+            raise ValueError("Prefix depth must be between 1 and 8.")
+        fields = {
+            kind: tuple((name, digests[expert]) for name, digests in zip(spec["names"][kind], spec["sha256"][kind]))
+            for kind in ("planes", "books")
+        }
+        identity = (geometry, fields["planes"], fields["books"])
+        if self._identity is not None and self._identity != identity:
+            self._host_planes.clear()
+            self._device_planes.clear()
+        self._identity = identity
+        get_slice = getattr(source, "get_slice", None)
+
+        def fetch(kind: str, index: int) -> torch.Tensor:
+            expected = ((geometry.plane_bytes,) if kind == "planes" else (geometry.groups, 1 << depth))
+            expected_dtype = torch.uint8 if kind == "planes" else torch.float32
+            try:
+                if direct:
+                    batch = get_device(fields[kind][index][0], (expert,), device=target)
+                    if (not isinstance(batch, torch.Tensor) or batch.device != target or batch.dtype != expected_dtype
+                            or tuple(batch.shape) != (1, *expected) or not batch.is_contiguous()):
+                        raise ValueError(f"Prefix {kind} field has an invalid CUDA layout.")
+                    value = batch[0].detach()
+                    digest = sha256_device(value.view(torch.uint8).reshape(-1))
+                    if (not isinstance(digest, torch.Tensor) or digest.device != target or digest.dtype != torch.uint8
+                            or tuple(digest.shape) != (32,) or not digest.is_contiguous()):
+                        raise ValueError("CUDA SHA-256 verifier must return 32 contiguous digest bytes on the target device.")
+                    if bytes(digest.cpu().tolist()).hex() != fields[kind][index][1]:
+                        raise ValueError(f"Prefix {kind} field is corrupt or mismatched.")
+                    if kind == "planes" and geometry.elements % 8 and int(value[-1]) >> (geometry.elements % 8):
+                        raise ValueError("Prefix plane has nonzero padding bits.")
+                else:
+                    name = fields[kind][index][0]
+                    value = get_slice(name, expert) if callable(get_slice) else source[name][expert]
+                    value = torch.as_tensor(value).detach().cpu().contiguous()
+                    if (tuple(value.shape) != expected or value.dtype != expected_dtype
+                            or _sha(value) != fields[kind][index][1]):
+                        raise ValueError(f"Prefix {kind} field is short, corrupt, or mismatched.")
+                    value = value.clone()
+                if kind == "books" and not bool(torch.isfinite(value).all()):
+                    raise ValueError("Prefix codebook must be finite.")
+                return value
+            except Exception:
+                invalidate = getattr(source, "invalidate_cache", None)
+                if callable(invalidate):
+                    invalidate()
+                raise
+
+        if direct:
+            entry = self._device_planes.get(target)
+            if entry is None or entry[0] is not sha256_device:
+                self._device_planes.pop(target, None)
+                cached: list[torch.Tensor] = []
+            else:
+                cached = entry[1]
+        else:
+            cached = self._host_planes
+        new_planes = [fetch("planes", index) for index in range(len(cached), depth)]
+        codebook = fetch("books", depth - 1)
+        cached.extend(new_planes)
+        if direct:
+            self._device_planes[target] = (sha256_device, cached)
+            return PrefixSlice(geometry, depth, tuple(cached[:depth]), codebook)
+        if target is None or target.type == "cpu":
+            return PrefixSlice(geometry, depth, tuple(cached[:depth]), codebook)
+        entry = self._device_planes.get(target)
+        device_planes = [] if entry is None else entry[1]
+        device_planes.extend(plane.to(device=target) for plane in cached[len(device_planes):depth])
+        self._device_planes[target] = (None, device_planes)
+        return PrefixSlice(geometry, depth, tuple(device_planes[:depth]), codebook.to(device=target))
+
+
 def read_prefix(source: Mapping[str, Any], spec: Mapping[str, Any], expert: int, depth: int) -> PrefixSlice:
     """Read and authenticate only the requested prefix, in logical row order."""
     if getattr(source, "stream_backend", None) == "gds":
         raise RuntimeError("GDS prefixes require an authenticated CUDA device read.")
-    geometry = validate_prefix_spec(spec, source)
-    if type(expert) is not int or not 0 <= expert < geometry.experts:
-        raise IndexError("Prefix expert index is out of range.")
-    if type(depth) is not int or not 1 <= depth <= 8:
-        raise ValueError("Prefix depth must be between 1 and 8.")
-    names, hashes = spec["names"], spec["sha256"]
-    get_slice = getattr(source, "get_slice", None)
-
-    def fetch(kind: str, index: int) -> torch.Tensor:
-        name = names[kind][index]
-        value = get_slice(name, expert) if callable(get_slice) else source[name][expert]
-        value = torch.as_tensor(value).detach().cpu().contiguous()
-        expected = ((geometry.plane_bytes,) if kind == "planes" else (geometry.groups, 1 << depth))
-        expected_dtype = torch.uint8 if kind == "planes" else torch.float32
-        if tuple(value.shape) != expected or value.dtype != expected_dtype or _sha(value) != hashes[kind][index][expert]:
-            invalidate = getattr(source, "invalidate_cache", None)
-            if callable(invalidate):
-                invalidate()
-            raise ValueError(f"Prefix {kind} field is short, corrupt, or mismatched.")
-        return value.clone()
-
-    planes = tuple(fetch("planes", index) for index in range(depth))
-    codebook = fetch("books", depth - 1)
-    if not bool(torch.isfinite(codebook).all()):
-        raise ValueError("Prefix codebook must be finite.")
-    return PrefixSlice(geometry, depth, planes, codebook)
+    return _ExpertPrefixReader(source, spec, expert).read(depth)
 
 
 def read_prefix_device(
@@ -248,50 +331,7 @@ def read_prefix_device(
     """
     if getattr(source, "stream_backend", None) != "gds":
         raise ValueError("Direct device prefix reads require the GDS backend.")
-    get_device = getattr(source, "get_slices_to_device", None)
-    if not callable(get_device) or not callable(sha256_device):
-        raise RuntimeError("GDS prefixes require device range reads and a CUDA SHA-256 verifier.")
-    target = torch.device(device)
-    if target.type != "cuda":
-        raise ValueError("GDS prefixes require a CUDA target device.")
-    if target.index is None:
-        target = torch.device("cuda", torch.cuda.current_device())
-    geometry = validate_prefix_spec(spec, source)
-    if type(expert) is not int or not 0 <= expert < geometry.experts:
-        raise IndexError("Prefix expert index is out of range.")
-    if type(depth) is not int or not 1 <= depth <= 8:
-        raise ValueError("Prefix depth must be between 1 and 8.")
-    names, hashes = spec["names"], spec["sha256"]
-
-    def fetch(kind: str, index: int) -> torch.Tensor:
-        expected = ((geometry.plane_bytes,) if kind == "planes" else (geometry.groups, 1 << depth))
-        expected_dtype = torch.uint8 if kind == "planes" else torch.float32
-        try:
-            batch = get_device(names[kind][index], (expert,), device=target)
-            if (not isinstance(batch, torch.Tensor) or batch.device != target or batch.dtype != expected_dtype
-                    or tuple(batch.shape) != (1, *expected) or not batch.is_contiguous()):
-                raise ValueError(f"Prefix {kind} field has an invalid CUDA layout.")
-            value = batch[0].detach()
-            digest = sha256_device(value.view(torch.uint8).reshape(-1))
-            if (not isinstance(digest, torch.Tensor) or digest.device != target or digest.dtype != torch.uint8
-                    or tuple(digest.shape) != (32,) or not digest.is_contiguous()):
-                raise ValueError("CUDA SHA-256 verifier must return 32 contiguous digest bytes on the target device.")
-            if bytes(digest.cpu().tolist()).hex() != hashes[kind][index][expert]:
-                raise ValueError(f"Prefix {kind} field is corrupt or mismatched.")
-            if kind == "planes" and geometry.elements % 8 and int(value[-1]) >> (geometry.elements % 8):
-                raise ValueError("Prefix plane has nonzero padding bits.")
-            if kind == "books" and not bool(torch.isfinite(value).all()):
-                raise ValueError("Prefix codebook must be finite.")
-            return value
-        except Exception:
-            invalidate = getattr(source, "invalidate_cache", None)
-            if callable(invalidate):
-                invalidate()
-            raise
-
-    planes = tuple(fetch("planes", index) for index in range(depth))
-    codebook = fetch("books", depth - 1)
-    return PrefixSlice(geometry, depth, planes, codebook)
+    return _ExpertPrefixReader(source, spec, expert).read(depth, device=device, sha256_device=sha256_device)
 
 
 def decode_prefix(payload: PrefixSlice, *, device: Any = "cpu", dtype: Any = torch.float32) -> torch.Tensor:
@@ -396,20 +436,18 @@ class PagedBitplanePhysicalWeightProvider:
     def projection_geometry(self, key: str) -> PrefixGeometry:
         return self._geometries[str(key)]
 
+    def _reader(self, key: str, expert: int) -> _ExpertPrefixReader:
+        key = str(key)
+        return _ExpertPrefixReader(self._source, self._spec["projections"][key], expert, geometry=self._geometries[key])
+
     def read(
         self, key: str, expert: int, depth: int, *, device: Any = None,
         sha256_device: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> PrefixSlice:
-        spec = self._spec["projections"][str(key)]
         if self.requires_device_read:
             if device is None or not callable(sha256_device):
                 raise RuntimeError("GDS prefixes require a CUDA target and device SHA-256 verifier.")
-            return read_prefix_device(self._source, spec, expert, depth, device=device, sha256_device=sha256_device)
-        payload = read_prefix(self._source, spec, expert, depth)
-        if device is None:
-            return payload
-        return PrefixSlice(payload.geometry, payload.depth, tuple(p.to(device=device) for p in payload.planes),
-                           payload.codebook.to(device=device))
+        return self._reader(key, expert).read(depth, device=device, sha256_device=sha256_device)
 
     def materialize_expert(self, key: str, expert_index: int, *, dtype: Any, device: Any) -> Any:
         raise RuntimeError("Paged bitplane weights require a route-specific precision request.")
