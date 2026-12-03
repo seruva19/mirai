@@ -495,20 +495,20 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "memory.moe_dispatch='triton_persistent' or "
         "memory.moe_gemm_backend='persistent'.",
     )
-    _gemm_backends = {"auto", "bmm", "persistent", "torch_grouped", "deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
+    _gemm_backends = {"auto", "bmm", "persistent", "torch_grouped", "deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
     _check(
         str(config.memory.moe_gemm_backend).strip().lower() in _gemm_backends,
         "memory.moe_gemm_backend must be one of: auto, bmm, persistent, "
-        "torch_grouped, deepgemm_fp8, scaled_mm_fp8, scaled_mm_fp4, triton_nf4_w4a16, grouped_fp8_fp4_ref, sm120_grouped_fp8_fp4, sharq_nvfp4_sm120, sharq_nvfp4_dense_sm120.",
+        "torch_grouped, deepgemm_fp8, scaled_mm_fp8, scaled_mm_fp4, triton_nf4_w4a16, grouped_fp8_fp4_ref, sm120_grouped_fp8_fp4, sm120_flashinfer_mxfp8_mxfp4, sharq_nvfp4_sm120, sharq_nvfp4_dense_sm120.",
     )
     for _role in ("forward", "dx", "dw"):
         _value = str(getattr(config.memory, f"moe_gemm_backend_{_role}")).strip().lower()
         _check(
             _value in ({""} | _gemm_backends),
             f"memory.moe_gemm_backend_{_role} must be '' (inherit) or one of: "
-            "auto, bmm, persistent, torch_grouped, deepgemm_fp8, scaled_mm_fp8, scaled_mm_fp4, triton_nf4_w4a16, grouped_fp8_fp4_ref, sm120_grouped_fp8_fp4, sharq_nvfp4_sm120, sharq_nvfp4_dense_sm120.",
+            "auto, bmm, persistent, torch_grouped, deepgemm_fp8, scaled_mm_fp8, scaled_mm_fp4, triton_nf4_w4a16, grouped_fp8_fp4_ref, sm120_grouped_fp8_fp4, sm120_flashinfer_mxfp8_mxfp4, sharq_nvfp4_sm120, sharq_nvfp4_dense_sm120.",
         )
-    forward_only = {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
+    forward_only = {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
     forward_backend = str(config.memory.moe_gemm_backend_forward).strip().lower()
     _check(
         str(config.memory.moe_gemm_backend).strip().lower() not in forward_only,
@@ -539,7 +539,12 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         or str(config.memory.frozen_weight_quantization).strip().lower() in {"nvfp4", "mxfp4"},
         "grouped FP8/FP4 requires NVFP4 or MXFP4 frozen weights.",
     )
-    if forward_backend in {"grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}:
+    _check(
+        forward_backend != "sm120_flashinfer_mxfp8_mxfp4"
+        or str(config.memory.frozen_weight_quantization).strip().lower() == "mxfp4",
+        "sm120_flashinfer_mxfp8_mxfp4 requires MXFP4 frozen weights.",
+    )
+    if forward_backend in {"grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}:
         _check(
             str(config.memory.expert_weight_access).strip().lower() in {"active_dequant", "chunked_dequant"},
             "grouped_fp8_fp4_ref requires direct routed expert access.",

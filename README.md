@@ -652,7 +652,9 @@ configuration and compatibility rules are documented in
 - **Role-specific grouped backward selection** — Forward and input-gradient
   grouped GEMMs may select different capability-checked backends.
 - **Routed FP8/FP4 reference** — An opt-in path evaluates MXFP8 activations
-  against frozen MXFP4 or NVFP4 experts with differentiable adapters.
+  against frozen MXFP4 or NVFP4 experts with differentiable adapters. An
+  experimental FlashInfer SM120 backend supports MXFP8-by-MXFP4 grouped GEMM;
+  see [`moe_gemm_backend_forward`](CONFIG_REFERENCE.md#moe_gemm_backend_forward).
 - **Gated expert MLP reference** — An experimental CPU path evaluates resident
   INT8, MXFP4, or NVFP4 routed experts and deterministic LoRA with per-expert
   backward recomputation. Native fused and PDL kernels are not provided.

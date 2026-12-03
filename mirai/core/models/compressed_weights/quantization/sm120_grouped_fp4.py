@@ -9,6 +9,7 @@ The SM120 mixed-MMA design is described in https://arxiv.org/abs/2611.16219.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 
@@ -191,11 +192,101 @@ def _native_forward(inputs, codes, scales, global_scales, meta, ends):
     return output.to(inputs.dtype)
 
 
+def _flashinfer_mxfp8_mxfp4_inputs(inputs, codes, scales, meta, ends):
+    """Prepare FlashInfer's packed weights and swizzled per-group scales.
+
+    The scale offsets and 128x4 atom layout are specified by FlashInfer 0.7.6:
+    https://github.com/flashinfer-ai/flashinfer/blob/ebf047a43bf84a2d0a635d25c697b51f4addded9/include/flashinfer/gemm/group_gemm_mxfp4_groupwise_sm120.cuh
+    https://github.com/flashinfer-ai/flashinfer/blob/ebf047a43bf84a2d0a635d25c697b51f4addded9/tests/gemm/test_groupwise_scaled_gemm_mxfp4.py
+    """
+    k, n = int(meta.shape[1]), int(meta.shape[0])
+    starts = (0, *ends[:-1])
+    active = [(g, start, end) for g, (start, end) in enumerate(zip(starts, ends)) if end > start]
+    padded_lengths = [((end - start + 3) // 4) * 4 for _, start, end in active]
+    boundaries = [0]
+    for length in padded_lengths:
+        boundaries.append(boundaries[-1] + length)
+    if boundaries[-1] > 2**31 - 1:
+        raise RuntimeError("FlashInfer grouped GEMM boundaries exceed int32")
+
+    padded_inputs = torch.cat([
+        torch.nn.functional.pad(inputs[start:end], (0, 0, 0, length - (end - start)))
+        for (_, start, end), length in zip(active, padded_lengths)
+    ])
+    x_codes, x_scales, _, _ = quantize_microscaling("mxfp8_e4m3", padded_inputs)
+    x_matrix = x_codes.reshape(-1, k).contiguous().view(torch.float8_e4m3fn)
+    x_scales = x_scales.reshape(-1, k // 32)
+
+    x_chunks = []
+    current_rows = 0
+    for i, length in enumerate(padded_lengths):
+        # FlashInfer computes the scale pointer from the padded data offset
+        # and group index; this may leave a gap between adjacent scale atoms.
+        scale_start = ((boundaries[i] + i * 127) // 128) * 128
+        if scale_start > current_rows:
+            x_chunks.append(x_scales.new_zeros((scale_start - current_rows) * (k // 32)))
+        atom, _ = grouped_scale_atoms((x_scales[boundaries[i]:boundaries[i + 1]],))
+        x_chunks.append(atom)
+        current_rows = scale_start + ((length + 127) // 128) * 128
+    x_atoms = torch.cat(x_chunks).view(current_rows, k // 32)
+
+    n_padded = ((n + 7) // 8) * 8
+    weight_codes = codes.reshape(-1, n, k // 2)
+    weight_scales = scales.reshape(-1, n, k // 32)
+    selected_codes = torch.stack([weight_codes[g] for g, _, _ in active])
+    selected_codes = torch.nn.functional.pad(selected_codes, (0, 0, 0, n_padded - n)).contiguous()
+    weight_atoms, _ = grouped_scale_atoms(tuple(weight_scales[g] for g, _, _ in active))
+    padded_n_scales = ((n_padded + 127) // 128) * 128
+    weight_atoms = weight_atoms.view(len(active), padded_n_scales, k // 32)
+    indptr = torch.tensor(boundaries, dtype=torch.int32, device=inputs.device)
+    return x_matrix, selected_codes, x_atoms, weight_atoms, indptr, active, boundaries
+
+
+def _flashinfer_forward(inputs, codes, scales, meta, ends):
+    """Run the versioned FlashInfer MXFP8-by-MXFP4 grouped GEMM contract."""
+    if inputs.device.type != "cuda" or torch.cuda.get_device_capability(inputs.device) != (12, 0):
+        raise RuntimeError("FlashInfer grouped MXFP8/MXFP4 requires CUDA SM120")
+    if inputs.dtype != torch.bfloat16:
+        raise RuntimeError("FlashInfer grouped MXFP8/MXFP4 requires BF16 activations and output")
+    if meta.format != "mxfp4":
+        raise RuntimeError("FlashInfer grouped MXFP8/MXFP4 requires MXFP4 weights")
+    if int(meta.shape[1]) % 128:
+        raise RuntimeError("FlashInfer grouped MXFP8/MXFP4 requires K divisible by 128")
+    if not hasattr(torch, "float8_e4m3fn"):
+        raise RuntimeError("FlashInfer grouped MXFP8/MXFP4 requires PyTorch E4M3")
+    try:
+        import flashinfer
+        from flashinfer.gemm import group_gemm_mxfp8_mxfp4_nt_groupwise
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("FlashInfer 0.7.6 grouped MXFP8/MXFP4 is required") from exc
+    if str(getattr(flashinfer, "__version__", "")).split("+", 1)[0] != "0.7.6":
+        raise RuntimeError("FlashInfer grouped MXFP8/MXFP4 requires version 0.7.6")
+    if not callable(group_gemm_mxfp8_mxfp4_nt_groupwise):
+        raise RuntimeError("FlashInfer grouped MXFP8/MXFP4 entry point is not callable")
+    if not inputs.shape[0]:
+        return inputs.new_empty((0, int(meta.shape[0])))
+    x, w, x_scale, w_scale, indptr, active, boundaries = _flashinfer_mxfp8_mxfp4_inputs(
+        inputs, codes, scales, meta, ends,
+    )
+    output = group_gemm_mxfp8_mxfp4_nt_groupwise(
+        x, w, x_scale, w_scale, indptr,
+        mma_sm=1, tile_m=128, tile_n=128, tile_k=128, swap_ab=False,
+        out_dtype=torch.bfloat16,
+    )
+    n = int(meta.shape[0])
+    return torch.cat([
+        output[boundaries[i]:boundaries[i] + end - start, :n]
+        for i, (_, start, end) in enumerate(active)
+    ])
+
+
 class _GroupedFP8FP4Reference(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inputs, codes, scales, global_scales, meta, ends, native):
         ctx.save_for_backward(codes, scales, global_scales)
         ctx.meta, ctx.ends, ctx.input_dtype = meta, ends, inputs.dtype
+        if native == "flashinfer":
+            return _flashinfer_forward(inputs, codes, scales, meta, ends)
         if native:
             return _native_forward(inputs, codes, scales, global_scales, meta, ends)
         pieces = []
@@ -249,7 +340,18 @@ def grouped_fp8_fp4_native(
     return _grouped_fp8_fp4(inputs, payload, boundaries, native=True)
 
 
-def _grouped_fp8_fp4(inputs, payload, boundaries, *, native: bool):
+def grouped_mxfp8_mxfp4_flashinfer_sm120(
+    inputs: torch.Tensor, payload: GroupedFP4Payload, boundaries: torch.Tensor,
+) -> torch.Tensor:
+    """Use FlashInfer's grouped mixed GEMM, preserving the reference backward."""
+    if inputs.device.type == "cuda":
+        with torch.cuda.device(inputs.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("FlashInfer grouped MXFP8/MXFP4 does not support CUDA graph capture")
+    return _grouped_fp8_fp4(inputs, payload, boundaries, native="flashinfer")
+
+
+def _grouped_fp8_fp4(inputs, payload, boundaries, *, native: bool | Literal["flashinfer"]):
     payload.validate()
     if inputs.ndim != 2 or not inputs.is_floating_point():
         raise ValueError("grouped input must be a floating-point matrix")

@@ -7265,7 +7265,8 @@
         "documentation"
       ],
       "symbols": [
-        "grouped_fp8_fp4_native"
+        "grouped_fp8_fp4_native",
+        "grouped_mxfp8_mxfp4_flashinfer_sm120"
       ],
       "config_keys": [
         "memory.moe_gemm_backend_forward"
@@ -7283,7 +7284,7 @@
       "reference_path": "mirai/core/models/compressed_weights/quantization/microscaling_quant.py",
       "readme_claim": "Routed FP8/FP4 reference",
       "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2611.16219",
+      "provenance": "https://arxiv.org/abs/2611.16219; https://github.com/flashinfer-ai/flashinfer/blob/ebf047a43bf84a2d0a635d25c697b51f4addded9/flashinfer/gemm/gemm_base.py",
       "promotion_evidence": ""
     },
     {

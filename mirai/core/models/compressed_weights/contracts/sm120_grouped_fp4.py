@@ -12,7 +12,9 @@ from mirai.core.models.compressed_weights.quantization.microscaling_quant import
 from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import (
     GroupedFP4Layout,
     GroupedFP4Payload,
+    _flashinfer_mxfp8_mxfp4_inputs,
     grouped_fp8_fp4_reference,
+    grouped_mxfp8_mxfp4_flashinfer_sm120,
     grouped_scale_atoms,
 )
 
@@ -163,3 +165,67 @@ def test_opt_in_executes_direct_routed_mlp_and_gradients():
     assert output.shape == x.shape
     grads = torch.autograd.grad(output.square().sum(), (x, scores, *adapter.parameters()))
     assert all(grad is not None and torch.isfinite(grad).all() for grad in grads)
+
+
+def test_flashinfer_preparation_preserves_ragged_payload_and_scale_offsets():
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("PyTorch E4M3 is required")
+    torch.manual_seed(64)
+    parts = [quantize_microscaling("mxfp4", torch.randn(7, 128)) for _ in range(4)]
+    codes = torch.stack([p[0] for p in parts])
+    scales = torch.stack([p[1] for p in parts])
+    inputs = torch.randn(134, 128, dtype=torch.bfloat16)
+    x, w, xs, ws, indptr, active, boundaries = _flashinfer_mxfp8_mxfp4_inputs(
+        inputs, codes, scales, parts[0][3], (3, 3, 131, 134),
+    )
+    assert active == [(0, 0, 3), (2, 3, 131), (3, 131, 134)]
+    assert boundaries == [0, 4, 132, 136]
+    assert indptr.tolist() == boundaries
+    assert tuple(w.shape) == (3, 8, 64)
+    assert tuple(xs.shape) == (512, 4)
+    assert tuple(ws.shape) == (3, 128, 4)
+    assert torch.count_nonzero(xs[256:384]) == 0
+
+    def unswizzle(atom):
+        return atom.reshape(1, 1, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(128, 4)
+
+    for i, (group, start, end) in enumerate(active):
+        source_codes, source_scales, _, _ = quantize_microscaling("mxfp8_e4m3", inputs[start:end])
+        actual_codes = x[boundaries[i]:boundaries[i] + end - start].contiguous().view(torch.uint8)
+        assert torch.equal(actual_codes, source_codes.reshape(-1, 128))
+        assert torch.count_nonzero(x[boundaries[i] + end - start:boundaries[i + 1]].float()) == 0
+        offset = (0, 128, 384)[i]
+        restored_x = unswizzle(xs[offset:offset + 128])
+        assert torch.equal(restored_x[:end - start], source_scales.reshape(-1, 4))
+        assert torch.equal(w[i, :7], codes[group].reshape(7, 64))
+        assert torch.count_nonzero(w[i, 7:]) == 0
+        restored_w = unswizzle(ws[i])
+        assert torch.equal(restored_w[:7], scales[group].reshape(7, 4))
+
+
+def test_flashinfer_backend_is_explicit_and_requires_mxfp4():
+    from mirai.config.schema import TrainingConfig
+    from mirai.core.moe.runtime.gemm import probe_backend
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
+    from mirai.core.training.runtime.contract import validate_training_runtime_config
+
+    name = "sm120_flashinfer_mxfp8_mxfp4"
+    assert TrainingConfig.from_dict({}).memory.moe_gemm_backend_forward == ""
+    memory = {
+        "frozen_weight_quantization": "mxfp4",
+        "frozen_weight_quantization_strategy": "compressed_weights",
+        "expert_weight_access": "active_dequant",
+        "moe_gemm_backend_forward": name,
+    }
+    config = TrainingConfig.from_dict({"memory": memory})
+    validate_training_runtime_config(config)
+    assert MoEOptimizationPolicy.from_memory_config(config.memory).moe_gemm_backend_forward == name
+    assert not probe_backend(name, device=torch.device("cpu")).available
+    with pytest.raises(ValueError, match="requires MXFP4"):
+        invalid = TrainingConfig.from_dict({"memory": {**memory, "frozen_weight_quantization": "nvfp4"}})
+        validate_training_runtime_config(invalid)
+    payload = _payload("mxfp4", "standard", device="cpu", k=128, n=7)
+    with pytest.raises(RuntimeError, match="requires CUDA SM120"):
+        grouped_mxfp8_mxfp4_flashinfer_sm120(
+            torch.randn(3, 128, dtype=torch.bfloat16), payload, torch.tensor([1, 1, 3]),
+        )
