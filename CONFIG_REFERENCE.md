@@ -283,6 +283,13 @@ loader and validated by the active model-family provider. The keys a shipped
 family accepts under this table are listed on its page in
 [`model_support/`](model_support/).
 
+MAGI-2 Preview accepts `sampler_graph` (`"off"` by default, or `"required"`)
+and `sampler_graph_pinned_gib` (finite GiB, `0` by default). The required mode
+must set a positive pinned budget no larger than `memory.max_pinned_host_gib`.
+It uses the paged-expert configuration described under
+[`unified_paged_vram_pool`](#unified_paged_vram_pool) and the additional
+constraints in the [MAGI-2 guide](model_support/magi2_preview.md).
+
 ### `variant`
 
 - **Type:** str
@@ -5504,9 +5511,10 @@ temporary pinned host copies, and all other model tensors. Transfers and page
 reuse are ordered on the execution stream, with at most two invocations in
 flight before host backpressure. Changing the graph input bucket and teardown
 also wait for completion. Group boundaries are checked on the device; invalid
-boundaries report an asynchronous CUDA assertion. The graph covers the packed
-expert computation, not the whole denoising loop, and nested CUDA capture is
-unsupported. Compare output
+boundaries report an asynchronous CUDA assertion. By default the graph covers
+each packed expert computation. The separate `sampler_graph="required"` mode
+captures the full native transformer while the sampler, scheduler and CFG blend
+remain outside the graph. Nested CUDA capture is unsupported. Compare output
 parity, latency, peak VRAM and host RAM with resident packed inference on a
 representative generation before using this experimental mode.
 

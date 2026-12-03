@@ -493,6 +493,9 @@ configuration and compatibility rules are documented in
 - **Paged packed expert inference** — Experimental MAGI-2 Preview inference
   keeps compatible packed experts in host RAM and shares a bounded CUDA page
   arena across layers. See the [configuration reference](CONFIG_REFERENCE.md#unified_paged_vram_pool).
+- **Native MAGI-2 transformer graph sampling** — An experimental, explicit
+  fixed-layout batched preview mode captures the full transformer with staged
+  packed experts. See the [MAGI-2 guide](model_support/magi2_preview.md).
 - **RAM-to-VRAM block swapping** — Transformer blocks move between host and
   device under an explicit synchronous or overlapped residency policy, for
   training runs and for sampling runs that stream an uncompressed base.

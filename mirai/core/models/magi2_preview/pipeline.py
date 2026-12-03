@@ -7,8 +7,9 @@ imports remain lazy so the rest of Mirai is usable without them.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields, replace
+import math
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -256,6 +257,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
     rhymeflow_default_cfg_mode = "batched"
 
     def sample_native_rhymeflow(self, **kwargs):
+        if getattr(self, "_sampler_graph_mode", "off") != "off":
+            raise ValueError("MAGI sampler graph does not support RhymeFlow.")
         from mirai.core.models.magi2_preview.rhymeflow import sample_magi2_rhymeflow
 
         return sample_magi2_rhymeflow(self, **kwargs)
@@ -325,6 +328,20 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         # exactly as the memory policy resolved it.
         self._expert_feature_cache: Any = None
         family = dict(getattr(model_config.params, "family_params", {}) or {})
+        self._sampler_graph_mode = family.get("sampler_graph", "off")
+        graph_pinned_gib = family.get("sampler_graph_pinned_gib", 0.0)
+        if self._sampler_graph_mode not in ("off", "required"):
+            raise ValueError("MAGI-2 sampler_graph must be 'off' or 'required'.")
+        if (type(graph_pinned_gib) not in (int, float) or not math.isfinite(graph_pinned_gib)
+                or graph_pinned_gib < 0
+                or (self._sampler_graph_mode == "required") != (graph_pinned_gib > 0)):
+            raise ValueError("MAGI-2 sampler_graph requires a positive sampler_graph_pinned_gib budget.")
+        host_limit = float(getattr(memory_config, "max_pinned_host_gib", 12.0))
+        if graph_pinned_gib > host_limit:
+            raise ValueError("MAGI-2 sampler graph pinned budget exceeds memory.max_pinned_host_gib.")
+        self._sampler_graph_pinned_bytes = int(graph_pinned_gib * 1024**3)
+        if graph_pinned_gib and self._sampler_graph_pinned_bytes <= 0:
+            raise ValueError("MAGI-2 sampler graph pinned budget must hold at least one byte.")
         if self._nvfp4_scale_rule != "standard" and (
             self._expert_precision_plan_path
             or any(family.get(key) for key in (
@@ -2084,6 +2101,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         return observe_magi2_expert_ids(self.transformer)
 
     def forward(self, noisy_latents: Any, timesteps: Any, text_embeds: Any, **kwargs: Any) -> Any:
+        if getattr(self, "_sampler_graph_mode", "off") != "off":
+            raise ValueError("MAGI sampler graph requires the native batched preview sampler.")
         _ = kwargs
         from mirai.vendors.magi2_preview.pipeline.preview_data_proxy import ModelInput
         latents = torch.as_tensor(noisy_latents).float()
@@ -2178,6 +2197,16 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError(
                 f"MAGI-2 Preview requires batched or paired CFG; got '{requested_cfg_mode}'."
             )
+        graph_required = getattr(self, "_sampler_graph_mode", "off") == "required"
+        if graph_required and (
+            requested_cfg_mode != MAGI2_NATIVE_CFG_MODE
+            or int(denoise_steps) < 1
+            or (cfg_schedule is not None and cfg_schedule.enabled)
+            or diffusion_cache is not None
+            or getattr(self, "_expert_feature_cache", None) is not None
+            or getattr(self, "_refine_settings", None) is not None
+        ):
+            raise ValueError("MAGI sampler graph requires batched unscheduled CFG without caches or refinement.")
         if requested_cfg_mode == "paired" and getattr(self, "_expert_feature_cache", None) is not None:
             raise ValueError("Paired MAGI-2 CFG requires inference.expert_feature_cache='off'.")
         if diffusion_cache is not None and (
@@ -2255,8 +2284,15 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 cfg_schedule, len(video_scheduler.timesteps), sampler.forward, resident_forward
             )
         sampler.step_callback = self.flush_runtime_offloads
-        sampled_video, _sampled_audio = sampler.sample(
-            SamplerInput(
+        graph_scope = nullcontext(None)
+        if graph_required:
+            from .sampler_graph import Magi2SamplerGraph
+
+            graph_scope = Magi2SamplerGraph(self, max_pinned_bytes=self._sampler_graph_pinned_bytes)
+        with graph_scope as graph_forward:
+            if graph_forward is not None:
+                sampler.forward = graph_forward
+            sampled_video, _sampled_audio = sampler.sample(SamplerInput(
                 video_t_list=video_scheduler.timesteps,
                 audio_t_list=audio_scheduler.timesteps,
                 latent=latent,
@@ -2268,8 +2304,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 video_scheduler=video_scheduler,
                 audio_scheduler=audio_scheduler,
                 cfg_config=cfg,
-            )
-        )
+            ))
+            if graph_forward is not None and not graph_forward.has_capture:
+                raise RuntimeError("MAGI sampler graph did not capture a transformer forward.")
         self._refiner_context_pair = (
             context.detach().to(device="cpu"),
             context_null.detach().to(device="cpu"),
@@ -2416,6 +2453,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         Resolving here also arms the stage, which is what makes the latent
         layout report the refined output rate.
         """
+        if getattr(self, "_sampler_graph_mode", "off") != "off":
+            raise ValueError("MAGI sampler graph does not support refinement.")
         latent_frames = int(self.preview_latent_geometry(
             frame_count=int(frames), height=int(height), width=int(width)
         )[1])
@@ -2738,6 +2777,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_fused_int4",
         "expert_persistent_packed",
         "expert_packed_graph_cache_size",
+        "sampler_graph",
+        "sampler_graph_pinned_gib",
         "expert_nvfp4_native_layout",
         "expert_pruning_plan_path",
         "expert_consolidation_plan_path",
@@ -2839,6 +2880,13 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
 
         unknown = sorted(set(params) - self._ALLOWED_FAMILY_PARAMS)
         errors = [f"Unknown MAGI-2 family parameter '{name}'." for name in unknown]
+        graph_mode = params.get("sampler_graph", "off")
+        graph_pinned = params.get("sampler_graph_pinned_gib", 0.0)
+        if graph_mode not in ("off", "required"):
+            errors.append("MAGI-2 sampler_graph must be 'off' or 'required'.")
+        if (type(graph_pinned) not in (int, float) or not math.isfinite(graph_pinned)
+                or graph_pinned < 0 or (graph_mode == "required") != (graph_pinned > 0)):
+            errors.append("MAGI-2 sampler_graph requires a positive sampler_graph_pinned_gib budget.")
         lookahead = params.get("expert_prefetch_lookahead", 0)
         if params.get("expert_router_backend", "torch") not in ("torch", "triton"):
             errors.append("MAGI-2 expert_router_backend must be 'torch' or 'triton'.")

@@ -318,6 +318,62 @@ fields, no expert adapters or aliases, and no block swapping or resident expert
 graph cache. See the [configuration reference](../CONFIG_REFERENCE.md#unified_paged_vram_pool)
 for the full compatibility and memory contract.
 
+For experimental full-transformer capture during native batched preview, add
+the following to a compatible paged INT4 configuration. The budgets are examples
+and must fit the actual packed fields and available host and device memory.
+
+```toml
+[model.params.family_params]
+expert_fused_int4 = true
+expert_persistent_packed = true
+sampler_graph = "required"
+sampler_graph_pinned_gib = 64.0
+
+[memory]
+frozen_weight_quantization = "int4"
+frozen_weight_quantization_strategy = "compressed_weights"
+moe_kernel_backend = "grouped"
+expert_weight_access = "full_dequant"
+weight_residency_strategy = "disabled"
+unified_paged_vram_pool = true
+unified_paged_vram_pool_gib = 8.0
+max_pinned_host_gib = 64.0
+
+[training]
+blocks_to_swap = 0
+
+[inference]
+blocks_to_swap = 0
+cfg_mode = "batched"
+```
+
+`sampler_graph` defaults to `"off"`; `"required"` never falls back to eager
+sampling. `sampler_graph_pinned_gib` defaults to zero and must be positive in
+required mode and at most `max_pinned_host_gib`; it must be zero when disabled.
+The mode supports native
+text-to-video preview with batched, unscheduled CFG and a fixed packed layout.
+It rejects paired or scheduled CFG, RhymeFlow, refinement, prediction and expert
+caches, chunking, swapping, model extensions, hooks, and incompatible packed
+stores or layouts. Packed projections must use BF16 source dtypes. The output
+proxy, CFG blend and Flow-UniPC scheduler run
+outside capture. Coordinates, modalities and actual Q/K sequence boundaries must
+remain unchanged across the denoising steps; activation and time values are
+updated for every replay. The model and source stores must not be changed or
+used concurrently while the graph is active.
+The paged binding must not already own an eager arena; start a fresh inference
+session if standalone paged execution has initialized that arena.
+
+The host budget covers a full private pinned snapshot of all routed expert
+fields in addition to the original host weights. The device budget bounds the
+single staged layer slot and shares the existing paged residency planner; model
+parameters, activation buffers, CUDA graph allocations and allocator overhead
+are outside this arena. Before pinning, the source snapshot must fit above the
+configured `minimum_system_memory_gib` floor when that floor is enabled.
+Sources and staging allocations are drained and released at the end of the
+sampling request. Check output parity, peak host RAM and VRAM,
+and end-to-end latency against eager paged and resident inference on a
+representative generation; these costs are not yet established.
+
 Generate a clip/timestep routing profile with the same model, cache, and
 router configuration used for training:
 
