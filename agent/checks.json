@@ -506,6 +506,7 @@
         "optimized updates preserve their declared reference behavior"
         ,"mixed-role native updates, model and optimizer checkpoints, and role-state byte counts agree"
         ,"hidden MESH preserves raw gradient telemetry, selected rows, skipped updates, and checkpoint replay"
+        ,"a seeded mixed-role synthetic fit reduces loss and resumes for hidden MESH, SkewAdam, and a matched AdamW baseline"
       ],
       "cost": "fast",
       "remote_gpu": false

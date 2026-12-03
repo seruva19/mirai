@@ -4023,6 +4023,18 @@ Optimizer registry ([`optimizer.py`](mirai/core/training/optim/optimizer.py)). A
 
 `selected_expert_mesh` is the experimental hidden-buffer version of [MESH](https://arxiv.org/abs/2608.04407), using `H = beta1 * H + G` before Sinkhorn and the same non-expert roles as SkewAdam. The native trainer prepares the previous selected-row buffer immediately before backward and stashes the resulting active rows after a successful update. An absent tensor or exactly-zero raw selected row does not advance, matching Mirai's MESH-Full row policy; this differs from applying the recurrence to all expert rows. The gradient-buffer dtype matches the parameter: BF16 rounds the decayed buffer and accumulation in BF16, whereas MESH-Full stores FP32 momentum. Checkpoints bind the hidden rows, dtype and selection separately from optimizer tensor state. Run summaries report `hidden_gradient_buffer_tensor_bytes` separately from `optimizer_state_tensor_bytes`; transient dense gradient slots and total peak memory also need measurement. Global and per-parameter norm telemetry uses raw gradients including unselected rows.
 
+A bounded synthetic mixed-role fit exercises hidden MESH, SkewAdam, and a
+selected-expert AdamW baseline with ordinary AdamW for backbone and router.
+Run the CPU contract with `python -m pytest mirai/core/training/optim/contracts/selected_expert_mesh.py -k synthetic_mixed_role_fit -q -s`.
+With an exclusive GPU lease, set `MIRAI_RUN_MESH_MIXED_GPU=1` and run the
+corresponding `selected_expert_mesh_gpu.py` contract on exact SM80, SM90 or
+SM120. The probe prints loss, optimizer state, hidden momentum, ordinary
+gradient tensor bytes, and CUDA peak allocated bytes; its seeded workload is
+shared. Its learning rates are 0.0005 for MESH and 0.003 for SkewAdam and
+the AdamW baseline, matching the existing MESH-Full and SkewAdam fit settings.
+CUDA peak includes the workload and checkpoint save. Representative video
+training quality and memory require a separate measurement.
+
 Hidden MESH requires `training.gradient_accumulation=1`, `training.max_grad_norm=inf`, resident weights and gradients, and no optimizer/gradient/trainable-parameter offload, activation offload/compression, checkpointing, token chunking, compilation, router FP32 master, FP4 recipe, in-backward updates, enabled training policies or distributed execution. The native loop does not apply loss scaling. Compare FP32 updates and checkpoint replay with MESH-Full, then evaluate the same selected-expert plan against `selected_expert_adamw` on representative video training, measuring latency, peak VRAM, host RAM and both state byte counts; no quality or memory saving is established.
 
 ```toml
