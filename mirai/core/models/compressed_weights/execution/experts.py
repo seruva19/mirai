@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
+
+if TYPE_CHECKING:
+    from ..quantization.pact_capture import PactExpertActivationCapture
 
 from mirai.core.moe.storage.aliases import (
     PrototypeCalibrationObserver,
@@ -323,6 +326,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         self._expert_deletion_plan: ExpertDeletionPlan | None = None
         self._prototype_calibration_observer: PrototypeCalibrationObserver | None = None
         self._whitening_calibration_observer: Any | None = None
+        self._pact_calibration_capture: PactExpertActivationCapture | None = None
         self._flexmoe_channel_mask: torch.Tensor | None = None
         self._flexmoe_taylor_observer: Any | None = None
 
@@ -648,8 +652,15 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
     def clear_whitening_calibration_observer(self) -> None:
         self._whitening_calibration_observer = None
 
+    def _reject_pact_capture_bypass(self) -> None:
+        capture = self._pact_calibration_capture
+        if capture is not None:
+            capture.invalidate()
+            raise RuntimeError("PACT activation capture requires the direct per-expert reference route.")
+
     def evaluate_all_experts(self, tokens: torch.Tensor) -> torch.Tensor:
         """Evaluate packed experts one at a time on bounded DIET rows."""
+        self._reject_pact_capture_bypass()
         if self.has_logical_expert_aliases() or self._expert_deletion_plan is not None:
             raise RuntimeError("DIET calibration requires an unconsolidated source artifact.")
         keys = tuple(self.projection_for_role(role) for role in ("gate", "up", "down"))
@@ -1009,6 +1020,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         *,
         offsets: torch.Tensor,
     ) -> torch.Tensor:
+        self._reject_pact_capture_bypass()
         self._require_native_activation_support()
         if self.prefers_for_loop():
             raise RuntimeError(
@@ -1030,6 +1042,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         return output
 
     def batched_linear(self, key: str, x: torch.Tensor) -> torch.Tensor:
+        self._reject_pact_capture_bypass()
         self._require_native_activation_support()
         if self.prefers_for_loop():
             raise RuntimeError(
@@ -1055,6 +1068,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         grouped_gemm_ops: Any,
         batch_sizes: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        self._reject_pact_capture_bypass()
         self._require_native_activation_support()
         if self.prefers_for_loop():
             raise RuntimeError(
@@ -1086,6 +1100,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         *,
         grouped_gemm_ops: Any,
     ) -> torch.Tensor:
+        self._reject_pact_capture_bypass()
         _reject_gated_mlp_other_entry()
         if self._whitening_calibration_observer is not None:
             raise RuntimeError(
@@ -1127,6 +1142,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         return hidden
 
     def run_batched(self, tokens: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        self._reject_pact_capture_bypass()
         _reject_gated_mlp_other_entry()
         if self._whitening_calibration_observer is not None:
             return self.run_for_loop(tokens, counts)
@@ -1782,14 +1798,17 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
 
     @property
     def w1(self) -> torch.Tensor:
+        self._reject_pact_capture_bypass()
         return self._dequantize("w1")
 
     @property
     def w2(self) -> torch.Tensor:
+        self._reject_pact_capture_bypass()
         return self._dequantize("w2")
 
     @property
     def w3(self) -> torch.Tensor:
+        self._reject_pact_capture_bypass()
         return self._dequantize("w3")
 
     def _dequantize(
@@ -1966,6 +1985,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         )
 
     def run_for_loop(self, tokens: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        self._reject_pact_capture_bypass()
         _reject_gated_mlp_other_entry()
         if self._prototype_calibration_observer is not None:
             raise RuntimeError(
@@ -2070,6 +2090,30 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         return torch.cat(outputs, dim=0)
 
     def run_direct_routed(
+        self,
+        tokens: torch.Tensor,
+        top_scores: torch.Tensor,
+        top_indices: torch.Tensor,
+        *,
+        _force_reference: bool = False,
+    ) -> torch.Tensor:
+        capture = self._pact_calibration_capture
+        if capture is None:
+            return self._run_direct_routed_impl(
+                tokens, top_scores, top_indices, _force_reference=_force_reference
+            )
+        try:
+            capture.validate_route(force_reference=_force_reference)
+            result = self._run_direct_routed_impl(
+                tokens, top_scores, top_indices, _force_reference=_force_reference
+            )
+            capture.validate_source()
+            return result
+        except BaseException:
+            capture.invalidate()
+            raise
+
+    def _run_direct_routed_impl(
         self,
         tokens: torch.Tensor,
         top_scores: torch.Tensor,
@@ -2261,6 +2305,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 route_slots = assignments[:, 1]
                 expert_tokens = tokens.index_select(0, token_indices)
                 self._record_whitening_inputs(input_keys, expert_tokens)
+                if self._pact_calibration_capture is not None:
+                    self._pact_calibration_capture.record(expert_idx, input_keys, expert_tokens)
                 projection_weights = {
                     key: self._dequantize_expert(
                         key, expert_idx, dtype=tokens.dtype, device=tokens.device
@@ -2287,6 +2333,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 hidden = self._apply_flexmoe_channel_mask(hidden, expert_idx)
                 self._capture_routed_intermediates(hidden, token_indices * top_k + route_slots)
                 self._record_whitening_inputs(down_key, hidden)
+                if self._pact_calibration_capture is not None:
+                    self._pact_calibration_capture.record(expert_idx, down_key, hidden)
                 expert_output = self._expert_linear(
                     down_key,
                     hidden,
@@ -2558,6 +2606,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         nvfp4_mode: str | None = None,
         graph_plan: Any | None = None,
     ) -> torch.Tensor:
+        self._reject_pact_capture_bypass()
         _reject_gated_mlp_other_entry()
         if top_indices.ndim != 2 or top_scores.shape != top_indices.shape:
             raise ValueError("FlashInfer routes require matching [tokens, top_k] tensors.")
@@ -2637,6 +2686,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         order and rounding placement differ), so it must stay explicitly
         selected and never be reached through 'auto'.
         """
+        self._reject_pact_capture_bypass()
         _reject_gated_mlp_other_entry()
         if self._whitening_calibration_observer is not None:
             raise RuntimeError("Expert whitening calibration requires unrotated reference inputs.")
@@ -2670,6 +2720,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         top_indices: torch.Tensor,
     ) -> torch.Tensor:
         """Execute canonical routed SwiGLU with the explicit W4A8 kernel."""
+        self._reject_pact_capture_bypass()
         _reject_gated_mlp_other_entry()
         if self._quant_format != "w4a8":
             raise RuntimeError("w4a8_int8 execution requires W4A8 expert storage.")
@@ -2732,6 +2783,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         The route conversion and every promoted runner remain device-resident;
         no token-choice padding or route-dependent host list is introduced.
         """
+        self._reject_pact_capture_bypass()
         _reject_gated_mlp_other_entry()
         from .expert_choice import run_compressed_expert_choice
 

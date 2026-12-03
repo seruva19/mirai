@@ -4320,7 +4320,54 @@ rows `[samples, in_features]`. Both tensors must be nonempty, finite floating
 point; both weight dimensions must be multiples of 16, `in_features` must be at
 most 4096, and the number of rows must be at most 16384. The captured rows must
 have nonzero input energy. The tool runs on CPU using the standard PACT recipe;
-its Hessian has `in_features × in_features` elements. For example:
+its Hessian has `in_features × in_features` elements.
+
+For a resident `CompressedGroupedExperts` owner, capture actual inputs for one
+expert and projection with the explicit Python context below. Provide the
+original dense matrix for the selected expert and projection used to create
+the target packed weights; the collector checks its shape and finiteness, but
+cannot verify that provenance from lossy packed weights. The matrix is copied
+without changing dtype so the resulting source fingerprint refers to that
+provided matrix. Keep the owner weights and adapters fixed throughout capture.
+
+```python
+import torch
+from mirai.core.models.compressed_weights.quantization.pact_capture import PactExpertActivationCapture
+
+capture = PactExpertActivationCapture(
+    owner, expert=0, projection="w1", source_weight=original_dense_w1_expert_0,
+    max_rows=4096,
+)
+with torch.no_grad(), capture:
+    for tokens, scores, indices in routed_calibration_batches:
+        owner.run_direct_routed(tokens, scores, indices)
+capture.export("expert-0.safetensors")
+```
+
+The supported capture route is resident, unaliased direct token-choice
+execution with `active_dequant` or a one-expert dequantization chunk, standard
+expert autograd, and the automatic reference GEMM. Provider-backed, streamed,
+rotated, masked, fused, batched and other routes are rejected while capturing.
+Each assignment contributes a row, including duplicate assignments of a token
+to the same expert; the first `max_rows` are retained across calls. Gate and up
+capture their actual routed token inputs; down captures the post-activation
+intermediate, including any active expert adapter effects. The context detaches
+even on failure; an exception leaving the context, rejected route, detected
+versioned owner-tensor change, zero-energy or empty sample prevents export.
+Other expert owners or computation that never calls the selected owner are
+outside this context's observation. Export persists the dense source weight and
+activation rows under `weight` and `activations`, refuses an existing output,
+and requires a filesystem supporting hard links. Select the direct route in the
+model's runtime before collecting representative calibration batches.
+
+For example, calibrate the saved file with the default keys:
+
+```bash
+python scripts/tools/calibrate_pact_gptq.py --input expert-0.safetensors \
+  --output expert-0-w1.pt
+```
+
+Files with custom tensor names are also accepted:
 
 ```bash
 python scripts/tools/calibrate_pact_gptq.py --input expert-0.safetensors \
