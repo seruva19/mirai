@@ -462,6 +462,9 @@ configuration and compatibility rules are documented in
   W4A16 execution for compatible resident experts on SM120/SM121. Training and
   gradient-bearing calls use the differentiable reference.
   [(documentation)](https://docs.flashinfer.ai/api/fused_moe.html)
+- **FlashInfer grouped NVFP4 GEMM** — Experimental, default-off SM120
+  forward backend for NVFP4 activations and resident NVFP4 expert weights.
+  [(documentation)](https://docs.flashinfer.ai/generated/flashinfer.gemm.group_gemm_nvfp4_nt_groupwise.html)
 - **FlashInfer B12x graph replay** — Experimental, default-off fixed-capacity
   inference replay for one eligible expert layer per shared backend.
   [(documentation)](https://docs.flashinfer.ai/api/fused_moe.html)

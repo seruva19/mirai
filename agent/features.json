@@ -7260,6 +7260,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "sm120_flashinfer_grouped_nvfp4",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "grouped_nvfp4_flashinfer_sm120"
+      ],
+      "config_keys": [
+        "memory.moe_gemm_backend_forward"
+      ],
+      "disabled_config": {
+        "memory.moe_gemm_backend_forward": ""
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/contracts/sm120_grouped_fp4.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
+      "readme_claim": "FlashInfer grouped NVFP4 GEMM",
+      "readme_claims": [],
+      "provenance": "https://github.com/flashinfer-ai/flashinfer/blob/ebf047a43bf84a2d0a635d25c697b51f4addded9/tests/gemm/test_group_gemm_fp4.py",
+      "promotion_evidence": ""
+    },
+    {
       "name": "sm120_native_grouped_fp8_fp4_mma",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
