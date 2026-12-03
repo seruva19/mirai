@@ -201,6 +201,146 @@ def test_tiled_weighted_gqa_outputs_loss_and_gradients(mask_kind, causal, use_si
         torch.testing.assert_close(actual_grad, reference_grad, rtol=10 * tolerance, atol=tolerance)
 
 
+@pytest.mark.parametrize("spec", [PhysicalSpec(2, 2, 2), PhysicalSpec(3, 3, 3), PhysicalSpec(2, 2, 1)])
+def test_tiled_task_coalescing_preserves_ragged_scores_and_gradients(spec, monkeypatch):
+    import mirai.core.models.bsa_execution_planner as execution
+
+    original, value, plan, _ = _case()
+    plan = _weighted_reordered_plan(original, plan)
+    inputs = tuple(t.to(torch.float64) for t in (original.query, original.key, value))
+    score_calls = []
+    score = execution._block_sparse_scores
+
+    def counted(request, row, queries, keys, weights, **options):
+        score_calls.append((row, queries, keys))
+        return score(request, row, queries, keys, weights, **options)
+
+    def run(tiled):
+        q, k, v = (tensor.detach().clone().requires_grad_() for tensor in inputs)
+        request = replace(original, query=q, key=k, scale=.37)
+        rows = tuple(replace(row, log_weights=row.log_weights.detach().clone().requires_grad_()) for row in plan.rows)
+        selected = BlockSparsePlan(rows)
+        mask = torch.zeros(15, 15, dtype=q.dtype)
+        mask[:, 2] = -1.3
+        mask[4, :] = -torch.inf
+        mask.requires_grad_()
+        sink = torch.tensor([[.2, -.4], [-.7, .3]], dtype=q.dtype, requires_grad=True)
+        options = dict(attn_mask=mask, is_causal=True, sink_logits=sink, softcap=.9, query_chunk=3)
+        planner = _tiled_planner(request, v, selected, spec, **options) if tiled else None
+        physical = _tiled_select(planner, request, v, selected, **options) if tiled else None
+        output = block_sparse_attention(request, v, lambda _: selected, scheduler=planner, **options)
+        loss = output.square().sum()
+        gradients = torch.autograd.grad(loss, (q, k, v, mask, sink, *(row.log_weights for row in rows)))
+        return output, loss, gradients, selected, physical
+
+    expected, expected_loss, expected_grads, _, _ = run(False)
+    monkeypatch.setattr(execution, "_block_sparse_scores", counted)
+    actual, actual_loss, actual_grads, selected, physical = run(True)
+    assert len(score_calls) == len(physical.tasks)
+    assert len(physical.tasks) > 1
+    if spec.tiles_per_task > 1:
+        assert any(len(task.tiles) > 1 for task in physical.tasks)
+        assert any(len(task.tiles) < spec.tiles_per_task for task in physical.tasks)
+    for (row, queries, keys), task in zip(score_calls, physical.tasks):
+        first, last = (physical.tiles[task.tiles[index]] for index in (0, -1))
+        assert row is selected.rows[first.row]
+        assert torch.equal(queries, row.queries[first.query_start:first.query_stop])
+        assert torch.equal(keys, row.keys[first.key_start:last.key_stop])
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(actual_loss, expected_loss, rtol=1e-10, atol=1e-10)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        assert bool(torch.isfinite(actual_grad).all())
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-5, atol=1e-6)
+
+
+def test_tiled_task_workspace_splits_groups_and_preserves_single_tile_fallback(monkeypatch):
+    import mirai.core.models.bsa_execution_planner as execution
+
+    request, value, plan, mask = _case()
+    spec = PhysicalSpec(2, 2, 3)
+    options = dict(attn_mask=mask, is_causal=True, sink_logits=None, softcap=.7, query_chunk=3)
+    planner = _tiled_planner(request, value, plan, spec, **options)
+    physical = _tiled_select(planner, request, value, plan, **options)
+    expected = block_sparse_attention(request, value, lambda _: plan, **options)
+    score_calls = []
+    score = execution._block_sparse_scores
+
+    def counted(request, row, queries, keys, weights, **kwargs):
+        score_calls.append((queries.numel(), keys.numel()))
+        return score(request, row, queries, keys, weights, **kwargs)
+
+    monkeypatch.setattr(execution, "_block_sparse_scores", counted)
+    budget = execution._coalesced_workspace_bytes(2, 4, value, mask, torch.float32)
+    monkeypatch.setattr(execution, "_MAX_COALESCED_WORKSPACE_BYTES", budget)
+    actual = block_sparse_attention(request, value, lambda _: plan, scheduler=planner, **options)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    assert len(physical.tasks) < len(score_calls) < len(physical.tiles)
+    assert all(execution._coalesced_workspace_bytes(q, k, value, mask, torch.float32) <= budget
+               for q, k in score_calls if k > spec.key_tile)
+    score_calls.clear()
+    monkeypatch.setattr(execution, "_MAX_COALESCED_WORKSPACE_BYTES", 0)
+    actual = block_sparse_attention(request, value, lambda _: plan, scheduler=planner, **options)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    assert len(score_calls) == len(physical.tiles)
+
+
+def test_tiled_task_noncontiguous_and_unbounded_tiles_use_ordered_fallback(monkeypatch):
+    import mirai.core.models.bsa_execution_planner as execution
+
+    request, value, plan, _ = _case()
+    physical = map_physical_plan(plan, PhysicalSpec(2, 2, 3))
+    first = physical.tasks[0]
+    assert len(first.tiles) == 3
+    tasks = (replace(first, tiles=(first.tiles[0], first.tiles[2], first.tiles[1])), *physical.tasks[1:])
+    reordered = replace(physical, tasks=tasks)
+    unbounded = replace(reordered, spec=PhysicalSpec(tiles_per_task=3))
+    score_calls = []
+    score = execution._block_sparse_scores
+
+    def counted(request, row, queries, keys, weights, **options):
+        score_calls.append(keys.clone())
+        return score(request, row, queries, keys, weights, **options)
+
+    monkeypatch.setattr(execution, "_block_sparse_scores", counted)
+    options = dict(attn_mask=None, is_causal=False, sink_logits=None, softcap=0.)
+    expected = execution._execute_physical(request, value, plan, unbounded, **options)
+    assert len(score_calls) == len(physical.tiles)
+    score_calls.clear()
+    actual = execution._execute_physical(request, value, plan, reordered, **options)
+    row = plan.rows[physical.tiles[first.tiles[0]].row]
+    for keys, index in zip(score_calls[:3], tasks[0].tiles):
+        tile = physical.tiles[index]
+        assert torch.equal(keys, row.keys[tile.key_start:tile.key_stop])
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_tiled_executor_revision_invalidates_previous_measurements():
+    import hashlib
+    import mirai.core.models.bsa_execution_planner as execution
+
+    request, value, plan, _ = _case()
+    logical, _ = execution._logical_signature(plan)
+    device_type = request.query.device.type
+    previous_details = (
+        logical, execution._tensor_signature(request.query), execution._tensor_signature(request.key),
+        execution._tensor_signature(value), None, None, request.scale, False, 0., 128,
+        torch.is_grad_enabled(), torch.is_inference_mode_enabled(), torch.is_autocast_enabled(device_type),
+        str(torch.get_autocast_dtype(device_type)), torch.get_float32_matmul_precision(),
+        torch.are_deterministic_algorithms_enabled(), torch.get_num_threads(), torch.get_num_interop_threads(),
+        torch.__version__, torch.version.cuda,
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+    )
+    previous = hashlib.sha256(repr(previous_details).encode("ascii")).hexdigest()
+    current = tiled_workload_signature(request, value, plan)
+    assert current != previous
+    measurement = CalibrationMeasurement(PhysicalSpec(2, 2, 2), *_shape(plan), 1., previous, 2.)
+    planner = BSAExecutionPlanner("tessera", "cpu", profile=CalibrationProfile("cpu", "torch_tiles", (measurement,)))
+    assert _tiled_select(planner, request, value, plan) is None
+    planner.profile = CalibrationProfile("cpu", "torch_tiles", (replace(measurement, signature=current),))
+    assert _tiled_select(planner, request, value, plan) is not None
+
+
 @pytest.mark.parametrize("use_sink", [False, True])
 def test_tiled_extreme_logits_empty_tiles_and_all_masked_gradients(use_sink):
     original, value, plan, _ = _case()

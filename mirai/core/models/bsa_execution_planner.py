@@ -214,6 +214,8 @@ _MAX_PLAN_ROWS = 8192
 _MAX_PLAN_MEMBERSHIPS = 1_048_576
 _MAX_FLEX_BLOCK_METADATA = 262_144
 _MAX_FLEX_BUILD_WORK = 16_777_216
+_MAX_COALESCED_WORKSPACE_BYTES = 16 * 1024 * 1024
+_TILED_EXECUTOR_REVISION = "coalesced-kv-tiles-v1"
 
 
 def _plan_capacity(plan: BlockSparsePlan) -> tuple[int, int, int]:
@@ -275,7 +277,8 @@ def _workload_signature(
 ) -> str:
     device_type = request.query.device.type
     details = (
-        logical, _tensor_signature(request.query), _tensor_signature(request.key), _tensor_signature(value),
+        _TILED_EXECUTOR_REVISION, logical, _tensor_signature(request.query), _tensor_signature(request.key),
+        _tensor_signature(value),
         _tensor_signature(attn_mask), _tensor_signature(sink_logits), request.scale, is_causal, softcap,
         query_chunk, torch.is_grad_enabled(), torch.is_inference_mode_enabled(), torch.is_autocast_enabled(device_type),
         str(torch.get_autocast_dtype(device_type)), torch.get_float32_matmul_precision(),
@@ -376,6 +379,19 @@ def _merge_softmax_tile(
     return next_max, denominator, numerator, active | tile_active
 
 
+def _coalesced_workspace_bytes(query_count: int, key_count: int, value: torch.Tensor,
+                               mask: torch.Tensor | None, dtype: torch.dtype) -> int:
+    compute_bytes = torch.finfo(dtype).bits // 8
+    score_bytes = max(compute_bytes, mask.element_size() if mask is not None and mask.is_floating_point() else 0)
+    input_bytes = value.element_size()
+    pairs = query_count * key_count
+    # This admission estimate is not a bound on allocator or autograd peak memory.
+    return (pairs * (8 * score_bytes + 1 + (mask.element_size() if mask is not None else 0))
+            + (query_count + key_count) * value.shape[-1] * (input_bytes + compute_bytes)
+            + key_count * value.shape[-1] * (input_bytes + score_bytes)
+            + key_count * compute_bytes)
+
+
 def _execute_physical(
     request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, physical: PhysicalPlan, *,
     attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None, softcap: float,
@@ -397,8 +413,9 @@ def _execute_physical(
         result[queries, row.head] = (numerator / safe_denominator).to(q.dtype)
 
     for task in physical.tasks:
-        for index in task.tiles:
-            tile = physical.tiles[index]
+        offset = 0
+        while offset < len(task.tiles):
+            tile = physical.tiles[task.tiles[offset]]
             next_group = (tile.row, tile.query_start, tile.query_stop)
             if next_group != group:
                 if group is not None:
@@ -410,14 +427,40 @@ def _execute_physical(
                 denominator = torch.zeros_like(maximum)
                 numerator = torch.zeros((queries.numel(), value.shape[-1]), device=q.device, dtype=dtype)
                 active = torch.zeros_like(maximum, dtype=torch.bool)
-            keys = row.keys[tile.key_start:tile.key_stop]
-            weights = row.log_weights[tile.key_start:tile.key_stop]
+            end, key_stop = offset + 1, tile.key_stop
+            if (physical.spec.query_tile is not None and physical.spec.key_tile is not None
+                    and end < len(task.tiles) and 0 <= tile.key_start < tile.key_stop <= row.keys.numel()):
+                eager_bytes = _coalesced_workspace_bytes(queries.numel(), row.keys.numel(), value, attn_mask, dtype)
+                budget = min(_MAX_COALESCED_WORKSPACE_BYTES, eager_bytes)
+                while end < len(task.tiles):
+                    candidate = physical.tiles[task.tiles[end]]
+                    if ((candidate.row, candidate.query_start, candidate.query_stop) != next_group
+                            or candidate.key_start != key_stop or candidate.key_stop <= key_stop
+                            or candidate.key_stop > row.keys.numel()
+                            or _coalesced_workspace_bytes(queries.numel(), candidate.key_stop - tile.key_start,
+                                                          value, attn_mask, dtype) > budget):
+                        break
+                    key_stop = candidate.key_stop
+                    end += 1
+            keys = row.keys[tile.key_start:key_stop]
+            weights = row.log_weights[tile.key_start:key_stop]
             scores = _block_sparse_scores(request, row, queries, keys, weights, dtype=dtype,
                                           attn_mask=attn_mask, is_causal=is_causal, softcap=softcap)
             kh = row.head // (q.shape[1] // k.shape[1])
-            maximum, denominator, numerator, active = _merge_softmax_tile(
-                maximum, denominator, numerator, active, scores, value[keys, kh].to(scores.dtype),
-            )
+            values = value[keys, kh].to(scores.dtype)
+            if end == offset + 1:
+                maximum, denominator, numerator, active = _merge_softmax_tile(
+                    maximum, denominator, numerator, active, scores, values,
+                )
+            else:
+                for index in task.tiles[offset:end]:
+                    logical_tile = physical.tiles[index]
+                    start = logical_tile.key_start - tile.key_start
+                    stop = logical_tile.key_stop - tile.key_start
+                    maximum, denominator, numerator, active = _merge_softmax_tile(
+                        maximum, denominator, numerator, active, scores[:, start:stop], values[start:stop],
+                    )
+            offset = end
     if group is not None:
         finish()
     return result

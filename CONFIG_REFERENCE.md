@@ -1764,7 +1764,13 @@ query or key indices; groups above 512 rows are left in their original order.
 
 `tessera` can execute a matching physical plan with PyTorch query/key tiles and
 grouped tasks. Each query chunk uses an online softmax across all its key tiles,
-including sampling corrections, masks and sink logits. A version 2 tiled profile
+including sampling corrections, masks and sink logits. Contiguous key tiles in a
+task can share one score computation and K/V gather; their individual softmax
+merges retain their original order. Coalescing is admitted only when an estimated
+workspace for Q/K/V gathers and conversions, score operations and masks fits both
+16 MiB and the estimate for an eager row chunk. An oversized group is split, and
+an oversized single tile still executes individually. The estimate does not bound
+total PyTorch allocator or autograd peak memory. A version 2 tiled profile
 is required to select this path; the fastest matching tile configuration must be
 strictly faster than its measured eager-row baseline. Otherwise execution falls
 back to the original row order. Version 1 eager-row profiles retain their row
@@ -1851,7 +1857,8 @@ positive finite `latency_ms` and `baseline_ms`, a `spec` with positive integer
 The signature binds the ordered sample/head/query/key connectivity, tensor
 shapes, strides, dtypes and gradient flags, attention options, mask/sink tensor
 metadata, grad/inference/autocast, thread and matmul settings, and PyTorch/CUDA
-runtime versions.
+runtime versions, as well as the tiled executor revision. Existing profiles
+captured with an earlier tiled executor do not match and must be recalibrated.
 It does not hash Q/K/V, mask, sink or log-weight values.
 Every candidate for a workload shares the same eager baseline, measured under
 the same conditions. A different selected plan or execution signature falls back
