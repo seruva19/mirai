@@ -433,18 +433,126 @@ def test_temporal_pending_entry_requires_explicit_stream_order_and_lease():
     assert cache.put(key, pair)
 
 
+@pytest.mark.parametrize(
+    ("mask", "limit", "cpu_counts", "cpu_slots", "gpu_slots"),
+    [
+        ([True, True, False, True, True, False, True, False], 2,
+         [1, 1, 0, 0], [1, 3], [0, 4, 6]),
+        ([True, True, True, True, True, True, True, False], 1,
+         [0, 0, 0, 0], [], [1, 5, 2, 3, 0, 4, 6]),
+        ([False, True, False, True, True, False, False, False], 1,
+         [1, 1, 1, 0], [1, 3, 4], []),
+        ([False] * 8, 2, [0, 0, 0, 0], [], []),
+    ],
+)
+def test_temporal_cpu_miss_mapping_keeps_sorted_slots_and_disjoint_masks(
+    mask, limit, cpu_counts, cpu_slots, gpu_slots,
+):
+    from mirai.core.models.compressed_weights.execution.dispatch_preprocess import counting_sort_reference
+    from mirai.core.models.compressed_weights.execution.temporal import _cpu_miss_layout
+
+    routes = torch.tensor([[2, 0], [1, 1], [2, 0], [2, 3]])
+    plan = counting_sort_reference(routes, torch.ones_like(routes, dtype=torch.float32), 4)
+    order = plan.sort_positions
+    sorted_mask = torch.tensor(mask).index_select(0, order)
+    sorted_experts = routes.reshape(-1).index_select(0, order)
+    layout = _cpu_miss_layout(plan, sorted_mask, sorted_experts, limit)
+    used = sum(cpu_counts)
+    assert layout.counts.tolist() == cpu_counts
+    assert order.index_select(0, layout.positions[:used]).tolist() == cpu_slots
+    assert layout.experts[:used].tolist() == [int(routes.reshape(-1)[slot]) for slot in cpu_slots]
+    assert layout.experts[used:].tolist() == [-1] * (layout.experts.numel() - used)
+    assert order[layout.gpu_mask].tolist() == gpu_slots
+    assert len(set(layout.scatter_positions.tolist())) == layout.scatter_positions.numel()
+    assert layout.scatter_positions[:used].tolist() == layout.positions[:used].tolist()
+    assert torch.equal(
+        sorted_mask,
+        layout.gpu_mask | torch.isin(torch.arange(len(mask)), layout.positions[:used]),
+    )
+
+
+def test_temporal_cpu_miss_mapping_handles_empty_routes_and_small_batches():
+    from mirai.core.models.compressed_weights.execution.dispatch_preprocess import counting_sort_reference
+    from mirai.core.models.compressed_weights.execution.temporal import _cpu_miss_layout, _cpu_staging_bytes
+
+    routes = torch.empty((0, 1), dtype=torch.long)
+    plan = counting_sort_reference(routes, torch.empty((0, 1)), 4)
+    layout = _cpu_miss_layout(plan, torch.empty(0, dtype=torch.bool), routes.reshape(-1), 2)
+    assert layout.counts.tolist() == [0, 0, 0, 0]
+    assert layout.positions.numel() == layout.scatter_positions.numel() == 0
+    inputs = torch.empty((1, 1024), dtype=torch.bfloat16, device="meta")
+    assert _cpu_staging_bytes(inputs, 128, 10, 1024) == 2 * 1024 * 2 + 8
+
+
+def test_temporal_cpu_reference_uses_compact_expert_groups():
+    from types import SimpleNamespace
+    from mirai.core.models.compressed_weights.execution.temporal import PackedTemporalExpertExecutor
+
+    def combine(gate, up):
+        return torch.nn.functional.silu(gate) * up
+
+    owner = SimpleNamespace(projection_for_role={"gate": "w1", "up": "w3", "down": "w2"}.get,
+                            _combine_expert_inputs=combine, w1_group_size=0, w2_group_size=0,
+                            w3_group_size=0, expert_rotation=lambda _key: None)
+    matrices = torch.tensor([[[1, 0], [0, 1]], [[2, 0], [0, 1]],
+                             [[1, 1], [0, 1]], [[1, 0], [1, 1]]], dtype=torch.int8)
+    sources = {key: (matrices, torch.ones(4, 2, 1)) for key in ("w1", "w3", "w2")}
+    inputs = torch.tensor([[1.0, 2.0], [2.0, -1.0], [0.5, 3.0], [9.0, 9.0]])
+    output = torch.zeros_like(inputs)
+    calls = []
+    transfer = SimpleNamespace(ready=SimpleNamespace(synchronize=lambda: calls.append("ready")),
+                               inputs=inputs, experts=torch.tensor([0, 2, 2, -1]), output=output)
+    executor = PackedTemporalExpertExecutor(owner, None, host_sources=sources, cpu_max_misses=2)
+    executor._cpu_reference(transfer)
+    expected = torch.zeros_like(inputs)
+    for expert, start, stop in ((0, 0, 1), (2, 1, 3)):
+        weight = matrices[expert].float()
+        values = torch.nn.functional.linear(inputs[start:stop], weight)
+        expected[start:stop] = torch.nn.functional.linear(combine(values, values), weight)
+    assert calls == ["ready"]
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_temporal_cpu_reference_applies_learned_expert_rotations():
+    from types import SimpleNamespace
+    from mirai.core.models.compressed_weights.execution.temporal import PackedTemporalExpertExecutor
+
+    rotation = torch.tensor([[0.0, -1.0], [1.0, 0.0]])
+    weights = {
+        "w1": torch.tensor([[[1, 2], [3, 4]]], dtype=torch.int8),
+        "w3": torch.tensor([[[2, 1], [1, 0]]], dtype=torch.int8),
+        "w2": torch.tensor([[[1, 1], [0, 2]]], dtype=torch.int8),
+    }
+    sources = {key: (weight, torch.ones(1, 2, 1)) for key, weight in weights.items()}
+    owner = SimpleNamespace(projection_for_role={"gate": "w1", "up": "w3", "down": "w2"}.get,
+                            expert_rotation=lambda _key: rotation, w1_group_size=2, w2_group_size=2,
+                            w3_group_size=2,
+                            _combine_expert_inputs=lambda gate, up: torch.nn.functional.silu(gate) * up)
+    inputs = torch.tensor([[0.5, 2.0]])
+    output = torch.zeros_like(inputs)
+    transfer = SimpleNamespace(ready=SimpleNamespace(synchronize=lambda: None), inputs=inputs,
+                               experts=torch.tensor([0]), output=output)
+    executor = PackedTemporalExpertExecutor(owner, None, host_sources=sources, cpu_max_misses=1)
+    executor._cpu_reference(transfer)
+    restored = {key: weight[0].float() @ rotation.T for key, weight in weights.items()}
+    gate = torch.nn.functional.linear(inputs, restored["w1"])
+    up = torch.nn.functional.linear(inputs, restored["w3"])
+    expected = torch.nn.functional.linear(torch.nn.functional.silu(gate) * up, restored["w2"])
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
 def test_temporal_cpu_reference_rejects_excess_pinned_staging():
     from types import SimpleNamespace
     from mirai.core.models.compressed_weights.execution.temporal import PackedTemporalExpertExecutor
 
     owner = SimpleNamespace(projection_for_role=lambda _role: "w2",
                             expert_weight_shape=lambda _key: (1, 1024, 1024))
-    plan = SimpleNamespace(offsets=torch.empty(1, dtype=torch.int32, device="meta"))
+    plan = SimpleNamespace(offsets=torch.empty(32769, dtype=torch.int32, device="meta"))
     executor = PackedTemporalExpertExecutor(owner, plan, host_sources={}, cpu_max_misses=1)
     inputs = torch.empty((32769, 1024), dtype=torch.bfloat16, device="meta")
     mask = torch.empty(32769, dtype=torch.bool, device="meta")
     with pytest.raises(MemoryError, match="64 MiB"):
-        executor._cpu_reference(inputs, mask)
+        executor._enqueue_cpu_transfer(inputs, mask, torch.empty(32769, dtype=torch.long, device="meta"))
 
 
 def test_temporal_admission_keeps_inflight_entries_and_uses_shared_reservation():
@@ -692,6 +800,216 @@ def test_cuda_temporal_offloaded_reuse_and_cpu_misses(cpu_limit, capacity):
     finally:
         del owner._temporal_expert_run
         run.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote CUDA environment",
+)
+@pytest.mark.parametrize("mask", [
+    [True, True, False, True, True, False, True, False],
+    [True, True, True, True, True, True, True, False],
+    [False, True, False, True, True, False, False, False],
+    [False] * 8,
+])
+@pytest.mark.parametrize("rotated", [False, True])
+def test_cuda_temporal_compact_cpu_miss_parity_and_scheduling(mask, rotated, monkeypatch):
+    pytest.importorskip("triton")
+    from dataclasses import replace
+    from mirai.core.models.compressed_weights.execution.dispatch_preprocess import build_dispatch_plan
+    from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
+    from mirai.core.models.compressed_weights.execution.temporal import PackedTemporalExpertExecutor
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("temporal routed execution requires SM80+")
+    torch.manual_seed(816)
+    owner = CompressedGroupedExperts.from_empty(
+        num_experts=4, group_sizes=4, quant_format="int8",
+        expert_weight_access="chunked_dequant", expert_dequant_chunk_size=2,
+    )
+    sources = {}
+    rotation = (torch.tensor([[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0],
+                              [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]])
+                if rotated else None)
+    for key, shape in (("w1", (4, 12, 8)), ("w3", (4, 12, 8)), ("w2", (4, 8, 12))):
+        owner.load_dense_weight(key, torch.randn(shape) * 0.1, rotation=rotation)
+        if rotated:
+            name = f"{key}_rotation"
+            setattr(owner, name, getattr(owner, name).to(device))
+        for suffix in ("int8", "scale"):
+            name = f"{key}_{suffix}"
+            setattr(owner, name, getattr(owner, name).pin_memory())
+        sources[key] = (getattr(owner, f"{key}_int8"), getattr(owner, f"{key}_scale"))
+    owner.bind_expert_device_cache(ExpertDeviceCache(1 << 20, admission_policy="oled_temporal"),
+                                   namespace="layer")
+    route_values = [2, 0, 1, 1, 2, 0, 2, 3]
+    routes = torch.tensor(route_values, device=device).reshape(4, 2)
+    plan = build_dispatch_plan(routes, torch.ones_like(routes, dtype=torch.float32), 4, backend="device")
+    inputs = torch.randn(8, 8, dtype=torch.bfloat16, device=device)
+    misses = torch.tensor(mask, dtype=torch.bool, device=device)
+    executor = PackedTemporalExpertExecutor(owner, plan, host_sources=sources, cpu_max_misses=0)
+    enqueue = PackedTemporalExpertExecutor._enqueue_cpu_transfer
+    project = PackedTemporalExpertExecutor._project
+    cpu_reference = PackedTemporalExpertExecutor._cpu_reference
+    return_output = PackedTemporalExpertExecutor._return_cpu_output
+    with monkeypatch.context() as disabled:
+        disabled.setattr(PackedTemporalExpertExecutor, "_enqueue_cpu_transfer",
+                         lambda *_args: pytest.fail("GPU-only path attempted D2H"))
+        with torch.inference_mode():
+            baseline = executor.compute_misses(inputs, routes.reshape(-1), misses)
+
+    events = []
+    observed_masks = []
+
+    class ObservedEvent:
+        def __init__(self, event):
+            self.event = event
+
+        def synchronize(self):
+            events.append("wait_d2h")
+            self.event.synchronize()
+
+    def trace_enqueue(self, values, sorted_mask, experts):
+        transfer = enqueue(self, values, sorted_mask, experts)
+        assert transfer.stream != torch.cuda.current_stream(values.device)
+        assert transfer.inputs.is_pinned() and transfer.experts.is_pinned() and transfer.output.is_pinned()
+        assert tuple(transfer.inputs.shape) == (4, 8)
+        assert tuple(transfer.experts.shape) == (4,)
+        events.append("d2h")
+        return replace(transfer, ready=ObservedEvent(transfer.ready))
+
+    def trace_project(self, values, sorted_mask, key, active_experts=None):
+        events.append(f"project:{key}")
+        observed_masks.append(sorted_mask.clone())
+        return project(self, values, sorted_mask, key, active_experts)
+
+    def trace_cpu(self, transfer):
+        events.append("cpu")
+        return cpu_reference(self, transfer)
+
+    def trace_output(transfer, output_device):
+        events.append("h2d")
+        result = return_output(transfer, output_device)
+        assert transfer.stream.query()
+        return result
+
+    monkeypatch.setattr(PackedTemporalExpertExecutor, "_enqueue_cpu_transfer", trace_enqueue)
+    monkeypatch.setattr(PackedTemporalExpertExecutor, "_project", trace_project)
+    monkeypatch.setattr(PackedTemporalExpertExecutor, "_cpu_reference", trace_cpu)
+    monkeypatch.setattr(PackedTemporalExpertExecutor, "_return_cpu_output", staticmethod(trace_output))
+    executor.cpu_max_misses = 1
+    with torch.inference_mode():
+        actual = executor.compute_misses(inputs, routes.reshape(-1), misses)
+    assert events == ["d2h", "project:w1", "project:w3", "project:w2", "cpu", "wait_d2h", "h2d"]
+
+    counts = [sum(enabled and expert == target for enabled, expert in zip(mask, route_values))
+              for target in range(4)]
+    cpu_slots = [index for index, (enabled, expert) in enumerate(zip(mask, route_values))
+                 if enabled and counts[expert] == 1]
+    gpu_slots = [index for index, (enabled, expert) in enumerate(zip(mask, route_values))
+                 if enabled and counts[expert] > 1]
+    expected_gpu_mask = torch.tensor([mask[index] and counts[route_values[index]] > 1
+                                      for index in plan.sort_positions.tolist()], device=device)
+    for observed in observed_masks:
+        assert torch.equal(observed, expected_gpu_mask)
+    if gpu_slots:
+        torch.testing.assert_close(actual[gpu_slots], baseline[gpu_slots], rtol=0, atol=0)
+    host_inputs = inputs.cpu()
+    for index in cpu_slots:
+        expert = route_values[index]
+        weights = [owner._dequantize_expert(key, expert, dtype=inputs.dtype, device=torch.device("cpu"))
+                   for key in ("w1", "w3", "w2")]
+        gate = torch.nn.functional.linear(host_inputs[index:index + 1], weights[0])
+        up = torch.nn.functional.linear(host_inputs[index:index + 1], weights[1])
+        expected = torch.nn.functional.linear(torch.nn.functional.silu(gate) * up, weights[2])
+        torch.testing.assert_close(actual[index:index + 1].cpu(), expected, rtol=0, atol=0)
+    for index, enabled in enumerate(mask):
+        if not enabled:
+            assert torch.count_nonzero(actual[index]).item() == 0
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote CUDA environment",
+)
+def test_cuda_temporal_compact_transfer_waits_on_projection_failure(monkeypatch):
+    from types import SimpleNamespace
+    from mirai.core.models.compressed_weights.execution.dispatch_preprocess import build_dispatch_plan
+    from mirai.core.models.compressed_weights.execution.temporal import PackedTemporalExpertExecutor
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    routes = torch.tensor([[0, 1]], device=device)
+    plan = build_dispatch_plan(routes, torch.ones_like(routes, dtype=torch.float32), 2, backend="device")
+    owner = SimpleNamespace(projection_for_role=lambda role: role, expert_weight_shape=lambda _key: (2, 2, 2))
+    executor = PackedTemporalExpertExecutor(owner, plan, host_sources={}, cpu_max_misses=1)
+    transfers = []
+    enqueue = executor._enqueue_cpu_transfer
+
+    def trace_enqueue(*args):
+        transfer = enqueue(*args)
+        transfers.append(transfer)
+        return transfer
+
+    def fail_projection(*_args):
+        raise RuntimeError("projection failed")
+
+    monkeypatch.setattr(executor, "_enqueue_cpu_transfer", trace_enqueue)
+    monkeypatch.setattr(executor, "_project", fail_projection)
+    values = torch.ones((2, 2), dtype=torch.bfloat16, device=device)
+    with pytest.raises(RuntimeError, match="projection failed"):
+        executor.compute_misses(values, routes.reshape(-1), torch.ones(2, dtype=torch.bool, device=device))
+    assert len(transfers) == 1 and transfers[0].ready.query()
+    torch.testing.assert_close(transfers[0].inputs, torch.ones((2, 2), dtype=torch.bfloat16))
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote CUDA environment",
+)
+def test_cuda_temporal_compact_transfer_waits_after_partial_copy_failures(monkeypatch):
+    from types import SimpleNamespace
+    from mirai.core.models.compressed_weights.execution.dispatch_preprocess import build_dispatch_plan
+    from mirai.core.models.compressed_weights.execution.temporal import PackedTemporalExpertExecutor
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    routes = torch.tensor([[0, 1]], device=device)
+    plan = build_dispatch_plan(routes, torch.ones_like(routes, dtype=torch.float32), 2, backend="device")
+    owner = SimpleNamespace(projection_for_role=lambda role: role, expert_weight_shape=lambda _key: (2, 2, 2))
+    executor = PackedTemporalExpertExecutor(owner, plan, host_sources={}, cpu_max_misses=1)
+    values = torch.ones((2, 2), dtype=torch.bfloat16, device=device)
+    mask = torch.ones(2, dtype=torch.bool, device=device)
+    streams = []
+    buffers = []
+    copy = torch.Tensor.copy_
+
+    def fail_second_d2h(destination, source, *args, **kwargs):
+        if destination.device.type == "cpu" and source.device.type == "cuda":
+            if streams:
+                raise RuntimeError("D2H failed")
+            streams.append(torch.cuda.current_stream(source.device))
+            buffers.append(destination)
+        return copy(destination, source, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "copy_", fail_second_d2h)
+        with pytest.raises(RuntimeError, match="D2H failed"):
+            executor._enqueue_cpu_transfer(values, mask, routes.reshape(-1))
+    assert len(streams) == 1 and streams[0].query()
+    torch.testing.assert_close(buffers[0], torch.ones((2, 2), dtype=torch.bfloat16))
+
+    stream = torch.cuda.Stream(device=device)
+    transfer = SimpleNamespace(stream=stream, output=torch.ones((2, 2), dtype=torch.bfloat16, pin_memory=True))
+
+    class FailedEvent:
+        def record(self, _stream):
+            raise RuntimeError("H2D event failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "Event", FailedEvent)
+        with pytest.raises(RuntimeError, match="H2D event failed"):
+            executor._return_cpu_output(transfer, device)
+    assert stream.query()
 
 
 @pytest.mark.skipif(

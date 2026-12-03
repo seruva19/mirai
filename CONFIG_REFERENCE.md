@@ -2454,11 +2454,18 @@ cache hit rate, latency, peak VRAM and peak host RAM
 Opt-in synchronous CPU reference for temporal feature-cache misses, available
 with pinned INT8 experts and `memory.expert_device_cache_policy="oled_temporal"`.
 For each expert, one to this many missed routed slots execute with PyTorch on the
-CPU; larger miss groups execute on CUDA. It copies fixed-shape inputs, masks and
-offsets to pinned host buffers and synchronizes once per layer. Pinned input,
+CPU; larger miss groups execute on CUDA. Device-side selection packs candidate
+inputs and expert IDs into a fixed upper bound of the smaller of the routed slot
+count and the expert count times the limit. A separate CUDA stream copies the
+bounded payload to pinned host buffers while masked CUDA work is queued. CPU
+execution waits for that transfer, and a second event wait protects the pinned
+output until its bounded return copy completes. The CPU and CUDA masks are
+disjoint; CUDA still stages projection weights for masked experts. A learned
+rotation held on CUDA is also copied to the host for CPU dequantization and may
+introduce additional synchronization. Pinned input,
 output and metadata staging is limited to 64 MiB per layer; exceeding the limit
 fails explicitly. CPU and CUDA arithmetic need not be bit-identical. `0` keeps
-the device-masked CUDA path and adds no per-layer host synchronization.
+the device-masked CUDA path without these transfers or per-layer host waits.
 Compare output quality, transfers, latency, peak VRAM and peak host RAM for the
 intended workload before enabling this reference path
 ([`temporal.py`](mirai/core/models/compressed_weights/execution/temporal.py)).
