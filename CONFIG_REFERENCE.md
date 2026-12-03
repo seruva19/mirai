@@ -200,14 +200,28 @@ separate. This eager reference does not imply a native sparse kernel.
 
 VSQA requires an explicit `VSQARequest` at fixed-length dispatch containing a
 row-major video `VSQALayout` with its expected cube count, matching gate lineage,
-and a finite model-produced gate of shape `[batch, tokens, query_heads, value_dim]`. Packed model calls do
-not currently supply that information and fail explicitly. Sparse requests
-reject masks, sinks, softcap, causal and window semantics because the coarse
-branch cannot preserve those semantics. Full-budget requests retain them. No
-training is provided through these inference backend names; the separate
-`model.params.vsqa_training` path provides bounded LoRA adaptation. Quality
-evaluation requires paired held-out video generation; synthetic timing does
-not establish quality.
+and a finite model-produced gate of shape `[batch, video_tokens, query_heads,
+value_dim]`. A declared suffix of global tokens remains visible to all queries;
+its queries attend densely and do not receive the gated video coarse branch.
+Sparse requests reject masks, sinks, softcap, causal and window semantics because
+the coarse branch cannot preserve those semantics. Full-budget requests retain
+them.
+
+LingBot supports these explicit VSQA backends for single-sample, fixed-grid
+native inference with a loaded Mirai VSQA LoRA adapter. Set
+`model.params.vsqa_training=false`, select the backend, and retain the adapter's
+`vsqa_cube`, `vsqa_sparsity`, stage boundaries and score limit in the inference
+config. The checkpoint must contain every finite per-layer gate with matching
+shapes and curriculum lineage, and its committed step must be greater than
+`vsqa_sparse_start_step`. Use `inference.cfg_mode="sequential"`; packed batches,
+padding masks, sharding, competing sparse attention policies, RhymeFlow, a
+separate refiner, fused QKV and compiled execution are unsupported. VSQA's v1
+adapter extension does not fingerprint the base weights, so it cannot detect a
+different same-topology base checkpoint. The user must pair the adapter with
+its training base. Other model families do not supply a VSQA layout and fail
+explicitly. The separate `model.params.vsqa_training` path provides bounded
+LoRA adaptation. Quality evaluation requires paired held-out video generation;
+synthetic timing does not establish quality.
 
 `nvfp4_vsqa_native_qk` is an experimental, inference-only SM120 option for the
 same bounded sparse VSQA request, with nonzero sparsity. It quantizes Q/K with
@@ -219,11 +233,10 @@ scales; their reduction-axis block orientations also differ, so this path does
 not use the QK matmul for PV. It is not fused or a full native VSQA kernel.
 Packing scratch is separate from the score-workspace bound. The option rejects
 packed dispatch, CUDA graph capture, gradient-requiring inputs and unsupported
-CUDA or PyTorch builds. Current model-family inference does not supply the
-required VSQA layout and learned gate; these calls fail explicitly. The direct
-fixed-length dispatch accepts a model-supplied `VSQARequest`. The CPU contract
-is `python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention.py -q`;
-on an exclusive SM120 device the hardware parity contract is `python -m pytest
+CUDA or PyTorch builds. The CPU contracts are `python -m pytest
+mirai/core/inference/contracts/nvfp4_sparse_attention.py
+mirai/core/inference/contracts/lingbot_vsqa.py -q`; on an exclusive SM120
+device the native QK and LingBot inference parity contract is `python -m pytest
 mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py -q`. Hardware
 parity and workload quality require evaluation on the target environment.
 
@@ -233,7 +246,10 @@ capability and all requested features; an SM100 declaration does not enable
 SM120. A VSQA provider must also set `LowBitKernelCapabilities.vsqa_numerics`
 to `VSQAKernelNumerics.ZEN_NVFP4_EFQ` and match the reference, including its
 requested block partition, Zen correction and EFQ probability operands for
-both numerator and denominator. [Sparse SageAttention3](https://github.com/hao-ai-lab/FastVideo/blob/da7e57344e8f2edc9f112c7c74ea7c89a3f674ec/fastvideo-kernel/attn_qat_infer/blackwell/softmax_fused.h#L75-L98)
+both numerator and denominator. A provider must also explicitly advertise
+`vsqa_global_tokens` for LingBot's global text suffix and implement its dense
+queries, globally visible keys and video-only gated coarse branch.
+[Sparse SageAttention3](https://github.com/hao-ai-lab/FastVideo/blob/da7e57344e8f2edc9f112c7c74ea7c89a3f674ec/fastvideo-kernel/attn_qat_infer/blackwell/softmax_fused.h#L75-L98)
 uses different FP4 quantization and an unrounded softmax denominator, so it
 cannot advertise that contract. No such full attention kernel is bundled. The reference contract is
 `python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention.py -q`. On an exclusive
@@ -370,7 +386,8 @@ record quality plus attention and whole-model latency, peak VRAM and host RAM.
 - **Default:** `[1, 4, 4]`
 - **Allowed / range:** three positive integers in temporal, height, width order
 
-Video-token cube dimensions for coarse pooling and block selection.
+Video-token cube dimensions for coarse pooling and block selection. Explicit
+VSQA inference backends require these dimensions to match the loaded adapter.
 
 ### `vsqa_sparsity`
 

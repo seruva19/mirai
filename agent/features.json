@@ -5315,6 +5315,7 @@
         "default_path",
         "native_execution",
         "reference_parity",
+        "persistence",
         "documentation"
       ],
       "symbols": [
@@ -5323,16 +5324,23 @@
         "native_vsqa_qk_attention"
       ],
       "config_keys": [
-        "model.attention_backend"
+        "model.attention_backend",
+        "model.params.vsqa_training",
+        "model.params.vsqa_cube",
+        "model.params.vsqa_sparsity",
+        "model.params.vsqa_quant_start_step",
+        "model.params.vsqa_sparse_start_step",
+        "model.params.vsqa_max_score_elements"
       ],
       "disabled_config": {
         "model.attention_backend": "auto"
       },
       "contract_paths": [
-        "mirai/core/inference/contracts/nvfp4_sparse_attention.py"
+        "mirai/core/inference/contracts/nvfp4_sparse_attention.py",
+        "mirai/core/inference/contracts/lingbot_vsqa.py"
       ],
       "default_off": true,
-      "stateful": false,
+      "stateful": true,
       "optimized": true,
       "reference_path": "mirai/core/models/nvfp4_sparse_attention.py",
       "readme_claim": "NVFP4 sparse video attention reference",

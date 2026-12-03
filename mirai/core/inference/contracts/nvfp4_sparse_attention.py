@@ -232,6 +232,54 @@ def test_sparse_vsqa_matches_dense_oracle_with_ragged_cubes_and_gqa(quantized, t
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("grid,cube,tile", [((2, 3, 5), (1, 2, 2), 7), ((1, 1, 132), (1, 1, 40), 33)])
+def test_joint_vsqa_keeps_global_keys_and_dense_global_queries(quantized, grid, cube, tile):
+    q, k, v, video_request = _sparse_vsqa_inputs("cpu", grid, cube, heads=2, kvheads=1)
+    globals_count = 5
+    generator = torch.Generator().manual_seed(272)
+    q = torch.cat((q, torch.randn(1, globals_count, 2, 3, generator=generator)), dim=1)
+    k = torch.cat((k, torch.randn(1, globals_count, 1, 3, generator=generator)), dim=1)
+    v = torch.cat((v, torch.randn(1, globals_count, 1, 4, generator=generator)), dim=1)
+    request = VSQARequest(video_request.layout, video_request.sparsity,
+                          video_request.gate, video_request.gate_lineage, globals_count)
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, value_block_size=tile, vsqa=request)
+    actual = lowbit_attention_reference(q, k, v, policy=policy, quantized=quantized)
+    expected = _dense_sparse_vsqa_oracle(q, k, v, request, tile=tile, quantized=quantized)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    mask, coarse = vsqa_mask_and_coarse(q.transpose(1, 2), k.transpose(1, 2).repeat_interleave(2, 1),
+                                        v.transpose(1, 2).repeat_interleave(2, 1), request)
+    assert mask[..., -globals_count:, :].all() and mask[..., :, -globals_count:].all()
+    assert torch.count_nonzero(coarse[..., -globals_count:, :]) == 0
+
+
+def test_joint_vsqa_provider_must_advertise_global_token_contract(monkeypatch):
+    from dataclasses import replace
+    from mirai.core.models import lowbit_dit_attention as owner
+
+    q = torch.randn(1, 6, 1, 3)
+    layout = VSQALayout((1, 1, 4), (1, 1, 2), "global", 2)
+    request = VSQARequest(layout, .5, torch.zeros(1, 4, 1, 3), "global", 2)
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, vsqa=request)
+    caps = LowBitKernelCapabilities(frozenset({LowBitMode.NVFP4_VSQA}), frozenset({(12, 0)}),
+                                    vsqa=True, vsqa_numerics=VSQAKernelNumerics.ZEN_NVFP4_EFQ)
+    calls = []
+
+    class Provider:
+        def execute(self, query, key, value, **kwargs):
+            calls.append(kwargs["policy"].vsqa)
+            return torch.zeros_like(query)
+
+    provider = Provider()
+    monkeypatch.setattr(owner, "_lowbit_kernel_capabilities", lambda *_: (provider, caps, "mock"))
+    with pytest.raises(ValueError, match="VSQA global tokens"):
+        owner.execute_lowbit_kernel(q, q, q, policy=policy)
+    assert not calls
+    caps = replace(caps, vsqa_global_tokens=True)
+    owner.execute_lowbit_kernel(q, q, q, policy=policy)
+    assert calls == [request]
+
+
 def test_sparse_vsqa_preserves_zen_query_groups_and_key_tile_boundaries():
     q, k, v, request = _sparse_vsqa_inputs("cpu", (1, 1, 132), (1, 1, 40), heads=1)
     tile = 33

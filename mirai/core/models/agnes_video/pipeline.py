@@ -102,8 +102,10 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
         self._configure_attention_backend()
 
     def _configure_attention_backend(self):
-        from mirai.core.models.attention_backends import normalize_attention_backend
+        from mirai.core.models.attention_backends import VSQA_BACKENDS, normalize_attention_backend
         backend = normalize_attention_backend(getattr(self.model_config, "attention_backend", "auto"))
+        if backend in VSQA_BACKENDS:
+            raise ValueError("Agnes does not supply the fixed VSQA layout and learned gates.")
         for layer in self.transformer.block.layers:
             layer.attention.backend = backend
 

@@ -107,6 +107,7 @@
     {"path": "mirai/core/models/adapters/contracts/vsqa_training.py", "checks": ["adapters", "static"]},
     {"path": "mirai/core/models/adapters/contracts/vsqa_training_gpu.py", "checks": ["adapters", "model_family", "static"]},
     {"path": "mirai/core/inference/contracts/nvfp4_sparse_attention.py", "checks": ["inference", "static"]},
+    {"path": "mirai/core/inference/contracts/lingbot_vsqa.py", "checks": ["inference", "static"]},
     {"path": "scripts/agent/probe_lowbit_dit_attention.py", "checks": ["inference", "static"]},
     {"path": "mirai/core/models/lazy_sparse_backward_attention.py", "checks": ["model_family", "static", "training_lifecycle"]},
     {"path": "mirai/core/models/contracts/lazy_sparse_backward_attention.py", "checks": ["model_family", "static", "training_lifecycle"]},
@@ -551,6 +552,7 @@
         "python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -q",
         "python -m pytest mirai/core/inference/contracts/lowbit_dit_attention.py -q",
         "python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention.py -q",
+        "python -m pytest mirai/core/inference/contracts/lingbot_vsqa.py -q",
         "python -m pytest mirai/core/inference/contracts/sparse_cache_coupling.py -q"
       ],
       "invariants": [
@@ -562,6 +564,7 @@
         "selector plans preserve conditioning, clip isolation, calibration lineage, and dense parity",
         "block-sparse scheduling preserves logical connectivity and only selects executor-supported physical plans",
         "ALLOT plans preserve lineage and apply only representable per-step densities within measured budgets, including the exact ESEA policy when composed",
+        "LingBot VSQA uses complete checkpoint-bound per-layer gates and preserves global text visibility",
         "retained-mass masks preserve legal sample keys and RECAP refreshes corrected per-clip predictions",
         "a disabled expert-feature cache holds no state and changes no output",
         "an armed expert-feature cache that never reuses is bit-identical to uncached execution"

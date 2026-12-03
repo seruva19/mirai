@@ -569,6 +569,8 @@ class InferenceSession:
             compile_enabled = False
             compile_warning = ""
             requested_mode = str(compile_mode or "").strip()
+            if isinstance(trainer.pipeline, NativeVideoPipeline):
+                trainer.pipeline.validate_inference_compile(enabled=bool(requested_mode))
             if requested_mode:
                 # Belt-and-suspenders over the construction-level try/except below:
                 # make torch.compile fall back to eager per-region on ANY runtime

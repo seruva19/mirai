@@ -63,3 +63,49 @@ def test_native_vsqa_qk_matches_sparse_reference(sm120, grid, cube, tile):
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
     assert actual.dtype == q.dtype and actual.shape == q.shape[:-1] + (v.shape[-1],)
     torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
+
+
+@pytest.mark.parametrize("grid,cube,tile", [((2, 3, 5), (1, 2, 2), 7), ((1, 1, 132), (1, 1, 40), 33)])
+def test_native_vsqa_qk_matches_joint_global_token_reference(sm120, grid, cube, tile):
+    torch.manual_seed(839)
+    video_tokens = math.prod(grid)
+    global_tokens = 5
+    q = torch.randn(1, video_tokens + global_tokens, 2, 17, device=sm120)
+    k = torch.randn(1, video_tokens + global_tokens, 1, 17, device=sm120)
+    v = torch.randn(1, video_tokens + global_tokens, 1, 4, device=sm120)
+    gate = torch.randn(1, video_tokens, 2, 4, device=sm120)
+    cubes = math.prod((size + extent - 1) // extent for size, extent in zip(grid, cube))
+    request = VSQARequest(VSQALayout(grid, cube, "joint-sm120", cubes), .5, gate,
+                          "joint-sm120", global_tokens)
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, value_block_size=tile, vsqa=request)
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with torch.no_grad():
+            actual = native_vsqa_qk_attention(q, k, v, policy=policy)
+            expected = lowbit_attention_reference(q, k, v, policy=policy)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
+
+
+def test_lingbot_loaded_gate_native_qk_matches_eager_inference(sm120, tmp_path):
+    from mirai.core.inference.contracts.lingbot_vsqa import _inference_pipeline, _inputs, _trained_state
+
+    source, state = _trained_state(tmp_path)
+    reference = _inference_pipeline(source).to(sm120)
+    native = _inference_pipeline(source, "nvfp4_vsqa_native_qk").to(sm120)
+    reference.load_adapter_state(state)
+    native.load_adapter_state(state)
+    sample, step, conditioning = _inputs()
+    sample, step = sample.to(sm120), step.to(sm120)
+    conditioning = {name: tensor.to(sm120) for name, tensor in conditioning.items()}
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with torch.no_grad():
+            actual = native(sample, step, conditioning)
+            expected = reference(sample, step, conditioning)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)

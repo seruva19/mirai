@@ -13,7 +13,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
-from mirai.core.models.attention_backends import dispatch_varlen_attention
+from mirai.core.models.attention_backends import VSQA_BACKENDS, dispatch_attention, dispatch_varlen_attention
 from mirai.core.moe.routing.depth import attention_with_received_scores
 from mirai.core.moe.routing.depth import select_depth_tokens
 from mirai.core.moe.storage.deletion import (
@@ -417,6 +417,8 @@ class LingBotVideoAttention(nn.Module):
         if self.backend in {"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
             if self.training or parallel_config is not None:
                 raise ValueError("Low-bit attention requires single-device inference.")
+            if self.backend in VSQA_BACKENDS and _runtime_options(self).fused_qkv_linear:
+                raise ValueError("VSQA inference does not support fused QKV projection.")
             if packed_indices is not None and attention_mask is not None:
                 raise ValueError("Packed low-bit attention cannot also accept an attention mask.")
             if (self._mirai_capture_received_attention
@@ -490,7 +492,14 @@ class LingBotVideoAttention(nn.Module):
         block_sparse_policy = getattr(self, "_mirai_block_sparse_policy", None)
         sparse_cache = getattr(self, "_mirai_sparse_cache", None)
         lazy_policy = getattr(self, "_mirai_lazy_sparse_backward_policy", None)
-        if vsqa_context is not None and (
+        inference_vsqa = False
+        if vsqa_context is not None:
+            from mirai.core.models.nvfp4_sparse_attention import VSQAInferenceContext
+
+            inference_vsqa = isinstance(vsqa_context, VSQAInferenceContext)
+        if self.backend in VSQA_BACKENDS and not inference_vsqa:
+            raise ValueError("VSQA inference requires loaded gate lineage and a fixed video layout.")
+        if vsqa_context is not None and not inference_vsqa and (
             parallel_config is not None or self.backend != "auto"
             or self._mirai_capture_received_attention or sparse_cache is not None
             or block_sparse_policy is not None or basa_policy is not None
@@ -521,6 +530,31 @@ class LingBotVideoAttention(nn.Module):
             )
         if sparse_out is not None:
             out = sparse_out.reshape(B, S, self.num_heads, self.head_dim)
+        elif inference_vsqa:
+            from mirai.core.models.nvfp4_sparse_attention import VSQACoarseGate, VSQALayout, VSQARequest
+
+            gate = getattr(self, "_mirai_vsqa_gate", None)
+            gate_name = getattr(self, "_mirai_vsqa_gate_name", None)
+            if (self.training or self.backend not in VSQA_BACKENDS or parallel_config is not None
+                    or packed_indices is not None or attention_mask is not None or lazy_policy is not None
+                    or self._mirai_capture_received_attention or sparse_cache is not None
+                    or block_sparse_policy is not None or basa_policy is not None):
+                raise ValueError("VSQA inference requires fixed, unmasked single-device attention without competing policies.")
+            if (not isinstance(gate, VSQACoarseGate) or not gate_name
+                    or getattr(gate, "_mirai_vsqa_name", None) != gate_name):
+                raise ValueError("VSQA inference requires the corresponding loaded gate for each layer.")
+            video_tokens = math.prod(vsqa_context.grid)
+            if video_tokens > S:
+                raise ValueError("VSQA video grid exceeds the joint sequence.")
+            cube = vsqa_context.policy.cube
+            cube_count = math.prod((size + extent - 1) // extent
+                                   for size, extent in zip(vsqa_context.grid, cube))
+            lineage = f"{vsqa_context.lineage}:{gate_name}"
+            layout = VSQALayout(vsqa_context.grid, cube, lineage, cube_count)
+            request = VSQARequest(layout, vsqa_context.policy.sparsity,
+                                  gate(q[:, :video_tokens]), lineage, S - video_tokens)
+            out = dispatch_attention(q, k, v, backend=self.backend, self_attention=True,
+                                     training=self.training, vsqa=request)
         elif vsqa_context is not None and vsqa_context.stage != "dense":
             from mirai.core.models.nvfp4_sparse_attention import vsqa_training_attention
 
@@ -3743,6 +3777,17 @@ class LingBotVideoTransformer3DModel(nn.Module):
                 vsqa_policy, (gt, gh, gw), vsqa_policy.stage(self._mirai_vsqa_step),
                 tuple(n_video + length for length in text_lens_list) if packed_batch else (),
             )
+        inference_vsqa_policy = getattr(self, "_mirai_vsqa_inference_policy", None)
+        if inference_vsqa_policy is not None:
+            from mirai.core.models.nvfp4_sparse_attention import VSQAInferenceContext
+
+            lineage = getattr(self, "_mirai_vsqa_loaded_lineage", None)
+            if not lineage:
+                raise ValueError("VSQA inference requires a complete trained gate checkpoint.")
+            if (self.training or packed_batch or parallel_config is not None or attention_mask is not None
+                    or self._mirai_mixture_of_depths_spec is not None):
+                raise ValueError("VSQA inference requires a fixed, unmasked, unsharded video layout.")
+            vsqa_context = VSQAInferenceContext(inference_vsqa_policy, (gt, gh, gw), lineage)
         for block_idx, block in enumerate(self.blocks):
             mixture_of_depths_scores = None
             if block_idx in mixture_of_depths_layers:

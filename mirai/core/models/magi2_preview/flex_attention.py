@@ -48,6 +48,7 @@ from typing import Any, Callable
 import torch
 
 from mirai.core.models.attention_backends import (
+    VSQA_BACKENDS,
     attention_backend_status,
     flash4_varlen_with_lse,
     flex_attention_function,
@@ -473,10 +474,10 @@ def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend
     Other values keep the vendored dispatch.
     """
     requested = str(getattr(model_config, "attention_backend", "auto")).strip().lower()
-    if requested == "nvfp4_vsqa_native_qk":
-        raise Magi2FlexAttentionUnsupported("Native VSQA QK requires a fixed-length video layout and gate.")
+    if requested in VSQA_BACKENDS:
+        raise Magi2FlexAttentionUnsupported("VSQA requires a supported fixed-length video layout and gate lineage.")
     if requested in {"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda",
-                     "nvfp4_vsqa", "qk4v8_mpfa", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
+                     "qk4v8_mpfa", "qk4v8_mpfa_cuda"}:
         return Magi2LowBitAttentionBackend(requested)
     if requested == "flash4":
         return Magi2Flash4AttentionBackend()

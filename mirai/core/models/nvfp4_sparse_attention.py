@@ -45,6 +45,7 @@ class VSQARequest:
     sparsity: float
     gate: torch.Tensor
     gate_lineage: str
+    global_tokens: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.layout, VSQALayout):
@@ -55,14 +56,17 @@ class VSQARequest:
             raise ValueError("VSQA gate and layout lineage mismatch")
         if not isinstance(self.gate, torch.Tensor):
             raise TypeError("VSQA gate must be a tensor")
+        if type(self.global_tokens) is not int or self.global_tokens < 0:
+            raise ValueError("VSQA global token count must be a nonnegative integer")
 
 
 def validate_vsqa_request(query, key, value, request, *, attn_mask, sink, softcap, causal, window):
     if not isinstance(request, VSQARequest):
         raise ValueError("VSQA requires an explicit layout and trained coarse gate")
-    if query.shape[1] != math.prod(request.layout.grid) or key.shape[1] != query.shape[1]:
+    video_tokens = math.prod(request.layout.grid)
+    if query.shape[1] != video_tokens + request.global_tokens or key.shape[1] != query.shape[1]:
         raise ValueError("VSQA layout does not match the self-attention token sequence")
-    expected = (*query.shape[:3], value.shape[-1])
+    expected = (query.shape[0], video_tokens, query.shape[2], value.shape[-1])
     if (request.gate.shape != expected or request.gate.device != query.device
             or not request.gate.is_floating_point() or not bool(torch.isfinite(request.gate).all())):
         raise ValueError("VSQA gate must be finite BSHD on the input device")
@@ -276,7 +280,8 @@ def vsqa_mask_and_coarse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     """Pool 3-D cubes, select keys per cube and return the gated global branch."""
     ids, count = _cube_ids(request.layout, q.device)
     def pool(x):
-        return torch.stack([x[..., ids == i, :].mean(dim=-2) for i in range(count)], dim=-2)
+        video = x[..., :ids.numel(), :]
+        return torch.stack([video[..., ids == i, :].mean(dim=-2) for i in range(count)], dim=-2)
     qp, kp, vp = pool(q), pool(k), pool(v)
     coarse_scores = qp @ kp.transpose(-1, -2) / math.sqrt(q.shape[-1])
     count_keep = max(1, math.ceil((1 - request.sparsity) * count))
@@ -284,7 +289,11 @@ def vsqa_mask_and_coarse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     cube_mask = torch.zeros_like(coarse_scores, dtype=torch.bool).scatter(-1, selected, True)
     mask = cube_mask.index_select(-2, ids).index_select(-1, ids)
     coarse = (torch.softmax(coarse_scores, dim=-1) @ vp).index_select(-2, ids)
-    return mask, coarse * request.gate.float().transpose(1, 2)
+    coarse = coarse * request.gate.float().transpose(1, 2)
+    if request.global_tokens:
+        mask = F.pad(mask, (0, request.global_tokens, 0, request.global_tokens), value=True)
+        coarse = F.pad(coarse, (0, 0, 0, request.global_tokens))
+    return mask, coarse
 
 
 def _vsqa_chunk_size(batch: int, heads: int, tokens: int, dim: int, value_dim: int,
@@ -321,9 +330,11 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
     k = key.float().transpose(1, 2).repeat_interleave(repeats, 1)
     v = value.float().transpose(1, 2).repeat_interleave(repeats, 1)
     ids, count = _cube_ids(request.layout, query.device)
+    video_tokens = ids.numel()
 
     def pool(x: torch.Tensor) -> torch.Tensor:
-        return torch.stack([x[..., ids == i, :].mean(dim=-2) for i in range(count)], dim=-2)
+        video = x[..., :video_tokens, :]
+        return torch.stack([video[..., ids == i, :].mean(dim=-2) for i in range(count)], dim=-2)
 
     qp, kp, vp = pool(q), pool(k), pool(v)
     cube_scores = qp @ kp.transpose(-1, -2) / math.sqrt(dim)
@@ -355,9 +366,10 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
     output = q.new_empty((batch, heads, tokens, value_dim))
     probability = "efq" if quantized else "exact"
     gate = request.gate.float().transpose(1, 2)
+    token_ids = F.pad(ids, (0, request.global_tokens), value=-1)
     for qstart in range(0, tokens, 128):
         block = q[..., qstart:qstart + 128, :]
-        block_ids = ids[qstart:qstart + block.shape[-2]]
+        block_ids = token_ids[qstart:qstart + block.shape[-2]]
         if quantized:
             qmean = block.mean(dim=-2, keepdim=True)
             qres = block - qmean
@@ -388,7 +400,12 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
                                                      q.new_zeros((*shape[:-1], value_dim)))
                         for kstart in range(0, tokens, policy.value_block_size):
                             stop = min(kstart + policy.value_block_size, tokens)
-                            keep = cube_mask[b, h, cube].index_select(0, ids[kstart:stop])
+                            key_ids = token_ids[kstart:stop]
+                            if cube == -1:
+                                keep = torch.ones_like(key_ids, dtype=torch.bool)
+                            else:
+                                keep = (key_ids == -1) | cube_mask[b, h, cube].index_select(
+                                    0, key_ids.clamp_min(0))
                             positions = torch.nonzero(keep, as_tuple=False).flatten()
                             if positions.numel() == 0:
                                 continue
@@ -418,8 +435,10 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
                             )
                         denominator = torch.where(state.denominator > 0, state.denominator,
                                                   torch.ones_like(state.denominator))
-                        gated_coarse = (coarse[b, h, cube] * gate[b, h].index_select(0, logical))
-                        result = state.numerator / denominator + gated_coarse
+                        result = state.numerator / denominator
+                        if cube != -1:
+                            gated_coarse = coarse[b, h, cube] * gate[b, h].index_select(0, logical)
+                            result = result + gated_coarse
                         output[b, h].index_copy_(0, logical, result[0, 0])
     return output.transpose(1, 2).to(query.dtype)
 
@@ -566,6 +585,23 @@ class VSQATrainingContext:
             raise ValueError("unsupported VSQA training stage")
         if any(type(x) is not int or x < math.prod(self.grid) for x in self.packed_lengths):
             raise ValueError("VSQA packed segments must contain the complete video grid")
+
+
+@dataclass(frozen=True)
+class VSQAInferenceContext:
+    """Fixed video grid and the validated checkpoint policy for one forward."""
+
+    policy: VSQATrainingPolicy
+    grid: tuple[int, int, int]
+    lineage: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.policy, VSQATrainingPolicy):
+            raise TypeError("VSQA inference requires a validated checkpoint policy")
+        if len(self.grid) != 3 or any(type(x) is not int or x < 1 for x in self.grid):
+            raise ValueError("VSQA inference grid must contain three positive integers")
+        if not isinstance(self.lineage, str) or not self.lineage:
+            raise ValueError("VSQA inference requires loaded gate lineage")
 
 
 class VSQACoarseGate(torch.nn.Module):

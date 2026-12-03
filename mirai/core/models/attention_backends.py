@@ -102,6 +102,7 @@ ATTENTION_BACKEND_SPECS = {
     ),
 }
 ALLOWED_ATTENTION_BACKENDS = frozenset(ATTENTION_BACKEND_SPECS)
+VSQA_BACKENDS = frozenset({"nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_cuda"})
 _SAGE_CAPABILITIES = {
     "sage": {(8, 0), (8, 6), (8, 9), (9, 0)},
     "sage2": {(8, 9), (9, 0), (12, 0), (12, 1)},
@@ -800,6 +801,7 @@ def dispatch_varlen_attention(
 __all__ = [
     "ALLOWED_ATTENTION_BACKENDS",
     "ATTENTION_BACKEND_SPECS",
+    "VSQA_BACKENDS",
     "AttentionBackendSpec",
     "AttentionBackendStatus",
     "attention_backend_status",

@@ -69,6 +69,7 @@ class LowBitKernelCapabilities:
     window: bool = False
     vsqa: bool = False
     vsqa_numerics: VSQAKernelNumerics | None = None
+    vsqa_global_tokens: bool = False
 
 
 class LowBitAttentionKernel(Protocol):
@@ -154,7 +155,9 @@ def execute_lowbit_kernel(
                  (softcap > 0, caps.softcap, "softcap"),
                  (causal, caps.causal, "causal mask"),
                  (window is not None, caps.window, "window mask"),
-                 (policy.mode == LowBitMode.NVFP4_VSQA, caps.vsqa, "VSQA"))
+                 (policy.mode == LowBitMode.NVFP4_VSQA, caps.vsqa, "VSQA"),
+                 (policy.vsqa is not None and policy.vsqa.global_tokens > 0,
+                  caps.vsqa_global_tokens is True, "VSQA global tokens"))
     for active, supported, feature in requested:
         if active and not supported:
             raise ValueError(f"low-bit attention kernel does not support {feature}")

@@ -1401,6 +1401,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             guidance_scale=guidance_scale,
         )
 
+    def prepare_inference_runtime(self) -> None:
+        if self._vsqa_inference and not getattr(self.transformer, "_mirai_vsqa_loaded_lineage", None):
+            raise ValueError("VSQA inference requires a complete trained gate checkpoint.")
+
+    def validate_inference_compile(self, *, enabled: bool) -> None:
+        if enabled and self._vsqa_inference:
+            raise ValueError("VSQA inference does not support compiled execution.")
+
     def configure_flashinfer_dit_ops(self) -> None:
         if getattr(self, "_vsqa_policy", None) is not None:
             raise ValueError("Trainable VSQA does not support FlashInfer QK/RoPE fusion.")
@@ -1544,8 +1552,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         )
         self._last_balance_gradient_probe: BalanceGradientProbe | None = None
         params = model_config.params
+        from mirai.core.models.attention_backends import VSQA_BACKENDS
+
+        self._vsqa_training = bool(getattr(params, "vsqa_training", False))
+        self._vsqa_inference = str(model_config.attention_backend).strip().lower() in VSQA_BACKENDS
+        if self._vsqa_training and self._vsqa_inference:
+            raise ValueError("Trainable VSQA requires automatic attention; explicit VSQA backends are inference-only.")
         self._vsqa_policy = None
-        if bool(getattr(params, "vsqa_training", False)):
+        if self._vsqa_training or self._vsqa_inference:
             from mirai.core.models.nvfp4_sparse_attention import VSQATrainingPolicy
 
             self._vsqa_policy = VSQATrainingPolicy(
@@ -1950,13 +1964,18 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         if self._vsqa_policy is not None:
             from mirai.core.models.nvfp4_sparse_attention import VSQACoarseGate
 
-            for block in self.transformer.blocks:
+            for index, block in enumerate(self.transformer.blocks):
                 attention = block.attn
                 attention._mirai_vsqa_gate = VSQACoarseGate(
                     attention.num_heads, attention.head_dim,
                     device=attention.norm_q.weight.device,
                 )
-            self.transformer._mirai_vsqa_policy = self._vsqa_policy
+                attention._mirai_vsqa_gate_name = f"blocks.{index}.attn._mirai_vsqa_gate"
+            if self._vsqa_training:
+                self.transformer._mirai_vsqa_policy = self._vsqa_policy
+            else:
+                self.transformer._mirai_vsqa_inference_policy = self._vsqa_policy
+                self.transformer._mirai_vsqa_loaded_lineage = None
             self.transformer._mirai_vsqa_step = 0
         if router_repair_artifact_path:
             apply_router_repair_artifact(
@@ -3217,7 +3236,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
     def validate_config(self, config: TrainingConfig) -> list[str]:
         params = config.model.params
         errors: list[str] = []
-        if self._vsqa_policy is not None and (
+        if self._vsqa_training and (
             str(config.adapter.type).strip().lower() != "lora"
             or str(config.model.attention_backend).strip().lower() != "auto"
             or bool(config.training.compile) or bool(params.moe_fused_qkv_linear)
@@ -3226,6 +3245,12 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             or str(config.training.backward_compaction_mode).strip().lower() != "off"
         ):
             errors.append("Trainable VSQA requires LoRA and unfused, uncompiled auto attention without EMA or alternate backward policies.")
+        if self._vsqa_inference and (
+            str(config.adapter.type).strip().lower() != "lora"
+            or bool(config.training.compile) or bool(params.moe_fused_qkv_linear)
+            or bool(config.training.lazy_sparse_attention_backward)
+        ):
+            errors.append("VSQA inference requires LoRA, unfused QKV, eager execution, and no lazy backward policy.")
         variant = str(params.variant).strip().lower()
         if variant not in VALID_VARIANTS:
             errors.append(
@@ -3497,12 +3522,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 if isinstance(module, VSQACoarseGate)}
 
     def _enable_vsqa_gate_training(self) -> None:
+        if not self._vsqa_training:
+            return
         for gate in self._vsqa_gates().values():
             for parameter in gate.parameters():
                 parameter.requires_grad_(True)
 
     def supports_vsqa_training_progress(self) -> bool:
-        return self._vsqa_policy is not None
+        return self._vsqa_training
 
     def set_vsqa_training_progress(self, *, step: int) -> None:
         if self._vsqa_policy is None:
@@ -3530,10 +3557,22 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 raise ValueError("VSQA adapter state requires model.params.vsqa_training=true.")
             return None
         saved = state.get("vsqa_training")
-        if (not isinstance(saved, dict) or saved.get("version") != 1
-                or saved.get("policy") != self._vsqa_policy_lineage()
+        expected_policy = self._vsqa_policy_lineage()
+        saved_policy = saved.get("policy") if isinstance(saved, dict) else None
+        policy_types_match = (
+            isinstance(saved_policy, dict) and set(saved_policy) == set(expected_policy)
+            and all(type(saved_policy[key]) is type(value) for key, value in expected_policy.items())
+            and len(saved_policy["cube"]) == 3
+            and all(type(value) is int for value in saved_policy["cube"])
+        )
+        if (not isinstance(saved, dict) or type(saved.get("version")) is not int or saved["version"] != 1
+                or not policy_types_match or saved_policy != expected_policy
                 or type(saved.get("step")) is not int or saved["step"] < 0):
             raise ValueError("VSQA checkpoint is missing or has incompatible curriculum lineage.")
+        if self._vsqa_inference and "model_type" in state and state["model_type"] != "lingbot-video":
+            raise ValueError("VSQA checkpoint model family does not match LingBot.")
+        if self._vsqa_inference and saved["step"] <= self._vsqa_policy.sparse_start_step:
+            raise ValueError("VSQA inference requires a checkpoint after a committed sparse training update.")
         gates = self._vsqa_gates()
         payload = saved.get("gates")
         if not isinstance(payload, dict) or set(payload) != set(gates) or not gates:
@@ -3611,6 +3650,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         return {key: list(value) for key, value in LORA_TARGET_PRESETS.items()}
 
     def set_adapter_config(self, adapter_config: Any) -> None:
+        if self._vsqa_inference:
+            self.transformer._mirai_vsqa_loaded_lineage = None
         adapter_type = str(getattr(adapter_config, "type", "lora")).strip().lower()
         if self._vsqa_policy is not None and adapter_type != "lora":
             raise ValueError("Trainable VSQA requires a LoRA adapter.")
@@ -5216,6 +5257,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         )
 
     def load_adapter_state(self, state: dict[str, Any]) -> None:
+        if self._vsqa_inference:
+            self.transformer._mirai_vsqa_loaded_lineage = None
         payload = state.get("adapter_state") if isinstance(state, dict) else None
         if isinstance(payload, dict):
             state = payload
@@ -5275,7 +5318,13 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         if vsqa_state is not None:
             for name, gate in self._vsqa_gates().items():
                 gate.load_state_dict(vsqa_state["gates"][name], strict=True)
+                gate._mirai_vsqa_name = name
             self.set_vsqa_training_progress(step=vsqa_state["step"])
+            if self._vsqa_inference:
+                self.transformer._mirai_vsqa_loaded_lineage = (
+                    f"lingbot-vsqa:v1:{vsqa_state['step']}:"
+                    f"{self._vsqa_policy.cube}:{self._vsqa_policy.sparsity!r}"
+                )
 
     def get_adapter_quantization_modules(self) -> list[Any]:
         return [module for _, module in iter_lora_modules(self.transformer)]
@@ -6450,6 +6499,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         }
 
     def load_state_dict(self, state: dict[str, Any], strict: bool = True):
+        if self._vsqa_inference:
+            self.transformer._mirai_vsqa_loaded_lineage = None
         if isinstance(state, dict) and state.get("adapter_type") == "selected_expert":
             raw_plan = state.get("selected_expert_plan")
             if not isinstance(raw_plan, dict) or not raw_plan:

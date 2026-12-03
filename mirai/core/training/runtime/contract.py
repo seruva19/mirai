@@ -85,6 +85,11 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         if not condition:
             errors.append(message)
 
+    from mirai.core.models.attention_backends import VSQA_BACKENDS
+
+    _check(str(config.model.attention_backend).strip().lower() not in VSQA_BACKENDS,
+           "Explicit VSQA attention backends are inference-only; train with auto attention.")
+
     try:
         validate_lrmoe_settings(model=config.model, memory=config.memory, training=config.training,
                                 adapter=config.adapter, optimizer=config.optimizer)

@@ -196,6 +196,9 @@ class NativeVideoPipeline(BasePipeline):
     def prepare_inference_runtime(self) -> None:
         """Prepare family-owned inference math after loading weights/adapters."""
 
+    def validate_inference_compile(self, *, enabled: bool) -> None:
+        """Reject incompatible family-owned inference policies before compilation."""
+
     def configure_flashinfer_dit_ops(self) -> None:
         raise ValueError(f"{type(self).__name__} does not support FlashInfer DiT operations.")
 

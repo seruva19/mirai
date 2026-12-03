@@ -51,6 +51,7 @@ class LingBotRhymeFlowEvaluator:
             raise ValueError("LingBot RhymeFlow requires eval mode and temporal patch size 1.")
         if (getattr(model, "_parallel_config", None) is not None
                 or getattr(model, "_mirai_vsqa_policy", None) is not None
+                or getattr(model, "_mirai_vsqa_inference_policy", None) is not None
                 or getattr(model, "_mirai_block_swap_manager", None) is not None
                 or getattr(model, "_mirai_compile_token_bucket_plan", None) is not None
                 or getattr(model, "_mirai_mixture_of_depths_spec", None) is not None
