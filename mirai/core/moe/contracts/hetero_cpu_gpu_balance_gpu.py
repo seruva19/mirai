@@ -2,13 +2,52 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 
 import pytest
 import torch
 
-from mirai.core.moe.contracts.hetero_cpu_gpu_balance import profile
-from mirai.core.moe.runtime.hetero_cpu_gpu_balance import canonical_slot_reduce
+from mirai.core.moe.contracts.hetero_cpu_gpu_balance import _write_fp8_checkpoint_fixture, profile
+from mirai.core.moe.runtime.hetero_cpu_gpu_balance import canonical_slot_reduce, load_hetero_expert_profile
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote CUDA environment",
+)
+def test_checkpoint_calibration_writes_loadable_measured_profile(tmp_path, monkeypatch):
+    from scripts.agent import calibrate_hetero_experts as calibration
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("BF16 requires SM80+")
+    path = tmp_path / "packed"
+    _write_fp8_checkpoint_fixture(path)
+    output = tmp_path / "profile.json"
+    monkeypatch.setattr(sys, "argv", [
+        "calibrate_hetero_experts.py", "--device", str(device), "--packed-state", str(path),
+        "--layer", "block.moe", "--group", "1", "--rows", "1,4,16", "--holdout-rows", "2,8",
+        "--warmup", "1", "--samples", "3", "--cpu-threads", "1",
+        "--max-fit-relative-error", "10", "--output", str(output),
+    ])
+    previous_threads = torch.get_num_threads()
+    assert calibration.main() == 0
+    assert torch.get_num_threads() == previous_threads
+    result = load_hetero_expert_profile(output)
+    protocol = json.loads(result.protocol)
+    _, source = calibration._load_checkpoint_expert(path, "block.moe", 1, max_rows=16)
+    assert protocol["source"] == source
+    assert result.expert_format == "fp8" and result.projection_shapes == ((4, 8), (4, 8), (8, 4))
+    assert result.expert_bytes == protocol["h2d_bytes"] == 108
+    assert protocol["h2d_seconds"] > 0 and result.h2d_bytes_per_second > 0
+    assert len(result.cpu_curve) == len(result.gpu_curve) == 4
+    assert result.cpu_curve[-1][1] > 0 and result.gpu_curve[-1][1] > 0
+    original = output.read_bytes()
+    with pytest.raises(FileExistsError):
+        calibration.main()
+    assert output.read_bytes() == original
 
 
 @pytest.mark.skipif(

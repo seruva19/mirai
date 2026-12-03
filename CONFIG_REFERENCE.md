@@ -5565,9 +5565,25 @@ profile for a `128 x 256` expert with:
 python scripts/agent/calibrate_hetero_experts.py --device cuda:0 --input-width 128 --hidden-width 256 --rows 1,4,16,64 --holdout-rows 2,8,32 --warmup 2 --samples 5 --output hetero_fp8_128x256.json
 ```
 
-Substitute the actual expert dimensions before using a profile with a model.
-The probe measures a synthetic single-expert MLP on both devices, a host copy,
-and a pinned H2D transfer. It rejects the profile when held-out single-expert
+Substitute the actual expert dimensions before using a synthetic profile. To
+measure a physical expert from a uniform FP8 MAGI-2 packed artifact, instead
+select a layer name from its manifest and a zero-based physical group:
+
+```bash
+python scripts/agent/calibrate_hetero_experts.py --device cuda:0 --packed-state <packed-directory> --layer <layer-name> --group 0 --rows 1,4,16,64 --holdout-rows 2,8,32 --output hetero_fp8_group.json
+```
+
+The probe reads only the selected group's FP8 code and scale slices, derives
+dimensions from the artifact, and records the manifest and selected payload
+SHA-256 digests in `protocol`. These digests document the measured source;
+runtime compatibility checks hardware, format, backend, threads and shapes,
+but do not compare checkpoint hashes. Use a representative group and regenerate
+the profile when relevant hardware, software, shape or workload conditions change.
+Mixed, fused and non-FP8 packed artifacts are not supported by this producer.
+The probe measures a single-expert MLP on both devices, a host copy, and a
+pinned H2D tensor copy, recording the transfer bytes and median seconds. The
+GPU curve uses resident weights; it does not measure the packed-stream transfer
+or its device buffer path. It rejects the profile when held-out single-expert
 curve errors exceed its configured bound. CPU fused-call behavior and actual
 transfer/compute overlap are approximations, not measured by this probe; run a
 representative static-threshold A/B before making performance decisions. The
