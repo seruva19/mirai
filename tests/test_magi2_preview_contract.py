@@ -2840,6 +2840,21 @@ def test_magi2_refiner_uses_a_stage_specific_safe_transfer_mode() -> None:
     )
     assert pipeline.refiner_residency_request().enabled is False
 
+    pipeline.set_refiner_weight_residency_strategy(
+        strategy="block_swap",
+        blocks_to_swap=2,
+        mode="sync",
+        offload_dir=None,
+        block_swap_prefetch_depth=1,
+        block_residency_priority="index",
+        block_swap_transfer_strategy="routed_experts",
+    )
+    request = pipeline.refiner_residency_request()
+    assert (request.enabled, request.blocks_to_swap, request.mode) == (True, 2, "async")
+    assert request.block_swap_transfer_strategy == "per_tensor"
+    assert pipeline._residency_request is not request
+    assert pipeline._residency_request.enabled is False
+
 
 class _StubRefinerAssets:
     """Stand-in for the loaded refiner: geometry only, no weights, no device."""

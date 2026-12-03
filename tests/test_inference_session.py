@@ -1091,13 +1091,16 @@ class InferenceSessionWeightResidencyTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "torch not installed")
 class PagedInferenceLifecycleTests(unittest.TestCase):
-    def _build(self, *, staged=False, fail_after_placement=False):
+    def _build(self, *, staged=False, fail_after_placement=False, configure_cfg=None,
+               real_refiner_residency=False):
         from mirai.config.schema import MemoryConfig, TrainingConfig
         import mirai.core.inference.session as module
 
         cfg = TrainingConfig()
         cfg.memory = MemoryConfig(unified_paged_vram_pool=True, unified_paged_vram_pool_gib=1)
         cfg.inference.stage_text_encoder_before_denoiser = staged
+        if configure_cfg is not None:
+            configure_cfg(cfg)
         events = []
         pipeline = mock.Mock()
         pipeline.prepare_inference_paged_experts.side_effect = lambda **_: events.append("prepare")
@@ -1118,10 +1121,13 @@ class PagedInferenceLifecycleTests(unittest.TestCase):
             mock.patch.object(module, "Trainer", side_effect=make_trainer),
             mock.patch.object(module, "resolve_inference_mode", return_value="native"),
             mock.patch.object(module, "configure_inference_weight_residency", return_value=None),
-            mock.patch.object(module, "configure_inference_refiner_weight_residency", return_value=False),
             mock.patch.object(torch.cuda, "is_available", return_value=True),
             mock.patch.object(torch.cuda, "get_device_capability", return_value=(8, 0)),
         ]
+        if not real_refiner_residency:
+            patches.append(mock.patch.object(
+                module, "configure_inference_refiner_weight_residency", return_value=False
+            ))
         with contextlib.ExitStack() as stack:
             for patcher in patches:
                 stack.enter_context(patcher)
@@ -1151,6 +1157,24 @@ class PagedInferenceLifecycleTests(unittest.TestCase):
         self.assertEqual(events[-3:], ["release", "prepare", "place"])
         session.close()
         self.assertEqual(events[-1], "release")
+
+    def test_refiner_only_block_swap_transport_can_follow_paged_preview(self):
+        def configure(cfg):
+            cfg.memory.weight_residency_strategy = "block_swap"
+            cfg.inference.refiner_blocks_to_swap = 2
+            cfg.inference.refiner_block_swap_mode = "async"
+
+        session, events = self._build(
+            staged=True, configure_cfg=configure, real_refiner_residency=True,
+        )
+        self.assertEqual(events, ["prepare"])
+        configure = session.pipeline.set_refiner_weight_residency_strategy
+        configure.assert_called_once()
+        kwargs = configure.call_args.kwargs
+        self.assertEqual(kwargs["strategy"], "block_swap")
+        self.assertEqual(kwargs["blocks_to_swap"], 2)
+        self.assertEqual(kwargs["mode"], "async")
+        session.close()
 
     def test_failed_construction_and_generation_release_binding(self):
         import mirai.core.inference.session as module

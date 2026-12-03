@@ -334,6 +334,10 @@ It supports batched CFG, including the CFG reuse schedule, through fixed
 two-branch and conditional-only layouts. It uses the paged-expert configuration
 described under [`unified_paged_vram_pool`](#unified_paged_vram_pool) and the
 additional constraints in the [MAGI-2 guide](model_support/magi2_preview.md).
+When refinement is requested, capture remains limited to the preview denoise:
+the graph owner and paged arena are released before the separate refiner
+checkpoint is loaded, and the refiner executes eagerly outside CUDA graph
+capture.
 
 ### `variant`
 
@@ -5673,9 +5677,11 @@ MXFP4, IQ2_XS, IQ3_XXS or IQ4_XS artifact or on-load packed weights, the matchin
 `expert_fused_*` family setting, `expert_persistent_packed=true`, and
 `expert_weight_access="full_dequant"` (`auto` resolves to that mode). Packed
 projection dtypes must be FP16 or BF16. Expert LoRA, expert aliases, graph-cache
-entries, block swapping, disk streaming, expert device and feature caches,
+entries, base block swapping, disk streaming, expert device and feature caches,
 RhymeFlow and compilation are unsupported. Other model families and training
-reject this setting. The arena excludes graph allocations, activations,
+reject this setting. A separately loaded refiner may still use
+`inference.refiner_blocks_to_swap` after the base transformer and arena have
+been released. The arena excludes graph allocations, activations,
 temporary pinned host copies, and all other model tensors. Transfers and page
 reuse are ordered on the execution stream, with at most two invocations in
 flight before host backpressure. Changing the graph input bucket and teardown

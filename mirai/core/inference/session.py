@@ -396,10 +396,17 @@ class InferenceSession:
             paged_arena_bytes = paged_residency_bytes = int(arena_value)
             if not place_on_device or str(compile_mode or "").strip() or cfg.training.compile:
                 raise ValueError("Paged expert inference requires device placement and eager execution.")
-            if (str(cfg.memory.weight_residency_strategy).lower() != "disabled"
+            base_residency_strategy = str(cfg.memory.weight_residency_strategy).lower()
+            refiner_only_transport = (
+                base_residency_strategy != "disabled"
+                and int(cfg.inference.refiner_blocks_to_swap) > 0
+                and not cfg.training.blocks_to_swap
+                and not cfg.inference.blocks_to_swap
+            )
+            if ((base_residency_strategy != "disabled" and not refiner_only_transport)
                     or cfg.training.blocks_to_swap or cfg.inference.blocks_to_swap
                     or cfg.memory.expert_device_cache_gib > 0):
-                raise ValueError("Paged expert inference is incompatible with other base weight residency policies.")
+                raise ValueError("Paged expert inference is incompatible with base weight residency policies.")
             if (str(cfg.inference.expert_feature_cache) != "off"
                     or cfg.inference.temporal_expert_feature_cache
                     or cfg.inference.learned_expert_prefetch

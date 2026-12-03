@@ -47,12 +47,56 @@ def test_required_sampler_graph_rejects_non_native_modes() -> None:
         pipeline.forward(None, None, None)
     with pytest.raises(ValueError, match="RhymeFlow"):
         pipeline.sample_native_rhymeflow()
-    with pytest.raises(ValueError, match="refinement"):
-        pipeline.validate_refinement_request({}, frames=1, height=1, width=1)
     pipeline.transformer = torch.nn.Identity()
     pipeline.data_proxy = object()
     with pytest.raises(ValueError, match="native proxy and paged expert binding"):
         Magi2SamplerGraph(pipeline, max_pinned_bytes=1)
+
+
+def test_required_sampler_graph_composes_with_eager_refinement(monkeypatch) -> None:
+    """The capture owner ends at the preview boundary; refinement stays eager."""
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+    from mirai.core.models.magi2_preview.refiner import Magi2RefineSettings
+
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._sampler_graph_mode = "required"
+    pipeline._refine_settings = None
+    pipeline.preview_latent_geometry = lambda *, frame_count, height, width: (0, 2, 0)
+    settings = Magi2RefineSettings(
+        steps=1, cfg_scale=2.0, shift=3.0, height=64, width=64,
+        noise_index=220, scheduler="unipc",
+    )
+
+    class _Assets:
+        def has_weights(self) -> bool:
+            return True
+
+        def settings(self, **kwargs):
+            assert kwargs["preview_height"] == 480
+            assert kwargs["preview_width"] == 832
+            return settings
+
+    pipeline._refiner_assets = lambda: _Assets()
+    resolved = pipeline.validate_refinement_request(
+        {"steps": 1}, frames=17, height=480, width=832,
+    )
+    assert resolved == settings.as_request()
+    assert pipeline._refine_settings is settings
+
+    events = []
+
+    class _Transformer(torch.nn.Module):
+        def to(self, *args, **kwargs):
+            events.append("base")
+            return super().to(*args, **kwargs)
+
+    pipeline.transformer = _Transformer()
+    pipeline.release_inference_paged_experts = lambda: events.append("paged")
+    pipeline._release_block_swap_binding = lambda: events.append("block-swap")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    pipeline.release_base_transformer()
+    assert events == ["paged", "block-swap", "base"]
 
 
 def test_sampler_graph_pinned_budget_respects_host_floor(monkeypatch) -> None:
@@ -84,6 +128,7 @@ def test_sampler_graph_matches_native_trajectory_and_drains_on_failure(monkeypat
     from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
     from mirai.core.models.magi2_preview.prepared_transformer_graph import Magi2PreparedTransformerGraph
     from mirai.core.models.magi2_preview.quantized_experts import quantize_magi2_experts_in_place
+    from mirai.core.models.magi2_preview.refiner import Magi2RefineSettings
     from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
     from mirai.vendors.magi2_preview.common.magi2_config import DataProxyConfig, MHCConfig, ModelConfig, MoEConfig
     from mirai.vendors.magi2_preview.model import magi2_preview as native
@@ -148,6 +193,10 @@ def test_sampler_graph_matches_native_trajectory_and_drains_on_failure(monkeypat
     pipeline._paged_expert_binding = binding
     pipeline._sampler_graph_mode = "required"
     pipeline._sampler_graph_pinned_bytes = host_bytes
+    pipeline._refine_settings = Magi2RefineSettings(
+        steps=1, cfg_scale=2.0, shift=3.0, height=64, width=64,
+        noise_index=220, scheduler="unipc",
+    )
     captures = []
     replays = []
     capture = Magi2PreparedTransformerGraph.capture

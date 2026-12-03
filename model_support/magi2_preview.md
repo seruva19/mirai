@@ -314,7 +314,7 @@ with `memory.unified_paged_vram_pool = true` and a positive
 `memory.unified_paged_vram_pool_gib`. All routed-expert fields stay on the host;
 one bounded arena is shared across layers and released before refinement or on
 session close. Use `expert_weight_access="full_dequant"` with uniformly packed
-fields, no expert adapters or aliases, and no block swapping or resident expert
+fields, no expert adapters or aliases, and no base block swapping or resident expert
 graph cache. See the [configuration reference](../CONFIG_REFERENCE.md#unified_paged_vram_pool)
 for the full compatibility and memory contract.
 
@@ -354,14 +354,24 @@ The mode supports native
 text-to-video preview with batched CFG and fixed packed layouts. Scheduled CFG
 uses the two-branch capture on unconditional refresh steps and the
 conditional-only capture on non-refresh steps; either layout is captured only
-when first used. It rejects paired CFG, RhymeFlow, refinement, prediction and
-expert caches, chunking, swapping, model extensions, hooks, and incompatible
-packed stores or layouts. Packed projections must use BF16 source dtypes. The output
-proxy, CFG blend and Flow-UniPC scheduler run
-outside capture. Coordinates, modalities and actual Q/K sequence boundaries must
-remain unchanged across the denoising steps; activation and time values are
-updated for every replay. The model and source stores must not be changed or
-used concurrently while the graph is active.
+when first used. It rejects paired CFG, RhymeFlow, prediction and expert caches,
+chunking, swapping, model extensions, hooks, and incompatible packed stores or
+layouts. Packed projections must use BF16 source dtypes. The output proxy, CFG
+blend and Flow-UniPC scheduler run outside capture. Coordinates, modalities and
+actual Q/K sequence boundaries must remain unchanged across the denoising steps;
+activation and time values are updated for every replay. The model and source
+stores must not be changed or used concurrently while the graph is active.
+
+Refinement can follow the preview run. The sampler capture is always closed at
+the preview boundary, the paged expert arena is released before the separate
+refiner checkpoint is loaded, and the refiner transformer executes eagerly with
+its own branch, context, coordinate and window metadata. This composition does
+not capture the refiner in a CUDA graph. Because the two transformers never
+co-reside, `inference.refiner_blocks_to_swap` may stream only the refiner with
+`memory.weight_residency_strategy = "block_swap"` while the base preview keeps
+paged experts and no base block swapping; leaving the refiner count at zero
+keeps it fully resident.
+
 The paged binding must not already own an eager arena; start a fresh inference
 session if standalone paged execution has initialized that arena.
 

@@ -285,6 +285,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
     _refiner: Any | None = None
     _refine_settings: "Magi2RefineSettings | None" = None
     _residency_request: "Magi2ResidencyRequest | None" = None
+    _refiner_residency_request: "Magi2ResidencyRequest | None" = None
     _expert_stores: "dict[str, Magi2Nf4ExpertStore]" = {}
     _packed_companion_linears: tuple[nn.Module, ...] = ()
     _packed_norms: tuple[nn.Module, ...] = ()
@@ -594,6 +595,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._refiner: Any | None = None
         self._refine_settings: Magi2RefineSettings | None = None
         self._residency_request: Magi2ResidencyRequest | None = None
+        self._refiner_residency_request: Magi2ResidencyRequest | None = None
 
     @staticmethod
     def _build_audio_noise_generator(seed: int | None) -> torch.Generator:
@@ -2241,9 +2243,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             or int(denoise_steps) < 1
             or diffusion_cache is not None
             or getattr(self, "_expert_feature_cache", None) is not None
-            or getattr(self, "_refine_settings", None) is not None
         ):
-            raise ValueError("MAGI sampler graph requires batched CFG without caches or refinement.")
+            raise ValueError("MAGI sampler graph requires batched CFG without caches.")
         if requested_cfg_mode == "paired" and getattr(self, "_expert_feature_cache", None) is not None:
             raise ValueError("Paired MAGI-2 CFG requires inference.expert_feature_cache='off'.")
         if diffusion_cache is not None and (
@@ -2468,7 +2469,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
     def refiner_residency_request(self) -> Any:
         """Resolve the refiner's stage-specific block-transfer schedule."""
 
-        request = self._residency_request
+        request = self._refiner_residency_request
+        if request is None:
+            request = self._residency_request
         if request is None:
             return None
         mode = str(getattr(self.options, "refiner_block_swap_mode", "sync"))
@@ -2476,6 +2479,32 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if transfer.strip().lower() == "routed_experts":
             transfer = "per_tensor"
         return replace(request, mode=mode, block_swap_transfer_strategy=transfer)
+
+    def set_refiner_weight_residency_strategy(
+        self,
+        *,
+        strategy: str,
+        blocks_to_swap: int,
+        mode: str,
+        offload_dir: str | None,
+        block_swap_prefetch_depth: int,
+        block_residency_priority: str,
+        block_swap_transfer_strategy: str,
+    ) -> None:
+        """Configure the separately loaded refiner without arming base swapping."""
+
+        resolved = str(strategy).strip().lower()
+        enabled = resolved not in {"", "disabled", "none", "off"} and int(blocks_to_swap) > 0
+        self._refiner_residency_request = Magi2ResidencyRequest(
+            enabled=enabled,
+            blocks_to_swap=max(0, int(blocks_to_swap)),
+            mode=str(mode),
+            block_residency_planner="uniform",
+            block_swap_prefetch_depth=int(block_swap_prefetch_depth),
+            block_residency_priority=str(block_residency_priority),
+            block_swap_transfer_strategy=str(block_swap_transfer_strategy),
+            offload_dir=str(offload_dir) if resolved == "stream_disk" and offload_dir else None,
+        )
 
     def discard_refiner_context(self) -> None:
         """Drop prompt embeddings retained only for the adjacent refiner stage."""
@@ -2531,8 +2560,6 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         Resolving here also arms the stage, which is what makes the latent
         layout report the refined output rate.
         """
-        if getattr(self, "_sampler_graph_mode", "off") != "off":
-            raise ValueError("MAGI sampler graph does not support refinement.")
         latent_frames = int(self.preview_latent_geometry(
             frame_count=int(frames), height=int(height), width=int(width)
         )[1])
