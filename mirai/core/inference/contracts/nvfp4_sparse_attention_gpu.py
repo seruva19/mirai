@@ -8,7 +8,9 @@ import torch
 from mirai.core.models.lowbit_dit_attention import LowBitAttentionPolicy, LowBitMode, lowbit_attention_reference
 from mirai.core.models.nvfp4_sparse_attention import (
     VSQALayout, VSQARequest, _native_vsqa_qk, _nvfp4_rows,
-    native_mpfa_attention, native_mpfa_status, native_vsqa_qk_attention, native_vsqa_qk_status,
+    native_mpfa_attention, native_mpfa_status, native_vsqa_compiled_efq_attention,
+    native_vsqa_compiled_efq_status,
+    native_vsqa_qk_attention, native_vsqa_qk_status,
 )
 
 
@@ -19,6 +21,22 @@ def sm120():
     available, reason = native_vsqa_qk_status(torch.device("cuda"))
     assert available, reason
     return torch.device("cuda")
+
+
+def test_compiled_efq_sm120_status_probe_is_deferred(sm120, monkeypatch):
+    from mirai.core.models import nvfp4_sparse_attention as owner
+
+    compile_calls = []
+    monkeypatch.setattr(torch, "compile", lambda *a, **k: compile_calls.append((a, k)))
+    monkeypatch.setattr(owner, "_native_vsqa_qk", lambda *a, **k: pytest.fail("status probe executed QK"))
+    available, reason = native_vsqa_compiled_efq_status(sm120)
+    assert available or reason in {
+        "compiled EFQ requires torch.compile with CUDA Triton support",
+        "compiled EFQ requires torch._dynamo.config.suppress_errors=False",
+    }
+    if available:
+        assert reason == "PyTorch SM120 block-scaled NVFP4 QK with compiled EFQ recurrence"
+    assert compile_calls == []
 
 
 def test_native_vsqa_qk_payload_matches_decoded_rows(sm120):
@@ -84,6 +102,32 @@ def test_native_vsqa_qk_matches_joint_global_token_reference(sm120, grid, cube, 
         with torch.no_grad():
             actual = native_vsqa_qk_attention(q, k, v, policy=policy)
             expected = lowbit_attention_reference(q, k, v, policy=policy)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
+
+
+def test_compiled_efq_matches_native_qk_on_joint_global_tokens(sm120):
+    available, reason = native_vsqa_compiled_efq_status(sm120)
+    assert available, reason
+    torch.manual_seed(887)
+    grid, cube, tile = (2, 3, 5), (1, 2, 2), 7
+    video_tokens = math.prod(grid)
+    global_tokens = 3
+    query = torch.randn(1, video_tokens + global_tokens, 2, 17, device=sm120)
+    key = torch.randn(1, video_tokens + global_tokens, 1, 17, device=sm120)
+    value = torch.randn(1, video_tokens + global_tokens, 1, 4, device=sm120)
+    gate = torch.randn(1, video_tokens, 2, 4, device=sm120)
+    cube_count = math.prod((size + extent - 1) // extent for size, extent in zip(grid, cube))
+    request = VSQARequest(VSQALayout(grid, cube, "compiled-sm120", cube_count), .5,
+                          gate, "compiled-sm120", global_tokens)
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, value_block_size=tile, vsqa=request)
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with torch.no_grad():
+            expected = native_vsqa_qk_attention(query, key, value, policy=policy)
+            actual = native_vsqa_compiled_efq_attention(query, key, value, policy=policy)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
     torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)

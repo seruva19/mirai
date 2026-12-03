@@ -132,7 +132,7 @@ Compute/param dtype ([`base.py`](mirai/core/models/base.py), models/*).
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `open_vc`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `qk4v8_mpfa`, `qk4v8_mpfa_native`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
+- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `open_vc`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `nvfp4_vsqa_compiled_efq`, `qk4v8_mpfa`, `qk4v8_mpfa_native`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
 
 Model-agnostic attention kernel policy. `auto` uses PyTorch SDPA for
 dense/masked attention; for packed variable-length attention it selects an
@@ -284,6 +284,31 @@ mirai/core/inference/contracts/lingbot_vsqa.py -q`; on an exclusive SM120
 device the native QK and LingBot inference parity contract is `python -m pytest
 mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py -q`. Hardware
 parity and workload quality require evaluation on the target environment.
+
+`nvfp4_vsqa_compiled_efq` is an experimental, explicit SM120 option for the
+same nonzero-sparsity VSQA request and native NVFP4 QK products. It compiles
+only the online EFQ block recurrence with fullgraph TorchInductor. The native
+QK backend, `torch.compile`, CUDA Triton, and
+`torch._dynamo.config.suppress_errors=false` are required; compile errors do
+not fall back to eager execution. The original key-tile partition and EFQ
+microscale groups are retained, and one decoded EFQ operand updates both the
+numerator and denominator with online row-max rescaling. Routing, coarse
+attention, Zen corrections, and NVFP4 value decode remain eager; the compiled
+recurrence uses an FP32 matrix product with decoded channel-axis V, not FP4 PV.
+It is not a full fused attention kernel. Packed dispatch, CUDA graph capture,
+gradient-requiring inputs, unsupported devices, and unsupported PyTorch builds
+fail closed. The CPU fake-compiler and mocked-capability contracts use
+`python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention.py -k
+'compiled_efq_block_update_fake_compiler_parity_and_no_fallback or
+compiled_efq_status_is_deferred_and_strict_sm120' -q`. The deferred SM120
+parity probe is `python -m pytest
+mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py -k
+compiled_efq_matches_native_qk_on_joint_global_tokens -q`; it asserts compiled
+availability and compares synthetic joint-global attention with native QK.
+The status-only SM120 probe is
+`python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py
+-k compiled_efq_sm120_status_probe_is_deferred -q` and performs no compilation
+or attention execution. No latency or performance improvement is implied.
 
 `nvfp4_vsqa_cuda` and `qk4v8_mpfa_cuda` use the explicitly registered low-bit
 kernel provider. The provider must advertise the exact mode, actual CUDA device

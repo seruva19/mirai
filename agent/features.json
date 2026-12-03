@@ -1107,6 +1107,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "compiled_zen_efq_block_recurrence",
+      "kind": "inference",
+      "owner": "mirai/core/models/nvfp4_sparse_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "native_vsqa_compiled_efq_attention",
+        "native_vsqa_compiled_efq_status"
+      ],
+      "config_keys": [
+        "model.attention_backend"
+      ],
+      "disabled_config": {
+        "model.attention_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/nvfp4_sparse_attention.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/nvfp4_sparse_attention.py",
+      "readme_claim": "Compiled Zen/EFQ block recurrence",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.09721",
+      "promotion_evidence": ""
+    },
+    {
       "name": "compressed_frozen_weights",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/execution/linear.py",

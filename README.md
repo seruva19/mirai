@@ -129,6 +129,9 @@ configuration and compatibility rules are documented in
   [(ZenAttention)](https://arxiv.org/abs/2611.35314)
   [(MpFA)](https://arxiv.org/abs/2609.33135)
   [(EFQ-Softmax)](https://arxiv.org/abs/2609.09721)
+- **Compiled Zen/EFQ block recurrence** — Experimental, default-off SM120
+  option for sparse VSQA with native NVFP4 QK; it compiles the FP32 EFQ block
+  recurrence over decoded channel-axis V and leaves routing eager.
 - **Trainable VSQA attention curriculum** — Experimental, default-off
   LingBot LoRA adaptation with an elementwise coarse gate and a bounded
   fake-NVFP4 sparse-attention reference. [(JetDiffusion)](https://arxiv.org/abs/2611.33268)

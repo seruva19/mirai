@@ -44,7 +44,7 @@ def _inputs(batch=1):
     return torch.randn(batch, 2, 2, 4, 4), torch.tensor([.8] * batch), {"t5": torch.randn(batch, 3, 16)}
 
 
-@pytest.mark.parametrize("backend", ["nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_cuda"])
+@pytest.mark.parametrize("backend", ["nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq", "nvfp4_vsqa_cuda"])
 def test_native_lingbot_dispatches_loaded_per_layer_gate_and_joint_layout(tmp_path, monkeypatch, backend):
     from mirai.vendors.lingbot_video import transformer_lingbot_video as native
 
@@ -162,7 +162,7 @@ def test_lingbot_rejects_packed_training_and_unsupported_families(tmp_path):
     pipeline.train()
     with torch.no_grad(), pytest.raises(ValueError, match="fixed, unmasked, unsharded"):
         pipeline(*_inputs())
-    for backend in ("nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_cuda"):
+    for backend in ("nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq", "nvfp4_vsqa_cuda"):
         with pytest.raises(ValueError, match="inference-only"):
             validate_training_runtime_config(TrainingConfig.from_dict({"model": {"attention_backend": backend}}))
         with pytest.raises(ValueError, match="VSQA"):

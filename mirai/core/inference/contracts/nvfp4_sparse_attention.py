@@ -130,6 +130,132 @@ def test_efq_denominator_differs_from_unrounded_softmax():
     assert (unrounded_result - efq_result).item() > .05
 
 
+def test_compiled_efq_block_update_fake_compiler_parity_and_no_fallback(monkeypatch):
+    from mirai.core.models import nvfp4_sparse_attention as owner
+
+    owner._compiled_efq_block_update.cache_clear()
+    compile_options = []
+    graph_calls = []
+    graph_functions = []
+
+    def fake_compile(graph, *, backend, fullgraph, dynamic):
+        compile_options.append((backend, fullgraph, dynamic))
+        graph_functions.append(graph)
+
+        def execute(row_max, denominator, numerator, scores, values):
+            graph_calls.append(scores.shape[-1])
+            with monkeypatch.context() as context:
+                context.setattr(torch.compiler, "is_compiling", lambda: True)
+                return graph(row_max, denominator, numerator, scores, values)
+
+        return execute
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    params = EFQParameters(tau=-3.06, h=2.3, microscale=4)
+    scores = torch.tensor([[[[.4, -.5, -torch.inf, -torch.inf, -torch.inf, -torch.inf, 1.5]]]])
+    values = torch.tensor([[[[1., -2.], [3., 4.], [5., 6.], [7., 8.],
+                             [9., 10.], [11., 12.], [13., 14.]]]])
+    chunks = ((0, 3), (3, 6), (6, 7))
+    reference = _state(1, values.shape[-1])
+    compiled = _state(1, values.shape[-1])
+
+    for start, stop in chunks:
+        block_scores = scores[..., start:stop]
+        block_values = values[..., start:stop, :]
+        new_max = torch.maximum(reference.row_max, block_scores.amax(dim=-1, keepdim=True))
+        safe_max = torch.where(torch.isfinite(new_max), new_max, torch.zeros_like(new_max))
+        factor = torch.exp(reference.row_max - safe_max)
+        operand = efq_unnormalized(block_scores - safe_max, params)
+        expected = OnlineAttentionState(
+            new_max,
+            factor * reference.denominator + operand.sum(-1, keepdim=True),
+            factor * reference.numerator + torch.matmul(operand, block_values),
+        )
+        reference = online_attention_update(
+            reference, block_scores, block_values, probability="efq", efq=params,
+        )
+        compiled = owner._compiled_efq_online_attention_update(
+            compiled, block_scores, block_values, efq=params,
+        )
+        for observed, eager, oracle in zip(
+            (compiled.row_max, compiled.denominator, compiled.numerator),
+            (reference.row_max, reference.denominator, reference.numerator),
+            (expected.row_max, expected.denominator, expected.numerator),
+        ):
+            assert torch.equal(observed, eager)
+            assert torch.equal(observed, oracle)
+
+    empty = owner._compiled_efq_online_attention_update(
+        compiled, scores[..., :0], values[..., :0, :], efq=params,
+    )
+    assert empty is compiled
+    assert compile_options == [("inductor", True, True)]
+    assert graph_calls == [3, 3, 1]
+    with pytest.raises(RuntimeError, match="cannot fall back to eager"):
+        graph_functions[0](compiled.row_max, compiled.denominator, compiled.numerator,
+                           scores[..., :3], values[..., :3, :])
+    owner._compiled_efq_block_update.cache_clear()
+
+
+def test_compiled_efq_status_is_deferred_and_strict_sm120(monkeypatch):
+    from torch import _dynamo
+    from mirai.core.models import nvfp4_sparse_attention as owner
+    from mirai.core.moe.runtime import gemm
+
+    probe_calls = []
+    compile_calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (10, 0))
+    monkeypatch.setattr(
+        gemm, "probe_backend",
+        lambda name, device: probe_calls.append((name, device))
+        or SimpleNamespace(available=True, reason="mock backend"),
+    )
+    monkeypatch.setattr(torch, "compile", lambda *a, **k: compile_calls.append((a, k)))
+    monkeypatch.setattr(torch, "float8_e4m3fn", object, raising=False)
+
+    available, reason = owner.native_vsqa_compiled_efq_status(torch.device("cuda"))
+    assert not available
+    assert reason == "native VSQA QK requires SM120 (compute capability 12.0)"
+    assert probe_calls == []
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (12, 0))
+    monkeypatch.setattr(owner.importlib.util, "find_spec", lambda name: None if name == "triton" else object())
+    available, reason = owner.native_vsqa_compiled_efq_status(torch.device("cuda"))
+    assert not available
+    assert reason == "compiled EFQ requires torch.compile with CUDA Triton support"
+
+    monkeypatch.setattr(owner.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(_dynamo.config, "suppress_errors", True)
+    available, reason = owner.native_vsqa_compiled_efq_status(torch.device("cuda"))
+    assert not available
+    assert reason == "compiled EFQ requires torch._dynamo.config.suppress_errors=False"
+
+    monkeypatch.setattr(_dynamo.config, "suppress_errors", False)
+    available, reason = owner.native_vsqa_compiled_efq_status(torch.device("cuda"))
+    assert available
+    assert reason == "PyTorch SM120 block-scaled NVFP4 QK with compiled EFQ recurrence"
+    assert [name for name, _device in probe_calls] == ["scaled_mm_fp4"] * 3
+    assert compile_calls == []
+
+
+def test_compiled_efq_backend_is_explicit_and_rejects_packed_dispatch():
+    from mirai.core.models.attention_backends import VSQA_BACKENDS
+
+    assert "nvfp4_vsqa_compiled_efq" in VSQA_BACKENDS
+    status = attention_backend_status("nvfp4_vsqa_compiled_efq", device=torch.device("cpu"))
+    assert not status.available
+    assert status.reason == "CUDA device required"
+
+    packed = torch.ones(4, 1, 2)
+    offsets = torch.tensor([0, 4], dtype=torch.int32)
+    with pytest.raises(ValueError, match="fixed-length video layout and learned gate"):
+        dispatch_varlen_attention(
+            packed, packed, packed, cu_seqlens_q=offsets, cu_seqlens_k=offsets,
+            max_seqlen_q=4, max_seqlen_k=4, backend="nvfp4_vsqa_compiled_efq",
+        )
+
+
 def test_zen_bidirectional_correction_recovers_exactly_representable_residuals():
     q = torch.tensor([[[[1.], [3.]]]])
     k = torch.tensor([[[[2.], [4.]]]])

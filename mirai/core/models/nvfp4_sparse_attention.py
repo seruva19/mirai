@@ -9,6 +9,8 @@ attention kernel or streaming KV-cache tier here.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+import importlib.util
 import math
 from typing import TYPE_CHECKING
 
@@ -102,28 +104,43 @@ def efq_unnormalized(shifted: torch.Tensor, params: EFQParameters = DEFAULT_EFQ_
         raise ValueError("EFQ requires nonpositive shifted scores or -inf")
     if shifted.shape[-1] == 0:
         return shifted.float()
+    return _efq_tensor_decode(shifted, params.tau, params.h, params.microscale)
+
+
+def _efq_tensor_decode(shifted: torch.Tensor, tau: float, h: float, microscale: int) -> torch.Tensor:
+    """Decode a validated nonempty block without host-side tensor checks."""
     length = shifted.shape[-1]
-    padded = F.pad(shifted.float(), (0, (-length) % params.microscale), value=-torch.inf)
-    blocks = padded.reshape(*padded.shape[:-1], -1, params.microscale)
+    padded = F.pad(shifted.float(), (0, (-length) % microscale), value=-torch.inf)
+    blocks = padded.reshape(*padded.shape[:-1], -1, microscale)
     maxima = blocks.amax(dim=-1, keepdim=True)
     finite = torch.isfinite(maxima)
     safe_maxima = torch.where(finite, maxima, torch.zeros_like(maxima))
     exponent = torch.floor((safe_maxima + math.log(2 / 9)) / math.log(2)).clamp(-149, 127)
     scale = torch.exp2(exponent)
     residual = blocks - exponent * math.log(2) - math.log(6)
-    code = (torch.floor((residual - params.tau) * params.h) + 1).clamp(0, 7).long()
+    code = (torch.floor((residual - tau) * h) + 1).clamp(0, 7).long()
     levels = blocks.new_tensor((0., .5, 1., 1.5, 2., 3., 4., 6.))
     result = levels[code] * scale
     result = torch.where(finite & torch.isfinite(blocks), result, torch.zeros_like(result))
     return result.reshape(padded.shape)[..., :length]
 
 
-def online_attention_update(state: OnlineAttentionState, scores: torch.Tensor, values: torch.Tensor,
-                            *, probability: str, efq: EFQParameters = DEFAULT_EFQ_PARAMETERS,
-                            native_value_scale: torch.Tensor | None = None) -> OnlineAttentionState:
-    """Accumulate one logical KV block, including all-masked and empty blocks."""
-    from mirai.core.models.lowbit_dit_attention import _quant_e4m3
+def _online_efq_tensor_update(row_max: torch.Tensor, denominator: torch.Tensor,
+                              numerator: torch.Tensor, scores: torch.Tensor,
+                              values: torch.Tensor, *, tau: float, h: float,
+                              microscale: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tensor-only EFQ recurrence shared by eager and compiled block updates."""
+    new_max = torch.maximum(row_max, scores.amax(dim=-1, keepdim=True))
+    safe_max = torch.where(torch.isfinite(new_max), new_max, torch.zeros_like(new_max))
+    factor = torch.exp(row_max - safe_max)
+    operand = _efq_tensor_decode(scores - safe_max, tau, h, microscale)
+    return (new_max,
+            factor * denominator + operand.sum(-1, keepdim=True),
+            factor * numerator + torch.matmul(operand, values))
 
+
+def _validate_online_attention_update(state: OnlineAttentionState, scores: torch.Tensor,
+                                      values: torch.Tensor) -> None:
     if (scores.ndim != 4 or values.ndim != 4 or scores.shape[:2] != values.shape[:2]
             or scores.shape[-1] != values.shape[-2]
             or state.row_max.shape != (*scores.shape[:-1], 1)
@@ -132,16 +149,55 @@ def online_attention_update(state: OnlineAttentionState, scores: torch.Tensor, v
         raise ValueError("online attention state and block shapes do not match")
     if bool((torch.isnan(scores) | torch.isposinf(scores)).any()):
         raise ValueError("attention scores cannot contain NaN or positive infinity")
+
+
+@lru_cache(maxsize=8)
+def _compiled_efq_block_update(tau: float, h: float, microscale: int):
+    """Build a strict, lazy Inductor graph for one EFQ parameter set."""
+    def graph(row_max, denominator, numerator, scores, values):
+        if not torch.compiler.is_compiling():
+            raise RuntimeError("compiled EFQ recurrence cannot fall back to eager execution")
+        return _online_efq_tensor_update(
+            row_max, denominator, numerator, scores, values,
+            tau=tau, h=h, microscale=microscale,
+        )
+
+    return torch.compile(graph, backend="inductor", fullgraph=True, dynamic=True)
+
+
+def _compiled_efq_online_attention_update(state: OnlineAttentionState, scores: torch.Tensor,
+                                          values: torch.Tensor,
+                                          efq: EFQParameters = DEFAULT_EFQ_PARAMETERS) -> OnlineAttentionState:
+    _validate_online_attention_update(state, scores, values)
     if scores.shape[-1] == 0:
         return state
+    updated = _compiled_efq_block_update(efq.tau, efq.h, efq.microscale)(
+        state.row_max, state.denominator, state.numerator, scores, values,
+    )
+    return OnlineAttentionState(*updated)
+
+
+def online_attention_update(state: OnlineAttentionState, scores: torch.Tensor, values: torch.Tensor,
+                            *, probability: str, efq: EFQParameters = DEFAULT_EFQ_PARAMETERS,
+                            native_value_scale: torch.Tensor | None = None) -> OnlineAttentionState:
+    """Accumulate one logical KV block, including all-masked and empty blocks."""
+    from mirai.core.models.lowbit_dit_attention import _quant_e4m3
+
+    _validate_online_attention_update(state, scores, values)
+    if scores.shape[-1] == 0:
+        return state
+    if probability == "efq":
+        if native_value_scale is not None:
+            raise ValueError("native PV requires FP8 probability operands")
+        return OnlineAttentionState(*_online_efq_tensor_update(
+            state.row_max, state.denominator, state.numerator, scores, values,
+            tau=efq.tau, h=efq.h, microscale=efq.microscale,
+        ))
     new_max = torch.maximum(state.row_max, scores.amax(dim=-1, keepdim=True))
     safe_max = torch.where(torch.isfinite(new_max), new_max, torch.zeros_like(new_max))
     factor = torch.exp(state.row_max - safe_max)
     shifted = scores - safe_max
-    if probability == "efq":
-        operand = efq_unnormalized(shifted, efq)
-        denominator_operand = operand
-    elif probability == "fp8":
+    if probability == "fp8":
         denominator_operand = torch.exp(shifted)
         operand = (None if native_value_scale is not None else
                    _quant_e4m3(denominator_operand, denominator_operand.new_tensor(1 / 448)))
@@ -210,6 +266,22 @@ def native_vsqa_qk_status(device: torch.device) -> tuple[bool, str]:
     if not hasattr(torch, "float8_e4m3fn"):
         return False, "native VSQA QK requires PyTorch E4M3 scales"
     return True, "PyTorch SM120 block-scaled NVFP4 QK with eager VSQA"
+
+
+def native_vsqa_compiled_efq_status(device: torch.device) -> tuple[bool, str]:
+    """Report availability for explicit SM120 NVFP4 QK plus compiled EFQ."""
+    available, reason = native_vsqa_qk_status(torch.device(device))
+    if not available:
+        return False, reason
+    if (not callable(getattr(torch, "compile", None)) or not hasattr(torch, "compiler")
+            or not callable(getattr(torch.compiler, "is_compiling", None))
+            or importlib.util.find_spec("triton") is None):
+        return False, "compiled EFQ requires torch.compile with CUDA Triton support"
+    from torch import _dynamo
+
+    if _dynamo.config.suppress_errors:
+        return False, "compiled EFQ requires torch._dynamo.config.suppress_errors=False"
+    return True, "PyTorch SM120 block-scaled NVFP4 QK with compiled EFQ recurrence"
 
 
 def _native_vsqa_qk(query: _NVFP4Rows, key: _NVFP4Rows, *, batch: int, head: int,
@@ -371,8 +443,10 @@ def _vsqa_chunk_size(batch: int, heads: int, tokens: int, dim: int, value_dim: i
 
 def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
                            policy: LowBitAttentionPolicy, quantized: bool,
-                           native_qk: bool = False) -> torch.Tensor:
+                           native_qk: bool = False, compiled_efq: bool = False) -> torch.Tensor:
     """Evaluate selected keys in their original online-attention tiles."""
+    if compiled_efq and (not native_qk or not quantized):
+        raise ValueError("compiled EFQ requires native VSQA QK with quantization enabled")
     request = policy.vsqa
     batch, tokens, heads, dim = query.shape
     value_dim = value.shape[-1]
@@ -484,9 +558,13 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
                                 fine = fine + (compensation - .5 * variance)
                             scores = q.new_full((1, 1, local.numel(), stop - kstart), -torch.inf)
                             scores.index_copy_(-1, positions, fine)
-                            state = online_attention_update(
-                                state, scores, v[b:b + 1, h:h + 1, kstart:stop], probability=probability,
-                            )
+                            block_values = v[b:b + 1, h:h + 1, kstart:stop]
+                            if compiled_efq:
+                                state = _compiled_efq_online_attention_update(state, scores, block_values)
+                            else:
+                                state = online_attention_update(
+                                    state, scores, block_values, probability=probability,
+                                )
                         denominator = torch.where(state.denominator > 0, state.denominator,
                                                   torch.ones_like(state.denominator))
                         result = state.numerator / denominator
@@ -501,24 +579,46 @@ def native_vsqa_qk_attention(query: torch.Tensor, key: torch.Tensor, value: torc
                              policy: LowBitAttentionPolicy,
                              attn_mask: torch.Tensor | None = None) -> torch.Tensor:
     """Execute bounded sparse VSQA with an SM120 NVFP4 QK matmul."""
+    _validate_native_vsqa_qk_request(query, key, value, policy=policy, attn_mask=attn_mask,
+                                    compiled_efq=False)
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _sparse_vsqa_reference(query, key, value, policy=policy, quantized=True, native_qk=True)
+
+
+def native_vsqa_compiled_efq_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+                                       policy: LowBitAttentionPolicy,
+                                       attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Run native SM120 NVFP4 QK with an explicit compiled EFQ block recurrence."""
+    _validate_native_vsqa_qk_request(query, key, value, policy=policy, attn_mask=attn_mask,
+                                    compiled_efq=True)
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _sparse_vsqa_reference(
+            query, key, value, policy=policy, quantized=True, native_qk=True, compiled_efq=True,
+        )
+
+
+def _validate_native_vsqa_qk_request(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+                                     policy: LowBitAttentionPolicy,
+                                     attn_mask: torch.Tensor | None,
+                                     compiled_efq: bool) -> None:
     from mirai.core.models.lowbit_dit_attention import LowBitMode, _validate_inputs
 
+    label = "compiled EFQ" if compiled_efq else "native VSQA QK"
     if query.is_cuda and torch.cuda.is_current_stream_capturing():
-        raise ValueError("native VSQA QK does not support CUDA graph capture")
+        raise ValueError(f"{label} does not support CUDA graph capture")
     _validate_inputs(query, key, value)
     if policy.mode != LowBitMode.NVFP4_VSQA:
-        raise ValueError("native VSQA QK requires nvfp4_vsqa mode")
+        raise ValueError(f"{label} requires nvfp4_vsqa mode")
     validate_vsqa_request(query, key, value, policy.vsqa, attn_mask=attn_mask, sink=None,
                           softcap=0.0, causal=False, window=None)
     if policy.vsqa.sparsity <= 0:
-        raise ValueError("native VSQA QK requires nonzero sparsity")
+        raise ValueError(f"{label} requires nonzero sparsity")
     if torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, policy.vsqa.gate)):
-        raise ValueError("native VSQA QK is inference-only")
-    available, reason = native_vsqa_qk_status(query.device)
+        raise ValueError(f"{label} is inference-only")
+    status = native_vsqa_compiled_efq_status if compiled_efq else native_vsqa_qk_status
+    available, reason = status(query.device)
     if not available:
-        raise RuntimeError(f"native VSQA QK unavailable: {reason}")
-    with torch.autocast(device_type=query.device.type, enabled=False):
-        return _sparse_vsqa_reference(query, key, value, policy=policy, quantized=True, native_qk=True)
+        raise RuntimeError(f"{label} unavailable: {reason}")
 
 
 def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
