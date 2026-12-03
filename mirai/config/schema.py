@@ -45,8 +45,8 @@ def validate_lrmoe_settings(*, model, memory, training, adapter, optimizer) -> N
             or training.blocks_to_swap != 0 or training.optimizer_cpu_offload
             or training.gradient_cpu_offload or training.activation_cpu_offload
             or training.activation_compression
-            or str(training.fp4_training_recipe).strip().lower() != "off"):
-        raise ConfigError("lrmoe selected experts require resident dense token-choice loop execution with stable sort, no offload, FP4, fused execution, or hidden MESH gradient buffer.")
+            or str(training.fp4_training_recipe).strip().lower() not in {"off", "mxfp4_grad", "nvfp4_grad"}):
+        raise ConfigError("lrmoe selected experts require resident dense token-choice loop execution with stable sort, no offload, fused execution, or hidden MESH gradient buffer; FP4 is limited to the mxfp4_grad and nvfp4_grad accumulator modes.")
 
 
 def _unknown_key_error(path: str, key: str, allowed: set[str]) -> ConfigError:

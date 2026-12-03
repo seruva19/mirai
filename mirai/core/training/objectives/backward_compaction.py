@@ -152,6 +152,7 @@ class NativeExpertBank:
 _GROUPED_STAGING_BYTES = 64 * 1024 * 1024
 _GROUPED_BATCH_LIMIT = 16
 _GROUPED_MATRIX_TILE = 512
+_GROUPED_PRODUCER_TILE_ELEMENTS = 4096
 
 
 def _rank_native_rows(activation, grad_output, keep, reserved_bytes):
@@ -174,17 +175,11 @@ def _rank_native_rows(activation, grad_output, keep, reserved_bytes):
     return torch.argsort(scores, descending=True, stable=True)[:keep].clone()
 
 
-def _grouped_native_weight_gradient(
-    activations, grad_outputs, expert_ids, fraction, weight_shape, weight_dtype, device,
-):
-    """Compute selected native rows with bounded, equal-length batched GEMMs."""
-    result = torch.zeros(weight_shape, dtype=weight_dtype, device=device)
-    if fraction == 0:
-        return result
+def _validated_grouped_native_operands(activations, grad_outputs, expert_ids, device):
     active = [(expert, x, dy) for expert, x, dy in zip(expert_ids, activations, grad_outputs)
               if dy is not None and x.shape[0]]
     if not active:
-        return result
+        return (), torch.float32, 0, 0
     in_features, out_features = active[0][1].shape[1], active[0][2].shape[1]
     if active[0][1].dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise ValueError("LRMoE grouped projections require a floating-point execution dtype")
@@ -194,6 +189,131 @@ def _grouped_native_weight_gradient(
            or x.dtype != active[0][1].dtype or dy.dtype != x.dtype
            or dy.device != x.device or x.device != device for _, x, dy in active):
         raise ValueError("LRMoE grouped projection operands are incompatible")
+    if len({expert for expert, _, _ in active}) != len(active):
+        raise ValueError("LRMoE grouped projection experts must be unique")
+    return active, dtype, in_features, out_features
+
+
+class _GroupedNativeGradientTileProducer:
+    """Canonical row-major tiles for one grouped native weight gradient."""
+
+    shape: tuple[int, int, int]
+    device: torch.device
+    dtype: torch.dtype
+    replayable = True
+
+    def __init__(self, activations, grad_outputs, expert_ids, fraction, weight_shape,
+                 weight_dtype, device) -> None:
+        shape = tuple(int(value) for value in weight_shape)
+        if (len(shape) != 3 or any(value <= 0 for value in shape)
+                or not isinstance(weight_dtype, torch.dtype)
+                or not torch.empty((), dtype=weight_dtype).is_floating_point()
+                or not isinstance(device, torch.device)):
+            raise ValueError("LRMoE tile producer requires a nonempty rank-three floating gradient")
+        if not math.isfinite(fraction) or not 0 <= fraction <= 1:
+            raise ValueError("fraction must be in [0, 1]")
+        self.shape = shape
+        self.device = device
+        self.dtype = weight_dtype
+        self.fraction = float(fraction)
+        self._entries, self._compute_dtype, self._in_features, self._out_features = (
+            _validated_grouped_native_operands(activations, grad_outputs, expert_ids, device)
+        )
+        self._entries = {expert: (x, dy) for expert, x, dy in self._entries}
+        if self._in_features and self._in_features != shape[2]:
+            raise ValueError("LRMoE tile producer input width does not match the gradient")
+        if self._out_features and self._out_features != shape[1]:
+            raise ValueError("LRMoE tile producer output width does not match the gradient")
+
+    @property
+    def max_tile_elements(self) -> int:
+        return _GROUPED_PRODUCER_TILE_ELEMENTS
+
+    @staticmethod
+    def _spans(out_features: int, in_features: int, tile_elements: int):
+        if tile_elements <= 0:
+            raise ValueError("LRMoE tile producer tile size must be positive")
+        if in_features <= tile_elements:
+            rows_per_tile = max(1, tile_elements // in_features)
+            for out_start in range(0, out_features, rows_per_tile):
+                out_stop = min(out_features, out_start + rows_per_tile)
+                yield out_start, out_stop, 0, in_features
+            return
+        for out_row in range(out_features):
+            for in_start in range(0, in_features, tile_elements):
+                yield out_row, out_row + 1, in_start, min(in_features, in_start + tile_elements)
+
+    def _selected_rows(self, x, dy):
+        keep = min(x.shape[0], math.ceil(x.shape[0] * self.fraction))
+        if not keep:
+            return torch.empty(0, dtype=torch.int64, device=self.device)
+        return _rank_native_rows(x, dy, keep, 0)
+
+    def _compute_span(self, x, dy, chosen, out_start, out_stop, in_start, in_stop):
+        rows = out_stop - out_start
+        width = in_stop - in_start
+        dtype = self._compute_dtype
+        element_bytes = torch.empty((), dtype=dtype).element_size()
+        output_bytes = rows * width * element_bytes
+        row_bytes = (width + rows) * element_bytes
+        available = _GROUPED_STAGING_BYTES - 2 * output_bytes - chosen.numel() * 8
+        row_chunk = available // row_bytes
+        if row_chunk < 1:
+            raise ValueError("LRMoE tile producer exceeds the staging buffer limit")
+        total = torch.zeros((rows, width), device=self.device, dtype=dtype)
+        for row_start in range(0, chosen.numel(), row_chunk):
+            row_stop = min(chosen.numel(), row_start + row_chunk)
+            ids = chosen[row_start:row_stop]
+            count = row_stop - row_start
+            x_batch = torch.empty((count, width), device=self.device, dtype=dtype)
+            dy_batch = torch.empty((count, rows), device=self.device, dtype=dtype)
+            x_batch.copy_(x[:, in_start:in_stop].index_select(0, ids))
+            dy_batch.copy_(dy[:, out_start:out_stop].index_select(0, ids))
+            product = dy_batch.transpose(0, 1) @ x_batch
+            total.add_(product)
+            del product, x_batch, dy_batch
+        return total.to(dtype=self.dtype).reshape(-1).contiguous()
+
+    def iter_tiles(self):
+        from mirai.core.training.objectives.fp4_training_recipe import CanonicalGradientTile
+
+        out_features, in_features = self.shape[1], self.shape[2]
+        for expert in range(self.shape[0]):
+            entry = self._entries.get(expert)
+            chosen = None
+            if entry is not None:
+                chosen = self._selected_rows(*entry)
+            try:
+                for out_start, out_stop, in_start, in_stop in self._spans(
+                    out_features, in_features, self.max_tile_elements,
+                ):
+                    rows = out_stop - out_start
+                    width = in_stop - in_start
+                    start = (expert * out_features + out_start) * in_features + in_start
+                    if entry is None or chosen is None or not chosen.numel():
+                        values = torch.zeros((rows * width,), device=self.device, dtype=self.dtype)
+                    else:
+                        x, dy = entry
+                        values = self._compute_span(
+                            x, dy, chosen, out_start, out_stop, in_start, in_stop,
+                        )
+                    yield CanonicalGradientTile(start, values)
+            finally:
+                del chosen
+
+
+def _grouped_native_weight_gradient(
+    activations, grad_outputs, expert_ids, fraction, weight_shape, weight_dtype, device,
+):
+    """Compute selected native rows with bounded, equal-length batched GEMMs."""
+    result = torch.zeros(weight_shape, dtype=weight_dtype, device=device)
+    if fraction == 0:
+        return result
+    active, dtype, in_features, out_features = _validated_grouped_native_operands(
+        activations, grad_outputs, expert_ids, device,
+    )
+    if not active:
+        return result
     buckets = {}
     for entry in active:
         keep = min(entry[1].shape[0], math.ceil(entry[1].shape[0] * fraction))
@@ -258,7 +378,7 @@ def _grouped_native_weight_gradient(
 
 class _NativeGroupedGradient(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, weight, expert_ids, fraction, *operands):
+    def forward(ctx, weight, expert_ids, fraction, producer_eligible, *operands):
         activations, outputs = operands[::2], operands[1::2]
         ctx.save_for_backward(*(x.to(dtype=y.dtype) for x, y in zip(activations, outputs)))
         ctx.expert_ids = expert_ids
@@ -266,6 +386,16 @@ class _NativeGroupedGradient(torch.autograd.Function):
         ctx.weight_shape = weight.shape
         ctx.weight_dtype = weight.dtype
         ctx.weight_device = weight.device
+        ctx.weight = weight
+        ctx.producer_registry = None
+        if producer_eligible:
+            from mirai.core.training.objectives.fp4_training_recipe import (
+                current_fp32_gradient_producer_registry,
+            )
+            registry = current_fp32_gradient_producer_registry()
+            if registry is not None:
+                registry.note_projection(weight)
+                ctx.producer_registry = registry
         ctx.set_materialize_grads(False)
         return tuple(outputs)
 
@@ -274,13 +404,25 @@ class _NativeGroupedGradient(torch.autograd.Function):
         if torch.is_grad_enabled():
             raise RuntimeError("LRMoE grouped projection supports first-order backward only")
         activations = ctx.saved_tensors
+        registry = ctx.producer_registry
+        ticket = registry.ticket_for(ctx.weight) if registry is not None else None
         with torch.autocast(device_type=ctx.weight_device.type, enabled=False):
-            grad_weight = _grouped_native_weight_gradient(
-                activations, grad_outputs, ctx.expert_ids, ctx.fraction,
-                ctx.weight_shape, ctx.weight_dtype, ctx.weight_device,
-            )
+            if ticket is None:
+                grad_weight = _grouped_native_weight_gradient(
+                    activations, grad_outputs, ctx.expert_ids, ctx.fraction,
+                    ctx.weight_shape, ctx.weight_dtype, ctx.weight_device,
+                )
+            else:
+                if ctx.weight.grad is not None:
+                    raise RuntimeError("FP4 tiled production requires sole ownership of the weight gradient")
+                producer = _GroupedNativeGradientTileProducer(
+                    activations, grad_outputs, ctx.expert_ids, ctx.fraction,
+                    ctx.weight_shape, ctx.weight_dtype, ctx.weight_device,
+                )
+                ticket.registry.produce(ticket, producer)
+                grad_weight = None
         input_grads = tuple(value for grad in grad_outputs for value in (None, grad))
-        return (grad_weight, None, None, *input_grads)
+        return (grad_weight, None, None, None, *input_grads)
 
 
 def _validate_native_weight(weight: torch.Tensor) -> None:
@@ -335,13 +477,18 @@ class NativeExpertCompaction:
             gates.append(rows @ w1.transpose(-2, -1))
             ups.append(rows @ w3.transpose(-2, -1))
 
+        # Dense autograd gradients of unrouted-selection expert rows land in the
+        # same parameter gradient, so exact tiled production requires every
+        # active expert row to be compaction-selected in this microbatch.
+        producer_eligible = all(expert in selected for expert, _ in active)
+
         def bind(weight, inputs, outputs):
             positions = [i for i, (expert, _) in enumerate(active) if expert in selected]
             if not positions:
                 return outputs
             ids = tuple(active[i][0] for i in positions)
             operands = tuple(value for i in positions for value in (inputs[i], outputs[i]))
-            replaced = _NativeGroupedGradient.apply(weight, ids, fraction, *operands)
+            replaced = _NativeGroupedGradient.apply(weight, ids, fraction, producer_eligible, *operands)
             for position, output in zip(positions, replaced):
                 outputs[position] = output
             return outputs

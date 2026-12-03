@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -668,3 +669,154 @@ def test_hybrid_config_rejects_unsupported_compositions(override):
                 config[section][key] = value
     with pytest.raises(ConfigError, match="Hybrid FP4"):
         TrainingConfig.from_dict(config)
+
+
+class _DenseSliceProducer:
+    """Replayable canonical tiles backed by slices of one dense tensor."""
+
+    replayable = True
+
+    def __init__(self, gradient, tile_elements):
+        self.shape = tuple(gradient.shape)
+        self.device = gradient.device
+        self.dtype = gradient.dtype
+        self.max_tile_elements = tile_elements
+        self._flat = gradient.detach().reshape(-1).contiguous()
+        self.iterations = 0
+
+    def iter_tiles(self):
+        from mirai.core.training.objectives.fp4_training_recipe import CanonicalGradientTile
+
+        self.iterations += 1
+        numel = self._flat.numel()
+        for start in range(0, numel, self.max_tile_elements):
+            stop = min(numel, start + self.max_tile_elements)
+            yield CanonicalGradientTile(start, self._flat[start:stop].clone())
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("shape", [(19, 35), (3, 5, 11)])
+def test_canonical_tile_accumulation_bitwise_matches_dense_reference(format, shape):
+    from mirai.core.training.objectives.fp4_training_recipe import FP32GradientAccumulator
+
+    generator = torch.Generator().manual_seed(17)
+    parts = [torch.randn(shape, generator=generator) * scale for scale in (1.0, -0.125, 0.03125)]
+    tile_elements = max(1, math.prod(shape) // 5 + 1)
+    reference_streams = RandomStreams(91)
+    reference = FP32GradientAccumulator(format, reference_streams, "p")
+    tiled_streams = RandomStreams(91)
+    tiled = FP32GradientAccumulator(format, tiled_streams, "p")
+    for part in parts:
+        reference.add(part)
+        producer = _DenseSliceProducer(part, tile_elements)
+        tiled.add_tiles(producer)
+        assert producer.iterations == 2
+        assert torch.equal(tiled.buffer.view(torch.int32), reference.buffer.view(torch.int32))
+        assert tiled.count == reference.count and not tiled.overflow
+    assert tiled_streams.state_dict() == reference_streams.state_dict()
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+def test_canonical_tile_producer_validates_coverage_dtype_and_replay(format):
+    from mirai.core.training.objectives.fp4_training_recipe import (
+        CanonicalGradientTile, FP32GradientAccumulator,
+    )
+
+    gradient = torch.linspace(-1, 1, 70)
+    streams = RandomStreams(3)
+    accumulator = FP32GradientAccumulator(format, streams, "p")
+
+    class GapProducer(_DenseSliceProducer):
+        def iter_tiles(self):
+            yield CanonicalGradientTile(0, self._flat[:16].clone())
+            yield CanonicalGradientTile(32, self._flat[32:48].clone())
+
+    with pytest.raises(ValueError, match="row-major order"):
+        accumulator.add_tiles(GapProducer(gradient, 64))
+
+    class OverflowingTileProducer(_DenseSliceProducer):
+        def iter_tiles(self):
+            yield CanonicalGradientTile(0, self._flat[:70].clone())
+
+    with pytest.raises(ValueError, match="tile payload|tile bound"):
+        accumulator.add_tiles(OverflowingTileProducer(gradient, 32))
+
+    class DivergingProducer(_DenseSliceProducer):
+        def iter_tiles(self):
+            self.iterations += 1
+            scale = 1.0 if self.iterations == 1 else 2.0
+            for start in range(0, self._flat.numel(), 32):
+                stop = min(self._flat.numel(), start + 32)
+                yield CanonicalGradientTile(start, self._flat[start:stop].clone() * scale)
+
+    with pytest.raises(RuntimeError, match="replay diverged"):
+        accumulator.add_tiles(DivergingProducer(gradient, 32))
+    assert accumulator.buffer is None and accumulator.count == 0 and not accumulator.overflow
+
+    class NonReplayable(_DenseSliceProducer):
+        replayable = False
+
+    with pytest.raises(ValueError, match="replayable"):
+        accumulator.add_tiles(NonReplayable(gradient, 32))
+
+
+def test_fp32_producer_registry_enforces_single_use_ticket_state_and_close():
+    from mirai.core.training.objectives.fp4_training_recipe import (
+        FP32GradientAccumulator,
+        FP32GradientProducerRegistry,
+        FP32GradientProducerTarget,
+        active_fp32_gradient_producer_registry,
+    )
+
+    first = nn.Parameter(torch.zeros(4))
+    second = nn.Parameter(torch.zeros(4))
+    other = nn.Parameter(torch.zeros(4))
+    accumulators = [FP32GradientAccumulator("mxfp4", RandomStreams(5), name)
+                    for name in ("a", "b")]
+    targets = [FP32GradientProducerTarget(first, accumulators[0]),
+               FP32GradientProducerTarget(second, accumulators[1])]
+    registry = FP32GradientProducerRegistry(targets)
+    with active_fp32_gradient_producer_registry(registry) as active:
+        assert active is registry
+        assert registry.ticket_for(first) is None
+        registry.note_projection(first)
+        registry.note_projection(first)
+        registry.note_projection(second)
+        assert registry.ticket_for(first) is None
+    assert not registry.open
+    ticket = registry.ticket_for(second)
+    assert ticket is not None
+    assert registry.ticket_for(other) is None
+    gradient = torch.linspace(-1, 1, 4)
+    registry.produce(ticket, _DenseSliceProducer(gradient, 2))
+    assert accumulators[0].count == 0 and accumulators[1].count == 1
+    with pytest.raises(RuntimeError, match="one contribution"):
+        registry.produce(registry.ticket_for(second), _DenseSliceProducer(gradient, 2))
+    versioned = registry.ticket_for(second)
+    assert versioned is not None
+    accumulators[1].commit(second)
+    second.grad = None
+    with pytest.raises(RuntimeError, match="stale"):
+        registry.produce(versioned, _DenseSliceProducer(gradient, 2))
+    with pytest.raises(RuntimeError, match="empty or overflowed"):
+        accumulators[0].commit(first)
+    with pytest.raises(ValueError, match="typed and open"):
+        with active_fp32_gradient_producer_registry(registry):
+            pass
+
+
+def test_lrmoe_selected_expert_config_admits_only_fp4_accumulator_modes():
+    base = {"model": {"params": {"moe_expert_backend": "loop"}},
+            "adapter": {"type": "selected_expert"},
+            "optimizer": {"type": "selected_expert_adamw", "selected_expert_ids": [1]},
+            "training": {"backward_compaction_mode": "lrmoe"}}
+    for mode in ("mxfp4_grad", "nvfp4_grad"):
+        payload = copy.deepcopy(base)
+        payload["training"]["fp4_training_recipe"] = mode
+        config = TrainingConfig.from_dict(payload)
+        assert config.training.fp4_training_recipe == mode
+    for mode in ("mxfp4_hybrid", "nvfp4_hybrid"):
+        payload = copy.deepcopy(base)
+        payload["training"]["fp4_training_recipe"] = mode
+        with pytest.raises(ConfigError, match="lrmoe selected experts"):
+            TrainingConfig.from_dict(payload)

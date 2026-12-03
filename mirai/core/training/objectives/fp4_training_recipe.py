@@ -10,10 +10,12 @@ operations; they do not implement a fused CUDA producer or an on-chip GEMM.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import math
-from typing import Any, Callable, Iterator, Sequence
+import threading
+from typing import Any, Callable, Iterator, Protocol, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -238,6 +240,169 @@ def quantize_gradient(value: torch.Tensor, streams: RandomStreams, *, format: st
 
 
 _GRADIENT_CHUNK_ELEMENTS = 65536
+_CANONICAL_TILE_ELEMENT_LIMIT = 65536
+
+
+@dataclass(frozen=True)
+class CanonicalGradientTile:
+    """One nonempty contiguous span of a logically row-major gradient."""
+
+    start: int
+    values: torch.Tensor
+
+
+class CanonicalGradientTileProducer(Protocol):
+    """Replayable ordered gradient spans bounded independently of gradient size."""
+
+    shape: tuple[int, ...]
+    device: torch.device
+    dtype: torch.dtype
+    max_tile_elements: int
+    replayable: bool
+
+    def iter_tiles(self) -> Iterator[CanonicalGradientTile]: ...
+
+
+def _canonical_producer_metadata(
+    producer: CanonicalGradientTileProducer,
+) -> tuple[tuple[int, ...], torch.device, torch.dtype, int, int]:
+    shape = getattr(producer, "shape", None)
+    device = getattr(producer, "device", None)
+    dtype = getattr(producer, "dtype", None)
+    tile_elements = getattr(producer, "max_tile_elements", None)
+    replayable = getattr(producer, "replayable", None)
+    if (not isinstance(shape, tuple) or not shape
+            or any(type(value) is not int or value <= 0 for value in shape)):
+        raise ValueError("canonical gradient producer requires a nonempty typed shape")
+    if not isinstance(device, torch.device) or not isinstance(dtype, torch.dtype):
+        raise ValueError("canonical gradient producer requires typed device and dtype metadata")
+    if not torch.empty((), dtype=dtype).is_floating_point():
+        raise ValueError("canonical gradient producer requires a floating-point dtype")
+    if (type(tile_elements) is not int or tile_elements <= 0
+            or tile_elements > _CANONICAL_TILE_ELEMENT_LIMIT):
+        raise ValueError("canonical gradient producer tile bound is invalid")
+    if replayable is not True:
+        raise ValueError("exact tiled FP4 accumulation requires a replayable producer")
+    return shape, device, dtype, tile_elements, math.prod(shape)
+
+
+def _iter_canonical_blocks(
+    producer: CanonicalGradientTileProducer,
+    *,
+    shape: tuple[int, ...],
+    device: torch.device,
+    dtype: torch.dtype,
+    tile_elements: int,
+    numel: int,
+    size: int,
+) -> Iterator[tuple[int, int, torch.Tensor]]:
+    """Yield padded FP32 quantization blocks from contiguous canonical spans."""
+    expected = 0
+    block_index = 0
+    pending = torch.empty((size,), device=device, dtype=torch.float32)
+    pending_len = 0
+    for tile in producer.iter_tiles():
+        if not isinstance(tile, CanonicalGradientTile) or type(tile.start) is not int:
+            raise ValueError("canonical gradient producer must yield typed tiles")
+        values = tile.values
+        if (not torch.is_tensor(values) or values.ndim != 1 or not values.numel()
+                or values.numel() > tile_elements or values.device != device
+                or values.dtype != dtype or values.requires_grad or not values.is_contiguous()):
+            raise ValueError("invalid canonical gradient tile payload")
+        if tile.start != expected or tile.start + values.numel() > numel:
+            raise ValueError("canonical gradient tiles must exactly cover row-major order")
+        offset = 0
+        while offset < values.numel():
+            take = min(size - pending_len, values.numel() - offset)
+            stop = pending_len + take
+            pending[pending_len:stop].copy_(values[offset:offset + take])
+            pending_len = stop
+            offset += take
+            if pending_len == size:
+                yield block_index, size, pending
+                block_index += 1
+                pending_len = 0
+        expected += values.numel()
+    if expected != numel:
+        raise ValueError("canonical gradient tiles ended before covering the gradient")
+    if pending_len:
+        pending[pending_len:].zero_()
+        yield block_index, pending_len, pending
+        block_index += 1
+    if block_index != (numel + size - 1) // size:
+        raise ValueError("canonical gradient tile block coverage is inconsistent")
+
+
+def _gradient_scale_from_maxima(maxima: torch.Tensor, format: str) -> torch.Tensor:
+    if format == "mxfp4":
+        return _decode_e8m0(_encode_e8m0((maxima / 6).clamp(min=2.0**-127)))
+    global_scale = _nvfp4_global_scale(maxima.amax())
+    local = _ceil_e4m3(maxima.double() / (6 * global_scale.double()))
+    return _decode_e4m3(local).double() * global_scale.double()
+
+
+def _accumulate_canonical_gradient_tiles(
+    producer: CanonicalGradientTileProducer,
+    previous: torch.Tensor | None,
+    streams: RandomStreams,
+    *,
+    format: str,
+    stream: str,
+) -> torch.Tensor | None:
+    """Quantize replayed ordered tiles without materializing their full input.
+
+    The first pass performs the global scale reduction.  The second pass
+    recomputes the same ordered tiles for quantization; this is not a
+    register-fused producer.
+    """
+    shape, device, dtype, tile_elements, numel = _canonical_producer_metadata(producer)
+    size = 32 if format == "mxfp4" else 16
+    blocks = (numel + size - 1) // size
+    tile_reader = {
+        "shape": shape,
+        "device": device,
+        "dtype": dtype,
+        "tile_elements": tile_elements,
+        "numel": numel,
+        "size": size,
+    }
+    maxima = torch.empty((blocks,), device=device, dtype=torch.float32)
+    nonfinite = False
+    for index, valid, block in _iter_canonical_blocks(producer, **tile_reader):
+        if not bool(torch.isfinite(block[:valid]).all().item()):
+            nonfinite = True
+            break
+        maxima[index] = block.abs().amax()
+    if nonfinite:
+        return None
+    scale = _gradient_scale_from_maxima(maxima, format)
+    safe = torch.where(scale > 0, scale, torch.ones_like(scale))
+
+    # One draw preserves the dense reference generator shape, seed and element order.
+    random = streams.uniform((blocks, size), device=device, stream=stream)
+    result = torch.empty(shape, device=device, dtype=torch.float32)
+    output = result.reshape(-1)
+    prior = None if previous is None else previous.reshape(-1)
+    produced = 0
+    for index, valid, block in _iter_canonical_blocks(producer, **tile_reader):
+        if index != produced:
+            raise RuntimeError("canonical gradient producer replay diverged")
+        if (not bool(torch.isfinite(block[:valid]).all().item())
+                or not bool((block.abs().amax() == maxima[index]).item())):
+            raise RuntimeError("canonical gradient producer replay diverged")
+        block_rows = block.reshape(1, size)
+        scale_row = safe[index].reshape(1, 1)
+        normalized = (block_rows / scale_row).float()
+        codes = stochastic_e2m1(normalized, random[index].reshape(1, size))
+        decoded = (_decode_e2m1(codes) * scale_row).reshape(-1)[:valid].float()
+        start = index * size
+        output[start:start + valid] = (
+            decoded if prior is None else prior[start:start + valid] + decoded
+        )
+        produced += 1
+    if produced != blocks:
+        raise RuntimeError("canonical gradient producer replay diverged")
+    return result
 
 
 def _gradient_chunk(flat: torch.Tensor, start: int, end: int, size: int) -> torch.Tensor:
@@ -262,12 +427,7 @@ def _accumulate_gradient_chunks(gradient: torch.Tensor, previous: torch.Tensor |
         maxima[first:first + chunk.shape[0]] = chunk.abs().amax(dim=1)
     if not bool(torch.isfinite(maxima).all().item()):
         raise FloatingPointError("non-finite gradient")
-    if format == "mxfp4":
-        scale = _decode_e8m0(_encode_e8m0((maxima / 6).clamp(min=2.0**-127)))
-    else:
-        global_scale = _nvfp4_global_scale(maxima.amax())
-        local = _ceil_e4m3(maxima.double() / (6 * global_scale.double()))
-        scale = _decode_e4m3(local).double() * global_scale.double()
+    scale = _gradient_scale_from_maxima(maxima, format)
     safe = torch.where(scale > 0, scale, torch.ones_like(scale))
 
     # One draw preserves the reference generator shape, seed and element order.
@@ -297,20 +457,53 @@ class FP32GradientAccumulator:
         self.buffer: torch.Tensor | None = None
         self.count = 0
         self.overflow = False
+        self._transaction_version = 0
+
+    @property
+    def transaction_version(self) -> int:
+        return self._transaction_version
+
+    def _state_changed(self) -> None:
+        self._transaction_version += 1
 
     def add(self, gradient: torch.Tensor) -> None:
         if self.overflow:
             raise RuntimeError("discard an overflowed accumulation before reuse")
         if not bool(torch.isfinite(gradient).all().item()):
             self.buffer, self.count, self.overflow = None, 0, True
+            self._state_changed()
             return
         if self.buffer is not None and (self.buffer.shape != gradient.shape or self.buffer.device != gradient.device):
             raise ValueError("microbatch gradient layout changed")
-        self.buffer = _accumulate_gradient_chunks(gradient, self.buffer, self.streams,
-                                                  format=self.format, stream=self.stream)
+        result = _accumulate_gradient_chunks(gradient, self.buffer, self.streams,
+                                             format=self.format, stream=self.stream)
+        self.buffer = result
         self.count += 1
+        self._state_changed()
         if not bool(torch.isfinite(self.buffer).all().item()):
             self.buffer, self.count, self.overflow = None, 0, True
+            self._state_changed()
+
+    def add_tiles(self, producer: CanonicalGradientTileProducer) -> None:
+        """Accumulate a replayable canonical producer through two bounded passes."""
+        if self.overflow:
+            raise RuntimeError("discard an overflowed accumulation before reuse")
+        shape, device, _dtype, _tile_elements, _numel = _canonical_producer_metadata(producer)
+        if self.buffer is not None and (self.buffer.shape != shape or self.buffer.device != device):
+            raise ValueError("microbatch gradient layout changed")
+        result = _accumulate_canonical_gradient_tiles(
+            producer, self.buffer, self.streams, format=self.format, stream=self.stream,
+        )
+        if result is None:
+            self.buffer, self.count, self.overflow = None, 0, True
+            self._state_changed()
+            return
+        self.buffer = result
+        self.count += 1
+        self._state_changed()
+        if not bool(torch.isfinite(self.buffer).all().item()):
+            self.buffer, self.count, self.overflow = None, 0, True
+            self._state_changed()
 
     def commit(self, parameter: torch.nn.Parameter) -> None:
         if self.overflow or self.buffer is None:
@@ -323,12 +516,126 @@ class FP32GradientAccumulator:
         result = self.buffer.to(dtype=parameter.dtype)
         if not bool(torch.isfinite(result).all().item()):
             self.buffer, self.count, self.overflow = None, 0, True
+            self._state_changed()
             raise FloatingPointError("optimizer gradient overflows parameter dtype")
         parameter.grad = result
         self.buffer, self.count = None, 0
+        self._state_changed()
 
     def discard(self) -> None:
         self.buffer, self.count, self.overflow = None, 0, False
+        self._state_changed()
+
+
+@dataclass(frozen=True)
+class FP32GradientProducerTarget:
+    """One exact parameter/accumulator ownership pair for a backward producer."""
+
+    parameter: torch.nn.Parameter
+    accumulator: FP32GradientAccumulator
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.parameter, torch.nn.Parameter) or not self.parameter.is_leaf
+                or not self.parameter.is_floating_point()):
+            raise ValueError("FP4 producer targets require leaf floating-point parameters")
+        if not isinstance(self.accumulator, FP32GradientAccumulator):
+            raise ValueError("FP4 producer targets require an FP32 accumulator")
+
+
+@dataclass(frozen=True)
+class FP32GradientProducerTicket:
+    """A state-versioned permission captured by one forward autograd node."""
+
+    registry: FP32GradientProducerRegistry
+    target: FP32GradientProducerTarget
+    version: int
+
+
+class FP32GradientProducerRegistry:
+    """Serialize exact producer claims for one accumulation microbatch."""
+
+    def __init__(self, targets: Sequence[FP32GradientProducerTarget]) -> None:
+        items = tuple(targets)
+        if not items or any(not isinstance(item, FP32GradientProducerTarget) for item in items):
+            raise ValueError("FP4 producer registry requires typed targets")
+        if len({id(item.parameter) for item in items}) != len(items):
+            raise ValueError("FP4 producer registry parameters must be unique")
+        if len({id(item.accumulator) for item in items}) != len(items):
+            raise ValueError("FP4 producer registry accumulators must be unique")
+        self._targets = {id(item.parameter): item for item in items}
+        self._claimed: set[int] = set()
+        self._uses: dict[int, int] = {}
+        self._lock = threading.Lock()
+        self.open = True
+
+    def note_projection(self, parameter: torch.nn.Parameter) -> None:
+        """Count one forward use; only single-use parameters may produce exactly."""
+        if not self.open:
+            return
+        key = id(parameter)
+        with self._lock:
+            if key not in self._targets:
+                return
+            count, version = self._uses.get(key, (0, self._targets[key].accumulator.transaction_version))
+            self._uses[key] = (count + 1, version)
+
+    def ticket_for(self, parameter: torch.nn.Parameter) -> FP32GradientProducerTicket | None:
+        # Tickets stay available after close because backward runs once forward
+        # counting is final; the forward-captured state version rejects
+        # contributions whose accumulator moved on since the forward pass.
+        key = id(parameter)
+        target = self._targets.get(key)
+        use = self._uses.get(key)
+        if target is None or target.parameter is not parameter or use is None or use[0] != 1:
+            return None
+        return FP32GradientProducerTicket(self, target, use[1])
+
+    def produce(
+        self,
+        ticket: FP32GradientProducerTicket,
+        producer: CanonicalGradientTileProducer,
+    ) -> None:
+        if ticket.registry is not self or self._targets.get(id(ticket.target.parameter)) is not ticket.target:
+            raise RuntimeError("FP4 producer ticket does not belong to this registry")
+        key = id(ticket.target.parameter)
+        with self._lock:
+            if ticket.version != ticket.target.accumulator.transaction_version:
+                raise RuntimeError("FP4 producer ticket is stale")
+            if key in self._claimed:
+                raise RuntimeError("FP4 producer permits one contribution per parameter and microbatch")
+            self._claimed.add(key)
+            ticket.target.accumulator.add_tiles(producer)
+            if key in self._uses:
+                self._uses[key] = (self._uses[key][0], ticket.target.accumulator.transaction_version)
+
+    def close(self) -> None:
+        self.open = False
+
+
+_ACTIVE_FP32_PRODUCER_REGISTRY: ContextVar[FP32GradientProducerRegistry | None] = ContextVar(
+    "mirai_fp32_gradient_producer_registry", default=None,
+)
+
+
+@contextmanager
+def active_fp32_gradient_producer_registry(
+    registry: FP32GradientProducerRegistry,
+) -> Iterator[FP32GradientProducerRegistry]:
+    """Bind producers during forward; captured tickets remain state-versioned."""
+    if not isinstance(registry, FP32GradientProducerRegistry) or not registry.open:
+        raise ValueError("FP4 producer registry must be typed and open")
+    if _ACTIVE_FP32_PRODUCER_REGISTRY.get() is not None:
+        raise RuntimeError("nested FP4 producer registries are not supported")
+    token = _ACTIVE_FP32_PRODUCER_REGISTRY.set(registry)
+    try:
+        yield registry
+    finally:
+        _ACTIVE_FP32_PRODUCER_REGISTRY.reset(token)
+        registry.close()
+
+
+def current_fp32_gradient_producer_registry() -> FP32GradientProducerRegistry | None:
+    return _ACTIVE_FP32_PRODUCER_REGISTRY.get()
 
 
 def randomized_hadamard(value: torch.Tensor, signs: torch.Tensor, *, inverse: bool = False) -> torch.Tensor:

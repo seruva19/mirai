@@ -2793,9 +2793,13 @@ Only whole optimizer-step checkpoints are supported; the configured seed,
 completed step and skipped-step count determine the named per-parameter random
 streams on resume without consuming the model's RNG stream.
 
-This route materializes the producer's gradients and does not fuse a gradient
-producer, perform FP4 GEMMs, or retain an on-chip accumulator. It requires deferred
-optimizer updates, device-resident gradients and optimizer state, and excludes
+For supported native LRMoE selected-expert projections, the accumulator
+consumes dW in row-major tiles. A first pass checks finiteness and computes
+the global scale when needed. A second pass recomputes tiles, quantizes them
+and updates the FP32 buffer without a full raw dW buffer. Other parameters
+use the usual materialized-gradient path. Both paths use eager operations.
+The modes require deferred optimizer updates and device-resident gradients
+and optimizer state. They exclude
 `relay_per_expert` autograd. Sparse parameter gradients are rejected. Compare
 against BF16 with paired seeds, including gradient accumulation and resume;
 no model-quality or resource improvement is established. The CPU contract is
@@ -2894,8 +2898,9 @@ requires `adapter.expert_tensor_lora_backend="activation"`. Selected-expert
 training is supported by the native LingBot dense expert bank and its
 selected-expert optimizers except hidden-buffer `selected_expert_mesh`.
 It requires token-choice routing, stable `sort`/`argsort` dispatch, resident
-dense weights, and no competing kernel, FP4 recipe, offload, activation
-compression, or expert parameter gradient hooks. The optimizer's selected rows
+dense weights, and no competing kernel, offload, activation compression, or
+expert parameter gradient hooks. The `mxfp4_grad` and `nvfp4_grad` accumulator
+modes can consume tiled dW for supported native projections. The optimizer's selected rows
 must match each expert bank without parameter-storage aliases. Each bank accepts
 at most 1,048,576 routed rows total and 131,072 rows per expert. Full budget
 uses the native arithmetic while the enabled path still validates the binding

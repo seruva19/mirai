@@ -5,6 +5,8 @@ import torch
 
 from mirai.core.training.objectives.contracts.backward_compaction import (
     _multi_expert_pass, _native_block, _routed_pass,
+    exercise_native_grouped_fp4_fallbacks,
+    exercise_native_grouped_tiled_fp4_matches_dense_harvest,
 )
 
 
@@ -50,3 +52,15 @@ def test_native_grouped_cuda_matches_per_expert_compaction_and_batches(dtype, mo
         torch.testing.assert_close(left, right, rtol=tolerance, atol=tolerance)
     assert sum(shape[0] == 2 for shape in batches) >= 3
     assert any(shape[0] == 1 for shape in batches)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the configured remote GPU")
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_native_grouped_tiled_fp4_matches_dense_harvest_cuda(format, dtype):
+    exercise_native_grouped_tiled_fp4_matches_dense_harvest(format, device="cuda", dtype=dtype)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the configured remote GPU")
+def test_native_grouped_fp4_fallbacks_cuda():
+    exercise_native_grouped_fp4_fallbacks(device="cuda")

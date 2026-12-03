@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import traceback
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -118,6 +119,7 @@ def accumulate_training_gradients(
     config_training = getattr(getattr(trainer, "config", None), "training", None)
     fp4_mode = str(getattr(config_training, "fp4_training_recipe", "off"))
     fp4_accumulators = None
+    fp4_producer_targets = None
     fp4_overflow = False
     hybrid_fp4 = fp4_mode in {"mxfp4_hybrid", "nvfp4_hybrid"}
     if fp4_mode != "off":
@@ -130,12 +132,25 @@ def accumulate_training_gradients(
         if fp4_seed is None:
             raise ValueError("FP4 training reference requires an explicit optimizer-step seed")
     if fp4_mode in {"mxfp4_grad", "nvfp4_grad"}:
-        from mirai.core.training.objectives.fp4_training_recipe import FP32GradientAccumulator, RandomStreams
+        from mirai.core.training.objectives.fp4_training_recipe import (
+            FP32GradientAccumulator,
+            FP32GradientProducerRegistry,
+            FP32GradientProducerTarget,
+            RandomStreams,
+            active_fp32_gradient_producer_registry,
+        )
 
         streams = RandomStreams(fp4_seed)
         fp4_accumulators = [FP32GradientAccumulator(fp4_mode.removesuffix("_grad"), streams,
                                                     f"parameter.{index}")
                             for index, _ in enumerate(params)]
+        if in_backward_experts is None and gradient_buffer is None:
+            fp4_producer_targets = tuple(
+                FP32GradientProducerTarget(parameter, accumulator)
+                for parameter, accumulator in zip(params, fp4_accumulators)
+                if isinstance(parameter, torch.nn.Parameter) and parameter.is_leaf
+                and parameter.is_floating_point()
+            ) or None
     weight_cache = None
     if microbatch_weight_cache_bytes:
         from mirai.core.models.compressed_weights.execution.microbatch_weight_cache import (
@@ -161,7 +176,13 @@ def accumulate_training_gradients(
                 if compaction is None:
                     raise RuntimeError("lrmoe requires the training-step context")
                 previous_projections = compaction.projections
-            loss_result = _compute_loss_result(trainer, batch)
+            producer_context = nullcontext()
+            if fp4_producer_targets is not None:
+                producer_context = active_fp32_gradient_producer_registry(
+                    FP32GradientProducerRegistry(fp4_producer_targets),
+                )
+            with producer_context:
+                loss_result = _compute_loss_result(trainer, batch)
             if compaction is not None and compaction.projections == previous_projections:
                 raise RuntimeError("lrmoe requires a supported routed expert projection")
             touch_guard = enforce_expert_touch_guard(
@@ -207,6 +228,9 @@ def accumulate_training_gradients(
                 on_backward_completed(loss_value)
             if fp4_accumulators is not None:
                 for parameter, accumulator in zip(params, fp4_accumulators):
+                    # Producer contributions never materialize parameter.grad, so
+                    # their overflow state is only visible on the accumulator.
+                    fp4_overflow = fp4_overflow or accumulator.overflow
                     gradient = parameter.grad
                     if gradient is None:
                         continue
