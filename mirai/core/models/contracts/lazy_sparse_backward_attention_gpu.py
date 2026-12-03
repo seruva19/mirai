@@ -7,6 +7,7 @@ import torch.nn.functional as functional
 from mirai.core.models.attention_backends import dispatch_attention
 from mirai.core.models.lazy_sparse_backward_attention import (
     BlockSelection, LazySparseBackwardPolicy, select_backward_blocks, selected_block_vjp,
+    selected_block_vjp_cuda,
 )
 
 
@@ -78,6 +79,9 @@ def test_compact_replay_matches_cpu_selected_vjp(
     def observe(q, k, v, **kwargs):
         calls.append((q.detach().clone(), kwargs.get("attn_mask")))
         assert not torch.backends.cuda.math_sdp_enabled()
+        for replay, source in ((k, values[1]), (v, values[2])):
+            shares_storage = replay.untyped_storage().data_ptr() == source.untyped_storage().data_ptr()
+            assert shares_storage == (kv_heads == heads[0])
         return original(q, k, v, **kwargs)
 
     with monkeypatch.context() as scoped:
@@ -110,6 +114,44 @@ def test_compact_replay_matches_cpu_selected_vjp(
         assert torch.count_nonzero(observed[0][0, 3:6, 0]) == 0
         if masked:
             assert torch.count_nonzero(observed[0][0, 1, 0]) == 0
+
+
+@pytest.mark.parametrize("kv_heads", [4, 2])
+def test_compact_replay_preserves_batched_strided_kv(exact_sm, monkeypatch, kv_heads):
+    torch.manual_seed(73)
+    batch, heads, length, key_length, dim = 2, 4, 9, 13, 32
+    query = torch.randn(batch, length, heads, dim, device="cuda", dtype=torch.float16, requires_grad=True)
+    key, value = [torch.randn(batch, key_length * 2, kv_heads, dim, device="cuda",
+                              dtype=torch.float16)[:, 1::2].requires_grad_() for _ in range(2)]
+    values = (query, key, value)
+    cpu = [t.detach().float().cpu().requires_grad_() for t in values]
+    upstream = torch.randn(batch, length, heads, dim, device="cuda", dtype=query.dtype)
+    weights = _selection("cuda").weights
+    weights = torch.cat((weights, weights.flip(1)))
+    selection = BlockSelection(weights.bool(), weights)
+    policy = LazySparseBackwardPolicy(energy_fraction=.4, tail_probability=.5, block_size=3)
+    original = functional.scaled_dot_product_attention
+    calls = []
+
+    def observe(q, k, v, **kwargs):
+        for replay, source in ((k, key), (v, value)):
+            expected = source.detach().permute(0, 2, 1, 3).repeat_interleave(heads // kv_heads, dim=1)
+            torch.testing.assert_close(replay, expected.reshape(batch * heads, 1, key_length, dim))
+        calls.append(True)
+        return original(q, k, v, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(functional, "scaled_dot_product_attention", observe)
+        actual = selected_block_vjp_cuda(
+            *values, upstream, policy=policy, attn_mask=None, selection=selection, replay_dtype=query.dtype)
+    assert len(calls) == 1
+    expected = selected_block_vjp(
+        *cpu, upstream.float().cpu(), policy=policy, backend="auto" if kv_heads == heads else "flex",
+        self_attention=False, attn_mask=None,
+        selection=BlockSelection(selection.heavy.cpu(), selection.weights.cpu()))
+    for grad, expected_grad in zip(actual, expected):
+        assert torch.isfinite(grad).all()
+        torch.testing.assert_close(grad.float().cpu(), expected_grad, rtol=.1, atol=.035)
 
 
 def test_device_block_selection_and_empty_selection(exact_sm, monkeypatch):

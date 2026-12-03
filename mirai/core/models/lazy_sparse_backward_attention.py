@@ -210,10 +210,16 @@ def selected_block_vjp_cuda(
               if needs[2] else None)
     # Each compact query head has an independent K/V VJP. Shared K/V heads
     # are reduced in FP32, after the fused per-head VJPs' replay-dtype rounding.
-    head_index = torch.arange(heads, device=query.device) // (heads // kv_heads)
-    compact_key = key.permute(0, 2, 1, 3).index_select(1, head_index).to(replay_dtype)
-    compact_value = value.permute(0, 2, 1, 3).index_select(1, head_index).to(replay_dtype)
     groups = heads // kv_heads
+    compact_key = key.permute(0, 2, 1, 3)
+    compact_value = value.permute(0, 2, 1, 3)
+    if groups > 1:
+        head_index = torch.arange(heads, device=query.device) // groups
+        compact_key = compact_key.index_select(1, head_index)
+        compact_value = compact_value.index_select(1, head_index)
+    # Merging batch and heads may copy for some strides; do it once per replay.
+    compact_key = compact_key.to(replay_dtype).reshape(batch * heads, 1, key_length, qdim)
+    compact_value = compact_value.to(replay_dtype).reshape(batch * heads, 1, key_length, vdim)
     for start in range(0, count, chunk_size):
         indices = packed[..., start:start + chunk_size]
         width = indices.shape[-1]
@@ -245,11 +251,9 @@ def selected_block_vjp_cuda(
         if not torch.isfinite(upstream).all():
             raise ValueError("Lazy attention inverse-probability weighting overflowed replay dtype.")
 
-        shapes = ((batch * heads, 1, width, qdim),
-                  (batch * heads, 1, key_length, qdim),
-                  (batch * heads, 1, key_length, vdim))
-        pieces = tuple(t.reshape(shape).detach().requires_grad_(need) for t, shape, need in
-                       zip((compact_query, compact_key, compact_value), shapes, needs))
+        replay_query = compact_query.reshape(batch * heads, 1, width, qdim)
+        pieces = tuple(t.detach().requires_grad_(need) for t, need in
+                       zip((replay_query, compact_key, compact_value), needs))
         backends = ([SDPBackend.EFFICIENT_ATTENTION] if bias is not None else
                     [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION])
         try:
@@ -275,7 +279,7 @@ def selected_block_vjp_cuda(
         if dv is not None:
             dv_acc.add_(dv.reshape(batch, kv_heads, groups, key_length, vdim).sum(dim=2, dtype=torch.float32))
         # Release this chunk's graph and mask before allocating the next one.
-        del replay, pieces, required, results, compact_query, upstream, dq, dk, dv
+        del replay, pieces, required, results, compact_query, replay_query, upstream, dq, dk, dv
         if expanded_mask is not None:
             del bias, bias_storage, compact_mask
     dk_result = None if dk_acc is None else dk_acc.permute(0, 2, 1, 3).to(key.dtype)
