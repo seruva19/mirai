@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
-import hashlib
 import math
 import time
 import uuid
@@ -10,6 +9,7 @@ import uuid
 import torch
 
 from mirai.core.models.basa_attention import BasaLayout, BasaSample
+from mirai.core.models.block_sparse_video_attention import BlockSparseRun as LingBotBlockSparseRun
 
 
 ALLOT_BASA_MAPPING = "basa.1d_visual_window_tokens.v1"
@@ -315,103 +315,6 @@ def bind_lingbot_block_sparse(transformer, policy):
         block.attn._mirai_block_sparse_layer = index
 
 
-class LingBotBlockSparseRun:
-    def __init__(self, policy, seed):
-        from mirai.core.models.block_sparse_video_attention import HVAState
-
-        self.policy = policy
-        self.seed = int(seed)
-        self.clip = uuid.uuid4().hex
-        self.state = HVAState(self.clip, max_entries=8192, max_tokens=2_000_000)
-        self.selector = None
-        self.scheduler = None
-        self.scheduler_device = None
-        self.west_adapter_guard = None
-        self.generators = {}
-        self.branch = None
-        self.step = None
-        self.allot_densities = None
-        self.allot_step = None
-
-    def set_allot_step(self, step):
-        expected = 0 if self.allot_step is None else self.allot_step + 1
-        if (self.allot_densities is None or self.branch is not None or step != expected
-                or not 0 <= step < len(self.allot_densities)):
-            raise ValueError("ALLOT block-sparse steps must advance through the calibrated schedule.")
-        self.allot_step = step
-
-    def configure_timesteps(self, timesteps):
-        if self.selector is not None:
-            self.selector.configure_schedule(tuple(float(value) for value in timesteps.detach().cpu().tolist()))
-
-    def configure_sampling(self, *, sampler, geometry, cfg_scale, solver):
-        prior = self.selector.prior if self.selector is not None else None
-        if prior is not None and prior.branches:
-            from mirai.core.inference.solvers.flow import EulerFlowSolver, FlowUniPCMultistepSolver
-
-            if (sampler, tuple(geometry), float(cfg_scale)) != (prior.sampler, prior.geometry, prior.cfg_scale):
-                raise ValueError("WEST sampler, geometry or CFG scale differs from calibration.")
-            if type(solver) is not {"euler": EulerFlowSolver, "unipc": FlowUniPCMultistepSolver}[prior.sampler]:
-                raise ValueError("WEST requires the calibrated built-in sampler implementation.")
-
-    def begin_branch(self, step, branch):
-        if self.branch is not None or type(step) is not int or step < 0 or branch not in {"cond", "uncond"}:
-            raise ValueError("Block-sparse inference requires a non-overlapping step and CFG branch.")
-        if self.allot_densities is not None and step != self.allot_step:
-            raise ValueError("ALLOT block-sparse CFG branch does not match the calibrated step.")
-        self.step, self.branch = step, branch
-
-    def end_branch(self):
-        self.step, self.branch = None, None
-
-    def attention(self, query, key, value, *, layout, layer):
-        from mirai.core.models.block_sparse_video_attention import (
-            ABPicker, BlockSparseRequest, HVAPicker, SPADEPicker, block_sparse_attention,
-        )
-
-        if self.branch is None or self.step is None:
-            raise ValueError("Block-sparse attention requires a clip-scoped step and CFG branch.")
-        if layout.tokens > 1024:
-            raise ValueError("Block-sparse eager reference is limited to 1024 packed tokens.")
-        density = self.policy.density
-        if self.allot_densities is not None:
-            if (self.step != self.allot_step or type(layer) is not int
-                    or not 0 <= layer < len(self.allot_densities[self.step])):
-                raise ValueError("ALLOT block-sparse attention is outside its calibrated step or layer.")
-            density = self.allot_densities[self.step][layer]
-        request = BlockSparseRequest(query, key, layout, density=density,
-                                     step=self.step, branch=self.branch, layer=layer, clip=self.clip)
-        if self.policy.execution_planner != "off" and self.scheduler is None:
-            from mirai.core.models.bsa_execution_planner import (
-                BSAExecutionPlanner, CalibrationProfile, execution_architecture,
-            )
-
-            profile = (CalibrationProfile.load(self.policy.execution_profile_path)
-                       if self.policy.execution_profile_path else None)
-            self.scheduler = BSAExecutionPlanner(self.policy.execution_planner,
-                                                 execution_architecture(query.device), profile=profile)
-            self.scheduler_device = query.device
-        if self.scheduler is not None and query.device != self.scheduler_device:
-            raise ValueError("Block-sparse execution planner cannot change devices during a clip.")
-        if self.selector is not None:
-            if self.west_adapter_guard is not None:
-                self.west_adapter_guard()
-            return self.selector.attention(request, value, scheduler=self.scheduler)
-        if self.policy.mode == "ab_sparse":
-            generator_key = (self.branch, layer, str(query.device))
-            if generator_key not in self.generators:
-                digest = hashlib.sha256(f"{self.seed}:{self.branch}:{layer}".encode()).digest()
-                generator = torch.Generator(device=query.device)
-                generator.manual_seed(int.from_bytes(digest[:8], "little"))
-                self.generators[generator_key] = generator
-            picker = ABPicker(generator=self.generators[generator_key])
-        elif self.policy.mode == "hva":
-            picker = HVAPicker(self.state)
-        else:
-            picker = SPADEPicker()
-        return block_sparse_attention(request, value, picker, scheduler=self.scheduler)
-
-
 @contextmanager
 def bind_lingbot_block_sparse_run(transformer, seed):
     policy = getattr(transformer, "_mirai_block_sparse_policy", None)
@@ -453,13 +356,7 @@ def bind_lingbot_block_sparse_run(transformer, seed):
             if getattr(block.attn, "_mirai_block_sparse_run", None) is run:
                 del block.attn._mirai_block_sparse_run
         del transformer._mirai_block_sparse_run
-        run.state.clear()
-        if run.selector is not None:
-            run.selector.clear()
-        if run.scheduler is not None:
-            run.scheduler.clear()
-        run.west_adapter_guard = None
-        run.generators.clear()
+        run.clear()
 
 
 class LingBotWestCaptureRun:

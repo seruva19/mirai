@@ -253,6 +253,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     supports_native_cfg_schedule = True
     supports_native_diffusion_cache = True
+    native_block_sparse_cfg_modes = ("batched",)
     rhymeflow_cfg_modes = ("batched",)
     rhymeflow_default_cfg_mode = "batched"
 
@@ -264,10 +265,21 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         return sample_magi2_rhymeflow(self, **kwargs)
 
     def configure_sparse_attention(self, policy) -> None:
-        if policy.mode != "basa":
-            raise ValueError("MAGI-2 supports only BASA sparse attention with its sink and softcap semantics.")
-        from mirai.core.models.magi2_preview.basa import bind_magi2_basa
-        bind_magi2_basa(self.transformer, policy)
+        if policy.mode == "basa":
+            from mirai.core.models.magi2_preview.basa import bind_magi2_basa
+            bind_magi2_basa(self.transformer, policy)
+            return
+        if policy.mode not in {"ab_sparse", "hva", "spade"}:
+            raise ValueError("Unsupported MAGI-2 sparse attention policy.")
+        if (str(getattr(self.model_config, "attention_backend", "auto")).strip().lower() != "auto"
+                or getattr(self, "_sampler_graph_mode", "off") != "off"):
+            raise ValueError("MAGI-2 block-sparse attention requires the automatic backend and sampler graph off.")
+        from mirai.core.models.magi2_preview.basa import bind_magi2_block_sparse
+        bind_magi2_block_sparse(self.transformer, policy)
+
+    def block_sparse_attention_run(self, seed):
+        from mirai.core.models.magi2_preview.basa import bind_magi2_block_sparse_run
+        return bind_magi2_block_sparse_run(self.transformer, seed)
     # Class-level defaults so every policy seam answers identically before
     # __init__ has run, which is how the weightless contract probes reach them.
     _refiner: Any | None = None
@@ -2180,6 +2192,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         cfg_mode: str = MAGI2_NATIVE_CFG_MODE,
         cfg_schedule: CfgSchedule | None = None,
         diffusion_cache: DiffusionPredictionCache | None = None,
+        block_sparse_run: Any = None,
     ) -> torch.Tensor:
         """Run the shipping joint video/audio Flow-UniPC sampler.
 
@@ -2198,6 +2211,16 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 f"MAGI-2 Preview requires batched or paired CFG; got '{requested_cfg_mode}'."
             )
         graph_required = getattr(self, "_sampler_graph_mode", "off") == "required"
+        transformer = getattr(self, "transformer", None)
+        configured_sparse = getattr(transformer, "_mirai_block_sparse_policy", None) is not None
+        active_sparse = getattr(transformer, "_mirai_block_sparse_run", None)
+        if configured_sparse or block_sparse_run is not None:
+            if (not configured_sparse or block_sparse_run is None or active_sparse is not block_sparse_run
+                    or requested_cfg_mode != "batched" or graph_required
+                    or (cfg_schedule is not None and cfg_schedule.enabled) or diffusion_cache is not None
+                    or getattr(self, "_expert_feature_cache", None) is not None
+                    or getattr(self, "_refine_settings", None) is not None):
+                raise ValueError("MAGI-2 block-sparse preview requires its clip-scoped run, batched CFG, and caches, graph and refiner off.")
         if graph_required and (
             requested_cfg_mode != MAGI2_NATIVE_CFG_MODE
             or int(denoise_steps) < 1
@@ -2275,6 +2298,12 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             )
         else:
             sampler.forward = resident_forward
+        if block_sparse_run is not None:
+            first_proxy = type(self.data_proxy)(self.data_proxy.config)
+            second_proxy = type(self.data_proxy)(self.data_proxy.config)
+            sampler.prediction_step = self._block_sparse_preview_prediction(
+                block_sparse_run, first_proxy, second_proxy
+            )
         if diffusion_cache is not None:
             sampler.forward = self._cached_preview_prediction(diffusion_cache, sampler.forward)
         if cfg_schedule is not None and cfg_schedule.enabled:
@@ -2353,6 +2382,32 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             return tuple(
                 torch.cat((cond, uncond)) for cond, uncond in zip(conditional, cached, strict=True)
             ), False
+
+        return predict
+
+    def _block_sparse_preview_prediction(self, run, first_proxy, second_proxy):
+        def predict(index, model_input):
+            values = [getattr(model_input, field.name) for field in fields(model_input)]
+            if (any(value is not None and (not isinstance(value, torch.Tensor)
+                                           or value.ndim == 0 or value.shape[0] != 2)
+                    for value in values)
+                    or any(getattr(model_input, name) is not None for name in (
+                        "ref_image_feat", "ref_image_feat_len", "ref_image_special_token_embedding"))
+                    or any(value is not None and bool((value != 0).any()) for value in (
+                        model_input.ref_audio_feat_len, model_input.ref_video_feat_len))):
+                raise ValueError("MAGI-2 block-sparse preview requires two text-only CFG samples without reference media.")
+            outputs = []
+            for sample, branch, proxy in ((0, "cond", first_proxy), (1, "uncond", second_proxy)):
+                run.begin_branch(index, branch)
+                try:
+                    packed = proxy.process_input(self._preview_branch_input(model_input, sample))
+                    output = proxy.process_output(self.transformer(*packed))
+                finally:
+                    run.end_branch()
+                if len(output) != 2 or any(value.ndim < 1 or value.shape[0] != 1 for value in output):
+                    raise ValueError("MAGI-2 block-sparse preview requires one video and audio output per CFG branch.")
+                outputs.append(output)
+            return tuple(torch.cat((outputs[0][i], outputs[1][i]), dim=0) for i in range(2)), False
 
         return predict
 

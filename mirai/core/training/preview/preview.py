@@ -420,10 +420,12 @@ def run_native_denoise_loop(
             schedule_kwargs["cfg_schedule"] = cfg_schedule
 
     if block_sparse_run is not None and (
-        cfg_mode_key != "sequential" or diffusion_cache is not None or sparse_cache_coupling is not None
-        or expert_run is not None or cfg_schedule is not None and cfg_schedule.enabled
+        cfg_mode_key not in (getattr(pipeline, "native_block_sparse_cfg_modes", ()) or ("sequential",))
+        or diffusion_cache is not None or sparse_cache_coupling is not None
+        or expert_run is not None or forward_fn is not None
+        or cfg_schedule is not None and cfg_schedule.enabled
     ):
-        raise ValueError("Block-sparse reference requires sequential CFG and competing caches and schedules off.")
+        raise ValueError("Block-sparse reference requires a supported CFG mode and competing caches and schedules off.")
     conditioned_sampler = getattr(pipeline, "sample_native_conditioned_media", None)
     if block_sparse_run is not None and callable(conditioned_sampler) and getattr(pipeline, "owns_native_conditioned_sampling", False):
         raise ValueError("Block-sparse reference requires the native denoising step/branch boundary.")
@@ -458,7 +460,8 @@ def run_native_denoise_loop(
         raise ValueError("Partial RhymeFlow does not support paged bitplane streaming.")
     if bitplane_streaming and callable(native_sampler) and request.task == TEXT_TO_VIDEO:
         raise ValueError("Paged bitplane requires a denoising step scope from the native sampler.")
-    if block_sparse_run is not None and callable(native_sampler):
+    if (block_sparse_run is not None and callable(native_sampler)
+            and cfg_mode_key not in getattr(pipeline, "native_block_sparse_cfg_modes", ())):
         raise ValueError("Block-sparse reference requires the native denoising step/branch boundary.")
     if callable(native_sampler) and request.task == TEXT_TO_VIDEO:
         if diffusion_cache is not None and not cache_kwargs:
@@ -476,6 +479,7 @@ def run_native_denoise_loop(
             **schedule_kwargs,
             **cache_kwargs,
             **({} if requested_cfg_mode is None else {"cfg_mode": requested_cfg_mode}),
+            **({"block_sparse_run": block_sparse_run} if block_sparse_run is not None else {}),
         )
         return sampled, []
 

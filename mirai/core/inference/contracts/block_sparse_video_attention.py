@@ -355,14 +355,118 @@ def test_lingbot_binding_dense_parity_and_exception_cleanup(mode):
 
 
 def test_unsupported_provider_policies_fail_before_binding():
+    from types import SimpleNamespace
+
     from mirai.core.models.agnes_video.pipeline import AgnesVideoPipeline
     from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
 
     policy = BlockSparsePolicy("hva")
     with pytest.raises(ValueError, match="only BASA"):
         AgnesVideoPipeline.configure_sparse_attention(None, policy)
-    with pytest.raises(ValueError, match="only BASA"):
-        Magi2PreviewPipeline.configure_sparse_attention(None, policy)
+    attention = SimpleNamespace(_mirai_attention_backend=None)
+    transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+    pipeline = SimpleNamespace(transformer=transformer, model_config=SimpleNamespace(attention_backend="auto"))
+    with pytest.raises(ValueError, match="built-in selectors"):
+        Magi2PreviewPipeline.configure_sparse_attention(pipeline, BlockSparsePolicy("hva", selector="park"))
+    assert not hasattr(transformer, "_mirai_basa_layout_factory")
+    pipeline.model_config.attention_backend = "flex"
+    with pytest.raises(ValueError, match="automatic backend"):
+        Magi2PreviewPipeline.configure_sparse_attention(pipeline, policy)
+    assert not hasattr(transformer, "_mirai_basa_layout_factory")
+
+
+@pytest.mark.parametrize("mode", ["ab_sparse", "hva", "spade"])
+@pytest.mark.parametrize("softcap", [-1.0, 1.7])
+def test_magi2_binding_dense_parity_and_clip_cleanup(mode, softcap):
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.basa import (
+        bind_magi2_block_sparse, bind_magi2_block_sparse_run,
+    )
+
+    q, k, v = _inputs(dtype=torch.float64)
+    layout = _layout()
+    sink = torch.tensor([[0.2, -0.4, 0.1, 0.7]], dtype=q.dtype)
+    attention = SimpleNamespace(_mirai_attention_backend=None, sinks=sink,
+                                config=SimpleNamespace(attn_softcap=softcap))
+    transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+    bind_magi2_block_sparse(transformer, BlockSparsePolicy(mode, density=1.0, execution_planner="wavealign"))
+    with torch.inference_mode():
+        with pytest.raises(ValueError, match="clip-scoped"):
+            attention._mirai_basa_execute(attention, q[None], k[None], v[None], layout, torch.tensor([23]))
+        with pytest.raises(RuntimeError, match="interrupt"):
+            with bind_magi2_block_sparse_run(transformer, 42) as run:
+                for branch in ("cond", "uncond"):
+                    run.begin_branch(0, branch)
+                    actual = attention._mirai_basa_execute(
+                        attention, q[None], k[None], v[None], layout, torch.tensor([23]))
+                    run.end_branch()
+                    torch.testing.assert_close(actual, _dense(q, k, v, layout, sink=sink,
+                                               softcap=max(softcap, 0.0)), rtol=1e-10, atol=1e-10)
+                if mode == "hva":
+                    assert {key[0] for key in run.state._states} == {"cond", "uncond"}
+                raise RuntimeError("interrupt")
+    assert not hasattr(transformer, "_mirai_block_sparse_run")
+    assert not hasattr(attention, "_mirai_block_sparse_run")
+    assert not run.state._states and not run.generators and run.branch is None
+
+
+def test_magi2_binding_rejects_bad_geometry_and_parallel_layout():
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.basa import (
+        bind_magi2_block_sparse, bind_magi2_block_sparse_run, magi2_basa_layout,
+    )
+
+    attention = SimpleNamespace(_mirai_attention_backend=None, sinks=torch.zeros(1, 4),
+                                config=SimpleNamespace(attn_softcap=1.0))
+    transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+    bind_magi2_block_sparse(transformer, BlockSparsePolicy("spade"))
+    with pytest.raises(ValueError, match="unshared"):
+        bind_magi2_block_sparse(transformer, BlockSparsePolicy("spade"))
+    with pytest.raises(ValueError, match="rectangular"):
+        magi2_basa_layout(torch.tensor([[0, 0, 0, 1, 1, 1], [0, 0, 0, 1, 1, 1]]),
+                          torch.tensor([0, 0]), torch.tensor([0, 2]))
+    q, k, v = _inputs()
+    with torch.inference_mode(), bind_magi2_block_sparse_run(transformer, 3) as run:
+        run.begin_branch(0, "cond")
+        with pytest.raises(ValueError, match="single-device"):
+            attention._mirai_basa_execute(attention, q[None], k[None], v[None], _layout(), torch.tensor([12, 11]))
+        large = BasaLayout((BasaSample(torch.arange(1025), torch.empty(0, dtype=torch.long),
+                                       torch.empty(0, dtype=torch.long), (1, 1, 1025)),), 1025)
+        oversized = torch.zeros(1, 1025, 1, 4)
+        with pytest.raises(ValueError, match="1024"):
+            attention._mirai_basa_execute(attention, oversized, oversized, oversized, large, torch.tensor([1025]))
+        run.end_branch()
+
+
+def test_magi2_binding_keeps_audio_and_text_sample_local():
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.basa import (
+        bind_magi2_block_sparse, bind_magi2_block_sparse_run, magi2_basa_layout,
+    )
+
+    coords = torch.tensor([[0, 0, 0, 1, 1, 2], [0, 0, 1, 1, 1, 2],
+                           [0, 0, 0, 1, 1, 1], [0, 0, 0, 1, 1, 1]] * 2)
+    layout = magi2_basa_layout(coords, torch.tensor([0, 0, 1, 2] * 2), torch.tensor([0, 4, 8]))
+    q, k = torch.zeros(1, 8, 2, 4), torch.zeros(1, 8, 1, 4)
+    value = torch.zeros_like(k)
+    attention = SimpleNamespace(_mirai_attention_backend=None, sinks=torch.zeros(1, 2),
+                                config=SimpleNamespace(attn_softcap=-1.0))
+    transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+    bind_magi2_block_sparse(transformer, BlockSparsePolicy("spade", density=1.0))
+    with torch.inference_mode(), bind_magi2_block_sparse_run(transformer, 3) as run:
+        run.begin_branch(0, "cond")
+        baseline = attention._mirai_basa_execute(attention, q, k, value, layout, torch.tensor([8]))
+        changed = value.clone()
+        changed[:, 0] = 1.0
+        changed[:, 2] = 2.0
+        changed[:, 3] = 3.0
+        actual = attention._mirai_basa_execute(attention, q, k, changed, layout, torch.tensor([8]))
+        run.end_branch()
+    assert torch.all(actual[:4] > baseline[:4])
+    torch.testing.assert_close(actual[4:], baseline[4:], rtol=0, atol=0)
 
 
 def test_native_loop_scopes_step_and_cfg_branch_even_on_failure():
@@ -431,3 +535,41 @@ def test_cuda_dense_reference_with_lease():
                                                   k[keys].repeat_interleave(2, 1).transpose(0, 1),
                                                   v[keys].repeat_interleave(2, 1).transpose(0, 1))
             torch.testing.assert_close(actual[queries], dense.transpose(0, 1), rtol=0.03, atol=0.03)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+@pytest.mark.parametrize("mode", ["ab_sparse", "hva", "spade"])
+def test_magi2_cuda_dense_reference_with_lease(mode):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.basa import bind_magi2_block_sparse, bind_magi2_block_sparse_run
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+    from mirai.vendors.magi2_preview.model.magi2_preview import _torch_varlen_attention_with_sink
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0):
+        q, k, v = _inputs("cuda", torch.bfloat16)
+        original = _layout("cuda")
+        samples = tuple(BasaSample(sample.video, sample.global_queries, sample.global_queries, sample.grid)
+                        for sample in original.samples)
+        layout = BasaLayout(samples, 23)
+        sink = torch.tensor([[0.2, -0.4, 0.1, 0.7]], device="cuda")
+        attention = SimpleNamespace(_mirai_attention_backend=None, sinks=sink,
+                                    config=SimpleNamespace(attn_softcap=1.7))
+        transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+        offsets = torch.tensor([0, 15, 23], dtype=torch.int32, device="cuda")
+        with torch.inference_mode():
+            expected = _torch_varlen_attention_with_sink(
+                q[None], k.repeat_interleave(2, dim=1)[None], v.repeat_interleave(2, dim=1)[None],
+                cu_seqlens_q=offsets, cu_seqlens_k=offsets, softcap=1.7, sink=sink)
+            bind_magi2_block_sparse(transformer, BlockSparsePolicy(mode, density=1.0))
+            with bind_magi2_block_sparse_run(transformer, 3) as run:
+                run.begin_branch(0, "cond")
+                try:
+                    actual = attention._mirai_basa_execute(
+                        attention, q[None], k[None], v[None], layout, torch.tensor([23], device="cuda"))
+                finally:
+                    run.end_branch()
+            torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.03)

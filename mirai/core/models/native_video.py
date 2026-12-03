@@ -192,6 +192,7 @@ class NativeVideoPipeline(BasePipeline):
     """Base contract for native sparse-MoE video diffusion backends."""
 
     supports_sparse_cache_coupling = False
+    native_block_sparse_cfg_modes: tuple[str, ...] = ()
 
     def prepare_inference_runtime(self) -> None:
         """Prepare family-owned inference math after loading weights/adapters."""

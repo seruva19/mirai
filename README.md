@@ -134,14 +134,14 @@ configuration and compatibility rules are documented in
   supported native denoisers, with sample-local conditioning visibility.
   [(BASA paper)](https://arxiv.org/abs/2610.08772)
 - **Block-sparse video attention reference** — Experimental, default-off eager
-  AB, HVA and SPADE selectors for bounded LingBot inference.
+  AB, HVA and SPADE selectors for bounded LingBot and MAGI-2 preview inference.
 - **Modular attention selector reference** — Optional PARK, GSRS, iCATS, WEST,
-  MC-Sparse, PSA and EG-Sparse selectors for the same bounded execution path.
+  MC-Sparse, PSA and EG-Sparse selectors for bounded LingBot inference.
   [(AB)](https://arxiv.org/abs/2610.39663),
   [(HVA)](https://arxiv.org/abs/2607.03012),
   [(SPADE)](https://arxiv.org/abs/2608.03335)
 - **Block-sparse execution planning reference** — Experimental row ordering and
-  profile-selected PyTorch tiled execution for the bounded LingBot attention path.
+  profile-selected PyTorch tiled execution for bounded block-sparse attention.
   [(WaveAlign)](https://arxiv.org/abs/2609.34814),
   [(Tessera)](https://arxiv.org/abs/2609.25869)
 - **Output-guided attention allocation** — Experimental, default-off measured

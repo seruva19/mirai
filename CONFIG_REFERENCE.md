@@ -1511,10 +1511,17 @@ for the intended model and workload. `dense` leaves the original execution path
 unchanged.
 
 `ab_sparse`, `hva`, and `spade` select experimental eager PyTorch reference
-implementations for resident LingBot text-to-video inference with sequential,
-unscheduled CFG and `model.attention_backend = "auto"`. The reference accepts
-up to 1024 packed tokens. Other providers, separate refiners, compiled execution,
-competing caches and ESEA are unsupported. ALLOT supports the built-in selectors
+implementations for resident LingBot and MAGI-2 preview text-to-video inference
+with unscheduled CFG and `model.attention_backend = "auto"`. LingBot requires
+sequential CFG; MAGI-2 requires `cfg_mode = "batched"` and its native UniPC
+sampler. MAGI-2 executes the conditional and unconditional samples separately
+at each step, then combines their video and audio predictions in the native CFG
+order. The reference accepts up to 1024 packed tokens per branch, including
+video, text, audio and other conditioning tokens. MAGI-2 retains per-head sink
+logits, softcap and grouped-query attention. Other providers, separate refiners,
+compiled execution, competing caches, MAGI-2 sampler graphs and ESEA are
+unsupported. MAGI-2 accepts only `sparse_attention_selector = "none"`; modular
+selectors and ALLOT remain LingBot-only. ALLOT supports the built-in selectors
 under the restrictions below. No optimized Triton backend is
 provided; `hva_triton` is not a valid backend or mode. HVA clip state is bounded,
 branch-specific and discarded after generation, with at most 64 MiB of cached
@@ -1534,7 +1541,13 @@ with its exclusive lease free, run:
 MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/block_sparse_video_attention.py -k cuda_dense_reference -q
 ```
 
-The mode requires single-device inference and a complete row-major rectangular
+The exact MAGI-2 sink, softcap and GQA dense-parity probe is:
+
+```bash
+MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/block_sparse_video_attention.py -k magi2_cuda_dense_reference_with_lease -q
+```
+
+These modes require single-device inference and a complete row-major rectangular
 visual grid per sample. MAGI-2 inputs with additional reference-image visual
 grids, LingBot Mixture-of-Depths, separate refiners, and `--compile-mode` are
 unsupported and fail explicitly. Layout validation reads sample metadata on the

@@ -766,7 +766,7 @@ class InferenceSession:
         that drove it rather than the values that were typed.
         """
         if str(getattr(self.cfg.inference, "sparse_attention_mode", "dense")) != "dense":
-            raise ValueError("BASA sparse attention does not support a separate refiner.")
+            raise ValueError("Sparse attention does not support a separate refiner.")
         resolved = self.pipeline.validate_refinement_request(
             refine, frames=int(frames), height=int(height), width=int(width)
         )
@@ -1003,7 +1003,8 @@ class InferenceSession:
             raise ValueError("CECAR requires eager resident native text-to-video inference with sequential CFG, dense attention, and competing routing or cache policies off.")
         if block_sparse_requested and (
             not self.use_native or decode_latent_path or task_key != TEXT_TO_VIDEO or refine is not None
-            or cfg_mode_key != "sequential" or cfg_schedule.enabled or diffusion_cache is not None
+            or cfg_mode_key not in (getattr(self.pipeline, "native_block_sparse_cfg_modes", ()) or ("sequential",))
+            or cfg_schedule.enabled or diffusion_cache is not None
             or coupling_mode != "off" or temporal_requested or self._expert_feature_cache is not None
             or self._forward_fn is not None or (esea_path and not allot_path)
             or self._residency_strategy not in {"", "disabled"}
@@ -1011,7 +1012,7 @@ class InferenceSession:
             or getattr(self.pipeline, "uses_previous_clean_routing_guidance", lambda: False)()
             or not callable(getattr(self.pipeline, "block_sparse_attention_run", None))
         ):
-            raise ValueError("Block-sparse reference requires resident native text-to-video inference with sequential CFG and competing caches and schedules off.")
+            raise ValueError("Block-sparse reference requires resident native text-to-video inference with a supported CFG mode and competing caches and schedules off.")
         if allot_path:
             consumer = provider.attention_density_consumer(self.pipeline)
             if (not self.use_native or consumer is None or decode_latent_path or refine is not None

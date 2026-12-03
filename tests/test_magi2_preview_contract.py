@@ -76,6 +76,123 @@ def _fixed_layout_model_and_inputs(monkeypatch):
     return model, x, coords, modalities, varlen, time_values
 
 
+@pytest.mark.parametrize("mode", ["ab_sparse", "hva", "spade"])
+def test_magi2_sparse_binding_reaches_native_transformer(mode, monkeypatch) -> None:
+    from mirai.core.models.block_sparse_video_attention import BlockSparsePolicy
+    from mirai.core.models.magi2_preview.basa import bind_magi2_block_sparse, bind_magi2_block_sparse_run
+
+    model, x, coords, modalities, varlen, time_values = _fixed_layout_model_and_inputs(monkeypatch)
+    with torch.inference_mode():
+        expected = model(x, coords, modalities, varlen, time_values)
+        bind_magi2_block_sparse(model, BlockSparsePolicy(mode, density=1.0))
+        with bind_magi2_block_sparse_run(model, 31) as run:
+            run.begin_branch(0, "cond")
+            try:
+                actual = model(x, coords, modalities, varlen, time_values)
+            finally:
+                run.end_branch()
+        torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.03)
+    assert not run.state._states and not run.generators
+
+
+def test_magi2_sparse_prediction_preserves_sampler_cfg_and_cleans_up_on_error(monkeypatch) -> None:
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+    from mirai.vendors.magi2_preview.pipeline.preview_data_proxy import CFGConfig, SamplerInput
+    from mirai.vendors.magi2_preview.pipeline.sampler import Magi2PreviewSampler
+
+    class Run:
+        def __init__(self):
+            self.branch = None
+            self.visits = []
+
+        def begin_branch(self, step, branch):
+            assert self.branch is None
+            self.branch = branch
+            self.visits.append((step, branch))
+
+        def end_branch(self):
+            self.branch = None
+
+    class Proxy:
+        def process_input(self, data):
+            return data.x_t, data.audio_x_t, data.txt_feat
+
+        def process_output(self, output):
+            return output
+
+    class Scheduler:
+        def __init__(self):
+            self.predictions = []
+
+        def step(self, prediction, t, latent, *, return_dict):
+            self.predictions.append(prediction.clone())
+            return (latent,)
+
+    run, proxy = Run(), Proxy()
+    pipeline = _bare_pipeline()
+
+    def transformer(video, audio, text):
+        signal = text[:, 0, 0]
+        return torch.ones_like(video) * signal.reshape(-1, 1, 1, 1, 1), torch.ones_like(audio) * signal.reshape(-1, 1, 1)
+
+    pipeline.transformer = transformer
+    sampler = Magi2PreviewSampler(model=transformer, data_proxy=proxy, device="cpu", dtype=torch.float32)
+    sampler.prediction_step = pipeline._block_sparse_preview_prediction(run, Proxy(), Proxy())
+    video_scheduler, audio_scheduler = Scheduler(), Scheduler()
+    inputs = SamplerInput(
+        video_t_list=[torch.tensor(999.), torch.tensor(500.)],
+        audio_t_list=[torch.tensor(999.), torch.tensor(500.)],
+        latent=torch.zeros(1, 1, 1, 2, 2), audio_latent=torch.zeros(1, 1, 1),
+        txt_feat=torch.full((1, 1, 1), 3.), null_txt_feat=torch.full((1, 1, 1), 1.),
+        ref_audio_feat=torch.empty(1, 0, 1), ref_video_feat=None,
+        video_scheduler=video_scheduler, audio_scheduler=audio_scheduler,
+        cfg_config=CFGConfig(video_txt_guidance_scale=2., audio_txt_guidance_scale=3.),
+    )
+    sampler.sample(inputs)
+    assert run.visits == [(0, "cond"), (0, "uncond"), (1, "cond"), (1, "uncond")]
+    assert run.branch is None
+    for prediction in video_scheduler.predictions:
+        torch.testing.assert_close(prediction, torch.full_like(prediction, 5.))
+    for prediction in audio_scheduler.predictions:
+        torch.testing.assert_close(prediction, torch.full_like(prediction, 7.))
+
+    def fail_on_uncond(video, audio, text):
+        if run.branch == "uncond":
+            raise RuntimeError("interrupt")
+        return transformer(video, audio, text)
+
+    pipeline.transformer = fail_on_uncond
+    with pytest.raises(RuntimeError, match="interrupt"):
+        sampler.sample(inputs)
+    assert run.branch is None
+
+
+def test_magi2_sparse_native_preview_rejects_unsupported_combinations() -> None:
+    pipeline = _bare_pipeline()
+    pipeline.transformer = torch.nn.Identity()
+    run = object()
+    pipeline.transformer._mirai_block_sparse_policy = object()
+    pipeline.transformer._mirai_block_sparse_run = run
+    call = dict(noise=torch.zeros(48, 1, 1, 1), context=torch.zeros(1, 1, 1),
+                context_null=torch.zeros(1, 1, 1), denoise_steps=1, guidance_scale=2.,
+                generator=torch.Generator(), block_sparse_run=run)
+    with pytest.raises(ValueError, match="clip-scoped"):
+        pipeline.sample_native_preview(**call, cfg_mode="paired")
+    with pytest.raises(ValueError, match="clip-scoped"):
+        pipeline.sample_native_preview(**{**call, "block_sparse_run": None})
+    with pytest.raises(ValueError, match="clip-scoped"):
+        pipeline.sample_native_preview(**call, cfg_schedule=types.SimpleNamespace(enabled=True))
+    with pytest.raises(ValueError, match="clip-scoped"):
+        pipeline.sample_native_preview(**call, diffusion_cache=object())
+    pipeline._refine_settings = object()
+    with pytest.raises(ValueError, match="clip-scoped"):
+        pipeline.sample_native_preview(**call)
+    pipeline._refine_settings = None
+    pipeline._sampler_graph_mode = "required"
+    with pytest.raises(ValueError, match="clip-scoped"):
+        pipeline.sample_native_preview(**call)
+
+
 def test_magi2_fixed_layout_reuses_native_adapters_and_block(monkeypatch) -> None:
     from mirai.vendors.magi2_preview.model.magi2_preview import (
         PostAdapter, PreAdapter, Transformer, TransformerBlock,
