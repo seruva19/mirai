@@ -3983,7 +3983,8 @@
       },
       "contract_paths": [
         "mirai/core/inference/contracts/lowbit_dit_attention.py",
-        "mirai/core/inference/contracts/open_vc_attention.py"
+        "mirai/core/inference/contracts/open_vc_attention.py",
+        "mirai/core/inference/contracts/mxfp4_native_attention.py"
       ],
       "default_off": true,
       "stateful": false,

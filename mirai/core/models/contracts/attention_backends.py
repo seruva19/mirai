@@ -20,6 +20,9 @@ def test_attention_backend_registry_and_cpu_probe_are_explicit() -> None:
         "flashinfer_nvfp4_sm120",
         "vc_fp8",
         "mx_fp4",
+        "mx_fp4_native_qk",
+        "mx_fp4_sequence_v",
+        "mx_fp4_sequence_v_native",
         "vc_fp8_cuda",
         "mx_fp4_cuda",
         "nvfp4_vsqa",
@@ -34,10 +37,13 @@ def test_attention_backend_registry_and_cpu_probe_are_explicit() -> None:
         for status in attention.probe_attention_backends(device=torch.device("cpu"))
     }
     assert statuses["auto"].available
-    assert all(statuses[name].available for name in ("vc_fp8", "mx_fp4", "nvfp4_vsqa", "qk4v8_mpfa"))
+    assert all(statuses[name].available for name in ("vc_fp8", "mx_fp4", "mx_fp4_sequence_v", "nvfp4_vsqa", "qk4v8_mpfa"))
     for name in ("cudnn", "flash", "flash3", "flash4", "sage", "sage2", "flashinfer_nvfp4_sm120", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"):
         assert not statuses[name].available
         assert statuses[name].reason == "CUDA device required"
+    for name in ("mx_fp4_native_qk", "mx_fp4_sequence_v_native"):
+        assert not statuses[name].available
+        assert statuses[name].reason == "native MXFP4 attention requires a CUDA device"
     # FlexAttention carries an eager lowering, so it is device-portable.
     assert statuses["flex"].available
     assert statuses["flex"].reason == "PyTorch FlexAttention"

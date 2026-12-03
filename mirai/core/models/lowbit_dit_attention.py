@@ -1,4 +1,4 @@
-"""Bounded reference and explicit kernel contract for low-bit DiT attention.
+"""Bounded reference, explicit kernel contract, and native MXFP4 DiT attention.
 
 V-Smooth and ExpCast follow https://arxiv.org/abs/2609.15810; UOS and PNQ
 follow https://arxiv.org/abs/2607.24377. The eager implementation materializes
@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import importlib.util
 import math
+import re
 from typing import TYPE_CHECKING, Protocol
 
 import torch
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
 class LowBitMode(str, Enum):
     VC_FP8 = "vc_fp8"
     MX_FP4 = "mx_fp4"
+    MX_FP4_SEQUENCE_V = "mx_fp4_sequence_v"
     NVFP4_VSQA = "nvfp4_vsqa"
     QK4V8_MPFA = "qk4v8_mpfa"
 
@@ -179,20 +182,44 @@ def _quant_e4m3(value: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return torch.copysign(rounded * safe, value)
 
 
-def mxfp4_uos_quantize(value: torch.Tensor, *, block_size: int = 32) -> torch.Tensor:
-    """Dequantized E2M1 values with E8M0 UOS scales on the last axis."""
-    if block_size != 32:
-        raise ValueError("MXFP4 requires 32-element blocks")
-    length = value.shape[-1]
-    if length == 0:
-        return value.float()
-    padded = F.pad(value.float(), (0, (-length) % block_size))
-    blocks = padded.reshape(*padded.shape[:-1], -1, block_size)
+@dataclass(frozen=True)
+class MXFP4UOSPayload:
+    """Packed nibble pairs and E8M0 scale bytes for 32-element UOS blocks.
+
+    ``codes`` is flattened as ``rows * (columns // 32)`` records of 16 bytes;
+    the first value in a pair occupies the low nibble. ``columns`` is the
+    zero-padded hardware contraction width, while ``logical_columns`` is the
+    unpadded width visible to the reference implementation.
+    """
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+    rows: int
+    columns: int
+    logical_columns: int
+
+    def __post_init__(self) -> None:
+        if self.rows < 1 or self.columns < 32 or self.columns % 32:
+            raise ValueError("MXFP4 payloads require rows and a positive 32-element multiple")
+        if self.logical_columns < 1 or self.logical_columns > self.columns:
+            raise ValueError("MXFP4 logical width must fit the padded payload")
+        groups = self.columns // 32
+        if tuple(self.codes.shape) != (self.rows * groups, 16) or self.codes.dtype != torch.uint8:
+            raise ValueError("MXFP4 codes must be uint8 with row-major packed blocks")
+        if tuple(self.scales.shape) != (self.rows * groups,) or self.scales.dtype != torch.uint8:
+            raise ValueError("MXFP4 scales must be one E8M0 byte per block")
+        if self.codes.device != self.scales.device:
+            raise ValueError("MXFP4 codes and scales must share a device")
+
+
+def _mxfp4_uos_encode(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Encode E2M1 nibbles and return their decoded values for one block tensor."""
     maximum = blocks.abs().amax(dim=-1, keepdim=True)
     safe_maximum = torch.where(maximum > 0, maximum, torch.ones_like(maximum))
     exponent = torch.ceil(torch.log2(safe_maximum / 7.25))
     if bool(((maximum > 0) & ((exponent < -127) | (exponent > 127))).any()):
         raise ValueError("MXFP4 UOS scale is outside the E8M0 range")
+    scale_exponent = torch.where(maximum > 0, exponent, torch.zeros_like(exponent))
     scale = torch.where(maximum > 0, torch.exp2(exponent), torch.ones_like(maximum))
     levels = blocks.new_tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0))
     magnitude = (blocks.abs() / scale).clamp(max=6.0)
@@ -202,7 +229,87 @@ def mxfp4_uos_quantize(value: torch.Tensor, *, block_size: int = 32) -> torch.Te
     tie = (index < 7) & (magnitude == boundaries[lower]) & ((lower % 2) == 1)
     index = index + tie.to(index.dtype)
     decoded = torch.copysign(levels[index] * scale, blocks)
+    codes = index.to(torch.uint8) | (torch.signbit(blocks).to(torch.uint8) << 3)
+    scale_codes = (scale_exponent.squeeze(-1) + 127).to(torch.uint8)
+    return codes, scale_codes, decoded
+
+
+def mxfp4_uos_quantize(value: torch.Tensor, *, block_size: int = 32) -> torch.Tensor:
+    """Dequantized E2M1 values with E8M0 UOS scales on the last axis."""
+    if block_size != 32:
+        raise ValueError("MXFP4 requires 32-element blocks")
+    length = value.shape[-1]
+    if length == 0:
+        return value.float()
+    padded = F.pad(value.float(), (0, (-length) % block_size))
+    blocks = padded.reshape(*padded.shape[:-1], -1, block_size)
+    _, _, decoded = _mxfp4_uos_encode(blocks)
     return decoded.reshape(*padded.shape)[..., :length]
+
+
+def mxfp4_uos_quantize_sequence(value: torch.Tensor, *, block_size: int = 32) -> torch.Tensor:
+    """Dequantized MXFP4 UOS values with blocks along the sequence axis."""
+    rotated = mxfp4_uos_quantize(value.transpose(-1, -2), block_size=block_size)
+    return rotated.transpose(-1, -2)
+
+
+def mxfp4_uos_pack(value: torch.Tensor, *, block_size: int = 32) -> MXFP4UOSPayload:
+    """Pack last-axis MXFP4 UOS blocks in the layout consumed by ``tl.dot_scaled``."""
+    if block_size != 32:
+        raise ValueError("MXFP4 requires 32-element blocks")
+    if not isinstance(value, torch.Tensor) or value.ndim < 1:
+        raise TypeError("MXFP4 packing requires a tensor with a quantization axis")
+    length = int(value.shape[-1])
+    if length == 0:
+        raise ValueError("MXFP4 packing requires a nonempty quantization axis")
+    rows = 1
+    for extent in value.shape[:-1]:
+        rows *= int(extent)
+    if rows < 1:
+        raise ValueError("MXFP4 packing requires at least one row")
+    width = length + ((-length) % block_size)
+    padded = F.pad(value.float(), (0, width - length))
+    blocks = padded.reshape(*padded.shape[:-1], -1, block_size)
+    codes, scale_codes, _ = _mxfp4_uos_encode(blocks)
+    matrix = codes.reshape(rows, -1, block_size)
+    packed = matrix[..., 0::2] | (matrix[..., 1::2] << 4)
+    return MXFP4UOSPayload(
+        codes=packed.reshape(rows * (width // block_size), block_size // 2).contiguous(),
+        scales=scale_codes.reshape(rows * (width // block_size)).contiguous(),
+        rows=rows,
+        columns=width,
+        logical_columns=length,
+    )
+
+
+def mxfp4_uos_unpack(payload: MXFP4UOSPayload) -> torch.Tensor:
+    """Decode a packed payload to FP32 with padded columns retained."""
+    if not isinstance(payload, MXFP4UOSPayload):
+        raise TypeError("payload must be an MXFP4UOSPayload")
+    groups = payload.columns // 32
+    pairs = payload.codes.reshape(payload.rows, groups, 16)
+    unpacked = torch.empty((payload.rows, groups, 32), dtype=torch.uint8, device=payload.codes.device)
+    unpacked[..., 0::2] = pairs & 0x0F
+    unpacked[..., 1::2] = pairs >> 4
+    levels = torch.tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0),
+                          dtype=torch.float32, device=payload.codes.device)
+    scale = torch.exp2(payload.scales.float() - 127.0).reshape(payload.rows, groups, 1)
+    magnitude = levels[(unpacked & 0x07).long()] * scale
+    decoded = torch.where((unpacked & 0x08) != 0, -magnitude, magnitude)
+    return decoded.reshape(payload.rows, payload.columns)
+
+
+def _payload_row_slice(payload: MXFP4UOSPayload, start: int, stop: int) -> MXFP4UOSPayload:
+    groups = payload.columns // 32
+    if start < 0 or stop > payload.rows or stop <= start:
+        raise ValueError("invalid MXFP4 payload row slice")
+    return MXFP4UOSPayload(
+        codes=payload.codes[start * groups:stop * groups],
+        scales=payload.scales[start * groups:stop * groups],
+        rows=stop - start,
+        columns=payload.columns,
+        logical_columns=payload.logical_columns,
+    )
 
 
 def expcast_fp8(shifted_scores: torch.Tensor) -> torch.Tensor:
@@ -278,10 +385,17 @@ def _logits(
     attn_mask: torch.Tensor | None, permutation: torch.Tensor | None,
     causal: bool, window: tuple[int, int] | None, softcap: float,
     score_bias: torch.Tensor | None = None,
+    precomputed_scores: torch.Tensor | None = None,
 ) -> torch.Tensor:
     batch, heads, nq, _ = q.shape
     nk = k.shape[-2]
-    scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(original_dim)
+    if precomputed_scores is None:
+        scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(original_dim)
+    else:
+        if (precomputed_scores.shape != (batch, heads, nq, nk)
+                or precomputed_scores.device != q.device):
+            raise ValueError("precomputed attention scores have an invalid shape or device")
+        scores = precomputed_scores.float()
     if score_bias is not None:
         scores = scores + score_bias
     if softcap > 0:
@@ -387,15 +501,16 @@ def _lowbit_attention_reference_impl(
     if quantized and policy.mode == LowBitMode.VC_FP8:
         q = _quant_e4m3(q, q.abs().amax(-1, keepdim=True) / 448.0)
         k = _quant_e4m3(k, k.abs().amax(-1, keepdim=True) / 448.0)
-    elif quantized and policy.mode == LowBitMode.MX_FP4:
+    elif quantized and policy.mode in {LowBitMode.MX_FP4, LowBitMode.MX_FP4_SEQUENCE_V}:
         q = mxfp4_uos_quantize(_hadamard(q))
         k = mxfp4_uos_quantize(_hadamard(k))
-        v = mxfp4_uos_quantize(v)
+        v = (mxfp4_uos_quantize_sequence(v) if policy.mode == LowBitMode.MX_FP4_SEQUENCE_V
+             else mxfp4_uos_quantize(v))
     scores = _logits(q, k, original_dim=dim, attn_mask=attn_mask, permutation=perm_heads,
                      causal=causal, window=window, softcap=softcap)
     shifted, _ = _weights(scores, sink)
     unquantized = torch.exp(shifted)
-    if quantized and policy.mode == LowBitMode.MX_FP4:
+    if quantized and policy.mode in {LowBitMode.MX_FP4, LowBitMode.MX_FP4_SEQUENCE_V}:
         weights, denominator = pnq_unnormalized(shifted)
     else:
         weights = expcast_fp8(shifted) if quantized else unquantized
@@ -415,6 +530,189 @@ def _lowbit_attention_reference_impl(
     else:
         numerator = torch.matmul(weights_k, v)
     return (numerator / denominator).transpose(1, 2).to(query.dtype)
+
+
+def native_mxfp4_attention_status(device: torch.device) -> tuple[bool, str]:
+    """Report support for the in-tree SM12x ``tl.dot_scaled`` MXFP4 GEMM route."""
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False, "native MXFP4 attention requires a CUDA device"
+    capability = tuple(torch.cuda.get_device_capability(device))
+    if capability[0] != 12:
+        return False, "native MXFP4 attention currently requires SM12x Blackwell"
+    if importlib.util.find_spec("triton") is None:
+        return False, "native MXFP4 attention requires Triton"
+    try:
+        import triton.language as tl
+    except Exception as exc:  # pragma: no cover - depends on the installed CUDA runtime
+        return False, f"Triton import failed: {exc}"
+    if not hasattr(tl, "dot_scaled"):
+        return False, "installed Triton does not expose tl.dot_scaled"
+    import triton
+    match = re.match(r"(\d+)\.(\d+)", str(getattr(triton, "__version__", "")))
+    if match is None:
+        return False, "native MXFP4 attention cannot identify the Triton version"
+    major, minor = (int(match.group(1)), int(match.group(2)))
+    if (major, minor) < (3, 6):
+        return False, (
+            "native MXFP4 attention requires Triton 3.6 or newer; earlier SM120 "
+            "dot_scaled lowering decomposes MXFP4 into BF16 MMA"
+        )
+    return True, "SM12x Triton native FP4 dot_scaled MXFP4 GEMMs with eager softmax/denominator"
+
+
+def _load_native_mxfp4_matmul():
+    from mirai.core.models.compressed_weights.quantization.native_mxfp4_triton import native_mxfp4_matmul
+    return native_mxfp4_matmul
+
+
+def _execute_native_mxfp4_matmul(a: MXFP4UOSPayload, b: MXFP4UOSPayload) -> torch.Tensor:
+    if a.columns != b.columns or a.logical_columns != b.logical_columns:
+        raise ValueError("native MXFP4 operands require the same logical contraction width")
+    if a.codes.device.type != "cuda" or b.codes.device.type != "cuda":
+        raise RuntimeError("native MXFP4 attention requires CUDA payloads")
+    if a.codes.device != b.codes.device:
+        raise RuntimeError("native MXFP4 operands must share a CUDA device")
+    try:
+        matmul = _load_native_mxfp4_matmul()
+    except Exception as exc:
+        raise RuntimeError(f"native MXFP4 matmul implementation unavailable: {exc}") from exc
+    try:
+        output = matmul(a.codes, a.scales, b.codes, b.scales,
+                        rows=a.rows, features=b.rows, columns=a.columns)
+    except Exception as exc:
+        raise RuntimeError(f"native MXFP4 matmul execution failed: {exc}") from exc
+    if (not isinstance(output, torch.Tensor) or output.shape != (a.rows, b.rows)
+            or output.dtype != torch.float32 or output.device != a.codes.device):
+        raise RuntimeError("native MXFP4 matmul returned an invalid output layout, dtype, or device")
+    return output
+
+
+def _pnq_payload_and_denominator(shifted: torch.Tensor) -> tuple[MXFP4UOSPayload, torch.Tensor, torch.Tensor]:
+    payload = mxfp4_uos_pack(torch.exp(shifted.float()))
+    decoded = mxfp4_uos_unpack(payload).reshape(*shifted.shape[:-1], payload.columns)
+    weights = decoded[..., :shifted.shape[-1]]
+    return payload, weights, weights.sum(dim=-1, keepdim=True)
+
+
+def _mxfp4_native_attention_impl(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+    policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None,
+    sink: torch.Tensor | None, softcap: float, causal: bool,
+    window: tuple[int, int] | None, native_pv: bool,
+) -> torch.Tensor:
+    expected = LowBitMode.MX_FP4_SEQUENCE_V if native_pv else LowBitMode.MX_FP4
+    if query.is_cuda and torch.cuda.is_current_stream_capturing():
+        raise ValueError("native MXFP4 attention does not support CUDA graph capture")
+    _validate_inputs(query, key, value)
+    if policy.mode != expected:
+        raise ValueError(f"native MXFP4 attention policy requires {expected.value}")
+    if value.shape[-1] == 0:
+        raise ValueError("native MXFP4 attention requires at least one value channel")
+    if not math.isfinite(softcap):
+        raise ValueError("attention softcap must be finite")
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, sink) if t is not None):
+        raise ValueError("native MXFP4 attention is inference-only")
+    if sink is not None and (sink.ndim != 2 or sink.shape[1] != query.shape[2]):
+        raise ValueError("sink must have shape [sink_tokens, query_heads]")
+    batch, nq, hq, dim = query.shape
+    nk, hk = key.shape[1:3]
+    sink_count = 0 if sink is None else sink.shape[0]
+    if batch * hq * nq * (nk + sink_count) > policy.max_score_elements:
+        raise ValueError("native MXFP4 attention score budget exceeded")
+    available, reason = native_mxfp4_attention_status(query.device)
+    if not available:
+        raise RuntimeError(f"native MXFP4 attention unavailable: {reason}")
+
+    q = query.float().transpose(1, 2)
+    k, v = key.float().transpose(1, 2), value.float().transpose(1, 2)
+    factor = hq // hk
+    k, v = k.repeat_interleave(factor, 1), v.repeat_interleave(factor, 1)
+    q_payload = mxfp4_uos_pack(_hadamard(q))
+    k_payload = mxfp4_uos_pack(_hadamard(k))
+    if q_payload.columns != k_payload.columns:
+        raise RuntimeError("native MXFP4 Q/K payload widths diverged")
+    scores = torch.empty((batch, hq, nq, nk), device=query.device, dtype=torch.float32)
+    for batch_index in range(batch):
+        for head_index in range(hq):
+            q_start = (batch_index * hq + head_index) * nq
+            k_start = (batch_index * hq + head_index) * nk
+            scores[batch_index, head_index] = _execute_native_mxfp4_matmul(
+                _payload_row_slice(q_payload, q_start, q_start + nq),
+                _payload_row_slice(k_payload, k_start, k_start + nk),
+            )
+    scores = _logits(
+        q, k, original_dim=dim, attn_mask=attn_mask, permutation=None,
+        causal=causal, window=window, softcap=softcap,
+        precomputed_scores=scores / math.sqrt(dim),
+    )
+    shifted, _ = _weights(scores, sink)
+    p_payload, weights, denominator = _pnq_payload_and_denominator(shifted)
+    denominator = torch.where(denominator > 0, denominator, torch.ones_like(denominator))
+
+    if not native_pv:
+        weights_k = weights[..., :nk]
+        v_decoded = mxfp4_uos_quantize(v)
+        numerator = torch.matmul(weights_k, v_decoded)
+        return (numerator / denominator).transpose(1, 2).to(query.dtype)
+
+    value_width = int(v.shape[-1])
+    v_transposed = v.transpose(-1, -2)
+    if sink_count:
+        v_transposed = F.pad(v_transposed, (0, sink_count))
+    v_payload = mxfp4_uos_pack(v_transposed)
+    if p_payload.columns != v_payload.columns or p_payload.logical_columns != v_payload.logical_columns:
+        raise RuntimeError("native MXFP4 PNQ and sequence-axis V payload widths diverged")
+    numerator = torch.empty((batch, hq, nq, value_width), device=query.device, dtype=torch.float32)
+    for batch_index in range(batch):
+        for head_index in range(hq):
+            p_start = (batch_index * hq + head_index) * nq
+            v_start = (batch_index * hq + head_index) * value_width
+            numerator[batch_index, head_index] = _execute_native_mxfp4_matmul(
+                _payload_row_slice(p_payload, p_start, p_start + nq),
+                _payload_row_slice(v_payload, v_start, v_start + value_width),
+            )
+    return (numerator / denominator).transpose(1, 2).to(query.dtype)
+
+
+def mxfp4_native_qk_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+    policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
+    sink: torch.Tensor | None = None, softcap: float = 0.0,
+    causal: bool = False, window: tuple[int, int] | None = None,
+) -> torch.Tensor:
+    """Run packed-hardware MXFP4 QK with the reference channel-axis-V PV path.
+
+    This is deliberately named as a QK-native hybrid: PNQ quantization,
+    masks/sinks, denominator handling, and the channel-axis-V PV product retain
+    the ``mx_fp4`` reference semantics and eager execution.
+    """
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _mxfp4_native_attention_impl(
+            query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
+            softcap=softcap, causal=causal, window=window, native_pv=False,
+        )
+
+
+def mxfp4_sequence_v_native_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+    policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
+    sink: torch.Tensor | None = None, softcap: float = 0.0,
+    causal: bool = False, window: tuple[int, int] | None = None,
+) -> torch.Tensor:
+    """Run packed-hardware MXFP4 QK and PV for sequence-axis-V semantics.
+
+    V is quantized in blocks along the key-token axis so its scale axis matches
+    the PV contraction axis. That matches the pinned MXAttention provider axis,
+    not the channel-axis ``mx_fp4`` reference. Softmax, PNQ quantization, and
+    denominator normalization remain eager rather than fused into a monolithic
+    attention kernel.
+    """
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _mxfp4_native_attention_impl(
+            query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
+            softcap=softcap, causal=causal, window=window, native_pv=True,
+        )
 
 
 def lowbit_attention_reference(
@@ -446,7 +744,7 @@ def lowbit_varlen_attention(
     cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor,
     max_seqlen_q: int, max_seqlen_k: int, policy: LowBitAttentionPolicy,
     sink: torch.Tensor | None = None, softcap: float = 0.0,
-    kernel: bool = False,
+    kernel: bool | str = False,
 ) -> torch.Tensor:
     if any(t.ndim != 3 for t in (query, key, value)):
         raise ValueError("packed low-bit attention requires THD tensors")
@@ -468,7 +766,16 @@ def lowbit_varlen_attention(
             raise ValueError("invalid packed attention sequence lengths")
         if qb == qa:
             continue
-        function = execute_lowbit_kernel if kernel else lowbit_attention_reference
+        if kernel == "native_qk":
+            function = mxfp4_native_qk_attention
+        elif kernel == "native_sequence_v":
+            function = mxfp4_sequence_v_native_attention
+        elif kernel is True:
+            function = execute_lowbit_kernel
+        elif kernel is False:
+            function = lowbit_attention_reference
+        else:
+            raise ValueError(f"unknown packed low-bit attention implementation {kernel!r}")
         output.append(function(query[qa:qb].unsqueeze(0), key[ka:kb].unsqueeze(0),
                                value[ka:kb].unsqueeze(0), policy=policy, sink=sink,
                                softcap=softcap).squeeze(0))

@@ -132,7 +132,7 @@ Compute/param dtype ([`base.py`](mirai/core/models/base.py), models/*).
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `vc_fp8`, `mx_fp4`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `qk4v8_mpfa`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
+- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `qk4v8_mpfa`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
 
 Model-agnostic attention kernel policy. `auto` uses PyTorch SDPA for
 dense/masked attention; for packed variable-length attention it selects an
@@ -173,6 +173,14 @@ BF16 dense self-MHA with head dimension 128, and an SM100 or SM103 Linux
 environment with CUDA 13 and PyTorch 2.9 or newer. Masks, sinks, softcap, local
 windows, grouped-query attention, and training are unsupported. This interface
 is explicitly invoked from Python.
+
+`mx_fp4_native_qk` uses packed MXFP4 hardware QK and the channel-axis value
+quantization of `mx_fp4`. `mx_fp4_sequence_v` is a separate reference that
+quantizes values along the key sequence axis. Its `mx_fp4_sequence_v_native`
+counterpart uses packed MXFP4 GEMMs for QK and PV. Softmax, pre-normalization
+quantization and denominator handling run in PyTorch. The two native modes
+require CUDA SM12x and Triton 3.6 or newer with `tl.dot_scaled`; they are inference-only
+and apply the existing limit on materialized score elements.
 
 `vc_fp8_cuda` and `mx_fp4_cuda` select an explicitly registered kernel provider.
 They fail if none is registered or if the provider does not advertise the mode,

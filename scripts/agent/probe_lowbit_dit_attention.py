@@ -22,8 +22,10 @@ from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lea
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", action="append", required=True,
-                        choices=("vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "nvfp4_vsqa_native_qk",
-                                 "qk4v8_mpfa", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda", "flash4", "sage2"))
+                        choices=("vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v",
+                                 "mx_fp4_sequence_v_native", "vc_fp8_cuda", "mx_fp4_cuda",
+                                 "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa",
+                                 "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda", "flash4", "sage2"))
     parser.add_argument("--provider-factory", default="", help="Explicit module:factory for a kernel provider.")
     parser.add_argument("--tokens", type=int, default=512)
     parser.add_argument("--heads", type=int, default=4)
@@ -100,7 +102,9 @@ def run_probe(args: argparse.Namespace) -> None:
             scale = dense.square().mean().sqrt().clamp_min(1e-12)
             results.append({
                 "backend": backend,
-                "execution": ("eager_reference" if backend in {"vc_fp8", "mx_fp4", "nvfp4_vsqa", "qk4v8_mpfa"}
+                "execution": ("eager_reference" if backend in {"vc_fp8", "mx_fp4", "mx_fp4_sequence_v", "nvfp4_vsqa", "qk4v8_mpfa"}
+                              else "native_qk_eager_reference_pv" if backend == "mx_fp4_native_qk"
+                              else "native_qk_pv_eager_softmax" if backend == "mx_fp4_sequence_v_native"
                               else "native_qk_eager_vsqa" if backend == "nvfp4_vsqa_native_qk"
                               else "native_kernel"),
                 "median_ms": statistics.median(samples), "samples_ms": samples,
