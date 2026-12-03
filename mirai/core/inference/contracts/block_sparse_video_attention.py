@@ -928,7 +928,7 @@ def test_magi2_partial_park_gqa_sinks_and_softcap():
     assert not torch.allclose(actual, _dense(q, k, v, layout, sink=sink, softcap=1.7))
 
 
-def test_magi2_selector_rejects_west_and_mismatched_or_started_schedules():
+def test_magi2_selector_rejects_mismatched_or_started_schedules():
     from types import SimpleNamespace
 
     from mirai.core.models.magi2_preview.basa import (
@@ -938,8 +938,6 @@ def test_magi2_selector_rejects_west_and_mismatched_or_started_schedules():
     attention = SimpleNamespace(_mirai_attention_backend=None, sinks=torch.zeros(1, 2),
                                 config=SimpleNamespace(attn_softcap=1.0))
     transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
-    with pytest.raises(ValueError, match="WEST.*unsupported"):
-        bind_magi2_block_sparse(transformer, BlockSparsePolicy("spade", selector="west", west_prior_path="x"))
     bind_magi2_block_sparse(transformer, BlockSparsePolicy("spade", selector="icats"))
     with bind_magi2_block_sparse_run(transformer, 1) as run:
         video, audio = _magi2_native_schedulers()

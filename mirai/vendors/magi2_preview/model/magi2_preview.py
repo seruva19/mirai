@@ -2585,6 +2585,11 @@ class Attention(nn.Module):
         sin_emb, cos_emb = rope.tensor_split(2, -1)
         q = apply_rotary_emb_torch(q, cos_emb, sin_emb)
         k = apply_rotary_emb_torch(k, cos_emb, sin_emb)
+        west_capture = getattr(self, "_mirai_west_capture_run", None)
+        if west_capture is not None:
+            west_capture.observe(q, k, v, layout=modality_dispatcher._mirai_basa_layout,
+                                 layer=self._mirai_west_capture_layer, attention=self,
+                                 cp_split_sizes=cp_split_sizes)
         basa_execute = getattr(self, "_mirai_basa_execute", None)
         if basa_execute is not None:
             if self.training:

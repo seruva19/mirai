@@ -284,7 +284,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     def block_sparse_attention_run(self, seed):
         from mirai.core.models.magi2_preview.basa import bind_magi2_block_sparse_run
-        return bind_magi2_block_sparse_run(self.transformer, seed)
+        return bind_magi2_block_sparse_run(self.transformer, seed, pipeline=self)
     # Class-level defaults so every policy seam answers identically before
     # __init__ has run, which is how the weightless contract probes reach them.
     _refiner: Any | None = None
@@ -2226,6 +2226,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         cfg_schedule: CfgSchedule | None = None,
         diffusion_cache: DiffusionPredictionCache | None = None,
         block_sparse_run: Any = None,
+        sampling_geometry: tuple[int, int, int] | None = None,
     ) -> torch.Tensor:
         """Run the shipping joint video/audio Flow-UniPC sampler.
 
@@ -2294,6 +2295,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         shift = float(self.runtime_config.evaluation_config.shift)
         video_scheduler.set_timesteps(int(denoise_steps), device=device, shift=shift)
         audio_scheduler.set_timesteps(int(denoise_steps), device=device, shift=shift)
+        if block_sparse_run is not None and getattr(block_sparse_run, "requires_sampling_lineage", False):
+            if sampling_geometry is None:
+                raise ValueError("WEST MAGI-2 inference requires an explicit text-to-video geometry.")
+            block_sparse_run.configure_sampling(sampler=requested_solver, geometry=sampling_geometry,
+                                                cfg_scale=float(guidance_scale), solver=video_scheduler)
         if block_sparse_run is not None and block_sparse_run.selector is not None:
             from mirai.core.models.magi2_preview.basa import configure_magi2_selector_schedule
 
@@ -3189,6 +3195,13 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
                 "upwards."
             )
         return errors
+
+    def west_capture_consumer(self, pipeline):
+        from mirai.core.models.magi2_preview.basa import Magi2WestCaptureConsumer
+
+        if not isinstance(pipeline, Magi2PreviewPipeline):
+            raise ValueError("WEST MAGI-2 capture requires a MAGI-2 pipeline.")
+        return Magi2WestCaptureConsumer(pipeline)
 
     def generation_defaults(self) -> FamilyGenerationDefaults:
         from mirai.vendors.magi2_preview.pipeline.inference_engine import (

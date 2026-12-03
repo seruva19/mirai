@@ -493,6 +493,8 @@ def run_native_denoise_loop(
             **schedule_kwargs,
             **cache_kwargs,
             **({} if requested_cfg_mode is None else {"cfg_mode": requested_cfg_mode}),
+            **({"sampling_geometry": (int(request.frame_count), int(request.height), int(request.width))}
+               if getattr(block_sparse_run, "requires_native_sampling_geometry", False) else {}),
             **({"block_sparse_run": block_sparse_run} if block_sparse_run is not None else {}),
         )
         return sampled, []

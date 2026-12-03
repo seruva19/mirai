@@ -67,6 +67,13 @@ def calibrate_native_west(
         raise ValueError("WEST calibration requests must share sampler, geometry and CFG scale.")
     cfg, pipeline = session.cfg, session.pipeline
     inference = cfg.inference
+    provider = get_model_family_provider(str(cfg.model.type))
+    consumer = provider.west_capture_consumer(pipeline) if provider is not None else None
+    if consumer is None:
+        raise ValueError("This provider has no native WEST capture consumer.")
+    cfg_mode = getattr(consumer, "cfg_mode", "sequential")
+    if cfg_mode not in {"sequential", "batched", "paired"}:
+        raise ValueError("Invalid native WEST capture CFG mode.")
     if (not session.use_native or getattr(session, "_forward_fn", None) is not None
             or getattr(session, "_residency_strategy", "disabled") not in {"", "disabled"}
             or getattr(inference, "sparse_attention_mode", "dense") != "dense"
@@ -79,16 +86,12 @@ def calibrate_native_west(
             or getattr(inference, "diffusion_cache_threshold", 0.0)
             or getattr(inference, "moe_token_chunk_size", 0)
             or getattr(inference, "rhymeflow_keyframe_density", 1.0) != 1.0
-            or getattr(inference, "cfg_mode", "sequential") != "sequential"
+            or getattr(inference, "cfg_mode", "sequential") != cfg_mode
             or tuple(getattr(inference, "cfg_interval", (0.0, 1.0))) != (0.0, 1.0)
             or getattr(inference, "uncond_reuse_stride", 1) != 1
             or getattr(pipeline, "high_noise_model", None) is not None
             or getattr(pipeline, "uses_previous_clean_routing_guidance", lambda: False)()):
-        raise ValueError("WEST calibration requires resident dense native inference, sequential CFG and caches off.")
-    provider = get_model_family_provider(str(cfg.model.type))
-    consumer = provider.west_capture_consumer(pipeline) if provider is not None else None
-    if consumer is None:
-        raise ValueError("This provider has no native WEST capture consumer.")
+        raise ValueError(f"WEST calibration requires resident dense native inference, {cfg_mode} CFG and caches off.")
     model = pipeline.get_training_model()
     parameter = next(model.parameters(), None) if model is not None else None
     if parameter is None:
@@ -129,7 +132,7 @@ def calibrate_native_west(
                 pipeline=pipeline, prompt=request.prompt, negative_prompt=request.negative_prompt,
                 cfg_scale=float(request.cfg_scale), seed=request.seed, step=0, denoise_steps=request.steps,
                 scheduler=request.scheduler, solver_name=request.scheduler, frame_count=request.frames,
-                height=request.height, width=request.width, cfg_mode="sequential", block_sparse_run=run,
+                height=request.height, width=request.width, cfg_mode=cfg_mode, block_sparse_run=run,
             )
             run.finish()
     if accumulator.observations != expected:

@@ -14,7 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import ContextManager, Iterable, Protocol
+from typing import Callable, ContextManager, Iterable, Protocol
 import uuid
 
 import torch
@@ -261,10 +261,14 @@ class WestCalibrationAccumulator:
             raise ValueError("WEST calibration map byte limit exceeded before capture.")
         self.expected_grid, self.expected_heads = tuple(grid), tuple(heads)
 
-    def observe(self, request: BlockSparseRequest) -> None:
+    def observe(self, request: BlockSparseRequest, *, sink_logits: torch.Tensor | None = None,
+                softcap: float = 0.0) -> None:
         if self.observations >= self.max_observations:
             raise ValueError("WEST calibration observation limit exceeded.")
         request.validate()
+        _validate_attention_modifiers(request.query, sink_logits, softcap)
+        if sink_logits is not None and not bool(torch.isfinite(sink_logits).all()):
+            raise ValueError("WEST calibration requires finite sink logits.")
         if len(request.layout.samples) != 1:
             raise ValueError("WEST calibration requires a single video sample.")
         if self.grid is None:
@@ -295,7 +299,8 @@ class WestCalibrationAccumulator:
         for head in range(request.query.shape[1]):
             kh = head // (request.query.shape[1] // request.key.shape[1])
             sizes = torch.tensor([group.numel() for group in groups], device=request.query.device)
-            significance = torch.stack([_exact_mass(request, queries, groups, head, kh, sample.global_keys)
+            significance = torch.stack([_exact_mass(request, queries, groups, head, kh, sample.global_keys,
+                                                    sink_logits=sink_logits, softcap=softcap)
                                         / sizes for queries in groups])
             order = torch.argsort(significance.flatten(), descending=True, stable=True).cpu()
             ranks = torch.empty(len(groups) ** 2, dtype=torch.float64)
@@ -458,7 +463,8 @@ class SelectorRun:
     """One clip's selector state, partitioned by CFG branch and layer."""
 
     def __init__(self, selector: str, clip: str, *, prior: WestPrior | None = None,
-                 block_size: int = 16, max_bytes: int = 64 * 1024 * 1024):
+                 block_size: int = 16, max_bytes: int = 64 * 1024 * 1024,
+                 west_modifier_guard: Callable | None = None):
         if (selector not in SELECTORS or not clip or type(block_size) is not int or block_size < 1
                 or type(max_bytes) is not int or max_bytes < 1 or (selector == "west") != (prior is not None)):
             raise ValueError("Invalid selector, clip, prior, or resource bound.")
@@ -467,6 +473,9 @@ class SelectorRun:
             if prior.block_size != block_size:
                 raise ValueError("WEST block size differs from calibration.")
         self.selector, self.clip, self.prior = selector, clip, prior
+        if west_modifier_guard is not None and (selector != "west" or not callable(west_modifier_guard)):
+            raise ValueError("WEST modifier validation requires a family-owned guard.")
+        self.west_modifier_guard = west_modifier_guard
         self.block_size, self.max_bytes = block_size, max_bytes
         self.schedule: tuple[float, ...] = ()
         self.states: dict[tuple[str, int], dict] = {}
@@ -489,8 +498,11 @@ class SelectorRun:
                   sink_logits: torch.Tensor | None = None, softcap: float = 0.0) -> torch.Tensor:
         request.validate()
         _validate_attention_modifiers(request.query, sink_logits, softcap)
-        if self.selector == "west" and (sink_logits is not None or softcap):
-            raise ValueError("WEST priors do not support sink logits or softcap.")
+        if self.selector == "west":
+            if self.west_modifier_guard is not None:
+                self.west_modifier_guard(request, sink_logits, softcap)
+            elif sink_logits is not None or softcap:
+                raise ValueError("WEST modifiers require matching family-owned lineage.")
         if (request.clip != self.clip or not self.schedule or request.step >= len(self.schedule)
                 or request.layout.tokens > 1024):
             raise ValueError("Selector clip or schedule lineage mismatch.")

@@ -1614,8 +1614,7 @@ Agnes and
 MAGI-2 retain grouped-query attention; MAGI-2 also retains per-head sink logits
 and softcap. Separate refiners,
 compiled execution, competing caches, MAGI-2 sampler graphs and ESEA are
-unsupported. Agnes supports the modular selectors; MAGI-2 supports the six
-non-WEST modular selectors. ALLOT remains LingBot-only and supports the built-in selectors
+unsupported. Agnes and MAGI-2 support the modular selectors. ALLOT remains LingBot-only and supports the built-in selectors
 under the restrictions below. The default executor is eager; an optional
 FlexAttention executor is described under `bsa_execution_planner`.
 `hva_triton` is not a valid backend or mode. HVA clip state is bounded,
@@ -1685,11 +1684,9 @@ and uses the shared block-sparse executor with up to 1024 packed tokens. LingBot
 supports all seven selectors. Agnes supports all seven selectors in sequential
 text-to-video inference. Agnes configures each
 clip's selector from its active UniPC sigma schedule and keeps state by CFG
-branch and layer. WEST requires a matching Agnes calibration artifact. MAGI-2
-supports PARK, GSRS, iCATS, MC-Sparse, PSA and EG-Sparse with the same packed
-CFG restrictions; it validates matching video and audio Flow-UniPC FP32 sigma
-schedules and uses their nonterminal sigmas. MAGI-2 WEST is unsupported because
-there is no matching sink-aware calibration artifact.
+branch and layer. WEST requires a matching family calibration artifact. MAGI-2
+uses the same packed CFG restrictions for all seven selectors; it validates matching
+video and audio Flow-UniPC FP32 sigma schedules and uses their nonterminal sigmas.
 Valid conditioning keys remain visible to visual queries;
 conditioning queries see all valid keys, and padding is excluded from key sets.
 
@@ -1718,7 +1715,7 @@ overhead or quality claim follows from the reference implementation.
 
 WEST requires a versioned offline threshold-map artifact and does no online
 search. `scripts/tools/calibrate_west.py` captures post-projection,
-post-position-encoding attention from complete native LingBot or Agnes denoising
+post-position-encoding attention from complete native LingBot, Agnes or MAGI-2 preview denoising
 trajectories. Use a dense native inference configuration and a disjoint JSON
 calibration split; for example:
 
@@ -1734,20 +1731,25 @@ python scripts/tools/calibrate_west.py --config dense.toml --manifest calibratio
 
 Use the same `--checkpoint`, `--adapter`, `--lora-scale`, `--lora-format`, and
 `--merge` settings as inference, when applicable. The native producer requires
-resident eager inference, sequential CFG, one denoiser and caches off. LingBot
-uses the dense eager block-attention reference; Agnes keeps its native packed
-attention path. Capture is limited to 1,024 packed tokens, including video,
+resident eager inference, one denoiser and caches off. LingBot and Agnes use
+sequential CFG; MAGI-2 uses batched CFG with separately evaluated packed branches.
+LingBot uses the dense eager block-attention reference; Agnes and MAGI-2 retain
+their native packed attention paths. Capture is limited to 1,024 packed tokens, including video,
 audio and text. Agnes requires `scheduler="unipc"`, CFG scale at least 1, and
 the same CFG branch inventory at every step; model options, audio geometry and
-adapter scales must match calibration. It streams observations rather than retaining Q/K, and
+adapter scales must match calibration. MAGI-2 requires `scheduler="unipc"`, finite CFG
+scale greater than 1, static guidance without reference media, matching native
+sampling settings, native attention backend and adapter state, BF16 attention values,
+and matching sinks, softcap and GQA topology.
+Condenser and dynamic expert adapters are unsupported. It streams observations rather than retaining Q/K, and
 checks a configurable budget for the estimated map-materialization working set
 before capture. Its report gives retained CPU map tensor bytes and the estimate;
 neither is a measurement of total process or GPU memory. File and map value
 limits also apply. The artifact binds model tensors, adapter settings, the
 calibration split, grid, layer and head topology, sampler, exact timestep
 schedule, geometry, CFG scale, branch and block size. Version 1 artifacts with
-shared branch maps remain readable by LingBot. Agnes requires its branch-specific
-native artifact. The lower-level `build_west_prior` accepts
+shared branch maps remain readable by LingBot. Agnes and MAGI-2 require their own branch-specific
+native artifacts. The lower-level `build_west_prior` accepts
 an iterable of `BlockSparseRequest` observations and produces that shared-map
 format. Runtime rejects lineage mismatches and rows with no block below the
 configured density. The path must be empty unless

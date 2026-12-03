@@ -236,6 +236,82 @@ def test_west_streaming_limits_and_branch_specific_maps(tmp_path):
         bound.configure_sampling(sampler="euler", geometry=(1, 8, 8), cfg_scale=2., solver=EulerFlowSolver())
 
 
+def test_west_observation_uses_exact_sink_and_softcap_mass_and_rejects_unproven_modifiers():
+    from mirai.core.models.bsa_selectors import WestCalibrationAccumulator
+
+    request = _request(grid=(1, 1, 4), density=1.)
+    sink = torch.tensor([[2., -1.], [-.5, 1.]])
+    accumulator = WestCalibrationAccumulator(model_sha256="a" * 64, calibration_sha256="b" * 64,
+                                              sigmas=(1.,), block_size=2)
+    accumulator.observe(request, sink_logits=sink, softcap=1.3)
+    groups = list(request.layout.samples[0].video.split(2))
+    all_keys = torch.cat((*groups, request.layout.samples[0].global_keys))
+    for head in range(2):
+        scores = []
+        for queries in groups:
+            logits = request.query[queries, head] @ request.key[all_keys, head].T / (3 ** .5)
+            probabilities = torch.cat((1.3 * torch.tanh(logits / 1.3),
+                                       sink[:, head].expand(len(queries), -1)), dim=-1).softmax(-1)
+            scores.extend((probabilities[:, :2].sum(-1).mean() / 2,
+                           probabilities[:, 2:4].sum(-1).mean() / 2))
+        order = torch.argsort(torch.stack(scores), descending=True, stable=True)
+        ranks = torch.empty(4, dtype=torch.float64)
+        ranks[order] = torch.arange(1, 5, dtype=torch.float64) / 4
+        torch.testing.assert_close(accumulator.maps["0:0"][head], ranks.reshape(2, 2))
+    with pytest.raises(ValueError, match="finite sink"):
+        accumulator.observe(request, sink_logits=torch.full_like(sink, float("nan")))
+    run = SelectorRun("west", "clip", prior=accumulator.finish(), block_size=2)
+    run.configure_schedule((1.,))
+    with pytest.raises(ValueError, match="family-owned lineage"):
+        run.attention(request, torch.ones_like(request.key), sink_logits=sink, softcap=1.3)
+
+
+def test_native_west_calibration_uses_the_provider_cfg_mode(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from mirai.core.training.calibration.west import WestCalibrationRequest, calibrate_native_west
+
+    model = torch.nn.Linear(1, 1).eval()
+    pipeline = SimpleNamespace(get_training_model=lambda: model)
+    inference = SimpleNamespace(cfg_mode="batched")
+    cfg = SimpleNamespace(inference=inference, model=SimpleNamespace(type="test", path=""),
+                          memory=SimpleNamespace())
+    session = SimpleNamespace(cfg=cfg, pipeline=pipeline, use_native=True)
+    calls = []
+
+    class Consumer:
+        cfg_mode = "batched"
+
+        def source_fingerprint(self): return "a" * 64
+        def adapter_signature(self): return "c" * 64
+        def layer_count(self): return 1
+        def capture_shape(self, geometry): return (1, 1, 1), (1,)
+        def calibration_solver(self, **kwargs): return SimpleNamespace(timesteps=torch.tensor([1.]))
+
+        @contextmanager
+        def bind(self, accumulator, seed):
+            yield SimpleNamespace(accumulator=accumulator, finish=lambda: None)
+
+    consumer = Consumer()
+    monkeypatch.setattr("mirai.core.training.calibration.west.get_model_family_provider",
+                        lambda _: SimpleNamespace(west_capture_consumer=lambda _: consumer))
+
+    def denoise(**kwargs):
+        calls.append(kwargs["cfg_mode"])
+        sample = BasaSample(torch.tensor([0]), torch.tensor([1]), torch.tensor([1]), (1, 1, 1))
+        q = torch.ones(2, 1, 1)
+        for branch in ("cond", "uncond"):
+            kwargs["block_sparse_run"].accumulator.observe(
+                BlockSparseRequest(q, q, BasaLayout((sample,), 2), branch=branch))
+
+    monkeypatch.setattr("mirai.core.training.preview.preview.run_native_denoise_loop", denoise)
+    request = WestCalibrationRequest("p", "n", 1, 1, 2., 1, 16, 16, "unipc")
+    result = calibrate_native_west(session, requests=[request], output_path=tmp_path / "prior.json", block_size=1)
+    assert calls == ["batched"] and result.observations == 2
+    inference.cfg_mode = "sequential"
+    with pytest.raises(ValueError, match="batched CFG"):
+        calibrate_native_west(session, requests=[request], output_path=tmp_path / "wrong.json", block_size=1)
+
+
 @pytest.fixture
 def west_device_lease(device):
     if device != "cuda":

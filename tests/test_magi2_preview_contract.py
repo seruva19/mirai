@@ -95,6 +95,125 @@ def test_magi2_sparse_binding_reaches_native_transformer(mode, monkeypatch) -> N
     assert not run.state._states and not run.generators
 
 
+def _west_test_pipeline(model):
+    evaluation = types.SimpleNamespace(
+        shift=3., audio_txt_guidance_scale=2., cfg_trick_value=2., dynamic_cfg_cutoff_value=2.,
+        skimmed_cfg_scale=1., cfg_rescale=0., use_cfg_trick=False, cfg_trick_start_frame=0,
+        use_dynamic_cfg=False, dynamic_cfg_start_t=0, use_skimmed_cfg_linear=False,
+        use_ref_for_uncond=False, use_negative_prompt=True,
+    )
+    return types.SimpleNamespace(
+        transformer=model, get_training_model=lambda: model, runtime_config=types.SimpleNamespace(
+            evaluation_config=evaluation), options=types.SimpleNamespace(audio_tokens=1),
+        data_proxy=types.SimpleNamespace(config="test", t_patch_size=1, patch_size=1),
+        preview_latent_geometry=lambda **kwargs: (8, 1, 1, 1),
+    )
+
+
+def test_magi2_west_capture_keeps_native_attention_and_binds_lineage(tmp_path, monkeypatch):
+    from mirai.core.models.block_sparse_video_attention import BlockSparsePolicy
+    from mirai.core.models.bsa_selectors import WestCalibrationAccumulator
+    from mirai.core.models.magi2_preview.basa import (
+        Magi2WestCaptureConsumer, bind_magi2_block_sparse, bind_magi2_block_sparse_run,
+        configure_magi2_selector_schedule,
+    )
+    from mirai.vendors.magi2_preview.model.magi2_preview import VarlenHandler
+    from mirai.vendors.magi2_preview.pipeline.sampler import FlowUniPCMultistepScheduler
+
+    model, x, coords, modalities, _, time_values = _fixed_layout_model_and_inputs(monkeypatch)
+    model.block.layers[0].attention.config.attn_softcap = 1.5
+    model._west_test_adapter = LowRankWeight((2, 2), rank=1, alpha=1).eval()
+    pipeline = _west_test_pipeline(model)
+    consumer = Magi2WestCaptureConsumer(pipeline)
+    geometry = (1, 16, 16)
+    with pytest.raises(ValueError, match="CFG scale"):
+        consumer.calibration_solver(sampler="unipc", steps=1, geometry=geometry, cfg_scale=1., device="cpu")
+    calibration = consumer.calibration_solver(sampler="unipc", steps=1, geometry=geometry,
+                                               cfg_scale=2., device="cpu")
+    sigmas = tuple(float(value) for value in calibration.timesteps.tolist())
+    accumulator = WestCalibrationAccumulator(
+        model_sha256=consumer.source_fingerprint(), calibration_sha256="b" * 64, sigmas=sigmas,
+        block_size=1, branches=("cond", "uncond"), sampler="unipc", geometry=geometry,
+        cfg_scale=2., adapter_sha256=consumer.adapter_signature())
+    accumulator.preflight(*consumer.capture_shape(geometry))
+    offsets = torch.tensor([0, 3], dtype=torch.int32)
+    varlen = VarlenHandler(offsets, offsets.clone(), 3, 3)
+    args = (x[:3], coords[:3], modalities[:3], varlen, time_values[:3])
+    video, audio = FlowUniPCMultistepScheduler(), FlowUniPCMultistepScheduler()
+    for scheduler in (video, audio):
+        scheduler.set_timesteps(1, device="cpu", shift=3.)
+    with torch.inference_mode():
+        dense = model(*args)
+        with consumer.bind(accumulator, 5) as run:
+            run.configure_sampling(sampler="unipc", geometry=geometry, cfg_scale=2., solver=video)
+            configure_magi2_selector_schedule(run, video, audio, 1)
+            for branch in ("cond", "uncond"):
+                run.begin_branch(0, branch)
+                actual = model(*args)
+                run.end_branch()
+                torch.testing.assert_close(actual, dense, rtol=0, atol=0)
+            run.finish()
+    assert accumulator.observations == 2
+    assert not hasattr(model, "_mirai_block_sparse_run")
+    assert not hasattr(model.block.layers[0].attention, "_mirai_west_capture_run")
+    prior = accumulator.finish()
+    path = tmp_path / "magi2-west.json"
+    prior.save(path)
+    bind_magi2_block_sparse(model, BlockSparsePolicy("spade", density=1., selector="west",
+                                                     west_prior_path=str(path)))
+    with torch.inference_mode(), bind_magi2_block_sparse_run(model, 5, pipeline=pipeline) as run:
+        run.configure_sampling(sampler="unipc", geometry=geometry, cfg_scale=2., solver=video)
+        configure_magi2_selector_schedule(run, video, audio, 1)
+        run.begin_branch(0, "cond")
+        actual = model(*args)
+        run.end_branch()
+        torch.testing.assert_close(actual, dense, rtol=.03, atol=.03)
+        model.block.layers[0].attention.config.attn_softcap = 2.5
+        with pytest.raises(ValueError, match="settings changed"):
+            run.west_adapter_guard()
+        model.block.layers[0].attention.config.attn_softcap = 1.5
+    assert not hasattr(model, "_mirai_block_sparse_run")
+    assert not run.selector.states and not run.selector.schedule
+    model._west_test_adapter.runtime_scale = .5
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        with bind_magi2_block_sparse_run(model, 5, pipeline=pipeline):
+            pass
+    model._west_test_adapter.runtime_scale = 1.
+    pipeline.runtime_config.evaluation_config.audio_txt_guidance_scale = 3.
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        with bind_magi2_block_sparse_run(model, 5, pipeline=pipeline):
+            pass
+
+
+def test_magi2_west_capture_cleans_up_incomplete_and_rejects_mismatched_schedules(monkeypatch):
+    from mirai.core.models.bsa_selectors import WestCalibrationAccumulator
+    from mirai.core.models.magi2_preview.basa import Magi2WestCaptureConsumer, configure_magi2_selector_schedule
+    from mirai.vendors.magi2_preview.pipeline.sampler import FlowUniPCMultistepScheduler
+
+    model, *_ = _fixed_layout_model_and_inputs(monkeypatch)
+    consumer = Magi2WestCaptureConsumer(_west_test_pipeline(model))
+    geometry = (1, 16, 16)
+    video, audio = FlowUniPCMultistepScheduler(), FlowUniPCMultistepScheduler()
+    for scheduler in (video, audio):
+        scheduler.set_timesteps(2, device="cpu", shift=3.)
+    accumulator = WestCalibrationAccumulator(
+        model_sha256=consumer.source_fingerprint(), calibration_sha256="b" * 64,
+        sigmas=tuple(float(v) for v in video.sigmas[:-1].tolist()), block_size=1,
+        branches=("cond", "uncond"), sampler="unipc", geometry=geometry, cfg_scale=2.,
+        adapter_sha256=consumer.adapter_signature())
+    with pytest.raises(RuntimeError, match="interrupt"):
+        with consumer.bind(accumulator, 3) as run:
+            run.configure_sampling(sampler="unipc", geometry=geometry, cfg_scale=2., solver=video)
+            audio.sigmas[1] *= .9
+            with pytest.raises(ValueError, match="schedules must match"):
+                configure_magi2_selector_schedule(run, video, audio, 2)
+            with pytest.raises(ValueError, match="incomplete"):
+                run.finish()
+            raise RuntimeError("interrupt")
+    assert not hasattr(model, "_mirai_block_sparse_run")
+    assert all(not hasattr(layer.attention, "_mirai_west_capture_run") for layer in model.block.layers)
+
+
 def test_magi2_sparse_prediction_preserves_sampler_cfg_and_cleans_up_on_error(monkeypatch) -> None:
     from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
     from mirai.vendors.magi2_preview.pipeline.preview_data_proxy import CFGConfig, SamplerInput
