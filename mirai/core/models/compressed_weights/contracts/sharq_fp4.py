@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sys
+import types
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -13,11 +16,13 @@ from mirai.core.models.compressed_weights.quantization.microscaling_quant import
     quantize_microscaling,
 )
 from mirai.core.models.compressed_weights.quantization.sharq_fp4 import (
+    _load_native_provider,
     sharq_decompose,
     sharq_grouped_fp4,
     sharq_weight_scale_views,
 )
 from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import GroupedFP4Payload
+from mirai.core.moe.runtime import gemm
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
 
 
@@ -26,6 +31,51 @@ def _payload(k=32, n=8):
     packed = [quantize_microscaling("nvfp4", torch.randn(n, k) * scale) for scale in (1, 2, 4)]
     return GroupedFP4Payload(torch.stack([x[0] for x in packed]), torch.stack([x[1] for x in packed]),
                              torch.stack([x[2] for x in packed]), packed[0][3])
+
+
+def test_native_provider_rejects_official_extension_as_implicit_fallback(monkeypatch):
+    monkeypatch.setitem(sys.modules, "mirai_sharq_provider", None)
+    official = types.SimpleNamespace(
+        fused_sparse_residual_quantize_x=lambda *args: pytest.fail("unexpected fallback")
+    )
+    monkeypatch.setitem(sys.modules, "sharq_ops", official)
+    with pytest.raises(RuntimeError, match="official sharq_ops fused preparation uses different activation quantization"):
+        _load_native_provider()
+
+    def provider(*args):
+        return None
+
+    monkeypatch.setitem(sys.modules, "mirai_sharq_provider", types.SimpleNamespace(grouped_nvfp4_v1=provider))
+    assert _load_native_provider() is provider
+    monkeypatch.setitem(sys.modules, "mirai_sharq_provider", types.SimpleNamespace())
+    with pytest.raises(RuntimeError, match="does not expose grouped_nvfp4_v1"):
+        _load_native_provider()
+
+
+def test_native_backend_probe_reports_official_numerical_incompatibility(monkeypatch):
+    monkeypatch.setattr(gemm, "_cuda_capability", lambda device: (12, 0))
+    monkeypatch.setattr(gemm.importlib.util, "find_spec", lambda name: None)
+    device = types.SimpleNamespace(type="cuda")
+    probe = gemm.probe_backend("sharq_nvfp4_sm120", device=device)
+    assert not probe.available
+    assert "mirai_sharq_provider.grouped_nvfp4_v1" in probe.reason
+    assert "different activation quantization" in probe.reason
+    assert "rounds to BF16 before the residual" in probe.reason
+    monkeypatch.setattr(gemm.importlib.util, "find_spec", lambda name: object())
+    assert gemm.probe_backend("sharq_nvfp4_sm120", device=device).available
+    monkeypatch.setattr(gemm, "_cuda_capability", lambda device: (8, 0))
+    assert not gemm.probe_backend("sharq_nvfp4_sm120", device=device).available
+
+
+def test_pair48_small_group_decodes_to_zero():
+    rows = torch.zeros((1, 128), dtype=torch.bfloat16)
+    rows[0, 0], rows[0, 32] = 1.0, 2.0 ** -20
+    result = sharq_decompose(rows, selector="pair48")
+    assert result.sparse[0, 32].item() == 0.0
+    assert result.residual[0, 32].item() == 0.0
+    scale = rows.float().abs().amax() / (448.0 * 6.0)
+    normalized = (rows.float() / scale).to(torch.bfloat16)
+    assert normalized[0, 32].item() / (2.0 ** -9) == 1.3125
 
 
 def test_element_and_pair_selectors_ties_and_partial_tuple():

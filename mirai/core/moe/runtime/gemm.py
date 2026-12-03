@@ -216,7 +216,12 @@ def probe_backend(name: str, *, device=None) -> BackendProbe:
         if _cuda_capability(device) != (12, 0):
             return BackendProbe(name, False, "sharq_nvfp4_sm120 requires CUDA SM120")
         if importlib.util.find_spec("mirai_sharq_provider") is None:
-            return BackendProbe(name, False, "sharq_nvfp4_sm120 requires the SharQ provider")
+            return BackendProbe(
+                name, False,
+                "sharq_nvfp4_sm120 requires mirai_sharq_provider.grouped_nvfp4_v1; "
+                "official sharq_ops fused preparation uses different activation quantization "
+                "and its sparse GEMM rounds to BF16 before the residual",
+            )
         return BackendProbe(name, True, "SM120 SharQ provider detected; geometry is validated on use")
     if name == "sm120_grouped_fp8_fp4":
         if device is not None and getattr(device, "type", None) != "cuda":

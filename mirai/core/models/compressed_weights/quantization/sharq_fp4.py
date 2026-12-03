@@ -110,6 +110,21 @@ def sharq_decompose(inputs: torch.Tensor, *, selector: str = "element24") -> Sha
     return SharQDecomposition(mask, sparse, residual)
 
 
+def _load_native_provider():
+    try:
+        import mirai_sharq_provider
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            "SharQ SM120 requires mirai_sharq_provider.grouped_nvfp4_v1; "
+            "official sharq_ops fused preparation uses different activation quantization; "
+            "its sparse GEMM rounds to BF16 before the residual"
+        ) from exc
+    provider = getattr(mirai_sharq_provider, "grouped_nvfp4_v1", None)
+    if not callable(provider):
+        raise RuntimeError("SharQ SM120 provider does not expose grouped_nvfp4_v1")
+    return provider
+
+
 def _native_forward(inputs, payload, ends, selector):
     """Call the optional grouped_nvfp4_v1 provider with logical scale views.
 
@@ -131,13 +146,7 @@ def _native_forward(inputs, payload, ends, selector):
     views = sharq_weight_scale_views(payload)
     if not inputs.shape[0]:
         return inputs.new_empty((0, n))
-    try:
-        import mirai_sharq_provider
-    except (ImportError, OSError) as exc:
-        raise RuntimeError("SharQ SM120 provider is not installed") from exc
-    provider = getattr(mirai_sharq_provider, "grouped_nvfp4_v1", None)
-    if not callable(provider):
-        raise RuntimeError("SharQ SM120 provider does not expose grouped_nvfp4_v1")
+    provider = _load_native_provider()
     result = provider(inputs, payload.codes, views.sparse, views.dense, views.global_scales, ends)
     if not isinstance(result, torch.Tensor) or result.shape != (inputs.shape[0], n) or result.device != inputs.device or result.dtype != inputs.dtype:
         raise RuntimeError("SharQ SM120 provider returned an incompatible output")

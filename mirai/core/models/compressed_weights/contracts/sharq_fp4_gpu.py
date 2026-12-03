@@ -9,7 +9,7 @@ import types
 import pytest
 import torch
 
-from mirai.core.models.compressed_weights.quantization.sharq_fp4 import sharq_grouped_fp4
+from mirai.core.models.compressed_weights.quantization.sharq_fp4 import sharq_decompose, sharq_grouped_fp4
 from mirai.core.models.compressed_weights.quantization.sharq_fp4_artifact import (
     quantize_sharq_shared_weight, transform_packed_state_sharq,
 )
@@ -19,6 +19,28 @@ from mirai.core.models.compressed_weights.packed.packed_state import (
     export_compressed_weights_packed_state, load_compressed_weights_packed_state,
 )
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120")
+def test_sm120_official_prepare_underflow_differs_from_mirai_v1():
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires CUDA SM120")
+    if importlib.util.find_spec("sharq_ops") is None:
+        pytest.skip("requires the official sharq_ops extension")
+    import sharq_ops
+
+    # https://github.com/actypedef/SharQ/blob/3cc584fe48e32e59c8b4e37323470dcdd606bb11/model/quantize.py
+    # https://github.com/actypedef/SharQ/blob/3cc584fe48e32e59c8b4e37323470dcdd606bb11/kernels/src/fused_sparse_prepare.cu
+    rows = torch.zeros((1, 128), device="cuda", dtype=torch.bfloat16)
+    rows[0, 0], rows[0, 32] = 1.0, 2.0 ** -20
+    reference = sharq_decompose(rows, selector="pair48")
+    assert reference.sparse[0, 32].item() == 0.0
+    assert reference.residual[0, 32].item() == 0.0
+
+    scale = rows.float().abs().amax() / (448.0 * 6.0)
+    normalized = (rows.float() / scale).to(torch.bfloat16)
+    sparse_codes, _, _, _ = sharq_ops.fused_sparse_residual_quantize_x_debug(normalized, 128)
+    assert int(sparse_codes[0, 16].item()) & 0x0F == 3
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120")
