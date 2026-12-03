@@ -407,6 +407,236 @@ def test_cecar_post_access_updates_branch_history_and_lru_only_after_success():
         run.observed("layer", owner)
 
 
+def _cecar_reuse_fixture(names=("layer",)):
+    from mirai.core.models.lingbot_video.cecar import CecarRun
+
+    cache = ExpertDeviceCache(1024)
+    layouts = {name: ExpertCacheLayout(name, ("w1", "w2"), (0, 1, 2)) for name in names}
+    owners = {name: SimpleNamespace(
+        expert_cache_availability=lambda device, layout=layouts[name]:
+            capture_cache_availability(cache, layout, device),
+    ) for name in names}
+    ffns = {name: SimpleNamespace(router=SimpleNamespace(
+        score_func="softmax", e_score_correction_bias=torch.zeros(3), n_group=1,
+    )) for name in names}
+    layers = [(name, ffns[name], owners[name]) for name in names]
+    return CecarRun(layers, _trained_artifact(), torch.device("cpu"), cache), layouts, ffns, owners
+
+
+def _cecar_select(run, name, ffn, owner, logits):
+    gates = logits.softmax(-1)
+    native = logits.topk(2, dim=-1).indices
+    return run.select(name, ffn, owner, logits, native, training=False,
+                      native_gate_scores=gates, native_top_weights=gates.gather(-1, native),
+                      valid_token_mask=None, route_scope_mask=None, norm_topk_prob=False, route_scale=1.0)
+
+
+def _cecar_access(cache, layout, selected):
+    for physical in selected.indices.unique().tolist():
+        for key in layout.keys(physical, "cpu"):
+            if cache.get(key) is None:
+                cache.put(key, (torch.ones(1), torch.ones(1)))
+
+
+def test_cecar_reuses_scores_per_layer_branch_and_run_with_fresh_oracle(monkeypatch):
+    from mirai.core.models.lingbot_video import cecar
+
+    names = ("layer_a", "layer_b")
+    run, layouts, ffns, owners = _cecar_reuse_fixture(names)
+    oracle = copy.deepcopy(run.scorer)
+    calls = []
+    run.scorer.register_forward_hook(lambda *_args: calls.append(1))
+    supplied_scores = []
+    select_impl = cecar.cecar_logit_selection
+    priority_calls = []
+    reprioritize_impl = run.cache.reprioritize_ready
+
+    def capture_scores(*args, **kwargs):
+        supplied_scores.append(kwargs["eviction_scores"].detach().clone())
+        return select_impl(*args, **kwargs)
+
+    def capture_priorities(priorities, *, generation):
+        priority_calls.append(dict(priorities))
+        reprioritize_impl(priorities, generation=generation)
+
+    monkeypatch.setattr(cecar, "cecar_logit_selection", capture_scores)
+    monkeypatch.setattr(run.cache, "reprioritize_ready", capture_priorities)
+    for step in range(3):
+        for branch in ("cond", "uncond"):
+            run.begin_branch(step, branch)
+            for name in names:
+                logits = (torch.tensor([[2.1, 1.8, 0.1]]) if branch == "cond"
+                          else torch.tensor([[0.1, 1.8, 2.1]]))
+                if step == 2:
+                    logits = logits.roll(1, dims=-1)
+                gates = logits.softmax(-1)
+                native = logits.topk(2, dim=-1).indices
+                before = owners[name].expert_cache_availability("cpu")
+                history = run.histories.get((name, branch))
+                if history is None:
+                    history = ReuseHistory(sequence=f"{name}/{branch}", generation=run.generation,
+                                           physical_experts=3)
+                with torch.no_grad():
+                    expected_scores = oracle(history.features(), capacity=run.artifact.capacity,
+                                             capacity_scale=run.artifact.capacity_scale)
+                    expected = cecar_logit_selection(
+                        logits, gates, native, gates.gather(-1, native), availability=before,
+                        expected_generation=run.generation, eviction_scores=expected_scores,
+                        margin_index=run.artifact.margin_index, strength=run.artifact.strength,
+                        normalize=False, choice_transform=lambda adjusted: adjusted.softmax(dim=-1),
+                    )
+                count_before = len(calls)
+                selected = _cecar_select(run, name, ffns[name], owners[name], logits)
+                assert len(calls) - count_before == (1 if step == 0 else 0)
+                torch.testing.assert_close(supplied_scores[-1], expected_scores, rtol=0, atol=0)
+                assert torch.equal(selected.indices, expected.indices)
+                assert torch.equal(selected.weights, expected.weights)
+
+                _cecar_access(run.cache, layouts[name], selected)
+                after = owners[name].expert_cache_availability("cpu")
+                order_before = list(run.cache._entries)
+                run.observed(name, owners[name])
+                assert len(calls) - count_before == (2 if step == 0 else 1)
+                with torch.no_grad():
+                    fresh = oracle(run.histories[(name, branch)].features(), capacity=run.artifact.capacity,
+                                   capacity_scale=run.artifact.capacity_scale).tolist()
+                priorities = {key: fresh[physical] for physical in range(3)
+                              for key in layouts[name].keys(physical, "cpu") if key in after.ready_keys}
+                assert priority_calls[-1] == priorities
+                ordered = iter(sorted((key for key in order_before if key in priorities),
+                                      key=lambda key: -priorities[key]))
+                assert list(run.cache._entries) == [next(ordered) if key in priorities else key
+                                                    for key in order_before]
+            run.end_branch()
+        if step == 0:
+            assert run.histories[("layer_a", "cond")].counts != run.histories[("layer_a", "uncond")].counts
+
+    from mirai.core.models.lingbot_video.cecar import CecarRun
+
+    next_run = CecarRun(run.layers, run.artifact, torch.device("cpu"), run.cache)
+    next_calls = []
+    next_run.scorer.register_forward_hook(lambda *_args: next_calls.append(1))
+    next_run.begin_branch(0, "cond")
+    _cecar_select(next_run, names[0], ffns[names[0]], owners[names[0]], torch.tensor([[2.1, 1.8, 0.1]]))
+    assert len(next_calls) == 1
+    assert next_run.histories[(names[0], "cond")].counts == [0, 0, 0]
+    with torch.no_grad():
+        initial = oracle(next_run.histories[(names[0], "cond")].features(), capacity=run.artifact.capacity,
+                         capacity_scale=run.artifact.capacity_scale)
+    torch.testing.assert_close(supplied_scores[-1], initial, rtol=0, atol=0)
+
+
+def test_cecar_cached_scores_preserve_fresh_layout_and_generation_checks():
+    run, layouts, ffns, owners = _cecar_reuse_fixture()
+    logits = torch.tensor([[2.1, 1.8, 0.1]])
+    run.begin_branch(0, "cond")
+    selected = _cecar_select(run, "layer", ffns["layer"], owners["layer"], logits)
+    _cecar_access(run.cache, layouts["layer"], selected)
+    run.observed("layer", owners["layer"])
+    run.end_branch()
+    run.begin_branch(1, "cond")
+    changed = ExpertCacheLayout("layer", ("w1", "w2"), (0, 1, 3))
+    owner = SimpleNamespace(expert_cache_availability=lambda device:
+                            capture_cache_availability(run.cache, changed, device))
+    with pytest.raises(ValueError, match="layouts"):
+        _cecar_select(run, "layer", ffns["layer"], owner, logits)
+    run.cache.clear()
+    with pytest.raises(ValueError, match="generation"):
+        _cecar_select(run, "layer", ffns["layer"], owners["layer"], logits)
+
+
+def test_cecar_score_consumers_cannot_change_later_predictions(monkeypatch):
+    from mirai.core.models.lingbot_video import cecar
+
+    run, layouts, ffns, owners = _cecar_reuse_fixture()
+    select_impl = cecar.cecar_logit_selection
+    supplied_scores = []
+
+    def consume_scores(*args, **kwargs):
+        scores = kwargs["eviction_scores"]
+        supplied_scores.append(scores.detach().clone())
+        result = select_impl(*args, **kwargs)
+        scores.fill_(-1)
+        return result
+
+    monkeypatch.setattr(cecar, "cecar_logit_selection", consume_scores)
+    logits = torch.tensor([[2.1, 1.8, 0.1]])
+    for step in range(3):
+        run.begin_branch(step, "cond")
+        selected = _cecar_select(run, "layer", ffns["layer"], owners["layer"], logits)
+        _cecar_access(run.cache, layouts["layer"], selected)
+        run.observed("layer", owners["layer"])
+        run.end_branch()
+    assert all(bool((scores >= 0).all()) for scores in supplied_scores)
+
+
+@pytest.mark.parametrize(("observed_dtype", "select_dtype"), [
+    (None, torch.bfloat16), (torch.bfloat16, None), (torch.bfloat16, torch.float16),
+])
+def test_cecar_recomputes_scores_when_autocast_changes(monkeypatch, observed_dtype, select_dtype):
+    from mirai.core.models.lingbot_video import cecar
+
+    run, layouts, ffns, owners = _cecar_reuse_fixture()
+    oracle = copy.deepcopy(run.scorer)
+    calls = []
+    run.scorer.register_forward_hook(lambda *_args: calls.append(1))
+    supplied_scores = []
+    select_impl = cecar.cecar_logit_selection
+
+    def capture_scores(*args, **kwargs):
+        supplied_scores.append(kwargs["eviction_scores"].detach().clone())
+        return select_impl(*args, **kwargs)
+
+    monkeypatch.setattr(cecar, "cecar_logit_selection", capture_scores)
+    logits = torch.tensor([[2.1, 1.8, 0.1]])
+    run.begin_branch(0, "cond")
+    with torch.autocast("cpu", enabled=observed_dtype is not None, dtype=observed_dtype or torch.bfloat16):
+        selected = _cecar_select(run, "layer", ffns["layer"], owners["layer"], logits)
+        _cecar_access(run.cache, layouts["layer"], selected)
+        run.observed("layer", owners["layer"])
+    run.end_branch()
+    run.begin_branch(1, "cond")
+    with torch.autocast("cpu", enabled=select_dtype is not None, dtype=select_dtype or torch.bfloat16):
+        with torch.no_grad():
+            fresh = oracle(run.histories[("layer", "cond")].features(), capacity=run.artifact.capacity,
+                           capacity_scale=run.artifact.capacity_scale)
+        count_before = len(calls)
+        _cecar_select(run, "layer", ffns["layer"], owners["layer"], logits)
+    assert len(calls) == count_before + 1
+    assert supplied_scores[-1].dtype == fresh.dtype
+    torch.testing.assert_close(supplied_scores[-1], fresh, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("failure", ["score", "reprioritize"])
+def test_cecar_does_not_publish_stale_scores_after_observation_failure(monkeypatch, failure):
+    run, layouts, ffns, owners = _cecar_reuse_fixture()
+    calls = []
+    run.scorer.register_forward_hook(lambda *_args: calls.append(1))
+    logits = torch.tensor([[2.1, 1.8, 0.1]])
+    run.begin_branch(0, "cond")
+    selected = _cecar_select(run, "layer", ffns["layer"], owners["layer"], logits)
+    _cecar_access(run.cache, layouts["layer"], selected)
+    run.observed("layer", owners["layer"])
+    run.end_branch()
+    run.begin_branch(1, "cond")
+    _cecar_select(run, "layer", ffns["layer"], owners["layer"], logits)
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("injected failure")
+
+    with monkeypatch.context() as patch:
+        if failure == "score":
+            patch.setattr(run.scorer, "forward", fail)
+        else:
+            patch.setattr(run.cache, "reprioritize_ready", fail)
+        with pytest.raises(RuntimeError, match="injected failure"):
+            run.observed("layer", owners["layer"])
+    assert run.histories[("layer", "cond")].step == 2
+    count_before = len(calls)
+    _cecar_select(run, "layer", ffns["layer"], owners["layer"], logits)
+    assert len(calls) == count_before + 1
+
+
 def test_cecar_replacement_preserves_ties_and_rejects_stale_generation():
     cache = ExpertDeviceCache(1024)
     keys = [("layer:w1", i, "cpu") for i in range(3)]

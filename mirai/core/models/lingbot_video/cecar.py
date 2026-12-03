@@ -117,6 +117,12 @@ def require_cecar_execution_signature(artifact: ReusePredictorArtifact, pipeline
         raise ValueError("CECAR predictor expert execution settings do not match its training traces.")
 
 
+def _score_context(device: torch.device) -> tuple[bool, torch.dtype | None, str]:
+    enabled = torch.is_autocast_enabled(device.type)
+    return (enabled, torch.get_autocast_dtype(device.type) if enabled else None,
+            torch.get_float32_matmul_precision())
+
+
 class CecarRun:
     def __init__(self, layers: list[tuple[str, Any, Any]], artifact: ReusePredictorArtifact,
                  device: torch.device, cache: Any) -> None:
@@ -126,6 +132,7 @@ class CecarRun:
         self.branch = ""
         self.step = -1
         self.histories: dict[tuple[str, str], ReuseHistory] = {}
+        self._predictions: dict[tuple[str, str], tuple[torch.Tensor, tuple[bool, torch.dtype | None, str]]] = {}
         self.pending: dict[str, tuple[CacheAvailability, torch.Tensor]] = {}
         self.visited: set[str] = set()
         self.next_step = {"cond": 0, "uncond": 0}
@@ -160,9 +167,11 @@ class CecarRun:
         if before.generation != self.generation or count < 1:
             raise ValueError("CECAR expert layout or cache generation changed.")
         key = (name, self.branch)
-        sequence = f"{name}/{self.branch}"
-        history = self.histories.setdefault(key, ReuseHistory(sequence=sequence, generation=self.generation,
-                                                               physical_experts=count))
+        history = self.histories.get(key)
+        if history is None:
+            history = ReuseHistory(sequence=f"{name}/{self.branch}", generation=self.generation,
+                                   physical_experts=count)
+            self.histories[key] = history
         router = ffn.router
         def choices(adjusted: torch.Tensor) -> torch.Tensor:
             scores = adjusted.softmax(dim=-1) if router.score_func == "softmax" else adjusted.sigmoid()
@@ -170,8 +179,12 @@ class CecarRun:
             return router._group_limited_choice_scores(scores) if int(router.n_group or 1) > 1 else scores
 
         with torch.no_grad():
-            predicted = self.scorer(history.features().to(logits.device), capacity=self.artifact.capacity,
-                                    capacity_scale=self.artifact.capacity_scale)
+            cached = self._predictions.pop(key, None)
+            if cached is not None and cached[0].device == logits.device and cached[1] == _score_context(logits.device):
+                predicted = cached[0]
+            else:
+                predicted = self.scorer(history.features().to(logits.device), capacity=self.artifact.capacity,
+                                        capacity_scale=self.artifact.capacity_scale)
             routes = cecar_logit_selection(
                 logits, native_gate_scores, indices, native_top_weights, availability=before,
                 expected_generation=self.generation, eviction_scores=predicted,
@@ -185,19 +198,24 @@ class CecarRun:
     def observed(self, name: str, owner: Any) -> None:
         if name not in self.pending or not self.branch:
             raise RuntimeError("CECAR observed an unpaired expert access.")
+        key = (name, self.branch)
+        self._predictions.pop(key, None)
         before, indices = self.pending.pop(name)
         after = owner.expert_cache_availability(self.device)
-        history = self.histories[(name, self.branch)]
+        history = self.histories[key]
         history.record_executed(indices.unique().cpu().tolist(), before=before, after=after,
                                 sequence=f"{name}/{self.branch}")
         with torch.no_grad():
+            score_context = _score_context(self.device)
             scores = self.scorer(history.features().to(self.device), capacity=self.artifact.capacity,
-                                 capacity_scale=self.artifact.capacity_scale).cpu().tolist()
-        priorities = {key: scores[physical] for physical in set(before.layout.logical_to_physical)
+                                 capacity_scale=self.artifact.capacity_scale).detach()
+            cpu_scores = scores.cpu().tolist()
+        priorities = {key: cpu_scores[physical] for physical in set(before.layout.logical_to_physical)
                       if physical is not None for key in before.layout.keys(physical, str(self.device))
                       if key in after.ready_keys}
         self.cache.reprioritize_ready(priorities, generation=self.generation)
         self.visited.add(name)
+        self._predictions[key] = (scores, score_context)
 
 
 @contextmanager
