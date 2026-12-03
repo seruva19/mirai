@@ -1892,6 +1892,24 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             and variant not in SCRATCH_VARIANTS
         )
         load_packed_state = bool(packed_state_path)
+        self._vsqa_base_fingerprint = None
+        self._vsqa_checkpoint_version = 2
+        packed_base_identity = None
+        if self._vsqa_policy is not None:
+            if router_repair_artifact_path:
+                raise ValueError("VSQA base lineage does not support router repair artifacts.")
+            if load_packed_state:
+                if self._moe_optimization_policy.packed_state_preload not in {"ram", "pinned"}:
+                    raise ValueError("VSQA packed base lineage requires RAM or pinned preload; disk streaming is unsupported.")
+                from mirai.core.models.lingbot_video.vsqa_lineage import PackedBaseIdentity
+
+                packed_base_identity = PackedBaseIdentity(packed_state_path, {
+                    "transformer_config": self.transformer_config,
+                    "quantization": self._frozen_weight_quantization,
+                    "nvfp4_scale_rule": self._nvfp4_scale_rule,
+                })
+            elif load_quantized_experts or self._frozen_weight_quantization not in {"", "none", "off", "disabled"}:
+                raise ValueError("VSQA base lineage requires a materialized base or a resident packed artifact, not on-load quantization.")
         if load_packed_state:
             scheme = str(getattr(memory_config, "frozen_weight_quantization", "") or "").strip().lower()
             strategy = normalize_compressed_weights_strategy(
@@ -1961,6 +1979,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 )
         else:
             _initialize_scratch_weights(self.transformer)
+        if self._vsqa_policy is not None:
+            if packed_base_identity is not None:
+                packed_base_identity.validate_loaded()
+                self._vsqa_base_fingerprint = packed_base_identity.fingerprint
+            else:
+                from mirai.core.models.lingbot_video.vsqa_lineage import materialized_base_fingerprint
+
+                self._vsqa_base_fingerprint = materialized_base_fingerprint(self.transformer)
         if self._vsqa_policy is not None:
             from mirai.core.models.nvfp4_sparse_attention import VSQACoarseGate
 
@@ -3545,11 +3571,14 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 "max_score_elements": policy.max_score_elements}
 
     def _export_vsqa_training_state(self) -> dict[str, Any]:
-        return {"version": 1, "policy": self._vsqa_policy_lineage(),
-                "step": self.transformer._mirai_vsqa_step,
-                "gates": {name: {key: value.detach().cpu().clone()
-                                  for key, value in gate.state_dict().items()}
-                          for name, gate in self._vsqa_gates().items()}}
+        state = {"version": self._vsqa_checkpoint_version, "policy": self._vsqa_policy_lineage(),
+                 "step": self.transformer._mirai_vsqa_step,
+                 "gates": {name: {key: value.detach().cpu().clone()
+                                   for key, value in gate.state_dict().items()}
+                           for name, gate in self._vsqa_gates().items()}}
+        if self._vsqa_checkpoint_version == 2:
+            state["base_fingerprint"] = self._vsqa_base_fingerprint
+        return state
 
     def _validate_vsqa_training_state(self, state: dict[str, Any]) -> dict[str, Any] | None:
         if self._vsqa_policy is None:
@@ -3565,10 +3594,15 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             and len(saved_policy["cube"]) == 3
             and all(type(value) is int for value in saved_policy["cube"])
         )
-        if (not isinstance(saved, dict) or type(saved.get("version")) is not int or saved["version"] != 1
+        if (not isinstance(saved, dict) or type(saved.get("version")) is not int or saved["version"] not in {1, 2}
                 or not policy_types_match or saved_policy != expected_policy
                 or type(saved.get("step")) is not int or saved["step"] < 0):
             raise ValueError("VSQA checkpoint is missing or has incompatible curriculum lineage.")
+        if saved["version"] == 1:
+            if self._vsqa_inference:
+                raise ValueError("VSQA inference requires a v2 checkpoint with verified base lineage; v1 is training-resume only.")
+        elif saved.get("base_fingerprint") != self._vsqa_base_fingerprint:
+            raise ValueError("VSQA checkpoint base weight lineage does not match the loaded model.")
         if self._vsqa_inference and "model_type" in state and state["model_type"] != "lingbot-video":
             raise ValueError("VSQA checkpoint model family does not match LingBot.")
         if self._vsqa_inference and saved["step"] <= self._vsqa_policy.sparse_start_step:
@@ -3748,6 +3782,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         lora_init = validate_lora_initializer(
             str(getattr(adapter_config, "lora_init", "kaiming"))
         )
+        if self._vsqa_policy is not None and lora_init in {"pissa", "lora_ga"}:
+            raise ValueError("VSQA base lineage does not support initializers that modify base weights.")
         previous_lora_init = self._lora_init
         use_lora_fa = bool(getattr(adapter_config, "use_lora_fa", False))
         use_dora = bool(getattr(adapter_config, "use_dora", False))
@@ -5320,9 +5356,10 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 gate.load_state_dict(vsqa_state["gates"][name], strict=True)
                 gate._mirai_vsqa_name = name
             self.set_vsqa_training_progress(step=vsqa_state["step"])
+            self._vsqa_checkpoint_version = vsqa_state["version"]
             if self._vsqa_inference:
                 self.transformer._mirai_vsqa_loaded_lineage = (
-                    f"lingbot-vsqa:v1:{vsqa_state['step']}:"
+                    f"lingbot-vsqa:v2:{vsqa_state['base_fingerprint']}:{vsqa_state['step']}:"
                     f"{self._vsqa_policy.cube}:{self._vsqa_policy.sparsity!r}"
                 )
 
@@ -5397,6 +5434,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         return list(validate_expert_tensor_specs(specs))
 
     def configure_moe_optimization_policy(self, policy: MoEOptimizationPolicy) -> None:
+        if self._vsqa_policy is not None and policy.router_quantization != "disabled":
+            raise ValueError("VSQA base lineage does not support runtime router quantization.")
         if policy.expert_cpu_offload_policy != "static_tokens":
             raise ValueError("LingBot does not implement heterogeneous expert scheduling.")
         if policy.moe_expert_autograd == "relay_per_expert":
@@ -5657,6 +5696,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             raise ValueError("Expert input scales require the floating-source precision-plan path.")
         if self.has_quantized_frozen_weights():
             return
+        if self._vsqa_policy is not None:
+            raise ValueError("VSQA base lineage does not support runtime base quantization.")
         expert_formats = None
         expert_tensor_formats = None
         scale_targets = None
@@ -6501,6 +6542,11 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
     def load_state_dict(self, state: dict[str, Any], strict: bool = True):
         if self._vsqa_inference:
             self.transformer._mirai_vsqa_loaded_lineage = None
+        if self._vsqa_policy is not None and isinstance(state, dict) and (
+            state.get("adapter_type") in {"selected_expert", "sparse_delta"}
+            or isinstance(state.get("transformer"), dict)
+        ):
+            raise ValueError("VSQA base lineage does not permit replacing base weights from a checkpoint.")
         if isinstance(state, dict) and state.get("adapter_type") == "selected_expert":
             raw_plan = state.get("selected_expert_plan")
             if not isinstance(raw_plan, dict) or not raw_plan:
@@ -6649,6 +6695,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         ):
             self.load_adapter_state(state)
             return None
+        if self._vsqa_policy is not None:
+            raise ValueError("VSQA base lineage requires an adapter checkpoint.")
         payload = state.get("transformer") if isinstance(state, dict) else None
         if isinstance(payload, dict):
             return self.transformer.load_state_dict(payload, strict=bool(strict))

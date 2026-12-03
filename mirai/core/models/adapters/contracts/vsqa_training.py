@@ -6,7 +6,7 @@ import math
 import pytest
 import torch
 
-from mirai.config.schema import AdapterConfig, ModelConfig, ModelParams, TrainingConfig
+from mirai.config.schema import AdapterConfig, MemoryConfig, ModelConfig, ModelParams, TrainingConfig
 from mirai.core.models.lingbot_video.pipeline import LingBotVideoPipeline
 from mirai.core.models.nvfp4_sparse_attention import (
     VSQACoarseGate, VSQATrainingContext, VSQATrainingPolicy, _nvfp4,
@@ -26,8 +26,8 @@ def _policy(**updates):
     return VSQATrainingPolicy(**values)
 
 
-def _pipeline(tmp_path, *, enabled=True):
-    torch.manual_seed(741)
+def _pipeline(tmp_path, *, enabled=True, base_seed=741):
+    torch.manual_seed(base_seed)
     options = {} if enabled is None else dict(
         vsqa_training=enabled, vsqa_cube=[1, 1, 2], vsqa_sparsity=.5,
         vsqa_quant_start_step=2, vsqa_sparse_start_step=4,
@@ -165,6 +165,8 @@ def test_lora_gate_checkpoint_and_safetensors_round_trip(tmp_path):
             gate.bias.fill_(.25)
         assert all(parameter.requires_grad for parameter in gate.parameters())
     state = pipeline.state_dict()
+    assert state["vsqa_training"]["version"] == 2
+    assert state["vsqa_training"]["base_fingerprint"].startswith("sha256:")
     for convert in (adapter_state_to_kohya, adapter_state_to_diffusers):
         with pytest.raises(ValueError, match="safetensors extension"):
             convert(state)
@@ -178,6 +180,7 @@ def test_lora_gate_checkpoint_and_safetensors_round_trip(tmp_path):
     for path in (pt_path, safe_path):
         restored = _pipeline(tmp_path)
         restored.load_adapter_state(normalize_adapter_state(load_adapter_payload(path)))
+        assert restored.state_dict()["vsqa_training"]["base_fingerprint"] == state["vsqa_training"]["base_fingerprint"]
         restored.validate_vsqa_resume_step(restored.state_dict(), 7)
         for name, gate in restored._vsqa_gates().items():
             torch.testing.assert_close(gate.scale, pipeline._vsqa_gates()[name].scale)
@@ -194,6 +197,100 @@ def test_lora_gate_checkpoint_and_safetensors_round_trip(tmp_path):
         _pipeline(tmp_path).load_adapter_state(broken)
     with pytest.raises(ValueError, match="requires model.params.vsqa_training"):
         _pipeline(tmp_path, enabled=False).load_adapter_state(state)
+
+
+def test_base_fingerprint_rejects_different_weights_and_ignores_mutable_state(tmp_path):
+    source = _pipeline(tmp_path)
+    source.set_vsqa_training_progress(step=7)
+    original = source.state_dict()["vsqa_training"]["base_fingerprint"]
+    with torch.no_grad():
+        next(parameter for name, parameter in source.transformer.named_parameters()
+             if "lora_" in name).add_(1)
+        next(iter(source._vsqa_gates().values())).scale.add_(1)
+        source.transformer.blocks[0].ffn.router.e_score_correction_bias.add_(1)
+    state = source.state_dict()
+    assert state["vsqa_training"]["base_fingerprint"] == original
+    restored = _pipeline(tmp_path)
+    restored.load_adapter_state(state)
+    assert restored.state_dict()["vsqa_training"]["base_fingerprint"] == original
+    with pytest.raises(ValueError, match="base weight lineage"):
+        _pipeline(tmp_path, base_seed=742).load_adapter_state(state)
+
+
+def test_v1_resume_remains_v1_without_claiming_verified_base(tmp_path):
+    state = _pipeline(tmp_path).state_dict()
+    state["vsqa_training"]["version"] = 1
+    del state["vsqa_training"]["base_fingerprint"]
+    restored = _pipeline(tmp_path, base_seed=742)
+    restored.load_adapter_state(state)
+    resumed = restored.state_dict()["vsqa_training"]
+    assert resumed["version"] == 1
+    assert "base_fingerprint" not in resumed
+    path = tmp_path / "legacy.safetensors"
+    save_kohya_adapter_safetensors(path, adapter_state=restored.state_dict(), rank=2,
+                                  alpha=2., target_modules=["to_q"], model_path=str(tmp_path))
+    saved = normalize_adapter_state(load_adapter_payload(path))["vsqa_training"]
+    assert saved["version"] == 1 and "base_fingerprint" not in saved
+
+
+def test_packed_identity_hashes_once_and_detects_changes_during_load(tmp_path, monkeypatch):
+    from mirai.core.models.lingbot_video import vsqa_lineage
+
+    path = tmp_path / "base.safetensors"
+    path.write_bytes(b"packed base")
+    fingerprint = vsqa_lineage.packed_artifact_fingerprint
+    calls = []
+
+    def counted(candidate):
+        calls.append(candidate)
+        return fingerprint(candidate)
+
+    monkeypatch.setattr(vsqa_lineage, "packed_artifact_fingerprint", counted)
+    identity = vsqa_lineage.PackedBaseIdentity(str(path), {"format": "int8"})
+    identity.validate_loaded()
+    identity.validate_loaded()
+    assert len(calls) == 1
+    path.write_bytes(b"changed packed base")
+    with pytest.raises(ValueError, match="changed while loading"):
+        identity.validate_loaded()
+
+
+def test_resident_packed_base_lineage_includes_residual_weights(tmp_path):
+    from mirai.core.models.compressed_weights import (
+        load_compressed_weights_packed_tensors, read_compressed_weights_packed_state_manifest,
+        save_compressed_weights_packed_state, save_compressed_weights_packed_tensors,
+    )
+
+    model = copy.deepcopy(_pipeline(tmp_path, enabled=False).model_config)
+    base = LingBotVideoPipeline(model)
+    base.enable_quantized_frozen_weights("int8", strategy="compressed_weights")
+    path = save_compressed_weights_packed_state(tmp_path / "base.safetensors", base.transformer)
+    tensors = load_compressed_weights_packed_tensors(path)
+    manifest = read_compressed_weights_packed_state_manifest(path)
+    residual = next(name for name in manifest["residual_tensors"] if name.endswith("scale_shift_table"))
+    key = manifest["residual_tensors"][residual]
+    tensors[key] = tensors[key].clone().add_(1)
+    other = save_compressed_weights_packed_tensors(tmp_path / "other.safetensors", tensors, manifest)
+    model.params.vsqa_training = True
+
+    def packed(candidate, preload="ram"):
+        memory = MemoryConfig(frozen_weight_quantization="int8",
+                              frozen_weight_packed_state_path=str(candidate),
+                              packed_state_preload=preload)
+        pipeline = LingBotVideoPipeline(model, memory_config=memory)
+        pipeline.set_adapter_config(AdapterConfig(rank=2, alpha=2.))
+        return pipeline
+
+    source = packed(path)
+    source.set_vsqa_training_progress(step=5)
+    state = source.state_dict()
+    restored = packed(path, preload="pinned")
+    restored.load_adapter_state(state)
+    assert restored.state_dict()["vsqa_training"]["base_fingerprint"] == state["vsqa_training"]["base_fingerprint"]
+    with pytest.raises(ValueError, match="base weight lineage"):
+        packed(other).load_adapter_state(state)
+    with pytest.raises(ValueError, match="disk streaming"):
+        packed(path, preload="off")
 
 
 def test_native_packed_isolation_checkpointed_gate_and_lora_gradients(tmp_path):

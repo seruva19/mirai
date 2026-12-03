@@ -27,11 +27,11 @@ def _trained_state(tmp_path):
     return source, source.state_dict()
 
 
-def _inference_pipeline(source, backend="nvfp4_vsqa"):
+def _inference_pipeline(source, backend="nvfp4_vsqa", *, base_seed=741):
     model = copy.deepcopy(source.model_config)
     model.params.vsqa_training = False
     model.attention_backend = backend
-    torch.manual_seed(741)
+    torch.manual_seed(base_seed)
     pipeline = LingBotVideoPipeline(model)
     pipeline.set_adapter_config(AdapterConfig(rank=2, alpha=2.))
     with torch.no_grad():
@@ -87,7 +87,25 @@ def test_lingbot_safetensors_restores_inference_gates_and_eager_backend(tmp_path
     assert torch.isfinite(output).all()
 
 
-@pytest.mark.parametrize("damage", ["missing", "gate", "field", "shape", "nan", "policy", "step", "family"])
+def test_inference_rejects_different_base_and_legacy_lineage(tmp_path):
+    source, state = _trained_state(tmp_path)
+    wrong = _inference_pipeline(source, base_seed=742)
+    with pytest.raises(ValueError, match="base weight lineage"):
+        wrong.load_adapter_state(state)
+    with pytest.raises(ValueError, match="complete trained gate"):
+        wrong.prepare_inference_runtime()
+
+    legacy = copy.deepcopy(state)
+    legacy["vsqa_training"]["version"] = 1
+    del legacy["vsqa_training"]["base_fingerprint"]
+    pipeline = _inference_pipeline(source)
+    with pytest.raises(ValueError, match="v2 checkpoint"):
+        pipeline.load_adapter_state(legacy)
+    with pytest.raises(ValueError, match="complete trained gate"):
+        pipeline.prepare_inference_runtime()
+
+
+@pytest.mark.parametrize("damage", ["missing", "gate", "field", "shape", "nan", "policy", "step", "family", "base"])
 def test_lingbot_rejects_bad_checkpoint_and_disarms_prior_gate(tmp_path, damage):
     source, good = _trained_state(tmp_path)
     pipeline = _inference_pipeline(source)
@@ -112,6 +130,8 @@ def test_lingbot_rejects_bad_checkpoint_and_disarms_prior_gate(tmp_path, damage)
             state["policy"]["sparsity"] = .7
         elif damage == "step":
             state["step"] = state["policy"]["sparse_start_step"]
+        elif damage == "base":
+            state.pop("base_fingerprint")
     with pytest.raises(ValueError, match="VSQA"):
         pipeline.load_adapter_state(broken)
     with pytest.raises(ValueError, match="complete trained gate"):

@@ -585,6 +585,8 @@ def _restore_mirai_scaling_metadata(
                 "gates": {name: {field: vsqa_tensors[f"{vsqa_prefix}{name}.{field}"]
                                  for field in ("scale", "bias")} for name in names},
             }
+            if description["version"] == 2:
+                restored["vsqa_training"]["base_fingerprint"] = description["base_fingerprint"]
         except (TypeError, KeyError, ValueError, json.JSONDecodeError) as exc:
             raise ValueError("Incomplete or invalid VSQA safetensors extension.") from exc
     lineage = payload.get("__mirai_adapter_lineage__")
@@ -666,10 +668,12 @@ def _append_structural_adapter_safetensors_state(
             for field, value in values.items():
                 tensors[f"mirai_vsqa_gate.{name}.{field}"] = value.detach().cpu().contiguous()
         try:
+            description = {"version": vsqa["version"], "policy": vsqa["policy"],
+                           "step": vsqa["step"], "gates": names}
+            if vsqa["version"] == 2:
+                description["base_fingerprint"] = vsqa["base_fingerprint"]
             metadata["mirai_vsqa_training"] = json.dumps(
-                {"version": vsqa["version"], "policy": vsqa["policy"],
-                 "step": vsqa["step"], "gates": names},
-                sort_keys=True, separators=(",", ":"),
+                description, sort_keys=True, separators=(",", ":"),
             )
         except (TypeError, KeyError, ValueError) as exc:
             raise ValueError("VSQA adapter lineage is invalid.") from exc

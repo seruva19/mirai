@@ -215,13 +215,13 @@ config. The checkpoint must contain every finite per-layer gate with matching
 shapes and curriculum lineage, and its committed step must be greater than
 `vsqa_sparse_start_step`. Use `inference.cfg_mode="sequential"`; packed batches,
 padding masks, sharding, competing sparse attention policies, RhymeFlow, a
-separate refiner, fused QKV and compiled execution are unsupported. VSQA's v1
-adapter extension does not fingerprint the base weights, so it cannot detect a
-different same-topology base checkpoint. The user must pair the adapter with
-its training base. Other model families do not supply a VSQA layout and fail
-explicitly. The separate `model.params.vsqa_training` path provides bounded
-LoRA adaptation. Quality evaluation requires paired held-out video generation;
-synthetic timing does not establish quality.
+separate refiner, fused QKV and compiled execution are unsupported. Inference
+requires a v2 adapter with a matching frozen-base fingerprint; v1 adapters do
+not establish base identity and cannot use these explicit backends. Other model
+families do not supply a VSQA layout and fail explicitly. The separate
+`model.params.vsqa_training` path provides bounded LoRA adaptation. Quality
+evaluation requires paired held-out video generation; synthetic timing does not
+establish quality.
 
 `nvfp4_vsqa_native_qk` is an experimental, inference-only SM120 option for the
 same bounded sparse VSQA request, with nonzero sparsity. It quantizes Q/K with
@@ -364,9 +364,22 @@ an adaptation for joint video/text attention. Packed samples are isolated.
 This reference materializes dense scores and is not a native sparse kernel;
 its score limit is an element bound, not a byte or peak-memory guarantee. It
 does not implement JetDiffusion's layer-reconstruction, ODE or DMD objectives.
-LoRA and gate weights, policy lineage, and the committed stage step are saved in
-native adapters and the Mirai extension of Kohya safetensors; other software
-may not consume that extension. Restore requires the same VSQA policy. EMA,
+LoRA and gate weights, policy lineage, frozen-base identity, and the committed
+stage step are saved in native adapters and the Mirai extension of Kohya
+safetensors; other software may not consume that extension. A v2 restore requires
+the same VSQA policy and the same loaded base. Materialized bases are fingerprinted
+once before adapter injection, excluding mutable router correction biases. For
+packed bases the identity covers the exact packed artifact, including its
+residual tensors, and the transformer representation; the artifact must remain
+unchanged during loading. Subsequent adapter, gate and router-state updates do
+not change the captured identity. Base weights must remain frozen after loading.
+VSQA packed artifacts require `packed_state_preload="ram"` or `"pinned"`;
+disk streaming, on-load or runtime base quantization, router quantization, router
+repair artifacts, base-replacing checkpoints and PiSSA/LoRA-GA initialization are
+unsupported. Device placement and later dtype conversion do not re-fingerprint
+the base. Legacy v1 checkpoints can resume training under their existing policy,
+but remain v1 on export and cannot establish the base identity needed for
+explicit VSQA inference. A new v2 training run is required for that route. EMA,
 compilation, fused QKV, alternate sparse/backward policies, FlashInfer QK/RoPE,
 RhymeFlow and the separate refiner are unsupported. The trained gate remains
 available during ordinary inference and is applied at the saved sparse stage.
