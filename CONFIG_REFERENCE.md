@@ -3506,6 +3506,10 @@ same named MoE-write contract. It does not run during inference or validation.
 Compare adapter baseline and candidate on held-out prompts, guidance scales,
 training cost, and peak device/host memory before adopting it.
 
+The standalone MAGI-2 empty-Qwen artifact described in the
+[MAGI-2 guide](model_support/magi2_preview.md#empty-prompt-qwen-artifact) is opt-in
+and does not itself enable SAGE training.
+
 Built-in `training.policy_options.representation_preservation` enables a
 default-off frozen-reference cosine objective inspired by
 [MoE-ViE](https://arxiv.org/abs/2608.17402). Set `enabled=true`, a finite

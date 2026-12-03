@@ -721,6 +721,33 @@ first run. Because the family declares native cache encoding,
 `dataset.preprocess_raw_media_to_pt` defers to the same encoder instead of the
 generic media preprocessor.
 
+### Empty-prompt Qwen artifact
+
+An optional standalone artifact retains the native Qwen3.5 encoder's output
+for the literal empty string together with the actual token IDs and attention
+mask. It does not enable SAGE training or change native CFG behavior. MAGI-2's
+native CFG path without a negative prompt uses zero text tokens; that path does
+not require this artifact.
+
+To encode with the installed snapshot and then load the resulting CPU tensors:
+
+```bash
+python -m mirai.core.models.magi2_preview.empty_conditioning \
+  --model-path /path/to/magi2-snapshot \
+  --output /path/to/empty-qwen.safetensors --device cuda
+python -c 'from mirai.core.models.magi2_preview.empty_conditioning import load_magi2_empty_conditioning; c = load_magi2_empty_conditioning("/path/to/empty-qwen.safetensors", model_path="/path/to/magi2-snapshot"); b = c.batch(2); print(b["magi2"].shape, b["text_mask"].shape)'
+```
+
+The producer uses the same raw-string tokenization and last hidden state as the
+family's native training cache, with BF16 unquantized Qwen weights and FP32
+stored features. It records encoder source, tokenizer backend, library versions,
+tensor checksums, and the content identity of the complete text-encoder asset
+tree. It will not replace an existing output. The loader checks the asset identity
+once and rejects incompatible or corrupt artifacts; batches do not load or hash
+the encoder. A tokenizer or encoder that cannot process the empty string causes
+production to fail; no substitute token is inserted. Encoding requires the text
+encoder's normal compute and memory resources.
+
 Resume from an adapter checkpoint:
 
 ```bash

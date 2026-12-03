@@ -6707,7 +6707,8 @@
         "training.policy_options": {}
       },
       "contract_paths": [
-        "mirai/core/training/policies/contracts/sage_cfg_alignment.py"
+        "mirai/core/training/policies/contracts/sage_cfg_alignment.py",
+        "mirai/core/models/magi2_preview/contracts/empty_conditioning.py"
       ],
       "default_off": true,
       "stateful": false,
