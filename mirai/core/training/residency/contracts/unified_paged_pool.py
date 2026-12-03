@@ -537,7 +537,8 @@ def test_magi_paged_binding_requires_explicit_budget_and_supported_backend():
     binding.close()
 
 
-def test_magi_graph_workspace_budget_layout_and_release():
+@pytest.mark.parametrize("backend, pages", [("torch", 15), ("triton", 8)])
+def test_magi_graph_workspace_budget_layout_and_release(backend, pages):
     from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
 
     planner = DeviceResidencyPlanner(4096)
@@ -551,13 +552,14 @@ def test_magi_graph_workspace_budget_layout_and_release():
         weight_shapes=((4, 3, 7), (4, 3, 7), (4, 7, 3)),
         weight_dtypes=(torch.float16, torch.float16, torch.bfloat16),
     )
-    binding.spare_pages, binding.page_bytes = 7, 64
+    binding.activation_backend = backend
+    binding.spare_pages, binding.page_bytes = pages - 1, 64
     rows = torch.empty((5, 3), dtype=torch.float16)
     ends = torch.empty(4, dtype=torch.int64)
     with pytest.raises(MemoryError, match="workspace budget"):
         binding._allocate_graph_inputs(rows, ends, 8)
     assert pool.snapshot()["workspace_bytes"] == 0
-    binding.spare_pages = 8
+    binding.spare_pages = pages
     binding._allocate_graph_inputs(rows, ends, 8)
     workspace = binding._mlp_workspace
     buffers = (binding._static_rows, binding._static_ends, workspace.gate, workspace.up,
@@ -569,6 +571,10 @@ def test_magi_graph_workspace_budget_layout_and_release():
         torch.float16, torch.int64, torch.float16, torch.float16, torch.bfloat16,
         torch.bfloat16, torch.int64, torch.int32,
     ]
+    assert (workspace.activation_scratch is not None) == (backend == "torch")
+    if workspace.activation_scratch is not None:
+        assert all(t.shape == (8, 7) and t.dtype == torch.float32 for t in workspace.activation_scratch)
+        buffers += workspace.activation_scratch
     start = binding._input_lease.contiguous_bytes().data_ptr()
     offset = 0
     for tensor in buffers:
@@ -576,7 +582,7 @@ def test_magi_graph_workspace_budget_layout_and_release():
         offset = ((offset + size - 1) // size) * size
         assert tensor.data_ptr() == start + offset
         offset += tensor.numel() * size
-    assert offset == binding._input_lease.handle.size_bytes == 512
+    assert offset == binding._input_lease.handle.size_bytes == pages * 64
     binding._release_graph_inputs()
     assert pool.snapshot()["workspace_bytes"] == 0
     pool.close()

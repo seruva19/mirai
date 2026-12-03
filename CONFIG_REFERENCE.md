@@ -5762,11 +5762,11 @@ For bucket size `B`, input width `D`, intermediate width `H`, output width `O`,
 group count `G`, input element size `R`, hidden/output element size `W` and
 group-end element size `I`, the successive buffer sizes are `B*D*R`, `G*I`,
 `B*H*R`, `B*H*R`, `B*H*W`, `B*O*W`, `G*I` and `G*4` bytes. Each buffer
-starts at the next address aligned to its own element size; round the total up
-to 64 KiB pages. The returned result is cloned outside this workspace. Other
-CUDA allocator memory, including possible cumulative-sum scratch and contiguous
-copies, remains separate. The `torch` activation backend also uses temporary
-FP32 tensors for its SwiGLU7 calculation.
+starts at the next address aligned to its own element size. The `torch`
+activation backend adds two FP32 buffers of `min(B, 4096)*H*4` bytes each to
+that same workspace. Round the total up to 64 KiB pages. The returned result
+is cloned outside this workspace. Other CUDA allocator memory, including
+possible cumulative-sum scratch and contiguous copies, remains separate.
 
 ### `quantize_experts_on_load`
 

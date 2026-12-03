@@ -323,9 +323,10 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(
             store.quantize_dense(key, torch.randn(shape, dtype=torch.bfloat16))
         stores.append(store)
     planner = DeviceResidencyPlanner(16 * 1024**2)
+    workspace_pages = 144 if activation_backend == "torch" else 80
     binding = Magi2PackedPageBinding(planner=planner, owner="magi-paged-contract",
                                      max_arena_bytes=16 * 1024**2, page_bytes=256,
-                                     spare_pages=80 if pooled_inputs else 1, device=device,
+                                     spare_pages=workspace_pages if pooled_inputs else 1, device=device,
                                      pool_graph_inputs=pooled_inputs, activation_backend=activation_backend)
     options = dict(fused_int4=format == "int4", fused_fp4=format in {"nvfp4", "mxfp4"},
                    fused_gguf=format.startswith("gguf_"), persistent_packed=True,
@@ -359,6 +360,8 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(
         workspace = binding._mlp_workspace
         buffers = (binding._static_rows, binding._static_ends, workspace.gate, workspace.up,
                    workspace.hidden, workspace.output, workspace.tile_rows, workspace.tile_ends)
+        assert (workspace.activation_scratch is not None) == (activation_backend == "torch")
+        buffers += workspace.activation_scratch or ()
         lease = binding._input_lease
         start = lease.contiguous_bytes().data_ptr()
         offset = 0
@@ -376,6 +379,8 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(
         sizes = (16 * 32 * 2, 4 * torch.empty((), dtype=index_dtype).element_size(),
                  16 * 64 * 2, 16 * 64 * 2, 16 * 64 * 2, 16 * 32 * 2,
                  4 * torch.empty((), dtype=index_dtype).element_size(), 4 * 4)
+        if activation_backend == "torch":
+            sizes += (16 * 64 * 4,) * 2
         expected = 0
         for size, tensor in zip(sizes, buffers, strict=True):
             alignment = tensor.element_size()
@@ -526,7 +531,7 @@ def test_magi_paged_replays_across_streams_with_bounded_inflight_work(pooled_inp
     planner = DeviceResidencyPlanner(16 * 1024**2)
     binding = Magi2PackedPageBinding(planner=planner, owner="magi-stream-contract",
                                      max_arena_bytes=16 * 1024**2, page_bytes=256, device=device,
-                                     spare_pages=40 if pooled_inputs else 0, pool_graph_inputs=pooled_inputs)
+                                     spare_pages=72 if pooled_inputs else 0, pool_graph_inputs=pooled_inputs)
     plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
     eager = Magi2QuantizedGroupedMoEBackend(plan, fused_int4=True, persistent_packed=True)
     paged = Magi2QuantizedGroupedMoEBackend(plan, fused_int4=True, persistent_packed=True,

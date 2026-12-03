@@ -3725,6 +3725,24 @@ def test_swiglu7_caller_owned_output_preserves_values(dtype) -> None:
         _memory_bounded_swiglu7(gate, up, output_dtype=dtype, out=gate)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_swiglu7_pooled_scratch_preserves_reference_and_inputs(dtype) -> None:
+    from mirai.core.models.magi2_preview.grouped_moe import _SWIGLU7_ROW_CHUNK
+
+    values = torch.linspace(-8, 8, (_SWIGLU7_ROW_CHUNK + 1) * 2, dtype=dtype).view(-1, 2)
+    gate, up = values.clone(), values.flip((0,))
+    original_gate, original_up = gate.clone(), up.clone()
+    expected = _memory_bounded_swiglu7(gate, up, output_dtype=dtype)
+    out = torch.empty_like(gate)
+    scratch = tuple(torch.empty((_SWIGLU7_ROW_CHUNK, 2), dtype=torch.float32) for _ in range(2))
+    actual = _memory_bounded_swiglu7(gate, up, output_dtype=dtype, out=out, scratch=scratch)
+    assert actual is out
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert torch.equal(gate, original_gate) and torch.equal(up, original_up)
+    with pytest.raises(ValueError, match="overlap"):
+        _memory_bounded_swiglu7(gate, up, output_dtype=dtype, out=out, scratch=(scratch[0], scratch[0]))
+
+
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_persistent_tile_ends_reuse_caller_scratch(dtype) -> None:
     pytest.importorskip("triton")

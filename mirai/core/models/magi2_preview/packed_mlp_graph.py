@@ -126,6 +126,7 @@ class _PackedMlpWorkspace:
     output: torch.Tensor
     tile_rows: torch.Tensor
     tile_ends: torch.Tensor
+    activation_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def _execute_packed_mlp(
@@ -156,7 +157,7 @@ def _execute_packed_mlp(
         up = project("W_up", rows, workspace.up)
         hidden = _swiglu7_forward(
             gate, up, output_dtype=store.expert_weight_dtype("W_down"), backend=activation_backend,
-            out=workspace.hidden,
+            out=workspace.hidden, scratch=workspace.activation_scratch,
         )
         return project("W_down", hidden, workspace.output)
     gate, up = project("W_gate", rows), project("W_up", rows)
@@ -368,6 +369,12 @@ class Magi2PackedPageBinding:
             ("tile_rows", tuple(ends.shape), ends.dtype),
             ("tile_ends", tuple(ends.shape), torch.int32),
         )
+        if self.activation_backend == "torch":
+            from .grouped_moe import _SWIGLU7_ROW_CHUNK
+
+            scratch_shape = (min(bucket, _SWIGLU7_ROW_CHUNK), gate_shape[2])
+            specs += (("activation_gate", scratch_shape, torch.float32),
+                      ("activation_other", scratch_shape, torch.float32))
         slices = []
         size = 0
         for name, view_shape, dtype in specs:
@@ -387,9 +394,12 @@ class Magi2PackedPageBinding:
         views = {name: storage[start:stop].view(dtype).view(view_shape)
                  for name, view_shape, dtype, start, stop in slices}
         self._static_rows, self._static_ends = views["rows"], views["ends"]
-        self._mlp_workspace = _PackedMlpWorkspace(*(views[name] for name in (
-            "gate", "up", "hidden", "output", "tile_rows", "tile_ends",
-        )))
+        activation_scratch = ((views["activation_gate"], views["activation_other"])
+                              if self.activation_backend == "torch" else None)
+        self._mlp_workspace = _PackedMlpWorkspace(
+            *(views[name] for name in ("gate", "up", "hidden", "output", "tile_rows", "tile_ends")),
+            activation_scratch=activation_scratch,
+        )
 
     def run(self, store: Any, rows: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
         if (torch.is_grad_enabled() or not rows.is_cuda or rows.device != self.device

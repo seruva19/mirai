@@ -329,6 +329,7 @@ def _memory_bounded_swiglu7(
     *,
     output_dtype: torch.dtype,
     out: torch.Tensor | None = None,
+    scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     from mirai.core.moe.runtime.fused_gated_moe import gated_activation
 
@@ -342,6 +343,23 @@ def _memory_bounded_swiglu7(
         validate_output_buffer(out, shape=tuple(gate.shape), dtype=output_dtype, device=gate.device, inputs=(gate, up))
         output = out
     output_rows = output.reshape_as(gate_rows)
+    if scratch is not None:
+        from mirai.core.models.compressed_weights.quantization.output_buffer import validate_output_buffer
+
+        gate_work, other_work = scratch
+        scratch_shape = (min(gate_rows.shape[0], _SWIGLU7_ROW_CHUNK), gate_rows.shape[1])
+        for destination, other in ((gate_work, other_work), (other_work, gate_work)):
+            validate_output_buffer(destination, shape=scratch_shape, dtype=torch.float32,
+                                   device=gate.device, inputs=(gate, up, output, other))
+        for start in range(0, gate_rows.shape[0], _SWIGLU7_ROW_CHUNK):
+            stop = min(start + _SWIGLU7_ROW_CHUNK, gate_rows.shape[0])
+            g, tmp = gate_work[:stop - start], other_work[:stop - start]
+            g.copy_(gate_rows[start:stop]).clamp_(max=7.0)
+            tmp.copy_(g).mul_(1.702).sigmoid_()
+            g.mul_(tmp)
+            tmp.copy_(up_rows[start:stop]).clamp_(min=-7.0, max=7.0).add_(1.0)
+            output_rows[start:stop].copy_(g.mul_(tmp))
+        return output
     for start in range(0, int(gate_rows.shape[0]), _SWIGLU7_ROW_CHUNK):
         stop = min(start + _SWIGLU7_ROW_CHUNK, int(gate_rows.shape[0]))
         # ``Tensor.float()`` aliases an FP32 input. Keep the saved autograd
@@ -389,6 +407,7 @@ def _swiglu7_forward(
     output_dtype: torch.dtype,
     backend: str,
     out: torch.Tensor | None = None,
+    scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     if out is not None:
         from mirai.core.models.compressed_weights.quantization.output_buffer import validate_output_buffer
@@ -398,7 +417,7 @@ def _swiglu7_forward(
         from mirai.core.models.magi2_preview.triton_swiglu import triton_swiglu7
 
         return triton_swiglu7(gate.contiguous(), up.contiguous(), output_dtype=output_dtype, out=out)
-    return _memory_bounded_swiglu7(gate, up, output_dtype=output_dtype, out=out)
+    return _memory_bounded_swiglu7(gate, up, output_dtype=output_dtype, out=out, scratch=scratch)
 
 
 def _swiglu7_backward(
