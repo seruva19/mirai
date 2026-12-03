@@ -467,6 +467,8 @@ class SequentialGraphStaging:
     A source change or epoch change requires a new capture owner. Shared-layout
     captures use the same pinned sources and workspace only up to the explicit
     ``max_captures`` bound, with every replay serialized on the owning stream.
+    Variable source layouts require an explicit opt-in and share a slot sized for
+    the largest layout; identical layouts share the same device tensor views.
     """
 
     @staticmethod
@@ -493,7 +495,7 @@ class SequentialGraphStaging:
         self, pool: UnifiedPagedPool, sources: tuple[tuple[Any, ...], ...], *,
         stream: Any, source_epoch: int, max_pinned_bytes: int,
         validate_sources: Callable[[], None] | None = None,
-        max_captures: int = 1,
+        max_captures: int = 1, variable_layouts: bool = False,
     ) -> None:
         import torch
 
@@ -508,18 +510,24 @@ class SequentialGraphStaging:
             raise ValueError("The pinned source budget must be positive.")
         if type(max_captures) is not int or max_captures < 1:
             raise ValueError("The sequential graph capture bound must be a positive integer.")
+        if type(variable_layouts) is not bool:
+            raise ValueError("Variable graph layouts must be explicitly enabled or disabled.")
         if not isinstance(sources, tuple) or not sources or not isinstance(sources[0], tuple) or not sources[0]:
             raise ValueError("Sequential graph staging requires nonempty source tuples.")
         for source in sources:
-            if not isinstance(source, tuple) or len(source) != len(sources[0]):
+            if not isinstance(source, tuple) or not source:
+                raise ValueError("Sequential graph staging requires nonempty source tuples.")
+            if not variable_layouts and len(source) != len(sources[0]):
                 raise ValueError("Sequential graph sources must have matching fields.")
-            for value, reference in zip(source, sources[0], strict=True):
+            for index, value in enumerate(source):
                 if (not isinstance(value, torch.Tensor) or value.device.type != "cpu"
                         or not value.is_contiguous() or value.requires_grad or value.numel() == 0
                         or value.is_inference()):
                     raise ValueError("Graph sources must be nonempty frozen, versioned contiguous CPU tensors.")
-                if value.dtype != reference.dtype or value.shape != reference.shape:
-                    raise ValueError("Sequential graph source field layouts must match.")
+                if not variable_layouts:
+                    reference = sources[0][index]
+                    if value.dtype != reference.dtype or value.shape != reference.shape:
+                        raise ValueError("Sequential graph source field layouts must match.")
                 if pool.page_bytes % value.element_size():
                     raise ValueError("Pool pages must preserve packed field alignment.")
 
@@ -542,16 +550,28 @@ class SequentialGraphStaging:
         if host_bytes > max_pinned_bytes:
             raise MemoryError("Pinned graph source storage exceeds the host byte limit.")
 
-        offsets, logical_bytes = self._layout(sources[0])
+        layouts = tuple(self._layout(source) for source in sources)
+        logical_bytes = max(size for _offsets, size in layouts)
         workspace, _ = pool.request_contiguous_workspace(("sequential-graph", uuid4().hex), logical_bytes)
         try:
             lease = pool.acquire_workspace(workspace)
             start = workspace.pages[0]
             storage = pool._storage[start:start + len(workspace.pages)].reshape(-1)
-            device_bytes = tuple(storage.narrow(0, offset, value.numel() * value.element_size())
-                                 for offset, value in zip(offsets, sources[0], strict=True))
-            device_fields = tuple(raw.view(value.dtype).reshape(value.shape)
-                                  for raw, value in zip(device_bytes, sources[0], strict=True))
+            views_by_layout = {}
+            device_bytes, device_fields = [], []
+            for source, (offsets, _size) in zip(sources, layouts, strict=True):
+                layout_key = tuple((offset, value.dtype, tuple(value.shape))
+                                   for offset, value in zip(offsets, source, strict=True))
+                if layout_key not in views_by_layout:
+                    raw = tuple(storage.narrow(0, offset, value.numel() * value.element_size())
+                                for offset, value in zip(offsets, source, strict=True))
+                    views = tuple(field.view(value.dtype).reshape(value.shape)
+                                  for field, value in zip(raw, source, strict=True))
+                    views_by_layout[layout_key] = (raw, views)
+                raw, views = views_by_layout[layout_key]
+                device_bytes.append(raw)
+                device_fields.append(views)
+            device_bytes, device_fields = tuple(device_bytes), tuple(device_fields)
             pinned_bytes = tuple(tuple(t.reshape(-1).view(torch.uint8) for t in source) for source in pinned)
         except BaseException:
             if "lease" in locals():
@@ -635,11 +655,11 @@ class SequentialGraphStaging:
         if not callable(consume) or self._in_consumer:
             raise RuntimeError("Graph stage consumers must be callable and cannot stage recursively.")
         self._sequence.append(index)
-        for destination, source in zip(self._device_bytes, self._pinned_bytes[index], strict=True):
+        for destination, source in zip(self._device_bytes[index], self._pinned_bytes[index], strict=True):
             destination.copy_(source, non_blocking=True)
         self._in_consumer = True
         try:
-            result = consume(self._device_fields)
+            result = consume(self._device_fields[index])
             if torch.cuda.current_stream(self.pool.device).cuda_stream != self._stream.cuda_stream:
                 raise RuntimeError("A graph stage consumer changed the owning stream.")
             outputs = result if isinstance(result, tuple) else (result,)
