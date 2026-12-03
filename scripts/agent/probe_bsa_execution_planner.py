@@ -34,7 +34,7 @@ def _tile_arg(value: str) -> PhysicalSpec:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--planner", choices=("off", "wavealign", "tessera"), required=True)
+    parser.add_argument("--planner", choices=("off", "wavealign", "tessera", "flex"), required=True)
     parser.add_argument("--selector", choices=("ab_sparse", "spade", "psa"), default="ab_sparse")
     parser.add_argument("--profile", help="Load a calibration profile for tessera.")
     parser.add_argument("--capture-profile", help="Write a new torch_tiles calibration profile.")
@@ -135,7 +135,8 @@ def run_probe(args: argparse.Namespace) -> None:
                     planner.clear()
                 return block_sparse_attention(request, v, lambda _: plan, scheduler=planner)
 
-            result = {**metadata, "executor": "torch_tiles" if selected else "eager_rows",
+            executor = "flex" if args.planner == "flex" else "torch_tiles" if selected else "eager_rows"
+            result = {**metadata, "executor": executor,
                       "selected_spec": asdict(selected.spec) if selected else None, **measure(operation)}
     print(json.dumps(result, indent=2))
 

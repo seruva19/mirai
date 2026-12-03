@@ -388,12 +388,181 @@ def _execute_physical(
     return result
 
 
+@dataclass(frozen=True)
+class FlexSparsePlan:
+    """Host-side compact row lookup and FlexAttention block metadata."""
+
+    query_rows: torch.Tensor
+    offsets: torch.Tensor
+    keys: torch.Tensor
+    weights: torch.Tensor
+    kv_num_blocks: torch.Tensor
+    kv_indices: torch.Tensor
+    search_steps: int
+
+
+def map_flex_plan(request: BlockSparseRequest, plan: BlockSparsePlan) -> FlexSparsePlan:
+    """Map a validated logical plan without materializing token-pair scores or masks."""
+    tokens, heads = request.layout.tokens, request.query.shape[1]
+    block_size = 128
+    blocks = math.ceil(tokens / block_size)
+    if (tokens < 1 or tokens > 1024 or len(plan.rows) > 8192
+            or sum(row.keys.numel() for row in plan.rows) > 1_048_576
+            or heads * blocks * blocks > 262_144):
+        raise ValueError("Flex sparse plan exceeds its bounded metadata capacity.")
+    query_rows = [[-1] * tokens for _ in range(heads)]
+    block_rows = [[set() for _ in range(blocks)] for _ in range(heads)]
+    offsets = [0]
+    keys: list[int] = []
+    weights: list[float] = []
+    longest = 0
+    for row_index, row in enumerate(plan.rows):
+        queries = row.queries.detach().cpu().tolist()
+        row_keys = row.keys.detach().cpu().tolist()
+        row_weights = row.log_weights.detach().float().cpu().tolist()
+        if (not queries or not row_keys or len(row_keys) != len(row_weights)
+                or not 0 <= row.head < heads or any(not 0 <= q < tokens for q in queries)
+                or any(not 0 <= k < tokens for k in row_keys)
+                or len(set(queries)) != len(queries) or len(set(row_keys)) != len(row_keys)
+                or not all(math.isfinite(weight) for weight in row_weights)):
+            raise ValueError("Invalid Flex sparse row.")
+        ordered = sorted(zip(row_keys, row_weights), key=lambda item: item[0])
+        keys.extend(key for key, _ in ordered)
+        weights.extend(weight for _, weight in ordered)
+        offsets.append(len(keys))
+        longest = max(longest, len(row_keys))
+        key_blocks = {key // block_size for key in row_keys}
+        for query in queries:
+            if query_rows[row.head][query] != -1:
+                raise ValueError("Flex sparse rows overlap.")
+            query_rows[row.head][query] = row_index
+            block_rows[row.head][query // block_size].update(key_blocks)
+    if any(row == -1 for head in query_rows for row in head):
+        raise ValueError("Flex sparse rows must cover every query and head.")
+    counts = torch.empty((1, heads, blocks), dtype=torch.int32)
+    indices = torch.zeros((1, heads, blocks, blocks), dtype=torch.int32)
+    for head in range(heads):
+        for query_block, selected in enumerate(block_rows[head]):
+            ordered_blocks = sorted(selected)
+            counts[0, head, query_block] = len(ordered_blocks)
+            if ordered_blocks:
+                indices[0, head, query_block, :len(ordered_blocks)] = torch.tensor(ordered_blocks, dtype=torch.int32)
+    return FlexSparsePlan(torch.tensor(query_rows, dtype=torch.int32), torch.tensor(offsets, dtype=torch.int32),
+                          torch.tensor(keys, dtype=torch.int32), torch.tensor(weights, dtype=torch.float32),
+                          counts, indices, longest.bit_length())
+
+
+def _validate_flex_execution(request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, *,
+                             attn_mask: torch.Tensor | None, sink_logits: torch.Tensor | None) -> None:
+    q = request.query
+    if q.device.type != "cuda" or not torch.cuda.is_available():
+        raise ValueError("Flex sparse execution requires a CUDA device.")
+    from mirai.core.models.attention_backends import attention_backend_status
+
+    status = attention_backend_status("flex", device=q.device, varlen=True)
+    if not status.available or status.cuda_capability is None or status.cuda_capability < (8, 0):
+        raise ValueError(f"Flex sparse execution requires available FlexAttention on CUDA SM80+: {status.reason}")
+    if q.dtype not in (torch.float16, torch.bfloat16, torch.float32) or q.shape[-1] not in (16, 32, 64, 128, 256):
+        raise ValueError("Flex sparse execution requires FP16/BF16/FP32 and head dimension 16, 32, 64, 128 or 256.")
+    tensors = (q, request.key, value, attn_mask, sink_logits, *(row.log_weights for row in plan.rows))
+    if torch.is_grad_enabled() and any(tensor is not None and tensor.requires_grad for tensor in tensors):
+        raise ValueError("Flex sparse execution supports inference without gradients only.")
+    if any(not bool(torch.isfinite(tensor).all()) for tensor in (q, request.key, value)):
+        raise ValueError("Flex sparse execution requires finite Q, K and V tensors.")
+    if attn_mask is not None and attn_mask.dtype != torch.bool:
+        if attn_mask.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            raise ValueError("Flex sparse additive masks require FP16, BF16 or FP32.")
+        if bool((torch.isnan(attn_mask) | torch.isposinf(attn_mask)).any()):
+            raise ValueError("Flex sparse additive masks cannot contain NaN or positive infinity.")
+    if sink_logits is not None and not bool(torch.isfinite(sink_logits).all()):
+        raise ValueError("Flex sparse sink logits must be finite.")
+
+
+def _flex_modifiers(physical: FlexSparsePlan, *, device: torch.device, tokens: int,
+                    attn_mask: torch.Tensor | None, is_causal: bool, softcap: float) -> tuple[Callable, Callable]:
+    rows, offsets, keys, weights = (tensor.to(device) for tensor in
+                                    (physical.query_rows, physical.offsets, physical.keys, physical.weights))
+    steps = physical.search_steps
+
+    def lookup(head, query_index, key_index):
+        row = rows[head, query_index.clamp(max=tokens - 1)]
+        lo, end = offsets[row], offsets[row + 1]
+        hi = end
+        for _ in range(steps):
+            active = lo < hi
+            mid = torch.minimum((lo + hi) // 2, end - 1)
+            move = active & (keys[mid] < key_index)
+            hi = torch.where(active & ~move, mid, hi)
+            lo = torch.where(move, mid + 1, lo)
+        position = torch.minimum(lo, end - 1)
+        return position, (lo < end) & (keys[position] == key_index)
+
+    def mask_mod(batch, head, query_index, key_index):
+        _, selected = lookup(head, query_index, key_index)
+        allowed = selected & (query_index < tokens) & (key_index < tokens)
+        if is_causal:
+            allowed = allowed & (key_index <= query_index)
+        if attn_mask is not None and attn_mask.dtype == torch.bool:
+            qi, ki = query_index.clamp(max=tokens - 1), key_index.clamp(max=tokens - 1)
+            if attn_mask.ndim == 2:
+                allowed = allowed & attn_mask[qi, ki]
+            else:
+                mask_head = 0 if attn_mask.shape[0] == 1 else head
+                allowed = allowed & attn_mask[mask_head, qi, ki]
+        return allowed
+
+    def score_mod(score, batch, head, query_index, key_index):
+        position, _ = lookup(head, query_index, key_index)
+        if softcap:
+            score = softcap * torch.tanh(score / softcap)
+        score = score + weights[position]
+        if attn_mask is not None and attn_mask.dtype != torch.bool:
+            qi, ki = query_index.clamp(max=tokens - 1), key_index.clamp(max=tokens - 1)
+            if attn_mask.ndim == 2:
+                score = score + attn_mask[qi, ki]
+            else:
+                mask_head = 0 if attn_mask.shape[0] == 1 else head
+                score = score + attn_mask[mask_head, qi, ki]
+        return score
+
+    return mask_mod, score_mod
+
+
+def _execute_flex(
+    request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, *,
+    attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None, softcap: float,
+) -> torch.Tensor:
+    _validate_flex_execution(request, value, plan, attn_mask=attn_mask, sink_logits=sink_logits)
+    from torch.nn.attention.flex_attention import BlockMask
+    from mirai.core.models.attention_backends import flex_attention_function
+
+    physical = map_flex_plan(request, plan)
+    device = request.query.device
+    tokens = request.layout.tokens
+    mask_mod, score_mod = _flex_modifiers(physical, device=device, tokens=tokens, attn_mask=attn_mask,
+                                          is_causal=is_causal, softcap=softcap)
+
+    block_mask = BlockMask.from_kv_blocks(physical.kv_num_blocks.to(device), physical.kv_indices.to(device),
+                                           BLOCK_SIZE=128, mask_mod=mask_mod, seq_lengths=(tokens, tokens))
+    q, k = request.query.transpose(0, 1).unsqueeze(0), request.key.transpose(0, 1).unsqueeze(0)
+    v = value.transpose(0, 1).unsqueeze(0)
+    attended, lse = flex_attention_function(compiled=True)(
+        q, k, v, score_mod=score_mod, block_mask=block_mask, scale=request.scale,
+        enable_gqa=q.shape[1] != k.shape[1], return_lse=True,
+    )
+    if sink_logits is not None and sink_logits.numel():
+        sink_lse = torch.logsumexp(sink_logits.float(), dim=0).view(1, -1, 1)
+        factor = torch.where(torch.isneginf(lse), torch.zeros_like(lse), torch.sigmoid(lse.float() - sink_lse))
+        attended = attended.float() * factor.unsqueeze(-1)
+    return attended.squeeze(0).transpose(0, 1).to(request.query.dtype)
+
+
 class BSAExecutionPlanner:
     """Clip-local scheduler and architecture-bound, bounded physical-plan cache."""
 
     def __init__(self, mode: str, architecture: str, *, profile: CalibrationProfile | None = None,
                  wave_size: int = 8, max_cache: int = 64):
-        if (mode not in {"wavealign", "tessera"} or not isinstance(architecture, str) or not architecture.strip()
+        if (mode not in {"wavealign", "tessera", "flex"} or not isinstance(architecture, str) or not architecture.strip()
                 or type(wave_size) is not int or not 1 <= wave_size <= 64
                 or type(max_cache) is not int or not 1 <= max_cache <= 256):
             raise ValueError("Invalid block-sparse execution planner settings.")
@@ -447,6 +616,9 @@ class BSAExecutionPlanner:
         attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None,
         softcap: float, query_chunk: int,
     ) -> torch.Tensor | None:
+        if self.mode == "flex":
+            return _execute_flex(request, value, plan, attn_mask=attn_mask, is_causal=is_causal,
+                                 sink_logits=sink_logits, softcap=softcap)
         physical = self.select_tiles(request, value, plan, attn_mask=attn_mask, is_causal=is_causal,
                                      sink_logits=sink_logits, softcap=softcap, query_chunk=query_chunk)
         if physical is None:
@@ -470,6 +642,8 @@ class BSAExecutionPlanner:
                 if len(measured) == len(compatible) else compatible[0])
 
     def __call__(self, plan: BlockSparsePlan) -> tuple[int, ...]:
+        if self.mode == "flex":
+            raise RuntimeError("Flex sparse execution cannot fall back to row scheduling.")
         try:
             signature, shape = _logical_signature(plan)
         except _PlanCapacityError:

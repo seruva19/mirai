@@ -39,7 +39,7 @@ class BlockSparsePolicy:
         if not isinstance(self.west_prior_path, str) or bool(self.west_prior_path) != (self.selector == "west"):
             raise ValueError("WEST requires exactly one offline prior path.")
         if (not isinstance(self.execution_planner, str)
-                or self.execution_planner not in {"off", "wavealign", "tessera"}
+                or self.execution_planner not in {"off", "wavealign", "tessera", "flex"}
                 or not isinstance(self.execution_profile_path, str)
                 or any(ch in self.execution_profile_path for ch in "\n\r\t")
                 or self.execution_profile_path and self.execution_planner != "tessera"):

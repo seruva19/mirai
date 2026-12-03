@@ -1510,8 +1510,8 @@ with another. This changes attention and requires quality and resource evaluatio
 for the intended model and workload. `dense` leaves the original execution path
 unchanged.
 
-`ab_sparse`, `hva`, and `spade` select experimental eager PyTorch reference
-implementations for resident LingBot and MAGI-2 preview text-to-video inference
+`ab_sparse`, `hva`, and `spade` select experimental PyTorch reference selectors
+for resident LingBot and MAGI-2 preview text-to-video inference
 with unscheduled CFG and `model.attention_backend = "auto"`. LingBot requires
 sequential CFG; MAGI-2 requires `cfg_mode = "batched"` and its native UniPC
 sampler. MAGI-2 executes the conditional and unconditional samples separately
@@ -1522,8 +1522,9 @@ logits, softcap and grouped-query attention. Other providers, separate refiners,
 compiled execution, competing caches, MAGI-2 sampler graphs and ESEA are
 unsupported. MAGI-2 accepts only `sparse_attention_selector = "none"`; modular
 selectors and ALLOT remain LingBot-only. ALLOT supports the built-in selectors
-under the restrictions below. No optimized Triton backend is
-provided; `hva_triton` is not a valid backend or mode. HVA clip state is bounded,
+under the restrictions below. The default executor is eager; an optional
+FlexAttention executor is described under `bsa_execution_planner`.
+`hva_triton` is not a valid backend or mode. HVA clip state is bounded,
 branch-specific and discarded after generation, with at most 64 MiB of cached
 assignment tensors. HVA uses local centroid search, periodic anchors and subset
 updates with greedy tile-cost merging. SPADE uses per-head SICS, mean-pooled
@@ -1650,7 +1651,7 @@ configured density. The path must be empty unless
 
 - **Type:** str
 - **Default:** `"off"`
-- **Allowed:** `"off"`, `"wavealign"`, `"tessera"`
+- **Allowed:** `"off"`, `"wavealign"`, `"tessera"`, `"flex"`
 
 Optional experimental scheduling for `ab_sparse`, `hva`, and `spade` with or
 without a modular selector. `wavealign` groups each sample and head's rows using
@@ -1674,12 +1675,28 @@ larger plans fall back to rows. The clip-scoped row and physical caches each hol
 at most 64 architecture-bound plans and are cleared after the clip. This is a
 bounded PyTorch implementation and makes no performance guarantee.
 
+`flex` executes the selected rows with PyTorch 2.8 FlexAttention compiled for
+CUDA SM80+. It builds block-level unions and a compact per-row key lookup;
+partial blocks still apply each query's exact key set and sampling correction.
+It supports grouped-query heads, causal and supplied boolean or additive masks,
+softcap before correction, and multiple sink logits. The existing limit of 1024
+packed tokens applies. Execution requires finite Q/K/V and sink logits,
+FP16/BF16/FP32 inputs, head dimension 16, 32, 64, 128 or 256, and no active
+gradient requirements. Additive masks may contain negative infinity, but not
+NaN or positive infinity, and must use FP16/BF16/FP32. Plans are limited to
+8192 rows, 1,048,576 selected key entries and 262,144 block metadata entries.
+Unsupported inputs or an unavailable backend raise an error instead of falling
+back to eager execution. The planner copies selection metadata to the host;
+no speed or memory reduction is implied without measuring the target workload.
+
 For subsequent parity and synthetic latency/L2 inspection in the configured
 remote GPU environment after acquiring its exclusive lease:
 
 ```bash
 MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k 'cuda_scheduler_parity_with_lease or cuda_tiled_attention_gradients_with_lease' -q
+MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k cuda_flex -q
 python scripts/agent/probe_bsa_execution_planner.py --planner off --selector ab_sparse --warmup 3 --iterations 10
+python scripts/agent/probe_bsa_execution_planner.py --planner flex --selector ab_sparse --warmup 3 --iterations 10
 python scripts/agent/probe_bsa_execution_planner.py --planner wavealign --selector ab_sparse --warmup 3 --iterations 10 --cold
 python scripts/agent/probe_bsa_execution_planner.py --planner tessera --selector ab_sparse --capture-profile bsa-profile.json --tile 16,32,1,original --tile 16,32,2,wavealign --warmup 3 --iterations 10
 python scripts/agent/probe_bsa_execution_planner.py --planner tessera --selector ab_sparse --profile bsa-profile.json --warmup 3 --iterations 10

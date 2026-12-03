@@ -1227,7 +1227,7 @@ class TrainingConfig:
             raise ConfigError("inference.sparse_attention_density must be in (0, 1].")
         if selector not in ("none", *SELECTORS):
             raise ConfigError("Unknown inference sparse-attention selector.")
-        if bsa_planner not in {"off", "wavealign", "tessera"}:
+        if bsa_planner not in {"off", "wavealign", "tessera", "flex"}:
             raise ConfigError("Unknown block-sparse execution planner.")
         if bsa_planner != "off" and sparse_mode not in {"ab_sparse", "hva", "spade"}:
             raise ConfigError("A block-sparse execution planner requires a block-sparse attention mode.")

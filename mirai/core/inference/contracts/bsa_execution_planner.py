@@ -15,7 +15,7 @@ from mirai.core.models.block_sparse_video_attention import (
 )
 from mirai.core.models.bsa_execution_planner import (
     BSAExecutionPlanner, CalibrationMeasurement, CalibrationProfile, PhysicalSpec, capture_tiled_profile,
-    execution_architecture, map_physical_plan, tiled_workload_signature,
+    execution_architecture, map_flex_plan, map_physical_plan, tiled_workload_signature,
 )
 
 
@@ -358,8 +358,14 @@ def test_config_planner_gate():
     cfg = TrainingConfig.from_dict({"inference": {"sparse_attention_mode": "spade",
                                                    "bsa_execution_planner": "wavealign"}})
     assert cfg.inference.bsa_execution_planner == "wavealign"
+    flex = TrainingConfig.from_dict({"inference": {"sparse_attention_mode": "spade",
+                                                    "bsa_execution_planner": "flex"}})
+    assert flex.inference.bsa_execution_planner == "flex"
     for inference in ({"bsa_execution_planner": "wavealign"},
+                      {"bsa_execution_planner": "flex"},
                       {"sparse_attention_mode": "hva", "bsa_execution_planner": "bad"},
+                      {"sparse_attention_mode": "hva", "bsa_execution_planner": "flex",
+                       "bsa_execution_profile_path": "profile.json"},
                       {"sparse_attention_mode": "hva", "bsa_execution_planner": "wavealign",
                        "bsa_execution_profile_path": "profile.json"},
                       {"sparse_attention_mode": "hva", "bsa_execution_planner": "tessera",
@@ -487,3 +493,177 @@ def test_cuda_tiled_attention_gradients_with_lease():
         for actual_grad, expected_grad in zip(actual_grads, expected_grads):
             assert bool(torch.isfinite(actual_grad).all())
             torch.testing.assert_close(actual_grad, expected_grad, rtol=.03, atol=.03)
+
+
+def _flex_case(device="cpu", dtype=torch.float32):
+    generator = torch.Generator(device=device).manual_seed(518)
+    q = torch.randn(300, 2, 32, device=device, dtype=dtype, generator=generator)
+    k = torch.randn(300, 1, 32, device=device, dtype=dtype, generator=generator)
+    value = torch.randn(300, 1, 32, device=device, dtype=dtype, generator=generator)
+    samples = tuple(BasaSample(torch.arange(start, start + 144, device=device),
+                               torch.arange(start + 144, start + 150, device=device),
+                               torch.arange(start + 144, start + 149, device=device), (3, 6, 8))
+                    for start in (0, 150))
+    request = BlockSparseRequest(q, k, BasaLayout(samples, 300), density=.35, scale=.13, clip="flex")
+    rows = []
+    for sample_index, sample in enumerate(samples):
+        for head in range(2):
+            for index, queries in enumerate(sample.video.split(36)):
+                start = (29 * index + 37 * head) % 113
+                selected = sample.video[start:start + 32].flip(0)
+                keys = torch.cat((selected, sample.global_keys))
+                weights = torch.cat((torch.linspace(.1, 1.3, 32, device=device),
+                                     torch.zeros(sample.global_keys.numel(), device=device)))
+                rows.append(_row(sample_index, head, queries.flip(0), keys, weights))
+            rows.extend(_global_row(sample_index, head, sample))
+    return request, value, BlockSparsePlan(tuple(reversed(rows)))
+
+
+def test_flex_plan_preserves_row_membership_weights_and_block_unions():
+    request, _, plan = _flex_case()
+    mapped = map_flex_plan(request, plan)
+    assert mapped.query_rows.shape == (2, 300)
+    assert mapped.kv_indices.shape == (1, 2, 3, 3)
+    assert bool((mapped.kv_num_blocks < 3).any())
+    for index, row in enumerate(plan.rows):
+        assert bool((mapped.query_rows[row.head, row.queries] == index).all())
+        begin, end = int(mapped.offsets[index]), int(mapped.offsets[index + 1])
+        actual = dict(zip(mapped.keys[begin:end].tolist(), mapped.weights[begin:end].tolist()))
+        expected = dict(zip(row.keys.tolist(), row.log_weights.tolist()))
+        assert actual == expected
+        for query in row.queries.tolist():
+            block = query // 128
+            count = int(mapped.kv_num_blocks[0, row.head, block])
+            present = set(mapped.kv_indices[0, row.head, block, :count].tolist())
+            assert {key // 128 for key in expected} <= present
+    for head in range(2):
+        for query_block in range(3):
+            expected = {int(key) // 128 for row in plan.rows if row.head == head
+                        and any(int(q) // 128 == query_block for q in row.queries)
+                        for key in row.keys}
+            count = int(mapped.kv_num_blocks[0, head, query_block])
+            assert set(mapped.kv_indices[0, head, query_block, :count].tolist()) == expected
+
+
+def test_flex_modifiers_apply_exact_selection_softcap_correction_and_masks():
+    from mirai.core.models.bsa_execution_planner import _flex_modifiers
+
+    request, _, plan = _flex_case()
+    physical = map_flex_plan(request, plan)
+    keys = torch.arange(300)
+    scores = torch.full((300,), .6)
+    masks, modify = _flex_modifiers(physical, device=torch.device("cpu"), tokens=300,
+                                    attn_mask=None, is_causal=False, softcap=1.3)
+    for row in plan.rows:
+        for query in (int(row.queries[0]), int(row.queries[-1])):
+            queries = torch.full_like(keys, query)
+            assert torch.equal(masks(None, row.head, queries, keys), torch.isin(keys, row.keys))
+            expected = 1.3 * torch.tanh(scores[row.keys] / 1.3) + row.log_weights
+            torch.testing.assert_close(modify(scores, None, row.head, queries, keys)[row.keys], expected)
+    row = plan.rows[-1]
+    query = int(row.queries[0])
+    queries = torch.full_like(keys, query)
+    boolean = torch.ones((2, 300, 300), dtype=torch.bool)
+    boolean[row.head, query, row.keys[0]] = False
+    masks, _ = _flex_modifiers(physical, device=torch.device("cpu"), tokens=300,
+                               attn_mask=boolean, is_causal=True, softcap=0.)
+    expected_mask = torch.isin(keys, row.keys) & (keys <= query) & boolean[row.head, query]
+    assert torch.equal(masks(None, row.head, queries, keys), expected_mask)
+    additive = torch.zeros((1, 300, 300))
+    additive[0, query, row.keys] = -.7
+    _, modify = _flex_modifiers(physical, device=torch.device("cpu"), tokens=300,
+                                attn_mask=additive, is_causal=False, softcap=0.)
+    torch.testing.assert_close(modify(scores, None, row.head, queries, keys)[row.keys],
+                               scores[row.keys] + row.log_weights - .7)
+
+
+def test_flex_execution_rejects_cpu_and_oversized_metadata_without_fallback():
+    request, value, plan = _flex_case()
+    scheduler = BSAExecutionPlanner("flex", "cpu")
+    with pytest.raises(ValueError, match="requires a CUDA"):
+        block_sparse_attention(request, value, lambda _: plan, scheduler=scheduler)
+    with pytest.raises(ValueError, match="metadata capacity"):
+        map_flex_plan(request, BlockSparsePlan(plan.rows * 600))
+    with pytest.raises(RuntimeError, match="cannot fall back"):
+        scheduler(plan)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mask_kind", ["none", "boolean", "additive", "fully_masked"])
+def test_cuda_flex_weighted_plan_parity_with_lease(dtype, mask_kind):
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0), torch.no_grad():
+        request, value, plan = _flex_case("cuda", dtype)
+        mask = None
+        if mask_kind in ("boolean", "fully_masked"):
+            mask = torch.ones((2, 300, 300), dtype=torch.bool, device="cuda")
+            mask[0, :, 7::11] = False
+            mask[1, 25:70, 30:65] = False
+            mask[0, 11] = False
+        elif mask_kind == "additive":
+            mask = torch.zeros((2, 300, 300), dtype=torch.float32, device="cuda")
+            mask[0, :, 7::11] = -1.7
+            mask[1, 25:70, 30:65] = float("-inf")
+            mask[0, 11] = float("-inf")
+        sink = None if mask_kind == "fully_masked" else torch.tensor(
+            [[-.7, .2], [1.1, -.4], [.3, .8]], device="cuda")
+        options = dict(attn_mask=mask, is_causal=True, sink_logits=sink, softcap=1.3)
+        expected = block_sparse_attention(request, value, lambda _: plan, **options)
+        actual = block_sparse_attention(request, value, lambda _: plan,
+                                        scheduler=BSAExecutionPlanner("flex", "cuda-test"), **options)
+        tolerance = .03 if dtype == torch.bfloat16 else .001
+        assert bool(torch.isfinite(actual).all())
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+        if mask_kind in ("boolean", "additive", "fully_masked"):
+            assert torch.count_nonzero(actual[11, 0]) == 0
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+@pytest.mark.parametrize("selector", ["ab_sparse", "hva", "spade"])
+def test_cuda_flex_selector_plan_parity_with_lease(selector):
+    from mirai.core.models.block_sparse_video_attention import ABPicker, HVAPicker, HVAState, SPADEPicker
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0), torch.no_grad():
+        request, value, _ = _flex_case("cuda", torch.bfloat16)
+        pickers = {
+            "ab_sparse": ABPicker(query_block=64, key_block=8, clusters=2, offset=.37),
+            "hva": HVAPicker(HVAState("flex", max_entries=64, max_tokens=2000), block=(1, 3, 4),
+                             query_tile=32, key_tile=32),
+            "spade": SPADEPicker(candidates=((1, 3, 4), (1, 2, 6))),
+        }
+        plan = pickers[selector](request)
+        sink = torch.tensor([[.2, -.3], [-.8, .7]], device="cuda")
+        options = dict(sink_logits=sink, softcap=.8)
+        expected = block_sparse_attention(request, value, lambda _: plan, **options)
+        actual = block_sparse_attention(request, value, lambda _: plan,
+                                        scheduler=BSAExecutionPlanner("flex", "cuda-test"), **options)
+        torch.testing.assert_close(actual, expected, rtol=.03, atol=.03)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+def test_cuda_flex_rejects_unsupported_inputs_with_lease():
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0):
+        request, value, plan = _flex_case("cuda")
+        planner = BSAExecutionPlanner("flex", "cuda-test")
+        requiring_grad = replace(request, query=request.query.requires_grad_())
+        with pytest.raises(ValueError, match="without gradients"):
+            block_sparse_attention(requiring_grad, value, lambda _: plan, scheduler=planner)
+        with torch.no_grad():
+            double = replace(request, query=request.query.double(), key=request.key.double())
+            with pytest.raises(ValueError, match="head dimension"):
+                block_sparse_attention(double, value.double(), lambda _: plan, scheduler=planner)
+            mask = torch.zeros((300, 300), device="cuda")
+            mask[0, 0] = float("inf")
+            with pytest.raises(ValueError, match="positive infinity"):
+                block_sparse_attention(request, value, lambda _: plan, scheduler=planner, attn_mask=mask)

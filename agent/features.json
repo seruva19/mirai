@@ -8168,6 +8168,8 @@
       "symbols": [
         "BSAExecutionPlanner",
         "PhysicalPlan",
+        "FlexSparsePlan",
+        "map_flex_plan",
         "capture_tiled_profile"
       ],
       "config_keys": [
