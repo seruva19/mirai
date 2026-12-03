@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import types
+from itertools import product
 
 import pytest
 import torch
@@ -20,6 +21,7 @@ from mirai.core.models.compressed_weights.quantization.sharq_fp4 import (
     SharQBackend,
     _dense_activation_payload,
     _load_native_provider,
+    _mask,
     sharq_decompose,
     sharq_grouped_fp4,
     sharq_weight_scale_views,
@@ -225,6 +227,40 @@ def test_element_and_pair_selectors_ties_and_partial_tuple():
     assert equal_pairs.tolist() == [[True, True, True, True, False, False, False, False]]
     assert torch.all(element.sparse[~element.mask] == 0)
     assert torch.all(pair.sparse[~pair.mask] == 0)
+
+
+def _stable_sorted_mask(rows, selector):
+    group = 4 if selector == "element24" else 8
+    padded = F.pad(rows.float(), (0, (-rows.shape[1]) % group))
+    if selector == "element24":
+        scores = padded.abs().reshape(rows.shape[0], -1, 4)
+    else:
+        scores = padded.abs().reshape(rows.shape[0], -1, 4, 2).amax(dim=-1)
+    selected = torch.argsort(scores, dim=-1, descending=True, stable=True)[..., :2]
+    mask = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, selected, True)
+    if selector == "pair48":
+        mask = mask.repeat_interleave(2, dim=-1)
+    return mask.reshape(rows.shape[0], -1)[:, :rows.shape[1]]
+
+
+@pytest.mark.parametrize("selector", ["element24", "pair48"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("k", [*range(1, 18), 23, 24, 25, 31, 32, 33])
+def test_selector_matches_stable_sort_for_ties_and_ragged_lengths(selector, dtype, k):
+    levels = torch.tensor(list(product(range(4), repeat=4)), dtype=dtype)
+    signs = torch.tensor([1, -1, 1, -1], dtype=dtype)
+    if selector == "element24":
+        block = levels * signs
+    else:
+        block = torch.stack((levels * signs, -levels * signs * 0.5), dim=-1).reshape(-1, 8)
+    rows = torch.cat([block.roll(shifts=i, dims=-1) for i in range(9)], dim=-1)[:, :k]
+    assert torch.equal(_mask(rows, selector), _stable_sorted_mask(rows, selector))
+
+
+@pytest.mark.parametrize("selector", ["element24", "pair48"])
+def test_selector_matches_stable_sort_when_float_conversion_overflows(selector):
+    rows = torch.tensor([[1e300, -1e300, 3.0, -2.0, 0.0, 1e300, -1e300, 0.0, 0.0]], dtype=torch.float64)
+    assert torch.equal(_mask(rows, selector), _stable_sorted_mask(rows, selector))
 
 
 def test_residual_uses_decoded_sparse_and_outlier_fixture():

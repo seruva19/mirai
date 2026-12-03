@@ -72,9 +72,21 @@ def _mask(inputs: torch.Tensor, selector: str) -> torch.Tensor:
         scores = padded.abs().reshape(inputs.shape[0], -1, 4, 2).amax(dim=-1)
     else:
         raise ValueError("SharQ selector must be element24 or pair48")
-    # Stable descending sort gives lower channel/pair indices priority on ties.
-    selected = torch.argsort(scores, dim=-1, descending=True, stable=True)[..., :2]
-    mask = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, selected, True)
+    # Each candidate is selected if it outranks at least two of the other three.
+    # Earlier candidates win equal scores, including zero-padded positions.
+    a, b, c, d = scores.unbind(dim=-1)
+    ab, ac, ad = a >= b, a >= c, a >= d
+    bc, bd, cd = b >= c, b >= d, c >= d
+
+    def two_of_three(x, y, z):
+        return (x & y) | (z & (x | y))
+
+    mask = torch.stack((
+        two_of_three(ab, ac, ad),
+        two_of_three(~ab, bc, bd),
+        two_of_three(~ac, ~bc, cd),
+        two_of_three(~ad, ~bd, ~cd),
+    ), dim=-1)
     if selector == "pair48":
         mask = mask.unsqueeze(-1).expand(*mask.shape, 2)
     return mask.reshape(inputs.shape[0], -1)[:, :k]
