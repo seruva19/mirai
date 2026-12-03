@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from mirai.core.models.attention_backends import attention_backend_status, dispatch_attention, dispatch_varlen_attention
 from mirai.core.models.lowbit_dit_attention import (
@@ -403,3 +404,112 @@ def test_vsqa_kernel_rejects_incompatible_numerics_before_execution(monkeypatch)
     with pytest.raises(RuntimeError, match="ZEN_NVFP4_EFQ"):
         lowbit.execute_lowbit_kernel(q, q, q, policy=LowBitAttentionPolicy(
             LowBitMode.NVFP4_VSQA, vsqa=request))
+
+
+def test_native_vsqa_qk_preserves_quantization_scopes_and_sparse_math(monkeypatch):
+    from mirai.core.models import nvfp4_sparse_attention as owner
+    from mirai.core.models.compressed_weights.quantization import native_fp4
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+        MicroscalingMeta, dequantize_microscaling,
+    )
+
+    def fake_payload(codes, scales, rows, columns, *, block_size, scale_dtype,
+                     padded_rows, padded_columns):
+        assert block_size == 16 and padded_rows % 32 == 0 and padded_columns % 128 == 0
+        meta = MicroscalingMeta("nvfp4", 16, (rows, columns), 0)
+        decoded = dequantize_microscaling(codes, scales, torch.ones(()), meta,
+                                         dtype=torch.float32, device=codes.device)
+        return F.pad(decoded, (0, padded_columns - columns, 0, padded_rows - rows)), None
+
+    calls = []
+
+    def fake_mm(a, b, sa, sb, *, out_dtype, use_fast_accum):
+        assert out_dtype == torch.float32 and not use_fast_accum
+        calls.append((a.shape, b.shape))
+        return a @ b
+
+    scopes = []
+    quantize_rows = owner._nvfp4_rows
+
+    def capture_scope(value):
+        scopes.append(value.clone())
+        return quantize_rows(value)
+
+    monkeypatch.setattr(owner, "native_vsqa_qk_status", lambda device: (True, "mock"))
+    monkeypatch.setattr(owner, "_nvfp4_rows", capture_scope)
+    monkeypatch.setattr(native_fp4, "_native_payload", fake_payload)
+    monkeypatch.setattr(torch, "_scaled_mm", fake_mm, raising=False)
+    if not hasattr(torch, "float8_e4m3fn"):
+        monkeypatch.setattr(torch, "float8_e4m3fn", torch.float32, raising=False)
+
+    torch.manual_seed(614)
+    q = torch.randn(2, 132, 2, 17)
+    k = torch.randn(2, 132, 1, 17)
+    v = torch.randn(2, 132, 1, 4)
+    gate = torch.randn(2, 132, 2, 4)
+    layout = VSQALayout((1, 1, 132), (1, 1, 40), "scope", 4)
+    request = VSQARequest(layout, .5, gate, "scope")
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, value_block_size=33, vsqa=request)
+    expected = lowbit_attention_reference(q, k, v, policy=policy)
+    actual = owner.native_vsqa_qk_attention(q, k, v, policy=policy)
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-5)
+    assert calls
+
+    q_heads = q.transpose(1, 2)
+    k_heads = k.transpose(1, 2).repeat_interleave(2, 1)
+    torch.testing.assert_close(scopes[0], k_heads - k_heads.mean(-2, keepdim=True), rtol=0, atol=0)
+    assert len(scopes) == 3
+    for scope, start in zip(scopes[1:], (0, 128)):
+        block = q_heads[..., start:start + 128, :]
+        torch.testing.assert_close(scope, block - block.mean(-2, keepdim=True), rtol=0, atol=0)
+
+    zeros = torch.zeros(1, 4, 1, 4)
+    tiny_layout = VSQALayout((1, 1, 4), (1, 1, 2), "zero", 2)
+    tiny_request = VSQARequest(tiny_layout, .5, zeros, "zero")
+    tiny_policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, vsqa=tiny_request)
+    torch.testing.assert_close(owner.native_vsqa_qk_attention(zeros, zeros, zeros, policy=tiny_policy),
+                               lowbit_attention_reference(zeros, zeros, zeros, policy=tiny_policy), rtol=0, atol=0)
+
+
+def test_native_vsqa_qk_rejects_unsupported_dispatch_and_gradients(monkeypatch):
+    from mirai.core.models import nvfp4_sparse_attention as owner
+    from mirai.core.models.magi2_preview.flex_attention import Magi2FlexAttentionUnsupported
+
+    q = torch.ones(1, 4, 1, 4)
+    layout = VSQALayout((1, 1, 4), (1, 1, 2), "a", 2)
+    request = VSQARequest(layout, .5, torch.zeros_like(q), "a")
+    backend = "nvfp4_vsqa_native_qk"
+    assert not attention_backend_status(backend, device=torch.device("cpu")).available
+    with pytest.raises(RuntimeError, match="CUDA device required"):
+        dispatch_attention(q, q, q, backend=backend, vsqa=request)
+    with pytest.raises(ValueError, match="explicit layout"):
+        dispatch_attention(q, q, q, backend=backend)
+    with pytest.raises(ValueError, match="coarse attention"):
+        dispatch_attention(q, q, q, backend=backend, vsqa=request, attn_mask=torch.ones(4, 4))
+    with pytest.raises(ValueError, match="nonzero sparsity"):
+        dispatch_attention(q, q, q, backend=backend,
+                           vsqa=VSQARequest(layout, 0., request.gate, "a"))
+    with pytest.raises(ValueError, match="inference-only"):
+        dispatch_attention(q.requires_grad_(), q, q, backend=backend, vsqa=request)
+    q = q.detach()
+    gate = request.gate.clone().requires_grad_()
+    with pytest.raises(ValueError, match="inference-only"):
+        dispatch_attention(q, q, q, backend=backend, vsqa=VSQARequest(layout, .5, gate, "a"))
+    with pytest.raises(ValueError, match="inference-only"):
+        dispatch_attention(q, q, q, backend=backend, vsqa=request, training=True)
+    offsets = torch.tensor([0, 4], dtype=torch.int32)
+    with pytest.raises(ValueError, match="fixed-length"):
+        dispatch_varlen_attention(q[0], q[0], q[0], backend=backend,
+                                  cu_seqlens_q=offsets, cu_seqlens_k=offsets,
+                                  max_seqlen_q=4, max_seqlen_k=4)
+    with pytest.raises(Magi2FlexAttentionUnsupported, match="layout and gate"):
+        resolve_magi2_flex_attention(SimpleNamespace(attention_backend=backend))
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for capability in ((10, 0), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device, capability=capability: capability)
+        assert not owner.native_vsqa_qk_status(torch.device("cuda"))[0]
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    monkeypatch.setattr(torch, "_scaled_mm", None, raising=False)
+    available, reason = owner.native_vsqa_qk_status(torch.device("cuda"))
+    assert not available and "packed E2M1" in reason

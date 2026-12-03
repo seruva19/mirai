@@ -1,0 +1,65 @@
+"""SM120 contracts for native NVFP4 QK inside bounded sparse VSQA."""
+
+import math
+
+import pytest
+import torch
+
+from mirai.core.models.lowbit_dit_attention import LowBitAttentionPolicy, LowBitMode, lowbit_attention_reference
+from mirai.core.models.nvfp4_sparse_attention import (
+    VSQALayout, VSQARequest, _native_vsqa_qk, _nvfp4_rows,
+    native_vsqa_qk_attention, native_vsqa_qk_status,
+)
+
+
+@pytest.fixture
+def sm120():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires an exclusive SM120 CUDA device")
+    available, reason = native_vsqa_qk_status(torch.device("cuda"))
+    assert available, reason
+    return torch.device("cuda")
+
+
+def test_native_vsqa_qk_payload_matches_decoded_rows(sm120):
+    torch.manual_seed(709)
+    q = torch.randn(2, 2, 6, 17, device=sm120)
+    k = torch.randn(2, 2, 11, 17, device=sm120)
+    q[0] *= 7
+    k[1] *= 3
+    rows = torch.tensor([0, 2, 5], device=sm120)
+    keys = torch.tensor([1, 3, 7, 10], device=sm120)
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with torch.no_grad():
+            qhat, q_payload = _nvfp4_rows(q)
+            khat, k_payload = _nvfp4_rows(k)
+            actual = _native_vsqa_qk(q_payload, k_payload, batch=1, head=1, rows=rows, positions=keys)[0, 0]
+            expected = qhat[1, 1].index_select(0, rows) @ khat[1, 1].index_select(0, keys).T
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("grid,cube,tile", [((2, 3, 5), (1, 2, 2), 7), ((1, 1, 132), (1, 1, 40), 33)])
+def test_native_vsqa_qk_matches_sparse_reference(sm120, grid, cube, tile):
+    torch.manual_seed(733)
+    tokens = math.prod(grid)
+    q = torch.randn(2, tokens, 2, 17, device=sm120)
+    k = torch.randn(2, tokens, 1, 17, device=sm120)
+    v = torch.randn(2, tokens, 1, 4, device=sm120)
+    gate = torch.randn(2, tokens, 2, 4, device=sm120)
+    cubes = math.prod((size + extent - 1) // extent for size, extent in zip(grid, cube))
+    request = VSQARequest(VSQALayout(grid, cube, "sm120", cubes), .5, gate, "sm120")
+    policy = LowBitAttentionPolicy(LowBitMode.NVFP4_VSQA, value_block_size=tile, vsqa=request)
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with torch.no_grad():
+            actual = native_vsqa_qk_attention(q, k, v, policy=policy)
+            expected = lowbit_attention_reference(q, k, v, policy=policy)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    assert actual.dtype == q.dtype and actual.shape == q.shape[:-1] + (v.shape[-1],)
+    torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)

@@ -573,6 +573,8 @@
       "name": "model_family",
       "paths": [
         "mirai/core/models/base.py",
+        "mirai/core/models/nvfp4_sparse_attention.py",
+        "mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py",
         "mirai/core/models/adapters/contracts/vsqa_training_gpu.py",
         "mirai/core/training/policies/contracts/alto_deoscillation_gpu.py",
         "mirai/core/training/policies/contracts/theseus_qad_gpu.py",
@@ -597,6 +599,7 @@
         "inference/lingbot_video/"
       ],
       "commands": [
+        "python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py -q",
         "python -m pytest mirai/core/models/adapters/contracts/vsqa_training_gpu.py -q",
         "python -m pytest mirai/core/training/policies/contracts/alto_deoscillation_gpu.py -q",
         "python -m pytest mirai/core/training/policies/contracts/theseus_qad_gpu.py -q",

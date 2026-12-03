@@ -117,8 +117,9 @@ configuration and compatibility rules are documented in
   [(MXAttention)](https://arxiv.org/abs/2607.24377)
 - **NVFP4 sparse video attention reference** — Experimental, default-off
   MpFA and VSQA/Zen/EFQ inference references with explicit provider and video
-  layout contracts. VSQA needs a model-supplied coarse gate; no native kernel
-  is bundled.
+  layout contracts. An SM120 option uses PyTorch NVFP4 matmul for QK inside
+  eager sparse VSQA. VSQA needs a model-supplied coarse gate; no fused VSQA
+  kernel is bundled.
   [(JetDiffusion)](https://arxiv.org/abs/2611.33268)
   [(ZenAttention)](https://arxiv.org/abs/2611.35314)
   [(MpFA)](https://arxiv.org/abs/2609.33135)

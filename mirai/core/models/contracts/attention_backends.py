@@ -23,6 +23,7 @@ def test_attention_backend_registry_and_cpu_probe_are_explicit() -> None:
         "vc_fp8_cuda",
         "mx_fp4_cuda",
         "nvfp4_vsqa",
+        "nvfp4_vsqa_native_qk",
         "qk4v8_mpfa",
         "nvfp4_vsqa_cuda",
         "qk4v8_mpfa_cuda",
@@ -34,7 +35,7 @@ def test_attention_backend_registry_and_cpu_probe_are_explicit() -> None:
     }
     assert statuses["auto"].available
     assert all(statuses[name].available for name in ("vc_fp8", "mx_fp4", "nvfp4_vsqa", "qk4v8_mpfa"))
-    for name in ("cudnn", "flash", "flash3", "flash4", "sage", "sage2", "flashinfer_nvfp4_sm120", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"):
+    for name in ("cudnn", "flash", "flash3", "flash4", "sage", "sage2", "flashinfer_nvfp4_sm120", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"):
         assert not statuses[name].available
         assert statuses[name].reason == "CUDA device required"
     # FlexAttention carries an eager lowering, so it is device-portable.

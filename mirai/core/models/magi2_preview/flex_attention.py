@@ -473,6 +473,8 @@ def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend
     Other values keep the vendored dispatch.
     """
     requested = str(getattr(model_config, "attention_backend", "auto")).strip().lower()
+    if requested == "nvfp4_vsqa_native_qk":
+        raise Magi2FlexAttentionUnsupported("Native VSQA QK requires a fixed-length video layout and gate.")
     if requested in {"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda",
                      "nvfp4_vsqa", "qk4v8_mpfa", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
         return Magi2LowBitAttentionBackend(requested)

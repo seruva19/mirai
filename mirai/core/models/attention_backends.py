@@ -89,6 +89,7 @@ ATTENTION_BACKEND_SPECS = {
     "vc_fp8_cuda": AttentionBackendSpec("vc_fp8_cuda", "lowbit_kernel"),
     "mx_fp4_cuda": AttentionBackendSpec("mx_fp4_cuda", "lowbit_kernel"),
     "nvfp4_vsqa": AttentionBackendSpec("nvfp4_vsqa", "lowbit_reference"),
+    "nvfp4_vsqa_native_qk": AttentionBackendSpec("nvfp4_vsqa_native_qk", "lowbit_native_qk"),
     "qk4v8_mpfa": AttentionBackendSpec("qk4v8_mpfa", "lowbit_reference"),
     "nvfp4_vsqa_cuda": AttentionBackendSpec("nvfp4_vsqa_cuda", "lowbit_kernel"),
     "qk4v8_mpfa_cuda": AttentionBackendSpec("qk4v8_mpfa_cuda", "lowbit_kernel"),
@@ -106,13 +107,15 @@ _SAGE_CAPABILITIES = {
     "sage2": {(8, 9), (9, 0), (12, 0), (12, 1)},
 }
 _LOWBIT_BACKENDS = frozenset({"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda",
-                              "nvfp4_vsqa", "qk4v8_mpfa", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"})
+                              "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa",
+                              "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"})
 
 
 def _lowbit_policy(name: str, *, vsqa: VSQARequest | None = None):
     from mirai.core.models.lowbit_dit_attention import LowBitAttentionPolicy, LowBitMode
 
-    return LowBitAttentionPolicy(LowBitMode(name.removesuffix("_cuda")), vsqa=vsqa)
+    mode = "nvfp4_vsqa" if name == "nvfp4_vsqa_native_qk" else name.removesuffix("_cuda")
+    return LowBitAttentionPolicy(LowBitMode(mode), vsqa=vsqa)
 
 
 def normalize_attention_backend(value: str) -> str:
@@ -203,6 +206,13 @@ def attention_backend_status(
         )
     if spec.engine == "lowbit_reference":
         return AttentionBackendStatus(resolved, True, "bounded eager PyTorch reference", capability)
+    if spec.engine == "lowbit_native_qk":
+        from mirai.core.models.nvfp4_sparse_attention import native_vsqa_qk_status
+
+        available, reason = native_vsqa_qk_status(torch.device(device))
+        if available and varlen:
+            available, reason = False, "native VSQA QK requires a fixed-length video layout and learned gate"
+        return AttentionBackendStatus(resolved, available, reason, capability)
     if spec.engine == "lowbit_kernel":
         from mirai.core.models.lowbit_dit_attention import lowbit_kernel_status
 
@@ -537,7 +547,11 @@ def dispatch_attention(
         from mirai.core.models.lowbit_dit_attention import (
             execute_lowbit_kernel, lowbit_attention_reference,
         )
-        function = execute_lowbit_kernel if name.endswith("_cuda") else lowbit_attention_reference
+        if name == "nvfp4_vsqa_native_qk":
+            from mirai.core.models.nvfp4_sparse_attention import native_vsqa_qk_attention
+            function = native_vsqa_qk_attention
+        else:
+            function = execute_lowbit_kernel if name.endswith("_cuda") else lowbit_attention_reference
         return function(query, key, value, policy=_lowbit_policy(name, vsqa=vsqa), attn_mask=attn_mask)
     if vsqa is not None:
         raise ValueError("VSQA request requires the nvfp4_vsqa backend")
@@ -645,6 +659,8 @@ def dispatch_varlen_attention(
 ) -> torch.Tensor:
     """Execute packed THD attention through the selected backend."""
     name = normalize_attention_backend(backend)
+    if name == "nvfp4_vsqa_native_qk":
+        raise ValueError("native VSQA QK requires a fixed-length video layout and learned gate")
     if name in _LOWBIT_BACKENDS:
         from mirai.core.models.lowbit_dit_attention import lowbit_varlen_attention
 

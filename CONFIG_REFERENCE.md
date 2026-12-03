@@ -132,7 +132,7 @@ Compute/param dtype ([`base.py`](mirai/core/models/base.py), models/*).
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `vc_fp8`, `mx_fp4`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `qk4v8_mpfa`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
+- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `vc_fp8`, `mx_fp4`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `qk4v8_mpfa`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
 
 Model-agnostic attention kernel policy. `auto` uses PyTorch SDPA for
 dense/masked attention; for packed variable-length attention it selects an
@@ -209,6 +209,24 @@ training is provided through these inference backend names; the separate
 evaluation requires paired held-out video generation; synthetic timing does
 not establish quality.
 
+`nvfp4_vsqa_native_qk` is an experimental, inference-only SM120 option for the
+same bounded sparse VSQA request, with nonzero sparsity. It quantizes Q/K with
+the reference's original global scopes, uses PyTorch block-scaled NVFP4 matmul
+for the selected QK products, and applies the Zen per-row and per-key scaling
+and corrections in FP32. Routing, coarse attention, EFQ and PV remain eager.
+EFQ probability blocks use power-of-two scales while NVFP4 V blocks use E4M3
+scales; their reduction-axis block orientations also differ, so this path does
+not use the QK matmul for PV. It is not fused or a full native VSQA kernel.
+Packing scratch is separate from the score-workspace bound. The option rejects
+packed dispatch, CUDA graph capture, gradient-requiring inputs and unsupported
+CUDA or PyTorch builds. Current model-family inference does not supply the
+required VSQA layout and learned gate; these calls fail explicitly. The direct
+fixed-length dispatch accepts a model-supplied `VSQARequest`. The CPU contract
+is `python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention.py -q`;
+on an exclusive SM120 device the hardware parity contract is `python -m pytest
+mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py -q`. Hardware
+parity and workload quality require evaluation on the target environment.
+
 `nvfp4_vsqa_cuda` and `qk4v8_mpfa_cuda` use the explicitly registered low-bit
 kernel provider. The provider must advertise the exact mode, actual CUDA device
 capability and all requested features; an SM100 declaration does not enable
@@ -217,7 +235,7 @@ to `VSQAKernelNumerics.ZEN_NVFP4_EFQ` and match the reference, including its
 requested block partition, Zen correction and EFQ probability operands for
 both numerator and denominator. [Sparse SageAttention3](https://github.com/hao-ai-lab/FastVideo/blob/da7e57344e8f2edc9f112c7c74ea7c89a3f674ec/fastvideo-kernel/attn_qat_infer/blackwell/softmax_fused.h#L75-L98)
 uses different FP4 quantization and an unrounded softmax denominator, so it
-cannot advertise that contract. No such kernel is bundled. The reference contract is
+cannot advertise that contract. No such full attention kernel is bundled. The reference contract is
 `python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention.py -q`. On an exclusive
 CUDA device, `python scripts/agent/probe_lowbit_dit_attention.py --backend
 nvfp4_vsqa --backend qk4v8_mpfa --backend flash4 --backend sage2 --vsqa-grid 1

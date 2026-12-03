@@ -5314,11 +5314,13 @@
         "config",
         "default_path",
         "native_execution",
+        "reference_parity",
         "documentation"
       ],
       "symbols": [
         "VSQARequest",
-        "nvfp4_attention_reference"
+        "nvfp4_attention_reference",
+        "native_vsqa_qk_attention"
       ],
       "config_keys": [
         "model.attention_backend"
@@ -5331,7 +5333,7 @@
       ],
       "default_off": true,
       "stateful": false,
-      "optimized": false,
+      "optimized": true,
       "reference_path": "mirai/core/models/nvfp4_sparse_attention.py",
       "readme_claim": "NVFP4 sparse video attention reference",
       "readme_claims": [],

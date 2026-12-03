@@ -2,7 +2,8 @@
 
 Algorithms: https://arxiv.org/abs/2611.33268, https://arxiv.org/abs/2611.35314,
 https://arxiv.org/abs/2609.33135 and https://arxiv.org/abs/2609.09721.
-No native kernel or streaming KV-cache tier is supplied here.
+Only the opt-in sparse QK product uses native matmul; there is no fused
+attention kernel or streaming KV-cache tier here.
 """
 
 from __future__ import annotations
@@ -157,6 +158,79 @@ def _nvfp4(value: torch.Tensor) -> torch.Tensor:
                                    dtype=torch.float32, device=value.device)[..., :width]
 
 
+@dataclass(frozen=True)
+class _NVFP4Rows:
+    codes: torch.Tensor
+    scales: torch.Tensor
+    global_scale: torch.Tensor
+    columns: int
+
+
+def _nvfp4_rows(value: torch.Tensor) -> tuple[torch.Tensor, _NVFP4Rows]:
+    """Quantize the entire input before exposing row-aligned native payloads."""
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+        dequantize_microscaling, quantize_microscaling,
+    )
+
+    width = value.shape[-1]
+    padded = F.pad(value.float(), (0, (-width) % 16))
+    packed, scales, global_scale, meta = quantize_microscaling("nvfp4", padded)
+    decoded = dequantize_microscaling(packed, scales, global_scale, meta,
+                                      dtype=torch.float32, device=value.device)[..., :width]
+    groups = padded.shape[-1] // 16
+    rows = _NVFP4Rows(packed.reshape(*value.shape[:-1], groups, 8),
+                      scales.reshape(*value.shape[:-1], groups), global_scale, padded.shape[-1])
+    return decoded, rows
+
+
+def native_vsqa_qk_status(device: torch.device) -> tuple[bool, str]:
+    """Report the strict SM120 and PyTorch requirements without running a matmul."""
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False, "CUDA device required"
+    if tuple(torch.cuda.get_device_capability(device)) != (12, 0):
+        return False, "native VSQA QK requires SM120 (compute capability 12.0)"
+    from mirai.core.moe.runtime.gemm import probe_backend
+
+    status = probe_backend("scaled_mm_fp4", device=device)
+    if not status.available:
+        return False, status.reason
+    if not hasattr(torch, "float8_e4m3fn"):
+        return False, "native VSQA QK requires PyTorch E4M3 scales"
+    return True, "PyTorch SM120 block-scaled NVFP4 QK with eager VSQA"
+
+
+def _native_vsqa_qk(query: _NVFP4Rows, key: _NVFP4Rows, *, batch: int, head: int,
+                    rows: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    """Multiply selected raw quantized rows without changing their scale scopes."""
+    from mirai.core.models.compressed_weights.quantization.native_fp4 import _native_payload
+
+    if query.columns != key.columns:
+        raise ValueError("native VSQA QK payload widths differ")
+    row_count, key_count = rows.numel(), positions.numel()
+    padded_rows = row_count + (-row_count) % 32
+    padded_keys = key_count + (-key_count) % 32
+    padded_columns = query.columns + (-query.columns) % 128
+    q_codes = query.codes[batch, head].index_select(0, rows).reshape(-1, 8)
+    k_codes = key.codes[batch, head].index_select(0, positions).reshape(-1, 8)
+    q_scales = query.scales[batch, head].index_select(0, rows).reshape(-1)
+    k_scales = key.scales[batch, head].index_select(0, positions).reshape(-1)
+    a, sa = _native_payload(q_codes, q_scales, row_count, query.columns, block_size=16,
+                            scale_dtype=torch.float8_e4m3fn, padded_rows=padded_rows,
+                            padded_columns=padded_columns)
+    b, sb = _native_payload(k_codes, k_scales, key_count, key.columns, block_size=16,
+                            scale_dtype=torch.float8_e4m3fn, padded_rows=padded_keys,
+                            padded_columns=padded_columns)
+    scale = query.global_scale * key.global_scale
+    result = torch._scaled_mm(a, b.t(), sa, sb, out_dtype=torch.float32, use_fast_accum=False)
+    result = result[:row_count, :key_count]
+    if not bool(torch.isfinite(scale) & (scale > 0)):
+        if bool((result == 0).all()):
+            return result.unsqueeze(0).unsqueeze(0)
+        raise ValueError("native VSQA QK global scale product is not representable in FP32")
+    return (result * scale).unsqueeze(0).unsqueeze(0)
+
+
 def _zen_inputs(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Equation 1 for one bidirectional key set and groups of up to 128 queries."""
     dim = q.shape[-1]
@@ -233,7 +307,8 @@ def _vsqa_chunk_size(batch: int, heads: int, tokens: int, dim: int, value_dim: i
 
 
 def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
-                           policy: LowBitAttentionPolicy, quantized: bool) -> torch.Tensor:
+                           policy: LowBitAttentionPolicy, quantized: bool,
+                           native_qk: bool = False) -> torch.Tensor:
     """Evaluate selected keys in their original online-attention tiles."""
     request = policy.vsqa
     batch, tokens, heads, dim = query.shape
@@ -261,7 +336,10 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
     if quantized:
         kmean = k.mean(dim=-2, keepdim=True)
         kres = k - kmean
-        khat = _nvfp4(kres)
+        if native_qk:
+            khat, k_payload = _nvfp4_rows(kres)
+        else:
+            khat = _nvfp4(kres)
         kdot = (khat * kres).sum(-1, keepdim=True)
         knorm = kres.square().sum(-1, keepdim=True)
         if bool(((knorm > 0) & (kdot <= 0)).any()):
@@ -283,7 +361,10 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
         if quantized:
             qmean = block.mean(dim=-2, keepdim=True)
             qres = block - qmean
-            qhat = _nvfp4(qres)
+            if native_qk:
+                qhat, q_payload = _nvfp4_rows(qres)
+            else:
+                qhat = _nvfp4(qres)
             qnorm = qres.square().sum(-1, keepdim=True)
             qdot = (qhat * qres).sum(-1, keepdim=True)
             if bool(((qnorm > 0) & (qdot <= 0)).any()):
@@ -312,7 +393,14 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
                             if positions.numel() == 0:
                                 continue
                             ks = kscore[b:b + 1, h:h + 1, kstart:stop].index_select(-2, positions)
-                            fine = qs @ ks.transpose(-1, -2) / math.sqrt(dim)
+                            if native_qk:
+                                fine = _native_vsqa_qk(q_payload, k_payload, batch=b, head=h,
+                                                       rows=local, positions=positions + kstart)
+                                selected_alpha = alpha[b:b + 1, h:h + 1].index_select(-2, local)
+                                selected_beta = beta[b:b + 1, h:h + 1, kstart:stop].index_select(-2, positions)
+                                fine = fine / selected_alpha * selected_beta.transpose(-1, -2) / math.sqrt(dim)
+                            else:
+                                fine = qs @ ks.transpose(-1, -2) / math.sqrt(dim)
                             if quantized:
                                 qb = block[b:b + 1, h:h + 1].index_select(-2, local)
                                 qe = qerror[b:b + 1, h:h + 1].index_select(-2, local)
@@ -334,6 +422,30 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
                         result = state.numerator / denominator + gated_coarse
                         output[b, h].index_copy_(0, logical, result[0, 0])
     return output.transpose(1, 2).to(query.dtype)
+
+
+def native_vsqa_qk_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+                             policy: LowBitAttentionPolicy,
+                             attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Execute bounded sparse VSQA with an SM120 NVFP4 QK matmul."""
+    from mirai.core.models.lowbit_dit_attention import LowBitMode, _validate_inputs
+
+    if query.is_cuda and torch.cuda.is_current_stream_capturing():
+        raise ValueError("native VSQA QK does not support CUDA graph capture")
+    _validate_inputs(query, key, value)
+    if policy.mode != LowBitMode.NVFP4_VSQA:
+        raise ValueError("native VSQA QK requires nvfp4_vsqa mode")
+    validate_vsqa_request(query, key, value, policy.vsqa, attn_mask=attn_mask, sink=None,
+                          softcap=0.0, causal=False, window=None)
+    if policy.vsqa.sparsity <= 0:
+        raise ValueError("native VSQA QK requires nonzero sparsity")
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, policy.vsqa.gate)):
+        raise ValueError("native VSQA QK is inference-only")
+    available, reason = native_vsqa_qk_status(query.device)
+    if not available:
+        raise RuntimeError(f"native VSQA QK unavailable: {reason}")
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _sparse_vsqa_reference(query, key, value, policy=policy, quantized=True, native_qk=True)
 
 
 def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
