@@ -8,6 +8,10 @@ import torch
 from mirai.config.schema import TrainingConfig
 from mirai.core.moe.runtime.cudnn_gated_moe import (
     CudnnBf16GatedKernel,
+    _FP4_STAGING_LIMIT_BYTES,
+    cudnn_fp4_alphas,
+    cudnn_fp4_padded_ends,
+    cudnn_fp4_staging_bytes,
     interleave_cudnn_fp4_gate_up,
     pack_cudnn_scale_factors,
 )
@@ -81,3 +85,47 @@ def test_cudnn_fp4_gate_up_interleaving_is_32_row_blocks():
     assert torch.equal(scales[32:64], up_scales[:32])
     assert torch.equal(scales[64:96], gate_scales[32:])
     assert torch.equal(scales[96:], up_scales[32:])
+
+
+def test_grouped_fp4_padded_ends_and_total_m_scale_tiles():
+    counts = (3, 257, 2)
+    ends = cudnn_fp4_padded_ends(counts)
+    assert ends == (256, 768, 1024)
+    logical = torch.zeros((ends[-1], 5), dtype=torch.uint8)
+    for start, count, value in zip((0, *ends[:-1]), counts, (11, 33, 55)):
+        logical[start:start + count, :] = value
+    packed = pack_cudnn_scale_factors(logical, torch.float8_e8m0fnu).view(torch.uint8)
+    assert packed.shape == (1, 8, 2, 32, 4, 4)
+    for row, expected in ((0, 11), (2, 11), (3, 0), (256, 33), (512, 33), (513, 0),
+                          (768, 55), (769, 55), (770, 0)):
+        assert int(packed[0, row // 128, 1, row % 32, (row // 32) % 4, 0]) == expected
+    with pytest.raises(ValueError, match="positive row counts"):
+        cudnn_fp4_padded_ends((1, 0))
+    with pytest.raises(ValueError, match="fit in int32"):
+        cudnn_fp4_padded_ends((2**31 - 1,))
+
+
+def test_grouped_fp4_staging_bound_counts_padding_and_experts():
+    one = cudnn_fp4_staging_bytes((1,), 128, 64, 16)
+    two = cudnn_fp4_staging_bytes((1, 1), 128, 64, 16)
+    assert 0 < one < two < _FP4_STAGING_LIMIT_BYTES
+    assert cudnn_fp4_staging_bytes((1, 257), 128, 64, 16) > two
+    assert cudnn_fp4_staging_bytes((16384,), 4096, 4096, 16) > _FP4_STAGING_LIMIT_BYTES
+    with pytest.raises(ValueError, match="aligned positive dimensions"):
+        cudnn_fp4_staging_bytes((1,), 48, 64, 16)
+
+
+def test_grouped_nvfp4_alpha_uses_each_groups_own_scales():
+    device = torch.device("cpu")
+    activations = (torch.tensor(0.25), torch.tensor(0.5), torch.tensor(2.0))
+    gates = (torch.tensor(2.0), torch.tensor(3.0), torch.tensor(4.0))
+    alphas = cudnn_fp4_alphas("nvfp4", activations, gates, gates, device=device)
+    torch.testing.assert_close(alphas, torch.tensor([0.5, 1.5, 8.0]), rtol=0, atol=0)
+    torch.testing.assert_close(
+        cudnn_fp4_alphas("mxfp4", activations, (None,) * 3, (None,) * 3, device=device),
+        torch.ones(3), rtol=0, atol=0,
+    )
+    with pytest.raises(RuntimeError, match="identical gate/up global scales"):
+        cudnn_fp4_alphas("nvfp4", activations, gates, (gates[0], gates[1], gates[1]), device=device)
+    with pytest.raises(ValueError, match="finite and positive"):
+        cudnn_fp4_alphas("nvfp4", (torch.tensor(0.0),), (gates[0],), (gates[0],), device=device)

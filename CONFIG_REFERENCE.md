@@ -6350,8 +6350,12 @@ no-grad execution and rejects LoRA, autocast, and CUDA graph capture.
 
 The `"cudnn_packed"` backend uses packed MXFP4 or NVFP4 gate and up weights
 with matching activation quantization. It has the same device, activation,
-and no-grad requirements as `"cudnn"`. Each launch handles one active expert
-and pads its rows to 256. Input and intermediate widths must be divisible by 32.
+and no-grad requirements as `"cudnn"`. A launch can handle multiple active
+experts. Each group is padded to a multiple of 256 rows and described by its
+cumulative end offset. Launches are split to cap staged tensor payloads at
+256 MiB. A single group exceeding the cap is rejected. Quantizer, allocator,
+and cuDNN workspace overhead are outside this cap. Input and intermediate
+widths must be divisible by 32.
 NVFP4 requires the standard scale rule and identical global scales for gate and
 up for each expert. The down projection uses the existing BF16 path. The
 packed option quantizes activations before the fused projection.

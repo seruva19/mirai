@@ -1,4 +1,4 @@
-"""cuDNN Frontend BF16 grouped GEMM/GLU producer for a single active expert.
+"""cuDNN Frontend grouped GEMM/GLU producers.
 
 Contract: https://github.com/NVIDIA/cudnn-frontend/blob/v1.33.0/docs/operations/gemm_fusions/grouped_gemm_glu.md
 The epilogue consumes FP32 accumulators before BF16 conversion. A separate
@@ -191,8 +191,91 @@ def _require_16_byte_aligned(tensor: torch.Tensor, name: str) -> None:
         raise ValueError(f"cuDNN packed FP4 requires 16-byte aligned {name}")
 
 
+_FP4_STAGING_LIMIT_BYTES = 256 * 1024 * 1024
+_INT32_MAX = 2**31 - 1
+
+
+def cudnn_fp4_padded_ends(row_counts: tuple[int, ...]) -> tuple[int, ...]:
+    """Return cuDNN's cumulative, 256-row aligned ends for nonempty groups."""
+    if not row_counts or any(count <= 0 for count in row_counts):
+        raise ValueError("cuDNN packed FP4 groups must have positive row counts")
+    ends = []
+    end = 0
+    for count in row_counts:
+        end += ((count + 255) // 256) * 256
+        if end > _INT32_MAX:
+            raise ValueError("cuDNN packed FP4 padded rows must fit in int32")
+        ends.append(end)
+    return tuple(ends)
+
+
+def cudnn_fp4_staging_bytes(
+    row_counts: tuple[int, ...], k: int, intermediate: int, block_size: int,
+) -> int:
+    """Bound the tensor payloads explicitly materialized for one grouped launch.
+
+    This includes gathered BF16 rows, packed inputs, logical and physical scale
+    copies, the wrapper's BF16 outputs, probability and interleave scratch.
+    Allocator, quantizer and cuDNN-internal workspaces are outside this bound.
+    """
+    ends = cudnn_fp4_padded_ends(row_counts)
+    if k <= 0 or k % 32 or intermediate <= 0 or intermediate % 32 or block_size not in {16, 32}:
+        raise ValueError("cuDNN packed FP4 staging requires aligned positive dimensions")
+    groups, total_m = len(row_counts), ends[-1]
+    n = 2 * intermediate
+    kblocks = k // block_size
+    padded_kblocks = ((kblocks + 3) // 4) * 4
+    padded_n = ((n + 127) // 128) * 128
+    gathered_rows = sum(row_counts) * k * 2
+    activation = total_m * (k // 2 + kblocks + 2 * padded_kblocks)
+    weights = groups * (n * (k // 2 + kblocks) + 2 * padded_n * padded_kblocks)
+    interleave_scratch = n * (k // 2 + kblocks)
+    quantized_group = max(row_counts) * (k // 2 + kblocks)
+    # The pinned FP4 wrapper allocates C, D, and D_col even with generate_c=False.
+    result_and_control = total_m * (intermediate * 8 + 4) + groups * 32
+    return gathered_rows + activation + weights + interleave_scratch + quantized_group + result_and_control
+
+
+@dataclass(frozen=True)
+class CudnnFP4Group:
+    rows: torch.Tensor
+    gate_codes: torch.Tensor
+    up_codes: torch.Tensor
+    gate_scales: torch.Tensor
+    up_scales: torch.Tensor
+    gate_global_scale: torch.Tensor | None = None
+    up_global_scale: torch.Tensor | None = None
+
+
+def cudnn_fp4_alphas(
+    quant_format: str, activations: tuple[torch.Tensor, ...],
+    gates: tuple[torch.Tensor | None, ...], ups: tuple[torch.Tensor | None, ...],
+    *, device: torch.device,
+) -> torch.Tensor:
+    """Form the per-expert alpha without mixing NVFP4 matrix scales."""
+    if not activations or len(activations) != len(gates) or len(gates) != len(ups):
+        raise ValueError("cuDNN packed FP4 alpha requires one scale tuple per group")
+    if quant_format == "mxfp4":
+        return torch.ones((len(activations),), device=device, dtype=torch.float32)
+    if quant_format != "nvfp4":
+        raise ValueError("cuDNN packed FP4 alpha requires MXFP4 or NVFP4")
+    products = []
+    for activation, gate, up in zip(activations, gates, ups):
+        if gate is None or up is None:
+            raise ValueError("cuDNN packed NVFP4 requires gate/up global scales")
+        if any(value.device != device or value.numel() != 1 for value in (activation, gate, up)):
+            raise ValueError("cuDNN packed NVFP4 global scales must be scalars on the input device")
+        if not torch.equal(gate.reshape(-1), up.reshape(-1)):
+            raise RuntimeError("cuDNN packed NVFP4 requires identical gate/up global scales per expert")
+        products.append(activation.reshape(()) * gate.reshape(()))
+    alpha = torch.stack(products).to(torch.float32)
+    if not bool((torch.isfinite(alpha) & (alpha > 0)).all().item()):
+        raise ValueError("cuDNN packed NVFP4 activation/weight scale product must be finite and positive")
+    return alpha
+
+
 class CudnnPackedFP4GatedKernel:
-    """Produce gated activations from packed FP4 operands on one active expert."""
+    """Produce gated activations from packed FP4 operands for active experts."""
 
     def __init__(self, activation: str, quant_format: str) -> None:
         if activation not in {"silu", "swiglu7"}:
@@ -227,24 +310,47 @@ class CudnnPackedFP4GatedKernel:
         gate_global_scale: torch.Tensor | None = None,
         up_global_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        group = CudnnFP4Group(rows, gate_codes, up_codes, gate_scales, up_scales,
+                              gate_global_scale, up_global_scale)
+        return self.run_grouped(groups=(group,))[0]
+
+    def run_grouped(self, *, groups: tuple[CudnnFP4Group, ...]) -> tuple[torch.Tensor, ...]:
         if torch.is_grad_enabled():
             raise RuntimeError("cuDNN packed FP4 producer requires torch.no_grad() or inference_mode()")
+        if not groups:
+            raise ValueError("cuDNN packed FP4 producer requires nonempty groups")
+        rows = groups[0].rows
         if rows.device.type != "cuda" or rows.dtype != torch.bfloat16 or rows.ndim != 2:
             raise ValueError("cuDNN packed FP4 producer requires a CUDA BF16 row matrix")
         if tuple(torch.cuda.get_device_capability(rows.device)) not in {(10, 0), (10, 3)}:
             raise RuntimeError("cuDNN packed FP4 producer requires SM100 or SM103")
         if torch.cuda.current_device() != rows.device.index:
             raise RuntimeError("cuDNN packed FP4 producer requires the input device to be current")
-        if rows.shape[0] <= 0 or rows.shape[0] > (2**31 - 1) - 255:
-            raise ValueError("cuDNN packed FP4 producer needs a positive int32-addressable row count")
         width = int(rows.shape[1])
         if width <= 0 or width % 32:
             raise ValueError("cuDNN packed FP4 producer requires K divisible by 32")
-        for tensor in (gate_codes, up_codes, gate_scales, up_scales):
-            if tensor.device != rows.device:
-                raise ValueError("cuDNN packed FP4 operands must be resident on the input device")
-        if gate_codes.shape[1] != width // 2 or gate_scales.shape[1] != width // self.block_size:
+        for group in groups:
+            if (group.rows.device != rows.device or group.rows.dtype != torch.bfloat16
+                    or group.rows.ndim != 2 or group.rows.shape[1] != width):
+                raise ValueError("cuDNN packed FP4 groups must have matching CUDA BF16 row matrices")
+        row_counts = tuple(int(group.rows.shape[0]) for group in groups)
+        ends = cudnn_fp4_padded_ends(row_counts)
+        if groups[0].gate_codes.ndim != 2:
             raise ValueError("cuDNN packed FP4 weight geometry does not match activation K")
+        intermediate = int(groups[0].gate_codes.shape[0])
+        if cudnn_fp4_staging_bytes(row_counts, width, intermediate, self.block_size) > _FP4_STAGING_LIMIT_BYTES:
+            raise ValueError("cuDNN packed FP4 grouped staging exceeds 256 MiB")
+        for group in groups:
+            for tensor in (group.gate_codes, group.up_codes, group.gate_scales, group.up_scales):
+                if tensor.device != rows.device:
+                    raise ValueError("cuDNN packed FP4 operands must be resident on the input device")
+            if (group.gate_codes.shape != (intermediate, width // 2)
+                    or group.up_codes.shape != group.gate_codes.shape
+                    or group.gate_scales.shape != (intermediate, width // self.block_size)
+                    or group.up_scales.shape != group.gate_scales.shape
+                    or any(tensor.dtype != torch.uint8 for tensor in
+                           (group.gate_codes, group.up_codes, group.gate_scales, group.up_scales))):
+                raise ValueError("cuDNN packed FP4 weight geometry does not match activation K")
         if torch.is_autocast_enabled("cuda"):
             raise RuntimeError("cuDNN packed FP4 producer does not support CUDA autocast")
         with torch.cuda.device(rows.device):
@@ -252,35 +358,34 @@ class CudnnPackedFP4GatedKernel:
                 raise RuntimeError("cuDNN packed FP4 producer does not support CUDA graph capture")
         self.check_available()
         wrapper, cuda = self._provider
-        activation = quantize_cudnn_fp4_activation(rows, self.quant_format)
-        row_count = int(rows.shape[0])
-        padded_rows = ((row_count + 255) // 256) * 256
-        a_tensor = torch.zeros((padded_rows, width // 2), device=rows.device, dtype=torch.uint8)
-        a_tensor[:row_count].copy_(activation.codes)
-        activation_scales = torch.zeros((padded_rows, width // self.block_size), device=rows.device, dtype=torch.uint8)
-        activation_scales[:row_count].copy_(activation.scales)
-        sfa_tensor = pack_cudnn_scale_factors(activation_scales, self.scale_dtype)
-
-        weight_codes, weight_scales = interleave_cudnn_fp4_gate_up(
-            gate_codes, up_codes, gate_scales, up_scales
+        total_m = ends[-1]
+        a_tensor = torch.zeros((total_m, width // 2), device=rows.device, dtype=torch.uint8)
+        activation_scales = torch.zeros((total_m, width // self.block_size), device=rows.device, dtype=torch.uint8)
+        b_tensor = torch.empty((len(groups), 2 * intermediate, width // 2), device=rows.device, dtype=torch.uint8)
+        weight_scales = torch.empty((len(groups), 2 * intermediate, width // self.block_size),
+                                    device=rows.device, dtype=torch.uint8)
+        activation_globals = []
+        starts = (0,) + ends[:-1]
+        for index, (group, start, count) in enumerate(zip(groups, starts, row_counts)):
+            activation = quantize_cudnn_fp4_activation(group.rows, self.quant_format)
+            a_tensor[start:start + count].copy_(activation.codes)
+            activation_scales[start:start + count].copy_(activation.scales)
+            activation_globals.append(activation.global_scale)
+            codes, scales = interleave_cudnn_fp4_gate_up(
+                group.gate_codes, group.up_codes, group.gate_scales, group.up_scales
+            )
+            b_tensor[index].copy_(codes)
+            weight_scales[index].copy_(scales)
+            del activation, codes, scales
+        alpha = cudnn_fp4_alphas(
+            self.quant_format, tuple(activation_globals),
+            tuple(group.gate_global_scale for group in groups),
+            tuple(group.up_global_scale for group in groups), device=rows.device,
         )
-        b_tensor = weight_codes.unsqueeze(0).contiguous()
-        sfb_tensor = pack_cudnn_scale_factors(weight_scales.unsqueeze(0), self.scale_dtype)
-        if self.quant_format == "mxfp4":
-            alpha = torch.ones((1,), device=rows.device, dtype=torch.float32)
-        else:
-            if gate_global_scale is None or up_global_scale is None:
-                raise ValueError("cuDNN packed NVFP4 requires gate/up global scales")
-            gate_global = gate_global_scale.reshape(-1)
-            up_global = up_global_scale.reshape(-1)
-            if gate_global.numel() != 1 or up_global.numel() != 1 or not torch.equal(gate_global, up_global):
-                raise RuntimeError("cuDNN packed NVFP4 requires identical gate/up global scales per expert")
-            alpha = (activation.global_scale.reshape(1) * gate_global.reshape(1)).to(torch.float32)
-            if not bool((torch.isfinite(alpha) & (alpha > 0)).all().item()):
-                raise ValueError("cuDNN packed NVFP4 activation/weight scale product must be finite and positive")
-
-        offsets = torch.tensor([padded_rows], device=rows.device, dtype=torch.int32)
-        probability = torch.ones((padded_rows,), device=rows.device, dtype=torch.float32)
+        sfa_tensor = pack_cudnn_scale_factors(activation_scales, self.scale_dtype)
+        sfb_tensor = pack_cudnn_scale_factors(weight_scales, self.scale_dtype)
+        offsets = torch.tensor(ends, device=rows.device, dtype=torch.int32)
+        probability = torch.ones((total_m,), device=rows.device, dtype=torch.float32)
         for tensor, name in ((a_tensor, "activation codes"), (sfa_tensor, "activation scales"),
                              (b_tensor, "weight codes"), (sfb_tensor, "weight scales")):
             _require_16_byte_aligned(tensor, name)
@@ -295,8 +400,7 @@ class CudnnPackedFP4GatedKernel:
             use_dynamic_sched=False, current_stream=stream, generate_c=False,
         )
         hidden = result["d_tensor"]
-        intermediate = int(gate_codes.shape[0])
-        if (not isinstance(hidden, torch.Tensor) or hidden.shape != (padded_rows, intermediate)
+        if (not isinstance(hidden, torch.Tensor) or hidden.shape != (total_m, intermediate)
                 or hidden.device != rows.device or hidden.dtype != torch.bfloat16):
             raise RuntimeError("cuDNN packed FP4 grouped GEMM GLU returned an unexpected result")
-        return hidden[:row_count]
+        return tuple(hidden[start:start + count] for start, count in zip(starts, row_counts))

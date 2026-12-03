@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
 from mirai.core.moe.contracts.fused_gated_moe import _spec
-from mirai.core.moe.runtime.cudnn_gated_moe import CudnnBf16GatedKernel
+from mirai.core.moe.runtime.cudnn_gated_moe import CudnnBf16GatedKernel, CudnnPackedFP4GatedKernel
 from mirai.core.moe.runtime.fused_gated_moe import GatedKernelMode, gated_activation, run_gated_kernel
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
 
@@ -143,28 +143,60 @@ def _packed_activation_reference(rows, quant_format):
 
 @pytest.mark.parametrize("quant_format", ["mxfp4", "nvfp4"])
 @pytest.mark.parametrize("activation", ["silu", "swiglu7"])
-def test_packed_fp4_routed_matches_quantized_activation_reference(quant_format, activation):
+def test_packed_fp4_routed_matches_quantized_activation_reference(quant_format, activation, monkeypatch):
     torch.manual_seed(337)
     host = CompressedGroupedExperts.from_empty(
-        num_experts=3, group_sizes=16, quant_format=quant_format,
+        num_experts=5, group_sizes=16, quant_format=quant_format,
         expert_weight_access="active_dequant", execution_spec=_spec(activation),
     )
-    for key, shape in (("w1", (3, 64, 64)), ("w3", (3, 64, 64)), ("w2", (3, 64, 64))):
-        host.load_dense_weight(key, torch.randn(shape) * 0.1)
+    gate = torch.randn((5, 64, 64)) * torch.arange(1, 6).view(-1, 1, 1) * 0.1
+    host.load_dense_weight("w1", gate)
+    host.load_dense_weight("w3", gate.flip(-1))
+    host.load_dense_weight("w2", torch.randn((5, 64, 64)) * 0.1)
     host = host.to("cuda")
     tokens = torch.randn((131, 64), device="cuda", dtype=torch.bfloat16)
+    tokens[-2] *= 3
+    tokens[-1] *= 9
     indices = torch.zeros((131, 2), device="cuda", dtype=torch.long)
-    indices[-1] = 1
+    indices[-2] = 2
+    indices[-1] = 4
     scores = torch.randn((131, 2), device="cuda") * 0.4
+    calls = []
+    original = CudnnPackedFP4GatedKernel.run_grouped
+
+    def record_launch(kernel, *, groups):
+        kernel.check_available()
+        wrapper, cuda = kernel._provider
+
+        def capture(**kwargs):
+            calls.append((kwargs["padded_offsets"].cpu().tolist(), kwargs["alpha_tensor"].cpu(),
+                          tuple(kwargs["sfa_tensor"].shape), tuple(kwargs["b_tensor"].shape)))
+            return wrapper(**kwargs)
+
+        kernel._provider = (capture, cuda)
+        try:
+            return original(kernel, groups=groups)
+        finally:
+            kernel._provider = (wrapper, cuda)
+
+    monkeypatch.setattr(CudnnPackedFP4GatedKernel, "run_grouped", record_launch)
     policy = MoEOptimizationPolicy(moe_fused_gated_mlp=True, moe_fused_gated_mlp_backend="cudnn_packed")
-    with torch.no_grad(), active_moe_optimization_policy(policy):
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.no_grad(), active_moe_optimization_policy(policy), torch.cuda.stream(stream):
         actual = host.run_direct_routed(tokens, scores, indices)
         expected = torch.zeros_like(tokens, dtype=torch.float32)
-        for expert in range(2):
+        expected_alpha = []
+        for expert in (0, 2, 4):
             selected = torch.nonzero(indices == expert, as_tuple=False)
             row_ids, slots = selected[:, 0], selected[:, 1]
             rows = tokens.index_select(0, row_ids)
             quantized_rows = _packed_activation_reference(rows, quant_format)
+            if quant_format == "nvfp4":
+                from mirai.core.moe.runtime.cudnn_gated_moe import quantize_cudnn_fp4_activation
+
+                expected_alpha.append((quantize_cudnn_fp4_activation(rows, quant_format).global_scale
+                                       * host.w1_mx_global[expert]).cpu())
             gate, up, down = (host._dequantize_expert(key, expert, dtype=torch.bfloat16, device=tokens.device)
                               for key in ("w1", "w3", "w2"))
             gate_acc = (quantized_rows.double() @ gate.double().T).float()
@@ -172,6 +204,15 @@ def test_packed_fp4_routed_matches_quantized_activation_reference(quant_format, 
             hidden = gated_activation(gate_acc, up_acc, activation, output_dtype=torch.bfloat16)
             values = F.linear(hidden, down).float() * scores[row_ids, slots].unsqueeze(1)
             expected.index_add_(0, row_ids, values)
+    stream.synchronize()
+    assert len(calls) == 1
+    offsets, alpha, sfa_shape, b_shape = calls[0]
+    assert offsets == [512, 768, 1024]
+    assert sfa_shape[:2] == (1, 8)
+    assert b_shape == (3, 128, 32)
+    torch.testing.assert_close(alpha, torch.stack(expected_alpha) if expected_alpha else torch.ones(3), rtol=0, atol=0)
+    if expected_alpha:
+        assert torch.unique(alpha).numel() == 3
     torch.testing.assert_close(actual.float(), expected.to(torch.bfloat16).float(), rtol=5e-2, atol=8e-2)
 
 
@@ -191,4 +232,43 @@ def test_packed_nvfp4_rejects_mismatched_gate_up_global_scales():
     policy = MoEOptimizationPolicy(moe_fused_gated_mlp=True, moe_fused_gated_mlp_backend="cudnn_packed")
     with torch.no_grad(), active_moe_optimization_policy(policy):
         with pytest.raises(RuntimeError, match="identical gate/up global scales"):
+            host.run_direct_routed(rows, scores, indices)
+
+
+def test_packed_fp4_staging_limit_splits_groups_and_rejects_oversized_expert(monkeypatch):
+    from mirai.core.models.compressed_weights.execution import cudnn_gated
+    from mirai.core.moe.runtime.cudnn_gated_moe import cudnn_fp4_staging_bytes
+
+    torch.manual_seed(339)
+    host = CompressedGroupedExperts.from_empty(
+        num_experts=3, group_sizes=16, quant_format="mxfp4",
+        expert_weight_access="active_dequant", execution_spec=_spec("silu"),
+    )
+    for key in ("w1", "w3", "w2"):
+        host.load_dense_weight(key, torch.randn((3, 64, 64)) * 0.1)
+    host = host.to("cuda")
+    rows = torch.randn((3, 64), device="cuda", dtype=torch.bfloat16)
+    indices = torch.tensor([[2], [0], [1]], device="cuda")
+    scores = torch.tensor([[0.5], [-1.0], [0.75]], device="cuda")
+    sizes = []
+    original = CudnnPackedFP4GatedKernel.run_grouped
+
+    def record_groups(kernel, *, groups):
+        sizes.append(len(groups))
+        return original(kernel, groups=groups)
+
+    monkeypatch.setattr(CudnnPackedFP4GatedKernel, "run_grouped", record_groups)
+    policy = MoEOptimizationPolicy(moe_fused_gated_mlp=True, moe_fused_gated_mlp_backend="cudnn_packed")
+    with torch.no_grad(), active_moe_optimization_policy(policy):
+        grouped = host.run_direct_routed(rows, scores, indices)
+        assert sizes == [3]
+        sizes.clear()
+        one = cudnn_fp4_staging_bytes((1,), 64, 64, 32)
+        two = cudnn_fp4_staging_bytes((1, 1), 64, 64, 32)
+        monkeypatch.setattr(cudnn_gated, "_FP4_STAGING_LIMIT_BYTES", two - 1)
+        split = host.run_direct_routed(rows, scores, indices)
+        assert sizes == [1, 1, 1]
+        torch.testing.assert_close(split, grouped, rtol=2e-2, atol=2e-2)
+        monkeypatch.setattr(cudnn_gated, "_FP4_STAGING_LIMIT_BYTES", one - 1)
+        with pytest.raises(ValueError, match="256 MiB for one expert"):
             host.run_direct_routed(rows, scores, indices)

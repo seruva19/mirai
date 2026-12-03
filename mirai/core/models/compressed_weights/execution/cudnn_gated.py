@@ -5,7 +5,13 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from mirai.core.moe.runtime.cudnn_gated_moe import CudnnBf16GatedKernel, CudnnPackedFP4GatedKernel
+from mirai.core.moe.runtime.cudnn_gated_moe import (
+    _FP4_STAGING_LIMIT_BYTES,
+    CudnnBf16GatedKernel,
+    CudnnFP4Group,
+    CudnnPackedFP4GatedKernel,
+    cudnn_fp4_staging_bytes,
+)
 from mirai.core.moe.runtime.fused_gated_moe import GatedKernelMode, run_gated_kernel
 
 from .flashinfer_moe import (
@@ -17,7 +23,7 @@ from .flashinfer_moe import (
 
 
 def run_cudnn_gated_routed(owner, tokens, top_scores, top_indices, policy):
-    """Materialize one active expert at a time; reduce weighted down projections."""
+    """Run resident gate/up projections and reduce weighted down projections."""
     if torch.is_grad_enabled():
         raise RuntimeError("cuDNN gated experts require torch.no_grad() or inference_mode()")
     if tokens.device.type != "cuda" or tokens.dtype != torch.bfloat16 or tokens.ndim != 2:
@@ -96,29 +102,60 @@ def run_cudnn_gated_routed(owner, tokens, top_scores, top_indices, policy):
     output = torch.zeros((tokens.shape[0], shapes[2][1]), device=tokens.device, dtype=torch.float32)
     with torch.cuda.device(tokens.device):
         kernel.check_available()
+        if packed:
+            pending = []
+
+            def execute_pending():
+                groups = tuple(
+                    CudnnFP4Group(
+                        rows=tokens.index_select(0, assignments[:, 0]),
+                        gate_codes=views[0][0][expert], up_codes=views[1][0][expert],
+                        gate_scales=views[0][1][expert], up_scales=views[1][1][expert],
+                        gate_global_scale=(projections[0].global_scales[expert]
+                                           if owner._quant_format == "nvfp4" else None),
+                        up_global_scale=(projections[1].global_scales[expert]
+                                         if owner._quant_format == "nvfp4" else None),
+                    ) for expert, assignments in pending
+                )
+                hidden_groups = kernel.run_grouped(groups=groups)
+                for (expert, assignments), hidden in zip(pending, hidden_groups):
+                    token_ids, slots = assignments[:, 0], assignments[:, 1]
+                    down = owner._dequantize_expert(names[2], expert, dtype=torch.bfloat16, device=tokens.device)
+                    value = F.linear(hidden, down)
+                    weighted = value.float() * top_scores[token_ids, slots].float().unsqueeze(1)
+                    output.index_add_(0, token_ids, weighted)
+
+            for expert in range(owner.num_experts):
+                assignments = torch.nonzero(top_indices == expert, as_tuple=False)
+                if not assignments.numel():
+                    continue
+                counts = tuple(int(item.shape[0]) for _, item in pending) + (int(assignments.shape[0]),)
+                if cudnn_fp4_staging_bytes(counts, shapes[0][2], shapes[0][1], kernel.block_size) > _FP4_STAGING_LIMIT_BYTES:
+                    if pending:
+                        execute_pending()
+                        pending.clear()
+                    counts = (int(assignments.shape[0]),)
+                    if cudnn_fp4_staging_bytes(counts, shapes[0][2], shapes[0][1], kernel.block_size) > _FP4_STAGING_LIMIT_BYTES:
+                        raise ValueError("cuDNN packed FP4 grouped staging exceeds 256 MiB for one expert")
+                pending.append((expert, assignments))
+            if pending:
+                execute_pending()
+            return output.to(tokens.dtype)
+
         for expert in range(owner.num_experts):
             assignments = torch.nonzero(top_indices == expert, as_tuple=False)
             if not assignments.numel():
                 continue
             token_ids, slots = assignments[:, 0], assignments[:, 1]
             rows = tokens.index_select(0, token_ids)
-            if packed:
-                hidden = kernel.run(
-                    rows=rows,
-                    gate_codes=views[0][0][expert], up_codes=views[1][0][expert],
-                    gate_scales=views[0][1][expert], up_scales=views[1][1][expert],
-                    gate_global_scale=(projections[0].global_scales[expert] if owner._quant_format == "nvfp4" else None),
-                    up_global_scale=(projections[1].global_scales[expert] if owner._quant_format == "nvfp4" else None),
-                )
-            else:
-                gate = owner._dequantize_expert(names[0], expert, dtype=torch.bfloat16, device=tokens.device)
-                up = owner._dequantize_expert(names[1], expert, dtype=torch.bfloat16, device=tokens.device)
-                hidden = run_gated_kernel(
-                    kernel, mode=GatedKernelMode.FUSED, activation=owner.expert_mlp_spec.activation,
-                    device=tokens.device, training=False, masked=False, ragged=False,
-                    rows=rows, gate_weight=gate, up_weight=up,
-                )
-                del gate, up
+            gate = owner._dequantize_expert(names[0], expert, dtype=torch.bfloat16, device=tokens.device)
+            up = owner._dequantize_expert(names[1], expert, dtype=torch.bfloat16, device=tokens.device)
+            hidden = run_gated_kernel(
+                kernel, mode=GatedKernelMode.FUSED, activation=owner.expert_mlp_spec.activation,
+                device=tokens.device, training=False, masked=False, ragged=False,
+                rows=rows, gate_weight=gate, up_weight=up,
+            )
+            del gate, up
             down = owner._dequantize_expert(names[2], expert, dtype=torch.bfloat16, device=tokens.device)
             value = F.linear(hidden, down)
             weighted = value.float() * top_scores[token_ids, slots].float().unsqueeze(1)
