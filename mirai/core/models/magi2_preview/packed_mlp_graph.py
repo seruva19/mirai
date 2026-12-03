@@ -152,7 +152,7 @@ class Magi2PackedPageBinding:
 
     def __init__(self, *, planner: Any, owner: str, max_arena_bytes: int,
                  page_bytes: int, device: torch.device | str, activation_backend: str = "torch",
-                 spare_pages: int = 0) -> None:
+                 spare_pages: int = 0, pool_graph_inputs: bool = False) -> None:
         from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
 
         if not isinstance(planner, DeviceResidencyPlanner) or not planner.enabled:
@@ -173,6 +173,8 @@ class Magi2PackedPageBinding:
         self.planner, self.owner = planner, owner.strip()
         self.max_arena_bytes, self.page_bytes, self.device = max_arena_bytes, page_bytes, target
         self.spare_pages = spare_pages
+        self._pool_graph_inputs = pool_graph_inputs
+        self._input_lease = None
         self.activation_backend = activation_backend
         self._lock = Lock()
         self._pool = self._executor = self._workspace = self._layout = None
@@ -304,6 +306,31 @@ class Magi2PackedPageBinding:
         return _execute_packed_mlp(store, self._layout, payload, self._static_rows,
                                    self._static_ends, self.activation_backend)
 
+    def _release_graph_inputs(self) -> None:
+        self._static_rows = self._static_ends = None
+        if self._input_lease is not None:
+            self._input_lease.release()
+            self._pool.invalidate(self._input_lease.handle)
+            self._input_lease = None
+
+    def _allocate_graph_inputs(self, rows: torch.Tensor, ends: torch.Tensor, bucket: int) -> None:
+        shape = (bucket, rows.shape[1])
+        if not self._pool_graph_inputs:
+            self._static_rows = rows.new_empty(shape)
+            self._static_ends = ends.new_empty(ends.shape)
+            return
+        row_bytes = bucket * rows.shape[1] * rows.element_size()
+        index_size = ends.element_size()
+        index_offset = (row_bytes + index_size - 1) // index_size * index_size
+        size = index_offset + ends.numel() * index_size
+        if size > self.spare_pages * self.page_bytes:
+            raise MemoryError("Paged MAGI graph inputs exceed the configured workspace budget.")
+        handle, _ = self._pool.request_contiguous_workspace("magi-graph-inputs", size, evict_weights=True)
+        self._input_lease = self._pool.acquire_workspace(handle)
+        storage = self._input_lease.contiguous_bytes()
+        self._static_rows = storage[:row_bytes].view(rows.dtype).view(shape)
+        self._static_ends = storage[index_offset:].view(ends.dtype).view(ends.shape)
+
     def run(self, store: Any, rows: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
         if (torch.is_grad_enabled() or not rows.is_cuda or rows.device != self.device
                 or rows.dtype not in (torch.float16, torch.bfloat16) or rows.ndim != 2
@@ -331,18 +358,18 @@ class Magi2PackedPageBinding:
             try:
                 self._apply_backpressure()
                 self._stream.wait_stream(current)
+                if self._capture is not None and self._capture_key != key:
+                    self._executor.invalidate(self._capture, stream=self._stream)
+                    self._executor._last_use.synchronize()
+                    self._pool.reap()
+                    self._capture = None
+                    self._release_graph_inputs()
+                if self._capture is None:
+                    self._allocate_graph_inputs(rows, ends, bucket)
                 handles = self._stage(tensors)
                 self._executor.publish(handles, stream=self._stream)
                 with torch.cuda.stream(self._stream):
                     safe_ends = self._validate_boundaries(ends, rows.shape[0])
-                    if self._capture is not None and self._capture_key != key:
-                        self._executor.invalidate(self._capture, stream=self._stream)
-                        self._executor._last_use.synchronize()
-                        self._pool.reap()
-                        self._capture = None
-                    if self._capture is None:
-                        self._static_rows = rows.new_empty((bucket, rows.shape[1]))
-                        self._static_ends = ends.new_empty(ends.shape)
                     self._static_rows.zero_()
                     self._static_rows[:rows.shape[0]].copy_(rows)
                     self._static_ends.copy_(safe_ends)
@@ -376,6 +403,7 @@ class Magi2PackedPageBinding:
                 if self._capture is not None:
                     self._executor.invalidate(self._capture, stream=self._stream)
                 self._executor.close()
+                self._release_graph_inputs()
                 self._pool.close()
             self._source_identity.clear()
             self._inflight.clear()

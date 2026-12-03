@@ -327,6 +327,31 @@ def test_contiguous_suffix_workspace_is_bounded_and_never_evicts():
     pool.close()
 
 
+def test_contiguous_graph_inputs_evict_only_idle_weights():
+    pool, _ = make_pool(6, floor=2)
+    gather, _ = pool.request_contiguous_workspace("gather", 8, suffix=True)
+    active = weight(pool, "active", [1] * 8)
+    cold = weight(pool, "cold", [2] * 8)
+    active_lease, cold_lease = pool.acquire(active), pool.acquire(cold)
+    before = pool.snapshot()
+    with pytest.raises(MemoryError, match="contiguous"):
+        pool.request_contiguous_workspace("inputs", 8, evict_weights=True)
+    assert pool.snapshot() == before
+    cold_lease.release()
+    inputs, created = pool.request_contiguous_workspace("inputs", 8, evict_weights=True)
+    assert created and inputs.pages == cold.pages
+    assert pool.current_handle("cold") is None
+    assert pool.current_handle("active") == active
+    assert pool.current_handle("gather") == gather
+    inputs_lease = pool.acquire_workspace(inputs)
+    assert inputs_lease.contiguous_bytes().numel() == 8
+    inputs_lease.release()
+    with pytest.raises(RuntimeError, match="released"):
+        inputs_lease.contiguous_bytes()
+    active_lease.release()
+    pool.close()
+
+
 def test_workspace_writer_is_exclusive_until_its_fence_completes():
     pool, _ = make_pool(4)
     workspace, _ = pool.request_contiguous_workspace("workspace", 8, suffix=True)

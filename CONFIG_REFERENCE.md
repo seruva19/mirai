@@ -5748,6 +5748,13 @@ Maximum bytes for the shared MAGI-2 paged arena, expressed in GiB. If
 `device_residency_budget_gib` is positive, it also bounds the arena reservation.
 The required fixed-size pages must fit both limits before device placement.
 
+With the paged arena enabled, MAGI-2 `family_params.paged_graph_input_workspace_pages`
+can reserve additional 64 KiB pages inside these limits. The default `0` keeps
+routed input rows and group ends in separate tensors. A positive integer lets
+the fixed graph inputs share pages with cached expert weights. Larger input
+buckets can evict idle weights before new graph capture. The page count bounds
+these explicit buffers. CUDA allocator intermediates use separate memory.
+
 ### `quantize_experts_on_load`
 
 - **Type:** bool

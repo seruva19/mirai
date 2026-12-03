@@ -296,7 +296,8 @@ def test_sequential_packed_graph_records_transfers_and_replays_changed_inputs():
     ("int4", False), ("nvfp4", False), ("nvfp4", True), ("mxfp4", False),
     ("gguf_iq2", False), ("gguf_iq3", False), ("gguf_iq4", False),
 ])
-def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native_layout):
+@pytest.mark.parametrize("pooled_inputs", [False, True])
+def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native_layout, pooled_inputs):
     import copy
 
     pytest.importorskip("triton")
@@ -320,7 +321,8 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
     planner = DeviceResidencyPlanner(16 * 1024**2)
     binding = Magi2PackedPageBinding(planner=planner, owner="magi-paged-contract",
                                      max_arena_bytes=16 * 1024**2, page_bytes=256,
-                                     spare_pages=1, device=device)
+                                     spare_pages=8 if pooled_inputs else 1, device=device,
+                                     pool_graph_inputs=pooled_inputs)
     options = dict(fused_int4=format == "int4", fused_fp4=format in {"nvfp4", "mxfp4"},
                    fused_gguf=format.startswith("gguf_"), persistent_packed=True)
     plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
@@ -343,6 +345,8 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
         return actual
 
     first = evaluate(stores[0])
+    input_pointers = (binding._static_rows.data_ptr(), binding._static_ends.data_ptr())
+    assert (binding._input_lease is not None) is pooled_inputs
     graph = binding._capture
     pool, stream = binding._pool, binding._stream
     stream.synchronize()
@@ -362,6 +366,7 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(format, native
     second_key = (id(second_tensor), second_tensor.data_ptr(), second_tensor._version)
     assert pool.current_handle(second_key).pages != first_pages
     assert binding._capture is graph
+    assert (binding._static_rows.data_ptr(), binding._static_ends.data_ptr()) == input_pointers
     assert not torch.equal(first, second)
 
     module, reference = torch.nn.Module(), torch.nn.Module()

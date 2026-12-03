@@ -346,6 +346,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         # exactly as the memory policy resolved it.
         self._expert_feature_cache: Any = None
         family = dict(getattr(model_config.params, "family_params", {}) or {})
+        self._paged_graph_input_workspace_pages = family.get("paged_graph_input_workspace_pages", 0)
+        if type(self._paged_graph_input_workspace_pages) is not int or self._paged_graph_input_workspace_pages < 0:
+            raise ValueError("MAGI-2 paged_graph_input_workspace_pages must be a non-negative integer.")
         self._sampler_graph_mode = family.get("sampler_graph", "off")
         graph_pinned_gib = family.get("sampler_graph_pinned_gib", 0.0)
         if self._sampler_graph_mode not in ("off", "required"):
@@ -1951,12 +1954,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 raise ValueError("Paged MAGI layers must share the captured codec and field layout.")
             layout = current
         page_bytes = 64 * 1024
-        required = Magi2PackedPageBinding.required_arena_bytes(layout, page_bytes)
+        spare_pages = self._paged_graph_input_workspace_pages
+        required = Magi2PackedPageBinding.required_arena_bytes(layout, page_bytes, spare_pages)
         if required > arena_bytes or required > residency_bytes:
             raise MemoryError(f"Paged MAGI arena requires {required} bytes, exceeding its configured budget.")
         binding = Magi2PackedPageBinding(
             planner=DeviceResidencyPlanner(residency_bytes), owner="magi2-paged-experts",
             max_arena_bytes=arena_bytes, page_bytes=page_bytes, device=target,
+            spare_pages=spare_pages, pool_graph_inputs=spare_pages > 0,
             activation_backend=str(getattr(self._moe_optimization_policy, "moe_activation_backend", "torch")),
         )
         self._paged_expert_binding = binding
@@ -2903,6 +2908,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_packed_graph_cache_size",
         "sampler_graph",
         "sampler_graph_pinned_gib",
+        "paged_graph_input_workspace_pages",
         "expert_nvfp4_native_layout",
         "expert_pruning_plan_path",
         "expert_consolidation_plan_path",
@@ -3005,6 +3011,9 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
 
         unknown = sorted(set(params) - self._ALLOWED_FAMILY_PARAMS)
         errors = [f"Unknown MAGI-2 family parameter '{name}'." for name in unknown]
+        graph_input_pages = params.get("paged_graph_input_workspace_pages", 0)
+        if type(graph_input_pages) is not int or graph_input_pages < 0:
+            errors.append("MAGI-2 paged_graph_input_workspace_pages must be a non-negative integer.")
         graph_mode = params.get("sampler_graph", "off")
         graph_pinned = params.get("sampler_graph_pinned_gib", 0.0)
         if graph_mode not in ("off", "required"):

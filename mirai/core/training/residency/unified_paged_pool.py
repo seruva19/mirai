@@ -74,6 +74,15 @@ class PageReadLease:
 class PageWriteLease:
     """An exclusive workspace pin retained until its completion fence fires."""
 
+    def contiguous_bytes(self) -> Any:
+        if self._released:
+            raise RuntimeError("Cannot view a released workspace lease.")
+        pages = self.handle.pages
+        if pages != tuple(range(pages[0], pages[0] + len(pages))):
+            raise ValueError("Workspace pages are not contiguous.")
+        storage = self._pool._storage[pages[0]:pages[-1] + 1]
+        return storage.reshape(-1)[:self.handle.size_bytes]
+
     def __init__(self, pool: UnifiedPagedPool, handle: PageHandle) -> None:
         self._pool, self.handle = pool, handle
         self._released = False
@@ -369,13 +378,9 @@ class UnifiedPagedPool:
         return updated
 
     def request_contiguous_workspace(
-        self, key: Hashable, size_bytes: int, *, suffix: bool = False,
+        self, key: Hashable, size_bytes: int, *, suffix: bool = False, evict_weights: bool = False,
     ) -> tuple[PageHandle, bool]:
-        """Reserve free contiguous pages, optionally at the physical arena end.
-
-        This operation does not evict: a caller needing a stable nonoverlapping
-        workspace reserves it before admitting weights into those pages.
-        """
+        """Reserve contiguous pages, optionally evicting complete idle weights."""
         if self._closed:
             raise RuntimeError("Paged pool is closed.")
         hash(key)
@@ -398,6 +403,27 @@ class UnifiedPagedPool:
         starts = (total - count,) if suffix else range(total - count + 1)
         pages = next((tuple(range(start, start + count)) for start in starts
                       if all(page in self._free for page in range(start, start + count))), None)
+        if pages is None and evict_weights:
+            entries = tuple(self._entries.values())
+            weight_pages = sum(len(e.handle.pages) for e in entries if e.handle.kind is PageKind.WEIGHT)
+            eligible = {
+                page: e.handle.key for e in entries
+                if e.handle.kind is PageKind.WEIGHT and e.state == "ready"
+                and not e.readers and not e.reuse_fences
+                for page in e.handle.pages
+            }
+            best_victims: set[Hashable] = set()
+            best_cost = total + 1
+            for start in starts:
+                candidate = range(start, start + count)
+                if any(page not in self._free and page not in eligible for page in candidate):
+                    continue
+                victims = {eligible[page] for page in candidate if page in eligible}
+                cost = sum(len(self._entries[victim].handle.pages) for victim in victims)
+                if cost < best_cost and weight_pages - cost >= self.weight_floor_pages:
+                    pages, best_victims, best_cost = tuple(candidate), victims, cost
+            for victim in best_victims:
+                self._remove(self._entries[victim])
         if pages is None:
             raise MemoryError("No free contiguous pages satisfy the workspace request.")
         occupied_slots = {entry.handle.slot for entry in self._entries.values()}
