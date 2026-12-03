@@ -116,7 +116,8 @@ configuration and compatibility rules are documented in
   [(FlashInfer)](https://docs.flashinfer.ai/generated/flashinfer.norm.fused_qk_rmsnorm_rope.html)
 - **Low-bit video attention reference** — Experimental, default-off bounded
   PyTorch references for VC FP8 and MXFP4 inference, with an explicit kernel
-  provider contract and no bundled CUDA kernel.
+  provider contract. Optional SM12x MXFP4 paths use native QK or QK/PV GEMMs
+  and tiled eager normalization.
   [(VC-Attention)](https://arxiv.org/abs/2609.15810)
   [(MXAttention)](https://arxiv.org/abs/2607.24377)
 - **NVFP4 sparse video attention reference** — Experimental, default-off

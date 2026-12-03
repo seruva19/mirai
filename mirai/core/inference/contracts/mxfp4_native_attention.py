@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from mirai.core.models import lowbit_dit_attention as lowbit_module
 from mirai.core.models.attention_backends import attention_backend_status, dispatch_attention
 from mirai.core.models.lowbit_dit_attention import (
     LowBitAttentionPolicy,
@@ -134,7 +135,7 @@ def test_native_mxfp4_rejects_invalid_inputs_before_execution(function, mode) ->
     with pytest.raises(ValueError, match="sink"):
         function(q, q, q, policy=policy, sink=torch.tensor(0.0))
     with pytest.raises(ValueError, match="inference-only"):
-        function(q.requires_grad_(), q, q, policy=policy)
+        function(q.clone().requires_grad_(), q, q, policy=policy)
     with pytest.raises(ValueError, match="score budget"):
         function(q, q, q, policy=LowBitAttentionPolicy(mode, max_score_elements=1))
     with pytest.raises(ValueError, match="incompatible Q/K/V"):
@@ -147,3 +148,161 @@ def test_native_mxfp4_mode_pairs_are_not_interchangeable() -> None:
         mxfp4_native_qk_attention(q, q, q, policy=LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V))
     with pytest.raises(ValueError, match="requires mx_fp4_sequence_v$"):
         mxfp4_sequence_v_native_attention(q, q, q, policy=LowBitAttentionPolicy(LowBitMode.MX_FP4))
+
+
+@pytest.mark.parametrize(
+    "function,mode",
+    [(mxfp4_native_qk_attention, LowBitMode.MX_FP4),
+     (mxfp4_sequence_v_native_attention, LowBitMode.MX_FP4_SEQUENCE_V)],
+)
+@pytest.mark.parametrize("mask_kind", ["full_bool", "head_query", "key", "batch_query", "none"])
+@pytest.mark.parametrize("tile_rows", [1, 2, 5])
+def test_native_query_tiles_preserve_full_row_attention(
+    monkeypatch, function, mode, mask_kind, tile_rows,
+) -> None:
+    torch.manual_seed(931)
+    q = torch.randn(2, 5, 4, 8)
+    if mask_kind == "batch_query":
+        q = q.to(torch.bfloat16)
+    k = torch.randn(2, 31, 2, 8)
+    v = torch.randn(2, 31, 2, 7)
+    sink = torch.tensor([[.35, -.4, -torch.inf, -.2], [-torch.inf, .2, -torch.inf, .4]])
+    if mask_kind == "full_bool":
+        mask = torch.ones(2, 4, 5, 31, dtype=torch.bool)
+        mask[0, 1, :3, ::2] = False
+        mask[1, 2, 4] = False
+    elif mask_kind == "head_query":
+        mask = torch.randn(4, 5, 31) * .1
+        mask[2, 4] = -torch.inf
+    elif mask_kind == "key":
+        mask = torch.linspace(-.2, .2, 31)
+        mask[1::7] = -torch.inf
+    elif mask_kind == "batch_query":
+        mask = torch.randn(2, 1, 5, 1) * .1
+        mask[1, 0, 4, 0] = -torch.inf
+    else:
+        mask = None
+
+    calls = []
+    packs = []
+    pack = lowbit_module.mxfp4_uos_pack
+
+    def fake_matmul(a, b):
+        calls.append((a.rows, b.rows, b.codes.data_ptr()))
+        return mxfp4_uos_unpack(a) @ mxfp4_uos_unpack(b).T
+
+    def record_pack(tensor, **kwargs):
+        packs.append(tuple(tensor.shape))
+        return pack(tensor, **kwargs)
+
+    monkeypatch.setattr(lowbit_module, "native_mxfp4_attention_status", lambda device: (True, "fake"))
+    monkeypatch.setattr(lowbit_module, "_execute_native_mxfp4_matmul", fake_matmul)
+    monkeypatch.setattr(lowbit_module, "mxfp4_uos_pack", record_pack)
+    # 31 keys plus two sinks occupy two physical 32-element PNQ blocks.
+    policy = LowBitAttentionPolicy(mode, max_score_elements=64 * tile_rows)
+    actual = function(q, k, v, policy=policy, attn_mask=mask, sink=sink,
+                      softcap=1.7, causal=True, window=(3, 1))
+    expected = lowbit_attention_reference(
+        q, k, v, policy=LowBitAttentionPolicy(mode), attn_mask=mask, sink=sink,
+        softcap=1.7, causal=True, window=(3, 1),
+    )
+
+    assert actual.shape == (2, 5, 4, 7)
+    assert actual.dtype == q.dtype
+    torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
+    if mask_kind in {"full_bool", "head_query", "batch_query"}:
+        assert torch.equal(actual[1, 4, 2], torch.zeros_like(actual[1, 4, 2]))
+    qk = [call for call in calls if call[1] == 31]
+    assert len(qk) == 2 * 4 * math.ceil(5 / tile_rows)
+    assert {rows for rows, _, _ in qk} == {min(tile_rows, 5 - start) for start in range(0, 5, tile_rows)}
+    assert all(rows * 64 <= policy.max_score_elements for rows, _, _ in qk)
+    assert len({pointer for _, _, pointer in qk}) == 2 * 2
+    assert packs.count((2, 4, 5, 8)) == 1
+    assert packs.count((2, 2, 31, 8)) == 1
+    pnq_packs = [shape for shape in packs if shape[:2] == (1, 1) and shape[-1] == 33]
+    assert len(pnq_packs) == len(qk)
+    assert all(shape[-2] * 64 <= policy.max_score_elements for shape in pnq_packs)
+    if mode == LowBitMode.MX_FP4_SEQUENCE_V:
+        pv = [call for call in calls if call[1] == 7]
+        assert len(pv) == len(qk)
+        assert len({pointer for _, _, pointer in pv}) == 2 * 2
+        assert packs.count((2, 2, 7, 33)) == 1
+    else:
+        assert len(calls) == len(qk)
+
+
+@pytest.mark.parametrize(
+    "function,mode",
+    [(mxfp4_native_qk_attention, LowBitMode.MX_FP4),
+     (mxfp4_sequence_v_native_attention, LowBitMode.MX_FP4_SEQUENCE_V)],
+)
+def test_native_query_tiles_fail_before_matmul_for_invalid_inputs(monkeypatch, function, mode) -> None:
+    q = torch.ones(1, 3, 2, 8)
+    k = torch.ones(1, 31, 1, 8)
+    v = torch.ones(1, 31, 1, 4)
+    sink = torch.zeros(2, 2)
+    calls = []
+    monkeypatch.setattr(lowbit_module, "native_mxfp4_attention_status", lambda device: (True, "fake"))
+    monkeypatch.setattr(lowbit_module, "_execute_native_mxfp4_matmul", lambda *args: calls.append(args))
+
+    # The logical 33 elements fit, but the physical PNQ row requires 64.
+    with pytest.raises(ValueError, match="score budget.*one padded row"):
+        function(q, k, v, policy=LowBitAttentionPolicy(mode, max_score_elements=63), sink=sink)
+    policy = LowBitAttentionPolicy(mode, max_score_elements=64)
+    bad_mask = torch.zeros(1, 2, 3, 31)
+    bad_mask[0, 1, 2, 30] = torch.nan
+    with pytest.raises(ValueError, match="attention mask.*NaN"):
+        function(q, k, v, policy=policy, attn_mask=bad_mask, sink=sink)
+    bad_mask[0, 1, 2, 30] = torch.inf
+    with pytest.raises(ValueError, match="attention mask.*infinity"):
+        function(q, k, v, policy=policy, attn_mask=bad_mask, sink=sink)
+    with pytest.raises(RuntimeError):
+        function(q, k, v, policy=policy, attn_mask=torch.ones(2, 3, 30), sink=sink)
+    with pytest.raises(ValueError, match="sink logits"):
+        function(q, k, v, policy=policy, sink=torch.full((2, 2), torch.nan))
+    with pytest.raises(ValueError, match="window extents"):
+        function(q, k, v, policy=policy, sink=sink, window=(-1, 1))
+    assert not calls
+
+
+def test_native_matmul_provider_receives_codes_then_scales(monkeypatch) -> None:
+    device = torch.device("cuda")
+    a_codes, b_codes = SimpleNamespace(device=device), SimpleNamespace(device=device)
+    a_scales, b_scales = object(), object()
+    a = SimpleNamespace(columns=32, logical_columns=27, rows=2, codes=a_codes, scales=a_scales)
+    b = SimpleNamespace(columns=32, logical_columns=27, rows=3, codes=b_codes, scales=b_scales)
+    received = []
+
+    def provider(*args, **kwargs):
+        received.append((args, kwargs))
+        raise ValueError("provider reached")
+
+    monkeypatch.setattr(lowbit_module, "_load_native_mxfp4_matmul", lambda: provider)
+    with pytest.raises(RuntimeError, match="provider reached"):
+        lowbit_module._execute_native_mxfp4_matmul(a, b)
+    assert received == [((a_codes, b_codes, a_scales, b_scales),
+                         {"rows": 2, "features": 3, "columns": 32})]
+
+
+@pytest.mark.parametrize(
+    "function,mode",
+    [(mxfp4_native_qk_attention, LowBitMode.MX_FP4),
+     (mxfp4_sequence_v_native_attention, LowBitMode.MX_FP4_SEQUENCE_V)],
+)
+def test_native_query_tiles_without_sinks(monkeypatch, function, mode) -> None:
+    torch.manual_seed(937)
+    q = torch.randn(1, 5, 2, 8)
+    k = torch.randn(1, 32, 1, 8)
+    v = torch.randn(1, 32, 1, 7)
+    calls = []
+
+    def fake_matmul(a, b):
+        calls.append((a.rows, b.rows))
+        return mxfp4_uos_unpack(a) @ mxfp4_uos_unpack(b).T
+
+    monkeypatch.setattr(lowbit_module, "native_mxfp4_attention_status", lambda device: (True, "fake"))
+    monkeypatch.setattr(lowbit_module, "_execute_native_mxfp4_matmul", fake_matmul)
+    actual = function(q, k, v, policy=LowBitAttentionPolicy(mode, max_score_elements=64), causal=True)
+    expected = lowbit_attention_reference(q, k, v, policy=LowBitAttentionPolicy(mode), causal=True)
+    torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
+    assert [rows for rows, features in calls if features == 32] == [2, 2, 1] * 2

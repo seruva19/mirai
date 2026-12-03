@@ -184,8 +184,13 @@ quantization of `mx_fp4`. `mx_fp4_sequence_v` is a separate reference that
 quantizes values along the key sequence axis. Its `mx_fp4_sequence_v_native`
 counterpart uses packed MXFP4 GEMMs for QK and PV. Softmax, pre-normalization
 quantization and denominator handling run in PyTorch. The two native modes
-require CUDA SM12x and Triton 3.6 or newer with `tl.dot_scaled`; they are inference-only
-and apply the existing limit on materialized score elements.
+require CUDA SM12x and Triton 3.6 or newer with `tl.dot_scaled`; they are
+inference-only. They process one batch and query head at a time in query tiles,
+retaining all keys and sinks in each row. The policy's `max_score_elements`
+(default 4,194,304) bounds each materialized score or PNQ temporary, including
+the PNQ row width rounded up to a multiple of 32. It is not a total-memory
+limit; Q/K/V, payloads, outputs and concurrent temporaries are separate. A
+request fails when the limit cannot fit one padded key-plus-sink row.
 
 `vc_fp8_cuda` and `mx_fp4_cuda` select an explicitly registered kernel provider.
 They fail if none is registered or if the provider does not advertise the mode,

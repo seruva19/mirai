@@ -88,14 +88,14 @@ def _masked_inputs(device: torch.device):
 
 def test_native_qk_matches_channel_axis_reference_with_masks_sinks_and_gqa(sm12x, strict_fp32_matmul) -> None:
     q, k, v, mask, sink = _masked_inputs(sm12x)
-    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4)
+    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4, max_score_elements=3 * 64)
     with torch.no_grad():
         actual = mxfp4_native_qk_attention(
             q, k, v, policy=policy, attn_mask=mask, sink=sink,
             softcap=1.7, causal=True, window=(5, 1),
         )
         expected = lowbit_attention_reference(
-            q, k, v, policy=policy, attn_mask=mask, sink=sink,
+            q, k, v, policy=LowBitAttentionPolicy(LowBitMode.MX_FP4), attn_mask=mask, sink=sink,
             softcap=1.7, causal=True, window=(5, 1),
         )
     assert actual.shape == (*q.shape[:-1], v.shape[-1])
@@ -104,15 +104,15 @@ def test_native_qk_matches_channel_axis_reference_with_masks_sinks_and_gqa(sm12x
 
 def test_sequence_v_native_matches_sequence_axis_reference_across_sink_boundary(sm12x, strict_fp32_matmul) -> None:
     q, k, v, mask, sink = _masked_inputs(sm12x)
-    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V)
+    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V, max_score_elements=3 * 64)
     with torch.no_grad():
         actual = mxfp4_sequence_v_native_attention(
             q, k, v, policy=policy, attn_mask=mask, sink=sink,
             softcap=1.7, causal=True, window=(5, 1),
         )
         expected = lowbit_attention_reference(
-            q, k, v, policy=policy, attn_mask=mask, sink=sink,
-            softcap=1.7, causal=True, window=(5, 1),
+            q, k, v, policy=LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V),
+            attn_mask=mask, sink=sink, softcap=1.7, causal=True, window=(5, 1),
         )
     torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
 

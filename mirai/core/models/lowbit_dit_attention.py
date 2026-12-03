@@ -39,8 +39,10 @@ class VSQAKernelNumerics(str, Enum):
 class LowBitAttentionPolicy:
     """Numerical policy and reference workspace limits.
 
-    For sparse VSQA, ``max_score_elements`` bounds score-dependent workspace in
-    FP32-element equivalents; linear Q/K/V and quantization buffers are separate.
+    Native MXFP4 bounds each score and padded PNQ temporary by
+    ``max_score_elements``. For sparse VSQA, the same limit bounds
+    score-dependent workspace in FP32-element equivalents. Linear Q/K/V and
+    their quantization buffers are separate.
     """
 
     mode: LowBitMode
@@ -386,6 +388,7 @@ def _logits(
     causal: bool, window: tuple[int, int] | None, softcap: float,
     score_bias: torch.Tensor | None = None,
     precomputed_scores: torch.Tensor | None = None,
+    query_offset: int = 0, mask_validated: bool = False,
 ) -> torch.Tensor:
     batch, heads, nq, _ = q.shape
     nk = k.shape[-2]
@@ -407,10 +410,10 @@ def _logits(
         logical_mask = torch.broadcast_to(attn_mask, (batch, heads, nq, nk))
         if logical_mask.dtype != torch.bool:
             logical_mask = logical_mask.float()
-            if bool((torch.isnan(logical_mask) | torch.isposinf(logical_mask)).any()):
+            if not mask_validated and bool((torch.isnan(logical_mask) | torch.isposinf(logical_mask)).any()):
                 raise ValueError("attention mask cannot contain NaN or positive infinity")
     if causal or window is not None:
-        qi = torch.arange(nq, device=q.device).view(1, 1, nq, 1)
+        qi = torch.arange(query_offset, query_offset + nq, device=q.device).view(1, 1, nq, 1)
         ki = torch.arange(nk, device=q.device).view(1, 1, 1, nk)
         visible = torch.ones((1, 1, nq, nk), dtype=torch.bool, device=q.device)
         if causal:
@@ -436,12 +439,14 @@ def _logits(
     return scores
 
 
-def _weights(scores: torch.Tensor, sink: torch.Tensor | None) -> tuple[torch.Tensor, int]:
+def _weights(
+    scores: torch.Tensor, sink: torch.Tensor | None, *, sink_validated: bool = False,
+) -> tuple[torch.Tensor, int]:
     heads = scores.shape[1]
     if sink is not None and sink.numel():
         if sink.ndim != 2 or sink.shape[1] != heads or sink.device != scores.device:
             raise ValueError("sink must have shape [sink_tokens, query_heads] on the input device")
-        if bool((torch.isnan(sink) | torch.isposinf(sink)).any()):
+        if not sink_validated and bool((torch.isnan(sink) | torch.isposinf(sink)).any()):
             raise ValueError("sink logits cannot contain NaN or positive infinity")
         extra = sink.float().transpose(0, 1).view(1, heads, 1, -1).expand(
             scores.shape[0], -1, scores.shape[2], -1
@@ -578,7 +583,7 @@ def _execute_native_mxfp4_matmul(a: MXFP4UOSPayload, b: MXFP4UOSPayload) -> torc
     except Exception as exc:
         raise RuntimeError(f"native MXFP4 matmul implementation unavailable: {exc}") from exc
     try:
-        output = matmul(a.codes, a.scales, b.codes, b.scales,
+        output = matmul(a.codes, b.codes, a.scales, b.scales,
                         rows=a.rows, features=b.rows, columns=a.columns)
     except Exception as exc:
         raise RuntimeError(f"native MXFP4 matmul execution failed: {exc}") from exc
@@ -593,6 +598,27 @@ def _pnq_payload_and_denominator(shifted: torch.Tensor) -> tuple[MXFP4UOSPayload
     decoded = mxfp4_uos_unpack(payload).reshape(*shifted.shape[:-1], payload.columns)
     weights = decoded[..., :shifted.shape[-1]]
     return payload, weights, weights.sum(dim=-1, keepdim=True)
+
+
+def _native_attention_mask(
+    attn_mask: torch.Tensor | None, *, device: torch.device,
+    batch: int, heads: int, queries: int, keys: int, query_tile: int,
+) -> torch.Tensor | None:
+    if attn_mask is None:
+        return None
+    if attn_mask.device != device:
+        raise ValueError("attention mask must be on the Q/K/V device")
+    mask = torch.broadcast_to(attn_mask, (batch, heads, queries, keys))
+    if mask.dtype != torch.bool:
+        invalid = torch.zeros((), dtype=torch.bool, device=device)
+        for batch_index in range(batch):
+            for head_index in range(heads):
+                for start in range(0, queries, query_tile):
+                    values = mask[batch_index, head_index, start:start + query_tile].float()
+                    invalid.logical_or_((torch.isnan(values) | torch.isposinf(values)).any())
+        if bool(invalid):
+            raise ValueError("attention mask cannot contain NaN or positive infinity")
+    return mask
 
 
 def _mxfp4_native_attention_impl(
@@ -615,11 +641,27 @@ def _mxfp4_native_attention_impl(
         raise ValueError("native MXFP4 attention is inference-only")
     if sink is not None and (sink.ndim != 2 or sink.shape[1] != query.shape[2]):
         raise ValueError("sink must have shape [sink_tokens, query_heads]")
+    if sink is not None and sink.numel():
+        if sink.device != query.device:
+            raise ValueError("sink must have shape [sink_tokens, query_heads] on the input device")
+        if bool((torch.isnan(sink) | torch.isposinf(sink)).any()):
+            raise ValueError("sink logits cannot contain NaN or positive infinity")
+    if window is not None:
+        left, right = window
+        if left < 0 or right < 0:
+            raise ValueError("attention window extents must be non-negative")
     batch, nq, hq, dim = query.shape
     nk, hk = key.shape[1:3]
     sink_count = 0 if sink is None else sink.shape[0]
-    if batch * hq * nq * (nk + sink_count) > policy.max_score_elements:
-        raise ValueError("native MXFP4 attention score budget exceeded")
+    # PNQ packs complete key-plus-sink rows and materializes padded decoded values.
+    padded_score_width = ((nk + sink_count + 31) // 32) * 32
+    query_tile = min(nq, policy.max_score_elements // padded_score_width)
+    if query_tile < 1:
+        raise ValueError("native MXFP4 attention score budget cannot fit one padded row")
+    logical_mask = _native_attention_mask(
+        attn_mask, device=query.device, batch=batch, heads=hq, queries=nq,
+        keys=nk, query_tile=query_tile,
+    )
     available, reason = native_mxfp4_attention_status(query.device)
     if not available:
         raise RuntimeError(f"native MXFP4 attention unavailable: {reason}")
@@ -627,52 +669,64 @@ def _mxfp4_native_attention_impl(
     q = query.float().transpose(1, 2)
     k, v = key.float().transpose(1, 2), value.float().transpose(1, 2)
     factor = hq // hk
-    k, v = k.repeat_interleave(factor, 1), v.repeat_interleave(factor, 1)
     q_payload = mxfp4_uos_pack(_hadamard(q))
     k_payload = mxfp4_uos_pack(_hadamard(k))
     if q_payload.columns != k_payload.columns:
         raise RuntimeError("native MXFP4 Q/K payload widths diverged")
-    scores = torch.empty((batch, hq, nq, nk), device=query.device, dtype=torch.float32)
-    for batch_index in range(batch):
-        for head_index in range(hq):
-            q_start = (batch_index * hq + head_index) * nq
-            k_start = (batch_index * hq + head_index) * nk
-            scores[batch_index, head_index] = _execute_native_mxfp4_matmul(
-                _payload_row_slice(q_payload, q_start, q_start + nq),
-                _payload_row_slice(k_payload, k_start, k_start + nk),
-            )
-    scores = _logits(
-        q, k, original_dim=dim, attn_mask=attn_mask, permutation=None,
-        causal=causal, window=window, softcap=softcap,
-        precomputed_scores=scores / math.sqrt(dim),
-    )
-    shifted, _ = _weights(scores, sink)
-    p_payload, weights, denominator = _pnq_payload_and_denominator(shifted)
-    denominator = torch.where(denominator > 0, denominator, torch.ones_like(denominator))
-
-    if not native_pv:
-        weights_k = weights[..., :nk]
-        v_decoded = mxfp4_uos_quantize(v)
-        numerator = torch.matmul(weights_k, v_decoded)
-        return (numerator / denominator).transpose(1, 2).to(query.dtype)
-
     value_width = int(v.shape[-1])
-    v_transposed = v.transpose(-1, -2)
-    if sink_count:
-        v_transposed = F.pad(v_transposed, (0, sink_count))
-    v_payload = mxfp4_uos_pack(v_transposed)
-    if p_payload.columns != v_payload.columns or p_payload.logical_columns != v_payload.logical_columns:
-        raise RuntimeError("native MXFP4 PNQ and sequence-axis V payload widths diverged")
-    numerator = torch.empty((batch, hq, nq, value_width), device=query.device, dtype=torch.float32)
+    if native_pv:
+        v_transposed = v.transpose(-1, -2)
+        if sink_count:
+            v_transposed = F.pad(v_transposed, (0, sink_count))
+        v_payload = mxfp4_uos_pack(v_transposed)
+        if v_payload.columns != padded_score_width or v_payload.logical_columns != nk + sink_count:
+            raise RuntimeError("native MXFP4 PNQ and sequence-axis V payload widths diverged")
+    else:
+        v_decoded = mxfp4_uos_quantize(v)
+
+    output = torch.empty((*query.shape[:-1], value_width), device=query.device, dtype=query.dtype)
     for batch_index in range(batch):
         for head_index in range(hq):
-            p_start = (batch_index * hq + head_index) * nq
-            v_start = (batch_index * hq + head_index) * value_width
-            numerator[batch_index, head_index] = _execute_native_mxfp4_matmul(
-                _payload_row_slice(p_payload, p_start, p_start + nq),
-                _payload_row_slice(v_payload, v_start, v_start + value_width),
-            )
-    return (numerator / denominator).transpose(1, 2).to(query.dtype)
+            kv_head = head_index // factor
+            head_sink = None if sink is None else sink[:, head_index:head_index + 1]
+            k_start = (batch_index * hk + kv_head) * nk
+            k_rows = _payload_row_slice(k_payload, k_start, k_start + nk)
+            if native_pv:
+                v_start = (batch_index * hk + kv_head) * value_width
+                v_rows = _payload_row_slice(v_payload, v_start, v_start + value_width)
+            for start in range(0, nq, query_tile):
+                stop = min(nq, start + query_tile)
+                q_start = (batch_index * hq + head_index) * nq + start
+                scores = _execute_native_mxfp4_matmul(
+                    _payload_row_slice(q_payload, q_start, q_start + stop - start), k_rows,
+                ).reshape(1, 1, stop - start, nk) / math.sqrt(dim)
+                mask = (None if logical_mask is None else
+                        logical_mask[batch_index:batch_index + 1, head_index:head_index + 1, start:stop])
+                scores = _logits(
+                    q[batch_index:batch_index + 1, head_index:head_index + 1, start:stop],
+                    k[batch_index:batch_index + 1, kv_head:kv_head + 1],
+                    original_dim=dim, attn_mask=mask, permutation=None, causal=causal,
+                    window=window, softcap=softcap, precomputed_scores=scores,
+                    query_offset=start, mask_validated=True,
+                )
+                shifted, _ = _weights(scores, head_sink, sink_validated=True)
+                p_payload, weights, denominator = _pnq_payload_and_denominator(shifted)
+                denominator = torch.where(denominator > 0, denominator, torch.ones_like(denominator))
+                if native_pv:
+                    if (p_payload.columns != v_rows.columns
+                            or p_payload.logical_columns != v_rows.logical_columns):
+                        raise RuntimeError("native MXFP4 PNQ and sequence-axis V payload widths diverged")
+                    numerator = _execute_native_mxfp4_matmul(p_payload, v_rows).reshape(
+                        1, 1, stop - start, value_width,
+                    )
+                else:
+                    numerator = torch.matmul(
+                        weights[..., :nk], v_decoded[batch_index:batch_index + 1, kv_head:kv_head + 1],
+                    )
+                output[batch_index, start:stop, head_index] = (numerator / denominator).reshape(
+                    stop - start, value_width,
+                ).to(query.dtype)
+    return output
 
 
 def mxfp4_native_qk_attention(
