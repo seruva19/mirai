@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from heapq import heappop, heappush
 from typing import Any, Hashable, Protocol, Sequence
 from uuid import uuid4
 
@@ -379,8 +380,14 @@ class UnifiedPagedPool:
 
     def request_contiguous_workspace(
         self, key: Hashable, size_bytes: int, *, suffix: bool = False, evict_weights: bool = False,
+        forecast: Sequence[Hashable] = (),
     ) -> tuple[PageHandle, bool]:
-        """Reserve contiguous pages, optionally evicting complete idle weights."""
+        """Reserve contiguous pages, optionally evicting complete idle weights.
+
+        Equal-cost spans prefer the farthest earliest victim use in ``forecast``;
+        unseen weights sort after all forecast uses. The sliding scan is O(P)
+        without a forecast and O(F + P log P) with one, for P pages and F uses.
+        """
         if self._closed:
             raise RuntimeError("Paged pool is closed.")
         hash(key)
@@ -409,10 +416,18 @@ class UnifiedPagedPool:
             for page in e.handle.pages
         }
         entries = {e.handle.slot: e for e in self._entries.values()}
+        first_use: dict[Hashable, int] = {}
+        next_use: dict[int, int] = {}
+        if forecast:
+            for index, forecast_key in enumerate(forecast):
+                first_use.setdefault(forecast_key, index)
+            next_use = {slot: first_use.get(entry.handle.key, len(forecast)) for slot, entry in entries.items()}
+        active_uses: list[tuple[int, int]] = []
         window: dict[int, int] = {}
         blocked = cost = 0
         best_start = None
         best_cost = total + 1
+        best_next_use = -1
 
         def update(page: int, delta: int) -> None:
             nonlocal blocked, cost
@@ -426,6 +441,8 @@ class UnifiedPagedPool:
             after = before + delta
             if not before or not after:
                 cost += delta * len(entries[owner].handle.pages)
+            if forecast and not before:
+                heappush(active_uses, (next_use[owner], owner))
             if after:
                 window[owner] = after
             else:
@@ -436,10 +453,16 @@ class UnifiedPagedPool:
             start = page - count + 1
             if start < first_page:
                 continue
-            if blocked == 0 and cost < best_cost and (cost == 0 or weight_pages - cost >= self.weight_floor_pages):
-                best_start, best_cost = start, cost
-                if cost == 0:
-                    break
+            if blocked == 0 and cost <= best_cost and (cost == 0 or weight_pages - cost >= self.weight_floor_pages):
+                earliest = -1
+                if forecast and cost:
+                    while active_uses[0][1] not in window:
+                        heappop(active_uses)
+                    earliest = active_uses[0][0]
+                if cost < best_cost or (forecast and cost and earliest > best_next_use):
+                    best_start, best_cost, best_next_use = start, cost, earliest
+                    if cost == 0:
+                        break
             update(start, -1)
         pages = None if best_start is None else tuple(range(best_start, best_start + count))
         if pages is not None and best_cost:

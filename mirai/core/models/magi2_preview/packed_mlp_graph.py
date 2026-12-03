@@ -274,11 +274,14 @@ class Magi2PackedPageBinding:
         self._pool, self._executor, self._workspace = pool, executor, workspace
         self._stream, self._layout = stream, layout
 
-    def _stage(self, tensors: tuple[torch.Tensor, ...]) -> tuple[Any, ...]:
+    @staticmethod
+    def _field_keys(tensors: tuple[torch.Tensor, ...]) -> tuple[tuple[int, int, int], ...]:
+        return tuple((id(tensor), tensor.data_ptr(), tensor._version) for tensor in tensors)
+
+    def _stage(self, tensors: tuple[torch.Tensor, ...], keys: tuple[tuple[int, int, int], ...]) -> tuple[Any, ...]:
         for key in tuple(self._source_identity):
             if self._pool.current_handle(key) is None:
                 del self._source_identity[key]
-        keys = tuple((id(tensor), tensor.data_ptr(), tensor._version) for tensor in tensors)
         if len(set(keys)) != len(keys):
             raise ValueError("Paged MAGI expert fields must have distinct tensor identities.")
         handles = []
@@ -349,7 +352,9 @@ class Magi2PackedPageBinding:
             self._pool.invalidate(self._input_lease.handle)
             self._input_lease = None
 
-    def _allocate_graph_inputs(self, rows: torch.Tensor, ends: torch.Tensor, bucket: int) -> None:
+    def _allocate_graph_inputs(
+        self, rows: torch.Tensor, ends: torch.Tensor, bucket: int, *, forecast: tuple[tuple[int, int, int], ...],
+    ) -> None:
         shape = (bucket, rows.shape[1])
         if not self._pool_graph_inputs:
             self._static_rows = rows.new_empty(shape)
@@ -388,7 +393,9 @@ class Magi2PackedPageBinding:
             size = stop
         if size > self.spare_pages * self.page_bytes:
             raise MemoryError("Paged MAGI graph buffers exceed the configured workspace budget.")
-        handle, _ = self._pool.request_contiguous_workspace("magi-graph-inputs", size, evict_weights=True)
+        handle, _ = self._pool.request_contiguous_workspace(
+            "magi-graph-inputs", size, evict_weights=True, forecast=forecast,
+        )
         self._input_lease = self._pool.acquire_workspace(handle)
         storage = self._input_lease.contiguous_bytes()
         views = {name: storage[start:stop].view(dtype).view(view_shape)
@@ -434,9 +441,10 @@ class Magi2PackedPageBinding:
                     self._pool.reap()
                     self._capture = None
                     self._release_graph_inputs()
+                keys = self._field_keys(tensors)
                 if self._capture is None:
-                    self._allocate_graph_inputs(rows, ends, bucket)
-                handles = self._stage(tensors)
+                    self._allocate_graph_inputs(rows, ends, bucket, forecast=keys)
+                handles = self._stage(tensors, keys)
                 self._executor.publish(handles, stream=self._stream)
                 with torch.cuda.stream(self._stream):
                     safe_ends = self._validate_boundaries(ends, rows.shape[0])

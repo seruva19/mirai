@@ -5940,8 +5940,11 @@ routed input rows, group ends and packed MLP intermediates in separate tensors.
 A positive integer places fixed graph rows, group ends, gate, up, hidden,
 output and persistent-kernel tile metadata in one contiguous workspace sharing
 pages with cached expert weights. Larger input buckets can evict idle weights
-before new graph capture. The configured pages must cover every listed buffer;
-insufficient space raises an error.
+before new graph capture. Placement minimizes the number of weight pages evicted.
+When two spans have equal eviction cost, placement prefers the span whose
+first evicted weight is needed later in the upcoming packed layer. Weights
+outside that layer have lowest retention priority in this tie-break. The
+configured pages must cover every listed buffer. Insufficient space raises an error.
 
 For bucket size `B`, input width `D`, intermediate width `H`, output width `O`,
 group count `G`, input element size `R`, hidden/output element size `W` and

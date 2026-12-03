@@ -352,6 +352,78 @@ def test_contiguous_graph_inputs_evict_only_idle_weights():
     pool.close()
 
 
+@pytest.mark.parametrize("forecast, expected", [
+    (None, (0, 1)),
+    (("a", "b", "a"), (2, 3)),
+    (("a", "c", "a", "b", "d"), (1, 2)),
+    (("c", "d", "a", "b"), (0, 1)),
+    (("a", "c"), (1, 2)),
+    (("a", "b", "c", "d"), (2, 3)),
+])
+def test_contiguous_workspace_forecast_breaks_equal_cost_ties(forecast, expected):
+    pool, _ = make_pool(4, floor=2)
+    handles = {key: weight(pool, key, [1] * 4) for key in ("a", "b", "c", "d")}
+    kwargs = {} if forecast is None else {"forecast": forecast}
+    workspace, created = pool.request_contiguous_workspace("workspace", 8, evict_weights=True, **kwargs)
+    assert created and workspace.pages == expected
+    for key, handle in handles.items():
+        assert pool.current_handle(key) == (None if handle.pages[0] in expected else handle)
+    pool.close()
+
+
+def test_contiguous_workspace_forecast_keeps_whole_weight_cost_primary():
+    pool, _ = make_pool(5)
+    distant = weight(pool, "distant", [1] * 12)
+    near = weight(pool, "near", [2] * 4)
+    nearer = weight(pool, "nearer", [3] * 4)
+    workspace, _ = pool.request_contiguous_workspace(
+        "workspace", 8, evict_weights=True, forecast=("near", "nearer", "distant"),
+    )
+    assert workspace.pages == (3, 4)
+    assert pool.current_handle("distant") == distant
+    assert pool.current_handle("near") is None and pool.current_handle("nearer") is None
+    pool.close()
+
+
+def test_contiguous_workspace_forecast_tracks_fragmented_victims():
+    pool, _ = make_pool(6, floor=2)
+    a = weight(pool, "a", [1] * 4)
+    gap_one = weight(pool, "gap-one", [1] * 4)
+    b = weight(pool, "b", [1] * 4)
+    gap_two = weight(pool, "gap-two", [1] * 4)
+    c = weight(pool, "c", [1] * 4)
+    pending, _ = pool.request("pending", 4, kind=PageKind.WEIGHT)
+    pool.invalidate(gap_one)
+    pool.invalidate(gap_two)
+    fragmented = weight(pool, "fragmented", [1] * 8)
+    assert fragmented.pages == (1, 3)
+    workspace, _ = pool.request_contiguous_workspace(
+        "workspace", 8, evict_weights=True, forecast=("a", "b", "c", "fragmented"),
+    )
+    assert workspace.pages == (3, 4)
+    assert pool.current_handle("a") == a and pool.current_handle("b") == b
+    assert pool.current_handle("c") is None and pool.current_handle("fragmented") is None
+    assert pool.current_handle("pending") == pending and pool.snapshot()["free_bytes"] == 4
+    pool.close()
+
+
+def test_contiguous_workspace_forecast_failure_preserves_pending_and_pinned_weights():
+    pool, _ = make_pool(4)
+    active = weight(pool, "active", [1] * 4)
+    pending, _ = pool.request("pending", 4, kind=PageKind.WEIGHT)
+    other = weight(pool, "other", [2] * 4)
+    tail, _ = pool.request("tail", 4, kind=PageKind.WEIGHT)
+    active_lease, other_lease = pool.acquire(active), pool.acquire(other)
+    before = pool.snapshot()
+    with pytest.raises(MemoryError, match="contiguous"):
+        pool.request_contiguous_workspace("workspace", 8, evict_weights=True, forecast=("pending",))
+    assert pool.snapshot() == before
+    assert all(pool.current_handle(handle.key) == handle for handle in (active, pending, other, tail))
+    active_lease.release()
+    other_lease.release()
+    pool.close()
+
+
 def test_workspace_writer_is_exclusive_until_its_fence_completes():
     pool, _ = make_pool(4)
     workspace, _ = pool.request_contiguous_workspace("workspace", 8, suffix=True)
@@ -556,11 +628,16 @@ def test_magi_graph_workspace_budget_layout_and_release(backend, pages):
     binding.spare_pages, binding.page_bytes = pages - 1, 64
     rows = torch.empty((5, 3), dtype=torch.float16)
     ends = torch.empty(4, dtype=torch.int64)
+    tensors = (torch.tensor([1]), torch.tensor([2]), torch.tensor([3]))
+    forecast = binding._field_keys(tensors)
+    assert forecast == tuple((id(tensor), tensor.data_ptr(), tensor._version) for tensor in tensors)
     with pytest.raises(MemoryError, match="workspace budget"):
-        binding._allocate_graph_inputs(rows, ends, 8)
+        binding._allocate_graph_inputs(rows, ends, 8, forecast=forecast)
     assert pool.snapshot()["workspace_bytes"] == 0
     binding.spare_pages = pages
-    binding._allocate_graph_inputs(rows, ends, 8)
+    with mock.patch.object(pool, "request_contiguous_workspace", wraps=pool.request_contiguous_workspace) as reserve:
+        binding._allocate_graph_inputs(rows, ends, 8, forecast=forecast)
+    reserve.assert_called_once_with("magi-graph-inputs", pages * 64, evict_weights=True, forecast=forecast)
     workspace = binding._mlp_workspace
     buffers = (binding._static_rows, binding._static_ends, workspace.gate, workspace.up,
                workspace.hidden, workspace.output, workspace.tile_rows, workspace.tile_ends)
@@ -601,6 +678,25 @@ def test_magi_paged_binding_rejects_untracked_inference_fields():
             store.quantize_dense(key, torch.randn(2, 32, 32, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="outside torch.inference_mode"):
         Magi2PackedPageBinding._describe(store)
+
+
+def test_magi_paged_forecast_follows_packed_field_staging_order():
+    from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
+    from mirai.core.models.magi2_preview.quantized_experts import (
+        MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+    )
+
+    store = Magi2PackedExpertStore(num_groups=2, quant_format="int4")
+    for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+        store.quantize_dense(key, torch.randn(2, 32, 32, dtype=torch.bfloat16))
+    layout, tensors = Magi2PackedPageBinding._describe(store)
+    names = tuple(name for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES for name in store._buffer_names(key))
+    assert tuple(field.name for field in layout.fields) == names
+    assert all(tensor is getattr(store, name) for tensor, name in zip(tensors, names, strict=True))
+    assert Magi2PackedPageBinding._field_keys(tensors) == tuple(
+        (id(getattr(store, name)), getattr(store, name).data_ptr(), getattr(store, name)._version)
+        for name in names
+    )
 
 
 def test_magi_paged_preflight_checks_all_layers_and_reuses_binding(monkeypatch):
