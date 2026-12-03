@@ -61,8 +61,8 @@ def magi2_block_sparse_attention(module, query, key, value, layout, cp_split_siz
 
 
 def bind_magi2_block_sparse(transformer, policy):
-    if policy.selector != "none":
-        raise ValueError("MAGI-2 block-sparse attention supports only the built-in selectors.")
+    if policy.selector == "west":
+        raise ValueError("MAGI-2 WEST requires a matching sink-aware calibration and is unsupported.")
     layers = tuple(transformer.block.layers)
     if (not layers or getattr(transformer, "_mirai_basa_layout_factory", None) is not None
             or any(getattr(layer.attention, "_mirai_basa_execute", None) is not None
@@ -88,6 +88,10 @@ def bind_magi2_block_sparse_run(transformer, seed):
                    for layer in layers)):
         raise ValueError("MAGI-2 block-sparse attention requires an unshared configured inference run.")
     run = BlockSparseRun(policy, seed)
+    if policy.selector != "none":
+        from mirai.core.models.bsa_selectors import SelectorRun
+
+        run.selector = SelectorRun(policy.selector, run.clip)
     transformer._mirai_block_sparse_run = run
     try:
         for layer in layers:
@@ -100,3 +104,32 @@ def bind_magi2_block_sparse_run(transformer, seed):
         if getattr(transformer, "_mirai_block_sparse_run", None) is run:
             del transformer._mirai_block_sparse_run
         run.clear()
+
+
+def configure_magi2_selector_schedule(run, video_scheduler, audio_scheduler, steps):
+    """Use the paired native flow sigmas, excluding the terminal solver sigma."""
+    if run.selector is None:
+        return
+    from mirai.vendors.magi2_preview.pipeline.sampler import FlowUniPCMultistepScheduler
+
+    if type(steps) is not int or steps < 1:
+        raise ValueError("MAGI-2 selector requires a positive native schedule length.")
+    for scheduler in (video_scheduler, audio_scheduler):
+        if (type(scheduler) is not FlowUniPCMultistepScheduler
+                or scheduler.num_inference_steps != steps
+                or scheduler.step_index is not None or scheduler.begin_index is not None
+                or not isinstance(scheduler.sigmas, torch.Tensor) or scheduler.sigmas.ndim != 1
+                or scheduler.sigmas.dtype != torch.float32 or scheduler.sigmas.device.type != "cpu"
+                or scheduler.sigmas.numel() != steps + 1
+                or not isinstance(scheduler.timesteps, torch.Tensor) or scheduler.timesteps.ndim != 1
+                or scheduler.timesteps.dtype != torch.int64 or scheduler.timesteps.numel() != steps):
+            raise ValueError("MAGI-2 selector requires unstarted native FP32 video and audio schedules.")
+        sigmas = scheduler.sigmas
+        if (not bool(torch.isfinite(sigmas).all()) or bool((sigmas[:-1] <= 0).any())
+                or bool((sigmas[:-1] > 1).any()) or bool(sigmas[-1] < 0)
+                or bool((sigmas[:-1] <= sigmas[1:]).any())):
+            raise ValueError("MAGI-2 selector requires strictly decreasing valid flow sigmas.")
+    if (not torch.equal(video_scheduler.sigmas, audio_scheduler.sigmas)
+            or not torch.equal(video_scheduler.timesteps.cpu(), audio_scheduler.timesteps.cpu())):
+        raise ValueError("MAGI-2 video and audio selector schedules must match exactly.")
+    run.configure_timesteps(video_scheduler.sigmas[:-1])

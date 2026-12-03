@@ -14,7 +14,7 @@ from mirai.core.models.basa_attention import BasaLayout, BasaSample
 from mirai.core.models.block_sparse_video_attention import BlockSparseRequest, block_sparse_attention
 from mirai.core.models.bsa_selector_names import SELECTORS
 from mirai.core.models.bsa_selectors import (
-    SelectorRun, WestPrior, _centroid_mass, _clusters, _dense_plan, _icats_schedule,
+    SelectorRun, WestPrior, _centroid_mass, _clusters, _dense_plan, _exact_mass, _icats_schedule,
     _merge_tails, build_west_prior, fingerprint_west_model, west_adapter_signature,
 )
 
@@ -90,6 +90,30 @@ def test_park_averages_per_query_normalized_mass_and_transforms_keys():
     points = torch.tensor([[0., 0.], [0., 10.], [4., 0.], [4., 10.]])
     transformed = _clusters(points, torch.diag(torch.tensor([1., 0.])), 2)
     assert {frozenset(group.tolist()) for group in transformed} == {frozenset((0, 1)), frozenset((2, 3))}
+
+
+def test_selector_mass_uses_softcapped_logits_and_per_head_sink_denominators():
+    sample = BasaSample(torch.arange(3), torch.arange(3, 5), torch.arange(3, 5), (1, 1, 3))
+    q = torch.tensor([[[3., 1.], [1., 3.]], [[-1., 2.], [2., -1.]],
+                      [[0., 0.], [0., 0.]], [[0., 0.], [0., 0.]], [[0., 0.], [0., 0.]]])
+    k = torch.tensor([[[2., 0.]], [[1., 1.]], [[-1., 2.]], [[0., 1.]], [[1., -1.]]])
+    request = BlockSparseRequest(q, k, BasaLayout((sample,), 5), scale=.7)
+    groups = [torch.tensor([0, 1]), torch.tensor([2])]
+    queries, sinks, cap = torch.tensor([0, 1]), torch.tensor([[.2, 1.3], [-.7, -.1]]), .6
+    logits = q[queries, 1] @ k[:, 0].T * request.scale
+    logits = cap * torch.tanh(logits / cap)
+    probs = torch.cat((logits, sinks[:, 1].expand(2, -1)), dim=-1).softmax(-1)
+    expected = torch.stack((probs[:, :2].sum(-1).mean(), probs[:, 2].mean()))
+    torch.testing.assert_close(_exact_mass(request, queries, groups, 1, 0, sample.global_keys,
+                                           sink_logits=sinks, softcap=cap), expected)
+    centroids = torch.stack((k[:2, 0].mean(0), k[2, 0], k[3, 0], k[4, 0]))
+    estimate = q[queries, 1] @ centroids.T * request.scale
+    estimate = cap * torch.tanh(estimate / cap) + torch.tensor([2., 1., 1., 1.]).log()
+    estimate = torch.cat((estimate, sinks[:, 1].expand(2, -1)), dim=-1).softmax(-1).mean(0)[:2]
+    actual = _centroid_mass(request, queries, groups, 1, 0, sample.global_keys,
+                            sink_logits=sinks, softcap=cap)
+    torch.testing.assert_close(actual, estimate)
+    assert not torch.allclose(actual, _centroid_mass(request, queries, groups, 1, 0, sample.global_keys))
 
 
 def test_gsrs_researches_fixed_early_candidates_per_branch_and_clip():
@@ -356,7 +380,7 @@ def test_psa_periodic_stripes_and_eg_value_aware_domains(monkeypatch):
     request = _request(grid=(1, 1, 4))
     value = torch.ones_like(request.key)
     value[1, 0] *= 20
-    def mass(request, queries, groups, head, kh, global_keys=None):
+    def mass(request, queries, groups, head, kh, global_keys=None, **kwargs):
         return torch.tensor([.8, .2, 0., 0.]) if head == 0 else torch.full((4,), .25)
     monkeypatch.setattr("mirai.core.models.bsa_selectors._centroid_mass", mass)
     eg = _run("eg_sparse", request, block_size=1)

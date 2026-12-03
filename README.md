@@ -144,7 +144,8 @@ configuration and compatibility rules are documented in
 - **Block-sparse video attention reference** — Experimental, default-off eager
   AB, HVA and SPADE selectors for bounded LingBot, Agnes, and MAGI-2 preview inference.
 - **Modular attention selector reference** — Optional PARK, GSRS, iCATS, WEST,
-  MC-Sparse, PSA and EG-Sparse selectors for bounded LingBot and Agnes inference.
+  MC-Sparse, PSA and EG-Sparse selectors for bounded LingBot and Agnes inference;
+  MAGI-2 supports the six selectors other than WEST.
   [(AB)](https://arxiv.org/abs/2610.39663),
   [(HVA)](https://arxiv.org/abs/2607.03012),
   [(SPADE)](https://arxiv.org/abs/2608.03335)

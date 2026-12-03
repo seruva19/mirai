@@ -1614,8 +1614,8 @@ Agnes and
 MAGI-2 retain grouped-query attention; MAGI-2 also retains per-head sink logits
 and softcap. Separate refiners,
 compiled execution, competing caches, MAGI-2 sampler graphs and ESEA are
-unsupported. Agnes supports the modular selectors. MAGI-2
-requires `sparse_attention_selector = "none"`. ALLOT remains LingBot-only and supports the built-in selectors
+unsupported. Agnes supports the modular selectors; MAGI-2 supports the six
+non-WEST modular selectors. ALLOT remains LingBot-only and supports the built-in selectors
 under the restrictions below. The default executor is eager; an optional
 FlexAttention executor is described under `bsa_execution_planner`.
 `hva_triton` is not a valid backend or mode. HVA clip state is bounded,
@@ -1685,7 +1685,11 @@ and uses the shared block-sparse executor with up to 1024 packed tokens. LingBot
 supports all seven selectors. Agnes supports all seven selectors in sequential
 text-to-video inference. Agnes configures each
 clip's selector from its active UniPC sigma schedule and keeps state by CFG
-branch and layer. WEST requires a matching Agnes calibration artifact.
+branch and layer. WEST requires a matching Agnes calibration artifact. MAGI-2
+supports PARK, GSRS, iCATS, MC-Sparse, PSA and EG-Sparse with the same packed
+CFG restrictions; it validates matching video and audio Flow-UniPC FP32 sigma
+schedules and uses their nonterminal sigmas. MAGI-2 WEST is unsupported because
+there is no matching sink-aware calibration artifact.
 Valid conditioning keys remain visible to visual queries;
 conditioning queries see all valid keys, and padding is excluded from key sets.
 

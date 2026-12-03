@@ -2294,6 +2294,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         shift = float(self.runtime_config.evaluation_config.shift)
         video_scheduler.set_timesteps(int(denoise_steps), device=device, shift=shift)
         audio_scheduler.set_timesteps(int(denoise_steps), device=device, shift=shift)
+        if block_sparse_run is not None and block_sparse_run.selector is not None:
+            from mirai.core.models.magi2_preview.basa import configure_magi2_selector_schedule
+
+            configure_magi2_selector_schedule(block_sparse_run, video_scheduler, audio_scheduler, int(denoise_steps))
         evaluation = self.runtime_config.evaluation_config
         cfg = CFGConfig(
             use_cfg_trick=bool(evaluation.use_cfg_trick),

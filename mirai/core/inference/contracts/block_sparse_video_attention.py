@@ -792,6 +792,175 @@ def test_magi2_binding_dense_parity_and_clip_cleanup(mode, softcap):
     assert not run.state._states and not run.generators and run.branch is None
 
 
+def _magi2_native_schedulers(steps=2):
+    from mirai.vendors.magi2_preview.pipeline.sampler import FlowUniPCMultistepScheduler
+
+    video, audio = FlowUniPCMultistepScheduler(), FlowUniPCMultistepScheduler()
+    for scheduler in (video, audio):
+        scheduler.set_timesteps(steps, device="cpu", shift=3.0)
+    return video, audio
+
+
+def test_magi2_native_preview_passes_scheduler_sigmas_to_selector(monkeypatch):
+    from types import SimpleNamespace
+
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+    from mirai.core.models.bsa_selectors import SelectorRun
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+    from mirai.vendors.magi2_preview.pipeline import sampler as sampler_module
+
+    run = BlockSparseRun(BlockSparsePolicy("spade", selector="icats"), 4)
+    run.selector = SelectorRun("icats", run.clip)
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = torch.nn.Identity()
+    pipeline.transformer._mirai_block_sparse_policy = run.policy
+    pipeline.transformer._mirai_block_sparse_run = run
+    pipeline.options = SimpleNamespace(audio_tokens=1)
+    pipeline.runtime_config = SimpleNamespace(evaluation_config=SimpleNamespace(
+        shift=3., use_cfg_trick=False, cfg_trick_start_frame=0, cfg_trick_value=0.,
+        use_dynamic_cfg=False, dynamic_cfg_start_t=0, dynamic_cfg_cutoff_value=0.,
+        audio_txt_guidance_scale=1., use_ref_for_uncond=False, use_skimmed_cfg_linear=False,
+        skimmed_cfg_scale=0., cfg_rescale=0.))
+
+    class Proxy:
+        def __init__(self, config=None):
+            self.config = config
+
+    class Sampler:
+        def __init__(self, **kwargs):
+            pass
+
+        def sample(self, inputs):
+            assert run.selector.schedule == tuple(float(s) for s in inputs.video_scheduler.sigmas[:-1])
+            assert torch.equal(inputs.video_scheduler.sigmas, inputs.audio_scheduler.sigmas)
+            assert len(run.selector.schedule) == len(inputs.video_t_list) == 2
+            return inputs.latent, inputs.audio_latent
+
+    pipeline.data_proxy = Proxy()
+    monkeypatch.setattr(sampler_module, "Magi2PreviewSampler", Sampler)
+    noise = torch.zeros(48, 1, 1, 1)
+    output = pipeline.sample_native_preview(
+        noise=noise, context=torch.zeros(1, 1, 1), context_null=torch.zeros(1, 1, 1),
+        denoise_steps=2, guidance_scale=2., generator=torch.Generator(), block_sparse_run=run)
+    torch.testing.assert_close(output, noise)
+
+
+@pytest.mark.parametrize("selector", ["park", "gsrs", "icats", "mc_sparse", "psa", "eg_sparse"])
+def test_magi2_modular_selector_schedule_cfg_layers_and_dense_parity(selector):
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.basa import (
+        bind_magi2_block_sparse, bind_magi2_block_sparse_run, configure_magi2_selector_schedule,
+    )
+
+    q, k, v = _inputs(dtype=torch.float64)
+    layout = _layout()
+    sink = torch.tensor([[.2, -.4, .1, .7], [-.3, .5, -.8, .2]], dtype=q.dtype)
+    attentions = [SimpleNamespace(_mirai_attention_backend=None, sinks=sink,
+                                  config=SimpleNamespace(attn_softcap=1.7)) for _ in range(2)]
+    transformer = SimpleNamespace(block=SimpleNamespace(
+        layers=[SimpleNamespace(attention=attention) for attention in attentions]))
+    bind_magi2_block_sparse(transformer, BlockSparsePolicy("spade", density=1., selector=selector))
+    video, audio = _magi2_native_schedulers()
+    expected_sigmas = tuple(float(s) for s in video.sigmas[:-1].tolist())
+    with torch.inference_mode(), bind_magi2_block_sparse_run(transformer, 3) as run:
+        configure_magi2_selector_schedule(run, video, audio, 2)
+        assert run.selector.schedule == expected_sigmas
+        assert expected_sigmas[1] != float(video.timesteps[1]) / 1000
+        with pytest.raises(ValueError, match="set once"):
+            configure_magi2_selector_schedule(run, video, audio, 2)
+        for step in range(2):
+            for branch in ("cond", "uncond"):
+                run.begin_branch(step, branch)
+                try:
+                    for attention in attentions:
+                        actual = attention._mirai_basa_execute(
+                            attention, q[None], k[None], v[None], layout, torch.tensor([23]))
+                        torch.testing.assert_close(actual, _dense(q, k, v, layout, sink=sink, softcap=1.7),
+                                                   rtol=1e-10, atol=1e-10)
+                finally:
+                    run.end_branch()
+        assert set(run.selector.states) == {(branch, layer) for branch in ("cond", "uncond")
+                                            for layer in (0, 1)}
+        run.begin_branch(1, "cond")
+        try:
+            with pytest.raises(ValueError, match="step did not advance"):
+                attentions[0]._mirai_basa_execute(attentions[0], q[None], k[None], v[None],
+                                                  layout, torch.tensor([23]))
+        finally:
+            run.end_branch()
+    assert not run.selector.states and not run.selector.schedule
+    assert not hasattr(transformer, "_mirai_block_sparse_run")
+    assert all(not hasattr(attention, "_mirai_block_sparse_run") for attention in attentions)
+
+
+def test_magi2_partial_park_gqa_sinks_and_softcap():
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.basa import (
+        bind_magi2_block_sparse, bind_magi2_block_sparse_run, configure_magi2_selector_schedule,
+    )
+
+    sample = BasaSample(torch.arange(32), torch.arange(32, 34), torch.tensor([32]), (1, 1, 32))
+    layout = BasaLayout((sample,), 34)
+    q = torch.ones(34, 4, 2)
+    k = torch.zeros(34, 2, 2)
+    k[:16], k[16:32] = 4., -4.
+    v = torch.arange(k.numel(), dtype=q.dtype).reshape_as(k) / 10
+    sink = torch.tensor([[.2, -.4, .1, .7], [-.3, .5, -.8, .2]])
+    attention = SimpleNamespace(_mirai_attention_backend=None, sinks=sink,
+                                config=SimpleNamespace(attn_softcap=1.7))
+    transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+    bind_magi2_block_sparse(transformer, BlockSparsePolicy("spade", density=.5, selector="park"))
+    mask = torch.ones(34, 34, dtype=torch.bool)
+    mask[:32, 16:32] = False
+    video, audio = _magi2_native_schedulers(1)
+    with torch.inference_mode(), bind_magi2_block_sparse_run(transformer, 8) as run:
+        configure_magi2_selector_schedule(run, video, audio, 1)
+        run.begin_branch(0, "cond")
+        try:
+            actual = attention._mirai_basa_execute(attention, q[None], k[None], v[None],
+                                                   layout, torch.tensor([34]))
+        finally:
+            run.end_branch()
+    torch.testing.assert_close(actual, _dense(q, k, v, layout, mask=mask, sink=sink, softcap=1.7))
+    assert not torch.allclose(actual, _dense(q, k, v, layout, sink=sink, softcap=1.7))
+
+
+def test_magi2_selector_rejects_west_and_mismatched_or_started_schedules():
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.basa import (
+        bind_magi2_block_sparse, bind_magi2_block_sparse_run, configure_magi2_selector_schedule,
+    )
+
+    attention = SimpleNamespace(_mirai_attention_backend=None, sinks=torch.zeros(1, 2),
+                                config=SimpleNamespace(attn_softcap=1.0))
+    transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+    with pytest.raises(ValueError, match="WEST.*unsupported"):
+        bind_magi2_block_sparse(transformer, BlockSparsePolicy("spade", selector="west", west_prior_path="x"))
+    bind_magi2_block_sparse(transformer, BlockSparsePolicy("spade", selector="icats"))
+    with bind_magi2_block_sparse_run(transformer, 1) as run:
+        video, audio = _magi2_native_schedulers()
+        audio.sigmas[1] *= .9
+        with pytest.raises(ValueError, match="schedules must match"):
+            configure_magi2_selector_schedule(run, video, audio, 2)
+        video, audio = _magi2_native_schedulers()
+        audio.sigmas = audio.sigmas.double()
+        with pytest.raises(ValueError, match="FP32"):
+            configure_magi2_selector_schedule(run, video, audio, 2)
+        video, audio = _magi2_native_schedulers()
+        audio.set_begin_index(0)
+        with pytest.raises(ValueError, match="unstarted"):
+            configure_magi2_selector_schedule(run, video, audio, 2)
+        video, audio = _magi2_native_schedulers()
+        audio.sigmas[-1] = -1
+        with pytest.raises(ValueError, match="flow sigmas"):
+            configure_magi2_selector_schedule(run, video, audio, 2)
+        assert not run.selector.schedule and not run.selector.states
+
+
 def test_magi2_binding_rejects_bad_geometry_and_parallel_layout():
     from types import SimpleNamespace
 

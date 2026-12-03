@@ -20,7 +20,7 @@ import uuid
 import torch
 
 from mirai.core.models.block_sparse_video_attention import (
-    BlockSparsePlan, BlockSparseRequest, _global_row, _row, block_sparse_attention,
+    BlockSparsePlan, BlockSparseRequest, _global_row, _row, _validate_attention_modifiers, block_sparse_attention,
 )
 from mirai.core.models.bsa_selector_names import SELECTORS
 
@@ -363,10 +363,15 @@ def _top_mass(scores: torch.Tensor, threshold: float, minimum: int = 1) -> torch
 
 
 def _exact_mass(request: BlockSparseRequest, queries: torch.Tensor, groups: list[torch.Tensor],
-                head: int, kh: int, global_keys: torch.Tensor) -> torch.Tensor:
+                head: int, kh: int, global_keys: torch.Tensor, *,
+                sink_logits: torch.Tensor | None = None, softcap: float = 0.0) -> torch.Tensor:
     all_keys = torch.cat((*groups, global_keys))
-    probs = (request.query[queries, head].float() @ request.key[all_keys, kh].float().T
-             * _scale(request)).softmax(-1)
+    logits = request.query[queries, head].float() @ request.key[all_keys, kh].float().T * _scale(request)
+    if softcap:
+        logits = softcap * torch.tanh(logits / softcap)
+    if sink_logits is not None and sink_logits.numel():
+        logits = torch.cat((logits, sink_logits[:, head].float().expand(logits.shape[0], -1)), dim=-1)
+    probs = logits.softmax(-1)
     offsets = 0
     mass = []
     for group in groups:
@@ -376,13 +381,19 @@ def _exact_mass(request: BlockSparseRequest, queries: torch.Tensor, groups: list
 
 
 def _centroid_mass(request: BlockSparseRequest, queries: torch.Tensor, groups: list[torch.Tensor],
-                   head: int, kh: int, global_keys: torch.Tensor | None = None) -> torch.Tensor:
+                   head: int, kh: int, global_keys: torch.Tensor | None = None, *,
+                   sink_logits: torch.Tensor | None = None, softcap: float = 0.0) -> torch.Tensor:
     video_count = len(groups)
     if global_keys is not None:
         groups = [*groups, *global_keys.split(1)]
     centroids = torch.stack([request.key[group, kh].float().mean(0) for group in groups])
     sizes = torch.tensor([group.numel() for group in groups], device=centroids.device).float()
-    logits = request.query[queries, head].float() @ centroids.T * _scale(request) + sizes.log()
+    logits = request.query[queries, head].float() @ centroids.T * _scale(request)
+    if softcap:
+        logits = softcap * torch.tanh(logits / softcap)
+    logits = logits + sizes.log()
+    if sink_logits is not None and sink_logits.numel():
+        logits = torch.cat((logits, sink_logits[:, head].float().expand(logits.shape[0], -1)), dim=-1)
     return logits.softmax(-1).mean(0)[:video_count]
 
 
@@ -474,8 +485,12 @@ class SelectorRun:
     def __getstate__(self):
         raise TypeError("Selector run state is transient.")
 
-    def attention(self, request: BlockSparseRequest, value: torch.Tensor, *, scheduler=None) -> torch.Tensor:
+    def attention(self, request: BlockSparseRequest, value: torch.Tensor, *, scheduler=None,
+                  sink_logits: torch.Tensor | None = None, softcap: float = 0.0) -> torch.Tensor:
         request.validate()
+        _validate_attention_modifiers(request.query, sink_logits, softcap)
+        if self.selector == "west" and (sink_logits is not None or softcap):
+            raise ValueError("WEST priors do not support sink logits or softcap.")
         if (request.clip != self.clip or not self.schedule or request.step >= len(self.schedule)
                 or request.layout.tokens > 1024):
             raise ValueError("Selector clip or schedule lineage mismatch.")
@@ -492,12 +507,14 @@ class SelectorRun:
         if self.selector == "mc_sparse" and not anchor:
             plan, extra = old["plan"], {}
         else:
-            plan, extra = self._plan(request, value, old)
-        sparse = block_sparse_attention(request, value, lambda _: plan, scheduler=scheduler)
+            plan, extra = self._plan(request, value, old, sink_logits=sink_logits, softcap=softcap)
+        sparse = block_sparse_attention(request, value, lambda _: plan, scheduler=scheduler,
+                                        sink_logits=sink_logits, softcap=softcap)
         state = {"signature": signature, "step": request.step, **extra}
         if self.selector == "mc_sparse":
             if anchor:
-                dense = block_sparse_attention(request, value, _dense_plan, scheduler=scheduler)
+                dense = block_sparse_attention(request, value, _dense_plan, scheduler=scheduler,
+                                               sink_logits=sink_logits, softcap=softcap)
                 state.update(plan=plan, residual=(dense - sparse).detach())
                 output = dense
             else:
@@ -511,11 +528,12 @@ class SelectorRun:
         self.states[key] = state
         return output
 
-    def _plan(self, request: BlockSparseRequest, value: torch.Tensor, old: dict | None) -> tuple[BlockSparsePlan, dict]:
+    def _plan(self, request: BlockSparseRequest, value: torch.Tensor, old: dict | None, *,
+              sink_logits: torch.Tensor | None = None, softcap: float = 0.0) -> tuple[BlockSparsePlan, dict]:
         if value.shape != request.key.shape or value.device != request.key.device or value.dtype != request.key.dtype:
             raise ValueError("Selector requires compatible values.")
         if self.selector == "eg_sparse":
-            return self._eg(request, value), {}
+            return self._eg(request, value, sink_logits=sink_logits, softcap=softcap), {}
         if self.selector == "psa":
             return self._psa(request), {}
         rows, candidates, metrics = [], {}, {}
@@ -562,17 +580,20 @@ class SelectorRun:
                     elif self.selector == "gsrs":
                         prior = old["candidates"][identity][qi] if old else torch.arange(len(kgroups), device=queries.device)
                         search_groups = [kgroups[i] for i in prior.tolist()]
-                        mass = _exact_mass(request, queries, search_groups, head, kh, sample.global_keys)
+                        mass = _exact_mass(request, queries, search_groups, head, kh, sample.global_keys,
+                                           sink_logits=sink_logits, softcap=softcap)
                         fraction = request.step / max(1, len(self.schedule) - 1)
                         p = 1.0 - (1.0 - request.density) * (0.01 + 0.99 * fraction)
                         selected = prior[_top_mass(mass, p)]
                         candidates.setdefault(identity, []).append(selected if old is None else prior)
                     elif self.selector == "mc_sparse":
-                        mass = _exact_mass(request, queries, kgroups, head, kh, sample.global_keys)
+                        mass = _exact_mass(request, queries, kgroups, head, kh, sample.global_keys,
+                                           sink_logits=sink_logits, softcap=softcap)
                         budget = max(1, math.ceil(request.density * len(kgroups)))
                         selected = torch.argsort(mass, descending=True, stable=True)[:budget]
                     else:
-                        mass = _centroid_mass(request, queries, kgroups, head, kh, sample.global_keys)
+                        mass = _centroid_mass(request, queries, kgroups, head, kh, sample.global_keys,
+                                              sink_logits=sink_logits, softcap=softcap)
                         if self.selector == "icats":
                             p = _icats_schedule(self.schedule, request.density)[request.step]
                             minimum = max(1, math.ceil(0.1 * p / ((1 + request.density) / 2) * len(kgroups)))
@@ -608,7 +629,8 @@ class SelectorRun:
                 rows.extend(_global_row(sample_id, head, sample))
         return BlockSparsePlan(tuple(rows))
 
-    def _eg(self, request: BlockSparseRequest, value: torch.Tensor) -> BlockSparsePlan:
+    def _eg(self, request: BlockSparseRequest, value: torch.Tensor, *,
+            sink_logits: torch.Tensor | None = None, softcap: float = 0.0) -> BlockSparsePlan:
         rows = []
         for sample_id, sample in enumerate(request.layout.samples):
             groups = list(sample.video.split(self.block_size))
@@ -616,7 +638,8 @@ class SelectorRun:
             entropies = []
             for head in range(request.query.shape[1]):
                 kh = head // (request.query.shape[1] // request.key.shape[1])
-                prob = torch.stack([_centroid_mass(request, group, groups, head, kh) for group in groups])
+                prob = torch.stack([_centroid_mass(request, group, groups, head, kh,
+                                                   sink_logits=sink_logits, softcap=softcap) for group in groups])
                 entropies.append(-(prob * prob.clamp_min(1e-30).log()).sum(-1).mean())
                 norms = torch.stack([value[group, kh].float().mean(0).norm() for group in groups])
                 scores.append((prob, prob * norms[None, :]))

@@ -524,6 +524,14 @@ def _block_sparse_scores(
     return scores
 
 
+def _validate_attention_modifiers(query: torch.Tensor, sink_logits: torch.Tensor | None, softcap: float) -> None:
+    if not math.isfinite(softcap) or softcap < 0:
+        raise ValueError("Invalid causal or softcap setting.")
+    if sink_logits is not None and (sink_logits.ndim != 2 or sink_logits.shape[1] != query.shape[1]
+                                    or sink_logits.device != query.device or not sink_logits.is_floating_point()):
+        raise ValueError("Sink logits must have shape [sinks, query_heads] on the attention device.")
+
+
 def block_sparse_attention(
     request: BlockSparseRequest, value: torch.Tensor, picker: BlockSparsePicker, *,
     attn_mask: torch.Tensor | None = None, is_causal: bool = False,
@@ -540,12 +548,9 @@ def block_sparse_attention(
     q, k = request.query, request.key
     if value.shape != k.shape or value.device != k.device or value.dtype != k.dtype:
         raise ValueError("Block-sparse attention requires matching K/V shape, device, and dtype.")
-    if (type(is_causal) is not bool or not math.isfinite(softcap) or softcap < 0
-            or type(query_chunk) is not int or query_chunk < 1):
+    if type(is_causal) is not bool or type(query_chunk) is not int or query_chunk < 1:
         raise ValueError("Invalid causal or softcap setting.")
-    if sink_logits is not None and (sink_logits.ndim != 2 or sink_logits.shape[1] != q.shape[1]
-                                    or sink_logits.device != q.device or not sink_logits.is_floating_point()):
-        raise ValueError("Sink logits must have shape [sinks, query_heads] on the attention device.")
+    _validate_attention_modifiers(q, sink_logits, softcap)
     if attn_mask is not None and (attn_mask.device != q.device or attn_mask.ndim not in (2, 3)
                                   or attn_mask.shape[-2:] != (q.shape[0], k.shape[0])
                                   or attn_mask.ndim == 3 and attn_mask.shape[0] not in (1, q.shape[1])
@@ -718,11 +723,12 @@ class BlockSparseRun:
             if type(self.scheduler) is not BSAExecutionPlanner or self.scheduler.mode != "flex":
                 raise ValueError("Large block-sparse plans require the built-in Flex executor.")
         if self.selector is not None:
-            if sink_logits is not None or softcap:
-                raise ValueError("Block-sparse selector does not support sink logits or softcap.")
             if self.west_adapter_guard is not None:
                 self.west_adapter_guard()
-            return self.selector.attention(request, value, scheduler=self.scheduler)
+            if sink_logits is None and not softcap:
+                return self.selector.attention(request, value, scheduler=self.scheduler)
+            return self.selector.attention(request, value, scheduler=self.scheduler,
+                                           sink_logits=sink_logits, softcap=softcap)
         saved_states = self.state._states.copy() if builtin_flex else None
         generator_key = None
         generator_state = None
