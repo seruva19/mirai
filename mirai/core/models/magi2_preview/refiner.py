@@ -49,6 +49,7 @@ Attribution: SandAI MAGI-2-preview, Apache-2.0
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MethodType
@@ -377,7 +378,11 @@ def _chunked_refiner_attention_forward(
         )
     else:
         attended = flash_attn_with_cp(
-            q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), cp_split_sizes
+            q.unsqueeze(0),
+            k.unsqueeze(0),
+            v.unsqueeze(0),
+            cp_split_sizes,
+            getattr(module, "_mirai_refiner_dense_attention_backend", None),
         )
     del q, k, v
 
@@ -657,6 +662,7 @@ class Magi2Refiner:
         self._block_swap_manager: Any | None = None
         self._block_hook_handles: list[Any] = []
         self._paired_staging = False
+        self._fixed_attention_owner: Any | None = None
 
     # -- asset location ----------------------------------------------------
     def snapshot_root(self) -> Path:
@@ -794,6 +800,40 @@ class Magi2Refiner:
             raise RuntimeError("MAGI-2 refiner is not loaded; call load() first.")
         return self._data_proxy
 
+    def _bind_fixed_attention(
+        self, packeds: tuple[tuple[Any, Any, Any, Any, Any], ...]
+    ) -> Any:
+        """The experimental fixed-attention binding context, or a pass-through.
+
+        The opt-in is the private ``MIRAI_MAGI2_REFINER_FIXED_ATTENTION``
+        environment flag. When armed, attention metadata is frozen and the
+        fixed executor is bound for the duration of the forward; when absent
+        the packeds pass through untouched and no fixed-attention state exists.
+        This is attention-only preparation and does not capture the refiner.
+        """
+        from mirai.core.models.magi2_preview.refiner_fixed_attention import (
+            Magi2RefinerFixedAttentionBinding,
+            fixed_refiner_attention_requested,
+        )
+
+        @contextmanager
+        def _passthrough() -> Any:
+            yield packeds
+
+        if not fixed_refiner_attention_requested():
+            return _passthrough()
+        if self._fixed_attention_owner is None:
+            self._fixed_attention_owner = Magi2RefinerFixedAttentionBinding(
+                self.transformer, query_chunk_size=self.query_chunk_size
+            )
+        return self._fixed_attention_owner.bind(packeds)
+
+    @torch.compiler.disable
+    def forward(self, packed: tuple[Any, Any, Any, Any, Any]) -> torch.Tensor:
+        """Evaluate one packed branch through the vendored transformer forward."""
+        with self._bind_fixed_attention((packed,)) as (frozen,):
+            return self.transformer(*frozen)
+
     @torch.compiler.disable
     def forward_pair(
         self,
@@ -802,31 +842,32 @@ class Magi2Refiner:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Evaluate two CFG branches while staging each transformer layer once."""
         transformer = self.transformer
-        branches = [
-            _prepare_refiner_branch(transformer, first),
-            _prepare_refiner_branch(transformer, second),
-        ]
-        manager = self._block_swap_manager
-        self._paired_staging = True
-        try:
-            for index, layer in enumerate(transformer.block.layers):
-                if manager is not None:
-                    manager.before_block(index)
-                for branch in branches:
-                    branch.x = layer(
-                        branch.x,
-                        branch.rope,
-                        permute_mapping=branch.permute_mapping,
-                        inv_permute_mapping=branch.inv_permute_mapping,
-                        varlen_handler=branch.varlen_handler,
-                        local_attn_handler=branch.local_attn_handler,
-                        modality_dispatcher=branch.modality_dispatcher,
-                        cp_split_sizes=branch.cp_split_sizes,
-                    )
-                if manager is not None:
-                    manager.after_block(index)
-        finally:
-            self._paired_staging = False
+        with self._bind_fixed_attention((first, second)) as frozen:
+            branches = [
+                _prepare_refiner_branch(transformer, frozen[0]),
+                _prepare_refiner_branch(transformer, frozen[1]),
+            ]
+            manager = self._block_swap_manager
+            self._paired_staging = True
+            try:
+                for index, layer in enumerate(transformer.block.layers):
+                    if manager is not None:
+                        manager.before_block(index)
+                    for branch in branches:
+                        branch.x = layer(
+                            branch.x,
+                            branch.rope,
+                            permute_mapping=branch.permute_mapping,
+                            inv_permute_mapping=branch.inv_permute_mapping,
+                            varlen_handler=branch.varlen_handler,
+                            local_attn_handler=branch.local_attn_handler,
+                            modality_dispatcher=branch.modality_dispatcher,
+                            cp_split_sizes=branch.cp_split_sizes,
+                        )
+                    if manager is not None:
+                        manager.after_block(index)
+            finally:
+                self._paired_staging = False
         return (
             _finish_refiner_branch(transformer, branches[0]),
             _finish_refiner_branch(transformer, branches[1]),
@@ -997,6 +1038,7 @@ class Magi2Refiner:
         if manager is not None:
             manager.release_device()
         self._block_swap_manager = None
+        self._fixed_attention_owner = None
         if self._transformer is not None:
             self._transformer.to(device=torch.device("cpu"))
             self._transformer = None

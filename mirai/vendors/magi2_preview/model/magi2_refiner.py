@@ -1480,7 +1480,11 @@ def _flash_attn_with_cp_meta(q: torch.Tensor, *args, **kwargs) -> torch.Tensor:
     is_subgraph_boundary=True,
 )
 def flash_attn_with_cp(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cp_split_sizes: List[int]
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cp_split_sizes: List[int],
+    attention_backend: Optional[object] = None,
 ) -> torch.Tensor:
     """
     Args:
@@ -1488,6 +1492,7 @@ def flash_attn_with_cp(
         k: bsz, seq_len, n_heads, head_dim
         v: bsz, seq_len, n_heads, head_dim
         rope: seq_len, rotary_dim
+        attention_backend: Mirai edit -- optional native execution seam
 
     Returns:
         self_attn_out: bsz, seq_len, n_heads, head_dim
@@ -1504,9 +1509,15 @@ def flash_attn_with_cp(
         k = k.unsqueeze(0)
         v = v.unsqueeze(0)
 
-    self_attn_out = resolve_magi2_op("flash_attn_func", flash_attn_func)(
-        q, k, v
-    ).squeeze(0)
+    # Mirai edit: a bound dense backend is the selected path. The returned
+    # tensor is already unbatched because prepared packed executors drop the
+    # batch-one dimension themselves.
+    if attention_backend is not None:
+        self_attn_out = attention_backend.execute_dense(q, k, v)
+    else:
+        self_attn_out = resolve_magi2_op("flash_attn_func", flash_attn_func)(
+            q, k, v
+        ).squeeze(0)
 
     if psm.get_world_size("cp") > 1:
         self_attn_out = scatter_seqlen_gather_head(
@@ -1639,6 +1650,9 @@ class Attention(torch.nn.Module):
         # Optional attention-execution seam injected by the Mirai pipeline;
         # None keeps the torch.ops.magi2 dispatch in flex_flash_attn_with_cp.
         self._mirai_refiner_attention_backend = None
+        # Mirai edit: same opt-in seam for the dense (non-local) path; None
+        # keeps the torch.ops.magi2 dispatch in flash_attn_with_cp.
+        self._mirai_refiner_dense_attention_backend = None
         self.config = config
 
         self.pre_norm = MultiModalityRMSNorm(
@@ -1772,7 +1786,13 @@ class Attention(torch.nn.Module):
                 self._mirai_refiner_attention_backend,
             )
         else:
-            self_attn_out = flash_attn_with_cp(q, k, v, cp_split_sizes)
+            self_attn_out = flash_attn_with_cp(
+                q,
+                k,
+                v,
+                cp_split_sizes,
+                getattr(self, "_mirai_refiner_dense_attention_backend", None),
+            )
         self_attn_out = ModalityDispatcher.permute(self_attn_out, permute_mapping)
 
         if self.config.enable_attn_gating:

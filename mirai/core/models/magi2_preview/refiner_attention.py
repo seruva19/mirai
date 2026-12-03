@@ -814,6 +814,10 @@ def attach_refiner_attention_backend(
     for module in transformer.modules():
         if isinstance(module, Attention):
             module._mirai_refiner_attention_backend = backend
+            # The dense seam belongs only to the fixed-attention binding, which
+            # owns both seams while attached and restores both afterwards. A
+            # normal rebind must never inherit a stale dense executor.
+            module._mirai_refiner_dense_attention_backend = None
             attached += 1
     if backend is not None and attached == 0:
         raise Magi2RefinerAttentionUnsupported(

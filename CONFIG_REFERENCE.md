@@ -3815,6 +3815,14 @@ Zero-based first routed block. Block zero stays dense so it can supply attention
 
 Distance between routed blocks; intervening dense blocks refresh the received-attention scores.
 
+For MAGI-2, `MIRAI_MAGI2_REFINER_FIXED_ATTENTION=1` enables experimental
+preparation of fixed refiner attention layouts. The refiner prepares packed
+branch metadata and masks outside capture and reuses them for matching
+layouts. The setting defaults to off and applies to attention preparation
+only. It requires native inference attention without hooks or other attention
+extensions. Full refiner CUDA Graph capture and graph-aware weight offload
+are separate.
+
 #### `attention_query_chunk_size`
 
 - **Type:** int

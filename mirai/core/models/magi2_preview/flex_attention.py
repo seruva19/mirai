@@ -462,7 +462,9 @@ class Magi2LowBitAttentionBackend:
             cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=int(query_lengths.max()), max_seqlen_k=int(key_lengths.max()),
             policy=_lowbit_policy(self.name), sink=sink, softcap=softcap,
-            kernel=self.name.endswith("_cuda"),
+            kernel=("native_qk" if self.name == "mx_fp4_native_qk"
+                    else "native_sequence_v" if self.name == "mx_fp4_sequence_v_native"
+                    else self.name.endswith("_cuda")),
         )
         return output.to(query_dtype)
 
@@ -476,7 +478,8 @@ def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend
     requested = str(getattr(model_config, "attention_backend", "auto")).strip().lower()
     if requested in VSQA_BACKENDS:
         raise Magi2FlexAttentionUnsupported("VSQA requires a supported fixed-length video layout and gate lineage.")
-    if requested in {"vc_fp8", "mx_fp4", "vc_fp8_cuda", "mx_fp4_cuda",
+    if requested in {"vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v",
+                     "mx_fp4_sequence_v_native", "vc_fp8_cuda", "mx_fp4_cuda",
                      "qk4v8_mpfa", "qk4v8_mpfa_cuda"}:
         return Magi2LowBitAttentionBackend(requested)
     if requested == "flash4":

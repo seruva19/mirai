@@ -2674,7 +2674,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             ),
             compact=True,
         )
-        prediction = refiner.transformer(*packed)
+        prediction = refiner.forward(packed)
         video_velocity, audio_velocity = refiner.data_proxy.process_output(prediction)
         if audio_velocity is not None and audio_velocity.numel() > 0:
             raise RuntimeError(
