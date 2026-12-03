@@ -106,6 +106,8 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
         backend = normalize_attention_backend(getattr(self.model_config, "attention_backend", "auto"))
         if backend in VSQA_BACKENDS:
             raise ValueError("Agnes does not supply the fixed VSQA layout and learned gates.")
+        if backend == "open_vc":
+            raise ValueError("Agnes uses packed variable-length grouped-query attention, which Open-VC does not support.")
         for layer in self.transformer.block.layers:
             layer.attention.backend = backend
 
@@ -689,7 +691,9 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
         from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
         errors = []
         try:
-            normalize_attention_backend(getattr(config.model, "attention_backend", "auto"))
+            backend = normalize_attention_backend(getattr(config.model, "attention_backend", "auto"))
+            if backend == "open_vc":
+                errors.append("Agnes uses packed variable-length grouped-query attention, which Open-VC does not support.")
         except ValueError as exc:
             errors.append(str(exc))
         adapter = config.adapter

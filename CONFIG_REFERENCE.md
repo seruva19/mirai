@@ -132,7 +132,7 @@ Compute/param dtype ([`base.py`](mirai/core/models/base.py), models/*).
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `qk4v8_mpfa`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
+- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `open_vc`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `qk4v8_mpfa`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
 
 Model-agnostic attention kernel policy. `auto` uses PyTorch SDPA for
 dense/masked attention; for packed variable-length attention it selects an
@@ -166,13 +166,18 @@ the target workload; the reference is not a fused kernel.
 LingBot rejects a separate mask on its packed path and rejects combinations with
 sparse attention policies, sparse caches, or attention-score capture.
 
-The experimental `mirai.core.models.open_vc_attention.open_vc_attention` Python
-interface uses the pinned Open-VC implementation and normalizes by decoded
-ExpCast probabilities. It requires a caller-supplied key/value permutation,
-BF16 dense self-MHA with head dimension 128, and an SM100 or SM103 Linux
-environment with CUDA 13 and PyTorch 2.9 or newer. Masks, sinks, softcap, local
-windows, grouped-query attention, and training are unsupported. This interface
-is explicitly invoked from Python.
+`model.attention_backend = "open_vc"` explicitly selects the experimental,
+default-off Open-VC backend for LingBot's unmasked, batch-one BF16 dense
+self-attention with head dimension 128. Its native path uses the provider's
+online K/V grouping; the low-level Python API also accepts a caller permutation,
+while the deterministic reference requires one. The pinned implementation
+normalizes by decoded ExpCast probabilities and requires Linux, SM100 or SM103,
+CUDA 13, PyTorch 2.9 or newer, and the exact pinned source distribution. Masks,
+sinks, softcap, causal or local windows, training, packed attention, context
+parallelism, CUDA graph capture, and Q/K/V values outside the finite FP8 range
+[-448, 448] are unsupported. MAGI-2 requires attention sinks and Agnes uses
+packed grouped-query attention, so those family providers reject this backend.
+It is selected explicitly and is never part of `auto`.
 
 `mx_fp4_native_qk` uses packed MXFP4 hardware QK and the channel-axis value
 quantization of `mx_fp4`. `mx_fp4_sequence_v` is a separate reference that

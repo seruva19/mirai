@@ -6,6 +6,7 @@ import os
 import pytest
 import torch
 
+from mirai.core.models.attention_backends import dispatch_attention
 from mirai.core.models.open_vc_attention import (
     open_vc_attention,
     open_vc_reference,
@@ -49,6 +50,21 @@ def test_open_vc_reverse_scan_rescales_previous_tile(blackwell):
     ratio = math.exp(-1 / math.sqrt(2))
     expected = torch.tensor((1 - ratio) / (1 + ratio), dtype=torch.bfloat16, device=blackwell)
     torch.testing.assert_close(actual, expected.expand_as(actual), rtol=0, atol=0.00390625)
+
+
+def test_open_vc_online_grouping_matches_uniform_attention_mean(blackwell):
+    generator = torch.Generator(device="cpu").manual_seed(941)
+    value = (
+        torch.randn(1, 128, 2, 128, generator=generator) * 0.5
+    ).to(torch.bfloat16).to(blackwell)
+    query = torch.zeros_like(value)
+    key = torch.zeros_like(value)
+    expected = value.float().mean(dim=1, keepdim=True).expand_as(value)
+    actual = dispatch_attention(
+        query, key, value, backend="open_vc", self_attention=True,
+        training=False,
+    )
+    torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0.03125)
 
 
 @pytest.mark.parametrize("length,heads", [(128, 2), (256, 2), (263, 1)])

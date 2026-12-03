@@ -2,8 +2,8 @@
 
 The contract follows MachGen's BSD-3-Clause Open-VC baseline at
 https://github.com/MachGen/open-vc-attention/tree/2e03d3eae851c08f1d4877f4304c27529f7d73a8.
-It uses a caller-supplied K/V permutation and is distinct from Mirai's vc_fp8
-reference. It is not registered as a generic attention backend.
+It supports caller-supplied K/V permutations and the provider's online
+grouping. Its decoded-probability normalization differs from Mirai's vc_fp8.
 """
 
 from __future__ import annotations
@@ -87,7 +87,7 @@ def _load_baseline() -> Callable:
 
 def _validate(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
-    permutation: torch.Tensor, self_attention: bool, attn_mask: torch.Tensor | None,
+    permutation: torch.Tensor | None, self_attention: bool, attn_mask: torch.Tensor | None,
     sink: torch.Tensor | None, softcap: float, causal: bool,
     window: tuple[int, int] | None, training: bool,
 ) -> None:
@@ -107,6 +107,8 @@ def _validate(
     if any(not bool(torch.isfinite(t).all()) or bool((t.abs() > 448).any())
            for t in (query, key, value)):
         raise ValueError("Open-VC requires finite Q/K/V in [-448, 448]")
+    if permutation is None:
+        return
     length, heads = query.shape[1:3]
     if (not isinstance(permutation, torch.Tensor) or permutation.shape != (1, heads, length)
             or permutation.device != query.device or permutation.dtype != torch.int64):
@@ -118,11 +120,11 @@ def _validate(
 
 def open_vc_attention(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
-    permutation: torch.Tensor, self_attention: bool, attn_mask: torch.Tensor | None = None,
+    permutation: torch.Tensor | None, self_attention: bool, attn_mask: torch.Tensor | None = None,
     sink: torch.Tensor | None = None, softcap: float = 0.0, causal: bool = False,
     window: tuple[int, int] | None = None, training: bool = False,
 ) -> torch.Tensor:
-    """Run the pinned baseline with an explicit, caller-owned grouping permutation."""
+    """Run the pinned baseline; `None` selects its online value grouping."""
     _validate(query, key, value, permutation=permutation, self_attention=self_attention,
               attn_mask=attn_mask, sink=sink, softcap=softcap, causal=causal,
               window=window, training=training)
@@ -152,6 +154,8 @@ def open_vc_reference(
     BF16-rounded means are restored with the decoded probability mass. Hardware
     FMA and reduction rounding can differ near ExpCast code boundaries.
     """
+    if permutation is None:
+        raise ValueError("Open-VC reference requires an explicit permutation")
     _validate(query, key, value, permutation=permutation, self_attention=self_attention,
               attn_mask=attn_mask, sink=sink, softcap=softcap, causal=causal,
               window=window, training=training)

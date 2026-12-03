@@ -84,6 +84,7 @@ ATTENTION_BACKEND_SPECS = {
     "flashinfer_nvfp4_sm120": AttentionBackendSpec(
         "flashinfer_nvfp4_sm120", "flashinfer_dit", minimum_cuda_capability=(12, 0),
     ),
+    "open_vc": AttentionBackendSpec("open_vc", "open_vc"),
     "vc_fp8": AttentionBackendSpec("vc_fp8", "lowbit_reference"),
     "mx_fp4": AttentionBackendSpec("mx_fp4", "lowbit_reference"),
     "mx_fp4_native_qk": AttentionBackendSpec("mx_fp4_native_qk", "lowbit_native_mxfp4"),
@@ -251,6 +252,15 @@ def attention_backend_status(
         return AttentionBackendStatus(
             resolved, True, "PyTorch FlexAttention", capability
         )
+    if spec.engine == "open_vc":
+        if varlen:
+            return AttentionBackendStatus(
+                resolved, False, "Open-VC does not support packed variable-length attention", capability
+            )
+        from mirai.core.models.open_vc_attention import open_vc_status
+
+        available, reason = open_vc_status(torch.device(device))
+        return AttentionBackendStatus(resolved, available, reason, capability)
     if capability is None:
         return AttentionBackendStatus(resolved, False, "CUDA device required", None)
     if spec.engine == "flashinfer_dit":
@@ -578,6 +588,20 @@ def dispatch_attention(
         return function(query, key, value, policy=_lowbit_policy(name, vsqa=vsqa), attn_mask=attn_mask)
     if vsqa is not None:
         raise ValueError("VSQA request requires the nvfp4_vsqa backend")
+    if name == "open_vc":
+        if lazy_sparse_backward is not None:
+            raise ValueError("Open-VC does not support lazy sparse backward")
+        from mirai.core.models.open_vc_attention import open_vc_attention
+
+        return open_vc_attention(
+            query,
+            key,
+            value,
+            permutation=None,
+            self_attention=self_attention,
+            attn_mask=attn_mask,
+            training=training,
+        )
     if lazy_sparse_backward is not None:
         from mirai.core.models.lazy_sparse_backward_attention import (
             LazySparseBackwardPolicy, lazy_sparse_backward_attention,
@@ -682,6 +706,8 @@ def dispatch_varlen_attention(
 ) -> torch.Tensor:
     """Execute packed THD attention through the selected backend."""
     name = normalize_attention_backend(backend)
+    if name == "open_vc":
+        raise ValueError("Open-VC does not support packed variable-length attention")
     if name == "nvfp4_vsqa_native_qk":
         raise ValueError("native VSQA QK requires a fixed-length video layout and learned gate")
     if name in _LOWBIT_BACKENDS:

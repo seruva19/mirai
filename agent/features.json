@@ -8383,6 +8383,42 @@
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2611.33268",
       "promotion_evidence": ""
+    },
+    {
+      "name": "open_vc_online_grouping",
+      "kind": "inference",
+      "owner": "mirai/core/models/open_vc_attention.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "open_vc_attention",
+        "open_vc_reference"
+      ],
+      "config_keys": [
+        "model.attention_backend"
+      ],
+      "disabled_config": {
+        "model.attention_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/open_vc_attention.py",
+        "mirai/core/inference/contracts/open_vc_attention_gpu.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/open_vc_attention.py",
+      "readme_claim": "Open-VC attention backend",
+      "readme_claims": [],
+      "provenance": "https://github.com/MachGen/open-vc-attention/tree/2e03d3eae851c08f1d4877f4304c27529f7d73a8",
+      "promotion_evidence": ""
     }
   ]
 }

@@ -110,6 +110,58 @@ def test_reference_workspace_limit() -> None:
                           max_score_elements=128 * 128 - 1)
 
 
+def test_reference_requires_explicit_permutation_for_online_provider_grouping() -> None:
+    q = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="explicit permutation"):
+        open_vc_reference(q, q, q, permutation=None, self_attention=True)
+
+
+def test_dense_dispatch_uses_online_grouping_and_forwards_contract(monkeypatch) -> None:
+    import mirai.core.models.open_vc_attention as open_vc
+    from mirai.core.models.attention_backends import dispatch_attention
+
+    captured = {}
+
+    def owner(query, key, value, *, permutation, self_attention, attn_mask, training):
+        captured.update(
+            permutation=permutation,
+            self_attention=self_attention,
+            attn_mask=attn_mask,
+            training=training,
+        )
+        return query
+
+    monkeypatch.setattr(open_vc, "open_vc_attention", owner)
+    q = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
+    mask = torch.zeros(1, 1, 1, 128, dtype=torch.bool)
+    result = dispatch_attention(
+        q, q, q, backend="open_vc", self_attention=False,
+        attn_mask=mask, training=True,
+    )
+    assert result is q
+    assert captured["permutation"] is None
+    assert captured["self_attention"] is False
+    assert captured["attn_mask"] is mask
+    assert captured["training"] is True
+
+
+def test_open_vc_dispatch_rejects_cross_and_packed_attention() -> None:
+    from mirai.core.models.attention_backends import dispatch_attention, dispatch_varlen_attention
+
+    q = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="self-attention"):
+        dispatch_attention(q, q, q, backend="open_vc")
+    packed = q.reshape(-1, 1, 128)
+    offsets = torch.tensor([0, 128], dtype=torch.int32)
+    with pytest.raises(ValueError, match="packed variable-length"):
+        dispatch_varlen_attention(
+            packed, packed, packed,
+            cu_seqlens_q=offsets, cu_seqlens_k=offsets,
+            max_seqlen_q=128, max_seqlen_k=128,
+            backend="open_vc", self_attention=True,
+        )
+
+
 @pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
 def test_status_checks_source_and_pytorch_version_independently(monkeypatch, capability) -> None:
     import mirai.core.models.open_vc_attention as open_vc

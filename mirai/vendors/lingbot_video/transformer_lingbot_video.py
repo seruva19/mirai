@@ -517,8 +517,27 @@ class LingBotVideoAttention(nn.Module):
                 lazy_policy = lazy_policy.next_seed()
         else:
             lazy_policy = None
+        open_vc_selected = self.backend == "open_vc"
+        if open_vc_selected and (
+            self.training or parallel_config is not None or packed_indices is not None
+            or attention_mask is not None or B != 1 or q.shape != k.shape or q.shape != v.shape
+            or q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype
+            or q.shape[-1] != 128
+            or self._mirai_capture_received_attention or sparse_cache is not None
+            or lazy_policy is not None or block_sparse_policy is not None or basa_policy is not None
+            or inference_vsqa or vsqa_context is not None
+        ):
+            raise ValueError(
+                "Open-VC requires unmasked B=1 BF16 dense self-attention with head dimension 128 "
+                "and no packed, parallel, training, or competing attention policy."
+            )
         sparse_out = None
-        if sparse_cache is not None:
+        if open_vc_selected:
+            out = dispatch_attention(
+                q, k, v, attn_mask=attention_mask, backend=self.backend,
+                self_attention=True, training=self.training,
+            )
+        elif sparse_cache is not None:
             if self.training or parallel_config is not None or self._mirai_capture_received_attention:
                 raise ValueError("Sparse-cache attention requires single-device inference without score capture.")
             sparse_out = sparse_cache.attention(

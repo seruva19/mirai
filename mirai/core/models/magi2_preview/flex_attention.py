@@ -476,6 +476,10 @@ def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend
     Other values keep the vendored dispatch.
     """
     requested = str(getattr(model_config, "attention_backend", "auto")).strip().lower()
+    if requested == "open_vc":
+        raise Magi2FlexAttentionUnsupported(
+            "MAGI-2 attention requires per-head sink logits, which Open-VC does not support."
+        )
     if requested in VSQA_BACKENDS:
         raise Magi2FlexAttentionUnsupported("VSQA requires a supported fixed-length video layout and gate lineage.")
     if requested in {"vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v",
