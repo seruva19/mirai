@@ -360,7 +360,9 @@ The separate experimental MAGI-2 `refiner_cuda_graph` family parameter accepts
 CUDA and `refiner_weight_quantization = "none"`, and reject refiner block
 swapping. The resident mode keeps weights on the device. The staged mode
 keeps dense layer weights on the host and copies them into one fixed CUDA
-slot. Each used CFG branch has a batch-one layout. The graph covers transformer
+slot. Before staging, the pinned snapshot must fit within
+`memory.max_pinned_host_gib` and leave `memory.minimum_system_memory_gib`
+available. Each used CFG branch has a batch-one layout. The graph covers transformer
 compute, with the proxy, scheduler, and CFG blend outside capture.
 
 `refiner_cuda_graph_memory_report()` reports logical and page-padded weight

@@ -3692,3 +3692,19 @@ def test_dry_run_batch_keeps_generic_shapes_without_a_model_spec() -> None:
     )
     assert tuple(unspecified["latents"].shape) == tuple(batch["latents"].shape)
     assert tuple(unspecified["text_embeds"].shape) == tuple(batch["text_embeds"].shape)
+
+def test_refiner_staged_graph_rejects_host_budget_before_allocating(monkeypatch):
+    from mirai.core.models.magi2_preview import refiner_weight_staging
+    from mirai.core.models.magi2_preview.refiner_cuda_graph import Magi2RefinerGraph
+
+    graph = object.__new__(Magi2RefinerGraph)
+    graph.transformer = object()
+    graph._host_limits = (1.0, 0.0)
+    monkeypatch.setattr(
+        refiner_weight_staging, "describe_refiner_weight_layout",
+        lambda model: types.SimpleNamespace(pinned_bytes=1024**3 + 1),
+    )
+    with pytest.raises(MemoryError, match="memory.max_pinned_host_gib"):
+        graph._initialize_staged()
+    assert not hasattr(graph, "_planner")
+    assert not hasattr(graph, "_pool")

@@ -300,7 +300,8 @@ class Magi2RefinerGraph:
     """
 
     def __init__(self, transformer: torch.nn.Module, *, mode: Magi2RefinerGraphMode,
-                 device: torch.device, query_chunk_size: int = 0, source_epoch: int = 0) -> None:
+                 device: torch.device, query_chunk_size: int = 0, source_epoch: int = 0,
+                 host_limits: tuple[float, float] | None = None) -> None:
         from mirai.core.models.magi2_preview.refiner_fixed_attention import Magi2RefinerFixedAttentionBinding
 
         self.mode = parse_refiner_cuda_graph_mode(mode)
@@ -313,6 +314,7 @@ class Magi2RefinerGraph:
             raise RuntimeError("MAGI-2 refiner CUDA graphs require an available CUDA device.")
         self.transformer = transformer
         self.source_epoch = int(source_epoch)
+        self._host_limits = host_limits
         if self.source_epoch < 0:
             raise ValueError("Refiner graph source epoch must be nonnegative.")
         self.stream = torch.cuda.Stream(device=self.device)
@@ -377,6 +379,9 @@ class Magi2RefinerGraph:
 
         capacity = 0
         layout = describe_refiner_weight_layout(self.transformer)
+        from mirai.core.training.residency.memory_safety import assert_pinned_host_budget
+
+        assert_pinned_host_budget(layout.pinned_bytes, limits=self._host_limits, context="MAGI-2 refiner CUDA graph")
         capacity = ((layout.slot_bytes + MAGI2_REFINER_GRAPH_PAGE_BYTES - 1)
                     // MAGI2_REFINER_GRAPH_PAGE_BYTES) * MAGI2_REFINER_GRAPH_PAGE_BYTES
         self._planner = DeviceResidencyPlanner(capacity)

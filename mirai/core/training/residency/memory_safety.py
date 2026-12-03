@@ -62,6 +62,25 @@ def current_memory_safety_policy() -> MemorySafetyPolicy:
     return _ACTIVE_POLICY
 
 
+def assert_pinned_host_budget(
+    requested_bytes: int, *, limits: tuple[float, float] | None = None, context: str,
+) -> None:
+    """Check snapshot size against the pinning ceiling and remaining host RAM."""
+    policy = current_memory_safety_policy()
+    cap, floor = limits if limits is not None else (policy.max_pinned_host_gib, policy.minimum_system_memory_gib)
+    if not isfinite(cap) or cap <= 0 or not isfinite(floor) or floor < 0:
+        raise ValueError(f"Invalid pinned host memory limits for {context}.")
+    if requested_bytes > cap * 1024**3:
+        raise MemoryError(f"{context} pinned snapshots exceed memory.max_pinned_host_gib.")
+    if floor > 0:
+        try:
+            import psutil
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("memory.minimum_system_memory_gib requires psutil.") from exc
+        if requested_bytes > max(0, psutil.virtual_memory().available - floor * 1024**3):
+            raise MemoryError(f"{context} pinned snapshots exceed available host memory above the floor.")
+
+
 def assert_system_memory_headroom(*, context: str) -> None:
     minimum_gib = float(_ACTIVE_POLICY.minimum_system_memory_gib)
     if minimum_gib <= 0.0:

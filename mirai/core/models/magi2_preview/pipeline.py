@@ -357,6 +357,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         host_limit = float(getattr(memory_config, "max_pinned_host_gib", 12.0))
         if graph_pinned_gib > host_limit:
             raise ValueError("MAGI-2 sampler graph pinned budget exceeds memory.max_pinned_host_gib.")
+        self._refiner_graph_host_limits = (
+            host_limit, float(getattr(memory_config, "minimum_system_memory_gib", 0.0)),
+        )
         self._sampler_graph_pinned_bytes = int(graph_pinned_gib * 1024**3)
         if graph_pinned_gib and self._sampler_graph_pinned_bytes <= 0:
             raise ValueError("MAGI-2 sampler graph pinned budget must hold at least one byte.")
@@ -2465,6 +2468,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 query_chunk_size=self.options.refiner_query_chunk_size,
                 weight_quantization=self.options.refiner_weight_quantization,
                 cuda_graph=self.options.refiner_cuda_graph,
+                graph_host_limits=self._refiner_graph_host_limits,
             )
         return self._refiner
 

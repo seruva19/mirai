@@ -652,6 +652,7 @@ class Magi2Refiner:
         query_chunk_size: int = 0,
         weight_quantization: str = "none",
         cuda_graph: Any = Magi2RefinerGraphMode.OFF,
+        graph_host_limits: tuple[float, float] | None = None,
     ) -> None:
         self.model_config = model_config
         self.config_path = str(config_path)
@@ -662,6 +663,7 @@ class Magi2Refiner:
             raise ValueError("Refiner weight quantization must be 'none', 'fp8', or 'nf4'.")
         self.weight_quantization = weight_quantization
         self.cuda_graph_mode = parse_refiner_cuda_graph_mode(cuda_graph)
+        self._graph_host_limits = graph_host_limits
         if self.cuda_graph_mode is not Magi2RefinerGraphMode.OFF and weight_quantization != "none":
             raise ValueError(
                 "MAGI-2 refiner CUDA graphs fail closed for compressed refiner weights; "
@@ -1007,6 +1009,7 @@ class Magi2Refiner:
                     mode=self.cuda_graph_mode,
                     device=torch.device(device),
                     query_chunk_size=self.query_chunk_size,
+                    host_limits=self._graph_host_limits,
                 )
         except BaseException:
             self.release()
