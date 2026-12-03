@@ -351,10 +351,12 @@ cfg_mode = "batched"
 sampling. `sampler_graph_pinned_gib` defaults to zero and must be positive in
 required mode and at most `max_pinned_host_gib`; it must be zero when disabled.
 The mode supports native
-text-to-video preview with batched, unscheduled CFG and a fixed packed layout.
-It rejects paired or scheduled CFG, RhymeFlow, refinement, prediction and expert
-caches, chunking, swapping, model extensions, hooks, and incompatible packed
-stores or layouts. Packed projections must use BF16 source dtypes. The output
+text-to-video preview with batched CFG and fixed packed layouts. Scheduled CFG
+uses the two-branch capture on unconditional refresh steps and the
+conditional-only capture on non-refresh steps; either layout is captured only
+when first used. It rejects paired CFG, RhymeFlow, refinement, prediction and
+expert caches, chunking, swapping, model extensions, hooks, and incompatible
+packed stores or layouts. Packed projections must use BF16 source dtypes. The output
 proxy, CFG blend and Flow-UniPC scheduler run
 outside capture. Coordinates, modalities and actual Q/K sequence boundaries must
 remain unchanged across the denoising steps; activation and time values are
@@ -363,11 +365,12 @@ used concurrently while the graph is active.
 The paged binding must not already own an eager arena; start a fresh inference
 session if standalone paged execution has initialized that arena.
 
-The host budget covers a full private pinned snapshot of all routed expert
-fields in addition to the original host weights. The device budget bounds the
-single staged layer slot and shares the existing paged residency planner; model
-parameters, activation buffers, CUDA graph allocations and allocator overhead
-are outside this arena. Before pinning, the source snapshot must fit above the
+The host budget covers one full private pinned snapshot of all routed expert
+fields in addition to the original host weights. The two bounded CFG layouts
+share that snapshot and the single staged layer slot. The device budget bounds
+the staged slot and shares the existing paged residency planner; model
+parameters, activation buffers, per-layout CUDA graph allocations and allocator
+overhead are outside this arena. Before pinning, the source snapshot must fit above the
 configured `minimum_system_memory_gib` floor when that floor is enabled.
 Sources and staging allocations are drained and released at the end of the
 sampling request. Check output parity, peak host RAM and VRAM,

@@ -330,9 +330,10 @@ family accepts under this table are listed on its page in
 MAGI-2 Preview accepts `sampler_graph` (`"off"` by default, or `"required"`)
 and `sampler_graph_pinned_gib` (finite GiB, `0` by default). The required mode
 must set a positive pinned budget no larger than `memory.max_pinned_host_gib`.
-It uses the paged-expert configuration described under
-[`unified_paged_vram_pool`](#unified_paged_vram_pool) and the additional
-constraints in the [MAGI-2 guide](model_support/magi2_preview.md).
+It supports batched CFG, including the CFG reuse schedule, through fixed
+two-branch and conditional-only layouts. It uses the paged-expert configuration
+described under [`unified_paged_vram_pool`](#unified_paged_vram_pool) and the
+additional constraints in the [MAGI-2 guide](model_support/magi2_preview.md).
 
 ### `variant`
 
@@ -5681,8 +5682,9 @@ flight before host backpressure. Changing the graph input bucket and teardown
 also wait for completion. Group boundaries are checked on the device; invalid
 boundaries report an asynchronous CUDA assertion. By default the graph covers
 each packed expert computation. The separate `sampler_graph="required"` mode
-captures the full native transformer while the sampler, scheduler and CFG blend
-remain outside the graph. Nested CUDA capture is unsupported. Compare output
+captures the full native transformer for fixed two-branch and conditional-only
+CFG layouts while the sampler, scheduler, CFG cache and CFG blend remain outside
+the graph. Nested CUDA capture is unsupported. Compare output
 parity, latency, peak VRAM and host RAM with resident packed inference on a
 representative generation before using this experimental mode.
 
@@ -6314,11 +6316,10 @@ Adapter-gradient backend selection; `deepgemm_fp8` is rejected.
 - **Type:** bool
 - **Default:** `false`
 
-Selects the experimental gated expert MLP reference on CPU. It supports
+Enables experimental gated expert MLP execution. The default CPU reference supports
 resident INT8, MXFP4, or NVFP4 frozen experts with direct token-choice routing,
 SiLU, GELU, or SwiGLU7 gating, and deterministic fixed-scale expert LoRA.
-Backward rematerializes one expert at a time. This setting does not provide a
-CUDA fused or PDL kernel and rejects CUDA execution. It requires
+Reference backward rematerializes one expert at a time. This setting requires
 `expert_weight_access` of `active_dequant` or `chunked_dequant`,
 `moe_kernel_backend` of `auto` or `torch`, standard expert autograd, and the
 default GEMM selection, host dispatch preprocessing, and disabled routed GEMM.

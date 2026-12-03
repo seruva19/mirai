@@ -167,6 +167,7 @@ class Magi2PreparedTransformerGraph:
         self, model: native.Transformer, prepared: native._PreparedForward,
         x: torch.Tensor, time_values: torch.Tensor | None, *, pool: Any, stream: Any,
         source_epoch: int, max_pinned_bytes: int, activation_backend: str = "torch",
+        staging: Magi2SequentialGraphStaging | None = None,
     ) -> None:
         routed = _validate_model(model)
         if not isinstance(prepared, native._PreparedForward) or prepared.owner is not model:
@@ -195,10 +196,25 @@ class Magi2PreparedTransformerGraph:
         self._deterministic_env = os.environ.get("MAGI2_DETERMINISTIC", "0")
         self._lock = RLock()
         stores = tuple(magi2_expert_store(moe) for _, moe in routed)
-        self._staging = Magi2SequentialGraphStaging(
-            pool, stores, stream=stream, source_epoch=source_epoch,
-            max_pinned_bytes=max_pinned_bytes, activation_backend=activation_backend,
-        )
+        if staging is None:
+            staging = Magi2SequentialGraphStaging(
+                pool, stores, stream=stream, source_epoch=source_epoch,
+                max_pinned_bytes=max_pinned_bytes, activation_backend=activation_backend,
+            )
+            self._owns_staging = True
+        else:
+            if (type(staging) is not Magi2SequentialGraphStaging
+                    or staging.pool is not pool or staging.stream is not stream
+                    or staging.source_epoch != source_epoch
+                    or staging.max_pinned_bytes != max_pinned_bytes
+                    or staging.activation_backend != activation_backend
+                    or len(staging.stores) != len(stores)
+                    or any(actual is not expected for actual, expected in zip(staging.stores, stores, strict=True))):
+                raise ValueError("Shared MAGI graph staging does not match the transformer layout.")
+            self._owns_staging = False
+        self._staging = staging
+        self._capture_index: int | None = None
+        self._closed = False
 
     @property
     def host_bytes(self) -> int:
@@ -282,19 +298,30 @@ class Magi2PreparedTransformerGraph:
 
     def capture(self, *, input_ready: Any | None = None) -> None:
         with self._lock:
+            if self._closed or self._capture_index is not None:
+                raise RuntimeError("The fixed MAGI graph is closed or already captured.")
             self._check()
             inputs = (self.x,) if self.time_values is None else (self.x, self.time_values)
-            self._staging.capture(self._compute, inputs=inputs, source_epoch=self._epoch,
-                                  input_ready=input_ready)
+            self._capture_index = self._staging.capture_shared(
+                self._compute, inputs=inputs, source_epoch=self._epoch, input_ready=input_ready,
+            )
             self._check()
 
     def replay(self, *, source_epoch: int, input_ready: Any | None = None,
                output_stream: Any | None = None) -> torch.Tensor:
         with self._lock:
+            if self._closed or self._capture_index is None:
+                raise RuntimeError("The fixed MAGI graph is closed or has no capture.")
             self._check()
-            return self._staging.replay(source_epoch=source_epoch, input_ready=input_ready,
-                                        output_stream=output_stream)[0]
+            return self._staging.replay(
+                source_epoch=source_epoch, input_ready=input_ready,
+                output_stream=output_stream, capture_index=self._capture_index,
+            )[0]
 
     def close(self) -> None:
         with self._lock:
-            self._staging.close()
+            if self._closed:
+                return
+            if self._owns_staging:
+                self._staging.close()
+            self._closed = True

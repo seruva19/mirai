@@ -39,9 +39,9 @@ def test_required_sampler_graph_rejects_non_native_modes() -> None:
     pipeline._sampler_graph_mode = "required"
     args = dict(noise=None, context=None, context_null=None, denoise_steps=1,
                 guidance_scale=1.0, generator=None)
-    with pytest.raises(ValueError, match="batched unscheduled"):
+    with pytest.raises(ValueError, match="batched CFG"):
         pipeline.sample_native_preview(**args, cfg_mode="paired")
-    with pytest.raises(ValueError, match="batched unscheduled"):
+    with pytest.raises(ValueError, match="batched CFG"):
         pipeline.sample_native_preview(**args, diffusion_cache=object())
     with pytest.raises(ValueError, match="native batched"):
         pipeline.forward(None, None, None)
@@ -76,6 +76,7 @@ def test_sampler_graph_pinned_budget_respects_host_floor(monkeypatch) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_sampler_graph_matches_native_trajectory_and_drains_on_failure(monkeypatch) -> None:
     pytest.importorskip("triton")
+    from mirai.core.inference.cfg_schedule import CfgSchedule
     from mirai.core.models.magi2_preview.grouped_moe import (
         Magi2GroupedMoEPlan, Magi2QuantizedGroupedMoEBackend, attach_grouped_moe_backend,
     )
@@ -125,11 +126,14 @@ def test_sampler_graph_matches_native_trajectory_and_drains_on_failure(monkeypat
     cond = torch.randn(1, 3, 12, device=device)
     uncond = torch.randn(1, 2, 12, device=device)
 
-    def sample():
+    def sample(cfg_schedule=None, steps=2):
         return pipeline.sample_native_preview(noise=noise, context=cond, context_null=uncond,
-            denoise_steps=2, guidance_scale=2., generator=torch.Generator(device=device).manual_seed(41))
+            denoise_steps=steps, guidance_scale=2., generator=torch.Generator(device=device).manual_seed(41),
+            cfg_schedule=cfg_schedule)
 
     expected = sample()
+    schedule = CfgSchedule(interval=(0.0, 1.0), uncond_reuse_stride=2)
+    scheduled_expected = sample(schedule, steps=3)
     for store in stores:
         store.cpu()
     descriptions = tuple(Magi2PackedPageBinding._describe(store) for store in stores)
@@ -163,6 +167,16 @@ def test_sampler_graph_matches_native_trajectory_and_drains_on_failure(monkeypat
         actual = sample()
         torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.02)
         assert captures == [(0, 1)] and len(replays) == 2 and replays[0] is replays[1]
+        assert planner.snapshot()["reserved_bytes"] == 0
+        assert all(m._mirai_moe_kernel_backend is backend for m in model.modules()
+                   if type(m) is native.CoreMultiHeadMoE)
+
+        captures.clear()
+        replays.clear()
+        scheduled_actual = sample(schedule, steps=3)
+        torch.testing.assert_close(scheduled_actual, scheduled_expected, rtol=0.03, atol=0.02)
+        assert captures == [(0, 1), (0, 1)] and len(replays) == 3
+        assert replays[0] is replays[2] and replays[0] is not replays[1]
         assert planner.snapshot()["reserved_bytes"] == 0
         assert all(m._mirai_moe_kernel_backend is backend for m in model.modules()
                    if type(m) is native.CoreMultiHeadMoE)

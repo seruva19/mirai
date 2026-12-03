@@ -443,6 +443,16 @@ def require_paged_graph_executor(pool: UnifiedPagedPool, spec: GraphPageSpec) ->
     return DevicePagedGraphExecutor(pool, spec)
 
 
+@dataclass
+class _SequentialGraphCapture:
+    graph: Any
+    outputs: tuple[Any, ...]
+    inputs: tuple[Any, ...]
+    input_signatures: tuple[tuple[Any, ...], ...]
+    callback: Callable[[], Any]
+    sequence: tuple[int, ...]
+
+
 class SequentialGraphStaging:
     """Record sequential pinned-source transfers into one leased CUDA workspace.
 
@@ -454,7 +464,9 @@ class SequentialGraphStaging:
     must not retain workspace views for use after that consumer returns.
     Independent output copies belong to that stream unless an output stream is
     supplied, in which case it is explicitly ordered and registered for use.
-    A source change or epoch change requires a new capture owner.
+    A source change or epoch change requires a new capture owner. Shared-layout
+    captures use the same pinned sources and workspace only up to the explicit
+    ``max_captures`` bound, with every replay serialized on the owning stream.
     """
 
     @staticmethod
@@ -481,6 +493,7 @@ class SequentialGraphStaging:
         self, pool: UnifiedPagedPool, sources: tuple[tuple[Any, ...], ...], *,
         stream: Any, source_epoch: int, max_pinned_bytes: int,
         validate_sources: Callable[[], None] | None = None,
+        max_captures: int = 1,
     ) -> None:
         import torch
 
@@ -493,6 +506,8 @@ class SequentialGraphStaging:
             raise ValueError("The source epoch must be a non-negative integer.")
         if type(max_pinned_bytes) is not int or max_pinned_bytes <= 0:
             raise ValueError("The pinned source budget must be positive.")
+        if type(max_captures) is not int or max_captures < 1:
+            raise ValueError("The sequential graph capture bound must be a positive integer.")
         if not isinstance(sources, tuple) or not sources or not isinstance(sources[0], tuple) or not sources[0]:
             raise ValueError("Sequential graph staging requires nonempty source tuples.")
         for source in sources:
@@ -549,6 +564,7 @@ class SequentialGraphStaging:
             raise
 
         self.pool, self._stream, self._epoch = pool, stream, source_epoch
+        self.max_pinned_bytes, self.max_captures = max_pinned_bytes, max_captures
         self._sources, self._signatures = sources, signatures
         self._pinned, self._pinned_bytes = pinned, pinned_bytes
         self._device_bytes, self._device_fields = device_bytes, device_fields
@@ -557,6 +573,7 @@ class SequentialGraphStaging:
         self.host_bytes = host_bytes
         self.device_bytes = len(workspace.pages) * pool.page_bytes
         self.logical_device_bytes = logical_bytes
+        self._captures: list[_SequentialGraphCapture] = []
         self._graph = self._outputs = self._inputs = self._input_signatures = None
         self._callback = self._last_use = self._release_event = None
         self._phase: str | None = None
@@ -576,9 +593,9 @@ class SequentialGraphStaging:
         if self._validate_extra is not None:
             self._validate_extra()
 
-    def _check_inputs(self) -> None:
+    def _check_inputs(self, capture: _SequentialGraphCapture) -> None:
         if any(self._input_signature(t) != identity
-               for t, identity in zip(self._inputs, self._input_signatures, strict=True)):
+               for t, identity in zip(capture.inputs, capture.input_signatures, strict=True)):
             raise RuntimeError("A captured graph input changed storage or layout.")
 
     def _check_current_stream(self) -> None:
@@ -640,14 +657,26 @@ class SequentialGraphStaging:
         self, compute: Callable[[], Any], *, inputs: tuple[Any, ...], source_epoch: int,
         input_ready: Any | None = None,
     ) -> None:
-        """Warm and capture on the owning stream, retaining all external inputs."""
+        """Warm and capture the sole unshared layout on the owning stream."""
+        if self._closed or self._failed or self._captures:
+            raise RuntimeError("Graph staging is closed, failed, or already captured.")
+        self.capture_shared(compute, inputs=inputs, source_epoch=source_epoch,
+                            input_ready=input_ready)
+
+    def capture_shared(
+        self, compute: Callable[[], Any], *, inputs: tuple[Any, ...], source_epoch: int,
+        input_ready: Any | None = None,
+    ) -> int:
+        """Warm and capture one layout sharing this owner's bounded staging memory."""
         import torch
 
         with self._lock:
             if self._phase is not None:
                 raise RuntimeError("Graph capture cannot be entered recursively.")
-            if self._closed or self._failed or self._graph is not None:
-                raise RuntimeError("Graph staging is closed, failed, or already captured.")
+            if self._closed or self._failed:
+                raise RuntimeError("Graph staging is closed or failed.")
+            if len(self._captures) >= self.max_captures:
+                raise MemoryError("Sequential graph captures exceed the configured bound.")
             self._check_current_stream()
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Create the sequential capture outside another CUDA capture.")
@@ -658,12 +687,11 @@ class SequentialGraphStaging:
             ):
                 raise ValueError("Captured inputs must be a tuple of tensors on the pool device.")
             self._check_sources(source_epoch)
-            self._inputs = inputs
-            self._input_signatures = tuple(self._input_signature(t) for t in inputs)
-            self._callback = compute
+            input_signatures = tuple(self._input_signature(t) for t in inputs)
             try:
                 self._wait_input(input_ready)
                 self._thread, self._phase = get_ident(), "warm"
+                self._sequence.clear()
                 with torch.cuda.stream(self._stream):
                     warm = compute()
                 sequence = tuple(self._sequence)
@@ -675,12 +703,14 @@ class SequentialGraphStaging:
                     raise ValueError("The graph callback must return a nonempty tuple of device tensors.")
                 self._phase = None
                 self._check_sources(source_epoch)
-                self._check_inputs()
+                if any(self._input_signature(t) != identity
+                       for t, identity in zip(inputs, input_signatures, strict=True)):
+                    raise RuntimeError("A captured graph input changed storage or layout.")
                 self._stream.synchronize()
                 self._sequence.clear()
-                self._graph = torch.cuda.CUDAGraph()
+                graph = torch.cuda.CUDAGraph()
                 self._phase = "capture"
-                with torch.cuda.graph(self._graph, stream=self._stream):
+                with torch.cuda.graph(graph, stream=self._stream):
                     outputs = compute()
                 if (tuple(self._sequence) != sequence or not isinstance(outputs, tuple)
                         or len(outputs) != len(warm) or any(
@@ -694,10 +724,21 @@ class SequentialGraphStaging:
                     raise ValueError("Captured outputs must not alias the staging pool storage.")
                 self._phase = None
                 self._check_sources(source_epoch)
-                self._check_inputs()
-                self._outputs = outputs
-                self._last_use = torch.cuda.Event()
-                self._last_use.record(self._stream)
+                if any(self._input_signature(t) != identity
+                       for t, identity in zip(inputs, input_signatures, strict=True)):
+                    raise RuntimeError("A captured graph input changed storage or layout.")
+                capture = _SequentialGraphCapture(
+                    graph, outputs, inputs, input_signatures, compute, sequence,
+                )
+                last_use = torch.cuda.Event()
+                last_use.record(self._stream)
+                self._captures.append(capture)
+                if len(self._captures) == 1:
+                    self._graph, self._outputs = graph, outputs
+                    self._inputs, self._input_signatures = inputs, input_signatures
+                    self._callback = compute
+                self._last_use = last_use
+                return len(self._captures) - 1
             except BaseException:
                 self._failed = True
                 raise
@@ -706,6 +747,7 @@ class SequentialGraphStaging:
 
     def replay(
         self, *, source_epoch: int, input_ready: Any | None = None, output_stream: Any | None = None,
+        capture_index: int | None = None,
     ) -> tuple[Any, ...]:
         """Replay on the owning stream, ordering an optional producer and consumer."""
         import torch
@@ -713,8 +755,15 @@ class SequentialGraphStaging:
         with self._lock:
             if self._phase is not None:
                 raise RuntimeError("Graph replay cannot be entered during capture.")
-            if self._closed or self._failed or self._outputs is None:
+            if self._closed or self._failed or not self._captures:
                 raise RuntimeError("Sequential graph staging has no usable capture.")
+            if capture_index is None:
+                if len(self._captures) != 1:
+                    raise ValueError("Shared sequential graph replay requires an explicit capture index.")
+                capture_index = 0
+            if type(capture_index) is not int or not 0 <= capture_index < len(self._captures):
+                raise ValueError("Sequential graph capture index is out of range.")
+            capture = self._captures[capture_index]
             self._check_current_stream()
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Replay must be submitted outside another CUDA capture.")
@@ -723,12 +772,12 @@ class SequentialGraphStaging:
             if output_stream is not None and getattr(output_stream, "device", None) != self.pool.device:
                 raise ValueError("The output stream must belong to the pool device.")
             self._check_sources(source_epoch)
-            self._check_inputs()
+            self._check_inputs(capture)
             try:
                 self._wait_input(input_ready)
                 with torch.cuda.stream(self._stream):
-                    self._graph.replay()
-                    result = tuple(value.clone() for value in self._outputs)
+                    capture.graph.replay()
+                    result = tuple(value.clone() for value in capture.outputs)
                     self._last_use = torch.cuda.Event()
                     self._last_use.record(self._stream)
                 if output_stream is not None:
@@ -752,6 +801,9 @@ class SequentialGraphStaging:
             # A failed record or capture can leave work without a usable event.
             # Synchronizing this stream preserves the lease if completion fails.
             self._stream.synchronize()
+            self._captures.clear()
+            self._graph = self._outputs = self._inputs = self._input_signatures = None
+            self._callback = None
             if self._release_event is None:
                 event = torch.cuda.Event()
                 event.record(self._stream)
@@ -760,12 +812,10 @@ class SequentialGraphStaging:
             self._release_event.synchronize()
             self.pool.reap()
             self.pool.invalidate(self._workspace)
-            self._graph = self._outputs = self._inputs = self._input_signatures = None
-            self._callback = self._pinned = self._pinned_bytes = self._sources = None
+            self._pinned = self._pinned_bytes = self._sources = None
             self._device_bytes = self._device_fields = None
             self._validate_extra = None
             self._closed = True
-
 
 class TemporalPagedReference:
     """CPU reference using the temporal cache's physical-key ordering."""

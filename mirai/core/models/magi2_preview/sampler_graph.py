@@ -8,7 +8,7 @@ from typing import Any
 import torch
 
 from .grouped_moe import Magi2QuantizedGroupedMoEBackend
-from .packed_mlp_graph import Magi2PackedPageBinding
+from .packed_mlp_graph import Magi2PackedPageBinding, Magi2SequentialGraphStaging
 from .prepared_transformer_graph import Magi2PreparedTransformerGraph
 from .quantized_experts import magi2_expert_store
 from mirai.core.moe.runtime.graph_compatible_offload import SequentialGraphStaging
@@ -66,10 +66,20 @@ class _Layout:
         )
 
 
-class Magi2SamplerGraph:
-    """One sampling request, one graph and one leased sequential staging slot."""
+@dataclass
+class _CapturedLayout:
+    layout: _Layout
+    coords: torch.Tensor
+    modalities: torch.Tensor
+    x: torch.Tensor
+    time: torch.Tensor | None
+    graph: Magi2PreparedTransformerGraph
 
-    def __init__(self, pipeline: Any, *, max_pinned_bytes: int) -> None:
+
+class Magi2SamplerGraph:
+    """One sampling request, bounded CFG layouts and one leased staging slot."""
+
+    def __init__(self, pipeline: Any, *, max_pinned_bytes: int, allow_conditional: bool = False) -> None:
         self.pipeline = pipeline
         self.model = pipeline.transformer
         self.proxy = pipeline.data_proxy
@@ -78,6 +88,8 @@ class Magi2SamplerGraph:
             raise ValueError("MAGI sampler graph requires the native proxy and paged expert binding.")
         if self.binding._closed or type(max_pinned_bytes) is not int or max_pinned_bytes <= 0:
             raise ValueError("MAGI sampler graph requires an open binding and positive pinned budget.")
+        if type(allow_conditional) is not bool:
+            raise ValueError("MAGI sampler graph conditional support must be explicit.")
         if self.binding._pool is not None:
             raise ValueError("MAGI sampler graph requires a paged binding without an active eager arena.")
         if (getattr(pipeline, "_block_swap_manager", None) is not None
@@ -94,9 +106,12 @@ class Magi2SamplerGraph:
             raise ValueError("MAGI sampler graph requires the unmodified paged packed backend.")
         self._layers, self._backends = layers, backends
         self._max_pinned_bytes = max_pinned_bytes
-        self._pool = self._graph = self._stream = None
-        self._layout = self._coords = self._modalities = None
-        self._x = self._time = None
+        self._allow_conditional = allow_conditional
+        self._max_captures = 1 + int(allow_conditional)
+        self._pool: UnifiedPagedPool | None = None
+        self._staging: Magi2SequentialGraphStaging | None = None
+        self._stream: torch.cuda.Stream | None = None
+        self._layouts: dict[str, _CapturedLayout] = {}
         self._entered = False
 
     def __enter__(self) -> Magi2SamplerGraph:
@@ -109,12 +124,15 @@ class Magi2SamplerGraph:
 
     @property
     def has_capture(self) -> bool:
-        return self._graph is not None
+        return bool(self._layouts)
 
-    def _create(self, packed: tuple[Any, ...], caller: Any) -> None:
-        x, coords, modalities, varlen, time_values = packed
-        if x.device != self.binding.device:
-            raise ValueError("MAGI sampler graph input and paged binding must share a CUDA device.")
+    @property
+    def capture_count(self) -> int:
+        return len(self._layouts)
+
+    def _ensure_staging(self, x: torch.Tensor) -> None:
+        if self._staging is not None:
+            return
         stores = tuple(magi2_expert_store(module) for module in self._layers)
         sources = tuple(Magi2PackedPageBinding._describe(store)[1] for store in stores)
         _validate_host_budget(sources, self._max_pinned_bytes)
@@ -124,65 +142,123 @@ class Magi2SamplerGraph:
         capacity = ((logical + page - 1) // page) * page
         if capacity > self.binding.max_arena_bytes:
             raise MemoryError("MAGI sampler graph staging exceeds the configured arena budget.")
-        self._layout = _Layout.from_packed(packed)
-        self._coords, self._modalities = coords.detach().clone(), modalities.detach().clone()
-        self._stream = torch.cuda.Stream(device=x.device)
-        self._stream.wait_stream(caller)
-        with torch.cuda.stream(self._stream):
-            self._x = x.detach().clone()
-            self._time = None if time_values is None else time_values.detach().clone()
-            prepared = self.model._prepare_fixed_forward(self._x, coords, modalities, varlen, self._time)
-            self._pool = UnifiedPagedPool(
+        pool = None
+        try:
+            pool = UnifiedPagedPool(
                 planner=self.binding.planner, owner="magi2-sampler-graph",
                 capacity_bytes=capacity, page_bytes=page, device=x.device,
             )
-            self._graph = Magi2PreparedTransformerGraph(
-                self.model, prepared, self._x, self._time, pool=self._pool, stream=self._stream,
-                source_epoch=0, max_pinned_bytes=self._max_pinned_bytes,
+            staging = Magi2SequentialGraphStaging(
+                pool, stores, stream=self._stream, source_epoch=0,
+                max_pinned_bytes=self._max_pinned_bytes,
                 activation_backend=self.binding.activation_backend,
+                max_captures=self._max_captures,
             )
-            self._graph.capture()
+        except BaseException:
+            if pool is not None:
+                pool.close()
+            raise
+        self._pool, self._staging = pool, staging
 
-    def __call__(self, model_input: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    def _create(self, packed: tuple[Any, ...], caller: Any, kind: str) -> _CapturedLayout:
+        x, coords, modalities, varlen, time_values = packed
+        if x.device != self.binding.device:
+            raise ValueError("MAGI sampler graph input and paged binding must share a CUDA device.")
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device=x.device)
+        self._ensure_staging(x)
+        layout = _Layout.from_packed(packed)
+        coords_copy, modalities_copy = coords.detach().clone(), modalities.detach().clone()
+        self._stream.wait_stream(caller)
+        with torch.cuda.stream(self._stream):
+            static_x = x.detach().clone()
+            static_time = None if time_values is None else time_values.detach().clone()
+            prepared = self.model._prepare_fixed_forward(static_x, coords, modalities, varlen, static_time)
+            # CUDA graph pools stay separate because the schedule does not preserve capture order.
+            graph = Magi2PreparedTransformerGraph(
+                self.model, prepared, static_x, static_time, pool=self._pool, stream=self._stream,
+                source_epoch=0, max_pinned_bytes=self._max_pinned_bytes,
+                activation_backend=self.binding.activation_backend, staging=self._staging,
+            )
+            graph.capture()
+        captured = _CapturedLayout(layout, coords_copy, modalities_copy, static_x, static_time, graph)
+        self._layouts[kind] = captured
+        return captured
+
+    @staticmethod
+    def _batch_size(model_input: Any) -> int:
+        x_t = getattr(model_input, "x_t", None)
+        if not isinstance(x_t, torch.Tensor) or x_t.ndim == 0:
+            raise ValueError("MAGI sampler graph requires batched native sampler input.")
+        return int(x_t.shape[0])
+
+    def _forward(self, model_input: Any, kind: str) -> tuple[torch.Tensor, torch.Tensor]:
         if not self._entered:
             raise RuntimeError("MAGI sampler graph is not active.")
+        expected_batch = 2 if kind == "pair" else 1
+        if self._batch_size(model_input) != expected_batch:
+            raise ValueError(f"MAGI sampler graph {kind} execution received the wrong CFG batch.")
+        if kind == "conditional" and not self._allow_conditional:
+            raise ValueError("MAGI sampler graph conditional-only execution requires scheduled CFG.")
         with torch.inference_mode(False), torch.no_grad():
             packed = self.proxy.process_input(model_input)
             x, coords, modalities, varlen, time_values = packed
             if x.device.type != "cuda" or x.device != self.binding.device:
                 raise ValueError("MAGI sampler graph requires input on its paged CUDA device.")
             caller = torch.cuda.current_stream(x.device)
-            if self._graph is None:
-                self._create(packed, caller)
-            elif (_Layout.from_packed(packed) != self._layout
-                  or not torch.equal(coords, self._coords)
-                  or not torch.equal(modalities, self._modalities)):
+            captured = self._layouts.get(kind)
+            if captured is None:
+                captured = self._create(packed, caller, kind)
+            elif (_Layout.from_packed(packed) != captured.layout
+                  or not torch.equal(coords, captured.coords)
+                  or not torch.equal(modalities, captured.modalities)):
                 raise RuntimeError("MAGI sampler graph input layout changed during sampling.")
             for value in (x, coords, modalities, varlen.cu_seqlens_q, varlen.cu_seqlens_k, time_values):
                 if value is not None:
                     value.record_stream(self._stream)
             self._stream.wait_stream(caller)
             with torch.cuda.stream(self._stream):
-                self._x.copy_(x)
-                if self._time is not None:
-                    self._time.copy_(time_values)
-                output = self._graph.replay(source_epoch=0, output_stream=caller)
+                captured.x.copy_(x)
+                if captured.time is not None:
+                    captured.time.copy_(time_values)
+                output = captured.graph.replay(source_epoch=0, output_stream=caller)
             return self.proxy.process_output(output)
+
+    def pair_forward(self, model_input: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._forward(model_input, "pair")
+
+    def conditional_forward(self, model_input: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._forward(model_input, "conditional")
+
+    def __call__(self, model_input: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        batch = self._batch_size(model_input)
+        if batch == 2:
+            return self.pair_forward(model_input)
+        if batch == 1:
+            return self.conditional_forward(model_input)
+        raise ValueError("MAGI sampler graph requires a two-branch or scheduled conditional input.")
 
     def close(self) -> None:
         if not self._entered:
             return
-        if self._graph is not None:
-            self._graph.close()
-            self._graph = None
-        elif self._stream is not None:
-            self._stream.synchronize()
-        if self._pool is not None:
-            self._pool.close()
-            self._pool = None
-        for module, backend in zip(self._layers, self._backends, strict=True):
-            module._mirai_moe_kernel_backend = backend
-        self._entered = False
+        error = None
+        try:
+            resources = [captured.graph for captured in self._layouts.values()]
+            resources.extend(resource for resource in (self._staging, self._pool) if resource is not None)
+            for resource in resources:
+                try:
+                    resource.close()
+                except BaseException as exc:
+                    if error is None:
+                        error = exc
+            if error is not None:
+                raise error
+        finally:
+            self._layouts.clear()
+            self._pool = self._staging = self._stream = None
+            for module, backend in zip(self._layers, self._backends, strict=True):
+                module._mirai_moe_kernel_backend = backend
+            self._entered = False
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         self.close()

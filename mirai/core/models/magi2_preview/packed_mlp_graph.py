@@ -390,7 +390,8 @@ class Magi2SequentialGraphStaging:
     """Internal fixed-store packed MLP staging for one externally defined graph."""
 
     def __init__(self, pool: Any, stores: tuple[Any, ...], *, stream: Any,
-                 source_epoch: int, max_pinned_bytes: int, activation_backend: str = "torch") -> None:
+                 source_epoch: int, max_pinned_bytes: int, activation_backend: str = "torch",
+                 max_captures: int = 1) -> None:
         from mirai.core.moe.runtime.graph_compatible_offload import SequentialGraphStaging
 
         if not isinstance(stores, tuple) or not stores:
@@ -407,12 +408,33 @@ class Magi2SequentialGraphStaging:
         self._staging = SequentialGraphStaging(
             pool, self._sources, stream=stream, source_epoch=source_epoch,
             max_pinned_bytes=max_pinned_bytes, validate_sources=self._validate_stores,
+            max_captures=max_captures,
         )
         try:
             self._validate_stores()
         except BaseException:
             self._staging.close()
             raise
+
+    @property
+    def pool(self) -> Any:
+        return self._staging.pool
+
+    @property
+    def stream(self) -> Any:
+        return self._staging._stream
+
+    @property
+    def source_epoch(self) -> int:
+        return self._staging._epoch
+
+    @property
+    def max_pinned_bytes(self) -> int:
+        return self._staging.max_pinned_bytes
+
+    @property
+    def stores(self) -> tuple[Any, ...]:
+        return self._stores
 
     @property
     def host_bytes(self) -> int:
@@ -458,9 +480,15 @@ class Magi2SequentialGraphStaging:
                 input_ready: Any | None = None) -> None:
         self._staging.capture(compute, inputs=inputs, source_epoch=source_epoch, input_ready=input_ready)
 
+    def capture_shared(self, compute: Any, *, inputs: tuple[torch.Tensor, ...], source_epoch: int,
+                       input_ready: Any | None = None) -> int:
+        return self._staging.capture_shared(compute, inputs=inputs, source_epoch=source_epoch,
+                                            input_ready=input_ready)
+
     def replay(self, *, source_epoch: int, input_ready: Any | None = None,
-               output_stream: Any | None = None) -> tuple[torch.Tensor, ...]:
-        return self._staging.replay(source_epoch=source_epoch, input_ready=input_ready, output_stream=output_stream)
+               output_stream: Any | None = None, capture_index: int | None = None) -> tuple[torch.Tensor, ...]:
+        return self._staging.replay(source_epoch=source_epoch, input_ready=input_ready,
+                                    output_stream=output_stream, capture_index=capture_index)
 
     def close(self) -> None:
         self._staging.close()

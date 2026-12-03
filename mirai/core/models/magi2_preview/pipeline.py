@@ -2239,12 +2239,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if graph_required and (
             requested_cfg_mode != MAGI2_NATIVE_CFG_MODE
             or int(denoise_steps) < 1
-            or (cfg_schedule is not None and cfg_schedule.enabled)
             or diffusion_cache is not None
             or getattr(self, "_expert_feature_cache", None) is not None
             or getattr(self, "_refine_settings", None) is not None
         ):
-            raise ValueError("MAGI sampler graph requires batched unscheduled CFG without caches or refinement.")
+            raise ValueError("MAGI sampler graph requires batched CFG without caches or refinement.")
         if requested_cfg_mode == "paired" and getattr(self, "_expert_feature_cache", None) is not None:
             raise ValueError("Paired MAGI-2 CFG requires inference.expert_feature_cache='off'.")
         if diffusion_cache is not None and (
@@ -2321,21 +2320,30 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             )
         if diffusion_cache is not None:
             sampler.forward = self._cached_preview_prediction(diffusion_cache, sampler.forward)
-        if cfg_schedule is not None and cfg_schedule.enabled:
-            if getattr(self, "_expert_feature_cache", None) is not None:
-                raise ValueError("Scheduled MAGI-2 CFG requires inference.expert_feature_cache='off'.")
-            sampler.prediction_step = self._scheduled_preview_prediction(
-                cfg_schedule, len(video_scheduler.timesteps), sampler.forward, resident_forward
-            )
+        schedule_enabled = cfg_schedule is not None and cfg_schedule.enabled
+        if schedule_enabled and getattr(self, "_expert_feature_cache", None) is not None:
+            raise ValueError("Scheduled MAGI-2 CFG requires inference.expert_feature_cache='off'.")
         sampler.step_callback = self.flush_runtime_offloads
         graph_scope = nullcontext(None)
         if graph_required:
             from .sampler_graph import Magi2SamplerGraph
 
-            graph_scope = Magi2SamplerGraph(self, max_pinned_bytes=self._sampler_graph_pinned_bytes)
+            graph_scope = Magi2SamplerGraph(
+                self, max_pinned_bytes=self._sampler_graph_pinned_bytes,
+                allow_conditional=schedule_enabled,
+            )
         with graph_scope as graph_forward:
             if graph_forward is not None:
-                sampler.forward = graph_forward
+                sampler.forward = graph_forward.pair_forward
+                pair_forward = graph_forward.pair_forward
+                single_forward = graph_forward.conditional_forward
+            else:
+                pair_forward = sampler.forward
+                single_forward = resident_forward
+            if schedule_enabled:
+                sampler.prediction_step = self._scheduled_preview_prediction(
+                    cfg_schedule, len(video_scheduler.timesteps), pair_forward, single_forward
+                )
             sampled_video, _sampled_audio = sampler.sample(SamplerInput(
                 video_t_list=video_scheduler.timesteps,
                 audio_t_list=audio_scheduler.timesteps,
