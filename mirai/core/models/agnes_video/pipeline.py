@@ -50,13 +50,24 @@ def agnes_default_negative_prompt() -> str:
 
 class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
     owns_native_conditioned_sampling = True
+    native_block_sparse_cfg_modes = ("sequential",)
     REQUIRED_BATCH_KEYS_BY_STRATEGY = {"text_to_video": ["audio_latents"], "image_to_video": ["audio_latents"]}
 
     def configure_sparse_attention(self, policy):
-        if policy.mode != "basa":
-            raise ValueError("Agnes supports only BASA sparse attention.")
-        from mirai.core.models.agnes_video.basa import bind_agnes_basa
-        bind_agnes_basa(self.transformer, policy)
+        if policy.mode == "basa":
+            from mirai.core.models.agnes_video.basa import bind_agnes_basa
+            bind_agnes_basa(self.transformer, policy)
+            return
+        if policy.mode not in {"ab_sparse", "hva", "spade"}:
+            raise ValueError("Unsupported Agnes sparse attention policy.")
+        if str(getattr(self.model_config, "attention_backend", "auto")).strip().lower() != "auto":
+            raise ValueError("Agnes block-sparse attention requires the automatic backend.")
+        from mirai.core.models.agnes_video.basa import bind_agnes_block_sparse
+        bind_agnes_block_sparse(self.transformer, policy)
+
+    def block_sparse_attention_run(self, seed):
+        from mirai.core.models.agnes_video.basa import bind_agnes_block_sparse_run
+        return bind_agnes_block_sparse_run(self.transformer, seed)
 
     def __init__(self, model_config: Any, memory_config: Any = None, *, seed: int = 0,
                  transformer: AgnesDiT | None = None) -> None:
@@ -333,11 +344,21 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
     @torch.no_grad()
     def sample_native_preview(self, *, noise, context, context_null, denoise_steps,
                               guidance_scale, generator, solver_name, cfg_mode="sequential",
-                              request=None, prepared=None):
+                              request=None, prepared=None, block_sparse_run=None):
         from mirai.core.models.native_video import JointMediaLatents
         from mirai.core.models.agnes_video.sampler import agnes_audio_token_count, build_agnes_solver
         if cfg_mode not in {"sequential", "batched"}:
             raise ValueError("Unknown Agnes CFG mode.")
+        configured_sparse = getattr(self.transformer, "_mirai_block_sparse_policy", None) is not None
+        active_sparse = getattr(self.transformer, "_mirai_block_sparse_run", None)
+        if configured_sparse or block_sparse_run is not None:
+            if (not configured_sparse or block_sparse_run is None or active_sparse is not block_sparse_run
+                    or self.training or self.transformer.training or cfg_mode != "sequential"
+                    or request is not None and request.task != "text_to_video"
+                    or prepared is not None and (prepared.task != "text_to_video"
+                        or prepared.source_latent is not None or prepared.condition_latent is not None
+                        or "audio_latents" in prepared.forward_media)):
+                raise ValueError("Agnes block-sparse preview requires its clip-scoped run and sequential text-to-video inference.")
         device = noise.device
         fps = float(self.options.get("fps", 30))
         rate, hop, dim = self._native_assets().audio_geometry()
@@ -384,6 +405,15 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
                 return JointMediaLatents(video=source[0], audio=audio[0], fps=fps, sample_rate=rate,
                                          requested_frame_count=frames)
             video = blend_source_with_noise(source, video, video_solver.timesteps[0])
+        def branch_forward(branch, text, video, timestep, kwargs, step_index):
+            if block_sparse_run is None:
+                return self(video, timestep.reshape(1), {"t5": text}, **kwargs)
+            block_sparse_run.begin_branch(step_index, branch)
+            try:
+                return self(video, timestep.reshape(1), {"t5": text}, **kwargs)
+            finally:
+                block_sparse_run.end_branch()
+
         for step_index, timestep in enumerate(video_solver.timesteps):
             if prepared is not None:
                 prepared.pin_condition(video)
@@ -405,8 +435,8 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
                 conditional = tuple(value[:1] for value in output)
                 unconditional = tuple(value[1:] for value in output)
             else:
-                conditional = self(video, timestep.reshape(1), {"t5": context}, **kwargs)
-                unconditional = (self(video, timestep.reshape(1), {"t5": context_null}, **kwargs)
+                conditional = branch_forward("cond", context, video, timestep, kwargs, step_index)
+                unconditional = (branch_forward("uncond", context_null, video, timestep, kwargs, step_index)
                                  if video_scale != 1 or audio_scale != 1 else None)
             if unconditional is not None:
                 prediction = tuple(u + scale*(c-u) for u, c, scale in

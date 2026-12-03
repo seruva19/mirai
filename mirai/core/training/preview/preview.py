@@ -427,7 +427,12 @@ def run_native_denoise_loop(
     ):
         raise ValueError("Block-sparse reference requires a supported CFG mode and competing caches and schedules off.")
     conditioned_sampler = getattr(pipeline, "sample_native_conditioned_media", None)
-    if block_sparse_run is not None and callable(conditioned_sampler) and getattr(pipeline, "owns_native_conditioned_sampling", False):
+    conditioned_sparse = (callable(conditioned_sampler)
+                          and getattr(pipeline, "owns_native_conditioned_sampling", False)
+                          and request.task == TEXT_TO_VIDEO
+                          and cfg_mode_key in getattr(pipeline, "native_block_sparse_cfg_modes", ()))
+    if (block_sparse_run is not None and callable(conditioned_sampler)
+            and getattr(pipeline, "owns_native_conditioned_sampling", False) and not conditioned_sparse):
         raise ValueError("Block-sparse reference requires the native denoising step/branch boundary.")
     if callable(conditioned_sampler) and not rhymeflow_enabled:
         if getattr(pipeline, "owns_native_conditioned_sampling", False) and diffusion_cache is not None and not cache_kwargs:
@@ -447,11 +452,14 @@ def run_native_denoise_loop(
             **schedule_kwargs,
             **cache_kwargs,
             **({} if requested_cfg_mode is None else {"cfg_mode": requested_cfg_mode}),
+            **({"block_sparse_run": block_sparse_run} if block_sparse_run is not None and conditioned_sparse else {}),
         )
         if sampled is not None:
-            if block_sparse_run is not None:
+            if block_sparse_run is not None and not conditioned_sparse:
                 raise ValueError("Block-sparse reference requires the native denoising step/branch boundary.")
             return sampled, []
+        if block_sparse_run is not None and conditioned_sparse:
+            raise ValueError("Block-sparse native conditioned sampler returned no output.")
 
     native_sampler = getattr(pipeline, "sample_native_preview", None)
     from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy

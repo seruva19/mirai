@@ -1601,17 +1601,19 @@ for the intended model and workload. `dense` leaves the original execution path
 unchanged.
 
 `ab_sparse`, `hva`, and `spade` select experimental PyTorch reference selectors
-for resident LingBot and MAGI-2 preview text-to-video inference
-with unscheduled CFG and `model.attention_backend = "auto"`. LingBot requires
-sequential CFG; MAGI-2 requires `cfg_mode = "batched"` and its native UniPC
-sampler. MAGI-2 executes the conditional and unconditional samples separately
-at each step, then combines their video and audio predictions in the native CFG
-order. The reference accepts up to 1024 packed tokens per branch, including
-video, text, audio and other conditioning tokens. MAGI-2 retains per-head sink
-logits, softcap and grouped-query attention. Other providers, separate refiners,
+for resident LingBot, Agnes, and MAGI-2 preview text-to-video inference
+with unscheduled CFG and `model.attention_backend = "auto"`. LingBot and Agnes
+require sequential CFG; Agnes uses its native UniPC sampler, joint video/audio
+denoising and per-head gating. MAGI-2 requires `cfg_mode = "batched"` and its
+native UniPC sampler. MAGI-2 executes the conditional and unconditional
+samples separately at each step, then combines their video and audio predictions
+in the native CFG order. The reference accepts up to 1024 packed tokens per
+branch, including video, text, audio and other conditioning tokens. Agnes and
+MAGI-2 retain grouped-query attention; MAGI-2 also retains per-head sink logits
+and softcap. Separate refiners,
 compiled execution, competing caches, MAGI-2 sampler graphs and ESEA are
-unsupported. MAGI-2 accepts only `sparse_attention_selector = "none"`; modular
-selectors and ALLOT remain LingBot-only. ALLOT supports the built-in selectors
+unsupported. Agnes and MAGI-2 accept only `sparse_attention_selector = "none"`;
+modular selectors and ALLOT remain LingBot-only. ALLOT supports the built-in selectors
 under the restrictions below. The default executor is eager; an optional
 FlexAttention executor is described under `bsa_execution_planner`.
 `hva_triton` is not a valid backend or mode. HVA clip state is bounded,

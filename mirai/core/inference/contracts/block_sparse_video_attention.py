@@ -361,8 +361,16 @@ def test_unsupported_provider_policies_fail_before_binding():
     from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
 
     policy = BlockSparsePolicy("hva")
-    with pytest.raises(ValueError, match="only BASA"):
-        AgnesVideoPipeline.configure_sparse_attention(None, policy)
+    agnes_attention = SimpleNamespace(backend="auto")
+    agnes_transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=agnes_attention)]))
+    agnes = SimpleNamespace(transformer=agnes_transformer, model_config=SimpleNamespace(attention_backend="auto"))
+    with pytest.raises(ValueError, match="built-in selectors"):
+        AgnesVideoPipeline.configure_sparse_attention(agnes, BlockSparsePolicy("hva", selector="park"))
+    assert not hasattr(agnes_transformer, "_mirai_basa_layout_factory")
+    agnes.model_config.attention_backend = "flex"
+    with pytest.raises(ValueError, match="automatic backend"):
+        AgnesVideoPipeline.configure_sparse_attention(agnes, policy)
+    assert not hasattr(agnes_transformer, "_mirai_basa_layout_factory")
     attention = SimpleNamespace(_mirai_attention_backend=None)
     transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
     pipeline = SimpleNamespace(transformer=transformer, model_config=SimpleNamespace(attention_backend="auto"))
@@ -373,6 +381,137 @@ def test_unsupported_provider_policies_fail_before_binding():
     with pytest.raises(ValueError, match="automatic backend"):
         Magi2PreviewPipeline.configure_sparse_attention(pipeline, policy)
     assert not hasattr(transformer, "_mirai_basa_layout_factory")
+
+
+def _agnes_sparse_pipeline():
+    from types import SimpleNamespace
+
+    from mirai.core.models.agnes_video.pipeline import AgnesVideoPipeline
+    from mirai.vendors.agnes_video.dit import AgnesDiT, AgnesDiTConfig
+
+    config = AgnesDiTConfig(num_layers=2, hidden_size=32, head_dim=8, num_query_groups=2,
+                            video_in_channels=4, audio_in_channels=2, text_in_channels=6,
+                            mm_layers=(0, 1), sparse_moe_layers=(), gelu7_layers=())
+    model = SimpleNamespace(dtype="bf16", params=SimpleNamespace(family_params={}), attention_backend="auto")
+    pipeline = AgnesVideoPipeline(model, transformer=AgnesDiT(config)).eval()
+    pipeline._assets = SimpleNamespace(audio_geometry=lambda: (30, 1, 2), offload_audio_vae=lambda: None)
+    pipeline.prepare_inference_runtime()
+    return pipeline
+
+
+@pytest.mark.parametrize("mode", ["ab_sparse", "hva", "spade"])
+def test_agnes_native_packed_dense_parity_and_exception_cleanup(mode):
+    from mirai.core.models.agnes_video.packing import pack_inputs
+
+    torch.manual_seed(29)
+    pipeline = _agnes_sparse_pipeline()
+    model = pipeline.transformer
+    packed = pack_inputs(torch.randn(2, 1, 1, 4, 4), torch.randn(2, 2, 2), torch.randn(2, 3, 6),
+                         audio_lengths=torch.tensor([2, 1]), text_lengths=torch.tensor([3, 2]))
+    args = packed.tokens, packed.coordinates, packed.modalities, packed.cu_seqlens
+    with torch.inference_mode():
+        dense = model(*args)
+        pipeline.configure_sparse_attention(BlockSparsePolicy(mode, density=1.0))
+        with pytest.raises(ValueError, match="clip-scoped"):
+            model(*args)
+        with pytest.raises(RuntimeError, match="interrupt"):
+            with pipeline.block_sparse_attention_run(17) as run:
+                run.begin_branch(0, "cond")
+                actual = model(*args)
+                run.end_branch()
+                changed = packed.tokens.clone()
+                changed[int(packed.cu_seqlens[1]):] += 5
+                run.begin_branch(1, "cond")
+                isolated = model(changed, *args[1:])
+                run.end_branch()
+                torch.testing.assert_close(actual[:int(packed.cu_seqlens[1])],
+                                           isolated[:int(packed.cu_seqlens[1])], rtol=0, atol=0)
+                if mode == "hva":
+                    assert run.state._states and {state.step for state in run.state._states.values()} == {1}
+                raise RuntimeError("interrupt")
+        torch.testing.assert_close(actual, dense, rtol=3e-2, atol=3e-2)
+    assert not hasattr(model, "_mirai_block_sparse_run")
+    assert all(not hasattr(layer.attention, "_mirai_block_sparse_run") for layer in model.block.layers)
+    assert not run.state._states and not run.generators and run.branch is None
+
+
+@pytest.mark.parametrize("mode", ["ab_sparse", "hva", "spade"])
+def test_agnes_native_conditioned_preview_scopes_seed_steps_and_branches(mode, monkeypatch):
+    from mirai.core.inference.conditioning import PreparedInferenceConditioning
+    from mirai.core.training.preview.preview import run_native_denoise_loop
+
+    torch.manual_seed(31)
+    pipeline = _agnes_sparse_pipeline()
+    pipeline.configure_sparse_attention(BlockSparsePolicy(mode, density=0.5))
+    monkeypatch.setattr(pipeline, "preview_latent_geometry", lambda **kwargs: (1, 1, 8, 16))
+    prepared = PreparedInferenceConditioning(task="text_to_video",
+                                              forward_media={"audio_noise": torch.randn(1, 1, 2)})
+    monkeypatch.setattr(pipeline, "prepare_inference_conditioning", lambda *a, **k: prepared)
+    context = (torch.randn(1, 3, 6), torch.randn(1, 2, 6))
+    visits = []
+    with pipeline.block_sparse_attention_run(73) as run:
+        original = run.attention
+
+        def capture(query, key, value, *, layout, layer, **kwargs):
+            visits.append((run.seed, run.step, run.branch, layer, layout.tokens,
+                           query.shape[1], key.shape[1]))
+            return original(query, key, value, layout=layout, layer=layer, **kwargs)
+
+        monkeypatch.setattr(run, "attention", capture)
+        output, stats = run_native_denoise_loop(
+            pipeline=pipeline, prompt="p", negative_prompt="n", cfg_scale=2., seed=73, step=0,
+            denoise_steps=2, scheduler="unipc", solver_name="unipc", cfg_mode="sequential",
+            frame_count=1, height=32, width=32, encoded_context=context, block_sparse_run=run,
+        )
+        assert output.video.shape == (1, 1, 8, 16) and output.audio.shape == (1, 2) and stats == []
+        assert [(step, branch, layer) for _, step, branch, layer, *_ in visits] == [
+            (step, branch, layer) for step in range(2) for branch in ("cond", "uncond") for layer in range(2)]
+        assert all(seed == 73 and qheads == 4 and kheads == 2 for seed, _, _, _, _, qheads, kheads in visits)
+        assert {tokens for _, _, _, _, tokens, _, _ in visits} == {35, 36}
+        if mode == "hva":
+            assert {key[0] for key in run.state._states} == {"cond", "uncond"}
+    assert not hasattr(pipeline.transformer, "_mirai_block_sparse_run")
+    assert not run.state._states and not run.generators and run.branch is None
+
+
+def test_agnes_sparse_rejects_training_batched_cfg_and_clears_failed_branch(monkeypatch):
+    pipeline = _agnes_sparse_pipeline()
+    pipeline.configure_sparse_attention(BlockSparsePolicy("hva"))
+    kwargs = dict(noise=torch.randn(1, 1, 4, 4), context=torch.randn(1, 3, 6),
+                  context_null=torch.randn(1, 2, 6), denoise_steps=2, guidance_scale=2.,
+                  generator=torch.Generator().manual_seed(7), solver_name="unipc")
+    with pipeline.block_sparse_attention_run(7) as run:
+        with pytest.raises(ValueError, match="sequential"):
+            pipeline.sample_native_preview(**kwargs, cfg_mode="batched", block_sparse_run=run)
+        pipeline.train()
+        with pytest.raises(ValueError, match="inference"):
+            pipeline.sample_native_preview(**kwargs, block_sparse_run=run)
+        pipeline.eval()
+
+        def fail(*args, **kwargs):
+            assert (run.step, run.branch) == (0, "cond")
+            raise RuntimeError("interrupt")
+
+        monkeypatch.setattr(pipeline.transformer, "forward", fail)
+        with pytest.raises(RuntimeError, match="interrupt"):
+            pipeline.sample_native_preview(**kwargs, block_sparse_run=run)
+        assert run.branch is None and run.step is None
+    assert not hasattr(pipeline.transformer, "_mirai_block_sparse_run")
+    assert all(not hasattr(layer.attention, "_mirai_block_sparse_run")
+               for layer in pipeline.transformer.block.layers)
+
+
+def test_agnes_sparse_rejects_more_than_1024_packed_tokens():
+    from mirai.core.models.agnes_video.packing import pack_inputs
+
+    pipeline = _agnes_sparse_pipeline()
+    pipeline.configure_sparse_attention(BlockSparsePolicy("spade"))
+    packed = pack_inputs(torch.randn(1, 1, 1, 64, 64), torch.randn(1, 1, 2), torch.randn(1, 1, 6))
+    with torch.inference_mode(), pipeline.block_sparse_attention_run(7) as run:
+        run.begin_branch(0, "cond")
+        with pytest.raises(ValueError, match="1024"):
+            pipeline.transformer(packed.tokens, packed.coordinates, packed.modalities, packed.cu_seqlens)
+        run.end_branch()
 
 
 @pytest.mark.parametrize("mode", ["ab_sparse", "hva", "spade"])

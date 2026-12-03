@@ -142,7 +142,7 @@ configuration and compatibility rules are documented in
   supported native denoisers, with sample-local conditioning visibility.
   [(BASA paper)](https://arxiv.org/abs/2610.08772)
 - **Block-sparse video attention reference** — Experimental, default-off eager
-  AB, HVA and SPADE selectors for bounded LingBot and MAGI-2 preview inference.
+  AB, HVA and SPADE selectors for bounded LingBot, Agnes, and MAGI-2 preview inference.
 - **Modular attention selector reference** — Optional PARK, GSRS, iCATS, WEST,
   MC-Sparse, PSA and EG-Sparse selectors for bounded LingBot inference.
   [(AB)](https://arxiv.org/abs/2610.39663),

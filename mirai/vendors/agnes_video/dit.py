@@ -305,8 +305,17 @@ class Attention(nn.Module):
         q, k, v = [t[dispatcher.inv_permute_mapping] for t in (q, k, v)]
         sin, cos = rope.chunk(2, -1)
         q, k = [apply_rotary_emb_torch(t, cos, sin).to(torch.bfloat16) for t in (q, k)]
+        block_policy = getattr(self, "_mirai_block_sparse_policy", None)
         basa_policy = getattr(self, "_mirai_basa_policy", None)
-        if basa_policy is not None:
+        if block_policy is not None:
+            if self.training or torch.is_grad_enabled():
+                raise ValueError("Agnes block-sparse attention requires inference mode without gradients.")
+            run = getattr(self, "_mirai_block_sparse_run", None)
+            if run is None:
+                raise ValueError("Agnes block-sparse attention requires a clip-scoped inference run.")
+            out = run.attention(q, k, v.to(torch.bfloat16), layout=dispatcher._mirai_basa_layout,
+                                layer=self._mirai_block_sparse_layer)
+        elif basa_policy is not None:
             if self.training:
                 raise ValueError("BASA requires Agnes inference mode.")
             from mirai.core.models.basa_attention import basa_attention
