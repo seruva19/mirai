@@ -497,7 +497,8 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(
     assert planner.snapshot()["reserved_bytes"] == 0
 
 
-def test_magi_paged_replays_across_streams_with_bounded_inflight_work():
+@pytest.mark.parametrize("pooled_inputs", [False, True])
+def test_magi_paged_replays_across_streams_with_bounded_inflight_work(pooled_inputs):
     import copy
 
     pytest.importorskip("triton")
@@ -524,7 +525,8 @@ def test_magi_paged_replays_across_streams_with_bounded_inflight_work():
         references.append(reference)
     planner = DeviceResidencyPlanner(16 * 1024**2)
     binding = Magi2PackedPageBinding(planner=planner, owner="magi-stream-contract",
-                                     max_arena_bytes=16 * 1024**2, page_bytes=256, device=device)
+                                     max_arena_bytes=16 * 1024**2, page_bytes=256, device=device,
+                                     spare_pages=40 if pooled_inputs else 0, pool_graph_inputs=pooled_inputs)
     plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
     eager = Magi2QuantizedGroupedMoEBackend(plan, fused_int4=True, persistent_packed=True)
     paged = Magi2QuantizedGroupedMoEBackend(plan, fused_int4=True, persistent_packed=True,
@@ -552,10 +554,16 @@ def test_magi_paged_replays_across_streams_with_bounded_inflight_work():
             assert planner.snapshot()["reserved_bytes"] == binding._pool.capacity_bytes <= binding.max_arena_bytes
     for stream in streams:
         stream.synchronize()
-    for actual, expected in results:
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert (binding._mlp_workspace is not None) is pooled_inputs
+    if pooled_inputs:
+        lease = binding._input_lease
+        start = lease.contiguous_bytes().data_ptr()
+        stop = start + lease.handle.size_bytes
+        assert all(not start <= actual.data_ptr() < stop for actual, _ in results)
     binding.close()
     assert planner.snapshot()["reserved_bytes"] == 0
+    for actual, expected in results:
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_magi_paged_pipeline_placement_release_and_rebind(monkeypatch):
