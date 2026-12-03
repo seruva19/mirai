@@ -243,15 +243,16 @@ class AgnesRhymeFlowEvaluator:
 def sample_agnes_rhymeflow(pipeline, *, request, prepared, noise, context, context_null,
                            denoise_steps: int, guidance_scale: float, generator,
                            solver_name: str, rhymeflow_keyframe_density: float,
-                           cfg_mode: str = "sequential"):
+                           cfg_mode: str = "sequential", rhymeflow_similarity_threshold: float | None = None):
     """Use Agnes' shifted grid and CFG rules with deterministic joint Euler."""
     from mirai.core.inference.conditioning import blend_source_with_noise, denoising_schedule_start
     from mirai.core.inference.rhymeflow_scheduler import (
-        RhymeFlowSchedule, run_rhymeflow_joint_euler, uniform_keyframes,
+        RhymeFlowSchedule, run_rhymeflow_joint_euler, uniform_keyframes, validate_similarity_threshold,
     )
     from mirai.core.models.agnes_video.sampler import _agnes_schedule, agnes_audio_token_count
     from mirai.core.models.native_video import JointMediaLatents
 
+    validate_similarity_threshold(rhymeflow_similarity_threshold, density=rhymeflow_keyframe_density)
     if solver_name != "euler" or cfg_mode != "sequential":
         raise ValueError("Agnes partial RhymeFlow requires deterministic Euler and sequential CFG.")
     if request.task not in {"text_to_video", "image_to_video", "video_to_video", "audio_to_video"}:
@@ -298,6 +299,7 @@ def sample_agnes_rhymeflow(pipeline, *, request, prepared, noise, context, conte
     schedule = RhymeFlowSchedule(
         keyframes=uniform_keyframes(int(video.shape[2]), float(rhymeflow_keyframe_density)),
         warmup_steps=min(2, len(sigmas)),
+        similarity_threshold=rhymeflow_similarity_threshold,
     )
     evaluator = AgnesRhymeFlowEvaluator(
         pipeline, context=context, unconditional_context=context_null, guidance_scale=guidance_scale,

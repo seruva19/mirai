@@ -189,6 +189,7 @@ def test_paged_expert_graph_is_rejected(monkeypatch):
 
 
 def test_public_preview_dispatch_and_density_one_native_path(monkeypatch):
+    from mirai.core.inference import rhymeflow_scheduler
     pipeline = make_pipeline(monkeypatch)
     video, _audio, cond, uncond = media()
     monkeypatch.setattr(pipeline, "preview_latent_geometry", lambda **kw: tuple(video.shape[1:]))
@@ -197,13 +198,19 @@ def test_public_preview_dispatch_and_density_one_native_path(monkeypatch):
         seen.append((sigma, frames, audio_state.clone()))
         return torch.ones_like(video_state[:, :, list(frames)]), torch.ones_like(audio_state)
     monkeypatch.setattr(Magi2RhymeFlowEvaluator, "__call__", evaluate)
+    selected = []
+    def select(**options):
+        selected.append((options["threshold"], options["max_keyframes"]))
+        return (0, 1, 4)
+    monkeypatch.setattr(rhymeflow_scheduler, "sequential_keyframes", select)
     base = dict(pipeline=pipeline, prompt="p", negative_prompt="n", cfg_scale=2., seed=7, step=0,
         denoise_steps=5, frame_count=33, height=32, width=32, cfg_mode="batched",
         encoded_context=(cond, uncond))
     output, _ = run_native_denoise_loop(**base, scheduler="euler", solver_name="euler",
-                                         rhymeflow_keyframe_density=.4)
+                                         rhymeflow_keyframe_density=.6, rhymeflow_similarity_threshold=.7)
     assert output.shape == video[0].shape and len(seen) == 5
-    assert any(frames == (0, 4) for _, frames, _ in seen)
+    assert selected == [(.7, 3)]
+    assert any(frames == (0, 1, 4) for _, frames, _ in seen)
     assert all(sound.shape == (1, 7, 64) for _, _, sound in seen)
     assert not torch.equal(seen[0][2], seen[1][2])
     def stock(**kwargs):
@@ -266,7 +273,7 @@ def test_inference_session_passes_explicit_magi2_cfg_to_partial_dispatch(monkeyp
     session.pipeline = pipeline
     session.cfg = SimpleNamespace(model=SimpleNamespace(type="magi2-preview"), inference=SimpleNamespace(
         task="text_to_video", denoising_strength=1., prompt_rewriter="none", cfg_mode="batched",
-        rhymeflow_keyframe_density=.4, input_audio=""))
+        rhymeflow_keyframe_density=.4, rhymeflow_similarity_threshold=.7, input_audio=""))
     session.use_native = True
     session._expert_feature_cache = None
     session._compute_device = torch.device("cpu")
@@ -282,6 +289,7 @@ def test_inference_session_passes_explicit_magi2_cfg_to_partial_dispatch(monkeyp
         assert kwargs["cfg_mode"] == "batched"
         assert kwargs["solver_name"] == "euler"
         assert kwargs["rhymeflow_keyframe_density"] == .4
+        assert kwargs["rhymeflow_similarity_threshold"] == .7
         raise DispatchReached
 
     monkeypatch.setattr(preview, "run_native_denoise_loop", capture)

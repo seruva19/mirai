@@ -141,6 +141,7 @@ def test_density_one_never_invokes_joint_partial_hook(monkeypatch, guidance):
 
 
 def test_preview_dispatch_supplies_full_audio_and_shifted_schedule(monkeypatch):
+    from mirai.core.inference import rhymeflow_scheduler
     from mirai.core.models.agnes_video.sampler import _agnes_schedule
 
     pipeline = make_pipeline()
@@ -155,14 +156,21 @@ def test_preview_dispatch_supplies_full_audio_and_shifted_schedule(monkeypatch):
     monkeypatch.setattr(pipeline, "prepare_inference_conditioning", lambda *a, **k: prepared)
     monkeypatch.setattr(pipeline, "preview_latent_geometry", lambda **kwargs: tuple(video.shape[1:]))
     monkeypatch.setattr(pipeline, "resolve_flow_shift_for_latent_shape", lambda shape: 3.)
+    selected = []
+    def select(**options):
+        selected.append((options["threshold"], options["max_keyframes"]))
+        return (0, 1, 4)
+    monkeypatch.setattr(rhymeflow_scheduler, "sequential_keyframes", select)
     output, stats = run_native_denoise_loop(pipeline=pipeline, prompt="p", negative_prompt="", cfg_scale=2.,
         seed=7, step=0, denoise_steps=5, scheduler="euler", solver_name="euler", conditioning=request,
-        frame_count=17, height=32, width=32, encoded_context=(cond, uncond), rhymeflow_keyframe_density=.4)
+        frame_count=17, height=32, width=32, encoded_context=(cond, uncond), rhymeflow_keyframe_density=.6,
+        rhymeflow_similarity_threshold=.7)
     sigmas, source = _agnes_schedule(5, shift=3., device="cpu")
     assert stats == [] and len(seen) == 5
     assert [entry[2] for entry in seen] == [float(x) for x in sigmas]
     assert [entry[4] for entry in seen] == [int(x) for x in source]
-    assert any(len(entry[3]) == 2 for entry in seen)
+    assert selected == [(.7, 3)]
+    assert any(entry[3] == (0, 1, 4) for entry in seen)
     assert all(entry[0].shape == video.shape and entry[1].shape == audio.shape for entry in seen)
     torch.testing.assert_close(output.audio, audio[0] - 2 * float(sigmas[0]))
 

@@ -216,6 +216,7 @@ def run_native_denoise_loop(
     conditioning: Any | None = None,
     encoded_context: tuple[torch.Tensor, torch.Tensor] | None = None,
     rhymeflow_keyframe_density: float = 1.0,
+    rhymeflow_similarity_threshold: float | None = None,
 ) -> tuple[torch.Tensor, list[dict[str, float]]]:
     """Real denoise loop using native T5 encoding and flow matching solver.
 
@@ -278,6 +279,9 @@ def run_native_denoise_loop(
     request.validate()
 
     rhymeflow_enabled = float(rhymeflow_keyframe_density) != 1.0
+    if rhymeflow_similarity_threshold is not None:
+        from mirai.core.inference.rhymeflow_scheduler import validate_similarity_threshold
+        validate_similarity_threshold(rhymeflow_similarity_threshold, density=float(rhymeflow_keyframe_density))
     joint_rhymeflow = False
     if rhymeflow_enabled:
         from mirai.core.inference.rhymeflow_scheduler import RhymeFlowJointSampler
@@ -405,6 +409,8 @@ def run_native_denoise_loop(
             context_null=context_null, denoise_steps=max(1, int(denoise_steps)),
             guidance_scale=float(scale), generator=g, solver_name=str(solver_name),
             rhymeflow_keyframe_density=float(rhymeflow_keyframe_density), cfg_mode=cfg_mode_key,
+            **({"rhymeflow_similarity_threshold": float(rhymeflow_similarity_threshold)}
+               if rhymeflow_similarity_threshold is not None else {}),
         )
         return sampled, []
 
@@ -605,7 +611,8 @@ def run_native_denoise_loop(
             with autocast:
                 result = run_rhymeflow_euler(
                     sample=latents[0].unsqueeze(0), sigmas=sigmas, evaluator=evaluator,
-                    schedule=RhymeFlowSchedule(keyframes=keys, warmup_steps=min(2, len(sigmas) - 1)),
+                    schedule=RhymeFlowSchedule(keyframes=keys, warmup_steps=min(2, len(sigmas) - 1),
+                                               similarity_threshold=rhymeflow_similarity_threshold),
                 )
         finally:
             close = getattr(evaluator, "close", None)

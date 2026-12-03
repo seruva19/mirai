@@ -282,10 +282,13 @@ class Magi2RhymeFlowEvaluator:
 @torch.inference_mode()
 def sample_magi2_rhymeflow(pipeline, *, request, prepared, noise, context, context_null,
                            denoise_steps, guidance_scale, generator, solver_name,
-                           rhymeflow_keyframe_density, cfg_mode="batched"):
-    from mirai.core.inference.rhymeflow_scheduler import RhymeFlowSchedule, run_rhymeflow_joint_euler, uniform_keyframes
+                           rhymeflow_keyframe_density, cfg_mode="batched", rhymeflow_similarity_threshold=None):
+    from mirai.core.inference.rhymeflow_scheduler import (
+        RhymeFlowSchedule, run_rhymeflow_joint_euler, uniform_keyframes, validate_similarity_threshold,
+    )
     from mirai.core.models.magi2_preview.pipeline import resolve_magi2_audio_tokens
 
+    validate_similarity_threshold(rhymeflow_similarity_threshold, density=rhymeflow_keyframe_density)
     if solver_name != "euler" or cfg_mode != "batched":
         raise ValueError("MAGI-2 partial RhymeFlow requires Euler and batched native CFG.")
     if (request.task != "text_to_video" or prepared.task != request.task or prepared.prompt_media is not None
@@ -312,7 +315,8 @@ def sample_magi2_rhymeflow(pipeline, *, request, prepared, noise, context, conte
         use_skimmed_cfg_linear=bool(evaluation.use_skimmed_cfg_linear), skimmed_cfg_scale=float(evaluation.skimmed_cfg_scale),
         cfg_rescale=float(evaluation.cfg_rescale))
     schedule = RhymeFlowSchedule(uniform_keyframes(int(video.shape[2]), float(rhymeflow_keyframe_density)),
-                                  warmup_steps=min(2, len(timesteps)))
+                                  warmup_steps=min(2, len(timesteps)),
+                                  similarity_threshold=rhymeflow_similarity_threshold)
     evaluator = Magi2RhymeFlowEvaluator(pipeline, context=context, unconditional_context=context_null,
                                          cfg=cfg, sigmas=sigmas[:-1], timesteps=timesteps)
     try:

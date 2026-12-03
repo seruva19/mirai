@@ -2127,8 +2127,9 @@ Optional audio source path used by `audio_to_video`, or as an additional source 
 
 Experimental RhymeFlow-style asynchronous Euler scheduling. `1.0` uses the
 ordinary native solver unchanged, including random-number consumption and
-state. At a value below `1`, uniform keyframes include the first and last
-latent frames; all frames update during two warm-up steps and at rhythmic
+state. At a value below `1`, keyframes include the first and last latent
+frames and are uniform unless `rhymeflow_similarity_threshold` is set; all
+frames update during two warm-up steps and at rhythmic
 points. Non-keyframes advance using their latest Euler velocity and are
 projected in solver sigma; the projected endpoint is calculated from that
 already observed velocity, without a future denoiser evaluation.
@@ -2138,8 +2139,8 @@ visits. Its first attention layer uses current projected-frame K/V; deeper
 layers retain non-key K/V from the last dense visit, while refreshing selected
 frame and text K/V. Full-sequence RoPE positions and independent conditional
 and unconditional histories are preserved. This causal stale-hidden-state
-approximation and uniform keyframe selection differ mathematically from the
-paper's full-context computation and content-aware selection. It accepts B=1
+approximation differs mathematically from the paper's full-context computation.
+It accepts B=1
 `[B,C,T,H,W]` video latents with temporal patch size 1 and native-compatible
 spatial geometry. LingBot requires text-to-video, the built-in Euler solver,
 sequential unscheduled CFG, eager resident execution, token-choice routing,
@@ -2197,6 +2198,31 @@ made. ([RhymeFlow](https://arxiv.org/abs/2606.06309),
 [`rhymeflow.py`](mirai/core/models/lingbot_video/rhymeflow.py),
 [`Agnes evaluator`](mirai/core/models/agnes_video/rhymeflow.py),
 [`MAGI-2 evaluator`](mirai/core/models/magi2_preview/rhymeflow.py)).
+
+### `rhymeflow_similarity_threshold`
+
+- **Type:** optional finite float in `[-1, 1]`
+- **Default:** omitted (`None`)
+
+Enables experimental content-aware keyframes for partial RhymeFlow on B=1
+video latents. It requires `rhymeflow_keyframe_density < 1`. During the first
+dense visit after warm-up, each clean frame is estimated from the current
+latent and already computed Euler velocity as `x_sigma - sigma * velocity`.
+Starting at the first frame, later frames are considered in order and selected
+when their cosine similarity to the most recently selected frame is strictly
+below the threshold. Two zero frames have similarity 1; exactly one zero
+frame has similarity 0. The final frame is always included. The number of
+uniform keyframes implied by the density is the maximum, including both
+boundaries; once that budget is full, remaining frames are skipped. The
+selection stays fixed for the rest of the trajectory. If warm-up consumes all
+solver steps, no content-aware selection is needed. Selection uses bounded
+per-frame scoring scratch and does not add a denoiser call or random draw.
+
+```toml
+[inference]
+rhymeflow_keyframe_density = 0.6
+rhymeflow_similarity_threshold = 0.85
+```
 
 ### `cfg_mode`
 

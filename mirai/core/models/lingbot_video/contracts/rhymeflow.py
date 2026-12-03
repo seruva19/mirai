@@ -174,6 +174,7 @@ def test_cache_budget_rejects_before_any_attention_projection(tmp_path, monkeypa
 
 
 def test_native_solver_bypass_identity_and_partial_path(tmp_path, monkeypatch):
+    from mirai.core.inference import rhymeflow_scheduler
     pipeline = make_pipeline(tmp_path)
     cond, uncond = conditioning()
     kwargs = dict(pipeline=pipeline, prompt="p", negative_prompt="", cfg_scale=2., seed=12,
@@ -187,5 +188,12 @@ def test_native_solver_bypass_identity_and_partial_path(tmp_path, monkeypatch):
     actual, stats = run_native_denoise_loop(**kwargs, rhymeflow_keyframe_density=1.)
     assert torch.equal(actual, reference) and stats == reference_stats
     monkeypatch.setattr(pipeline, "build_rhymeflow_evaluator", original_builder)
-    result, _ = run_native_denoise_loop(**kwargs, rhymeflow_keyframe_density=.4)
+    selected = []
+    def select(**options):
+        selected.append((options["threshold"], options["max_keyframes"]))
+        return (0, 1, 4)
+    monkeypatch.setattr(rhymeflow_scheduler, "sequential_keyframes", select)
+    result, _ = run_native_denoise_loop(**kwargs, rhymeflow_keyframe_density=.6,
+                                        rhymeflow_similarity_threshold=.7)
+    assert selected == [(.7, 3)]
     assert result.shape == reference.shape and torch.isfinite(result).all()

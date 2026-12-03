@@ -7,7 +7,7 @@ from mirai.config.schema import TrainingConfig
 from mirai.core.inference.conditioning import PreparedInferenceConditioning
 from mirai.core.inference.rhymeflow_scheduler import (
     RhymeFlowSchedule, project_trajectory, run_rhymeflow_euler, run_rhymeflow_joint_euler,
-    uniform_keyframes,
+    sequential_keyframes, uniform_keyframes,
 )
 from mirai.core.inference.solvers.flow import SolverOutput
 from mirai.core.training.preview.preview import run_native_denoise_loop
@@ -37,6 +37,90 @@ def test_partial_euler_passes_all_frames_as_context_and_updates_every_frame():
     assert all(context.shape == initial.shape for context, _, _ in calls)
     torch.testing.assert_close(calls[1][0], initial - .4)
     assert uniform_keyframes(5, .4) == (0, 4)
+
+
+def _frame_vectors(vectors):
+    return torch.tensor(vectors, dtype=torch.float32).T.contiguous().reshape(1, 2, -1, 1, 1)
+
+
+def test_sequential_keyframes_follow_selected_frame_and_reserve_last_budget():
+    sample = _frame_vectors([[1, 0], [.8, .6], [.28, .96], [.28, .96], [-1, 0], [-1, 0], [1, 0]])
+    kwargs = dict(sample=sample, velocity=torch.zeros_like(sample), sigma=.5, threshold=.7)
+    assert sequential_keyframes(**kwargs, max_keyframes=5) == (0, 2, 4, 6)
+    assert sequential_keyframes(**kwargs, max_keyframes=3) == (0, 2, 6)
+    assert sequential_keyframes(**kwargs, max_keyframes=2) == (0, 6)
+
+
+def test_sequential_keyframes_define_zero_and_threshold_ties():
+    sample = _frame_vectors([[0, 0], [0, 0], [1, 0], [1, 0], [0, 1], [0, 0], [0, -1]])
+    kwargs = dict(sample=sample, velocity=torch.zeros_like(sample), sigma=.5, max_keyframes=5)
+    assert sequential_keyframes(**kwargs, threshold=.5) == (0, 2, 4, 5, 6)
+    assert sequential_keyframes(**kwargs, threshold=0.) == (0, 6)
+    antipodes = _frame_vectors([[1, 1], [-1, -1], [1, 1], [-1, -1]])
+    assert sequential_keyframes(sample=antipodes, velocity=torch.zeros_like(antipodes),
+                                sigma=.5, max_keyframes=3, threshold=-1.) == (0, 3)
+    tied = _frame_vectors([[1, 1], [1, 1], [1, -1], [1, 1]])
+    assert sequential_keyframes(sample=tied, velocity=torch.zeros_like(tied),
+                                sigma=.5, max_keyframes=3, threshold=1.) == (0, 2, 3)
+    invalid = sample.clone()
+    invalid[:, :, 1] = float("nan")
+    with pytest.raises(ValueError, match="similarity must be finite"):
+        sequential_keyframes(sample=invalid, velocity=torch.zeros_like(invalid),
+                             sigma=.5, max_keyframes=3, threshold=.5)
+
+
+@pytest.mark.parametrize("freeze_audio", [False, True])
+def test_content_selection_uses_post_warmup_prediction_and_joint_schedule(freeze_audio):
+    initial = torch.full((1, 2, 6, 1, 1), 2.)
+    clean = _frame_vectors([[1, 0], [1, 0], [0, 1], [0, 1], [-1, 0], [1, 0]])
+    audio = torch.zeros(1, 4, 2)
+    sigmas = (1., .8, .6, .4, .2, 0.)
+    schedule = RhymeFlowSchedule(uniform_keyframes(6, .6), warmup_steps=1,
+                                 early_stride=2, late_stride=2, similarity_threshold=.5)
+    video_calls, joint_calls = [], []
+
+    def prediction(context, sigma, queries):
+        if sigma == 1.:
+            return torch.full_like(context[:, :, list(queries)], .5)
+        if sigma == .8:
+            return ((context - clean) / sigma)[:, :, list(queries)]
+        return torch.zeros_like(context[:, :, list(queries)])
+
+    def video_evaluator(context, sigma, queries):
+        video_calls.append((context.clone(), sigma, queries))
+        return prediction(context, sigma, queries)
+
+    def joint_evaluator(context, sound, sigma, queries):
+        joint_calls.append((context.clone(), sound.clone(), sigma, queries))
+        return prediction(context, sigma, queries), torch.full_like(sound, 2.)
+
+    rng = torch.random.get_rng_state().clone()
+    video = run_rhymeflow_euler(sample=initial.clone(), sigmas=sigmas,
+                                evaluator=video_evaluator, schedule=schedule)
+    joint_video, joint_audio = run_rhymeflow_joint_euler(video=initial.clone(), audio=audio.clone(),
+        sigmas=sigmas, evaluator=joint_evaluator, schedule=schedule, freeze_audio=freeze_audio)
+    dense, selected = tuple(range(6)), (0, 2, 4, 5)
+    expected_queries = [dense, dense, selected, dense, selected]
+    assert [call[2] for call in video_calls] == expected_queries
+    assert [call[3] for call in joint_calls] == expected_queries
+    torch.testing.assert_close(video_calls[1][0], initial - .1)
+    torch.testing.assert_close(video_calls[1][0] - .8 * prediction(video_calls[1][0], .8, dense), clean)
+    torch.testing.assert_close(joint_video, video, rtol=0, atol=0)
+    torch.testing.assert_close(joint_audio, audio if freeze_audio else audio - 2.)
+    assert all(call[1].shape == audio.shape for call in joint_calls)
+    assert torch.equal(torch.random.get_rng_state(), rng)
+
+
+def test_content_selection_rejects_non_native_batch_before_model_or_pin():
+    video = torch.zeros(2, 1, 5, 1, 1)
+    audio = torch.zeros(2, 2, 1)
+    schedule = RhymeFlowSchedule((0, 2, 4), warmup_steps=0, similarity_threshold=.5)
+    with pytest.raises(ValueError, match="B=1"):
+        run_rhymeflow_euler(sample=video, sigmas=(1., 0.), schedule=schedule,
+                            evaluator=lambda *a: pytest.fail("model called"))
+    with pytest.raises(ValueError, match="B=1"):
+        run_rhymeflow_joint_euler(video=video, audio=audio, sigmas=(1., 0.), schedule=schedule,
+            evaluator=lambda *a: pytest.fail("model called"), pin_video=lambda *a: pytest.fail("pin called"))
 
 
 def test_joint_euler_matches_video_reference_and_updates_audio_every_step():
@@ -80,6 +164,25 @@ def test_joint_euler_pins_before_model_and_after_the_final_update():
     assert torch.equal(result[:, :, 0], torch.full_like(result[:, :, 0], 7))
 
 
+def test_joint_content_selection_uses_pinned_state_and_keeps_frozen_audio():
+    video = _frame_vectors([[1, 0]] * 5)
+    audio = torch.ones(1, 2, 1)
+    calls = []
+    def pin(value):
+        value[:, :, 0, 0, 0] = torch.tensor([0., 1.])
+    def evaluator(context, sound, sigma, queries):
+        calls.append((context.clone(), queries))
+        return torch.zeros_like(context[:, :, list(queries)]), torch.ones_like(sound)
+    result, frozen = run_rhymeflow_joint_euler(video=video, audio=audio.clone(),
+        sigmas=(1., .7, .4, 0.), evaluator=evaluator,
+        schedule=RhymeFlowSchedule((0, 2, 4), warmup_steps=0, similarity_threshold=.5),
+        freeze_audio=True, pin_video=pin)
+    assert [query for _, query in calls] == [tuple(range(5)), (0, 1, 4), tuple(range(5))]
+    assert all(torch.equal(context[0, :, 0, 0, 0], torch.tensor([0., 1.])) for context, _ in calls)
+    assert torch.equal(result[0, :, 0, 0, 0], torch.tensor([0., 1.]))
+    assert torch.equal(frozen, audio)
+
+
 def test_invalid_boundaries_layout_schedule_and_query_output_fail():
     sample = torch.zeros(1, 1, 4, 1, 1)
     with pytest.raises(ValueError, match="boundaries"):
@@ -94,6 +197,23 @@ def test_invalid_boundaries_layout_schedule_and_query_output_fail():
                             schedule=RhymeFlowSchedule((0, 3), warmup_steps=0))
     with pytest.raises(ValueError, match="density"):
         TrainingConfig.from_dict({"inference": {"rhymeflow_keyframe_density": float("nan")}})
+
+
+@pytest.mark.parametrize("threshold", [float("nan"), float("inf"), -1.01, 1.01, True, "0.5"])
+def test_config_rejects_invalid_similarity_threshold(threshold):
+    with pytest.raises(ValueError, match="rhymeflow_similarity_threshold"):
+        TrainingConfig.from_dict({"inference": {"rhymeflow_keyframe_density": .5,
+                                               "rhymeflow_similarity_threshold": threshold}})
+
+
+def test_similarity_config_defaults_bounds_and_density_one_rejection():
+    assert TrainingConfig.from_dict({}).inference.rhymeflow_similarity_threshold is None
+    for threshold in (-1., 0., 1.):
+        cfg = TrainingConfig.from_dict({"inference": {"rhymeflow_keyframe_density": .5,
+                                                       "rhymeflow_similarity_threshold": threshold}})
+        assert cfg.inference.rhymeflow_similarity_threshold == threshold
+    with pytest.raises(ValueError, match="density below 1"):
+        TrainingConfig.from_dict({"inference": {"rhymeflow_similarity_threshold": 0.}})
 
 
 class _Pipeline:
@@ -160,7 +280,13 @@ def test_stock_provider_rejects_partial_mode_before_denoising():
     assert not pipeline.calls
 
 
-def test_supported_provider_is_called_with_full_context_and_cfg_inputs():
+def test_supported_provider_is_called_with_full_context_and_cfg_inputs(monkeypatch):
+    from mirai.core.inference import rhymeflow_scheduler
+    selected = []
+    def select(**kwargs):
+        selected.append((kwargs["threshold"], kwargs["max_keyframes"]))
+        return (0, 1, 4)
+    monkeypatch.setattr(rhymeflow_scheduler, "sequential_keyframes", select)
     class Provider(_Pipeline):
         supports_rhymeflow_subset = True
         rhymeflow_media_type = "video"
@@ -172,10 +298,33 @@ def test_supported_provider_is_called_with_full_context_and_cfg_inputs():
                 return torch.zeros_like(full[:, :, list(frames)])
             return evaluate
     pipeline = Provider()
-    result, _ = _run(pipeline, rhymeflow_keyframe_density=.4)
+    result, _ = _run(pipeline, rhymeflow_keyframe_density=.6, rhymeflow_similarity_threshold=.7)
     assert result.shape == (1, 5, 1, 1)
     assert all(shape == (1, 1, 5, 1, 1) for shape, _ in pipeline.calls)
-    assert any(frames == (0, 4) for _, frames in pipeline.calls)
+    assert selected == [(.7, 3)]
+    assert any(frames == (0, 1, 4) for _, frames in pipeline.calls)
+
+
+def test_density_one_rejects_threshold_before_sampling_or_rng():
+    pipeline = _Pipeline()
+    rng = torch.random.get_rng_state().clone()
+    with pytest.raises(ValueError, match="density below 1"):
+        _run(pipeline, rhymeflow_similarity_threshold=.5)
+    assert not pipeline.calls
+    assert torch.equal(torch.random.get_rng_state(), rng)
+
+
+def test_default_partial_joint_hook_accepts_legacy_signature():
+    class JointProvider(_Pipeline):
+        def sample_native_rhymeflow(self, *, request, prepared, noise, context, context_null,
+                                    denoise_steps, guidance_scale, generator, solver_name,
+                                    rhymeflow_keyframe_density, cfg_mode):
+            self.calls.append(rhymeflow_keyframe_density)
+            return noise
+    pipeline = JointProvider()
+    result, _ = _run(pipeline, rhymeflow_keyframe_density=.4)
+    assert result.shape == (1, 5, 1, 1)
+    assert pipeline.calls == [.4]
 
 
 def test_audio_or_undeclared_provider_fails_before_sampling():

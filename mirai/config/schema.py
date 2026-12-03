@@ -390,6 +390,7 @@ class InferenceConfig:
     learned_expert_prefetch: bool = False
     learned_expert_prefetch_predictor_path: str = ""
     rhymeflow_keyframe_density: float = 1.0
+    rhymeflow_similarity_threshold: float | None = None
     esea_schedule_path: str = ""
     allot_plan_path: str = ""
     input_audio: str = ""
@@ -890,6 +891,7 @@ class TrainingConfig:
                 "learned_expert_prefetch",
                 "learned_expert_prefetch_predictor_path",
                 "rhymeflow_keyframe_density",
+                "rhymeflow_similarity_threshold",
                 "esea_schedule_path",
                 "allot_plan_path",
                 "input_audio",
@@ -1180,6 +1182,14 @@ class TrainingConfig:
                 or not math.isfinite(float(rhymeflow_density))
                 or not 0 < float(rhymeflow_density) <= 1):
             raise ConfigError("inference.rhymeflow_keyframe_density must be in (0, 1].")
+        rhymeflow_threshold = inference_table.get("rhymeflow_similarity_threshold")
+        if rhymeflow_threshold is not None:
+            if (type(rhymeflow_threshold) not in {int, float}
+                    or not math.isfinite(float(rhymeflow_threshold))
+                    or not -1 <= float(rhymeflow_threshold) <= 1):
+                raise ConfigError("inference.rhymeflow_similarity_threshold must be finite and in [-1, 1].")
+            if float(rhymeflow_density) == 1:
+                raise ConfigError("inference.rhymeflow_similarity_threshold requires density below 1.")
         diffusion_max_reuse = inference_table.get("diffusion_cache_max_reuse", 1)
         if type(diffusion_threshold) not in {int, float} or not 0 <= diffusion_threshold < float("inf"):
             raise ValueError("inference.diffusion_cache_threshold must be finite and nonnegative.")
@@ -4399,6 +4409,7 @@ class TrainingConfig:
                 cecar_predictor_path=cecar_predictor_path,
                 spec_prefetch_artifact_path=spec_prefetch_path,
                 rhymeflow_keyframe_density=float(rhymeflow_density),
+                rhymeflow_similarity_threshold=(None if rhymeflow_threshold is None else float(rhymeflow_threshold)),
                 esea_schedule_path=esea_schedule_path,
                 allot_plan_path=allot_plan_path,
                 input_audio=inference_input_audio,

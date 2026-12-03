@@ -6118,10 +6118,12 @@
         "run_rhymeflow_joint_euler"
       ],
       "config_keys": [
-        "inference.rhymeflow_keyframe_density"
+        "inference.rhymeflow_keyframe_density",
+        "inference.rhymeflow_similarity_threshold"
       ],
       "disabled_config": {
-        "inference.rhymeflow_keyframe_density": 1.0
+        "inference.rhymeflow_keyframe_density": 1.0,
+        "inference.rhymeflow_similarity_threshold": null
       },
       "contract_paths": [
         "mirai/core/inference/contracts/rhymeflow_scheduler.py",

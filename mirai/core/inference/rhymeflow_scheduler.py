@@ -1,7 +1,7 @@
 """Full-context asynchronous Euler references for video and joint media.
 
-The rhythmic schedule and solver-time projection follow RhymeFlow,
-https://arxiv.org/abs/2606.06309, sections 3.2.2--3.2.4. The evaluator
+The sequential selection, rhythmic schedule and solver-time projection follow
+RhymeFlow, https://arxiv.org/abs/2606.06309, sections 3.1--3.2.4. The evaluator
 must compute selected query frames while retaining every frame as context.
 """
 
@@ -35,7 +35,8 @@ class RhymeFlowJointSampler(Protocol):
                                 context_null: torch.Tensor, denoise_steps: int,
                                 guidance_scale: float, generator: torch.Generator,
                                 solver_name: str, rhymeflow_keyframe_density: float,
-                                cfg_mode: str = "sequential") -> object:
+                                cfg_mode: str = "sequential",
+                                rhymeflow_similarity_threshold: float | None = None) -> object:
         """Sample joint media using a provider-owned partial evaluator."""
         ...
 
@@ -46,6 +47,7 @@ class RhymeFlowSchedule:
     warmup_steps: int = 2
     early_stride: int = 2
     late_stride: int = 3
+    similarity_threshold: float | None = None
 
     def validate(self, frame_count: int, step_count: int) -> None:
         if frame_count < 3 or step_count < 1:
@@ -58,6 +60,17 @@ class RhymeFlowSchedule:
                 or type(self.early_stride) is not int or self.early_stride < 1
                 or type(self.late_stride) is not int or self.late_stride < self.early_stride):
             raise ValueError("Invalid RhymeFlow warmup or progressive strides.")
+        validate_similarity_threshold(self.similarity_threshold)
+
+
+def validate_similarity_threshold(threshold: float | None, *, density: float | None = None) -> None:
+    if threshold is None:
+        return
+    if (type(threshold) not in {int, float} or not math.isfinite(float(threshold))
+            or not -1 <= float(threshold) <= 1):
+        raise ValueError("RhymeFlow similarity threshold must be finite and in [-1, 1].")
+    if density == 1:
+        raise ValueError("RhymeFlow similarity threshold requires density below 1.")
 
 
 def uniform_keyframes(frame_count: int, density: float) -> tuple[int, ...]:
@@ -67,6 +80,64 @@ def uniform_keyframes(frame_count: int, density: float) -> tuple[int, ...]:
     if count >= frame_count:
         raise ValueError("RhymeFlow density selects every frame; use density=1 for the native solver.")
     return tuple((i * (frame_count - 1)) // (count - 1) for i in range(count))
+
+
+def sequential_keyframes(*, sample: torch.Tensor, velocity: torch.Tensor, sigma: float,
+                         max_keyframes: int, threshold: float) -> tuple[int, ...]:
+    """Select chronologically from the first dense post-warmup Euler prediction.
+
+    Each frame estimate is ``x_sigma - sigma * velocity``. At most one frame
+    estimate and its selected predecessor are retained as scoring scratch.
+    """
+    validate_similarity_threshold(threshold)
+    if threshold is None:
+        raise ValueError("RhymeFlow selection requires a similarity threshold.")
+    if (not isinstance(sample, torch.Tensor) or sample.ndim != 5 or sample.shape[0] != 1
+            or not sample.is_floating_point() or any(int(size) <= 0 for size in sample.shape)
+            or not isinstance(velocity, torch.Tensor) or velocity.shape != sample.shape
+            or velocity.dtype != sample.dtype or velocity.device != sample.device
+            or not math.isfinite(float(sigma))):
+        raise ValueError("RhymeFlow selection requires compatible B=1 video and dense velocity.")
+    frames = int(sample.shape[2])
+    if type(max_keyframes) is not int or not 2 <= max_keyframes < frames:
+        raise ValueError("RhymeFlow selection requires a partial keyframe budget including both boundaries.")
+    if max_keyframes == 2:
+        return (0, frames - 1)
+
+    score_dtype = torch.float64 if sample.dtype == torch.float64 else torch.float32
+    tiny = torch.finfo(score_dtype).tiny
+    with torch.autocast(device_type=sample.device.type, enabled=False):
+        def unit_frame(index: int) -> tuple[torch.Tensor, torch.Tensor]:
+            clean = (sample[0, :, index].to(score_dtype)
+                     - float(sigma) * velocity[0, :, index].to(score_dtype)).reshape(-1)
+            scale = clean.abs().amax()
+            scaled = clean / scale.clamp_min(tiny)
+            norm = torch.linalg.vector_norm(scaled)
+            return scaled / norm.clamp_min(tiny), scale == 0
+
+        previous, previous_zero = unit_frame(0)
+        keys = [0]
+        for index in range(1, frames - 1):
+            candidate, candidate_zero = unit_frame(index)
+            same = (previous_zero & candidate_zero) | torch.all(previous == candidate)
+            similarity = torch.where(same, 1.0, torch.dot(previous, candidate))
+            score = float(similarity.item())
+            if not math.isfinite(score):
+                raise ValueError("RhymeFlow clean-latent similarity must be finite.")
+            if max(-1.0, min(1.0, score)) < threshold:
+                keys.append(index)
+                previous, previous_zero = candidate, candidate_zero
+                if len(keys) == max_keyframes - 1:
+                    break
+    return (*keys, frames - 1)
+
+
+def _frame_indices(keys: tuple[int, ...], frames: int, device: torch.device
+                   ) -> tuple[tuple[int, ...], torch.Tensor, torch.Tensor]:
+    key_set = set(keys)
+    others = tuple(i for i in range(frames) if i not in key_set)
+    return (others, torch.tensor(keys, device=device, dtype=torch.long),
+            torch.tensor(others, device=device, dtype=torch.long))
 
 
 def project_trajectory(start: torch.Tensor, end: torch.Tensor, *,
@@ -104,11 +175,11 @@ def run_rhymeflow_euler(*, sample: torch.Tensor, sigmas: tuple[float, ...],
         raise ValueError("RhymeFlow requires a strictly descending sigma grid ending in zero.")
     frames, steps = int(sample.shape[2]), len(sigmas) - 1
     schedule.validate(frames, steps)
+    if schedule.similarity_threshold is not None and int(sample.shape[0]) != 1:
+        raise ValueError("RhymeFlow content-aware selection requires B=1 video latents.")
     all_frames = tuple(range(frames))
     keys = schedule.keyframes
-    others = tuple(i for i in all_frames if i not in set(keys))
-    key_index = torch.tensor(keys, device=sample.device, dtype=torch.long)
-    other_index = torch.tensor(others, device=sample.device, dtype=torch.long)
+    others, key_index, other_index = _frame_indices(keys, frames, sample.device)
 
     def evaluate(context: torch.Tensor, sigma: float, query: tuple[int, ...]) -> torch.Tensor:
         value = evaluator(context, sigma, query)
@@ -127,6 +198,10 @@ def run_rhymeflow_euler(*, sample: torch.Tensor, sigmas: tuple[float, ...],
             current = current - velocity * (start - float(sigmas[i + 1]))
             i += 1
             continue
+        if schedule.similarity_threshold is not None and i == schedule.warmup_steps:
+            keys = sequential_keyframes(sample=current, velocity=velocity, sigma=start,
+                                        max_keyframes=len(keys), threshold=schedule.similarity_threshold)
+            others, key_index, other_index = _frame_indices(keys, frames, sample.device)
         midpoint = (steps + schedule.warmup_steps) // 2
         stride = schedule.early_stride if i < midpoint else schedule.late_stride
         end_index = min(steps, i + stride)
@@ -175,11 +250,11 @@ def run_rhymeflow_joint_euler(*, video: torch.Tensor, audio: torch.Tensor,
         raise ValueError("RhymeFlow requires a strictly descending sigma grid ending in zero.")
     frames, steps = int(video.shape[2]), len(sigmas) - 1
     schedule.validate(frames, steps)
+    if schedule.similarity_threshold is not None and int(video.shape[0]) != 1:
+        raise ValueError("RhymeFlow content-aware selection requires B=1 video latents.")
     all_frames = tuple(range(frames))
     keys = schedule.keyframes
-    others = tuple(i for i in all_frames if i not in set(keys))
-    key_index = torch.tensor(keys, device=video.device, dtype=torch.long)
-    other_index = torch.tensor(others, device=video.device, dtype=torch.long)
+    others, key_index, other_index = _frame_indices(keys, frames, video.device)
 
     def evaluate(context: torch.Tensor, sigma: float, query: tuple[int, ...]):
         if pin_video is not None:
@@ -205,6 +280,10 @@ def run_rhymeflow_joint_euler(*, video: torch.Tensor, audio: torch.Tensor,
                 audio = audio - audio_velocity * delta
             i += 1
             continue
+        if schedule.similarity_threshold is not None and i == schedule.warmup_steps:
+            keys = sequential_keyframes(sample=current, velocity=velocity, sigma=start,
+                                        max_keyframes=len(keys), threshold=schedule.similarity_threshold)
+            others, key_index, other_index = _frame_indices(keys, frames, video.device)
         midpoint = (steps + schedule.warmup_steps) // 2
         stride = schedule.early_stride if i < midpoint else schedule.late_stride
         end_index = min(steps, i + stride)
