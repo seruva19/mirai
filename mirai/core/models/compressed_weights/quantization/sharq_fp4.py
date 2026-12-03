@@ -8,6 +8,7 @@ logical channels (16 retained values); dense scales cover 16 channels.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 
 import torch
 import torch.nn.functional as F
@@ -17,6 +18,7 @@ from .microscaling_quant import (
     _decode_e4m3,
     _encode_e2m1,
     _encode_e4m3,
+    _pack_nibbles,
     dequantize_microscaling,
 )
 from .sm120_grouped_fp4 import GroupedFP4Payload, _ends
@@ -38,6 +40,12 @@ class SharQWeightScaleViews:
     dense: torch.Tensor  # [experts, N, K/16]
     sparse: torch.Tensor  # [experts, N, K/32]
     global_scales: torch.Tensor  # per-expert FP32 decode multipliers
+
+
+class SharQBackend(str, Enum):
+    REFERENCE = "reference"
+    SM120_PROVIDER = "sm120_provider"
+    SM120_DENSE = "sm120_dense"
 
 
 def sharq_weight_scale_views(payload: GroupedFP4Payload) -> SharQWeightScaleViews:
@@ -72,8 +80,8 @@ def _mask(inputs: torch.Tensor, selector: str) -> torch.Tensor:
     return mask.reshape(inputs.shape[0], -1)[:, :k]
 
 
-def _decode_groups(values: torch.Tensor, *, group: int, global_scale: torch.Tensor) -> torch.Tensor:
-    """NVFP4 decode, with blocks aligned to each input row."""
+def _encode_groups(values: torch.Tensor, *, group: int, global_scale: torch.Tensor):
+    """Return E2M1 codes, E4M3 scales and decoded row-aligned blocks."""
     k = int(values.shape[1])
     padded = F.pad(values.float(), (0, (-k) % group))
     blocks = padded.reshape(values.shape[0], -1, group)
@@ -81,8 +89,43 @@ def _decode_groups(values: torch.Tensor, *, group: int, global_scale: torch.Tens
     scale_codes = _encode_e4m3((maxima / 6.0) / global_scale)
     scale = _decode_e4m3(scale_codes) * global_scale
     safe = torch.where(scale > 0, scale, torch.ones_like(scale))
-    decoded = _decode_e2m1(_encode_e2m1(blocks / safe.unsqueeze(-1))) * scale.unsqueeze(-1)
-    return decoded.reshape(values.shape[0], -1)[:, :k]
+    codes = _encode_e2m1(blocks / safe.unsqueeze(-1))
+    decoded = _decode_e2m1(codes) * scale.unsqueeze(-1)
+    return codes, scale_codes, decoded.reshape(values.shape[0], -1)[:, :k]
+
+
+def _decode_groups(values: torch.Tensor, *, group: int, global_scale: torch.Tensor) -> torch.Tensor:
+    """NVFP4 decode, with blocks aligned to each input row."""
+    return _encode_groups(values, group=group, global_scale=global_scale)[2]
+
+
+@dataclass(frozen=True)
+class _DenseActivationPayload:
+    sparse_codes: torch.Tensor
+    sparse_scales: torch.Tensor
+    residual_codes: torch.Tensor
+    residual_scales: torch.Tensor
+    global_scale: torch.Tensor
+
+
+def _dense_activation_payload(inputs: torch.Tensor, *, selector: str) -> _DenseActivationPayload:
+    """Encode one expert's rows with the same FP32 quantization as the reference."""
+    source = inputs.detach().float()
+    global_scale = (source.abs().amax() / (448.0 * 6.0)).clamp(min=1e-30)
+    mask = _mask(source, selector)
+    sparse_codes, sparse_scales, sparse = _encode_groups(
+        torch.where(mask, source, 0.0), group=32, global_scale=global_scale
+    )
+    residual_codes, residual_scales, _ = _encode_groups(
+        source - sparse, group=16, global_scale=global_scale
+    )
+    # The dense hardware interprets each 16-channel scale separately.
+    return _DenseActivationPayload(
+        _pack_nibbles(sparse_codes).reshape(-1, 8),
+        sparse_scales.repeat_interleave(2, dim=-1).reshape(-1),
+        _pack_nibbles(residual_codes).reshape(-1, 8),
+        residual_scales.reshape(-1), global_scale,
+    )
 
 
 def sharq_decompose(inputs: torch.Tensor, *, selector: str = "element24") -> SharQDecomposition:
@@ -153,14 +196,70 @@ def _native_forward(inputs, payload, ends, selector):
     return result
 
 
+def _dense_native_forward(inputs, payload, ends, selector):
+    """Apply both SharQ branches as dense block-scaled NVFP4 products."""
+    from mirai.core.moe.runtime.gemm import probe_backend
+    from .native_fp4 import _native_payload
+
+    status = probe_backend("sharq_nvfp4_dense_sm120", device=inputs.device)
+    if not status.available:
+        raise RuntimeError(status.reason)
+    n, k = payload.meta.shape
+    if k % 32:
+        raise RuntimeError("SharQ dense SM120 requires row-aligned K divisible by 32")
+    if not bool(torch.isfinite(inputs).all().item()):
+        raise ValueError("SharQ activations must be finite")
+    views = sharq_weight_scale_views(payload)
+    pieces = []
+    start = 0
+    padded_n = n + (-n) % 32
+    padded_k = k + (-k) % 128
+    for expert, stop in enumerate(ends):
+        if stop > start:
+            rows = stop - start
+            padded_rows = rows + (-rows) % 32
+            encoded = _dense_activation_payload(inputs[start:stop], selector=selector)
+            b, sb = _native_payload(
+                payload.codes[expert], views.dense[expert].reshape(-1), n, k,
+                block_size=16, scale_dtype=torch.float8_e4m3fn,
+                padded_rows=padded_n, padded_columns=padded_k,
+            )
+            outputs = []
+            for codes, scales in ((encoded.sparse_codes, encoded.sparse_scales),
+                                  (encoded.residual_codes, encoded.residual_scales)):
+                a, sa = _native_payload(
+                    codes, scales, rows, k, block_size=16, scale_dtype=torch.float8_e4m3fn,
+                    padded_rows=padded_rows, padded_columns=padded_k,
+                )
+                try:
+                    with torch.autocast(device_type=inputs.device.type, enabled=False):
+                        out = torch._scaled_mm(a, b.t(), sa, sb, out_dtype=torch.float32,
+                                               use_fast_accum=False)
+                except (RuntimeError, TypeError, NotImplementedError) as exc:
+                    raise RuntimeError(
+                        "SharQ dense SM120 requires PyTorch _scaled_mm with block-scaled "
+                        "NVFP4 operands and FP32 output"
+                    ) from exc
+                # Combine the global multipliers in FP64 so their product does
+                # not underflow before scaling an otherwise representable result.
+                scale = encoded.global_scale.double() * views.global_scales[expert].double()
+                outputs.append((out[:rows, :n].double() * scale).float())
+            pieces.append(outputs[0] + outputs[1])
+        start = stop
+    result = torch.cat(pieces) if pieces else inputs.new_empty((0, n), dtype=torch.float32)
+    return result.to(inputs.dtype)
+
+
 class _SharQGrouped(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inputs, codes, scales, global_scales, meta, rule, ends, selector, native):
+    def forward(ctx, inputs, codes, scales, global_scales, meta, rule, ends, selector, backend):
         ctx.save_for_backward(codes, scales, global_scales)
         ctx.meta, ctx.ends, ctx.input_dtype = meta, ends, inputs.dtype
         payload = GroupedFP4Payload(codes, scales, global_scales, meta, rule)
-        if native:
+        if backend == SharQBackend.SM120_PROVIDER:
             return _native_forward(inputs, payload, ends, selector)
+        if backend == SharQBackend.SM120_DENSE:
+            return _dense_native_forward(inputs, payload, ends, selector)
         pieces = []
         start = 0
         for expert, stop in enumerate(ends):
@@ -191,7 +290,8 @@ class _SharQGrouped(torch.autograd.Function):
 
 
 def sharq_grouped_fp4(inputs: torch.Tensor, payload: GroupedFP4Payload, boundaries: torch.Tensor,
-                      *, selector: str = "element24", native: bool = False) -> torch.Tensor:
+                      *, selector: str = "element24", native: bool = False,
+                      backend: SharQBackend | str | None = None) -> torch.Tensor:
     """Apply routed SharQ with identity activation STE and frozen packed weights.
 
     The STE ignores the selection and rounding derivatives. Input gradients use
@@ -204,10 +304,18 @@ def sharq_grouped_fp4(inputs: torch.Tensor, payload: GroupedFP4Payload, boundari
         raise ValueError("SharQ inputs must match the packed weight reduction dimension")
     if selector not in {"element24", "pair48"}:
         raise ValueError("SharQ selector must be element24 or pair48")
+    if native and backend is not None:
+        raise ValueError("SharQ native and backend cannot both be specified")
+    try:
+        selected = SharQBackend(backend) if backend is not None else (
+            SharQBackend.SM120_PROVIDER if native else SharQBackend.REFERENCE
+        )
+    except ValueError as exc:
+        raise ValueError("unknown SharQ backend") from exc
     if inputs.device != payload.codes.device or boundaries.device != inputs.device:
         raise ValueError("SharQ inputs, weights and boundaries must share a device")
     layout = _ends(boundaries, rows=int(inputs.shape[0]), columns=int(inputs.shape[1]), fmt="nvfp4")
     if len(layout.ends) != int(payload.codes.shape[0]):
         raise ValueError("SharQ group count must match packed expert weights")
     return _SharQGrouped.apply(inputs, payload.codes, payload.scales, payload.global_scales,
-                                payload.meta, payload.nvfp4_scale_rule, layout.ends, selector, native)
+                                payload.meta, payload.nvfp4_scale_rule, layout.ends, selector, selected)

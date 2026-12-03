@@ -801,8 +801,8 @@ configuration and compatibility rules are documented in
   state, checkpoint and evaluation requirements.
   [(paper)](https://arxiv.org/abs/2610.32229)
 - **SharQ sparse and residual FP4 activations** — Experimental, default-off
-  PyTorch reference for resident direct-routed NVFP4 experts, with elementwise
-  and paired sparsity selectors and an explicit shared-weight preparation tool;
+  reference and SM120 dense NVFP4 backend for resident direct-routed experts,
+  with elementwise and paired selectors and a shared-weight preparation tool;
   see [`sharq_activation_decomp`](CONFIG_REFERENCE.md#sharq_activation_decomp)
   for artifact, gradient, provider and evaluation requirements.
   [(paper)](https://arxiv.org/abs/2606.26587)

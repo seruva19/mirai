@@ -12,10 +12,13 @@ import torch.nn.functional as F
 from mirai.config.schema import TrainingConfig
 from mirai.core.models.compressed_weights import CompressedGroupedExperts
 from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+    MicroscalingMeta,
     dequantize_microscaling,
     quantize_microscaling,
 )
 from mirai.core.models.compressed_weights.quantization.sharq_fp4 import (
+    SharQBackend,
+    _dense_activation_payload,
     _load_native_provider,
     sharq_decompose,
     sharq_grouped_fp4,
@@ -65,6 +68,140 @@ def test_native_backend_probe_reports_official_numerical_incompatibility(monkeyp
     assert gemm.probe_backend("sharq_nvfp4_sm120", device=device).available
     monkeypatch.setattr(gemm, "_cuda_capability", lambda device: (8, 0))
     assert not gemm.probe_backend("sharq_nvfp4_sm120", device=device).available
+
+
+def test_dense_backend_probe_checks_hardware_and_torch_surface(monkeypatch):
+    device = types.SimpleNamespace(type="cuda")
+    monkeypatch.setattr(gemm, "_cuda_capability", lambda device: (12, 0))
+    monkeypatch.setattr(torch, "_scaled_mm", lambda *args, **kwargs: None, raising=False)
+    monkeypatch.setattr(torch, "float4_e2m1fn_x2", object(), raising=False)
+    monkeypatch.setattr(torch, "float8_e4m3fn", object(), raising=False)
+    assert gemm.probe_backend("sharq_nvfp4_dense_sm120", device=device).available
+    monkeypatch.setattr(torch, "_scaled_mm", None)
+    assert "PyTorch" in gemm.probe_backend("sharq_nvfp4_dense_sm120", device=device).reason
+    monkeypatch.setattr(gemm, "_cuda_capability", lambda device: (10, 0))
+    assert "SM120" in gemm.probe_backend("sharq_nvfp4_dense_sm120", device=device).reason
+    assert "CUDA device" in gemm.probe_backend(
+        "sharq_nvfp4_dense_sm120", device=types.SimpleNamespace(type="cpu")
+    ).reason
+
+
+@pytest.mark.parametrize("selector", ["element24", "pair48"])
+def test_dense_activation_codes_match_reference_and_duplicate_sparse_scales(selector):
+    torch.manual_seed(132)
+    examples = [torch.randn(3, 96), torch.zeros(2, 96), torch.ones(1, 96)]
+    examples[0][0, 0] = 100.0
+    examples[0][0, 32] = 2.0 ** -20
+    for rows in examples:
+        packed = _dense_activation_payload(rows, selector=selector)
+        reference = sharq_decompose(rows, selector=selector)
+        meta = MicroscalingMeta("nvfp4", 16, tuple(rows.shape), 0)
+        sparse = dequantize_microscaling(packed.sparse_codes, packed.sparse_scales,
+                                         packed.global_scale, meta, dtype=torch.float32, device=rows.device)
+        residual = dequantize_microscaling(packed.residual_codes, packed.residual_scales,
+                                           packed.global_scale, meta, dtype=torch.float32, device=rows.device)
+        torch.testing.assert_close(sparse, reference.sparse, rtol=0, atol=0)
+        torch.testing.assert_close(residual, reference.residual, rtol=0, atol=0)
+        scales = packed.sparse_scales.reshape(rows.shape[0], -1)
+        assert torch.equal(scales[:, 0::2], scales[:, 1::2])
+
+
+def test_dense_and_provider_backends_dispatch_separately(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sharq_fp4
+
+    calls = []
+
+    def provider(rows, payload, ends, selector):
+        calls.append(("provider", ends, selector))
+        return rows.new_zeros((rows.shape[0], payload.meta.shape[0]))
+
+    def dense(rows, payload, ends, selector):
+        calls.append(("dense", ends, selector))
+        return rows.new_zeros((rows.shape[0], payload.meta.shape[0]))
+
+    monkeypatch.setattr(sharq_fp4, "_native_forward", provider)
+    monkeypatch.setattr(sharq_fp4, "_dense_native_forward", dense)
+    payload = _payload()
+    rows = torch.randn(3, 32, requires_grad=True)
+    ends = torch.tensor([2, 2, 3])
+    sharq_grouped_fp4(rows, payload, ends, selector="pair48", native=True)
+    sharq_grouped_fp4(rows, payload, ends, selector="element24", backend=SharQBackend.SM120_DENSE)
+    assert calls == [("provider", (2, 2, 3), "pair48"), ("dense", (2, 2, 3), "element24")]
+    with pytest.raises(ValueError, match="cannot both"):
+        sharq_grouped_fp4(rows, payload, ends, native=True, backend=SharQBackend.SM120_DENSE)
+    with pytest.raises(ValueError, match="unknown SharQ backend"):
+        sharq_grouped_fp4(rows, payload, ends, backend="missing")
+
+
+def test_dense_executor_uses_two_products_per_nonempty_expert(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import native_fp4, sharq_fp4
+    from mirai.core.models.compressed_weights.quantization.sharq_fp4_artifact import quantize_sharq_shared_weight
+
+    torch.manual_seed(133)
+    encoded = [quantize_sharq_shared_weight(torch.randn(37, 96) * scale, max_elements=3552)
+               for scale in (1, 2, 4)]
+    payload = GroupedFP4Payload(torch.stack([x[0] for x in encoded]),
+                                torch.stack([x[1] for x in encoded]),
+                                torch.stack([x[2] for x in encoded]), encoded[0][3])
+    calls = []
+
+    class Packed:
+        def __init__(self, codes, rows, columns, padded_rows):
+            self.codes, self.rows, self.columns, self.padded_rows = codes, rows, columns, padded_rows
+
+        def t(self):
+            return self
+
+    def native_payload(codes, scales, rows, columns, *, block_size, scale_dtype, padded_rows, padded_columns):
+        assert block_size == 16 and padded_columns == 128
+        return Packed(codes, rows, columns, padded_rows), scales
+
+    def scaled_mm(a, b, sa, sb, *, out_dtype, use_fast_accum):
+        assert out_dtype == torch.float32 and not use_fast_accum
+        calls.append((a, b, sa, sb))
+        def decode(value, scales):
+            meta = MicroscalingMeta("nvfp4", 16, (value.rows, value.columns), 0)
+            return dequantize_microscaling(value.codes, scales, torch.tensor(1.0), meta,
+                                          dtype=torch.float32, device=torch.device("cpu"))
+        product = decode(a, sa) @ decode(b, sb).t()
+        return F.pad(product, (0, b.padded_rows - b.rows, 0, a.padded_rows - a.rows))
+
+    monkeypatch.setattr(gemm, "probe_backend", lambda *args, **kwargs: types.SimpleNamespace(available=True))
+    monkeypatch.setattr(native_fp4, "_native_payload", native_payload)
+    monkeypatch.setattr(torch, "_scaled_mm", scaled_mm, raising=False)
+    monkeypatch.setattr(torch, "float8_e4m3fn", object(), raising=False)
+    rows = torch.randn(5, 96)
+    boundaries = torch.tensor([2, 2, 5])
+    actual = sharq_grouped_fp4(rows, payload, boundaries, selector="pair48", backend=SharQBackend.SM120_DENSE)
+    reference = sharq_grouped_fp4(rows, payload, boundaries, selector="pair48")
+    torch.testing.assert_close(actual, reference, rtol=2e-5, atol=2e-5)
+    assert len(calls) == 4
+    for first, second, expert in ((calls[0], calls[1], 0), (calls[2], calls[3], 2)):
+        assert first[1] is second[1]
+        assert first[1].codes.data_ptr() == payload.codes[expert].data_ptr()
+        scales = first[2].reshape(-1, 6)
+        assert torch.equal(scales[:, 0::2], scales[:, 1::2])
+    assert sharq_fp4._dense_native_forward(rows[:0], payload, (0, 0, 0), "pair48").shape == (0, 37)
+    assert len(calls) == 4
+
+
+def test_dense_backend_is_selected_by_compressed_expert_route(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sharq_fp4
+
+    calls = []
+    monkeypatch.setattr(gemm, "probe_backend", lambda *args, **kwargs: types.SimpleNamespace(available=True))
+    monkeypatch.setattr(sharq_fp4, "_dense_native_forward", lambda rows, payload, ends, selector:
+                        calls.append((ends, selector)) or rows.new_zeros((rows.shape[0], payload.meta.shape[0])))
+    monkeypatch.setattr(sharq_fp4, "_native_forward", lambda *args: pytest.fail("unexpected provider dispatch"))
+    host = CompressedGroupedExperts.from_empty(num_experts=3, quant_format="nvfp4", expert_weight_access="active_dequant")
+    for key in ("w1", "w2", "w3"):
+        host.load_dense_weight(key, torch.randn(3, 32, 32))
+    policy = MoEOptimizationPolicy(moe_gemm_backend_forward="sharq_nvfp4_dense_sm120",
+                                   sharq_activation_decomp=True, sharq_selector="element24")
+    with active_moe_optimization_policy(policy):
+        result = host.run_direct_routed(torch.randn(3, 32), torch.ones(3, 1), torch.tensor([[0], [2], [2]]))
+    assert result.shape == (3, 32)
+    assert len(calls) == 3 and all(selector == "element24" for _, selector in calls)
 
 
 def test_pair48_small_group_decodes_to_zero():
@@ -248,3 +385,8 @@ def test_config_wires_policy_and_rejects_incompatible_selections():
         TrainingConfig.from_dict({"memory": {**memory, "moe_gemm_backend_forward": "sharq_nvfp4_sm120", "sharq_selector": "element24"}})
     with pytest.raises(ValueError, match="requires memory.sharq_activation_decomp"):
         TrainingConfig.from_dict({"memory": {**memory, "moe_gemm_backend_forward": "sharq_nvfp4_sm120", "sharq_activation_decomp": False}})
+    for selector in ("element24", "pair48"):
+        dense = TrainingConfig.from_dict({"memory": {**memory, "moe_gemm_backend_forward": "sharq_nvfp4_dense_sm120", "sharq_selector": selector}})
+        assert MoEOptimizationPolicy.from_memory_config(dense.memory).moe_gemm_backend_forward == "sharq_nvfp4_dense_sm120"
+    with pytest.raises(ValueError, match="requires memory.sharq_activation_decomp"):
+        TrainingConfig.from_dict({"memory": {**memory, "moe_gemm_backend_forward": "sharq_nvfp4_dense_sm120", "sharq_activation_decomp": False}})

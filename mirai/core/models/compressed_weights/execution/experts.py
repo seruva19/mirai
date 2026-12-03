@@ -2127,12 +2127,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise RuntimeError("INT8 MXFP4 requires the compatible grouped MXFP4 route without expert overrides.")
         if policy.sharq_activation_decomp and (
             _force_reference or policy.pact_nvfp4_dataflow or policy.moe_fused_gated_mlp
-            or policy.moe_gemm_backend_forward not in {"grouped_fp8_fp4_ref", "sharq_nvfp4_sm120"}
+            or policy.moe_gemm_backend_forward not in {"grouped_fp8_fp4_ref", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
             or (policy.moe_gemm_backend_forward == "sharq_nvfp4_sm120" and policy.sharq_selector != "pair48")
         ):
             raise RuntimeError("SharQ requires a compatible grouped FP4 forward backend and selector.")
-        if not policy.sharq_activation_decomp and policy.moe_gemm_backend_forward == "sharq_nvfp4_sm120":
-            raise RuntimeError("sharq_nvfp4_sm120 requires SharQ activation decomposition.")
+        if not policy.sharq_activation_decomp and policy.moe_gemm_backend_forward in {"sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}:
+            raise RuntimeError("SharQ SM120 backend requires SharQ activation decomposition.")
         if policy.sharq_activation_decomp and (
             getattr(self, "_temporal_expert_run", None) is not None
             or self._expert_device_cache.admission_policy in {"oled_temporal", "mira_hot_stage"}
@@ -2211,7 +2211,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             "auto" if _force_reference
             else resolve_moe_gemm_backend("forward", device=tokens.device)
         )
-        native_quantized = not _force_reference and forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120"}
+        native_quantized = not _force_reference and forward_backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
         if get_active_moe_optimization_policy().moe_dispatch_counting_sort and (
             chunk_size <= 1 or self._whitening_calibration_observer is not None
@@ -2756,7 +2756,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             runner = self._run_direct_routed_batched_torch_grouped
         elif forward_backend == "deepgemm_fp8":
             runner = self._run_direct_routed_deepgemm_fp8
-        elif forward_backend in {"grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120"}:
+        elif forward_backend in {"grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}:
             runner = self._run_direct_routed_fp8_fp4
         else:  # auto or a format-owned primitive -> dispatch selects token layout
             mode = resolve_moe_dispatch_mode()
@@ -2849,11 +2849,17 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
 
         forward_backend = resolve_moe_gemm_backend("forward", device=tokens.device)
         if policy.sharq_activation_decomp:
-            from ..quantization.sharq_fp4 import sharq_grouped_fp4
+            from ..quantization.sharq_fp4 import SharQBackend, sharq_grouped_fp4
+
+            backend = {
+                "grouped_fp8_fp4_ref": SharQBackend.REFERENCE,
+                "sharq_nvfp4_sm120": SharQBackend.SM120_PROVIDER,
+                "sharq_nvfp4_dense_sm120": SharQBackend.SM120_DENSE,
+            }[forward_backend]
 
             def implementation(inputs, payload, boundaries):
                 return sharq_grouped_fp4(inputs, payload, boundaries, selector=policy.sharq_selector,
-                                         native=forward_backend == "sharq_nvfp4_sm120")
+                                         backend=backend)
         elif policy.quant_grid_rotation_mode in {"int8_mxfp4_ref", "int8_mxfp4_sm80"}:
             from ..quantization.shq_prism_int8mx import grouped_int8_mxfp4
 

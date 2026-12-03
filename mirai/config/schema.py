@@ -4201,7 +4201,7 @@ class TrainingConfig:
             or memory_cfg.frozen_weight_quantization_strategy != "compressed_weights"
             or memory_cfg.expert_weight_access.strip().lower() not in {"active_dequant", "chunked_dequant"}
             or memory_cfg.moe_gemm_backend.strip().lower() != "auto"
-            or memory_cfg.moe_gemm_backend_forward.strip().lower() not in {"grouped_fp8_fp4_ref", "sharq_nvfp4_sm120"}
+            or memory_cfg.moe_gemm_backend_forward.strip().lower() not in {"grouped_fp8_fp4_ref", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
             or any(str(getattr(memory_cfg, f"moe_gemm_backend_{role}")).strip() not in {"", "auto"} for role in ("dx", "dw"))
             or memory_cfg.moe_kernel_backend.strip().lower() not in {"auto", "torch"}
             or memory_cfg.moe_expert_autograd != "standard"
@@ -4217,9 +4217,9 @@ class TrainingConfig:
                 and memory_cfg.moe_gemm_backend_forward.strip().lower() == "sharq_nvfp4_sm120"
                 and memory_cfg.sharq_selector != "pair48"):
             raise ConfigError("SharQ SM120 requires memory.sharq_selector='pair48'.")
-        if (memory_cfg.moe_gemm_backend_forward.strip().lower() == "sharq_nvfp4_sm120"
+        if (memory_cfg.moe_gemm_backend_forward.strip().lower() in {"sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"}
                 and not memory_cfg.sharq_activation_decomp):
-            raise ConfigError("sharq_nvfp4_sm120 requires memory.sharq_activation_decomp=true.")
+            raise ConfigError("SharQ SM120 backend requires memory.sharq_activation_decomp=true.")
         if memory_cfg.quant_grid_rotation_mode not in {"off", "int8_mxfp4_ref", "int8_mxfp4_sm80"}:
             raise ConfigError("memory.quant_grid_rotation_mode must be off, int8_mxfp4_ref, or int8_mxfp4_sm80.")
         if memory_cfg.quant_grid_rotation_mode != "off" and (

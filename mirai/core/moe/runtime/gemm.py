@@ -50,7 +50,7 @@ except ModuleNotFoundError:  # pragma: no cover - torch-less static analysis
 
 MOE_GEMM_BACKENDS = (
     "auto", "bmm", "persistent", "torch_grouped", "deepgemm_fp8",
-    "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120",
+    "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120",
 )
 MOE_GEMM_ROLES = ("forward", "dx", "dw")
 
@@ -210,6 +210,15 @@ def probe_backend(name: str, *, device=None) -> BackendProbe:
         return BackendProbe("bmm", True, "torch.bmm padded primitive (device-agnostic)")
     if name == "grouped_fp8_fp4_ref":
         return BackendProbe(name, True, "routed MXFP8-by-FP4 reference")
+    if name == "sharq_nvfp4_dense_sm120":
+        if device is not None and getattr(device, "type", None) != "cuda":
+            return BackendProbe(name, False, "sharq_nvfp4_dense_sm120 requires a CUDA device")
+        if _cuda_capability(device) != (12, 0):
+            return BackendProbe(name, False, "sharq_nvfp4_dense_sm120 requires CUDA SM120")
+        if (not callable(getattr(torch, "_scaled_mm", None))
+                or not all(getattr(torch, dtype, None) is not None for dtype in ("float4_e2m1fn_x2", "float8_e4m3fn"))):
+            return BackendProbe(name, False, "sharq_nvfp4_dense_sm120 requires PyTorch packed E2M1 and E4M3 scaled matmul")
+        return BackendProbe(name, True, "SM120 dense NVFP4 scaled matmul; operator compatibility is validated on use")
     if name == "sharq_nvfp4_sm120":
         if device is not None and getattr(device, "type", None) != "cuda":
             return BackendProbe(name, False, "sharq_nvfp4_sm120 requires a CUDA device")
@@ -600,7 +609,7 @@ def resolve_moe_gemm_backend(role: str, *, device=None) -> str:
     backend = _role_backend(role)
     if backend == "":
         backend = _main_backend()
-    if backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4"} and role != "forward":
+    if backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120"} and role != "forward":
         raise RuntimeError(
             f"{backend} is a forward-only backend; frozen-weight Dgrad remains "
             "high precision and adapter gradients remain in the adapter path."

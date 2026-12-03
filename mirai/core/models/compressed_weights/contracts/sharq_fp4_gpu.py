@@ -9,7 +9,9 @@ import types
 import pytest
 import torch
 
-from mirai.core.models.compressed_weights.quantization.sharq_fp4 import sharq_decompose, sharq_grouped_fp4
+from mirai.core.models.compressed_weights.quantization.sharq_fp4 import (
+    SharQBackend, sharq_decompose, sharq_grouped_fp4,
+)
 from mirai.core.models.compressed_weights.quantization.sharq_fp4_artifact import (
     quantize_sharq_shared_weight, transform_packed_state_sharq,
 )
@@ -97,11 +99,52 @@ def test_sm120_provider_paired_output_loss_and_input_gradient():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120")
+@pytest.mark.parametrize("selector", ["element24", "pair48"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_sm120_dense_two_products_output_loss_and_input_gradient(selector, dtype):
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires CUDA SM120")
+    torch.manual_seed(844)
+    encoded = [quantize_sharq_shared_weight(torch.randn(37, 96) * scale, max_elements=3552)
+               for scale in (1, 2, 4)]
+    payload = GroupedFP4Payload(torch.stack([x[0] for x in encoded]).cuda(),
+                                torch.stack([x[1] for x in encoded]).cuda(),
+                                torch.stack([x[2] for x in encoded]).cuda(), encoded[0][3])
+    boundaries = torch.tensor([2, 2, 6], device="cuda", dtype=torch.int32)
+    x = torch.randn(6, 96, device="cuda", dtype=dtype)
+    x[0, :8] = 1
+    x[1, 0], x[1, 32] = 32, 2.0 ** -20
+    x.requires_grad_()
+    xr = x.detach().clone().requires_grad_()
+    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        actual = sharq_grouped_fp4(x, payload, boundaries, selector=selector, backend=SharQBackend.SM120_DENSE)
+        reference = sharq_grouped_fp4(xr, payload, boundaries, selector=selector)
+    loss, reference_loss = actual.float().square().mean(), reference.float().square().mean()
+    assert actual.dtype == dtype
+    torch.testing.assert_close(actual, reference, rtol=0.03, atol=0.08)
+    torch.testing.assert_close(loss, reference_loss, rtol=0.03, atol=0.08)
+    dx, dx_ref = torch.autograd.grad(loss, x)[0], torch.autograd.grad(reference_loss, xr)[0]
+    torch.testing.assert_close(dx, dx_ref, rtol=0.05, atol=0.01)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120")
 def test_sm120_provider_routed_mlp_and_adapter_gradients():
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires CUDA SM120")
     if importlib.util.find_spec("mirai_sharq_provider") is None:
         pytest.skip("requires the optional SharQ SM120 provider")
+    _run_sm120_routed_mlp_and_adapter_gradients("sharq_nvfp4_sm120", "pair48")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120")
+@pytest.mark.parametrize("selector", ["element24", "pair48"])
+def test_sm120_dense_routed_mlp_and_adapter_gradients(selector):
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires CUDA SM120")
+    _run_sm120_routed_mlp_and_adapter_gradients("sharq_nvfp4_dense_sm120", selector)
+
+
+def _run_sm120_routed_mlp_and_adapter_gradients(backend, selector):
     torch.manual_seed(843)
     root = torch.nn.Module()
     root.experts = CompressedGroupedExperts.from_empty(num_experts=3, quant_format="nvfp4", expert_weight_access="active_dequant")
@@ -126,11 +169,11 @@ def test_sm120_provider_routed_mlp_and_adapter_gradients():
     sr = scores.detach().clone().requires_grad_()
     indices = torch.tensor([[0], [2], [0], [2], [2]], device="cuda")
     with active_moe_optimization_policy(MoEOptimizationPolicy(
-        moe_gemm_backend_forward="sharq_nvfp4_sm120", sharq_activation_decomp=True, sharq_selector="pair48"
+        moe_gemm_backend_forward=backend, sharq_activation_decomp=True, sharq_selector=selector
     )):
         native = host.run_direct_routed(x, scores, indices)
     with active_moe_optimization_policy(MoEOptimizationPolicy(
-        moe_gemm_backend_forward="grouped_fp8_fp4_ref", sharq_activation_decomp=True, sharq_selector="pair48"
+        moe_gemm_backend_forward="grouped_fp8_fp4_ref", sharq_activation_decomp=True, sharq_selector=selector
     )):
         reference = host.run_direct_routed(xr, sr, indices)
     loss, reference_loss = native.float().square().mean(), reference.float().square().mean()

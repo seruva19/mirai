@@ -6031,7 +6031,7 @@ Grouped-GEMM primitive below `moe_dispatch`. `auto` inherits dispatch selection;
 
 - **Type:** str
 - **Default:** `""`
-- **Allowed / range:** `""` (inherit), `auto`, `bmm`, `persistent`, `torch_grouped`, `deepgemm_fp8`, `scaled_mm_fp8`, `scaled_mm_fp4`, `triton_nf4_w4a16`, `grouped_fp8_fp4_ref`, `sm120_grouped_fp8_fp4`, `sharq_nvfp4_sm120`
+- **Allowed / range:** `""` (inherit), `auto`, `bmm`, `persistent`, `torch_grouped`, `deepgemm_fp8`, `scaled_mm_fp8`, `scaled_mm_fp4`, `triton_nf4_w4a16`, `grouped_fp8_fp4_ref`, `sm120_grouped_fp8_fp4`, `sharq_nvfp4_sm120`, `sharq_nvfp4_dense_sm120`
 
 Forward matmul override. `deepgemm_fp8` uses stored 128×128 FP8 weights and online 1×128 activation scales; it requires `frozen_weight_quantization="fp8"`, DeepGEMM, CUDA SM90, and expert widths divisible by 128. Routed execution accepts stable unequal group boundaries, including empty groups, gathers token rows before the role-specific FP8 projection, and combines grouped output rows directly into weighted token results without an assignment-order output buffer. Input gradients remain high precision, and routing-coefficient and adapter gradients remain differentiable through the adjacent combine and adapter seams.
 
@@ -6067,6 +6067,12 @@ layouts fail explicitly. The optional CUTLASS package is imported on use.
 `sharq_nvfp4_sm120` requests the optional SharQ SM120 provider, independently
 of the CUTLASS mixed FP8/FP4 backend. Its selector, scale-view and artifact
 requirements are specified under `sharq_activation_decomp`.
+
+`sharq_nvfp4_dense_sm120` explicitly requests two dense hardware NVFP4
+products per nonempty expert, using PyTorch block-scaled `_scaled_mm` with FP32
+output. It requires CUDA SM120 and a compatible PyTorch build; unsupported
+operators fail explicitly. See `sharq_activation_decomp` for the shared-scale
+artifact and activation requirements.
 
 `triton_nf4_w4a16` is experimental for double-quantized NF4 compressed
 linear layers and routed experts. It requires Triton, CUDA SM80 or newer, and
@@ -6114,7 +6120,8 @@ Experimental sparse-backbone and dense-residual NVFP4 activations for direct
 token-choice routed compressed experts. Requires uniform resident NVFP4
 `compressed_weights`, `active_dequant` or `chunked_dequant`, host routing,
 standard expert autograd, and `moe_gemm_backend_forward="grouped_fp8_fp4_ref"`
-for the PyTorch reference or `"sharq_nvfp4_sm120"` for the optional provider.
+for the PyTorch reference, `"sharq_nvfp4_sm120"` for the optional provider, or
+`"sharq_nvfp4_dense_sm120"` for the dense SM120 backend.
 It is incompatible with PACT, fused gated expert execution, expert precision
 plans, routed GEMM fusion, temporal caching, in-backward expert updates and
 ragged, aliased or FlexMoE-masked experts.
@@ -6128,7 +6135,7 @@ the input gradient uses the decoded frozen weight once, and adjacent LoRA and
 routing paths retain their normal gradients. The canonical packed weights and
 their per-expert global multipliers remain unchanged.
 
-The native backend accepts only CUDA SM120, BF16, `sharq_selector="pair48"`,
+The optional provider accepts only CUDA SM120, BF16, `sharq_selector="pair48"`,
 contiguous rows, and K divisible by 128 with K/32 at most 1024. It requires an
 installed `mirai_sharq_provider` exposing `grouped_nvfp4_v1`; no provider is
 bundled. Its boundary receives one canonical weight payload, separate logical
@@ -6139,6 +6146,16 @@ compatible checkpoint must be prepared with shared 32-channel weight scales
 duplicated into the two 16-channel slots. `sharq_weight_scale_views` checks an
 existing payload and exposes views over its contiguous scale storage. The
 portable reference accepts arbitrary valid canonical NVFP4 scales.
+
+The dense SM120 backend also requires the shared-32-channel weight artifact
+and row-aligned K divisible by 32. It supports both selectors and returns the
+input dtype. For each nonempty expert, it selects and quantizes activations in
+FP32, duplicates each sparse K/32 scale code for the two K/16 positions used by
+the dense operand, and retains the residual's K/16 scales. The original FP4
+codes and global multipliers are preserved. Two dense NVFP4 products are
+summed in FP32 before conversion to the input dtype; this does not use sparse
+physical execution. The identity straight-through input gradient and LoRA
+paths are the same as in the reference.
 
 An existing packed artifact with unaliased, standard-rule NVFP4 grouped experts
 can be converted explicitly:
@@ -6178,7 +6195,7 @@ layouts and accumulate both branches with the reference's per-expert
 activation scaling and decoded-sparse residual semantics.
 
 Correctness, output quality and preparation latency require evaluation for the
-target model and provider. No native performance or video-quality claim is made.
+target model and selected backend. No performance or video-quality claim is made.
 See [SharQ](https://arxiv.org/abs/2606.26587).
 
 ### `sharq_selector`
@@ -6191,7 +6208,8 @@ Selects the mask when `sharq_activation_decomp=true`. `element24` retains the
 two largest individual magnitudes in each four-channel tuple. `pair48` retains
 two adjacent pairs per eight channels, scoring a pair by its largest magnitude.
 Equal scores select lower channel or pair indices first. The PyTorch reference
-supports both; the SM120 provider requires `pair48`.
+and dense SM120 backend support both; the optional SM120 provider requires
+`pair48`.
 
 ### `moe_gemm_backend_dx`
 
