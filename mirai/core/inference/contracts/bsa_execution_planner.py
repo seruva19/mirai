@@ -659,6 +659,40 @@ def _flex_case(device="cpu", dtype=torch.float32):
     return request, value, BlockSparsePlan(tuple(reversed(rows)))
 
 
+def _flex_full_tile_case(device="cpu", dtype=torch.float32, tokens=256):
+    generator = torch.Generator(device=device).manual_seed(613)
+    q = torch.randn(tokens, 2, 16, device=device, dtype=dtype, generator=generator)
+    k = torch.randn(tokens, 1, 16, device=device, dtype=dtype, generator=generator)
+    value = torch.randn(tokens, 1, 16, device=device, dtype=dtype, generator=generator)
+    video = torch.arange(tokens, device=device)
+    empty = torch.empty(0, dtype=torch.long, device=device)
+    sample = BasaSample(video, empty, empty, (1, 1, tokens))
+    request = BlockSparseRequest(q, k, BasaLayout((sample,), tokens), density=.35, scale=.13, clip="flex")
+    rows = []
+    for head in range(2):
+        if tokens == 256:
+            row_keys = torch.arange(256, device=device)
+            rows.append(_row(0, head, torch.arange(0, 64, device=device), row_keys,
+                             torch.linspace(-.2, .2, 256, device=device)))
+            mixed_keys = torch.cat((torch.arange(0, 128, device=device),
+                                    torch.arange(128, 160, device=device)))
+            rows.append(_row(0, head, torch.arange(64, 128, device=device), mixed_keys,
+                             torch.linspace(-.15, .15, mixed_keys.numel(), device=device)))
+            key_block = torch.arange(128, 256, device=device)
+            rows.append(_row(0, head, key_block, key_block,
+                             torch.linspace(-.1, .1, key_block.numel(), device=device)))
+        elif tokens == 260:
+            first = torch.arange(0, 128, device=device)
+            middle = torch.arange(128, 256, device=device)
+            edge = torch.arange(256, 260, device=device)
+            rows.append(_row(0, head, first, first))
+            rows.append(_row(0, head, middle, torch.arange(128, 260, device=device)))
+            rows.append(_row(0, head, edge, edge))
+        else:
+            raise ValueError("The Flex full-tile contract fixture supports 256 or 260 tokens.")
+    return request, value, BlockSparsePlan(tuple(rows))
+
+
 def test_flex_plan_preserves_row_membership_weights_and_block_unions():
     request, _, plan = _flex_case()
     mapped = map_flex_plan(request, plan)
@@ -683,6 +717,65 @@ def test_flex_plan_preserves_row_membership_weights_and_block_unions():
                         for key in row.keys}
             count = int(mapped.kv_num_blocks[0, head, query_block])
             assert set(mapped.kv_indices[0, head, query_block, :count].tolist()) == expected
+
+
+def test_flex_mapper_classifies_full_tiles_by_intersection_and_keeps_mixed_tiles_partial():
+    request, _, plan = _flex_full_tile_case()
+    default = map_flex_plan(request, plan)
+    mapped = map_flex_plan(request, plan, classify_full_blocks=True)
+    assert default.full_kv_num_blocks is None
+    assert default.full_kv_indices is None
+    for head in range(2):
+        partial_q0 = int(mapped.kv_num_blocks[0, head, 0])
+        full_q0 = int(mapped.full_kv_num_blocks[0, head, 0])
+        assert mapped.kv_indices[0, head, 0, :partial_q0].tolist() == [1]
+        assert mapped.full_kv_indices[0, head, 0, :full_q0].tolist() == [0]
+        assert set(mapped.kv_indices[0, head, 0, :partial_q0].tolist()).isdisjoint(
+            mapped.full_kv_indices[0, head, 0, :full_q0].tolist())
+        assert int(mapped.kv_num_blocks[0, head, 1]) == 0
+        assert mapped.full_kv_indices[0, head, 1, :int(mapped.full_kv_num_blocks[0, head, 1])].tolist() == [1]
+        assert int(default.kv_num_blocks[0, head, 0]) == 2
+        assert int(default.kv_num_blocks[0, head, 1]) == 1
+
+
+def test_flex_mapper_excludes_truncated_query_and_key_tiles_from_full_metadata():
+    request, _, plan = _flex_full_tile_case(tokens=260)
+    mapped = map_flex_plan(request, plan, classify_full_blocks=True)
+    for head in range(2):
+        assert mapped.full_kv_indices[0, head, 0, :int(mapped.full_kv_num_blocks[0, head, 0])].tolist() == [0]
+        assert mapped.full_kv_indices[0, head, 1, :int(mapped.full_kv_num_blocks[0, head, 1])].tolist() == [1]
+        assert mapped.kv_indices[0, head, 1, :int(mapped.kv_num_blocks[0, head, 1])].tolist() == [2]
+        assert int(mapped.full_kv_num_blocks[0, head, 2]) == 0
+        assert mapped.kv_indices[0, head, 2, :int(mapped.kv_num_blocks[0, head, 2])].tolist() == [2]
+
+
+def test_flex_full_block_metadata_is_disabled_for_boolean_masks_and_causality():
+    from mirai.core.models.bsa_execution_planner import _flex_full_block_metadata_enabled
+
+    request, _, _ = _flex_full_tile_case()
+    assert _flex_full_block_metadata_enabled(request, attn_mask=None, is_causal=False)
+    assert _flex_full_block_metadata_enabled(
+        request, attn_mask=torch.zeros((256, 256)), is_causal=False)
+    assert not _flex_full_block_metadata_enabled(
+        request, attn_mask=torch.ones((256, 256), dtype=torch.bool), is_causal=False)
+    assert not _flex_full_block_metadata_enabled(request, attn_mask=None, is_causal=True)
+
+    video = torch.arange(64)
+    empty = torch.empty(0, dtype=torch.long)
+    small = replace(request, query=request.query[:64], layout=BasaLayout(
+        (BasaSample(video, empty, empty, (1, 1, 64)),), 64))
+    assert not _flex_full_block_metadata_enabled(small, attn_mask=None, is_causal=False)
+
+    from mirai.core.models.bsa_execution_planner import _flex_shape_capacity
+    wide_video = torch.arange(65_536)
+    wide_empty = torch.empty(0, dtype=torch.long)
+    wide_sample = BasaSample(wide_video, wide_empty, wide_empty, (1, 1, 65_536))
+    wide_query = torch.empty(1, 1, 16).expand(65_536, 1, 16)
+    wide_key = torch.empty(1, 1, 16).expand(65_536, 1, 16)
+    over_budget = BlockSparseRequest(wide_query, wide_key, BasaLayout((wide_sample,), 65_536), density=.35)
+    with pytest.raises(ValueError, match="metadata capacity"):
+        _flex_shape_capacity(over_budget, include_full_blocks=True)
+    assert not _flex_full_block_metadata_enabled(over_budget, attn_mask=None, is_causal=False)
 
 
 def test_flex_modifiers_apply_exact_selection_softcap_correction_and_masks():
@@ -900,6 +993,28 @@ def test_cuda_flex_weighted_plan_parity_with_lease(dtype, mask_kind):
         torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
         if mask_kind in ("boolean", "additive", "fully_masked"):
             assert torch.count_nonzero(actual[11, 0]) == 0
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+def test_cuda_flex_full_tile_metadata_matches_reference_with_lease():
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0), torch.no_grad():
+        request, value, plan = _flex_full_tile_case("cuda", torch.bfloat16)
+        mapped = map_flex_plan(request, plan, classify_full_blocks=True)
+        assert int(mapped.full_kv_num_blocks.sum()) > 0
+        additive = torch.zeros((2, 256, 256), dtype=torch.float32, device="cuda")
+        additive[0, :64, :128] = -.3
+        additive[0, :128, 128:] = -.2
+        additive[1, 128:, 128:] = -.25
+        additive[1, 64:128, 128:160] = -.4
+        options = dict(attn_mask=additive, softcap=.8)
+        expected = block_sparse_attention(request, value, lambda _: plan, **options)
+        actual = block_sparse_attention(request, value, lambda _: plan,
+                                        scheduler=BSAExecutionPlanner("flex", "cuda-test"), **options)
+        torch.testing.assert_close(actual, expected, rtol=.03, atol=.03)
 
 
 @pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),

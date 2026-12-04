@@ -230,20 +230,24 @@ def _plan_capacity(plan: BlockSparsePlan) -> tuple[int, int, int]:
     return len(plan.rows), queries, keys
 
 
-def _flex_shape_capacity(request: BlockSparseRequest) -> int:
+def _flex_shape_capacity(request: BlockSparseRequest, *, include_full_blocks: bool = False) -> int:
     tokens = request.layout.tokens
     if type(tokens) is not int or tokens < 1 or request.query.ndim != 3:
         raise ValueError("Flex sparse plan exceeds its bounded metadata capacity.")
+    if type(include_full_blocks) is not bool:
+        raise ValueError("Flex sparse full-block metadata selection must be boolean.")
     heads = request.query.shape[1]
     blocks = (tokens + 127) // 128
+    metadata_planes = 2 if include_full_blocks else 1
     if (heads < 1 or heads * tokens > _MAX_PLAN_MEMBERSHIPS
-            or heads * blocks * blocks > _MAX_FLEX_BLOCK_METADATA):
+            or metadata_planes * heads * blocks * blocks > _MAX_FLEX_BLOCK_METADATA):
         raise ValueError("Flex sparse plan exceeds its bounded metadata capacity.")
     return blocks
 
 
-def _flex_plan_capacity(request: BlockSparseRequest, plan: BlockSparsePlan) -> None:
-    blocks = _flex_shape_capacity(request)
+def _flex_plan_capacity(request: BlockSparseRequest, plan: BlockSparsePlan, *,
+                        include_full_blocks: bool = False) -> None:
+    blocks = _flex_shape_capacity(request, include_full_blocks=include_full_blocks)
     try:
         _plan_capacity(plan)
     except _PlanCapacityError as exc:
@@ -477,16 +481,23 @@ class FlexSparsePlan:
     kv_num_blocks: torch.Tensor
     kv_indices: torch.Tensor
     search_steps: int
+    full_kv_num_blocks: torch.Tensor | None = None
+    full_kv_indices: torch.Tensor | None = None
 
 
-def map_flex_plan(request: BlockSparseRequest, plan: BlockSparsePlan) -> FlexSparsePlan:
-    """Map a validated logical plan without materializing token-pair scores or masks."""
+def map_flex_plan(request: BlockSparseRequest, plan: BlockSparsePlan, *,
+                  classify_full_blocks: bool = False) -> FlexSparsePlan:
+    """Map logical rows to bounded FlexAttention metadata without token-pair masks."""
     tokens, heads = request.layout.tokens, request.query.shape[1]
     block_size = 128
     blocks = math.ceil(tokens / block_size)
-    _flex_plan_capacity(request, plan)
+    if type(classify_full_blocks) is not bool:
+        raise ValueError("Flex sparse full-block classification must be boolean.")
+    _flex_plan_capacity(request, plan, include_full_blocks=classify_full_blocks)
     query_rows = [[-1] * tokens for _ in range(heads)]
     block_rows = [[set() for _ in range(blocks)] for _ in range(heads)]
+    full_block_rows = ([[None for _ in range(blocks)] for _ in range(heads)]
+                       if classify_full_blocks else None)
     offsets = [0]
     keys: list[int] = []
     weights: list[float] = []
@@ -507,6 +518,16 @@ def map_flex_plan(request: BlockSparseRequest, plan: BlockSparsePlan) -> FlexSpa
         offsets.append(len(keys))
         longest = max(longest, len(row_keys))
         key_blocks = {key // block_size for key in row_keys}
+        full_key_blocks: set[int] | None = None
+        if classify_full_blocks:
+            key_block_counts: dict[int, int] = {}
+            for key in row_keys:
+                key_block = key // block_size
+                key_block_counts[key_block] = key_block_counts.get(key_block, 0) + 1
+            full_key_blocks = {
+                key_block for key_block, count in key_block_counts.items()
+                if count == block_size and (key_block + 1) * block_size <= tokens
+            }
         query_blocks = set()
         for query in queries:
             if query_rows[row.head][query] != -1:
@@ -515,19 +536,38 @@ def map_flex_plan(request: BlockSparseRequest, plan: BlockSparsePlan) -> FlexSpa
             query_blocks.add(query // block_size)
         for query_block in query_blocks:
             block_rows[row.head][query_block].update(key_blocks)
+            if full_block_rows is not None:
+                selected = (full_key_blocks if (query_block + 1) * block_size <= tokens
+                            and full_key_blocks is not None else set())
+                previous = full_block_rows[row.head][query_block]
+                if previous is None:
+                    full_block_rows[row.head][query_block] = set(selected)
+                else:
+                    previous.intersection_update(selected)
     if any(row == -1 for head in query_rows for row in head):
         raise ValueError("Flex sparse rows must cover every query and head.")
     counts = torch.empty((1, heads, blocks), dtype=torch.int32)
     indices = torch.zeros((1, heads, blocks, blocks), dtype=torch.int32)
+    full_counts = torch.empty_like(counts) if full_block_rows is not None else None
+    full_indices = torch.zeros_like(indices) if full_block_rows is not None else None
     for head in range(heads):
         for query_block, selected in enumerate(block_rows[head]):
-            ordered_blocks = sorted(selected)
-            counts[0, head, query_block] = len(ordered_blocks)
-            if ordered_blocks:
-                indices[0, head, query_block, :len(ordered_blocks)] = torch.tensor(ordered_blocks, dtype=torch.int32)
+            full = full_block_rows[head][query_block] if full_block_rows is not None else None
+            full_blocks = full if full is not None else set()
+            partial_blocks = sorted(selected - full_blocks)
+            counts[0, head, query_block] = len(partial_blocks)
+            if partial_blocks:
+                indices[0, head, query_block, :len(partial_blocks)] = torch.tensor(
+                    partial_blocks, dtype=torch.int32)
+            if full_counts is not None and full_indices is not None:
+                ordered_full_blocks = sorted(full_blocks)
+                full_counts[0, head, query_block] = len(ordered_full_blocks)
+                if ordered_full_blocks:
+                    full_indices[0, head, query_block, :len(ordered_full_blocks)] = torch.tensor(
+                        ordered_full_blocks, dtype=torch.int32)
     return FlexSparsePlan(torch.tensor(query_rows, dtype=torch.int32), torch.tensor(offsets, dtype=torch.int32),
                           torch.tensor(keys, dtype=torch.int32), torch.tensor(weights, dtype=torch.float32),
-                          counts, indices, longest.bit_length())
+                          counts, indices, longest.bit_length(), full_counts, full_indices)
 
 
 def _validate_flex_execution(request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, *,
@@ -606,6 +646,19 @@ def _flex_modifiers(physical: FlexSparsePlan, *, device: torch.device, tokens: i
     return mask_mod, score_mod
 
 
+def _flex_full_block_metadata_enabled(request: BlockSparseRequest, *,
+                                      attn_mask: torch.Tensor | None, is_causal: bool) -> bool:
+    if is_causal or (attn_mask is not None and attn_mask.dtype == torch.bool):
+        return False
+    if request.layout.tokens < 128:
+        return False
+    try:
+        _flex_shape_capacity(request, include_full_blocks=True)
+    except ValueError:
+        return False
+    return True
+
+
 def _execute_flex(
     request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, *,
     attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None, softcap: float,
@@ -614,14 +667,21 @@ def _execute_flex(
     from torch.nn.attention.flex_attention import BlockMask
     from mirai.core.models.attention_backends import flex_attention_function
 
-    physical = map_flex_plan(request, plan)
+    use_full_blocks = _flex_full_block_metadata_enabled(request, attn_mask=attn_mask, is_causal=is_causal)
+    physical = map_flex_plan(request, plan, classify_full_blocks=use_full_blocks)
     device = request.query.device
     tokens = request.layout.tokens
     mask_mod, score_mod = _flex_modifiers(physical, device=device, tokens=tokens, attn_mask=attn_mask,
                                           is_causal=is_causal, softcap=softcap)
 
-    block_mask = BlockMask.from_kv_blocks(physical.kv_num_blocks.to(device), physical.kv_indices.to(device),
-                                           BLOCK_SIZE=128, mask_mod=mask_mod, seq_lengths=(tokens, tokens))
+    block_mask = BlockMask.from_kv_blocks(
+        physical.kv_num_blocks.to(device), physical.kv_indices.to(device),
+        full_kv_num_blocks=(physical.full_kv_num_blocks.to(device)
+                            if physical.full_kv_num_blocks is not None else None),
+        full_kv_indices=(physical.full_kv_indices.to(device)
+                         if physical.full_kv_indices is not None else None),
+        BLOCK_SIZE=128, mask_mod=mask_mod, seq_lengths=(tokens, tokens),
+    )
     q, k = request.query.transpose(0, 1).unsqueeze(0), request.key.transpose(0, 1).unsqueeze(0)
     v = value.transpose(0, 1).unsqueeze(0)
     attended, lse = flex_attention_function(compiled=True)(

@@ -1792,6 +1792,9 @@ bounded PyTorch implementation and makes no performance guarantee.
 `flex` executes the selected rows with PyTorch 2.8 FlexAttention compiled for
 CUDA SM80+. It builds block-level unions and a compact per-row key lookup;
 partial blocks still apply each query's exact key set and sampling correction.
+With no causal or boolean mask, complete tiles selected by every query in the
+tile can skip the membership mask while retaining the score modification.
+Both block index tables must fit the same metadata budget for this optimization.
 It supports grouped-query heads, causal and supplied boolean or additive masks,
 softcap before correction, and multiple sink logits. Built-in `ab_sparse`, `hva`
 and `spade` selectors may exceed 1024 packed tokens when their plan is admitted;
