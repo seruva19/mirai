@@ -1642,7 +1642,9 @@ under the restrictions below. The default executor is eager; an optional
 FlexAttention executor is described under `bsa_execution_planner`.
 `hva_triton` is not a valid backend or mode. HVA clip state is bounded,
 branch-specific and discarded after generation, with at most 64 MiB of cached
-assignment tensors. HVA uses local centroid search, periodic anchors and subset
+assignment tensors. HVA keeps one K cluster state per native KV head and one Q
+cluster state per query head; query heads sharing a KV head reuse its assignments,
+groups and means. HVA uses local centroid search, periodic anchors and subset
 updates with greedy tile-cost merging. SPADE uses per-head SICS, mean-pooled
 block scores and a Top-K policy. AB sampling uses a generator derived from the
 generation seed and CFG branch. Its inverse-probability weights estimate the
@@ -1840,7 +1842,8 @@ entries. Metadata construction is limited to 16,777,216 block-union work units.
 For plans above 1024 tokens, conservative estimates for built-in `ab_sparse`,
 `hva` and `spade` also bound rows, key memberships and 16,777,216 selector work
 units before plan construction; HVA additionally limits each token-by-center
-matrix to 1,048,576 entries and counts its actual merge work against a separate
+matrix to 1,048,576 entries, counts Q clustering per query head and K clustering
+per native KV head, and counts actual merge work against a separate
 16,777,216-unit limit. These estimates can reject a plan that would fit after
 selection.
 Unsupported inputs or an unavailable backend raise an error instead of falling

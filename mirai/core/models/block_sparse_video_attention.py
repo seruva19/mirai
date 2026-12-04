@@ -369,8 +369,10 @@ class HVAState:
 
     def update(self, x: torch.Tensor, grid: tuple[int, int, int], block: tuple[int, int, int],
                *, key: tuple, step: int, anchor_interval: int, subset_fraction: float,
-               indices: torch.Tensor) -> torch.Tensor:
-        signature = (grid, block, tuple(x.shape), str(x.dtype), str(x.device), tuple(indices.tolist()))
+               indices: torch.Tensor, lineage: tuple = ()) -> torch.Tensor:
+        if type(lineage) is not tuple:
+            raise ValueError("HVA state lineage must be a tuple.")
+        signature = (grid, block, tuple(x.shape), str(x.dtype), str(x.device), tuple(indices.tolist()), lineage)
         old = self._states.get(key)
         if old is not None and (old.signature != signature or step <= old.step):
             raise ValueError("HVA state lineage changed or the step did not advance.")
@@ -450,18 +452,30 @@ class HVAPicker:
         _blocks(request.layout.samples[0].video, request.layout.samples[0].grid, self.block)
         rows = []
         merge_work = 0
+        query_heads = request.query.shape[1]
+        kv_heads = request.key.shape[1]
+        heads_per_kv = query_heads // kv_heads
         for sample_id, sample in enumerate(request.layout.samples):
-            for head in range(request.query.shape[1]):
-                kh = head // (request.query.shape[1] // request.key.shape[1])
-                prefix = (request.branch, request.layer, sample_id, head)
+            k_clusters: dict[int, tuple[list[torch.Tensor], torch.Tensor]] = {}
+            for head in range(query_heads):
+                kh = head // heads_per_kv
                 kwargs = dict(grid=sample.grid, block=self.block, step=request.step,
                               anchor_interval=self.anchor_interval, subset_fraction=self.subset_fraction,
-                              indices=sample.video)
-                q_labels = self.state.update(request.query[sample.video, head], key=(*prefix, "q"), **kwargs)
-                k_labels = self.state.update(request.key[sample.video, kh], key=(*prefix, "k"), **kwargs)
+                              indices=sample.video,
+                              lineage=(query_heads, kv_heads, heads_per_kv, kh))
+                prefix = (request.branch, request.layer, sample_id)
+                q_labels = self.state.update(request.query[sample.video, head],
+                                             key=(*prefix, head, "q"), **kwargs)
+                cached = k_clusters.get(kh)
+                if cached is None:
+                    k_labels = self.state.update(request.key[sample.video, kh],
+                                                 key=(*prefix, kh, "k"), **kwargs)
+                    k_groups = [sample.video[k_labels == i] for i in k_labels.unique().tolist()]
+                    k_means = torch.stack([request.key[group, kh].float().mean(0) for group in k_groups])
+                    cached = (k_groups, k_means)
+                    k_clusters[kh] = cached
+                k_groups, k_centers = cached
                 q_groups = [sample.video[q_labels == i] for i in q_labels.unique().tolist()]
-                k_groups = [sample.video[k_labels == i] for i in k_labels.unique().tolist()]
-                k_centers = torch.stack([request.key[group, kh].float().mean(0) for group in k_groups])
                 keep = max(1, math.ceil(request.density * len(k_groups)))
                 groups = []
                 for q_group in q_groups:
@@ -608,6 +622,7 @@ def _admit_flex_selector(request: BlockSparseRequest, mode: str) -> None:
         raise ValueError("Flex sparse execution requires head dimension 16, 32, 64, 128 or 256.")
     rows = keys = work = 0
     heads = request.query.shape[1]
+    kv_heads = request.key.shape[1]
     ab = ABPicker()
     spade = SPADEPicker()
     for sample in request.layout.samples:
@@ -627,7 +642,7 @@ def _admit_flex_selector(request: BlockSparseRequest, mode: str) -> None:
             selected = video
             if video * groups > _MAX_PLAN_MEMBERSHIPS:
                 raise ValueError("Flex sparse HVA token-center capacity exceeded.")
-            work += heads * (2 * video * groups + groups * groups)
+            work += (heads + kv_heads) * video * groups + heads * groups * groups
         else:
             groups = max(math.prod((size + tile - 1) // tile for size, tile in zip(sample.grid, shape))
                          for shape in spade.candidates)

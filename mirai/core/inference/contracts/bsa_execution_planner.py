@@ -876,6 +876,23 @@ def test_flex_large_metadata_preserves_segments_and_weighted_rows():
         assert bool(torch.isin(mapped.keys[start:end], torch.cat((sample.video, sample.global_keys))).all())
 
 
+def test_flex_hva_preflight_counts_native_kv_head_clustering(monkeypatch):
+    import mirai.core.models.bsa_execution_planner as planner
+    from mirai.core.models.block_sparse_video_attention import _admit_flex_selector
+
+    tokens = 16
+    video = torch.arange(tokens)
+    empty = torch.empty(0, dtype=torch.long)
+    sample = BasaSample(video, empty, empty, (1, 1, tokens))
+    request = BlockSparseRequest(torch.zeros(tokens, 4, 16), torch.zeros(tokens, 2, 16),
+                                 BasaLayout((sample,), tokens), clip="flex")
+    monkeypatch.setattr(planner, "_MAX_FLEX_BUILD_WORK", 448)
+    _admit_flex_selector(request, "hva")
+    monkeypatch.setattr(planner, "_MAX_FLEX_BUILD_WORK", 447)
+    with pytest.raises(ValueError, match="build work capacity"):
+        _admit_flex_selector(request, "hva")
+
+
 def test_flex_capacity_rejects_before_validation_or_mapping_allocation(monkeypatch):
     import mirai.core.models.block_sparse_video_attention as attention
     from mirai.core.models.bsa_execution_planner import _flex_plan_capacity, _flex_shape_capacity

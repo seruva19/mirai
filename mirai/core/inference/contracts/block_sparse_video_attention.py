@@ -246,10 +246,12 @@ def test_plan_rejects_cross_sample_missing_global_and_corrected_global():
 
 def test_hva_clip_step_branch_lineage_and_bounded_rollback():
     q, k, v = _inputs()
-    state = HVAState("clip-a", max_entries=16, max_tokens=200)
+    layout = _layout()
+    state = HVAState("clip-a", max_entries=len(layout.samples) * (q.shape[1] + k.shape[1]),
+                     max_tokens=200)
     picker = HVAPicker(state, block=(1, 2, 2), anchor_interval=2, subset_fraction=0.25)
     make = lambda step, branch="cond", clip="clip-a": BlockSparseRequest(  # noqa: E731
-        q + step * 0.01, k, _layout(), density=0.5, step=step, branch=branch, clip=clip)
+        q + step * 0.01, k, layout, density=0.5, step=step, branch=branch, clip=clip)
     block_sparse_attention(make(0), v, picker)
     first = state._states[("cond", 0, 0, 0, "q")]
     assert 0 < first.subset.numel() < first.labels.numel()
@@ -258,6 +260,12 @@ def test_hva_clip_step_branch_lineage_and_bounded_rollback():
     block_sparse_attention(make(2), v, picker)
     with pytest.raises(ValueError, match="did not advance"):
         block_sparse_attention(make(2), v, picker)
+    before_topology_change = dict(state._states)
+    changed_topology = BlockSparseRequest(q + 0.03, k[:, :1], layout, density=0.5,
+                                          step=3, branch="cond", clip="clip-a")
+    with pytest.raises(ValueError, match="lineage changed"):
+        block_sparse_attention(changed_topology, v[:, :1], picker)
+    assert state._states == before_topology_change
     with pytest.raises(ValueError, match="clip lineage"):
         block_sparse_attention(make(3, clip="clip-b"), v, picker)
     before = dict(state._states)
@@ -270,6 +278,121 @@ def test_hva_clip_step_branch_lineage_and_bounded_rollback():
     with pytest.raises(ValueError, match="byte limit"):
         block_sparse_attention(make(0), v, HVAPicker(bounded))
     assert not bounded._states
+
+
+def test_hva_gqa_shares_k_clustering_and_preserves_anchor_cadence(monkeypatch):
+    q, k, _ = _inputs()
+    layout = _layout()
+    state = HVAState("clip", max_entries=64, max_tokens=1000)
+    picker = HVAPicker(state, block=(1, 2, 2), anchor_interval=4, subset_fraction=0.25)
+    cdist = torch.cdist
+    distances = []
+
+    def record_cdist(left, right, *args, **kwargs):
+        distances.append((left.shape[0], right.shape[0]))
+        return cdist(left, right, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "cdist", record_cdist)
+    for step, anchor in ((0, True), (1, False), (3, True), (4, True), (5, False)):
+        request = BlockSparseRequest(q + step * 0.01, k, layout, density=0.5, step=step,
+                                     branch="cond", clip="clip", layer=2)
+        start = len(distances)
+        picker(request)
+        expected = []
+        for sample in layout.samples:
+            tokens = sample.video.numel()
+            rows = tokens if anchor else math.ceil(0.25 * tokens)
+            expected.extend([(rows, math.ceil(sample.grid[0] / 1) *
+                              math.ceil(sample.grid[1] / 2) * math.ceil(sample.grid[2] / 2))]
+                            * (q.shape[1] + k.shape[1]))
+        assert distances[start:] == expected
+
+    cond_keys = {key for key in state._states if key[:2] == ("cond", 2)}
+    expected_cond_keys = {
+        ("cond", 2, sample_id, head, "q")
+        for sample_id in range(len(layout.samples)) for head in range(q.shape[1])
+    } | {
+        ("cond", 2, sample_id, kv_head, "k")
+        for sample_id in range(len(layout.samples)) for kv_head in range(k.shape[1])
+    }
+    assert cond_keys == expected_cond_keys
+    assert all(state._states[key].step == 5 for key in cond_keys)
+
+
+def test_hva_gqa_state_isolated_by_branch_layer_sample_and_head():
+    q, k, _ = _inputs()
+    layout = _layout()
+    state = HVAState("clip", max_entries=128, max_tokens=2000)
+    picker = HVAPicker(state, block=(1, 2, 2))
+    for layer, branch, keys in ((2, "cond", k), (2, "uncond", -k), (3, "cond", k)):
+        request = BlockSparseRequest(q, keys, layout, density=0.5, step=0,
+                                     branch=branch, clip="clip", layer=layer)
+        picker(request)
+
+    def keys_for(branch, layer):
+        return {key for key in state._states if key[:2] == (branch, layer)}
+
+    cond = keys_for("cond", 2)
+    uncond = keys_for("uncond", 2)
+    other_layer = keys_for("cond", 3)
+    expected = {
+        (branch, layer, sample_id, head, "q")
+        for branch, layer in (("cond", 2), ("uncond", 2), ("cond", 3))
+        for sample_id in range(len(layout.samples)) for head in range(q.shape[1])
+    } | {
+        (branch, layer, sample_id, kv_head, "k")
+        for branch, layer in (("cond", 2), ("uncond", 2), ("cond", 3))
+        for sample_id in range(len(layout.samples)) for kv_head in range(k.shape[1])
+    }
+    assert cond | uncond | other_layer == expected
+    assert len(cond) == len(uncond) == len(other_layer) == len(layout.samples) * (q.shape[1] + k.shape[1])
+    assert cond.isdisjoint(uncond) and cond.isdisjoint(other_layer) and uncond.isdisjoint(other_layer)
+    assert {key[-1] for key in cond} == {"q", "k"}
+    assert len([key for key in cond if key[-1] == "q"]) == len(layout.samples) * q.shape[1]
+    assert len([key for key in cond if key[-1] == "k"]) == len(layout.samples) * k.shape[1]
+    cond_k = state._states[("cond", 2, 0, 0, "k")]
+    uncond_k = state._states[("uncond", 2, 0, 0, "k")]
+    assert cond_k is not uncond_k
+    assert not torch.equal(cond_k.centers, uncond_k.centers)
+
+
+def test_hva_gqa_plan_and_attention_match_expanded_k_with_modifiers():
+    q, k, v = _inputs()
+    layout = _layout()
+    repeat = q.shape[1] // k.shape[1]
+    expanded_v = v.repeat_interleave(repeat, dim=1)
+    native_picker = HVAPicker(HVAState("clip", max_entries=64, max_tokens=1000),
+                              block=(1, 2, 2), anchor_interval=2, subset_fraction=0.5)
+    expanded_picker = HVAPicker(HVAState("clip", max_entries=64, max_tokens=1000),
+                                block=(1, 2, 2), anchor_interval=2, subset_fraction=0.5)
+    sink = torch.tensor([[0.2, -0.4, 0.1, 0.7], [-0.3, 0.6, -0.5, 0.1]])
+    mask = torch.zeros(4, q.shape[0], k.shape[0])
+    mask[:, :, 3] = -0.8
+    for step in range(3):
+        query = q + step * 0.01
+        key = k + step * 0.02
+        expanded_k = key.repeat_interleave(repeat, dim=1)
+        native_request = BlockSparseRequest(query, key, layout, density=0.5, scale=0.31,
+                                            step=step, branch="cond", clip="clip", layer=4)
+        expanded_request = BlockSparseRequest(query, expanded_k, layout, density=0.5, scale=0.31,
+                                              step=step, branch="cond", clip="clip", layer=4)
+        native_plan = native_picker(native_request)
+        expanded_plan = expanded_picker(expanded_request)
+        assert len(native_plan.rows) == len(expanded_plan.rows)
+        for native_row, expanded_row in zip(native_plan.rows, expanded_plan.rows):
+            assert (native_row.sample, native_row.head) == (expanded_row.sample, expanded_row.head)
+            assert torch.equal(native_row.queries, expanded_row.queries)
+            assert torch.equal(native_row.keys, expanded_row.keys)
+            assert torch.equal(native_row.log_weights, expanded_row.log_weights)
+
+        native = block_sparse_attention(native_request, v, lambda _request, plan=native_plan: plan,
+                                         attn_mask=mask, is_causal=True, sink_logits=sink,
+                                         softcap=1.3, query_chunk=3)
+        expanded = block_sparse_attention(expanded_request, expanded_v,
+                                          lambda _request, plan=expanded_plan: plan,
+                                          attn_mask=mask, is_causal=True, sink_logits=sink,
+                                          softcap=1.3, query_chunk=3)
+        torch.testing.assert_close(native, expanded, rtol=1e-6, atol=1e-6)
 
 
 def test_hva_cfg_branches_have_independent_state():
