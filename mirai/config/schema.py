@@ -4316,26 +4316,30 @@ class TrainingConfig:
         ):
             raise ConfigError("INT8 MXFP4 requires uniform compressed MXFP4 direct-routed experts, the grouped reference backend and standard autograd without conflicting expert overrides.")
         if memory_cfg.moe_fused_gated_mlp_backend not in {
-            "reference", "cudnn", "cudnn_packed", "triton_pdl", "triton_packed_nvfp4"
+            "reference", "cudnn", "cudnn_packed", "triton_pdl",
+            "triton_packed_nvfp4", "triton_packed_nvfp4_pdl",
         }:
             raise ConfigError(
                 "memory.moe_fused_gated_mlp_backend must be reference, cudnn, "
-                "cudnn_packed, triton_pdl, or triton_packed_nvfp4."
+                "cudnn_packed, triton_pdl, triton_packed_nvfp4, or "
+                "triton_packed_nvfp4_pdl."
             )
         if memory_cfg.moe_fused_gated_mlp_backend in {
-            "cudnn", "cudnn_packed", "triton_pdl", "triton_packed_nvfp4"
+            "cudnn", "cudnn_packed", "triton_pdl", "triton_packed_nvfp4",
+            "triton_packed_nvfp4_pdl",
         } and not memory_cfg.moe_fused_gated_mlp:
             raise ConfigError(
                 "memory.moe_fused_gated_mlp_backend='cudnn', 'cudnn_packed', "
-                "'triton_pdl', or 'triton_packed_nvfp4' requires "
+                "'triton_pdl', 'triton_packed_nvfp4', or "
+                "'triton_packed_nvfp4_pdl' requires "
                 "memory.moe_fused_gated_mlp=true."
             )
-        if (
-            memory_cfg.moe_fused_gated_mlp_backend == "triton_packed_nvfp4"
-            and memory_cfg.frozen_weight_quantization.strip().lower() != "nvfp4"
-        ):
+        if memory_cfg.moe_fused_gated_mlp_backend in {
+            "triton_packed_nvfp4", "triton_packed_nvfp4_pdl",
+        } and memory_cfg.frozen_weight_quantization.strip().lower() != "nvfp4":
             raise ConfigError(
-                "memory.moe_fused_gated_mlp_backend='triton_packed_nvfp4' requires "
+                f"memory.moe_fused_gated_mlp_backend='"
+                f"{memory_cfg.moe_fused_gated_mlp_backend}' requires "
                 "memory.frozen_weight_quantization='nvfp4'."
             )
         if memory_cfg.moe_fused_gated_mlp and (

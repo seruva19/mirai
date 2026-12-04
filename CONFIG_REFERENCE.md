@@ -6912,6 +6912,12 @@ projection uses the existing BF16 linear operation. This backend requires
 input channels divisible by 32 and rejects LoRA, autocast, and CUDA graph
 capture.
 
+Select `"triton_packed_nvfp4_pdl"` to use the same NVFP4 operands and scale
+contract with split execution. The SM120 projection producer writes FP32
+gate/up intermediates capped at 128 MiB per expert launch. A dependent Triton
+activation launch waits for those writes before applying SiLU or SwiGLU7. This mode requires Triton GDC
+and `launch_pdl`, and inherits the packed backend's inference restrictions.
+
 ### `pytorch_grouped_mm_dw`
 
 - **Type:** bool

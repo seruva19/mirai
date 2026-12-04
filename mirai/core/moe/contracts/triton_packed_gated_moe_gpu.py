@@ -92,6 +92,72 @@ def _compile_sm120(shape: tuple[int, int, int], activation: str) -> str:
     return compiled.asm["ptx"]
 
 
+def _compile_sm120_pdl(shape: tuple[int, int, int], activation: str) -> tuple[str, str]:
+    triton = pytest.importorskip("triton")
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    from mirai.core.moe.runtime import triton_packed_gated_moe as owner
+
+    if not owner._has_pdl_api():
+        pytest.skip("Triton GDC intrinsics and launch_pdl are unavailable")
+    m, n, k = shape
+    common = {
+        "M": m,
+        "N": n,
+        "K_PACKED": k // 2,
+        "BLOCK_M": owner._BLOCK_M,
+        "BLOCK_N": owner._BLOCK_N,
+    }
+    producer_constants = {**common, "BLOCK_K_PACKED": owner._BLOCK_K_PACKED}
+    producer = owner._packed_nvfp4_gated_pdl_producer
+    producer_signature = {}
+    for argument in producer.arg_names:
+        if argument in producer_constants:
+            continue
+        if argument in {
+            "x_global_ptr",
+            "gate_global_ptr",
+            "up_global_ptr",
+            "gate_output_ptr",
+            "up_output_ptr",
+        }:
+            producer_signature[argument] = "*fp32"
+        elif argument.endswith("_ptr"):
+            producer_signature[argument] = "*u8"
+        else:
+            producer_signature[argument] = "i32"
+    producer_ptx = triton.compile(
+        ASTSource(producer, producer_signature, constexprs=producer_constants),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4, "enable_fp_fusion": False, "launch_pdl": True},
+    ).asm["ptx"]
+
+    consumer = owner._packed_nvfp4_gated_pdl_consumer
+    consumer_constants = {
+        "M": m,
+        "N": n,
+        "BLOCK_M": owner._BLOCK_M,
+        "BLOCK_N": owner._BLOCK_N,
+        "ACTIVATION": activation,
+    }
+    consumer_signature = {
+        argument: (
+            "*bf16" if argument == "output_ptr" else "*fp32"
+            if argument in {"gate_ptr", "up_ptr"} else "i32"
+        )
+        for argument in consumer.arg_names
+        if argument not in consumer_constants
+        and argument not in {"BLOCK_M", "BLOCK_N"}
+    }
+    consumer_ptx = triton.compile(
+        ASTSource(consumer, consumer_signature, constexprs=consumer_constants),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4, "enable_fp_fusion": False, "launch_pdl": True},
+    ).asm["ptx"]
+    return producer_ptx, consumer_ptx
+
+
 def test_offline_sm120_compile_covers_partial_tiles_and_production_shape():
     shapes = (
         (3, 67, 32),
@@ -106,6 +172,24 @@ def test_offline_sm120_compile_covers_partial_tiles_and_production_shape():
                 if "mxf4nvf4" in line and "ue4m3" in line
             ]
             assert len(native) >= 2, (shape, activation)
+
+
+def test_offline_sm120_pdl_compile_keeps_native_mma_and_dependency_order():
+    for shape in ((17, 97, 96), (256, 4096, 4096)):
+        producer_ptx, consumer_ptx = _compile_sm120_pdl(shape, "swiglu7")
+        native = [
+            line for line in producer_ptx.splitlines()
+            if "mxf4nvf4" in line and "ue4m3" in line
+        ]
+        assert len(native) >= 2, shape
+
+        producer_trigger = producer_ptx.find("griddepcontrol.launch_dependents")
+        producer_store = producer_ptx.find("st.global")
+        assert 0 <= producer_trigger < producer_store, shape
+
+        consumer_wait = consumer_ptx.find("griddepcontrol.wait")
+        consumer_load = consumer_ptx.find("ld.global")
+        assert 0 <= consumer_wait < consumer_load, shape
 
 
 @pytest.fixture
@@ -140,6 +224,22 @@ def test_packed_gate_up_matches_canonical_nvfp4_reference(
         actual = TritonPackedNVFP4GatedKernel(activation).run(rows, gate, up)
         expected = _reference_activation(rows, gate, up, activation)
     torch.testing.assert_close(actual.float(), expected.float(), rtol=4e-2, atol=5e-2)
+
+
+@pytest.mark.parametrize("activation", ("silu", "swiglu7"))
+def test_packed_pdl_matches_fused_on_nondefault_stream(require_sm120_gpu, activation):
+    torch.manual_seed(319)
+    stream = torch.cuda.Stream(device="cuda")
+    with torch.cuda.stream(stream), torch.no_grad():
+        rows = torch.randn((17, 96), device="cuda", dtype=torch.bfloat16)
+        gate = _payload(torch.randn((97, 96), device="cuda") * 0.7)
+        up = _payload(torch.randn((97, 96), device="cuda") * 1.3)
+        fused = TritonPackedNVFP4GatedKernel(activation, strategy="fused").run(rows, gate, up)
+        pdl = TritonPackedNVFP4GatedKernel(activation, strategy="pdl").run(rows, gate, up)
+        expected = _reference_activation(rows, gate, up, activation)
+    stream.synchronize()
+    torch.testing.assert_close(pdl.float(), fused.float(), rtol=0.0, atol=0.0)
+    torch.testing.assert_close(pdl.float(), expected.float(), rtol=4e-2, atol=5e-2)
 
 
 @pytest.mark.parametrize("activation", ("silu", "swiglu7"))
@@ -209,8 +309,9 @@ def test_expert_routing_keeps_gate_up_scales_and_row_order_separate(
 
 
 @pytest.mark.parametrize("activation", ("silu", "swiglu7"))
+@pytest.mark.parametrize("backend", ("triton_packed_nvfp4", "triton_packed_nvfp4_pdl"))
 def test_backend_is_reachable_through_compressed_expert_routing(
-    require_sm120_gpu, activation
+    require_sm120_gpu, activation, backend
 ):
     torch.manual_seed(407)
     host = CompressedGroupedExperts.from_empty(
@@ -243,7 +344,7 @@ def test_backend_is_reachable_through_compressed_expert_routing(
     scores = torch.randn((9, 2), device="cuda") * 0.4
     policy = MoEOptimizationPolicy(
         moe_fused_gated_mlp=True,
-        moe_fused_gated_mlp_backend="triton_packed_nvfp4",
+        moe_fused_gated_mlp_backend=backend,
     )
     with torch.no_grad(), active_moe_optimization_policy(policy):
         actual = host.run_direct_routed(tokens, scores, indices)

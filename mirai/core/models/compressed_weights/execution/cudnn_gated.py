@@ -226,6 +226,7 @@ def run_cudnn_gated_routed(owner, tokens, top_scores, top_indices, policy):
 
 def run_triton_packed_nvfp4_gated_routed(owner, tokens, top_scores, top_indices, policy):
     """Run resident NVFP4 gate/up projections without materializing BF16 weights."""
+    backend = str(policy.moe_fused_gated_mlp_backend).strip().lower()
     roles = ("gate", "up", "down")
     names, shapes = _validate_gated_routed(
         owner,
@@ -234,7 +235,7 @@ def run_triton_packed_nvfp4_gated_routed(owner, tokens, top_scores, top_indices,
         top_indices,
         policy,
         backend_name="Triton packed NVFP4",
-        backend_values=frozenset({"triton_packed_nvfp4"}),
+        backend_values=frozenset({"triton_packed_nvfp4", "triton_packed_nvfp4_pdl"}),
         capabilities=frozenset({(12, 0)}),
         capability_label="SM120",
         quant_formats=frozenset({"nvfp4"}),
@@ -259,10 +260,11 @@ def run_triton_packed_nvfp4_gated_routed(owner, tokens, top_scores, top_indices,
         TritonPackedNVFP4GatedKernel,
     )
 
-    kernel = TritonPackedNVFP4GatedKernel(owner.expert_mlp_spec.activation)
+    strategy = "pdl" if backend == "triton_packed_nvfp4_pdl" else "fused"
+    kernel = TritonPackedNVFP4GatedKernel(owner.expert_mlp_spec.activation, strategy=strategy)
     output = torch.zeros((tokens.shape[0], shapes[2][1]), device=tokens.device, dtype=torch.float32)
     with torch.cuda.device(tokens.device):
-        kernel.check_available()
+        kernel.check_available(strategy=kernel.strategy)
         for expert in range(owner.num_experts):
             assignments = torch.nonzero(top_indices == expert, as_tuple=False)
             if not assignments.numel():

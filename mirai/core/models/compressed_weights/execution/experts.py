@@ -2195,7 +2195,9 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 from .cudnn_gated import run_cudnn_gated_routed
 
                 return run_cudnn_gated_routed(self, tokens, top_scores, top_indices, policy)
-            if policy.moe_fused_gated_mlp_backend == "triton_packed_nvfp4":
+            if policy.moe_fused_gated_mlp_backend in {
+                "triton_packed_nvfp4", "triton_packed_nvfp4_pdl",
+            }:
                 from .cudnn_gated import run_triton_packed_nvfp4_gated_routed
 
                 return run_triton_packed_nvfp4_gated_routed(

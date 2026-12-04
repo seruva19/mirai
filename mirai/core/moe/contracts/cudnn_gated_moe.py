@@ -47,29 +47,41 @@ def test_backend_is_explicit_and_preserves_boolean_reference():
         MoEOptimizationPolicy.from_memory_config(triton_packed_nvfp4).moe_fused_gated_mlp_backend
         == "triton_packed_nvfp4"
     )
+    triton_packed_nvfp4_pdl = TrainingConfig.from_dict(
+        {
+            "memory": {
+                **memory,
+                "frozen_weight_quantization": "nvfp4",
+                "moe_fused_gated_mlp_backend": "triton_packed_nvfp4_pdl",
+            }
+        }
+    ).memory
+    assert (
+        MoEOptimizationPolicy.from_memory_config(triton_packed_nvfp4_pdl).moe_fused_gated_mlp_backend
+        == "triton_packed_nvfp4_pdl"
+    )
     with pytest.raises(ValueError, match="requires memory.moe_fused_gated_mlp"):
         TrainingConfig.from_dict({"memory": {"moe_fused_gated_mlp_backend": "cudnn"}})
     with pytest.raises(ValueError, match="requires memory.moe_fused_gated_mlp"):
         TrainingConfig.from_dict(
-            {
-                "memory": {
-                    "moe_fused_gated_mlp": True,
-                    "moe_fused_gated_mlp_backend": "triton_packed_nvfp4",
-                }
-            }
+            {"memory": {"moe_fused_gated_mlp_backend": "triton_packed_nvfp4"}}
         )
-    with pytest.raises(ValueError, match="frozen_weight_quantization='nvfp4'"):
+    with pytest.raises(ValueError, match="requires memory.moe_fused_gated_mlp"):
         TrainingConfig.from_dict(
             {
                 "memory": {
-                    **memory,
-                    "moe_fused_gated_mlp_backend": "triton_packed_nvfp4",
+                    "moe_fused_gated_mlp_backend": "triton_packed_nvfp4_pdl",
                 }
             }
         )
+    for backend in ("triton_packed_nvfp4", "triton_packed_nvfp4_pdl"):
+        with pytest.raises(ValueError, match="frozen_weight_quantization='nvfp4'"):
+            TrainingConfig.from_dict(
+                {"memory": {**memory, "moe_fused_gated_mlp_backend": backend}}
+            )
     with pytest.raises(
         ValueError,
-        match="reference, cudnn, cudnn_packed, triton_pdl, or triton_packed_nvfp4",
+        match="reference, cudnn, cudnn_packed, triton_pdl, triton_packed_nvfp4, or triton_packed_nvfp4_pdl",
     ):
         MoEOptimizationPolicy(moe_fused_gated_mlp=True, moe_fused_gated_mlp_backend="unknown")
     with pytest.raises(ValueError, match="requires memory.moe_fused_gated_mlp"):
@@ -78,6 +90,8 @@ def test_backend_is_explicit_and_preserves_boolean_reference():
         MoEOptimizationPolicy(moe_fused_gated_mlp_backend="triton_pdl")
     with pytest.raises(ValueError, match="requires memory.moe_fused_gated_mlp"):
         MoEOptimizationPolicy(moe_fused_gated_mlp_backend="triton_packed_nvfp4")
+    with pytest.raises(ValueError, match="requires memory.moe_fused_gated_mlp"):
+        MoEOptimizationPolicy(moe_fused_gated_mlp_backend="triton_packed_nvfp4_pdl")
 
 
 def test_provider_requires_exact_package_version(monkeypatch):
