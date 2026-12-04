@@ -3078,9 +3078,12 @@ described under [`policy_options`](#policy_options).
 Enables the experimental Triton epilogue for the trusted canonical MXFP4
 gradient tile path in native LRMoE selected-expert training. It performs
 stochastic E2M1 rounding, value decoding and FP32 accumulator addition for
-bounded tiles. The existing per-row E8M0 tile-scale reduction and named random
-stream are unchanged; the kernel does not fuse dW GEMM. Generic dense and replay
-producers and NVFP4 accumulation retain their existing paths.
+bounded tiles. For an eligible BF16 expert bank with 32-aligned input width and
+at most one retained token per active expert, Triton can compute the dW outer
+product and apply the epilogue in one launch per expert. The fused path uses
+the same E8M0 scale encoding and named random draw. Other trusted banks use the
+staged epilogue. Generic dense and replay producers and NVFP4 accumulation
+retain their existing paths.
 
 Requires `training.backward_compaction_mode="lrmoe"` and
 `training.fp4_training_recipe="mxfp4_grad"`. CUDA SM80+ and Triton are

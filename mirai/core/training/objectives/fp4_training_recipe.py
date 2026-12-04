@@ -379,6 +379,24 @@ def _gradient_scale_from_maxima(maxima: torch.Tensor, format: str) -> torch.Tens
     return _decode_e4m3(local).double() * global_scale.double()
 
 
+_BF16_MAGNITUDE_LUT_SIZE = 1 << 15
+_BF16_FINITE_MAGNITUDE_COUNT = 0x7F80
+
+
+def _mxfp4_bf16_scale_lut(device: torch.device) -> torch.Tensor:
+    """Build the canonical MXFP4 scale for every finite BF16 magnitude bit."""
+    if device.type != "cuda":
+        raise ValueError("fused MXFP4 dW scale LUT requires a CUDA device")
+    magnitude_bits = torch.arange(
+        _BF16_FINITE_MAGNITUDE_COUNT, device=device, dtype=torch.int32,
+    ).to(torch.int16)
+    magnitudes = magnitude_bits.view(torch.bfloat16).float()
+    scales = _gradient_scale_from_maxima(magnitudes, "mxfp4")
+    lut = torch.ones((_BF16_MAGNITUDE_LUT_SIZE,), device=device, dtype=torch.float32)
+    lut[:_BF16_FINITE_MAGNITUDE_COUNT] = scales
+    return lut
+
+
 def _accumulate_canonical_gradient_tiles(
     producer: CanonicalGradientTileProducer,
     previous: torch.Tensor | None,
@@ -461,6 +479,63 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
     shape, device, _dtype, tile_elements, numel = _canonical_producer_metadata(producer)
     size = 32
     blocks = (numel + size - 1) // size
+    fused_rows = None
+    fused_epilogue = None
+    scale_lut = None
+    prepare_fused = getattr(producer, "prepare_mxfp4_fused_k1", None)
+    trusted = getattr(producer, "_mxfp4_single_pass_token", None) is _TRUSTED_LRMOE_MXFP4_PRODUCER
+    if (triton_epilogue and trusted and callable(prepare_fused)
+            and (previous is None or previous.is_contiguous())):
+        fused_rows = prepare_fused()
+        if fused_rows is not None:
+            from mirai.core.training.objectives.fp4_gradient_epilogue_triton import (
+                mxfp4_dw_fused_k1_epilogue as fused_epilogue,
+            )
+
+            scale_lut = _mxfp4_bf16_scale_lut(device)
+
+    # Keep the reference's one full-shape named draw while allowing a failed
+    # producer or fused kernel to leave its counter untouched.
+    random, pending_counter = streams._preview_uniform(
+        (blocks, size), device=device, stream=stream,
+    )
+    result = torch.empty(shape, device=device, dtype=torch.float32)
+    output = result.reshape(-1)
+    prior = None if previous is None else previous.reshape(-1)
+
+    if fused_rows is not None:
+        if (fused_epilogue is None or scale_lut is None
+                or len(fused_rows) != shape[0]
+                or set(fused_rows) != set(range(shape[0]))):
+            raise RuntimeError("fused MXFP4 dW admission did not cover the whole bank")
+        in_features, out_features = shape[2], shape[1]
+        expert_elements = out_features * in_features
+        random_flat = random.reshape(-1)
+        empty_x = torch.empty((0, in_features), device=device, dtype=torch.bfloat16)
+        empty_dy = torch.empty((0, out_features), device=device, dtype=torch.bfloat16)
+        for expert in range(shape[0]):
+            start = expert * expert_elements
+            stop = start + expert_elements
+            selected_id = fused_rows[expert]
+            if selected_id is None:
+                x, dy, selected_id = empty_x, empty_dy, None
+            else:
+                x, dy, selected_id = producer.mxfp4_fused_k1_operands(expert, selected_id)
+            prior_slice = None if prior is None else prior[start:stop]
+            fused_epilogue(
+                x,
+                dy,
+                selected_id,
+                scale_lut,
+                random_flat[start:stop],
+                prior_slice,
+                output[start:stop].view(out_features, in_features),
+            )
+        # Surface asynchronous kernel failures before consuming the preview.
+        torch.cuda.current_stream(device).synchronize()
+        streams._commit_preview(stream, pending_counter)
+        return result
+
     chunk_rows = min(blocks, max(1, _GRADIENT_CHUNK_ELEMENTS // size))
     buffer = torch.empty((chunk_rows, size), device=device, dtype=torch.float32)
     tile_reader = {
@@ -472,14 +547,6 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
         "size": size,
         "buffer": buffer,
     }
-    # Keep the reference's one full-shape named draw while allowing a failed
-    # producer to leave its counter untouched.
-    random, pending_counter = streams._preview_uniform(
-        (blocks, size), device=device, stream=stream,
-    )
-    result = torch.empty(shape, device=device, dtype=torch.float32)
-    output = result.reshape(-1)
-    prior = None if previous is None else previous.reshape(-1)
     produced = 0
     nonfinite = False
     for first, valid, rows in _iter_canonical_chunks(producer, **tile_reader):

@@ -158,3 +158,97 @@ def test_mxfp4_gradient_epilogue_cuda_matches_stochastic_reference():
         prior = torch.linspace(-0.25, 0.25, valid, dtype=torch.float32, device=device)
         accumulated = mxfp4_gradient_epilogue(rows, scale, random, prior, valid=valid)
         torch.testing.assert_close(accumulated, prior + decoded, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote GPU lease",
+)
+def test_mxfp4_rank_one_dw_fused_epilogue_cuda_matches_staged_bits():
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import _decode_e2m1
+    from mirai.core.training.objectives.fp4_gradient_epilogue_triton import (
+        mxfp4_dw_fused_k1_epilogue,
+    )
+    from mirai.core.training.objectives.fp4_training_recipe import (
+        _gradient_scale_from_maxima,
+        stochastic_e2m1,
+    )
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    device = torch.device("cuda")
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("requires CUDA SM80 or newer")
+    root = Path(__file__).resolve().parents[5]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0):
+        output_width, input_width = 3, 96
+        magnitude_bits = torch.arange(1 << 15, dtype=torch.int32, device=device).to(torch.uint16)
+        bf16_magnitudes = magnitude_bits.view(torch.bfloat16).float()
+        bf16_magnitudes = torch.where(
+            torch.isfinite(bf16_magnitudes), bf16_magnitudes, torch.ones_like(bf16_magnitudes),
+        )
+        scale_lut = _gradient_scale_from_maxima(bf16_magnitudes, "mxfp4").contiguous()
+
+        x = torch.ones((1, input_width), dtype=torch.bfloat16, device=device)
+        # Adjacent BF16 values below, at, and above 6 exercise the E8M0 jump.
+        x[0, :32] = torch.tensor(5.96875, dtype=torch.bfloat16, device=device)
+        x[0, 32:64] = torch.tensor(6.0, dtype=torch.bfloat16, device=device)
+        x[0, 64:] = torch.tensor(6.03125, dtype=torch.bfloat16, device=device)
+        x[0, 1] = -0.125
+        x[0, 2] = 0.0
+        dy = torch.tensor([[1.0, 2.0, -1.0]], dtype=torch.bfloat16, device=device)
+        random = torch.full((output_width * input_width,), 0.5, dtype=torch.float32, device=device)
+
+        product = dy[0].float()[:, None] * x[0].float()[None, :]
+        product = product + 0.0
+        leaf = product.to(torch.bfloat16).float()
+        assert not torch.signbit(leaf[2, 2]).item()
+        blocks = leaf.reshape(-1, 32)
+        maxima = blocks.abs().amax(dim=1)
+        scales = _gradient_scale_from_maxima(maxima, "mxfp4")
+        expected_threshold_scales = torch.tensor(
+            [1.0, 1.0, 2.0, 2.0, 2.0, 4.0, 1.0, 1.0, 2.0],
+            dtype=torch.float32,
+            device=device,
+        )
+        torch.testing.assert_close(scales, expected_threshold_scales, rtol=0, atol=0)
+
+        normalized = blocks / scales[:, None]
+        codes = stochastic_e2m1(normalized, random.reshape(-1, 32))
+        decoded = (_decode_e2m1(codes) * scales[:, None]).reshape(output_width, input_width)
+        assert torch.signbit(decoded[0, 1]).item()
+
+        output = torch.empty((output_width, input_width), dtype=torch.float32, device=device)
+        returned = mxfp4_dw_fused_k1_epilogue(
+            x, dy, 0, scale_lut, random, None, output,
+        )
+        assert returned.data_ptr() == output.data_ptr()
+        assert torch.equal(returned.view(torch.int32), decoded.contiguous().view(torch.int32))
+
+        prior = torch.linspace(
+            -0.25, 0.25, output_width * input_width, dtype=torch.float32, device=device,
+        ).reshape(output_width, input_width)
+        prior[0, 0] = -0.0
+        expected_accumulated = prior + decoded
+        accumulated_output = torch.empty_like(output)
+        accumulated = mxfp4_dw_fused_k1_epilogue(
+            x, dy, 0, scale_lut, random, prior.reshape(-1), accumulated_output,
+        )
+        assert accumulated.data_ptr() == accumulated_output.data_ptr()
+        assert torch.equal(
+            accumulated.view(torch.int32), expected_accumulated.contiguous().view(torch.int32),
+        )
+
+        absent_x = torch.empty((0, input_width), dtype=torch.bfloat16, device=device)
+        absent_dy = torch.empty((0, output_width), dtype=torch.bfloat16, device=device)
+        absent_random = torch.zeros_like(random)
+        absent_prior = torch.linspace(
+            -0.25, 0.25, output_width * input_width, dtype=torch.float32, device=device,
+        )
+        absent_prior[0] = -0.0
+        absent_output = torch.empty_like(output)
+        absent = mxfp4_dw_fused_k1_epilogue(
+            absent_x, absent_dy, None, scale_lut, absent_random, absent_prior, absent_output,
+        )
+        absent_reference = absent_prior.reshape(output_width, input_width) + torch.zeros_like(output)
+        assert absent.data_ptr() == absent_output.data_ptr()
+        assert torch.equal(absent.view(torch.int32), absent_reference.view(torch.int32))

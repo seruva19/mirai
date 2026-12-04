@@ -284,6 +284,7 @@ class _GroupedNativeGradientTileProducer:
             _validated_grouped_native_operands(activations, grad_outputs, expert_ids, device)
         )
         self._entries = {expert: (x, dy) for expert, x, dy in self._entries}
+        self._fused_k1_rows: dict[int, torch.Tensor] | None = None
         if self._in_features and self._in_features != shape[2]:
             raise ValueError("LRMoE tile producer input width does not match the gradient")
         if self._out_features and self._out_features != shape[1]:
@@ -307,11 +308,107 @@ class _GroupedNativeGradientTileProducer:
             for in_start in range(0, in_features, tile_elements):
                 yield out_row, out_row + 1, in_start, min(in_features, in_start + tile_elements)
 
-    def _selected_rows(self, x, dy):
+    def _selected_rows(self, x, dy, expert=None):
+        if (expert is not None and self._fused_k1_rows is not None
+                and expert in self._fused_k1_rows):
+            return self._fused_k1_rows[expert]
         keep = min(x.shape[0], math.ceil(x.shape[0] * self.fraction))
         if not keep:
-            return torch.empty(0, dtype=torch.int64, device=self.device)
-        return _rank_native_rows(x, dy, keep, 0)
+            chosen = torch.empty(0, dtype=torch.int64, device=self.device)
+        else:
+            chosen = _rank_native_rows(x, dy, keep, 0)
+        if expert is not None and self._fused_k1_rows is not None:
+            self._fused_k1_rows[expert] = chosen
+        return chosen
+
+    def _reference_single_chunk_fits(self) -> bool:
+        element_bytes = torch.empty((), dtype=self._compute_dtype).element_size()
+        for out_start, out_stop, in_start, in_stop in self._spans(
+            self.shape[1], self.shape[2], self.max_tile_elements,
+        ):
+            rows = out_stop - out_start
+            width = in_stop - in_start
+            output_bytes = rows * width * element_bytes
+            row_bytes = (width + rows) * element_bytes
+            # One selected row must fit the reference producer's direct mm path.
+            available = _GROUPED_STAGING_BYTES - 2 * output_bytes - 8
+            if row_bytes <= 0 or available // row_bytes < 1:
+                return False
+        return True
+
+    def prepare_mxfp4_fused_k1(self) -> dict[int, int | None] | None:
+        """Admit the whole bank before the accumulator draws randomness."""
+        if (self.device.type != "cuda" or self.dtype != torch.bfloat16
+                or self._compute_dtype != torch.float32 or self.shape[2] % 32):
+            return None
+        if torch.cuda.get_device_capability(self.device) < (8, 0):
+            return None
+        if self._selected_ids is not None and any(
+            expert not in self._selected_ids for expert in self._entries
+        ):
+            return None
+        if any(expert < 0 or expert >= self.shape[0] for expert in self._entries):
+            return None
+        for x, dy in self._entries.values():
+            if (x.layout != torch.strided or dy.layout != torch.strided
+                    or x.dtype != torch.bfloat16 or dy.dtype != torch.bfloat16
+                    or x.device != self.device or dy.device != self.device):
+                return None
+
+        has_selected_rows = any(
+            min(x.shape[0], math.ceil(x.shape[0] * self.fraction)) > 0
+            for x, _dy in self._entries.values()
+        )
+        if has_selected_rows and not self._reference_single_chunk_fits():
+            return None
+        self._fused_k1_rows = {}
+        selected_ids: dict[int, int | None] = {expert: None for expert in range(self.shape[0])}
+        # BF16 products within this range are normal and exact in FP32, with
+        # at most 16 significant bits and no reduction-order dependence.
+        lower, upper = 2.0**-30, 2.0**30
+        for expert, (x, dy) in self._entries.items():
+            keep = min(x.shape[0], math.ceil(x.shape[0] * self.fraction))
+            if keep > 1:
+                return None
+            chosen = self._selected_rows(x, dy, expert)
+            if chosen.numel() != keep:
+                return None
+            if not keep:
+                continue
+            x_row = x.detach().index_select(0, chosen).float().abs()
+            dy_row = dy.detach().index_select(0, chosen).float().abs()
+            x_valid = torch.isfinite(x_row) & (
+                (x_row == 0) | ((x_row >= lower) & (x_row <= upper))
+            )
+            dy_valid = torch.isfinite(dy_row) & (
+                (dy_row == 0) | ((dy_row >= lower) & (dy_row <= upper))
+            )
+            if not bool((x_valid.all() & dy_valid.all()).item()):
+                return None
+            selected_ids[expert] = 0
+        return selected_ids
+
+    def mxfp4_fused_k1_operands(self, expert: int, selected_id: int | None):
+        """Return contiguous, detached kernel operands without copying a bank."""
+        in_features, out_features = self.shape[2], self.shape[1]
+        entry = self._entries.get(expert)
+        if entry is None or selected_id is None:
+            return (
+                torch.empty((0, in_features), device=self.device, dtype=torch.bfloat16),
+                torch.empty((0, out_features), device=self.device, dtype=torch.bfloat16),
+                None,
+            )
+        x, dy = entry
+        chosen = self._fused_k1_rows.get(expert) if self._fused_k1_rows is not None else None
+        if chosen is None or chosen.numel() != 1:
+            raise RuntimeError("fused MXFP4 dW selection is unavailable")
+        # index_select copies only the retained row, even when the saved source
+        # has noncontiguous strides; the Triton ABI never receives a bank copy.
+        return (
+            x.detach().index_select(0, chosen),
+            dy.detach().index_select(0, chosen),
+            0,
+        )
 
     @torch.no_grad()
     def _compute_span(self, x, dy, chosen, out_start, out_stop, in_start, in_stop):
@@ -363,7 +460,7 @@ class _GroupedNativeGradientTileProducer:
             if entry is not None and self._selected_ids is not None and expert not in self._selected_ids:
                 full = _full_native_weight_gradient(*entry, self.dtype)
             elif entry is not None:
-                chosen = self._selected_rows(*entry)
+                chosen = self._selected_rows(entry[0], entry[1], expert)
             try:
                 for out_start, out_stop, in_start, in_stop in self._spans(
                     out_features, in_features, self.max_tile_elements,
