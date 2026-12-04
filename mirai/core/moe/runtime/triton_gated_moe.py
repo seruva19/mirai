@@ -271,6 +271,7 @@ class TritonPDLGatedKernel:
             BN=block_n,
             BK=block_k,
             num_warps=4,
+            launch_pdl=True,
         )
         _gated_activation_consumer[grid](
             gate,
