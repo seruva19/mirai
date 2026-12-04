@@ -735,7 +735,10 @@ def exercise_native_grouped_mixed_fp4(monkeypatch, format, *, device, dtype, aut
 
         patch.setattr(torch, "zeros", guarded_zeros)
         for key, accumulator in zip(("w1", "w2", "w3"), accumulators):
-            add_tiles = accumulator.add_tiles
+            add_tiles_method = (
+                "_add_trusted_mxfp4_tiles" if format == "mxfp4" else "add_tiles"
+            )
+            add_tiles = getattr(accumulator, add_tiles_method)
 
             def capture(producer, key=key, add_tiles=add_tiles):
                 captured[key] = torch.cat([tile.values.clone() for tile in producer.iter_tiles()]).reshape(
@@ -743,7 +746,7 @@ def exercise_native_grouped_mixed_fp4(monkeypatch, format, *, device, dtype, aut
                 )
                 add_tiles(producer)
 
-            patch.setattr(accumulator, "add_tiles", capture)
+            patch.setattr(accumulator, add_tiles_method, capture)
 
         def before_backward():
             assert all(registry.ticket_for(weight) is not None for weight in weights)
