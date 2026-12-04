@@ -694,7 +694,10 @@ configuration and compatibility rules are documented in
   see [`moe_gemm_backend_forward`](CONFIG_REFERENCE.md#moe_gemm_backend_forward).
 - **Gated expert MLP reference** — An experimental CPU path evaluates resident
   INT8, MXFP4, or NVFP4 routed experts and deterministic LoRA with per-expert
-  backward recomputation. Native fused and PDL kernels are not provided.
+  backward recomputation.
+- **Experimental Triton PDL SwiGLU7/SiLU gated MoE** — Select `triton_pdl` for
+  BF16 inference with a dependent activation launch on supported CUDA devices.
+  See [`moe_fused_gated_mlp_backend`](CONFIG_REFERENCE.md#moe_fused_gated_mlp_backend).
 - **Experimental PyTorch GEMM and graph options** — Optional public grouped
   weight gradients, FP8 residual accumulation, and compiler budget settings
   are selected through configuration and checked against runtime capabilities.

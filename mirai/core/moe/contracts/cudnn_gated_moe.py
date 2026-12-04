@@ -28,14 +28,20 @@ def test_backend_is_explicit_and_preserves_boolean_reference():
     assert MoEOptimizationPolicy.from_memory_config(reference).moe_fused_gated_mlp_backend == "reference"
     cuda = TrainingConfig.from_dict({"memory": {**memory, "moe_fused_gated_mlp_backend": "cudnn"}}).memory
     assert MoEOptimizationPolicy.from_memory_config(cuda).moe_fused_gated_mlp_backend == "cudnn"
+    triton_pdl = TrainingConfig.from_dict(
+        {"memory": {**memory, "moe_fused_gated_mlp_backend": "triton_pdl"}}
+    ).memory
+    assert MoEOptimizationPolicy.from_memory_config(triton_pdl).moe_fused_gated_mlp_backend == "triton_pdl"
     packed = TrainingConfig.from_dict({"memory": {**memory, "moe_fused_gated_mlp_backend": "cudnn_packed"}}).memory
     assert MoEOptimizationPolicy.from_memory_config(packed).moe_fused_gated_mlp_backend == "cudnn_packed"
     with pytest.raises(ValueError, match="requires memory.moe_fused_gated_mlp"):
         TrainingConfig.from_dict({"memory": {"moe_fused_gated_mlp_backend": "cudnn"}})
-    with pytest.raises(ValueError, match="reference, cudnn, or cudnn_packed"):
+    with pytest.raises(ValueError, match="reference, cudnn, cudnn_packed, or triton_pdl"):
         MoEOptimizationPolicy(moe_fused_gated_mlp=True, moe_fused_gated_mlp_backend="unknown")
     with pytest.raises(ValueError, match="requires memory.moe_fused_gated_mlp"):
         MoEOptimizationPolicy(moe_fused_gated_mlp_backend="cudnn")
+    with pytest.raises(ValueError, match="requires memory.moe_fused_gated_mlp"):
+        MoEOptimizationPolicy(moe_fused_gated_mlp_backend="triton_pdl")
 
 
 def test_provider_requires_exact_package_version(monkeypatch):

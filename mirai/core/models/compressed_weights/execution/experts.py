@@ -2455,8 +2455,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         from mirai.core.moe.runtime.relay_recompute import RelayAdapterState, snapshot_packed_buffers
         from mirai.core.moe.runtime.routed_gemm import RoutedGroupLayout
 
-        if tokens.device.type != "cpu":
-            raise RuntimeError("memory.moe_fused_gated_mlp currently supports the CPU reference only; no CUDA provider is registered.")
+        backend = policy.moe_fused_gated_mlp_backend
+        if tokens.device.type != "cpu" and backend != "triton_pdl":
+            raise RuntimeError(
+                "memory.moe_fused_gated_mlp currently supports the CPU reference only; "
+                "no CUDA provider is registered."
+            )
         if (
             self._quant_format not in {"int8", "mxfp4", "nvfp4"} or not self.is_fully_loaded()
             or self._packed_source is not None or self._physical_weight_provider is not None
@@ -2509,6 +2513,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         order = indices.argsort(stable=True)
         boundaries = torch.bincount(indices, minlength=self.num_experts).cumsum(0).to(torch.int32)
         layout = RoutedGroupLayout(boundaries, order, int(tokens.shape[0]), int(top_indices.shape[1]), self.num_experts)
+        if backend == "triton_pdl":
+            from mirai.core.moe.runtime.triton_gated_moe import gated_moe_triton_pdl
+
+            return gated_moe_triton_pdl(
+                tokens, top_scores, layout, self.expert_mlp_spec, source, loras=tuple(loras)
+            )
         return gated_moe_recompute(tokens, top_scores, layout, self.expert_mlp_spec, source, loras=tuple(loras))
 
     def _run_relay_routed(self, tokens, top_scores, top_indices):

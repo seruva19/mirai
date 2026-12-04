@@ -4315,10 +4315,10 @@ class TrainingConfig:
             or optimizer.in_backward_expert_step or bool(memory_cfg.expert_precision_plan_path.strip())
         ):
             raise ConfigError("INT8 MXFP4 requires uniform compressed MXFP4 direct-routed experts, the grouped reference backend and standard autograd without conflicting expert overrides.")
-        if memory_cfg.moe_fused_gated_mlp_backend not in {"reference", "cudnn", "cudnn_packed"}:
-            raise ConfigError("memory.moe_fused_gated_mlp_backend must be reference, cudnn, or cudnn_packed.")
-        if memory_cfg.moe_fused_gated_mlp_backend in {"cudnn", "cudnn_packed"} and not memory_cfg.moe_fused_gated_mlp:
-            raise ConfigError("memory.moe_fused_gated_mlp_backend='cudnn' or 'cudnn_packed' requires memory.moe_fused_gated_mlp=true.")
+        if memory_cfg.moe_fused_gated_mlp_backend not in {"reference", "cudnn", "cudnn_packed", "triton_pdl"}:
+            raise ConfigError("memory.moe_fused_gated_mlp_backend must be reference, cudnn, cudnn_packed, or triton_pdl.")
+        if memory_cfg.moe_fused_gated_mlp_backend in {"cudnn", "cudnn_packed", "triton_pdl"} and not memory_cfg.moe_fused_gated_mlp:
+            raise ConfigError("memory.moe_fused_gated_mlp_backend='cudnn', 'cudnn_packed', or 'triton_pdl' requires memory.moe_fused_gated_mlp=true.")
         if memory_cfg.moe_fused_gated_mlp and (
             memory_cfg.frozen_weight_quantization.strip().lower() not in {"int8", "mxfp4", "nvfp4"}
             or memory_cfg.expert_weight_access.strip().lower() not in {"active_dequant", "chunked_dequant"}

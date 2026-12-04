@@ -6893,6 +6893,14 @@ NVFP4 requires the standard scale rule and identical global scales for gate and
 up for each expert. The down projection uses the existing BF16 path. The
 packed option quantizes activations before the fused projection.
 
+The experimental `"triton_pdl"` backend runs BF16 SiLU or SwiGLU7 inference
+on supported CUDA SM90, SM100, and SM120 devices. It dequantizes
+one active expert at a time and uses a Triton projection producer and a
+same-stream activation consumer with a programmatic dependency. The down
+projection uses the existing BF16 linear operation. This backend requires
+Triton GDC and `launch_pdl`, and rejects gradients, LoRA, autocast, CUDA graph
+capture, masked routes, and ragged intermediate widths.
+
 ### `pytorch_grouped_mm_dw`
 
 - **Type:** bool
