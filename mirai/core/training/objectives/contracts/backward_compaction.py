@@ -650,7 +650,24 @@ def _fp4_registry(weights, format, seed):
     return FP32GradientProducerRegistry(targets), accumulators, streams
 
 
-def exercise_native_grouped_tiled_fp4_matches_dense_harvest(format, *, device, dtype=torch.float32):
+def exercise_native_grouped_tiled_fp4_matches_dense_harvest(
+    format, *, device, dtype=torch.float32, monkeypatch,
+):
+    from mirai.core.training.objectives import backward_compaction as compaction
+
+    producer_iterations = {}
+    producer_refs = {}
+    original_iter_tiles = compaction._GroupedNativeGradientTileProducer.iter_tiles
+
+    def count_producer_passes(producer):
+        key = id(producer)
+        producer_refs[key] = producer
+        producer_iterations[key] = producer_iterations.get(key, 0) + 1
+        yield from original_iter_tiles(producer)
+
+    monkeypatch.setattr(
+        compaction._GroupedNativeGradientTileProducer, "iter_tiles", count_producer_passes,
+    )
     tiled, _ = _native_block(enabled=True, dtype=dtype, device=device, selected_ids=(0, 1, 2))
     reference, _ = _native_block(enabled=True, dtype=dtype, device=device, selected_ids=(0, 1, 2))
     for block in (tiled, reference):
@@ -660,6 +677,10 @@ def exercise_native_grouped_tiled_fp4_matches_dense_harvest(format, *, device, d
     actual = _tiled_fp4_pass(tiled, .5, registry)
     assert all(grad is None for grad in actual[4])
     assert all(accumulator.count == 1 and not accumulator.overflow for accumulator in accumulators)
+    expected_passes = 1 if format == "mxfp4" else 2
+    assert len(producer_refs) == 3
+    assert len(producer_iterations) == 3
+    assert set(producer_iterations.values()) == {expected_passes}
 
     expected = _tiled_fp4_pass(reference, .5)
     assert all(grad is not None for grad in expected[4])
@@ -678,8 +699,10 @@ def exercise_native_grouped_tiled_fp4_matches_dense_harvest(format, *, device, d
 
 
 @pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
-def test_native_grouped_tiled_fp4_matches_dense_harvest_cpu(format):
-    exercise_native_grouped_tiled_fp4_matches_dense_harvest(format, device="cpu")
+def test_native_grouped_tiled_fp4_matches_dense_harvest_cpu(format, monkeypatch):
+    exercise_native_grouped_tiled_fp4_matches_dense_harvest(
+        format, device="cpu", monkeypatch=monkeypatch,
+    )
 
 
 def exercise_native_grouped_mixed_fp4(monkeypatch, format, *, device, dtype, autocast):

@@ -694,6 +694,26 @@ class _DenseSliceProducer:
             yield CanonicalGradientTile(start, self._flat[start:stop].clone())
 
 
+def _produce_trusted_lrmoe_tiles(accumulator, producer):
+    from mirai.core.training.objectives.fp4_training_recipe import (
+        FP32GradientProducerRegistry,
+        FP32GradientProducerTarget,
+        _TRUSTED_LRMOE_MXFP4_PRODUCER,
+    )
+
+    producer._mxfp4_single_pass_token = _TRUSTED_LRMOE_MXFP4_PRODUCER
+    parameter = nn.Parameter(torch.zeros(
+        producer.shape, device=producer.device, dtype=producer.dtype,
+    ))
+    registry = FP32GradientProducerRegistry([
+        FP32GradientProducerTarget(parameter, accumulator),
+    ])
+    registry.note_projection(parameter)
+    ticket = registry.ticket_for(parameter)
+    assert ticket is not None
+    registry.produce(ticket, producer)
+
+
 @pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
 @pytest.mark.parametrize("shape", [(19, 35), (3, 5, 11)])
 def test_canonical_tile_accumulation_bitwise_matches_dense_reference(format, shape):
@@ -714,6 +734,91 @@ def test_canonical_tile_accumulation_bitwise_matches_dense_reference(format, sha
         assert torch.equal(tiled.buffer.view(torch.int32), reference.buffer.view(torch.int32))
         assert tiled.count == reference.count and not tiled.overflow
     assert tiled_streams.state_dict() == reference_streams.state_dict()
+
+
+@pytest.mark.parametrize(("format", "iterations"), [("mxfp4", 1), ("nvfp4", 2)])
+def test_trusted_lrmoe_tiles_match_dense_reference_with_format_specific_pass_count(format, iterations):
+    shape = (3, 5, 37)
+    generator = torch.Generator().manual_seed(307)
+    parts = [torch.randn(shape, generator=generator) * scale for scale in (0.25, -0.5, 0.125)]
+    reference_streams = RandomStreams(719)
+    reference = FP32GradientAccumulator(format, reference_streams, "lrmoe")
+    tiled_streams = RandomStreams(719)
+    tiled = FP32GradientAccumulator(format, tiled_streams, "lrmoe")
+    for part in parts:
+        reference.add(part)
+        producer = _DenseSliceProducer(part, 47)
+        _produce_trusted_lrmoe_tiles(tiled, producer)
+        assert producer.iterations == iterations
+        assert torch.equal(tiled.buffer.view(torch.int32), reference.buffer.view(torch.int32))
+        assert tiled.count == reference.count and not tiled.overflow
+        assert tiled_streams.state_dict() == reference_streams.state_dict()
+
+
+@pytest.mark.parametrize("failure", ["nonfinite", "partial", "exception"])
+def test_trusted_lrmoe_mxfp4_failure_preserves_transaction_and_stream(failure):
+    from mirai.core.training.objectives.fp4_training_recipe import CanonicalGradientTile
+
+    gradient = torch.linspace(-1, 1, 4 * 32)
+    streams = RandomStreams(811)
+    accumulator = FP32GradientAccumulator("mxfp4", streams, "lrmoe")
+    accumulator.add(gradient * 0.25)
+    saved_buffer = accumulator.buffer
+    saved_values = saved_buffer.clone()
+    saved_state = streams.state_dict()
+    saved_version = accumulator.transaction_version
+
+    if failure == "nonfinite":
+        bad = gradient.clone()
+        bad[-1] = float("nan")
+        producer = _DenseSliceProducer(bad, 32)
+    elif failure == "partial":
+        class PartialProducer(_DenseSliceProducer):
+            def iter_tiles(self):
+                self.iterations += 1
+                yield CanonicalGradientTile(0, self._flat[:32].clone())
+
+        producer = PartialProducer(gradient, 32)
+    else:
+        class RaisingProducer(_DenseSliceProducer):
+            def iter_tiles(self):
+                self.iterations += 1
+                yield CanonicalGradientTile(0, self._flat[:32].clone())
+                raise RuntimeError("LRMoE tile producer failed")
+
+        producer = RaisingProducer(gradient, 32)
+
+    if failure == "nonfinite":
+        _produce_trusted_lrmoe_tiles(accumulator, producer)
+        assert accumulator.buffer is None and accumulator.count == 0 and accumulator.overflow
+        assert accumulator.transaction_version == saved_version + 1
+    else:
+        message = "ended before covering" if failure == "partial" else "producer failed"
+        error = ValueError if failure == "partial" else RuntimeError
+        with pytest.raises(error, match=message):
+            _produce_trusted_lrmoe_tiles(accumulator, producer)
+        assert accumulator.buffer is saved_buffer
+        assert torch.equal(accumulator.buffer.view(torch.int32), saved_values.view(torch.int32))
+        assert accumulator.count == 1 and not accumulator.overflow
+        assert accumulator.transaction_version == saved_version
+    assert producer.iterations == 1
+    assert streams.state_dict() == saved_state
+
+
+def test_trusted_lrmoe_mxfp4_completed_draw_is_kept_on_accumulator_overflow():
+    gradient = torch.full((64,), 2.3e38, dtype=torch.float32)
+    streams = RandomStreams(823)
+    accumulator = FP32GradientAccumulator("mxfp4", streams, "lrmoe")
+    accumulator.buffer = torch.full_like(gradient, 2.0e38)
+    accumulator.count = 1
+    accumulator._state_changed()
+    saved_version = accumulator.transaction_version
+
+    _produce_trusted_lrmoe_tiles(accumulator, _DenseSliceProducer(gradient, 32))
+
+    assert accumulator.buffer is None and accumulator.count == 0 and accumulator.overflow
+    assert accumulator.transaction_version == saved_version + 2
+    assert streams.state_dict()["counters"]["lrmoe"] == 1
 
 
 @pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
@@ -986,7 +1091,9 @@ def test_fp32_producer_registry_enforces_single_use_ticket_state_and_close():
     assert ticket is not None
     assert registry.ticket_for(other) is None
     gradient = torch.linspace(-1, 1, 4)
-    registry.produce(ticket, _DenseSliceProducer(gradient, 2))
+    producer = _DenseSliceProducer(gradient, 2)
+    registry.produce(ticket, producer)
+    assert producer.iterations == 2
     assert accumulators[0].count == 0 and accumulators[1].count == 1
     with pytest.raises(RuntimeError, match="one contribution"):
         registry.produce(registry.ticket_for(second), _DenseSliceProducer(gradient, 2))

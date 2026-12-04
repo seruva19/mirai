@@ -2935,9 +2935,15 @@ streams on resume without consuming the model's RNG stream.
 
 For supported native LRMoE selected-expert projections, the accumulator
 assembles row-major dW tiles into bounded, block-aligned chunks across tile
-boundaries. A first pass checks finiteness and computes the global scale when
-needed. A second pass recomputes and quantizes the chunks, checks their block
-maxima, and updates the FP32 buffer without a full raw dW buffer. Other parameters
+boundaries. The trusted production MXFP4 path computes each 32-value E8M0 scale
+and quantizes its chunk in one pass; the global named random draw retains the
+reference shape and stream, with its counter committed only after finite tile
+production completes. Raw non-finite tiles and producer failures do not advance
+that counter; overflow after FP32 accumulation retains the completed draw.
+NVFP4 retains its first pass for the tensorwise global scale and a second pass
+that recomputes and checks block maxima. Generic replayable producers keep the
+two-pass replay-divergence contract. Both paths update the FP32 buffer without
+materializing a raw full dW. Other parameters
 use the usual materialized-gradient path. Both paths use eager operations.
 The modes require deferred optimizer updates and device-resident gradients
 and optimizer state. They exclude

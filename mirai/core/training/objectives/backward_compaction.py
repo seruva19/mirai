@@ -262,6 +262,10 @@ class _GroupedNativeGradientTileProducer:
 
     def __init__(self, activations, grad_outputs, expert_ids, fraction, weight_shape,
                  weight_dtype, device, selected_ids=None) -> None:
+        from mirai.core.training.objectives.fp4_training_recipe import (
+            _TRUSTED_LRMOE_MXFP4_PRODUCER,
+        )
+
         shape = tuple(int(value) for value in weight_shape)
         if (len(shape) != 3 or any(value <= 0 for value in shape)
                 or not isinstance(weight_dtype, torch.dtype)
@@ -273,6 +277,7 @@ class _GroupedNativeGradientTileProducer:
         self.shape = shape
         self.device = device
         self.dtype = weight_dtype
+        self._mxfp4_single_pass_token = _TRUSTED_LRMOE_MXFP4_PRODUCER
         self.fraction = float(fraction)
         self._selected_ids = None if selected_ids is None else frozenset(selected_ids)
         self._entries, self._compute_dtype, self._in_features, self._out_features = (

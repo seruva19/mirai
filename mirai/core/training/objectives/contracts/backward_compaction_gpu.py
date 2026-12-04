@@ -85,8 +85,10 @@ def test_native_grouped_cuda_streamed_ranking_preserves_gradients(dtype, monkeyp
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the configured remote GPU")
 @pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_native_grouped_tiled_fp4_matches_dense_harvest_cuda(format, dtype):
-    exercise_native_grouped_tiled_fp4_matches_dense_harvest(format, device="cuda", dtype=dtype)
+def test_native_grouped_tiled_fp4_matches_dense_harvest_cuda(format, dtype, monkeypatch):
+    exercise_native_grouped_tiled_fp4_matches_dense_harvest(
+        format, device="cuda", dtype=dtype, monkeypatch=monkeypatch,
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the configured remote GPU")
