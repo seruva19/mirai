@@ -98,6 +98,7 @@ ATTENTION_BACKEND_SPECS = {
     "nvfp4_vsqa": AttentionBackendSpec("nvfp4_vsqa", "lowbit_reference"),
     "nvfp4_vsqa_native_qk": AttentionBackendSpec("nvfp4_vsqa_native_qk", "lowbit_native_qk"),
     "nvfp4_vsqa_compiled_efq": AttentionBackendSpec("nvfp4_vsqa_compiled_efq", "lowbit_native_compiled_efq"),
+    "nvfp4_vsqa_triton_efq": AttentionBackendSpec("nvfp4_vsqa_triton_efq", "lowbit_native_triton_efq"),
     "qk4v8_mpfa": AttentionBackendSpec("qk4v8_mpfa", "lowbit_reference"),
     "qk4v8_mpfa_native": AttentionBackendSpec("qk4v8_mpfa_native", "lowbit_native_mpfa"),
     "nvfp4_vsqa_cuda": AttentionBackendSpec("nvfp4_vsqa_cuda", "lowbit_kernel"),
@@ -111,7 +112,7 @@ ATTENTION_BACKEND_SPECS = {
     ),
 }
 ALLOWED_ATTENTION_BACKENDS = frozenset(ATTENTION_BACKEND_SPECS)
-VSQA_BACKENDS = frozenset({"nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq", "nvfp4_vsqa_cuda"})
+VSQA_BACKENDS = frozenset({"nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq", "nvfp4_vsqa_triton_efq", "nvfp4_vsqa_cuda"})
 _SAGE_CAPABILITIES = {
     "sage": {(8, 0), (8, 6), (8, 9), (9, 0)},
     "sage2": {(8, 9), (9, 0), (12, 0), (12, 1)},
@@ -120,7 +121,7 @@ _LOWBIT_BACKENDS = frozenset({"vc_fp8", "mx_fp4", "mx_fp4_native_qk",
                               "mx_fp4_sequence_v", "mx_fp4_sequence_v_native",
                               "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_triton_fused",
                               "mx_fp4_sequence_v_cuda", "vc_fp8_cuda", "mx_fp4_cuda",
-                              "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq",
+                              "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq", "nvfp4_vsqa_triton_efq",
                               "qk4v8_mpfa", "qk4v8_mpfa_native",
                               "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"})
 
@@ -128,7 +129,7 @@ _LOWBIT_BACKENDS = frozenset({"vc_fp8", "mx_fp4", "mx_fp4_native_qk",
 def _lowbit_policy(name: str, *, vsqa: VSQARequest | None = None):
     from mirai.core.models.lowbit_dit_attention import LowBitAttentionPolicy, LowBitMode
 
-    if name in {"nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq"}:
+    if name in {"nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq", "nvfp4_vsqa_triton_efq"}:
         mode = "nvfp4_vsqa"
     elif name == "mx_fp4_native_qk":
         mode = "mx_fp4"
@@ -242,6 +243,13 @@ def attention_backend_status(
         available, reason = native_vsqa_compiled_efq_status(torch.device(device))
         if available and varlen:
             available, reason = False, "compiled EFQ requires a fixed-length video layout and learned gate"
+        return AttentionBackendStatus(resolved, available, reason, capability)
+    if spec.engine == "lowbit_native_triton_efq":
+        from mirai.core.models.nvfp4_sparse_attention import native_vsqa_triton_efq_status
+
+        available, reason = native_vsqa_triton_efq_status(torch.device(device))
+        if available and varlen:
+            available, reason = False, "Triton EFQ/PV requires a fixed-length video layout and learned gate"
         return AttentionBackendStatus(resolved, available, reason, capability)
     if spec.engine == "lowbit_native_mxfp4":
         from mirai.core.models.lowbit_dit_attention import native_mxfp4_attention_status
@@ -604,6 +612,9 @@ def dispatch_attention(
         elif name == "nvfp4_vsqa_compiled_efq":
             from mirai.core.models.nvfp4_sparse_attention import native_vsqa_compiled_efq_attention
             function = native_vsqa_compiled_efq_attention
+        elif name == "nvfp4_vsqa_triton_efq":
+            from mirai.core.models.nvfp4_sparse_attention import native_vsqa_triton_efq_attention
+            function = native_vsqa_triton_efq_attention
         elif name == "qk4v8_mpfa_native":
             from mirai.core.models.nvfp4_sparse_attention import native_mpfa_attention
             function = native_mpfa_attention
@@ -744,6 +755,8 @@ def dispatch_varlen_attention(
         raise ValueError("native VSQA QK requires a fixed-length video layout and learned gate")
     if name == "nvfp4_vsqa_compiled_efq":
         raise ValueError("compiled EFQ requires a fixed-length video layout and learned gate")
+    if name == "nvfp4_vsqa_triton_efq":
+        raise ValueError("Triton EFQ/PV requires a fixed-length video layout and learned gate")
     if name in _LOWBIT_BACKENDS:
         from mirai.core.models.lowbit_dit_attention import lowbit_varlen_attention
 

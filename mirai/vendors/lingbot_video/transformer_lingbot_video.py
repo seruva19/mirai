@@ -414,7 +414,7 @@ class LingBotVideoAttention(nn.Module):
         vsqa_context=None,
     ):
         B, S, _ = x.shape
-        if self.backend in {"vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v", "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_cuda", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq", "qk4v8_mpfa", "qk4v8_mpfa_native", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
+        if self.backend in {"vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v", "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_cuda", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq", "nvfp4_vsqa_triton_efq", "qk4v8_mpfa", "qk4v8_mpfa_native", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
             if self.training or parallel_config is not None:
                 raise ValueError("Low-bit attention requires single-device inference.")
             if self.backend in VSQA_BACKENDS and _runtime_options(self).fused_qkv_linear:

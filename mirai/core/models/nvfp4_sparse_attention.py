@@ -177,6 +177,24 @@ def _compiled_efq_online_attention_update(state: OnlineAttentionState, scores: t
     return OnlineAttentionState(*updated)
 
 
+def _triton_efq_online_attention_update(state: OnlineAttentionState, scores: torch.Tensor,
+                                        values: torch.Tensor,
+                                        efq: EFQParameters = DEFAULT_EFQ_PARAMETERS) -> OnlineAttentionState:
+    _validate_online_attention_update(state, scores, values)
+    if scores.shape[-1] == 0:
+        return state
+    tensors = (state.row_max, state.denominator, state.numerator, scores, values)
+    if any(t.dtype != torch.float32 or t.device != scores.device for t in tensors):
+        raise ValueError("Triton EFQ recurrence requires same-device FP32 state, scores, and values")
+    from mirai.core.models.vsqa_efq_triton import update_vsqa_efq_block
+
+    updated = update_vsqa_efq_block(
+        state.row_max, state.denominator, state.numerator, scores, values,
+        tau=efq.tau, h=efq.h, microscale=efq.microscale,
+    )
+    return OnlineAttentionState(*updated)
+
+
 def online_attention_update(state: OnlineAttentionState, scores: torch.Tensor, values: torch.Tensor,
                             *, probability: str, efq: EFQParameters = DEFAULT_EFQ_PARAMETERS,
                             native_value_scale: torch.Tensor | None = None,
@@ -319,6 +337,18 @@ def native_vsqa_compiled_efq_status(device: torch.device) -> tuple[bool, str]:
     if _dynamo.config.suppress_errors:
         return False, "compiled EFQ requires torch._dynamo.config.suppress_errors=False"
     return True, "PyTorch SM120 block-scaled NVFP4 QK with compiled EFQ recurrence"
+
+
+def native_vsqa_triton_efq_status(device: torch.device) -> tuple[bool, str]:
+    """Report availability for explicit SM120 NVFP4 QK plus Triton EFQ."""
+    available, reason = native_vsqa_qk_status(torch.device(device))
+    if not available:
+        return False, reason
+    if importlib.util.find_spec("triton") is None:
+        return False, "Triton EFQ recurrence requires Triton"
+    if importlib.util.find_spec("mirai.core.models.vsqa_efq_triton") is None:
+        return False, "VSQA Triton EFQ kernel module is unavailable"
+    return True, "PyTorch SM120 block-scaled NVFP4 QK with Triton EFQ recurrence"
 
 
 def _native_fp4_qk_right_operand(key: _NVFP4Rows, *, batch: int, key_head: int,
@@ -531,10 +561,13 @@ def _vsqa_chunk_size(batch: int, heads: int, tokens: int, dim: int, value_dim: i
 
 def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
                            policy: LowBitAttentionPolicy, quantized: bool,
-                           native_qk: bool = False, compiled_efq: bool = False) -> torch.Tensor:
+                           native_qk: bool = False, compiled_efq: bool = False,
+                           triton_efq: bool = False) -> torch.Tensor:
     """Evaluate selected keys in their original online-attention tiles."""
     if compiled_efq and (not native_qk or not quantized):
         raise ValueError("compiled EFQ requires native VSQA QK with quantization enabled")
+    if triton_efq and (not native_qk or not quantized):
+        raise ValueError("Triton EFQ requires native VSQA QK with quantization enabled")
     request = policy.vsqa
     batch, tokens, heads, dim = query.shape
     value_dim = value.shape[-1]
@@ -649,6 +682,8 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
                             block_values = v[b:b + 1, h:h + 1, kstart:stop]
                             if compiled_efq:
                                 state = _compiled_efq_online_attention_update(state, scores, block_values)
+                            elif triton_efq:
+                                state = _triton_efq_online_attention_update(state, scores, block_values)
                             else:
                                 state = online_attention_update(
                                     state, scores, block_values, probability=probability,
@@ -685,13 +720,35 @@ def native_vsqa_compiled_efq_attention(query: torch.Tensor, key: torch.Tensor, v
         )
 
 
+def native_vsqa_triton_efq_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+                                     policy: LowBitAttentionPolicy,
+                                     attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Run native SM120 NVFP4 QK with a Triton EFQ block recurrence."""
+    _validate_native_vsqa_qk_request(query, key, value, policy=policy, attn_mask=attn_mask,
+                                    compiled_efq=False, triton_efq=True)
+    from mirai.core.models.vsqa_efq_triton import MAX_KEY_BLOCK, MAX_VALUE_CHANNELS
+
+    if min(policy.value_block_size, key.shape[1]) > MAX_KEY_BLOCK:
+        raise ValueError(f"Triton EFQ recurrence supports at most {MAX_KEY_BLOCK} keys per block")
+    if value.shape[-1] > MAX_VALUE_CHANNELS:
+        raise ValueError(f"Triton EFQ recurrence supports at most {MAX_VALUE_CHANNELS} value channels")
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _sparse_vsqa_reference(
+            query, key, value, policy=policy, quantized=True, native_qk=True, triton_efq=True,
+        )
+
+
 def _validate_native_vsqa_qk_request(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
                                      policy: LowBitAttentionPolicy,
                                      attn_mask: torch.Tensor | None,
-                                     compiled_efq: bool) -> None:
+                                     compiled_efq: bool,
+                                     triton_efq: bool = False) -> None:
     from mirai.core.models.lowbit_dit_attention import LowBitMode, _validate_inputs
 
-    label = "compiled EFQ" if compiled_efq else "native VSQA QK"
+    if compiled_efq and triton_efq:
+        raise ValueError("only one native VSQA EFQ recurrence may be selected")
+    label = ("Triton EFQ" if triton_efq else
+             "compiled EFQ" if compiled_efq else "native VSQA QK")
     if query.is_cuda and torch.cuda.is_current_stream_capturing():
         raise ValueError(f"{label} does not support CUDA graph capture")
     _validate_inputs(query, key, value)
@@ -703,7 +760,8 @@ def _validate_native_vsqa_qk_request(query: torch.Tensor, key: torch.Tensor, val
         raise ValueError(f"{label} requires nonzero sparsity")
     if torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, policy.vsqa.gate)):
         raise ValueError(f"{label} is inference-only")
-    status = native_vsqa_compiled_efq_status if compiled_efq else native_vsqa_qk_status
+    status = (native_vsqa_triton_efq_status if triton_efq else
+              native_vsqa_compiled_efq_status if compiled_efq else native_vsqa_qk_status)
     available, reason = status(query.device)
     if not available:
         raise RuntimeError(f"{label} unavailable: {reason}")

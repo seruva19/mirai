@@ -256,6 +256,34 @@ def test_compiled_efq_backend_is_explicit_and_rejects_packed_dispatch():
         )
 
 
+def test_triton_efq_backend_is_explicit_and_rejects_packed_dispatch():
+    from mirai.core.models import nvfp4_sparse_attention as owner
+    from mirai.core.models.attention_backends import VSQA_BACKENDS
+
+    backend = "nvfp4_vsqa_triton_efq"
+    assert backend in VSQA_BACKENDS
+    assert owner.native_vsqa_triton_efq_status(torch.device("cpu")) == (False, "CUDA device required")
+    status = attention_backend_status(backend, device=torch.device("cpu"))
+    assert not status.available
+    assert status.reason == "CUDA device required"
+
+    query = torch.ones(1, 4, 1, 4)
+    request = VSQARequest(
+        VSQALayout((1, 1, 4), (1, 1, 2), "triton-cpu", 2),
+        .5, torch.zeros_like(query), "triton-cpu",
+    )
+    with pytest.raises(RuntimeError, match="Triton EFQ unavailable: CUDA device required"):
+        dispatch_attention(query, query, query, backend=backend, vsqa=request)
+
+    packed = torch.ones(4, 1, 2)
+    offsets = torch.tensor([0, 4], dtype=torch.int32)
+    with pytest.raises(ValueError, match="fixed-length video layout and learned gate"):
+        dispatch_varlen_attention(
+            packed, packed, packed, cu_seqlens_q=offsets, cu_seqlens_k=offsets,
+            max_seqlen_q=4, max_seqlen_k=4, backend=backend,
+        )
+
+
 def test_zen_bidirectional_correction_recovers_exactly_representable_residuals():
     q = torch.tensor([[[[1.], [3.]]]])
     k = torch.tensor([[[[2.], [4.]]]])

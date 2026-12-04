@@ -8635,6 +8635,41 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "triton_zen_efq_pv_state",
+      "kind": "inference",
+      "owner": "mirai/core/models/nvfp4_sparse_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "native_vsqa_triton_efq_attention",
+        "native_vsqa_triton_efq_status"
+      ],
+      "config_keys": [
+        "model.attention_backend"
+      ],
+      "disabled_config": {
+        "model.attention_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/nvfp4_sparse_attention.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/nvfp4_sparse_attention.py",
+      "readme_claim": "Triton-fused NVFP4 VSQA EFQ/PV state",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.09721",
+      "promotion_evidence": ""
     }
   ]
 }

@@ -134,7 +134,8 @@ configuration and compatibility rules are documented in
   MpFA and VSQA/Zen/EFQ inference references with explicit provider and video
   layout contracts. An SM120 option uses PyTorch NVFP4 matmul for QK inside
   eager sparse VSQA. Single-sample LingBot inference supports checkpoint-bound
-  learned gates and globally visible text tokens; no fused VSQA kernel is bundled.
+  learned gates and globally visible text tokens; no full fused attention kernel
+  is bundled.
   [(JetDiffusion)](https://arxiv.org/abs/2611.33268)
   [(ZenAttention)](https://arxiv.org/abs/2611.35314)
   [(MpFA)](https://arxiv.org/abs/2609.33135)
@@ -142,6 +143,12 @@ configuration and compatibility rules are documented in
 - **Compiled Zen/EFQ block recurrence** — Experimental, default-off SM120
   option for sparse VSQA with native NVFP4 QK; it compiles the FP32 EFQ block
   recurrence over decoded channel-axis V and leaves routing eager.
+- **Triton-fused NVFP4 VSQA EFQ/PV state** — Experimental, default-off SM120
+  option for fixed-layout VSQA with native NVFP4 QK. Triton fuses the IEEE FP32
+  EFQ/PV update with online attention state while preserving original decoded
+  values; PV does not use hardware FP4. Native LingBot inference keeps the
+  learned gate bound to its checkpoint and text tokens globally visible. No
+  quality or efficiency claim is made.
 - **Trainable VSQA attention curriculum** — Experimental, default-off
   LingBot LoRA adaptation with an elementwise coarse gate and a bounded
   fake-NVFP4 sparse-attention reference. [(JetDiffusion)](https://arxiv.org/abs/2611.33268)
