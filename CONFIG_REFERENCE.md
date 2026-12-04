@@ -1674,8 +1674,9 @@ MAGI-2 retain grouped-query attention; MAGI-2 also retains per-head sink logits
 and softcap. Separate refiners,
 compiled execution, competing caches, MAGI-2 sampler graphs and ESEA are
 unsupported. Agnes and MAGI-2 support the modular selectors. ALLOT remains LingBot-only and supports the built-in selectors
-under the restrictions below. The default executor is eager; an optional
-FlexAttention executor is described under `bsa_execution_planner`.
+under the restrictions below. The default executor is eager; optional
+FlexAttention and Triton CSR executors are described under
+`bsa_execution_planner`.
 `hva_triton` is not a valid mode; select Triton HVA anchor assignment with
 `hva_anchor_backend`. HVA clip state is bounded,
 branch-specific and discarded after generation, with at most 64 MiB of cached
@@ -1841,7 +1842,7 @@ configured density. The path must be empty unless
 
 - **Type:** str
 - **Default:** `"off"`
-- **Allowed:** `"off"`, `"wavealign"`, `"tessera"`, `"flex"`
+- **Allowed:** `"off"`, `"wavealign"`, `"tessera"`, `"flex"`, `"triton_csr"`
 
 Optional experimental scheduling for `ab_sparse`, `hva`, and `spade` with or
 without a modular selector. `wavealign` groups each sample and head's rows using
@@ -1904,6 +1905,19 @@ selection.
 Unsupported inputs or an unavailable backend raise an error instead of falling
 back to eager execution. The planner copies selection metadata to the host;
 no speed or memory reduction is implied without measuring the target workload.
+
+`triton_csr` selects the native Triton CSR executor for built-in `ab_sparse`,
+`hva`, and `spade` plans with `sparse_attention_selector="none"` in 3D. It keeps
+the 1024 packed-token admission cap, does not accept a profile, and does not
+extend Flex's large-context admission. It requires CUDA SM80+, supported head
+dimensions (16, 32, 64, 128, or 256), supported Q/K/V dtypes, and finite Q/K/V,
+CSR weights, and sink logits. Physical metadata is bounded to 8,192 rows and
+1,048,576 memberships; packed-token count multiplied by query-head count must
+also be at most 1,048,576. Additive masks may contain negative infinity but not
+NaN or positive infinity. Fully masked rows, including rows whose only finite
+candidates are sink logits, produce zero. Failed launches restore HVA clip
+assignments and AB sampler generator state. Unsupported inputs raise instead
+of falling back. This executor makes no speed or quality claim.
 
 For subsequent parity and synthetic latency/L2 inspection in the configured
 remote GPU environment after acquiring its exclusive lease:

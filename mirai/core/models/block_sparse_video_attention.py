@@ -40,11 +40,13 @@ class BlockSparsePolicy:
         if not isinstance(self.west_prior_path, str) or bool(self.west_prior_path) != (self.selector == "west"):
             raise ValueError("WEST requires exactly one offline prior path.")
         if (not isinstance(self.execution_planner, str)
-                or self.execution_planner not in {"off", "wavealign", "tessera", "flex"}
+                or self.execution_planner not in {"off", "wavealign", "tessera", "flex", "triton_csr"}
                 or not isinstance(self.execution_profile_path, str)
                 or any(ch in self.execution_profile_path for ch in "\n\r\t")
                 or self.execution_profile_path and self.execution_planner != "tessera"):
             raise ValueError("Invalid block-sparse execution planner or profile.")
+        if self.execution_planner == "triton_csr" and self.selector != "none":
+            raise ValueError("The Triton CSR planner requires the built-in selector.")
         if not isinstance(self.hva_anchor_backend, str) or self.hva_anchor_backend not in {"torch", "triton"}:
             raise ValueError("Unknown HVA anchor assignment backend.")
         if self.hva_anchor_backend == "triton" and (self.mode != "hva" or self.selector != "none"):
@@ -779,6 +781,8 @@ class BlockSparseRun:
             raise ValueError("Block-sparse attention requires a clip-scoped step and CFG branch.")
         builtin_flex = (self.policy.execution_planner == "flex" and self.policy.selector == "none"
                         and self.selector is None)
+        builtin_transaction = (self.policy.execution_planner in {"flex", "triton_csr"}
+                               and self.policy.selector == "none" and self.selector is None)
         large_psa_flex = (layout.tokens > 1024 and self.policy.execution_planner == "flex"
                           and self.policy.selector == "psa" and self.selector is not None)
         if large_psa_flex:
@@ -826,7 +830,7 @@ class BlockSparseRun:
                 return self.selector.attention(request, value, scheduler=self.scheduler)
             return self.selector.attention(request, value, scheduler=self.scheduler,
                                            sink_logits=sink_logits, softcap=softcap)
-        saved_states = self.state._states.copy() if builtin_flex else None
+        saved_states = self.state._states.copy() if builtin_transaction else None
         generator_key = None
         generator_state = None
         generator_existed = False
@@ -838,7 +842,7 @@ class BlockSparseRun:
                 generator = torch.Generator(device=query.device)
                 generator.manual_seed(int.from_bytes(digest[:8], "little"))
                 self.generators[generator_key] = generator
-            if builtin_flex:
+            if builtin_transaction:
                 generator_state = self.generators[generator_key].get_state()
             picker = ABPicker(generator=self.generators[generator_key])
         elif self.policy.mode == "hva":
@@ -855,7 +859,7 @@ class BlockSparseRun:
             return block_sparse_attention(request, value, picker, scheduler=self.scheduler,
                                           sink_logits=sink_logits, softcap=softcap)
         except Exception:
-            if builtin_flex:
+            if builtin_transaction:
                 self.state._states = saved_states
                 if generator_key is not None:
                     if generator_existed:

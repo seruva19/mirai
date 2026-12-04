@@ -174,6 +174,8 @@ configuration and compatibility rules are documented in
   with an opt-in PyTorch FlexAttention CUDA executor.
   [(WaveAlign)](https://arxiv.org/abs/2609.34814),
   [(Tessera)](https://arxiv.org/abs/2609.25869)
+- **Triton CSR block-sparse execution** — Experimental, default-off CUDA
+  executor for built-in AB, HVA and SPADE plans.
 - **Output-guided attention allocation** — Experimental, default-off measured
   per-layer and per-step BASA window or block-sparse selector plans for sequential
   LingBot inference, optionally calibrated against an exact ESEA schedule.

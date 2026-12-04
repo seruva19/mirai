@@ -1252,10 +1252,12 @@ class TrainingConfig:
             raise ConfigError("inference.sparse_attention_density must be in (0, 1].")
         if selector not in ("none", *SELECTORS):
             raise ConfigError("Unknown inference sparse-attention selector.")
-        if bsa_planner not in {"off", "wavealign", "tessera", "flex"}:
+        if bsa_planner not in {"off", "wavealign", "tessera", "flex", "triton_csr"}:
             raise ConfigError("Unknown block-sparse execution planner.")
         if bsa_planner != "off" and sparse_mode not in {"ab_sparse", "hva", "spade"}:
             raise ConfigError("A block-sparse execution planner requires a block-sparse attention mode.")
+        if bsa_planner == "triton_csr" and selector != "none":
+            raise ConfigError("The Triton CSR planner requires sparse_attention_selector='none'.")
         if bsa_profile and bsa_planner != "tessera":
             raise ConfigError("A block-sparse execution profile requires the Tessera planner.")
         if selector != "none" and sparse_mode not in {"ab_sparse", "hva", "spade"}:

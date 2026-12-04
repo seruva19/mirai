@@ -8670,6 +8670,40 @@
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2609.09721",
       "promotion_evidence": ""
+    },
+    {
+      "name": "triton_csr_bsa_executor",
+      "kind": "inference",
+      "owner": "mirai/core/models/bsa_execution_planner.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "_execute_triton_csr"
+      ],
+      "config_keys": [
+        "inference.bsa_execution_planner"
+      ],
+      "disabled_config": {
+        "inference.bsa_execution_planner": "off"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/bsa_execution_planner.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/block_sparse_video_attention.py",
+      "readme_claim": "Triton CSR block-sparse execution",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
     }
   ]
 }

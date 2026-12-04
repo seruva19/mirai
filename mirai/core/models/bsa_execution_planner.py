@@ -695,12 +695,89 @@ def _execute_flex(
     return attended.squeeze(0).transpose(0, 1).to(request.query.dtype)
 
 
+def _execute_triton_csr(
+    request: BlockSparseRequest, value: torch.Tensor, plan: BlockSparsePlan, *,
+    attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None, softcap: float,
+) -> torch.Tensor:
+    """Execute a validated logical plan through the compact Triton CSR kernel."""
+    q, k = request.query, request.key
+    if q.device.type != "cuda" or not torch.cuda.is_available():
+        raise ValueError("Triton CSR sparse execution requires a CUDA device.")
+    capability = torch.cuda.get_device_capability(q.device)
+    if capability < (8, 0):
+        raise ValueError("Triton CSR sparse execution requires CUDA SM80 or newer.")
+    if (q.ndim != 3 or k.ndim != 3 or value.shape != k.shape
+            or q.device != k.device or value.device != k.device or q.dtype != k.dtype or value.dtype != k.dtype
+            or q.shape[0] != request.layout.tokens or k.shape[0] != request.layout.tokens
+            or q.shape[-1] != k.shape[-1] or k.shape[1] < 1 or q.shape[1] % k.shape[1]):
+        raise ValueError("Triton CSR sparse execution requires compatible Q/K/V tensors.")
+    tensors = (q, k, value, attn_mask, sink_logits, *(row.log_weights for row in plan.rows))
+    if torch.is_grad_enabled() and any(tensor is not None and tensor.requires_grad for tensor in tensors):
+        raise ValueError("Triton CSR sparse execution supports inference without gradients only.")
+
+    # Import the optional kernel and its canonical limits only on this execution path.
+    from mirai.core.models.bsa_csr_triton import (
+        _MAX_CSR_MEMBERSHIPS, _MAX_CSR_ROWS, _SUPPORTED_HEAD_DIMS, bsa_csr_triton_attention,
+    )
+
+    tokens, heads, dim = q.shape[0], q.shape[1], q.shape[2]
+    row_count = len(plan.rows)
+    query_memberships = sum(row.queries.numel() for row in plan.rows)
+    key_memberships = sum(row.keys.numel() for row in plan.rows)
+    if (not plan.rows or row_count > _MAX_CSR_ROWS
+            or row_count > 2**31 - 1
+            or type(tokens) is not int or tokens < 1 or tokens > 2**31 - 1
+            or type(heads) is not int or heads < 1
+            or tokens * heads > _MAX_CSR_MEMBERSHIPS
+            or query_memberships != tokens * heads or query_memberships > _MAX_CSR_MEMBERSHIPS
+            or key_memberships < row_count or key_memberships > _MAX_CSR_MEMBERSHIPS
+            or key_memberships > 2**31 - 1
+            or dim not in _SUPPORTED_HEAD_DIMS or q.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
+        raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
+    if any(row.queries.numel() < 1 or row.keys.numel() < 1
+           or row.log_weights.shape != row.keys.shape for row in plan.rows):
+        raise ValueError("Triton CSR execution requires nonempty rows with per-key log weights.")
+
+    # Bound the complete compact metadata footprint before allocating device tensors.
+    # This map stores one row ID per token/head; it is not a token-pair visibility mask.
+    metadata_bytes = 4 * (tokens * heads + row_count + 1 + key_memberships * 2)
+    max_row_temporary_bytes = max(max(8 * row.queries.numel(), 4 * row.keys.numel()) for row in plan.rows)
+    if metadata_bytes + max_row_temporary_bytes > 24 * 1024 * 1024:
+        raise ValueError("Triton CSR metadata exceeds its bounded allocation limit.")
+
+    offsets = [0]
+    for row in plan.rows:
+        offsets.append(offsets[-1] + row.keys.numel())
+    device = q.device
+    query_row = torch.full((tokens, heads), -1, device=device, dtype=torch.int32)
+    row_offsets = torch.tensor(offsets, device=device, dtype=torch.int32)
+    key_indices = torch.empty((key_memberships,), device=device, dtype=torch.int32)
+    log_weights = torch.empty((key_memberships,), device=device, dtype=torch.float32)
+    start = 0
+    for row_index, row in enumerate(plan.rows):
+        query_row[row.queries.to(dtype=torch.int64), row.head] = row_index
+        stop = offsets[row_index + 1]
+        key_indices[start:stop] = row.keys.to(dtype=torch.int32)
+        log_weights[start:stop] = row.log_weights.to(dtype=torch.float32)
+        start = stop
+    output = bsa_csr_triton_attention(
+        q, k, value, query_row, row_offsets, key_indices, log_weights,
+        attn_mask=attn_mask, is_causal=is_causal, sink_logits=sink_logits,
+        softcap=softcap, scale=request.scale,
+    )
+    if (not isinstance(output, torch.Tensor) or output.shape != q.shape
+            or output.dtype != q.dtype or output.device != q.device):
+        raise RuntimeError("Triton CSR executor returned an incompatible attention tensor.")
+    return output
+
+
 class BSAExecutionPlanner:
     """Clip-local scheduler and architecture-bound, bounded physical-plan cache."""
 
     def __init__(self, mode: str, architecture: str, *, profile: CalibrationProfile | None = None,
                  wave_size: int = 8, max_cache: int = 64):
-        if (mode not in {"wavealign", "tessera", "flex"} or not isinstance(architecture, str) or not architecture.strip()
+        if (mode not in {"wavealign", "tessera", "flex", "triton_csr"}
+                or not isinstance(architecture, str) or not architecture.strip()
                 or type(wave_size) is not int or not 1 <= wave_size <= 64
                 or type(max_cache) is not int or not 1 <= max_cache <= 256):
             raise ValueError("Invalid block-sparse execution planner settings.")
@@ -754,6 +831,9 @@ class BSAExecutionPlanner:
         attn_mask: torch.Tensor | None, is_causal: bool, sink_logits: torch.Tensor | None,
         softcap: float, query_chunk: int,
     ) -> torch.Tensor | None:
+        if self.mode == "triton_csr":
+            return _execute_triton_csr(request, value, plan, attn_mask=attn_mask, is_causal=is_causal,
+                                       sink_logits=sink_logits, softcap=softcap)
         if self.mode == "flex":
             return _execute_flex(request, value, plan, attn_mask=attn_mask, is_causal=is_causal,
                                  sink_logits=sink_logits, softcap=softcap)
@@ -780,8 +860,8 @@ class BSAExecutionPlanner:
                 if len(measured) == len(compatible) else compatible[0])
 
     def __call__(self, plan: BlockSparsePlan) -> tuple[int, ...]:
-        if self.mode == "flex":
-            raise RuntimeError("Flex sparse execution cannot fall back to row scheduling.")
+        if self.mode in {"flex", "triton_csr"}:
+            raise RuntimeError(f"{self.mode} sparse execution cannot fall back to row scheduling.")
         try:
             signature, shape = _logical_signature(plan)
         except _PlanCapacityError:

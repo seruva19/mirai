@@ -42,6 +42,32 @@ def _case(device="cpu"):
     return request, v, BlockSparsePlan(tuple(rows)), mask
 
 
+def _triton_csr_case(device="cuda", *, head_dim=32):
+    generator = torch.Generator(device=device).manual_seed(941)
+    query = torch.randn(10, 4, head_dim, device=device, generator=generator)
+    key = torch.randn(10, 2, head_dim, device=device, generator=generator)
+    value = torch.randn(10, 2, head_dim, device=device, generator=generator)
+    samples = (
+        BasaSample(torch.tensor([0, 2, 4, 6], device=device), torch.tensor([8], device=device),
+                   torch.tensor([8], device=device), (1, 1, 4)),
+        BasaSample(torch.tensor([1, 3, 5, 7], device=device), torch.tensor([9], device=device),
+                   torch.tensor([9], device=device), (1, 1, 4)),
+    )
+    request = BlockSparseRequest(query, key, BasaLayout(samples, 10), density=.5, scale=.13,
+                                 clip="triton-csr")
+    rows = []
+    selected_positions = torch.tensor([0, 2], device=device)
+    video_weights = torch.tensor([.55, -.25], device=device)
+    for sample_index, sample in enumerate(samples):
+        selected = sample.video.index_select(0, selected_positions)
+        keys = torch.cat((selected, sample.global_keys))
+        weights = torch.cat((video_weights, torch.zeros(sample.global_keys.numel(), device=device)))
+        for head in range(query.shape[1]):
+            rows.append(_row(sample_index, head, sample.video.flip(0), keys, weights))
+            rows.extend(_global_row(sample_index, head, sample))
+    return request, value, BlockSparsePlan(tuple(reversed(rows)))
+
+
 def _shape(plan):
     return len(plan.rows), sum(row.queries.numel() for row in plan.rows), sum(row.keys.numel() for row in plan.rows)
 
@@ -512,6 +538,170 @@ def test_config_planner_gate():
                        "bsa_execution_profile_path": "\tprofile.json"}):
         with pytest.raises(ConfigError):
             TrainingConfig.from_dict({"inference": inference})
+
+
+def test_triton_csr_config_is_explicit_default_off_and_requires_builtin_selection():
+    from mirai.config.schema import ConfigError, TrainingConfig
+
+    assert TrainingConfig.from_dict({}).inference.bsa_execution_planner == "off"
+    enabled = TrainingConfig.from_dict({"inference": {
+        "sparse_attention_mode": "spade",
+        "bsa_execution_planner": "triton_csr",
+    }})
+    assert enabled.inference.bsa_execution_planner == "triton_csr"
+    for inference in (
+        {"bsa_execution_planner": "triton_csr"},
+        {"sparse_attention_mode": "spade", "sparse_attention_selector": "psa",
+         "bsa_execution_planner": "triton_csr"},
+        {"sparse_attention_mode": "hva", "bsa_execution_planner": "triton_csr",
+         "bsa_execution_profile_path": "profile.json"},
+    ):
+        with pytest.raises(ConfigError):
+            TrainingConfig.from_dict({"inference": inference})
+
+
+def test_triton_csr_requires_cuda_without_eager_fallback(monkeypatch):
+    request, value, plan, _ = _case()
+    planner = BSAExecutionPlanner("triton_csr", execution_architecture(request.query.device))
+
+    def fallback(*_args, **_kwargs):
+        pytest.fail("Triton CSR must not fall back to row scheduling.")
+
+    monkeypatch.setattr(BSAExecutionPlanner, "__call__", fallback)
+    with pytest.raises(ValueError, match="requires a CUDA device"):
+        block_sparse_attention(request, value, lambda _: plan, scheduler=planner)
+
+
+def test_triton_csr_builtin_ab_failure_restores_rng(monkeypatch):
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+
+    request, value, _, _ = _case()
+    run = BlockSparseRun(BlockSparsePolicy("ab_sparse", density=.5, execution_planner="triton_csr"), 17)
+    run.begin_branch(0, "cond")
+    generator_key = ("cond", 0, str(request.query.device))
+    run.generators[generator_key] = torch.Generator(device=request.query.device).manual_seed(7)
+    generator_before = run.generators[generator_key].get_state().clone()
+
+    def fail_launch(*_args, **_kwargs):
+        raise RuntimeError("fake Triton CSR launch failure")
+
+    monkeypatch.setattr(BSAExecutionPlanner, "execute_tiles", fail_launch)
+    with pytest.raises(RuntimeError, match="fake Triton CSR launch failure"):
+        run.attention(request.query, request.key, value, layout=request.layout, layer=0)
+    assert torch.equal(run.generators[generator_key].get_state(), generator_before)
+    assert run.state._states == {}
+
+
+def test_triton_csr_builtin_hva_failure_restores_state(monkeypatch):
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+
+    request, value, _, _ = _case()
+    run = BlockSparseRun(BlockSparsePolicy("hva", execution_planner="triton_csr"), 17)
+    run.begin_branch(0, "cond")
+    state_before = run.state._states.copy()
+
+    def fail_launch(*_args, **_kwargs):
+        raise RuntimeError("fake Triton CSR launch failure")
+
+    monkeypatch.setattr(BSAExecutionPlanner, "execute_tiles", fail_launch)
+    with pytest.raises(RuntimeError, match="fake Triton CSR launch failure"):
+        run.attention(request.query, request.key, value, layout=request.layout, layer=0)
+    assert run.state._states == state_before
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+def test_cuda_triton_csr_missing_runtime_fails_closed_with_lease(monkeypatch):
+    import sys
+    from mirai.core.models import bsa_csr_triton
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0), torch.no_grad():
+        if torch.cuda.get_device_capability()[0] < 8:
+            pytest.skip("Triton CSR attention requires CUDA SM80 or newer")
+        request, value, plan = _triton_csr_case("cuda")
+        planner = BSAExecutionPlanner("triton_csr", execution_architecture(request.query.device))
+        bsa_csr_triton._triton_kernel.cache_clear()
+        monkeypatch.setitem(sys.modules, "triton", None)
+
+        def fallback(*_args, **_kwargs):
+            pytest.fail("Unavailable Triton runtime must not fall back to eager attention.")
+
+        monkeypatch.setattr(BSAExecutionPlanner, "__call__", fallback)
+        with pytest.raises(RuntimeError, match="requires Triton"):
+            block_sparse_attention(request, value, lambda _: plan, scheduler=planner)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+@pytest.mark.parametrize("head_dim", [16, 32, 64, 128, 256])
+def test_cuda_triton_csr_supported_head_dimensions_with_lease(head_dim):
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0), torch.no_grad():
+        if torch.cuda.get_device_capability()[0] < 8:
+            pytest.skip("Triton CSR attention requires CUDA SM80 or newer")
+        request, value, plan = _triton_csr_case("cuda", head_dim=head_dim)
+        assert request.query.shape[0] * request.query.shape[1] <= 1_048_576
+        assert len(plan.rows) <= 8192
+        assert sum(row.keys.numel() for row in plan.rows) <= 1_048_576
+        assert any(bool((row.log_weights != 0).any()) for row in plan.rows)
+        planner = BSAExecutionPlanner("triton_csr", execution_architecture(request.query.device))
+        expected = block_sparse_attention(request, value, lambda _: plan)
+        actual = block_sparse_attention(request, value, lambda _: plan, scheduler=planner)
+        torch.testing.assert_close(actual, expected, rtol=3e-4, atol=3e-4)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+@pytest.mark.parametrize("mask_kind,is_causal,use_sink,softcap", [
+    ("none", False, False, 0.0),
+    ("boolean", True, True, 1.3),
+    ("additive", False, True, 0.8),
+    ("all_masked", True, False, 1.1),
+])
+def test_cuda_triton_csr_mask_causal_softcap_sink_parity_with_lease(
+        mask_kind, is_causal, use_sink, softcap):
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0), torch.no_grad():
+        if torch.cuda.get_device_capability()[0] < 8:
+            pytest.skip("Triton CSR attention requires CUDA SM80 or newer")
+        request, value, plan = _triton_csr_case("cuda")
+        mask = None
+        if mask_kind == "boolean":
+            backing = torch.ones((4, 10, 20), dtype=torch.bool, device="cuda")
+            mask = backing[..., ::2]
+            mask[0, 0, :] = False
+            mask[2, :, 1::3] = False
+        elif mask_kind == "additive":
+            backing = torch.zeros((4, 10, 20), dtype=torch.float32, device="cuda")
+            mask = backing[..., ::2]
+            mask[..., 1] = -0.45
+            mask[1, 3, :] = float("-inf")
+            mask[3, :, 7] = -1.2
+        elif mask_kind == "all_masked":
+            backing = torch.zeros((4, 10, 20), dtype=torch.bool, device="cuda")
+            mask = backing[..., ::2]
+        if mask is not None:
+            assert mask.shape == (4, 10, 10)
+            assert not mask.is_contiguous()
+        sink = (torch.tensor([[-.7, .2, 1.1, -.4], [.3, .8, -.2, .5]], device="cuda")
+                if use_sink else None)
+        options = dict(attn_mask=mask, is_causal=is_causal, sink_logits=sink, softcap=softcap)
+        planner = BSAExecutionPlanner("triton_csr", execution_architecture(request.query.device))
+        expected = block_sparse_attention(request, value, lambda _: plan, **options)
+        actual = block_sparse_attention(request, value, lambda _: plan, scheduler=planner, **options)
+        torch.testing.assert_close(actual, expected, rtol=3e-4, atol=3e-4)
+        if mask_kind == "all_masked":
+            assert torch.equal(actual, torch.zeros_like(actual))
+        if use_sink:
+            without_sink = block_sparse_attention(
+                request, value, lambda _: plan, **{**options, "sink_logits": None})
+            assert not torch.allclose(actual, without_sink, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("selector", [False, True])
