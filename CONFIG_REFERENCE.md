@@ -6571,15 +6571,15 @@ their per-expert global multipliers remain unchanged.
 
 The optional provider accepts only CUDA SM120, BF16, `sharq_selector="pair48"`,
 contiguous rows, and K divisible by 128 with K/32 at most 1024. It requires an
-installed `mirai_sharq_provider` exposing `grouped_nvfp4_v1`; no provider is
-bundled. Its boundary receives one canonical weight payload, separate logical
-32-channel sparse and 16-channel dense scale views, and per-expert global
-scales. Each adjacent pair of stored 16-channel weight-scale codes must be
-equal for an exact 32-channel sparse view; otherwise execution fails. A
-compatible checkpoint must be prepared with shared 32-channel weight scales
-duplicated into the two 16-channel slots. `sharq_weight_scale_views` checks an
-existing payload and exposes views over its contiguous scale storage. The
-portable reference accepts arbitrary valid canonical NVFP4 scales.
+installed `mirai_sharq_provider`; no provider is bundled. Mirai prefers its
+callable `prepared_nvfp4_v1` entrypoint and uses `grouped_nvfp4_v1` only when
+the prepared entrypoint is absent or not callable. Each adjacent pair of
+stored 16-channel weight-scale codes must be equal for an exact 32-channel
+sparse view; otherwise execution fails. A compatible checkpoint must be
+prepared with shared 32-channel weight scales duplicated into the two
+16-channel slots. `sharq_weight_scale_views` checks an existing payload and
+exposes views over its contiguous scale storage. The portable reference accepts
+arbitrary valid canonical NVFP4 scales.
 
 The dense SM120 backend also requires the shared-32-channel weight artifact
 and row-aligned K divisible by 32. It supports both selectors and returns the
@@ -6621,12 +6621,27 @@ validate the scale views and digests; changing a packed projection invalidates
 the descriptor. Validation reads the marked expert payloads, and re-export
 from GPU transfers their bytes to the host in bounded chunks for hashing.
 Unmarked packed artifacts do not invoke this validation.
-The provider receives grouped BF16 rows, the original packed codes, logical
-sparse and dense scale views, per-expert FP32 global scales and expert row
-endpoints as a tuple. The sparse view is strided and is not a physical swizzle.
-The provider must prepare pair48 activation metadata and physical scale
-layouts and accumulate both branches with the reference's per-expert
-activation scaling and decoded-sparse residual semantics.
+The preferred `prepared_nvfp4_v1` entrypoint is called once per nonempty expert
+as `prepared_nvfp4_v1(activation_codes, pair_ids, activation_scale_codes_q32,
+weight_codes, weight_scale_codes_q32)`. The activation codes and pair IDs are
+canonical compact pair48 data with shape `[rows, K/32, 8]`; activation scale
+codes have shape `[rows, K/32]`. Weight codes are the expert's original
+canonical packed codes, and weight q32 scale codes are a logical strided view
+over its original scale storage. The provider applies those q32 block scales
+but excludes both per-expert FP32 global multipliers, and returns an FP32
+`[rows, N]` sparse product on the same device. Mirai multiplies that product
+by the two global scales in FP64, computes the dense residual with PyTorch's
+block-scaled NVFP4 operation, sums both FP32 products, then converts to BF16.
+An invalid prepared result fails without retrying the legacy entrypoint.
+
+When `prepared_nvfp4_v1` is unavailable, the legacy `grouped_nvfp4_v1`
+entrypoint retains its grouped boundary: it receives grouped BF16 rows, the
+original packed codes, logical sparse and dense scale views, per-expert FP32
+global scales, and expert row endpoints as a tuple. The sparse view is
+strided and is not a physical swizzle. The legacy provider prepares pair48
+activation metadata and physical scale layouts and accumulates both branches
+with the reference's per-expert activation scaling and decoded-sparse residual
+semantics.
 
 Correctness, output quality and preparation latency require evaluation for the
 target model and selected backend. No performance or video-quality claim is made.

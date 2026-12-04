@@ -48,17 +48,63 @@ def test_native_provider_rejects_official_extension_as_implicit_fallback(monkeyp
         fused_sparse_residual_quantize_x=lambda *args: pytest.fail("unexpected fallback")
     )
     monkeypatch.setitem(sys.modules, "sharq_ops", official)
-    with pytest.raises(RuntimeError, match="official sharq_ops fused preparation uses different activation quantization"):
+    with pytest.raises(RuntimeError, match="prepared_nvfp4_v1"):
         _load_native_provider()
 
-    def provider(*args):
+    def legacy_provider(*args):
         return None
 
-    monkeypatch.setitem(sys.modules, "mirai_sharq_provider", types.SimpleNamespace(grouped_nvfp4_v1=provider))
-    assert _load_native_provider() is provider
+    monkeypatch.setitem(
+        sys.modules, "mirai_sharq_provider",
+        types.SimpleNamespace(prepared_nvfp4_v1=None, grouped_nvfp4_v1=legacy_provider),
+    )
+    name, provider = _load_native_provider()
+    assert name == "grouped_nvfp4_v1" and provider is legacy_provider
+
+    def prepared_provider(*args):
+        return None
+
+    monkeypatch.setitem(
+        sys.modules, "mirai_sharq_provider",
+        types.SimpleNamespace(
+            prepared_nvfp4_v1=prepared_provider,
+            grouped_nvfp4_v1=legacy_provider,
+        ),
+    )
+    name, provider = _load_native_provider()
+    assert name == "prepared_nvfp4_v1" and provider is prepared_provider
     monkeypatch.setitem(sys.modules, "mirai_sharq_provider", types.SimpleNamespace())
-    with pytest.raises(RuntimeError, match="does not expose grouped_nvfp4_v1"):
+    with pytest.raises(RuntimeError, match="legacy grouped_nvfp4_v1"):
         _load_native_provider()
+
+
+def test_legacy_provider_keeps_grouped_boundary_when_prepared_entrypoint_is_absent(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sharq_fp4
+
+    payload = _shared_sharq_payload()
+    rows = torch.randn(3, 128, dtype=torch.float32).to(torch.bfloat16)
+    calls = []
+
+    def legacy_provider(inputs, codes, sparse, dense, global_scales, ends):
+        calls.append((inputs, codes, sparse, dense, global_scales, ends))
+        return torch.zeros((inputs.shape[0], payload.meta.shape[0]), dtype=inputs.dtype)
+
+    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda device: None)
+    monkeypatch.setitem(
+        sys.modules, "mirai_sharq_provider",
+        types.SimpleNamespace(prepared_nvfp4_v1=None, grouped_nvfp4_v1=legacy_provider),
+    )
+    result = sharq_fp4._native_forward(rows, payload, (1, 1, 3), "pair48")
+    assert result.shape == (3, payload.meta.shape[0]) and result.dtype == torch.bfloat16
+    assert len(calls) == 1
+    inputs, codes, sparse, dense, global_scales, ends = calls[0]
+    expected_views = sharq_weight_scale_views(payload)
+    assert inputs is rows and codes is payload.codes and ends == (1, 1, 3)
+    assert sparse.untyped_storage().data_ptr() == payload.scales.untyped_storage().data_ptr()
+    assert dense.untyped_storage().data_ptr() == payload.scales.untyped_storage().data_ptr()
+    assert global_scales is payload.global_scales
+    assert sparse.stride(-1) == 2 and torch.equal(sparse, expected_views.sparse)
+    assert torch.equal(dense, expected_views.dense)
 
 
 def test_native_backend_probe_reports_official_numerical_incompatibility(monkeypatch):
@@ -67,13 +113,171 @@ def test_native_backend_probe_reports_official_numerical_incompatibility(monkeyp
     device = types.SimpleNamespace(type="cuda")
     probe = gemm.probe_backend("sharq_nvfp4_sm120", device=device)
     assert not probe.available
-    assert "mirai_sharq_provider.grouped_nvfp4_v1" in probe.reason
+    assert "mirai_sharq_provider.prepared_nvfp4_v1" in probe.reason
+    assert "legacy grouped_nvfp4_v1" in probe.reason
     assert "different activation quantization" in probe.reason
     assert "rounds to BF16 before the residual" in probe.reason
     monkeypatch.setattr(gemm.importlib.util, "find_spec", lambda name: object())
     assert gemm.probe_backend("sharq_nvfp4_sm120", device=device).available
     monkeypatch.setattr(gemm, "_cuda_capability", lambda device: (8, 0))
     assert not gemm.probe_backend("sharq_nvfp4_sm120", device=device).available
+
+
+def _shared_sharq_payload(n=32, k=128):
+    from mirai.core.models.compressed_weights.quantization.sharq_fp4_artifact import (
+        quantize_sharq_shared_weight,
+    )
+
+    encoded = [
+        quantize_sharq_shared_weight(torch.randn(n, k), max_elements=n * k)
+        for _ in range(3)
+    ]
+    return GroupedFP4Payload(
+        torch.stack([value[0] for value in encoded]),
+        torch.stack([value[1] for value in encoded]),
+        torch.stack([value[2] for value in encoded]),
+        encoded[0][3],
+    )
+
+
+def _install_cpu_prepared_native_mocks(monkeypatch, *, dense_result):
+    from mirai.core.models.compressed_weights.quantization import native_fp4, sharq_fp4
+
+    class Packed:
+        def __init__(self, codes, rows, columns, padded_rows):
+            self.codes = codes
+            self.rows = rows
+            self.columns = columns
+            self.padded_rows = padded_rows
+
+        def t(self):
+            return self
+
+    def native_payload(codes, scales, rows, columns, *, block_size, scale_dtype,
+                       padded_rows, padded_columns):
+        assert block_size == 16 and padded_columns % 128 == 0
+        return Packed(codes, rows, columns, padded_rows), scales
+
+    def scaled_mm(a, b, sa, sb, *, out_dtype, use_fast_accum):
+        assert out_dtype == torch.float32 and not use_fast_accum
+        return torch.full(
+            (a.padded_rows, b.padded_rows), dense_result,
+            dtype=torch.float32, device=a.codes.device,
+        )
+
+    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda device: None)
+    monkeypatch.setattr(
+        gemm, "probe_backend",
+        lambda *args, **kwargs: types.SimpleNamespace(available=True, reason="mock"),
+    )
+    monkeypatch.setattr(native_fp4, "_native_payload", native_payload)
+    monkeypatch.setattr(torch, "_scaled_mm", scaled_mm, raising=False)
+    monkeypatch.setattr(torch, "float8_e4m3fn", object(), raising=False)
+
+
+def test_prepared_provider_receives_compact_inputs_and_skips_empty_group(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sharq_fp4
+
+    _install_cpu_prepared_native_mocks(monkeypatch, dense_result=0.0)
+    payload = _shared_sharq_payload()
+    rows = torch.arange(3 * 128, dtype=torch.float32).reshape(3, 128).to(torch.bfloat16)
+    calls = []
+
+    def prepared_provider(activation_codes, pair_ids, activation_scales, weight_codes,
+                          weight_scales):
+        calls.append((activation_codes, pair_ids, activation_scales, weight_codes, weight_scales))
+        return torch.zeros(
+            (activation_codes.shape[0], payload.meta.shape[0]),
+            dtype=torch.float32, device=activation_codes.device,
+        )
+
+    monkeypatch.setitem(
+        sys.modules, "mirai_sharq_provider",
+        types.SimpleNamespace(
+            prepared_nvfp4_v1=prepared_provider,
+            grouped_nvfp4_v1=lambda *args: pytest.fail("prepared entrypoint must take priority"),
+        ),
+    )
+    result = sharq_fp4._native_forward(rows, payload, (1, 1, 3), "pair48")
+    assert result.shape == (3, payload.meta.shape[0]) and result.dtype == torch.bfloat16
+    assert len(calls) == 2
+    for (codes, ids, scales, weight_codes, weight_scales), expert, source in (
+        (calls[0], 0, rows[:1]),
+        (calls[1], 2, rows[1:]),
+    ):
+        expected = prepare_sharq_activation(source, selector="pair48")
+        assert torch.equal(codes, expected.pair48_sparse.packed_codes)
+        assert torch.equal(ids, expected.pair48_sparse.pair_ids)
+        assert torch.equal(scales, expected.sparse_scale_codes_q32)
+        assert weight_codes.data_ptr() == payload.codes[expert].data_ptr()
+        assert weight_scales.untyped_storage().data_ptr() == payload.scales.untyped_storage().data_ptr()
+        assert weight_scales.shape == (payload.meta.shape[0], payload.meta.shape[1] // 32)
+        assert weight_scales.stride(-1) == 2
+
+
+def test_prepared_provider_combines_sparse_and_residual_before_bf16(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sharq_fp4
+
+    _install_cpu_prepared_native_mocks(monkeypatch, dense_result=-0.999)
+    base = _shared_sharq_payload()
+    payload = GroupedFP4Payload(
+        base.codes, base.scales, torch.ones_like(base.global_scales), base.meta,
+        base.nvfp4_scale_rule,
+    )
+    rows = torch.full((1, 128), 2688.0, dtype=torch.bfloat16)
+
+    def prepared_provider(activation_codes, pair_ids, activation_scales, weight_codes,
+                          weight_scales):
+        return torch.ones(
+            (activation_codes.shape[0], payload.meta.shape[0]),
+            dtype=torch.float32, device=activation_codes.device,
+        )
+
+    monkeypatch.setitem(
+        sys.modules, "mirai_sharq_provider",
+        types.SimpleNamespace(prepared_nvfp4_v1=prepared_provider),
+    )
+    result = sharq_fp4._native_forward(rows, payload, (1, 1, 1), "pair48")
+    rounded_branches = torch.tensor([1.0, -0.999], dtype=torch.float32).to(torch.bfloat16)
+    assert (rounded_branches[0] + rounded_branches[1]).item() == 0.0
+    assert torch.count_nonzero(result) == result.numel()
+    expected = torch.full_like(result, 0.001)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("invalid_output", ["shape", "device", "dtype"])
+def test_prepared_provider_invalid_output_does_not_retry_legacy(monkeypatch, invalid_output):
+    from mirai.core.models.compressed_weights.quantization import sharq_fp4
+
+    _install_cpu_prepared_native_mocks(monkeypatch, dense_result=0.0)
+    payload = _shared_sharq_payload()
+    rows = torch.ones((1, 128), dtype=torch.bfloat16)
+    legacy_calls = []
+
+    def prepared_provider(activation_codes, pair_ids, activation_scales, weight_codes,
+                          weight_scales):
+        shape = (1, payload.meta.shape[0])
+        if invalid_output == "shape":
+            return torch.zeros((1, payload.meta.shape[0] + 1), dtype=torch.float32)
+        if invalid_output == "device":
+            return torch.zeros(shape, dtype=torch.float32, device="meta")
+        return torch.zeros(shape, dtype=torch.bfloat16)
+
+    def legacy_provider(*args):
+        legacy_calls.append(args)
+        return torch.zeros((1, payload.meta.shape[0]), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda device: None)
+    monkeypatch.setitem(
+        sys.modules, "mirai_sharq_provider",
+        types.SimpleNamespace(
+            prepared_nvfp4_v1=prepared_provider,
+            grouped_nvfp4_v1=legacy_provider,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="prepared SM120 provider returned an incompatible output"):
+        sharq_fp4._native_forward(rows, payload, (1, 1, 1), "pair48")
+    assert legacy_calls == []
 
 
 def test_dense_backend_probe_checks_hardware_and_torch_surface(monkeypatch):

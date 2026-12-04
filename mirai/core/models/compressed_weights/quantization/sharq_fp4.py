@@ -301,27 +301,163 @@ def _load_native_provider():
         import mirai_sharq_provider
     except (ImportError, OSError) as exc:
         raise RuntimeError(
-            "SharQ SM120 requires mirai_sharq_provider.grouped_nvfp4_v1; "
+            "SharQ SM120 requires mirai_sharq_provider.prepared_nvfp4_v1 "
+            "or the legacy grouped_nvfp4_v1 entrypoint; "
             "official sharq_ops fused preparation uses different activation quantization; "
             "its sparse GEMM rounds to BF16 before the residual"
         ) from exc
-    provider = getattr(mirai_sharq_provider, "grouped_nvfp4_v1", None)
-    if not callable(provider):
-        raise RuntimeError("SharQ SM120 provider does not expose grouped_nvfp4_v1")
-    return provider
+
+    prepared = getattr(mirai_sharq_provider, "prepared_nvfp4_v1", None)
+    if callable(prepared):
+        return "prepared_nvfp4_v1", prepared
+    grouped = getattr(mirai_sharq_provider, "grouped_nvfp4_v1", None)
+    if callable(grouped):
+        return "grouped_nvfp4_v1", grouped
+    raise RuntimeError(
+        "SharQ SM120 provider must expose callable prepared_nvfp4_v1 or "
+        "legacy grouped_nvfp4_v1"
+    )
+
+
+def _require_sm120_device(device: torch.device) -> None:
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 0):
+        raise RuntimeError("SharQ native provider requires CUDA SM120")
+
+
+def _native_nvfp4_weight_payload(weight_codes, weight_scale_codes, *, n: int, k: int):
+    from .native_fp4 import _native_payload
+
+    padded_n = n + (-n) % 32
+    padded_k = k + (-k) % 128
+    return _native_payload(
+        weight_codes,
+        weight_scale_codes.reshape(-1),
+        n,
+        k,
+        block_size=16,
+        scale_dtype=torch.float8_e4m3fn,
+        padded_rows=padded_n,
+        padded_columns=padded_k,
+    )
+
+
+def _native_nvfp4_product(
+    activation_codes: torch.Tensor,
+    activation_scale_codes: torch.Tensor,
+    weight_codes: torch.Tensor,
+    weight_scale_codes: torch.Tensor,
+    *,
+    rows: int,
+    n: int,
+    k: int,
+    activation_global_scale: torch.Tensor,
+    weight_global_scale: torch.Tensor,
+    device: torch.device,
+    weight_payload=None,
+) -> torch.Tensor:
+    """Run one native dense NVFP4 product and apply its FP64 outer scale."""
+    from .native_fp4 import _native_payload
+
+    padded_rows = rows + (-rows) % 32
+    padded_k = k + (-k) % 128
+    if weight_payload is None:
+        weight_payload = _native_nvfp4_weight_payload(
+            weight_codes, weight_scale_codes, n=n, k=k
+        )
+    b, sb = weight_payload
+    a, sa = _native_payload(
+        activation_codes,
+        activation_scale_codes,
+        rows,
+        k,
+        block_size=16,
+        scale_dtype=torch.float8_e4m3fn,
+        padded_rows=padded_rows,
+        padded_columns=padded_k,
+    )
+    try:
+        with torch.autocast(device_type=device.type, enabled=False):
+            out = torch._scaled_mm(
+                a, b.t(), sa, sb, out_dtype=torch.float32, use_fast_accum=False
+            )
+    except (RuntimeError, TypeError, NotImplementedError) as exc:
+        raise RuntimeError(
+            "SharQ dense SM120 requires PyTorch _scaled_mm with block-scaled "
+            "NVFP4 operands and FP32 output"
+        ) from exc
+    scale = activation_global_scale.double() * weight_global_scale.double()
+    return (out[:rows, :n].double() * scale).float()
+
+
+def _prepared_native_forward(inputs, payload, ends, views, provider):
+    """Run a prepared sparse product plus a native dense residual per expert."""
+    from mirai.core.moe.runtime.gemm import probe_backend
+
+    status = probe_backend("sharq_nvfp4_dense_sm120", device=inputs.device)
+    if not status.available:
+        raise RuntimeError(status.reason)
+
+    n, k = payload.meta.shape
+    pieces = []
+    start = 0
+    for expert, stop in enumerate(ends):
+        if stop > start:
+            rows = inputs[start:stop]
+            prepared = prepare_sharq_activation(
+                rows, selector="pair48", include_pair48_sparse=True, validate_finite=False
+            )
+            pair48 = prepared.pair48_sparse
+            if pair48 is None:
+                raise RuntimeError("SharQ prepared SM120 requires compact pair48 activations")
+            weight_codes = payload.codes[expert]
+            weight_scale_codes_q32 = views.sparse[expert]
+            sparse = provider(
+                pair48.packed_codes,
+                pair48.pair_ids,
+                prepared.sparse_scale_codes_q32,
+                weight_codes,
+                weight_scale_codes_q32,
+            )
+            if (not isinstance(sparse, torch.Tensor)
+                    or sparse.shape != (stop - start, n)
+                    or sparse.device != inputs.device
+                    or sparse.dtype != torch.float32):
+                raise RuntimeError(
+                    "SharQ prepared SM120 provider returned an incompatible output"
+                )
+
+            encoded = _dense_activation_payload_from_preparation(prepared)
+            residual = _native_nvfp4_product(
+                encoded.residual_codes,
+                encoded.residual_scales,
+                weight_codes,
+                views.dense[expert],
+                rows=stop - start,
+                n=n,
+                k=k,
+                activation_global_scale=prepared.global_scale,
+                weight_global_scale=views.global_scales[expert],
+                device=inputs.device,
+            )
+            outer_scale = prepared.global_scale.double() * views.global_scales[expert].double()
+            sparse = (sparse.double() * outer_scale).float()
+            # Keep both products in FP32 until the expert contribution is complete.
+            pieces.append(sparse + residual)
+        start = stop
+    result = torch.cat(pieces) if pieces else inputs.new_empty((0, n), dtype=torch.float32)
+    return result.to(inputs.dtype)
 
 
 def _native_forward(inputs, payload, ends, selector):
-    """Call the optional grouped_nvfp4_v1 provider with logical scale views.
+    """Call a prepared SharQ provider, falling back to grouped_nvfp4_v1.
 
-    The provider receives (BF16 rows, canonical packed codes, sparse K/32
-    scales, dense K/16 scales, per-expert FP32 scales, row endpoints). The
-    sparse scale tensor is a strided logical view, not a physical swizzle. The
-    provider owns physical swizzles and sparse metadata and must implement pair48 selection,
-    per-expert activation scaling, and decoded-sparse residual construction.
+    The prepared entrypoint receives compact pair48 activation codes and IDs,
+    activation q32 scale codes, and one expert's canonical weight codes and q32
+    scale codes. It returns an unscaled FP32 sparse product; Mirai applies the
+    global scales and adds a dense residual before converting to the input dtype.
+    The legacy grouped entrypoint retains its original grouped boundary.
     """
-    if inputs.device.type != "cuda" or torch.cuda.get_device_capability(inputs.device) != (12, 0):
-        raise RuntimeError("SharQ native provider requires CUDA SM120")
+    _require_sm120_device(inputs.device)
     n, k = payload.meta.shape
     if (payload.meta.format != "nvfp4" or selector != "pair48" or inputs.dtype != torch.bfloat16
             or k % 128 or k // 32 > 1024 or not inputs.is_contiguous()
@@ -332,9 +468,12 @@ def _native_forward(inputs, payload, ends, selector):
     views = sharq_weight_scale_views(payload)
     if not inputs.shape[0]:
         return inputs.new_empty((0, n))
-    provider = _load_native_provider()
+    provider_name, provider = _load_native_provider()
+    if provider_name == "prepared_nvfp4_v1":
+        return _prepared_native_forward(inputs, payload, ends, views, provider)
     result = provider(inputs, payload.codes, views.sparse, views.dense, views.global_scales, ends)
-    if not isinstance(result, torch.Tensor) or result.shape != (inputs.shape[0], n) or result.device != inputs.device or result.dtype != inputs.dtype:
+    if (not isinstance(result, torch.Tensor) or result.shape != (inputs.shape[0], n)
+            or result.device != inputs.device or result.dtype != inputs.dtype):
         raise RuntimeError("SharQ SM120 provider returned an incompatible output")
     return result
 
@@ -342,8 +481,6 @@ def _native_forward(inputs, payload, ends, selector):
 def _dense_native_forward(inputs, payload, ends, selector):
     """Apply both SharQ branches as dense block-scaled NVFP4 products."""
     from mirai.core.moe.runtime.gemm import probe_backend
-    from .native_fp4 import _native_payload
-
     status = probe_backend("sharq_nvfp4_dense_sm120", device=inputs.device)
     if not status.available:
         raise RuntimeError(status.reason)
@@ -355,38 +492,29 @@ def _dense_native_forward(inputs, payload, ends, selector):
     views = sharq_weight_scale_views(payload)
     pieces = []
     start = 0
-    padded_n = n + (-n) % 32
-    padded_k = k + (-k) % 128
     for expert, stop in enumerate(ends):
         if stop > start:
             rows = stop - start
-            padded_rows = rows + (-rows) % 32
             encoded = _dense_activation_payload(inputs[start:stop], selector=selector)
-            b, sb = _native_payload(
-                payload.codes[expert], views.dense[expert].reshape(-1), n, k,
-                block_size=16, scale_dtype=torch.float8_e4m3fn,
-                padded_rows=padded_n, padded_columns=padded_k,
+            weight_payload = _native_nvfp4_weight_payload(
+                payload.codes[expert], views.dense[expert], n=n, k=k
             )
             outputs = []
             for codes, scales in ((encoded.sparse_codes, encoded.sparse_scales),
                                   (encoded.residual_codes, encoded.residual_scales)):
-                a, sa = _native_payload(
-                    codes, scales, rows, k, block_size=16, scale_dtype=torch.float8_e4m3fn,
-                    padded_rows=padded_rows, padded_columns=padded_k,
-                )
-                try:
-                    with torch.autocast(device_type=inputs.device.type, enabled=False):
-                        out = torch._scaled_mm(a, b.t(), sa, sb, out_dtype=torch.float32,
-                                               use_fast_accum=False)
-                except (RuntimeError, TypeError, NotImplementedError) as exc:
-                    raise RuntimeError(
-                        "SharQ dense SM120 requires PyTorch _scaled_mm with block-scaled "
-                        "NVFP4 operands and FP32 output"
-                    ) from exc
-                # Combine the global multipliers in FP64 so their product does
-                # not underflow before scaling an otherwise representable result.
-                scale = encoded.global_scale.double() * views.global_scales[expert].double()
-                outputs.append((out[:rows, :n].double() * scale).float())
+                outputs.append(_native_nvfp4_product(
+                    codes,
+                    scales,
+                    payload.codes[expert],
+                    views.dense[expert],
+                    rows=rows,
+                    n=n,
+                    k=k,
+                    activation_global_scale=encoded.global_scale,
+                    weight_global_scale=views.global_scales[expert],
+                    device=inputs.device,
+                    weight_payload=weight_payload,
+                ))
             pieces.append(outputs[0] + outputs[1])
         start = stop
     result = torch.cat(pieces) if pieces else inputs.new_empty((0, n), dtype=torch.float32)
