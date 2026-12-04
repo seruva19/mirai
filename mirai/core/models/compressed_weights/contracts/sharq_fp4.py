@@ -950,3 +950,341 @@ def test_sparse_triton_kernel_rejects_unsupported_q32_geometry_before_cuda(group
         sharq_triton_sparse_product(
             activation_codes, pair_ids, activation_scales, weight_codes, weight_scales
         )
+
+
+def _cusparselt_test_inputs(m, n, k):
+    assert k > 0 and k % 32 == 0
+    blocks = k // 32
+    pair_template = torch.tensor([0, 1, 4, 5, 8, 9, 12, 13], dtype=torch.uint8)
+    activation_codes = (
+        torch.arange(m * blocks * 8, dtype=torch.int64).reshape(m, blocks, 8) * 37 + 5
+    ).remainder(256).to(torch.uint8)
+    pair_ids = pair_template.view(1, 1, 8).expand(m, blocks, 8).contiguous()
+    activation_scale_codes = (
+        torch.arange(m * blocks, dtype=torch.int64).reshape(m, blocks) * 17 + 3
+    ).remainder(127).to(torch.uint8)
+    weight_codes = (
+        torch.arange(n * (k // 16) * 8, dtype=torch.int64).reshape(n * (k // 16), 8) * 29 + 11
+    ).remainder(256).to(torch.uint8)
+    weight_scale_codes = (
+        torch.arange(n * blocks, dtype=torch.int64).reshape(n, blocks) * 23 + 7
+    ).remainder(127).to(torch.uint8)
+    return activation_codes, pair_ids, activation_scale_codes, weight_codes, weight_scale_codes
+
+
+def _explicit_cusparselt_q32_swizzle(scale_matrix):
+    """Map scale coordinates to the documented 128x4 blocked layout explicitly."""
+    rows, columns = (int(value) for value in scale_matrix.shape)
+    assert rows % 128 == 0 and columns % 4 == 0
+    column_tiles = columns // 4
+    result = torch.empty(scale_matrix.numel(), dtype=scale_matrix.dtype, device=scale_matrix.device)
+    for row in range(rows):
+        row_tile, row_offset = divmod(row, 128)
+        row_group, row_inner = divmod(row_offset, 32)
+        for column in range(columns):
+            column_group, column_inner = divmod(column, 4)
+            offset = (
+                (((row_tile * column_tiles + column_group) * 32 + row_inner) * 4 + row_group)
+                * 4
+                + column_inner
+            )
+            result[offset] = scale_matrix[row, column]
+    return result
+
+
+def _explicit_cusparselt_q32_unswizzle(scale_codes, rows, columns):
+    """Invert the 128x4 coordinate map without calling the production swizzler."""
+    column_tiles = columns // 4
+    result = torch.empty((rows, columns), dtype=scale_codes.dtype, device=scale_codes.device)
+    for row in range(rows):
+        row_tile, row_offset = divmod(row, 128)
+        row_group, row_inner = divmod(row_offset, 32)
+        for column in range(columns):
+            column_group, column_inner = divmod(column, 4)
+            offset = (
+                (((row_tile * column_tiles + column_group) * 32 + row_inner) * 4 + row_group)
+                * 4
+                + column_inner
+            )
+            result[row, column] = scale_codes[offset]
+    return result
+
+
+def test_cusparselt_preparation_scatter_padding_and_both_q32_scale_swizzles():
+    from mirai.core.models.compressed_weights.quantization.sharq_cusparselt import (
+        SharQCusparseLtOperands,
+        prepare_sharq_cusparselt_operands,
+    )
+
+    logical_m, logical_n, logical_k = 129, 131, 160
+    activation_codes, pair_ids, activation_scales, weight_codes, weight_scales = (
+        _cusparselt_test_inputs(logical_m, logical_n, logical_k)
+    )
+    operands = prepare_sharq_cusparselt_operands(
+        activation_codes, pair_ids, activation_scales, weight_codes, weight_scales
+    )
+
+    assert isinstance(operands, SharQCusparseLtOperands)
+    assert (operands.logical_m, operands.logical_n, operands.logical_k) == (
+        logical_m, logical_n, logical_k
+    )
+    assert (operands.padded_m, operands.padded_n, operands.padded_k) == (256, 256, 256)
+    assert operands.a_codes.shape == (256, 128)
+    assert operands.b_codes.shape == (256, 128)
+    assert operands.a_scales.shape == operands.b_scales.shape == (256 * 8,)
+
+    expected_a_q32 = torch.zeros((256, 8, 16), dtype=torch.uint8)
+    for row in range(logical_m):
+        for block in range(logical_k // 32):
+            for slot in range(8):
+                pair = int(pair_ids[row, block, slot])
+                expected_a_q32[row, block, pair] = activation_codes[row, block, slot]
+    expected_a = expected_a_q32.reshape(256, 128)
+    assert torch.equal(operands.a_codes, expected_a)
+
+    expected_b = torch.zeros((256, 128), dtype=torch.uint8)
+    expected_b[:logical_n, : logical_k // 2] = weight_codes.reshape(
+        logical_n, logical_k // 16, 8
+    ).reshape(logical_n, logical_k // 2)
+    assert torch.equal(operands.b_codes, expected_b)
+    assert torch.count_nonzero(operands.a_codes[logical_m:]) == 0
+    assert torch.count_nonzero(operands.a_codes[:logical_m, logical_k // 2 :]) == 0
+    assert torch.count_nonzero(operands.b_codes[logical_n:]) == 0
+    assert torch.count_nonzero(operands.b_codes[:logical_n, logical_k // 2 :]) == 0
+
+    expected_a_scale_matrix = torch.zeros((256, 8), dtype=torch.uint8)
+    expected_a_scale_matrix[:logical_m, : logical_k // 32] = activation_scales
+    expected_b_scale_matrix = torch.zeros((256, 8), dtype=torch.uint8)
+    expected_b_scale_matrix[:logical_n, : logical_k // 32] = weight_scales
+    assert torch.equal(
+        operands.a_scales, _explicit_cusparselt_q32_swizzle(expected_a_scale_matrix)
+    )
+    assert torch.equal(
+        operands.b_scales, _explicit_cusparselt_q32_swizzle(expected_b_scale_matrix)
+    )
+    assert torch.count_nonzero(expected_a_scale_matrix[logical_m:]) == 0
+    assert torch.count_nonzero(expected_a_scale_matrix[:logical_m, logical_k // 32 :]) == 0
+    assert torch.count_nonzero(expected_b_scale_matrix[logical_n:]) == 0
+    assert torch.count_nonzero(expected_b_scale_matrix[:logical_n, logical_k // 32 :]) == 0
+
+
+@pytest.mark.parametrize(
+    "invalid_pair, message",
+    [
+        ("out_of_range", "original q32-local positions"),
+        ("duplicate", "unique and ascending"),
+        ("wrong_group", "two original pairs from each group"),
+    ],
+)
+def test_cusparselt_preparation_rejects_invalid_and_duplicate_pair_ids(invalid_pair, message):
+    from mirai.core.models.compressed_weights.quantization.sharq_cusparselt import (
+        prepare_sharq_cusparselt_operands,
+    )
+
+    activation_codes, pair_ids, activation_scales, weight_codes, weight_scales = (
+        _cusparselt_test_inputs(1, 1, 32)
+    )
+    if invalid_pair == "out_of_range":
+        pair_ids[0, 0, 0] = 16
+    elif invalid_pair == "duplicate":
+        pair_ids[0, 0, 1] = pair_ids[0, 0, 0]
+    else:
+        pair_ids[0, 0] = torch.tensor([0, 1, 2, 5, 8, 9, 12, 13], dtype=torch.uint8)
+    with pytest.raises(ValueError, match=message):
+        prepare_sharq_cusparselt_operands(
+            activation_codes, pair_ids, activation_scales, weight_codes, weight_scales
+        )
+
+
+@pytest.mark.parametrize(
+    "operand, invalid_code",
+    [
+        ("activation", 0x7F),
+        ("activation", 0x80),
+        ("weight", 0x7F),
+        ("weight", 0x80),
+    ],
+)
+def test_cusparselt_preparation_rejects_nonfinite_or_signed_scale_codes(operand, invalid_code):
+    from mirai.core.models.compressed_weights.quantization.sharq_cusparselt import (
+        prepare_sharq_cusparselt_operands,
+    )
+
+    activation_codes, pair_ids, activation_scales, weight_codes, weight_scales = (
+        _cusparselt_test_inputs(1, 1, 32)
+    )
+    if operand == "activation":
+        activation_scales[0, 0] = invalid_code
+    else:
+        weight_scales[0, 0] = invalid_code
+    with pytest.raises(ValueError, match="unsigned finite UE4M3"):
+        prepare_sharq_cusparselt_operands(
+            activation_codes, pair_ids, activation_scales, weight_codes, weight_scales
+        )
+
+
+def test_cusparselt_cpu_mock_execute_matches_raw_fp32_pair_product(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sharq_cusparselt_runtime
+    from mirai.core.models.compressed_weights.quantization.sharq_cusparselt import (
+        SharQCusparseLtOperands,
+        prepare_sharq_cusparselt_operands,
+    )
+
+    torch.manual_seed(284)
+    rows = torch.randn(3, 128)
+    prepared = prepare_sharq_activation(rows, selector="pair48")
+    pair48 = prepared.pair48_sparse
+    assert pair48 is not None
+    payload = _shared_sharq_payload(n=5, k=128)
+    expert = 1
+    views = sharq_weight_scale_views(payload)
+    canonical = (
+        pair48.packed_codes,
+        pair48.pair_ids,
+        prepared.sparse_scale_codes_q32,
+        payload.codes[expert].reshape(-1, 8),
+        views.sparse[expert],
+    )
+    operands = prepare_sharq_cusparselt_operands(*canonical)
+    calls = []
+
+    def mock_execute(value):
+        assert isinstance(value, SharQCusparseLtOperands)
+        calls.append(value)
+        a_scale_codes = _explicit_cusparselt_q32_unswizzle(
+            value.a_scales, value.padded_m, value.padded_k // 32
+        )
+        b_scale_codes = _explicit_cusparselt_q32_unswizzle(
+            value.b_scales, value.padded_n, value.padded_k // 32
+        )
+        a = _decode_e2m1(_unpack_nibbles(value.a_codes))
+        b = _decode_e2m1(_unpack_nibbles(value.b_codes))
+        a = a * _decode_e4m3(a_scale_codes).repeat_interleave(32, dim=-1)
+        b = b * _decode_e4m3(b_scale_codes).repeat_interleave(32, dim=-1)
+        return (a[:value.logical_m, :value.logical_k]
+                @ b[:value.logical_n, :value.logical_k].t()).contiguous()
+
+    monkeypatch.setattr(sharq_cusparselt_runtime, "execute_sharq_cusparselt", mock_execute)
+    actual = sharq_cusparselt_runtime.execute_sharq_cusparselt(operands)
+
+    logical_a_codes = torch.zeros((3, 64), dtype=torch.uint8)
+    for row in range(3):
+        for block in range(4):
+            for slot in range(8):
+                logical_a_codes[row, block * 16 + int(canonical[1][row, block, slot])] = (
+                    canonical[0][row, block, slot]
+                )
+    logical_a = _decode_e2m1(_unpack_nibbles(logical_a_codes))
+    logical_a = logical_a * _decode_e4m3(canonical[2]).repeat_interleave(32, dim=-1)
+    logical_b = _decode_e2m1(_unpack_nibbles(canonical[3])).reshape(5, 128)
+    logical_b = logical_b * _decode_e4m3(canonical[4]).repeat_interleave(32, dim=-1)
+    expected = logical_a @ logical_b.t()
+
+    assert len(calls) == 1 and calls[0] is operands
+    assert actual.shape == (3, 5) and actual.dtype == torch.float32
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-5)
+
+
+def test_cusparselt_cpu_backend_is_default_off_and_has_no_cpu_provider(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import (
+        sharq_cusparselt_runtime,
+        sharq_fp4,
+    )
+
+    default = TrainingConfig.from_dict({}).memory
+    assert not default.sharq_activation_decomp
+    assert default.moe_gemm_backend_forward != "sharq_nvfp4_cusparselt_sm120"
+
+    monkeypatch.setattr(
+        sharq_cusparselt_runtime,
+        "_load_runtime",
+        lambda: pytest.fail("CPU status must not load cuSPARSELt"),
+    )
+    available, reason = sharq_cusparselt_runtime.sharq_cusparselt_status(torch.device("cpu"))
+    assert not available and "CUDA" in reason
+    probe = gemm.probe_backend(
+        "sharq_nvfp4_cusparselt_sm120", device=torch.device("cpu")
+    )
+    assert not probe.available and "CUDA device" in probe.reason
+
+    monkeypatch.setattr(
+        sharq_fp4,
+        "_load_native_provider",
+        lambda: pytest.fail("cuSPARSELt must not fall back to a CPU SharQ provider"),
+    )
+    payload = _shared_sharq_payload(n=8, k=128)
+    with pytest.raises(RuntimeError, match="CUDA SM120"):
+        sharq_fp4.sharq_grouped_fp4(
+            torch.ones((1, 128), dtype=torch.bfloat16),
+            payload,
+            torch.tensor([1, 1, 1]),
+            selector="pair48",
+            backend=SharQBackend.SM120_CUSPARSELT,
+        )
+
+
+def test_cusparselt_outer_scale_and_residual_are_added_before_bf16(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import (
+        sharq_cusparselt_runtime,
+        sharq_fp4,
+    )
+
+    base = _shared_sharq_payload(n=5, k=128)
+    payload = GroupedFP4Payload(
+        base.codes,
+        base.scales,
+        torch.tensor([2.0, 3.0, 4.0], dtype=torch.float32),
+        base.meta,
+        base.nvfp4_scale_rule,
+    )
+    rows = torch.full((1, 128), 2688.0, dtype=torch.bfloat16)
+    calls = []
+
+    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        gemm,
+        "probe_backend",
+        lambda *args, **kwargs: types.SimpleNamespace(available=True, reason="mock"),
+    )
+    monkeypatch.setattr(
+        sharq_cusparselt_runtime,
+        "sharq_cusparselt_status",
+        lambda device: (True, "mock cuSPARSELt"),
+    )
+
+    def mock_execute(operands):
+        calls.append(operands)
+        return torch.full(
+            (operands.logical_m, operands.logical_n),
+            0.5,
+            dtype=torch.float32,
+            device=operands.a_codes.device,
+        )
+
+    residual_calls = []
+
+    def mock_residual(*args, **kwargs):
+        residual_calls.append(kwargs)
+        return torch.full(
+            (kwargs["rows"], kwargs["n"]),
+            -0.999,
+            dtype=torch.float32,
+            device=kwargs["device"],
+        )
+
+    monkeypatch.setattr(sharq_cusparselt_runtime, "execute_sharq_cusparselt", mock_execute)
+    monkeypatch.setattr(sharq_fp4, "_native_nvfp4_product", mock_residual)
+    result = sharq_fp4._cusparselt_forward(rows, payload, (1, 1, 1), "pair48")
+
+    assert len(calls) == len(residual_calls) == 1
+    assert calls[0].logical_m == 1 and calls[0].logical_n == 5
+    assert residual_calls[0]["activation_global_scale"].item() == 1.0
+    assert residual_calls[0]["weight_global_scale"].item() == 2.0
+    branchwise_bf16 = torch.tensor([1.0, -0.999], dtype=torch.float32).to(torch.bfloat16)
+    assert branchwise_bf16.sum().item() == 0.0
+    torch.testing.assert_close(
+        result,
+        torch.full((1, 5), 0.001, dtype=torch.bfloat16),
+        rtol=0,
+        atol=0,
+    )

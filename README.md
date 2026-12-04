@@ -859,6 +859,11 @@ configuration and compatibility rules are documented in
 - **Mirai-native compact pair48 Triton SharQ** — Experimental and default-off.
   The SM120 backend runs the sparse product locally with Triton and uses the
   native NVFP4 residual.
+- **Optional cuSPARSELt pair48 SharQ** — Experimental and default-off SM120
+  backend using cuSPARSELt v0.10.0 for the FP32 sparse product and the native
+  NVFP4 residual. The library and compatible CUDA runtime must be installed
+  separately; see
+  [`moe_gemm_backend_forward`](CONFIG_REFERENCE.md#moe_gemm_backend_forward).
 - **SHq, PrismQuant and INT8 MXFP4 references** — Experimental typed SHq
   artifact and calibrated Prism linear adapters, plus opt-in grouped INT8
   MXFP4 execution. See [`quant_grid_rotation_mode`](CONFIG_REFERENCE.md#quant_grid_rotation_mode)

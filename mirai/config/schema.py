@@ -4270,7 +4270,7 @@ class TrainingConfig:
             or memory_cfg.frozen_weight_quantization_strategy != "compressed_weights"
             or memory_cfg.expert_weight_access.strip().lower() not in {"active_dequant", "chunked_dequant"}
             or memory_cfg.moe_gemm_backend.strip().lower() != "auto"
-            or memory_cfg.moe_gemm_backend_forward.strip().lower() not in {"grouped_fp8_fp4_ref", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120"}
+            or memory_cfg.moe_gemm_backend_forward.strip().lower() not in {"grouped_fp8_fp4_ref", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120"}
             or any(str(getattr(memory_cfg, f"moe_gemm_backend_{role}")).strip() not in {"", "auto"} for role in ("dx", "dw"))
             or memory_cfg.moe_kernel_backend.strip().lower() not in {"auto", "torch"}
             or memory_cfg.moe_expert_autograd != "standard"
@@ -4283,10 +4283,10 @@ class TrainingConfig:
         ):
             raise ConfigError("SharQ requires uniform compressed NVFP4 direct-routed experts, a grouped FP4 forward backend, standard autograd and no conflicting expert overrides.")
         if (memory_cfg.sharq_activation_decomp
-                and memory_cfg.moe_gemm_backend_forward.strip().lower() in {"sharq_nvfp4_sm120", "sharq_nvfp4_sparse_triton_sm120"}
+                and memory_cfg.moe_gemm_backend_forward.strip().lower() in {"sharq_nvfp4_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120"}
                 and memory_cfg.sharq_selector != "pair48"):
             raise ConfigError("SharQ SM120 requires memory.sharq_selector='pair48'.")
-        if (memory_cfg.moe_gemm_backend_forward.strip().lower() in {"sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120"}
+        if (memory_cfg.moe_gemm_backend_forward.strip().lower() in {"sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120"}
                 and not memory_cfg.sharq_activation_decomp):
             raise ConfigError("SharQ SM120 backend requires memory.sharq_activation_decomp=true.")
         if memory_cfg.moe_kernel_backend.strip().lower() == "flashinfer_nvfp4_sm12x_pdl" and (

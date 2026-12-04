@@ -381,6 +381,7 @@
         "mirai/core/models/quantization.py",
         "mirai/core/models/compressed_weights/",
         "mirai/core/moe/runtime/specs.py",
+        "mirai/core/moe/runtime/gemm.py",
         "mirai/core/moe/calibration/imatrix.py",
         "mirai/core/moe/storage/upcycling.py",
         "scripts/tools/factorize_experts_mixture_basis.py",

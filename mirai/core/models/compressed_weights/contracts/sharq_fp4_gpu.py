@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import types
 
 import pytest
 import torch
 
+from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+    _encode_e2m1,
+    _pack_nibbles,
+    dequantize_microscaling,
+)
+from mirai.core.models.compressed_weights.quantization.sharq_cusparselt import (
+    prepare_sharq_cusparselt_operands,
+)
+from mirai.core.models.compressed_weights.quantization.sharq_cusparselt_runtime import (
+    execute_sharq_cusparselt,
+    sharq_cusparselt_status,
+)
 from mirai.core.models.compressed_weights.quantization.sharq_fp4 import (
-    SharQBackend, sharq_decompose, sharq_grouped_fp4,
+    SharQBackend, prepare_sharq_activation, sharq_decompose, sharq_grouped_fp4,
+    sharq_weight_scale_views,
 )
 from mirai.core.models.compressed_weights.quantization.sharq_fp4_artifact import (
     quantize_sharq_shared_weight, transform_packed_state_sharq,
@@ -22,6 +36,12 @@ from mirai.core.models.compressed_weights.packed.packed_state import (
 )
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
 from mirai.core.moe.runtime import gemm
+
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="configured remote CUDA validation required",
+)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120")
@@ -240,3 +260,110 @@ def test_sm120_sparse_triton_odd_rows_features_empty_group_and_input_gradient(mo
     torch.testing.assert_close(loss, reference_loss, rtol=0.03, atol=0.08)
     dx, dx_ref = torch.autograd.grad(loss, x)[0], torch.autograd.grad(reference_loss, xr)[0]
     torch.testing.assert_close(dx, dx_ref, rtol=0.05, atol=0.01)
+
+
+def _require_sm120_cusparselt(*, require_sharq_backend=False):
+    device = torch.device("cuda")
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("exact CUDA SM120 required")
+    available, reason = sharq_cusparselt_status(device)
+    if not available:
+        pytest.skip(reason)
+    if require_sharq_backend:
+        probe = gemm.probe_backend("sharq_nvfp4_cusparselt_sm120", device=device)
+        if not probe.available:
+            pytest.skip(probe.reason)
+    return device
+
+
+def test_sm120_cusparselt_execute_matches_decoded_fp32_for_ragged_mn():
+    device = _require_sm120_cusparselt()
+    torch.manual_seed(1841)
+    m, n, k = 3, 37, 128
+    rows = torch.randn(m, k, dtype=torch.bfloat16, device=device)
+    rows[0, :8] = torch.tensor(
+        [1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    weight = torch.randn(n, k)
+    codes, scales, global_scale, meta = quantize_sharq_shared_weight(
+        weight, max_elements=n * k
+    )
+    payload = GroupedFP4Payload(
+        codes.unsqueeze(0).to(device),
+        scales.unsqueeze(0).to(device),
+        global_scale.unsqueeze(0).to(device),
+        meta,
+    )
+    prepared = prepare_sharq_activation(rows, selector="pair48")
+    pair48 = prepared.pair48_sparse
+    assert pair48 is not None
+    weight_views = sharq_weight_scale_views(payload)
+    operands = prepare_sharq_cusparselt_operands(
+        pair48.packed_codes,
+        pair48.pair_ids,
+        prepared.sparse_scale_codes_q32,
+        payload.codes[0].reshape(-1, 8),
+        weight_views.sparse[0],
+    )
+    actual = execute_sharq_cusparselt(operands)
+
+    assert (operands.logical_m, operands.logical_n, operands.logical_k) == (m, n, k)
+    assert (operands.padded_m, operands.padded_n, operands.padded_k) == (128, 128, 128)
+    assert actual.shape == (m, n) and actual.dtype == torch.float32
+    assert actual.is_contiguous()
+    decoded_weight = dequantize_microscaling(
+        payload.codes[0],
+        payload.scales[0],
+        payload.global_scales[0],
+        payload.meta,
+        dtype=torch.float32,
+        device=device,
+    )
+    decoded_sparse = sharq_decompose(rows, selector="pair48").sparse
+    expected = decoded_sparse @ decoded_weight.t()
+    outer_scale = prepared.global_scale.double() * payload.global_scales[0].double()
+    scaled_actual = (actual.double() * outer_scale).float()
+    torch.testing.assert_close(scaled_actual, expected, rtol=5e-3, atol=5e-3)
+
+
+def test_sm120_cusparselt_execute_cancellation_sensitive_pairs():
+    device = _require_sm120_cusparselt()
+    m, n, k = 1, 1, 128
+    pair_template = (0, 1, 4, 5, 8, 9, 12, 13)
+    pair_ids = torch.tensor(pair_template, dtype=torch.uint8, device=device)
+    pair_ids = pair_ids.view(1, 1, 8).expand(m, k // 32, 8).contiguous()
+    activation_codes = torch.full((m, k // 32, 8), 0x22, dtype=torch.uint8, device=device)
+    activation_scales = torch.full((m, k // 32), 0x38, dtype=torch.uint8, device=device)
+    weight_values = torch.zeros((n, k), dtype=torch.float32, device=device)
+    logical_activation = torch.zeros_like(weight_values)
+    for block in range(k // 32):
+        for slot, pair in enumerate(pair_template):
+            sign = 1.0 if slot < 4 else -1.0
+            start = block * 32 + pair * 2
+            weight_values[0, start : start + 2] = sign
+            logical_activation[0, start : start + 2] = 1.0
+    weight_codes = _pack_nibbles(
+        _encode_e2m1(weight_values).reshape(n, k // 16, 16)
+    ).reshape(n * (k // 16), 8)
+    weight_scales = torch.full((n, k // 32), 0x38, dtype=torch.uint8, device=device)
+    operands = prepare_sharq_cusparselt_operands(
+        activation_codes,
+        pair_ids,
+        activation_scales,
+        weight_codes,
+        weight_scales,
+    )
+    expected = logical_activation @ weight_values.t()
+    assert torch.equal(expected, torch.zeros_like(expected))
+    actual = execute_sharq_cusparselt(operands)
+    assert actual.shape == (m, n) and actual.dtype == torch.float32
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
+
+
+def test_sm120_cusparselt_full_routed_mlp_and_adapter_gradients():
+    _require_sm120_cusparselt(require_sharq_backend=True)
+    _run_sm120_routed_mlp_and_adapter_gradients(
+        "sharq_nvfp4_cusparselt_sm120", "pair48"
+    )

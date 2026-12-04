@@ -78,6 +78,7 @@ class SharQBackend(str, Enum):
     SM120_PROVIDER = "sm120_provider"
     SM120_DENSE = "sm120_dense"
     SM120_SPARSE_TRITON = "sm120_sparse_triton"
+    SM120_CUSPARSELT = "sm120_cusparselt"
 
 
 def sharq_weight_scale_views(payload: GroupedFP4Payload) -> SharQWeightScaleViews:
@@ -468,6 +469,32 @@ def sharq_triton_sparse_product(
     )
 
 
+def sharq_cusparselt_sparse_product(
+    activation_codes: torch.Tensor,
+    pair_ids: torch.Tensor,
+    activation_scales: torch.Tensor,
+    weight_codes: torch.Tensor,
+    weight_scales: torch.Tensor,
+) -> torch.Tensor:
+    """Prepare cuSPARSELt operands and run the native pair48 sparse product lazily."""
+    try:
+        from .sharq_cusparselt import prepare_sharq_cusparselt_operands
+        from .sharq_cusparselt_runtime import execute_sharq_cusparselt
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            "SharQ cuSPARSELt execution requires its operand packer and runtime"
+        ) from exc
+
+    operands = prepare_sharq_cusparselt_operands(
+        activation_codes,
+        pair_ids,
+        activation_scales,
+        weight_codes,
+        weight_scales,
+    )
+    return execute_sharq_cusparselt(operands)
+
+
 def _native_forward_geometry(inputs, payload, selector, *, backend: str = "native provider"):
     """Validate the common shape, dtype, device and scale constraints for SM120 SharQ."""
     _require_sm120_device(inputs.device, backend=backend)
@@ -520,6 +547,36 @@ def _sparse_triton_forward(inputs, payload, ends, selector):
         ends,
         views,
         sharq_triton_sparse_product,
+    )
+
+
+def _cusparselt_forward(inputs, payload, ends, selector):
+    """Run the cuSPARSELt pair48 product with the native dense residual."""
+    n, _, views = _native_forward_geometry(
+        inputs,
+        payload,
+        selector,
+        backend="cuSPARSELt backend",
+    )
+    if not inputs.shape[0]:
+        return inputs.new_empty((0, n))
+
+    try:
+        from .sharq_cusparselt_runtime import sharq_cusparselt_status
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            "SharQ cuSPARSELt execution requires its runtime status probe"
+        ) from exc
+    available, reason = sharq_cusparselt_status(inputs.device)
+    if not available:
+        raise RuntimeError(reason or "SharQ cuSPARSELt backend is unavailable")
+
+    return _prepared_native_forward(
+        inputs,
+        payload,
+        ends,
+        views,
+        sharq_cusparselt_sparse_product,
     )
 
 
@@ -578,6 +635,8 @@ class _SharQGrouped(torch.autograd.Function):
             return _dense_native_forward(inputs, payload, ends, selector)
         if backend == SharQBackend.SM120_SPARSE_TRITON:
             return _sparse_triton_forward(inputs, payload, ends, selector)
+        if backend == SharQBackend.SM120_CUSPARSELT:
+            return _cusparselt_forward(inputs, payload, ends, selector)
         pieces = []
         start = 0
         for expert, stop in enumerate(ends):
