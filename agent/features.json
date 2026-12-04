@@ -8533,6 +8533,40 @@
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2606.26587",
       "promotion_evidence": ""
+    },
+    {
+      "name": "mxfp4_sequence_v_triton_pnq",
+      "kind": "inference",
+      "owner": "mirai/core/models/lowbit_dit_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "mxfp4_sequence_v_triton_pnq_attention"
+      ],
+      "config_keys": [
+        "model.attention_backend"
+      ],
+      "disabled_config": {
+        "model.attention_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/mxfp4_native_attention.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/lowbit_dit_attention.py",
+      "readme_claim": "MXFP4 staged PNQ Triton attention",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
     }
   ]
 }

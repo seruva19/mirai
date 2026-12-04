@@ -214,8 +214,8 @@ class MXFP4UOSPayload:
             raise ValueError("MXFP4 codes and scales must share a device")
 
 
-def _mxfp4_uos_encode(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Encode E2M1 nibbles and return their decoded values for one block tensor."""
+def _mxfp4_uos_scales(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return E8M0 scale codes and raw scales for 32-element blocks."""
     maximum = blocks.abs().amax(dim=-1, keepdim=True)
     safe_maximum = torch.where(maximum > 0, maximum, torch.ones_like(maximum))
     exponent = torch.ceil(torch.log2(safe_maximum / 7.25))
@@ -223,6 +223,13 @@ def _mxfp4_uos_encode(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor,
         raise ValueError("MXFP4 UOS scale is outside the E8M0 range")
     scale_exponent = torch.where(maximum > 0, exponent, torch.zeros_like(exponent))
     scale = torch.where(maximum > 0, torch.exp2(exponent), torch.ones_like(maximum))
+    scale_codes = (scale_exponent.squeeze(-1) + 127).to(torch.uint8)
+    return scale_codes, scale
+
+
+def _mxfp4_uos_encode(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Encode E2M1 nibbles and return their decoded values for one block tensor."""
+    scale_codes, scale = _mxfp4_uos_scales(blocks)
     levels = blocks.new_tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0))
     magnitude = (blocks.abs() / scale).clamp(max=6.0)
     boundaries = (levels[:-1] + levels[1:]) / 2
@@ -232,7 +239,6 @@ def _mxfp4_uos_encode(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor,
     index = index + tie.to(index.dtype)
     decoded = torch.copysign(levels[index] * scale, blocks)
     codes = index.to(torch.uint8) | (torch.signbit(blocks).to(torch.uint8) << 3)
-    scale_codes = (scale_exponent.squeeze(-1) + 127).to(torch.uint8)
     return codes, scale_codes, decoded
 
 
@@ -580,6 +586,11 @@ def _load_native_mxfp4_matmul():
     return native_mxfp4_matmul
 
 
+def _load_native_mxfp4_pnq_packer():
+    from mirai.core.models.mxfp4_pnq_triton import pack_mxfp4_pnq
+    return pack_mxfp4_pnq
+
+
 def _execute_native_mxfp4_matmul(a: MXFP4UOSPayload, b: MXFP4UOSPayload) -> torch.Tensor:
     if a.columns != b.columns or a.logical_columns != b.logical_columns:
         raise ValueError("native MXFP4 operands require the same logical contraction width")
@@ -602,13 +613,63 @@ def _execute_native_mxfp4_matmul(a: MXFP4UOSPayload, b: MXFP4UOSPayload) -> torc
     return output
 
 
+def _mxfp4_pnq_pack_and_decoded(probabilities: torch.Tensor) -> tuple[MXFP4UOSPayload, torch.Tensor]:
+    """Use the staged Triton PNQ packer with PyTorch-derived UOS scales."""
+    if not isinstance(probabilities, torch.Tensor) or probabilities.ndim < 1:
+        raise TypeError("MXFP4 PNQ packing requires a tensor with a quantization axis")
+    logical_columns = int(probabilities.shape[-1])
+    if logical_columns < 1:
+        raise ValueError("MXFP4 PNQ packing requires a nonempty quantization axis")
+    rows = math.prod(int(extent) for extent in probabilities.shape[:-1])
+    if rows < 1:
+        raise ValueError("MXFP4 PNQ packing requires at least one row")
+    columns = logical_columns + ((-logical_columns) % 32)
+    groups = columns // 32
+    flat = probabilities.float().reshape(rows, logical_columns).contiguous()
+    if bool((~torch.isfinite(flat) | (flat < 0)).any()):
+        raise ValueError("MXFP4 PNQ probabilities must be finite and non-negative")
+    padded = F.pad(flat, (0, columns - logical_columns))
+    blocks = padded.reshape(rows, groups, 32)
+    scale_codes, raw_scales = _mxfp4_uos_scales(blocks)
+    scales = raw_scales.squeeze(-1).contiguous()
+    try:
+        packer = _load_native_mxfp4_pnq_packer()
+    except Exception as exc:
+        raise RuntimeError(f"native MXFP4 PNQ packer unavailable: {exc}") from exc
+    try:
+        packed_codes, decoded = packer(flat, scales)
+    except Exception as exc:
+        raise RuntimeError(f"native MXFP4 PNQ packer execution failed: {exc}") from exc
+    if (not isinstance(packed_codes, torch.Tensor)
+            or tuple(packed_codes.shape) != (rows * groups, 16)
+            or packed_codes.dtype != torch.uint8 or packed_codes.device != flat.device
+            or not packed_codes.is_contiguous()):
+        raise RuntimeError("native MXFP4 PNQ packer returned invalid packed codes")
+    if (not isinstance(decoded, torch.Tensor)
+            or tuple(decoded.shape) != (rows, columns)
+            or decoded.dtype != torch.float32 or decoded.device != flat.device
+            or not decoded.is_contiguous()):
+        raise RuntimeError("native MXFP4 PNQ packer returned invalid decoded values")
+    payload = MXFP4UOSPayload(
+        codes=packed_codes,
+        scales=scale_codes.reshape(-1).contiguous(),
+        rows=rows,
+        columns=columns,
+        logical_columns=logical_columns,
+    )
+    return payload, decoded.reshape(*probabilities.shape[:-1], columns)
+
+
 def _pnq_payload_and_denominator(
-    shifted: torch.Tensor, *, native_pv: bool,
+    shifted: torch.Tensor, *, native_pv: bool, staged_pnq: bool = False,
 ) -> tuple[MXFP4UOSPayload | None, torch.Tensor, torch.Tensor]:
     probabilities = torch.exp(shifted.float())
     if native_pv:
-        payload, decoded_blocks = _mxfp4_uos_pack_and_decoded(probabilities)
-        decoded = decoded_blocks.reshape(*probabilities.shape[:-1], payload.columns)
+        if staged_pnq:
+            payload, decoded = _mxfp4_pnq_pack_and_decoded(probabilities)
+        else:
+            payload, decoded_blocks = _mxfp4_uos_pack_and_decoded(probabilities)
+            decoded = decoded_blocks.reshape(*probabilities.shape[:-1], payload.columns)
         weights = decoded[..., :shifted.shape[-1]]
     else:
         payload = None
@@ -641,12 +702,14 @@ def _mxfp4_native_attention_impl(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
     policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None,
     sink: torch.Tensor | None, softcap: float, causal: bool,
-    window: tuple[int, int] | None, native_pv: bool,
+    window: tuple[int, int] | None, native_pv: bool, staged_pnq: bool = False,
 ) -> torch.Tensor:
     expected = LowBitMode.MX_FP4_SEQUENCE_V if native_pv else LowBitMode.MX_FP4
     if query.is_cuda and torch.cuda.is_current_stream_capturing():
         raise ValueError("native MXFP4 attention does not support CUDA graph capture")
     _validate_inputs(query, key, value)
+    if staged_pnq and not native_pv:
+        raise ValueError("staged MXFP4 PNQ requires sequence-axis V mode")
     if policy.mode != expected:
         raise ValueError(f"native MXFP4 attention policy requires {expected.value}")
     if value.shape[-1] == 0:
@@ -727,7 +790,7 @@ def _mxfp4_native_attention_impl(
                 )
                 shifted, _ = _weights(scores, head_sink, sink_validated=True)
                 p_payload, weights, denominator = _pnq_payload_and_denominator(
-                    shifted, native_pv=native_pv,
+                    shifted, native_pv=native_pv, staged_pnq=staged_pnq,
                 )
                 denominator = torch.where(denominator > 0, denominator, torch.ones_like(denominator))
                 if native_pv:
@@ -786,6 +849,26 @@ def mxfp4_sequence_v_native_attention(
         return _mxfp4_native_attention_impl(
             query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
             softcap=softcap, causal=causal, window=window, native_pv=True,
+        )
+
+
+def mxfp4_sequence_v_triton_pnq_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+    policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
+    sink: torch.Tensor | None = None, softcap: float = 0.0,
+    causal: bool = False, window: tuple[int, int] | None = None,
+) -> torch.Tensor:
+    """Use staged Triton PNQ packing with sequence-axis-V native semantics.
+
+    PyTorch retains exact exponential and E8M0 scale selection. Triton packs
+    PNQ codes and produces decoded weights; normalization remains a PyTorch
+    reduction over the logical, unpadded probabilities.
+    """
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _mxfp4_native_attention_impl(
+            query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
+            softcap=softcap, causal=causal, window=window, native_pv=True,
+            staged_pnq=True,
         )
 
 
@@ -850,6 +933,8 @@ def lowbit_varlen_attention(
             function = mxfp4_native_qk_attention
         elif kernel == "native_sequence_v":
             function = mxfp4_sequence_v_native_attention
+        elif kernel == "native_sequence_v_triton_pnq":
+            function = mxfp4_sequence_v_triton_pnq_attention
         elif kernel == "native_mpfa":
             from mirai.core.models.nvfp4_sparse_attention import native_mpfa_attention
             function = native_mpfa_attention

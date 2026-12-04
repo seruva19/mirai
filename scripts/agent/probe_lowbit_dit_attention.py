@@ -23,7 +23,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", action="append", required=True,
                         choices=("vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v",
-                                 "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_cuda",
+                                 "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq",
+                                 "mx_fp4_sequence_v_cuda",
                                  "vc_fp8_cuda", "mx_fp4_cuda",
                                  "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa", "qk4v8_mpfa_native",
                                  "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda", "flash4", "sage2"))
@@ -118,6 +119,7 @@ def run_probe(args: argparse.Namespace) -> None:
                 "execution": ("eager_reference" if backend in {"vc_fp8", "mx_fp4", "mx_fp4_sequence_v", "nvfp4_vsqa", "qk4v8_mpfa"}
                               else "native_qk_eager_reference_pv" if backend == "mx_fp4_native_qk"
                               else "native_qk_pv_eager_softmax" if backend == "mx_fp4_sequence_v_native"
+                              else "native_sequence_v_triton_pnq" if backend == "mx_fp4_sequence_v_triton_pnq"
                               else "native_qk_eager_vsqa" if backend == "nvfp4_vsqa_native_qk"
                               else "native_qk_pv_eager_softmax" if backend == "qk4v8_mpfa_native"
                               else "native_kernel"),

@@ -13,6 +13,7 @@ from mirai.core.models.lowbit_dit_attention import (
     lowbit_attention_reference,
     mxfp4_native_qk_attention,
     mxfp4_sequence_v_native_attention,
+    mxfp4_sequence_v_triton_pnq_attention,
     mxfp4_uos_pack,
     mxfp4_uos_unpack,
     native_mxfp4_attention_status,
@@ -71,6 +72,57 @@ def test_native_mxfp4_payload_gemm_matches_decoded_product(sm12x, strict_fp32_ma
     torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
 
 
+def test_native_pnq_packer_matches_uos_midpoints_and_ragged_tail(sm12x) -> None:
+    from mirai.core.models.mxfp4_pnq_triton import pack_mxfp4_pnq
+
+    thresholds = torch.tensor(
+        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=sm12x, dtype=torch.float32,
+    )
+    below = torch.nextafter(thresholds, torch.zeros_like(thresholds))
+    above = torch.nextafter(thresholds, torch.full_like(thresholds, float("inf")))
+    around_midpoints = torch.stack((below, thresholds, above), dim=1).reshape(-1)
+    small_block = torch.cat((
+        around_midpoints * (2.0 ** -6),
+        torch.tensor([0.1], device=sm12x),
+        torch.zeros(10, device=sm12x),
+    ))
+    ragged_midpoints = torch.tensor(
+        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5], device=sm12x, dtype=torch.float32,
+    )
+    ragged_below = torch.nextafter(ragged_midpoints, torch.zeros_like(ragged_midpoints))
+    ragged_above = torch.nextafter(ragged_midpoints, torch.full_like(ragged_midpoints, float("inf")))
+    ragged_values = torch.stack((ragged_below, ragged_midpoints, ragged_above), dim=1).reshape(-1)
+    full_block = torch.cat((
+        ragged_values * 0.25,
+        torch.tensor([1.0], device=sm12x),
+        torch.zeros(13, device=sm12x),
+    ))
+    ragged_33 = torch.cat((full_block, torch.tensor([0.1], device=sm12x))).reshape(1, 33)
+    threshold_65 = torch.zeros((1, 65), device=sm12x)
+    threshold_65[0, 0] = 1.0
+    threshold_65[0, 32:64] = small_block
+    threshold_65[0, 64] = 0.1
+    cases = (full_block.reshape(1, 32), ragged_33, threshold_65)
+
+    for probabilities in cases:
+        rows, columns = probabilities.shape
+        groups = (columns + 31) // 32
+        padded = torch.nn.functional.pad(probabilities, (0, groups * 32 - columns))
+        blocks = padded.reshape(rows, groups, 32)
+        maximum = blocks.abs().amax(dim=-1)
+        safe_maximum = torch.where(maximum > 0, maximum, torch.ones_like(maximum))
+        exponent = torch.ceil(torch.log2(safe_maximum / 7.25))
+        scales = torch.where(maximum > 0, torch.exp2(exponent), torch.ones_like(maximum))
+
+        reference = mxfp4_uos_pack(probabilities)
+        expected_scales = torch.exp2(reference.scales.to(torch.float32) - 127).reshape(rows, groups)
+        torch.testing.assert_close(scales, expected_scales, rtol=0, atol=0)
+        actual_codes, actual_decoded = pack_mxfp4_pnq(probabilities, scales)
+        expected_decoded = mxfp4_uos_unpack(reference)
+        torch.testing.assert_close(actual_codes, reference.codes, rtol=0, atol=0)
+        torch.testing.assert_close(actual_decoded, expected_decoded, rtol=0, atol=0)
+
+
 def _masked_inputs(device: torch.device):
     torch.manual_seed(911)
     q = torch.randn(2, 17, 4, 128, device=device)
@@ -110,11 +162,16 @@ def test_sequence_v_native_matches_sequence_axis_reference_across_sink_boundary(
             q, k, v, policy=policy, attn_mask=mask, sink=sink,
             softcap=1.7, causal=True, window=(5, 1),
         )
+        staged_pnq = mxfp4_sequence_v_triton_pnq_attention(
+            q, k, v, policy=policy, attn_mask=mask, sink=sink,
+            softcap=1.7, causal=True, window=(5, 1),
+        )
         expected = lowbit_attention_reference(
             q, k, v, policy=LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V),
             attn_mask=mask, sink=sink, softcap=1.7, causal=True, window=(5, 1),
         )
     torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
+    torch.testing.assert_close(staged_pnq, actual, rtol=2e-4, atol=2e-4)
 
     dispatched = dispatch_attention(
         q, k, v, backend="mx_fp4_sequence_v_native", attn_mask=mask,

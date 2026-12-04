@@ -114,6 +114,13 @@ configuration and compatibility rules are documented in
 - **FlashInfer QK RMSNorm/RoPE** — Experimental, default-off LingBot inference
   for compatible dense BF16 video grids, with FP32 norm weights rounded to BF16.
   [(FlashInfer)](https://docs.flashinfer.ai/generated/flashinfer.norm.fused_qk_rmsnorm_rope.html)
+- **MXFP4 staged PNQ Triton attention** — Experimental, default-off
+  `mx_fp4_sequence_v_triton_pnq` retains native MXFP4 QK/PV GEMMs and exact
+  row-global PyTorch shifting, exponentiation, and UOS scale calculation while
+  Triton performs E2M1 round-to-nearest-even PNQ packing and decoding. The
+  denominator remains the logical-width FP32 reduction of those decoded
+  probabilities; this stages PNQ packing only and does not fuse QK, softmax,
+  and PV.
 - **Low-bit video attention reference** — Experimental, default-off bounded
   PyTorch references for VC FP8 and MXFP4 inference, with an explicit kernel
   provider contract. Optional SM12x MXFP4 paths use native QK or QK/PV GEMMs

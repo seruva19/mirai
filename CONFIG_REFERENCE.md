@@ -132,7 +132,7 @@ Compute/param dtype ([`base.py`](mirai/core/models/base.py), models/*).
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `open_vc`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `mx_fp4_sequence_v_cuda`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `nvfp4_vsqa_compiled_efq`, `qk4v8_mpfa`, `qk4v8_mpfa_native`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
+- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `open_vc`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `mx_fp4_sequence_v_triton_pnq`, `mx_fp4_sequence_v_cuda`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `nvfp4_vsqa_compiled_efq`, `qk4v8_mpfa`, `qk4v8_mpfa_native`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
 
 Model-agnostic attention kernel policy. `auto` uses PyTorch SDPA for
 dense/masked attention; for packed variable-length attention it selects an
@@ -194,6 +194,15 @@ retaining all keys and sinks in each row. The policy's `max_score_elements`
 the PNQ row width rounded up to a multiple of 32. It is not a total-memory
 limit; Q/K/V, payloads, outputs and concurrent temporaries are separate. A
 request fails when the limit cannot fit one padded key-plus-sink row.
+
+`mx_fp4_sequence_v_triton_pnq` is an experimental, default-off staged PNQ
+backend. It retains the native MXFP4 QK/PV GEMMs, exact row-global PyTorch score
+shifting and exponentiation, and PyTorch UOS scale calculation; Triton packs and
+decodes PNQ values with E2M1 round-to-nearest-even. The denominator remains the
+logical-width FP32 reduction over those same decoded probabilities. This stages
+PNQ packing and decoding only; it does not fuse QK, softmax, and PV. It uses the
+same SM12x and Triton capability guard as the existing native MXFP4 modes and is
+not selected by `auto`.
 
 `mx_fp4_sequence_v_cuda` selects a distinct, explicitly registered fused provider
 for the `MX_FP4_SEQUENCE_V` reference contract. For each query row, the provider

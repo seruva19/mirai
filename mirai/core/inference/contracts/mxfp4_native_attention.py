@@ -1,7 +1,8 @@
 """CPU contracts for packed MXFP4 attention payloads and backend separation."""
 
 import math
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -12,8 +13,10 @@ from mirai.core.models.lowbit_dit_attention import (
     LowBitAttentionPolicy,
     LowBitMode,
     lowbit_attention_reference,
+    lowbit_varlen_attention,
     mxfp4_native_qk_attention,
     mxfp4_sequence_v_native_attention,
+    mxfp4_sequence_v_triton_pnq_attention,
     mxfp4_uos_pack,
     mxfp4_uos_quantize,
     mxfp4_uos_quantize_sequence,
@@ -152,6 +155,11 @@ def test_native_mxfp4_backend_names_are_explicit_on_cpu() -> None:
     provider_status = attention_backend_status("mx_fp4_sequence_v_cuda", device=torch.device("cpu"))
     assert not provider_status.available
     assert provider_status.reason == "CUDA device required"
+    q = torch.ones(1, 2, 1, 8)
+    with pytest.raises(RuntimeError, match="native MXFP4 attention unavailable"):
+        mxfp4_sequence_v_triton_pnq_attention(
+            q, q, q, policy=LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V),
+        )
 
     qk_adapter = resolve_magi2_flex_attention(SimpleNamespace(attention_backend="mx_fp4_native_qk"))
     pv_adapter = resolve_magi2_flex_attention(SimpleNamespace(attention_backend="mx_fp4_sequence_v_native"))
@@ -166,6 +174,7 @@ def test_native_mxfp4_backend_names_are_explicit_on_cpu() -> None:
     [
         (mxfp4_native_qk_attention, LowBitMode.MX_FP4),
         (mxfp4_sequence_v_native_attention, LowBitMode.MX_FP4_SEQUENCE_V),
+        (mxfp4_sequence_v_triton_pnq_attention, LowBitMode.MX_FP4_SEQUENCE_V),
     ],
 )
 def test_native_mxfp4_rejects_invalid_inputs_before_execution(function, mode) -> None:
@@ -189,6 +198,62 @@ def test_native_mxfp4_mode_pairs_are_not_interchangeable() -> None:
         mxfp4_native_qk_attention(q, q, q, policy=LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V))
     with pytest.raises(ValueError, match="requires mx_fp4_sequence_v$"):
         mxfp4_sequence_v_native_attention(q, q, q, policy=LowBitAttentionPolicy(LowBitMode.MX_FP4))
+    with pytest.raises(ValueError, match="requires mx_fp4_sequence_v$"):
+        mxfp4_sequence_v_triton_pnq_attention(q, q, q, policy=LowBitAttentionPolicy(LowBitMode.MX_FP4))
+
+
+def test_staged_sequence_v_pnq_matches_native_with_cpu_mocked_triton_abi(monkeypatch) -> None:
+    torch.manual_seed(941)
+    q = torch.randn(1, 3, 2, 8)
+    k = torch.randn(1, 31, 1, 8)
+    v = torch.randn(1, 31, 1, 7)
+    sink = torch.tensor([[.2, -.3], [-.1, .4]])
+    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V, max_score_elements=128)
+    pack_inputs = []
+
+    def fake_pnq_packer(probabilities, scales):
+        logical_columns = probabilities.shape[-1]
+        columns = logical_columns + ((-logical_columns) % 32)
+        rows = probabilities.shape[0]
+        groups = columns // 32
+        padded = torch.nn.functional.pad(probabilities, (0, columns - logical_columns))
+        blocks = padded.reshape(rows, groups, 32)
+        expected_scale_codes, expected_raw_scales = lowbit_module._mxfp4_uos_scales(blocks)
+        assert probabilities.dtype == torch.float32 and probabilities.is_contiguous()
+        assert tuple(scales.shape) == (rows, groups)
+        assert scales.dtype == torch.float32 and scales.is_contiguous()
+        torch.testing.assert_close(scales, expected_raw_scales.squeeze(-1), rtol=0, atol=0)
+        reference_payload, decoded_blocks = lowbit_module._mxfp4_uos_pack_and_decoded(probabilities)
+        assert torch.equal(reference_payload.scales, expected_scale_codes.reshape(-1))
+        pack_inputs.append((tuple(probabilities.shape), tuple(scales.shape)))
+        decoded = decoded_blocks.reshape(rows, columns).contiguous()
+        return reference_payload.codes, decoded
+
+    def fake_matmul(a, b):
+        return mxfp4_uos_unpack(a) @ mxfp4_uos_unpack(b).T
+
+    monkeypatch.setattr(lowbit_module, "native_mxfp4_attention_status", lambda device: (True, "fake"))
+    monkeypatch.setattr(lowbit_module, "_execute_native_mxfp4_matmul", fake_matmul)
+    monkeypatch.setattr(lowbit_module, "_load_native_mxfp4_pnq_packer", lambda: fake_pnq_packer)
+
+    expected = mxfp4_sequence_v_native_attention(q, k, v, policy=policy, sink=sink, causal=True)
+    actual = mxfp4_sequence_v_triton_pnq_attention(q, k, v, policy=policy, sink=sink, causal=True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert pack_inputs == [((2, 33), (2, 2)), ((1, 33), (1, 2)),
+                           ((2, 33), (2, 2)), ((1, 33), (1, 2))]
+
+    zero_payload, zero_decoded = lowbit_module._mxfp4_pnq_pack_and_decoded(torch.zeros(1, 33))
+    assert torch.equal(zero_payload.scales, torch.full((2,), 127, dtype=torch.uint8))
+    assert not zero_payload.codes.any() and not zero_decoded.any()
+
+    varlen = lowbit_varlen_attention(
+        q.squeeze(0), k.squeeze(0), v.squeeze(0),
+        cu_seqlens_q=torch.tensor([0, 3], dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, 31], dtype=torch.int32),
+        max_seqlen_q=3, max_seqlen_k=31, policy=policy, sink=sink,
+        kernel="native_sequence_v_triton_pnq",
+    )
+    torch.testing.assert_close(varlen, actual.squeeze(0), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -331,6 +396,23 @@ def test_native_matmul_provider_receives_codes_then_scales(monkeypatch) -> None:
         lowbit_module._execute_native_mxfp4_matmul(a, b)
     assert received == [((a_codes, b_codes, a_scales, b_scales),
                          {"rows": 2, "features": 3, "columns": 32})]
+
+
+def test_staged_pnq_loader_uses_sibling_triton_module(monkeypatch) -> None:
+    module = ModuleType("mirai.core.models.mxfp4_pnq_triton")
+    packer = lambda probabilities, scales: (probabilities, scales)
+    module.pack_mxfp4_pnq = packer
+    monkeypatch.setitem(sys.modules, "mirai.core.models.mxfp4_pnq_triton", module)
+    assert lowbit_module._load_native_mxfp4_pnq_packer() is packer
+
+
+def test_staged_pnq_fails_closed_when_packer_is_unavailable(monkeypatch) -> None:
+    def missing_packer():
+        raise ImportError("Triton PNQ packer is missing")
+
+    monkeypatch.setattr(lowbit_module, "_load_native_mxfp4_pnq_packer", missing_packer)
+    with pytest.raises(RuntimeError, match="native MXFP4 PNQ packer unavailable"):
+        lowbit_module._mxfp4_pnq_pack_and_decoded(torch.ones(1, 33))
 
 
 @pytest.mark.parametrize(
