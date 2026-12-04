@@ -693,7 +693,13 @@ class BlockSparseRun:
             raise ValueError("Block-sparse attention requires a clip-scoped step and CFG branch.")
         builtin_flex = (self.policy.execution_planner == "flex" and self.policy.selector == "none"
                         and self.selector is None)
-        if layout.tokens > 1024 and not builtin_flex:
+        large_psa_flex = (layout.tokens > 1024 and self.policy.execution_planner == "flex"
+                          and self.policy.selector == "psa" and self.selector is not None)
+        if large_psa_flex:
+            from mirai.core.models.bsa_selectors import SelectorRun
+
+            large_psa_flex = isinstance(self.selector, SelectorRun) and self.selector.selector == "psa"
+        if layout.tokens > 1024 and not builtin_flex and not large_psa_flex:
             raise ValueError("Block-sparse eager reference is limited to 1024 packed tokens.")
         density = self.policy.density
         if self.allot_densities is not None:
@@ -705,6 +711,11 @@ class BlockSparseRun:
                                      step=self.step, branch=self.branch, layer=layer, clip=self.clip)
         if builtin_flex and layout.tokens > 1024:
             _admit_flex_selector(request, self.policy.mode)
+        elif large_psa_flex:
+            from mirai.core.models.bsa_selectors import _psa_flex_capacity
+
+            request.validate()
+            _psa_flex_capacity(request)
         if self.policy.execution_planner != "off" and self.scheduler is None:
             from mirai.core.models.bsa_execution_planner import (
                 BSAExecutionPlanner, CalibrationProfile, execution_architecture,

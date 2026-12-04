@@ -1690,7 +1690,9 @@ all sample-local visual and valid global keys.
 
 Selects an experimental eager reference on top of a block-sparse mode. `none`
 uses that mode's existing selector. Each non-`none` value replaces its selector
-and uses the shared block-sparse executor with up to 1024 packed tokens. LingBot
+and uses the shared block-sparse executor with up to 1024 packed tokens, except
+that PSA can use the built-in Flex executor above that limit when its plan passes
+the Flex admission bounds. LingBot
 supports all seven selectors. Agnes supports all seven selectors in sequential
 text-to-video inference. Agnes configures each
 clip's selector from its active UniPC sigma schedule and keeps state by CFG
@@ -1807,8 +1809,14 @@ tile can skip the membership mask while retaining the score modification.
 Both block index tables must fit the same metadata budget for this optimization.
 It supports grouped-query heads, causal and supplied boolean or additive masks,
 softcap before correction, and multiple sink logits. Built-in `ab_sparse`, `hva`
-and `spade` selectors may exceed 1024 packed tokens when their plan is admitted;
-the 1024-token limit remains for eager execution and modular selectors. Execution
+and `spade` selectors, and the PSA modular selector, may exceed 1024 packed
+tokens when admitted through the built-in Flex executor. Other modular selectors,
+eager execution, and custom executors retain the 1024-token limit. PSA derives
+periodic support as a Cartesian product of temporal and spatial coordinates,
+preserves video traversal order and global keys, and shares each query's selected
+IDs across heads. It checks exact row and key-membership counts and the resulting
+Flex metadata build work against the planner's existing bounds before building
+rows. Execution
 requires finite Q/K/V and sink logits,
 FP16/BF16/FP32 inputs, head dimension 16, 32, 64, 128 or 256, and no active
 gradient requirements. Additive masks may contain negative infinity, but not
@@ -1816,11 +1824,12 @@ NaN or positive infinity, and must use FP16/BF16/FP32. Plans are limited to
 8192 rows, 1,048,576 query memberships and key memberships each, 1,048,576
 head-token lookup entries, and 262,144 head-by-query-block-by-key-block metadata
 entries. Metadata construction is limited to 16,777,216 block-union work units.
-For plans above 1024 tokens, conservative selector estimates also bound rows,
-key memberships and 16,777,216 selector work units before plan construction;
-HVA additionally limits each token-by-center matrix to 1,048,576 entries and
-counts its actual merge work against a separate 16,777,216-unit limit. These
-estimates can reject a plan that would fit after selection.
+For plans above 1024 tokens, conservative estimates for built-in `ab_sparse`,
+`hva` and `spade` also bound rows, key memberships and 16,777,216 selector work
+units before plan construction; HVA additionally limits each token-by-center
+matrix to 1,048,576 entries and counts its actual merge work against a separate
+16,777,216-unit limit. These estimates can reject a plan that would fit after
+selection.
 Unsupported inputs or an unavailable backend raise an error instead of falling
 back to eager execution. The planner copies selection metadata to the host;
 no speed or memory reduction is implied without measuring the target workload.

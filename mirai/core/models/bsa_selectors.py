@@ -459,6 +459,88 @@ def _signature(request: BlockSparseRequest) -> str:
                            tuple(sample.global_keys.tolist())) for sample in request.layout.samples)))
 
 
+def _psa_parameters(grid: tuple[int, int, int], density: float) -> tuple[int, int, int, int]:
+    frames, height, width = grid
+    spatial = height * width
+    ratio = math.sqrt(density)
+    temporal_width = max(1, math.ceil(frames * ratio))
+    spatial_width = max(1, math.ceil(spatial * ratio))
+    temporal_period = max(temporal_width + 1, math.ceil(frames / 2))
+    spatial_period = max(spatial_width + 1, math.ceil(spatial / 2))
+    return temporal_width, spatial_width, temporal_period, spatial_period
+
+
+def _periodic_prefix_count(count: int, width: int, period: int) -> int:
+    complete, remainder = divmod(count, period)
+    return complete * width + min(remainder, width)
+
+
+def _periodic_axis_counts(size: int, width: int, period: int) -> tuple[int, ...]:
+    return tuple(
+        _periodic_prefix_count(position + 1, width, period)
+        + _periodic_prefix_count(size - position, width, period) - 1
+        for position in range(size)
+    )
+
+
+def _periodic_axis_positions(size: int, width: int, period: int) -> tuple[tuple[int, ...], ...]:
+    positions = []
+    for origin in range(size):
+        selected = [origin]
+        for base in range(0, size, period):
+            for distance in range(base, min(base + width, size)):
+                if distance == 0:
+                    continue
+                before, after = origin - distance, origin + distance
+                if before >= 0:
+                    selected.append(before)
+                if after < size:
+                    selected.append(after)
+        positions.append(tuple(sorted(selected)))
+    return tuple(positions)
+
+
+def _psa_flex_capacity(request: BlockSparseRequest) -> tuple[int, int, int, int]:
+    """Prove PSA row, membership, and Flex build-work bounds before row creation."""
+    from mirai.core.models.bsa_execution_planner import (
+        _MAX_FLEX_BUILD_WORK, _MAX_PLAN_MEMBERSHIPS, _MAX_PLAN_ROWS, _flex_shape_capacity,
+    )
+
+    blocks = _flex_shape_capacity(request)
+    heads = request.query.shape[1]
+    rows = sum(heads * (sample.video.numel() + bool(sample.global_queries.numel()))
+               for sample in request.layout.samples)
+    queries = heads * request.layout.tokens
+    if rows > _MAX_PLAN_ROWS or queries > _MAX_PLAN_MEMBERSHIPS:
+        raise ValueError("Flex sparse plan exceeds its bounded metadata capacity.")
+    keys = build_work = 0
+    for sample in request.layout.samples:
+        frames, height, width = sample.grid
+        spatial = height * width
+        temporal_width, spatial_width, temporal_period, spatial_period = _psa_parameters(
+            sample.grid, request.density)
+        temporal_counts = _periodic_axis_counts(frames, temporal_width, temporal_period)
+        spatial_counts = _periodic_axis_counts(spatial, spatial_width, spatial_period)
+        video_tokens = sample.video.numel()
+        global_queries = sample.global_queries.numel()
+        global_keys = sample.global_keys.numel()
+        has_global_row = bool(global_queries)
+        local_memberships = sum(temporal_counts) * sum(spatial_counts)
+        keys += heads * (local_memberships + video_tokens * global_keys
+                         + (video_tokens + global_keys if has_global_row else 0))
+        build_work += heads * sum(
+            min(temporal * spatial_count + global_keys, blocks)
+            for temporal in temporal_counts for spatial_count in spatial_counts
+        )
+        if has_global_row:
+            build_work += heads * min(global_queries, blocks) * min(video_tokens + global_keys, blocks)
+        if keys > _MAX_PLAN_MEMBERSHIPS:
+            raise ValueError("Flex sparse plan exceeds its bounded metadata capacity.")
+        if build_work > _MAX_FLEX_BUILD_WORK:
+            raise ValueError("Flex sparse plan exceeds its bounded metadata build work.")
+    return rows, queries, keys, build_work
+
+
 class SelectorRun:
     """One clip's selector state, partitioned by CFG branch and layer."""
 
@@ -503,9 +585,16 @@ class SelectorRun:
                 self.west_modifier_guard(request, sink_logits, softcap)
             elif sink_logits is not None or softcap:
                 raise ValueError("WEST modifiers require matching family-owned lineage.")
-        if (request.clip != self.clip or not self.schedule or request.step >= len(self.schedule)
-                or request.layout.tokens > 1024):
+        if request.clip != self.clip or not self.schedule or request.step >= len(self.schedule):
             raise ValueError("Selector clip or schedule lineage mismatch.")
+        if request.layout.tokens > 1024:
+            from mirai.core.models.bsa_execution_planner import BSAExecutionPlanner
+
+            if self.selector != "psa":
+                raise ValueError("Modular selectors are limited to 1024 packed tokens.")
+            if type(scheduler) is not BSAExecutionPlanner or scheduler.mode != "flex":
+                raise ValueError("Large PSA plans require the built-in Flex executor.")
+            _psa_flex_capacity(request)
         key = (request.branch, request.layer)
         old = self.states.get(key)
         if old is None and len(self.states) >= 8192:
@@ -627,18 +716,28 @@ class SelectorRun:
         for sample_id, sample in enumerate(request.layout.samples):
             frames, height, width = sample.grid
             spatial = height * width
-            ratio = math.sqrt(request.density)
-            tw, sw = max(1, math.ceil(frames * ratio)), max(1, math.ceil(spatial * ratio))
-            ts, ss = max(tw + 1, math.ceil(frames / 2)), max(sw + 1, math.ceil(spatial / 2))
-            positions = torch.arange(sample.video.numel(), device=sample.video.device)
+            tw, sw, ts, ss = _psa_parameters(sample.grid, request.density)
+            temporal_positions = _periodic_axis_positions(frames, tw, ts)
+            spatial_positions = _periodic_axis_positions(spatial, sw, ss)
+            video = sample.video.long()
+            global_keys = sample.global_keys.long()
+            selected_keys = []
+            for position in range(sample.video.numel()):
+                frame, space = divmod(position, spatial)
+                offsets = [time * spatial + spatial_position
+                           for time in temporal_positions[frame]
+                           for spatial_position in spatial_positions[space]]
+                offset_ids = torch.tensor(offsets, dtype=torch.long, device=sample.video.device)
+                selected_video = video.index_select(0, offset_ids)
+                selected_keys.append(torch.cat((selected_video, global_keys)))
+            queries = [video[position:position + 1] for position in range(sample.video.numel())]
+            global_queries = sample.global_queries.long()
+            all_keys = torch.cat((video, global_keys))
             for head in range(request.query.shape[1]):
-                for position, query in enumerate(sample.video):
-                    delta_t = positions.div(spatial, rounding_mode="floor") - position // spatial
-                    delta_s = positions.remainder(spatial) - position % spatial
-                    mask = ((delta_t.abs().remainder(ts) < tw) & (delta_s.abs().remainder(ss) < sw))
-                    keys = torch.cat((sample.video[mask], sample.global_keys))
-                    rows.append(_row(sample_id, head, query.reshape(1), keys))
-                rows.extend(_global_row(sample_id, head, sample))
+                rows.extend(_row(sample_id, head, queries[position], selected_keys[position])
+                            for position in range(sample.video.numel()))
+                if global_queries.numel():
+                    rows.append(_row(sample_id, head, global_queries, all_keys))
         return BlockSparsePlan(tuple(rows))
 
     def _eg(self, request: BlockSparseRequest, value: torch.Tensor, *,

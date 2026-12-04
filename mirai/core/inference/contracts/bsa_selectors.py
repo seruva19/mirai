@@ -1,6 +1,7 @@
 """Behavioral contracts for bounded video-attention selector references."""
 
 import json
+import math
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -465,6 +466,57 @@ def test_psa_periodic_stripes_and_eg_value_aware_domains(monkeypatch):
     high = [row for row in plan.rows if row.head == 1 and row.queries[0] < 4]
     assert any(1 in row.keys.tolist() for row in low)
     assert all(row.keys.tolist() == [0, 1, 4] for row in high)
+
+
+def test_psa_cartesian_keys_match_position_mask_and_share_head_topology():
+    grid = (3, 2, 5)
+    video_count = grid[0] * grid[1] * grid[2]
+    video = torch.arange(video_count).flip(0)
+    global_queries = torch.tensor([video_count, video_count + 1])
+    global_keys = torch.tensor([video_count + 1])
+    tokens = video_count + global_queries.numel()
+    query = torch.zeros(tokens, 4, 8)
+    key = torch.zeros(tokens, 2, 8)
+    sample = BasaSample(video, global_queries, global_keys, grid)
+    request = BlockSparseRequest(query, key, BasaLayout((sample,), tokens), density=.4, clip="clip")
+    selector = SelectorRun("psa", request.clip)
+    plan, _ = selector._plan(request, torch.zeros_like(key), None)
+
+    positions = torch.arange(video_count)
+    spatial = grid[1] * grid[2]
+    ratio = math.sqrt(request.density)
+    tw, sw = max(1, math.ceil(grid[0] * ratio)), max(1, math.ceil(spatial * ratio))
+    ts, ss = max(tw + 1, math.ceil(grid[0] / 2)), max(sw + 1, math.ceil(spatial / 2))
+    selected_by_position = []
+    cursor = 0
+    for head in range(query.shape[1]):
+        for position, query_id in enumerate(video):
+            delta_t = positions.div(spatial, rounding_mode="floor") - position // spatial
+            delta_s = positions.remainder(spatial) - position % spatial
+            mask = (delta_t.abs().remainder(ts) < tw) & (delta_s.abs().remainder(ss) < sw)
+            expected_keys = torch.cat((video[mask], global_keys))
+            row = plan.rows[cursor]
+            cursor += 1
+            assert row.head == head
+            assert row.queries.tolist() == [query_id.item()]
+            assert torch.equal(row.keys, expected_keys)
+            if head == 0:
+                selected_by_position.append(row.keys)
+            else:
+                assert row.keys.data_ptr() == selected_by_position[position].data_ptr()
+
+        global_row = plan.rows[cursor]
+        cursor += 1
+        assert global_row.head == head
+        assert torch.equal(global_row.queries, global_queries)
+        assert torch.equal(global_row.keys, torch.cat((video, global_keys)))
+        if head == 0:
+            selected_global = global_row.keys
+        else:
+            assert global_row.keys.data_ptr() == selected_global.data_ptr()
+    assert cursor == len(plan.rows)
+    assert any(row.keys[:-1].tolist() != sorted(row.keys[:-1].tolist())
+               for row in plan.rows if row.queries.numel() == 1)
 
 
 def test_selector_config_is_default_off_and_invalid_combinations_fail():
