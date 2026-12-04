@@ -1882,9 +1882,10 @@ Both block index tables must fit the same metadata budget for this optimization.
 It supports grouped-query heads, causal and supplied boolean or additive masks,
 softcap before correction, and multiple sink logits. Built-in `ab_sparse`, `hva`
 and `spade` selectors, and the PSA modular selector, may exceed 1024 packed
-tokens when admitted through the built-in Flex executor. Other modular selectors,
-eager execution, and custom executors retain the 1024-token limit. PSA derives
-periodic support as a Cartesian product of temporal and spatial coordinates,
+tokens when admitted through the built-in Flex executor. Built-in `ab_sparse`,
+`hva`, and `spade` can also exceed that limit through `triton_csr`. Other modular
+selectors, eager execution, and custom executors retain the 1024-token limit.
+PSA derives periodic support as a Cartesian product of temporal and spatial coordinates,
 preserves video traversal order and global keys, and shares each query's selected
 IDs across heads. It checks exact row and key-membership counts and the resulting
 Flex metadata build work against the planner's existing bounds before building
@@ -1908,15 +1909,18 @@ back to eager execution. The planner copies selection metadata to the host;
 no speed or memory reduction is implied without measuring the target workload.
 
 `triton_csr` selects the native Triton CSR executor for built-in `ab_sparse`,
-`hva`, and `spade` plans with `sparse_attention_selector="none"` in 3D. It keeps
-the 1024 packed-token admission cap, does not accept a profile, and does not
-extend Flex's large-context admission. It requires CUDA SM80+, supported head
-dimensions (16, 32, 64, 128, or 256), supported Q/K/V dtypes, and finite Q/K/V,
+`hva`, and `spade` plans with `sparse_attention_selector="none"` in 3D. It supports
+large plans within bounded selector work and CSR metadata, and does not accept
+a profile. It requires CUDA SM80+, supported head dimensions (16, 32, 64, 128,
+or 256), supported Q/K/V dtypes, and finite Q/K/V,
 CSR weights, and sink logits. Physical metadata is bounded to 8,192 rows and
-1,048,576 memberships; packed-token count multiplied by query-head count must
-also be at most 1,048,576. Additive masks may contain negative infinity but not
-NaN or positive infinity. Fully masked rows, including rows whose only finite
-candidates are sink logits, produce zero. Failed launches restore HVA clip
+1,048,576 query and key memberships each. Packed-token count multiplied by
+query-head count must be at most 1,048,576, with at most 65,535 query heads.
+For plans above 1024 tokens, conservative preflight bounds the selector to
+16,777,216 work units and the CSR metadata plus row-transfer temporary to
+24 MiB before creating selector state. Additive masks may contain negative
+infinity but not NaN or positive infinity. Fully masked rows produce zero even
+when they have finite sink logits. Failed launches restore HVA clip
 assignments and AB sampler generator state. Unsupported inputs raise instead
 of falling back. This executor makes no speed or quality claim.
 

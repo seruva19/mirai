@@ -609,6 +609,102 @@ def test_triton_csr_builtin_hva_failure_restores_state(monkeypatch):
     assert run.state._states == state_before
 
 
+def test_triton_csr_large_builtin_preflight_admits_bounded_selectors(monkeypatch):
+    import mirai.core.models.bsa_execution_planner as planner
+    from mirai.core.models.block_sparse_video_attention import _admit_triton_csr_selector
+
+    request, _, _ = _large_flex_case()
+    monkeypatch.setattr(planner, "_require_triton_csr_device", lambda _device: None)
+    for mode in ("ab_sparse", "hva", "spade"):
+        _admit_triton_csr_selector(request, mode)
+
+
+def test_triton_csr_large_capacity_rejects_before_validation_or_scheduler(monkeypatch):
+    import mirai.core.models.bsa_execution_planner as planner
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+
+    tokens = 8193
+    query = torch.empty((tokens, 1, 16), device="meta")
+    video = torch.empty((tokens,), dtype=torch.long, device="meta")
+    empty = torch.empty((0,), dtype=torch.long, device="meta")
+    sample = BasaSample(video, empty, empty, (1, 1, tokens))
+    layout = BasaLayout((sample,), tokens)
+    run = BlockSparseRun(BlockSparsePolicy("spade", execution_planner="triton_csr"), 1)
+    run.begin_branch(0, "cond")
+    marker = object()
+    run.state._states[("uncond", 0)] = marker
+    monkeypatch.setattr(BlockSparseRequest, "validate",
+                        lambda *_: pytest.fail("layout validation preceded CSR admission"))
+    monkeypatch.setattr(planner, "execution_architecture",
+                        lambda *_: pytest.fail("scheduler initialized before CSR admission"))
+
+    with pytest.raises(ValueError, match="Triton CSR selector exceeds its bounded"):
+        run.attention(query, query, query, layout=layout, layer=0)
+    assert run.scheduler is None
+    assert run.state._states == {("uncond", 0): marker}
+    assert not run.generators
+
+
+def test_triton_csr_large_hva_merge_work_rejects_before_state_update(monkeypatch):
+    import mirai.core.models.bsa_execution_planner as planner
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+
+    tokens = 1025
+    query = torch.empty((tokens, 1, 16), device="meta")
+    video = torch.empty((1024,), dtype=torch.long, device="meta")
+    global_token = torch.empty((1,), dtype=torch.long, device="meta")
+    sample = BasaSample(video, global_token, global_token, (1, 16, 64))
+    layout = BasaLayout((sample,), tokens)
+    run = BlockSparseRun(BlockSparsePolicy("hva", execution_planner="triton_csr"), 1)
+    run.begin_branch(0, "cond")
+    marker = object()
+    run.state._states[("uncond", 0)] = marker
+    monkeypatch.setattr(BlockSparseRequest, "validate",
+                        lambda *_: pytest.fail("layout validation preceded CSR admission"))
+    monkeypatch.setattr(planner, "execution_architecture",
+                        lambda *_: pytest.fail("scheduler initialized before HVA merge admission"))
+
+    with pytest.raises(ValueError, match="Triton CSR selector exceeds its bounded"):
+        run.attention(query, query, query, layout=layout, layer=0)
+    assert run.scheduler is None
+    assert run.state._states == {("uncond", 0): marker}
+
+
+def test_triton_csr_large_backend_rejects_before_selector_state_or_validation(monkeypatch):
+    import mirai.core.models.bsa_execution_planner as planner
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+
+    request, value, _ = _large_flex_case()
+    run = BlockSparseRun(BlockSparsePolicy("ab_sparse", density=.4, execution_planner="triton_csr"), 3)
+    run.begin_branch(0, "cond")
+    marker = object()
+    run.state._states[("uncond", 0)] = marker
+    monkeypatch.setattr(BlockSparseRequest, "validate",
+                        lambda *_: pytest.fail("CPU rejection followed layout allocation"))
+    monkeypatch.setattr(planner, "execution_architecture",
+                        lambda *_: pytest.fail("scheduler initialized before CUDA validation"))
+
+    with pytest.raises(ValueError, match="requires a CUDA device"):
+        run.attention(request.query, request.key, value, layout=request.layout, layer=0)
+    assert run.scheduler is None
+    assert run.state._states == {("uncond", 0): marker}
+    assert not run.generators
+
+
+def test_triton_csr_large_plan_rejects_before_plan_validation_allocation(monkeypatch):
+    import mirai.core.models.bsa_execution_planner as planner
+    import mirai.core.models.block_sparse_video_attention as attention
+
+    request, value, plan = _large_flex_case()
+    oversized = BlockSparsePlan(plan.rows * 500)
+    monkeypatch.setattr(planner, "_require_triton_csr_device", lambda _device: None)
+    monkeypatch.setattr(attention, "_validate_plan",
+                        lambda *_: pytest.fail("plan validation allocated before CSR capacity check"))
+    with pytest.raises(ValueError, match="Triton CSR shape or metadata limits"):
+        block_sparse_attention(request, value, lambda _: oversized,
+                               scheduler=BSAExecutionPlanner("triton_csr", "cpu"))
+
+
 @pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
                     reason="requires an exclusive GPU lease")
 def test_cuda_triton_csr_missing_runtime_fails_closed_with_lease(monkeypatch):
@@ -702,6 +798,53 @@ def test_cuda_triton_csr_mask_causal_softcap_sink_parity_with_lease(
             without_sink = block_sparse_attention(
                 request, value, lambda _: plan, **{**options, "sink_logits": None})
             assert not torch.allclose(actual, without_sink, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+@pytest.mark.parametrize("mode", ["ab_sparse", "hva", "spade"])
+def test_cuda_triton_csr_large_builtin_parity_with_lease(mode, monkeypatch):
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0), torch.no_grad():
+        if torch.cuda.get_device_capability()[0] < 8:
+            pytest.skip("Triton CSR attention requires CUDA SM80 or newer")
+        request, _, _ = _large_flex_case("cuda", torch.bfloat16)
+        generator = torch.Generator(device="cuda").manual_seed(417)
+        query = torch.randn(request.query.shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+        key = torch.randn(request.key.shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+        value = torch.randn(request.key.shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+        request = replace(request, query=query, key=key)
+        sink = torch.tensor([[.2, -.3], [-.8, .7]], device="cuda")
+        run = BlockSparseRun(BlockSparsePolicy(mode, density=.4, execution_planner="triton_csr"), 41)
+        selected = []
+        execute = BSAExecutionPlanner.execute_tiles
+
+        def capture(self, selected_request, selected_value, plan, **kwargs):
+            selected.append((selected_request, plan))
+            return execute(self, selected_request, selected_value, plan, **kwargs)
+
+        monkeypatch.setattr(BSAExecutionPlanner, "execute_tiles", capture)
+        run.begin_branch(0, "cond")
+        actual = run.attention(query, key, value, layout=request.layout, layer=0,
+                               sink_logits=sink, softcap=.8)
+        run.end_branch()
+        selected_request, plan = selected[-1]
+        expected = block_sparse_attention(selected_request, value, lambda _: plan,
+                                          sink_logits=sink, softcap=.8)
+        torch.testing.assert_close(actual, expected, rtol=.03, atol=.03)
+
+        mask = torch.ones((2, request.layout.tokens, request.layout.tokens), dtype=torch.bool, device="cuda")
+        mask[0, :, 7::11] = False
+        mask[1, :, 5::13] = False
+        options = dict(attn_mask=mask, is_causal=True, sink_logits=sink, softcap=.8)
+        expected = block_sparse_attention(selected_request, value, lambda _: plan, **options)
+        actual = block_sparse_attention(selected_request, value, lambda _: plan,
+                                        scheduler=run.scheduler, **options)
+        torch.testing.assert_close(actual, expected, rtol=.03, atol=.03)
+        run.clear()
 
 
 @pytest.mark.parametrize("selector", [False, True])

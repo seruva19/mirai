@@ -631,6 +631,19 @@ def block_sparse_attention(
     denominator with zero values. SIP's inverse probabilities are added after
     softcap; its normalized output is a ratio estimator and can be biased.
     """
+    flex = csr = False
+    if scheduler is not None:
+        from mirai.core.models.bsa_execution_planner import BSAExecutionPlanner
+
+        flex = isinstance(scheduler, BSAExecutionPlanner) and scheduler.mode == "flex"
+        csr = isinstance(scheduler, BSAExecutionPlanner) and scheduler.mode == "triton_csr"
+        if csr and request.layout.tokens > 1024:
+            from mirai.core.models.bsa_execution_planner import (
+                _require_triton_csr_device, _triton_csr_shape_capacity,
+            )
+
+            _triton_csr_shape_capacity(request, sink_logits=sink_logits)
+            _require_triton_csr_device(request.query.device)
     request.validate()
     q, k = request.query, request.key
     if value.shape != k.shape or value.device != k.device or value.dtype != k.dtype:
@@ -643,18 +656,19 @@ def block_sparse_attention(
                                   or attn_mask.ndim == 3 and attn_mask.shape[0] not in (1, q.shape[1])
                                   or attn_mask.dtype != torch.bool and not attn_mask.is_floating_point()):
         raise ValueError("Attention mask must be bool or additive [tokens, tokens] or [heads, tokens, tokens].")
-    flex = False
-    if scheduler is not None:
-        from mirai.core.models.bsa_execution_planner import BSAExecutionPlanner, _flex_shape_capacity
+    if flex:
+        from mirai.core.models.bsa_execution_planner import _flex_shape_capacity
 
-        flex = isinstance(scheduler, BSAExecutionPlanner) and scheduler.mode == "flex"
-        if flex:
-            _flex_shape_capacity(request)
+        _flex_shape_capacity(request)
     plan = picker(request)
     if flex:
         from mirai.core.models.bsa_execution_planner import _flex_plan_capacity
 
         _flex_plan_capacity(request, plan)
+    elif csr and request.layout.tokens > 1024:
+        from mirai.core.models.bsa_execution_planner import _triton_csr_plan_capacity
+
+        _triton_csr_plan_capacity(request, plan)
     _validate_plan(request, plan)
     if isinstance(scheduler, BlockSparsePhysicalExecutor):
         tiled = scheduler.execute_tiles(request, value, plan, attn_mask=attn_mask, is_causal=is_causal,
@@ -727,6 +741,82 @@ def _admit_flex_selector(request: BlockSparseRequest, mode: str) -> None:
             raise ValueError("Flex sparse selector exceeds its bounded plan or build work capacity.")
 
 
+def _admit_triton_csr_selector(
+    request: BlockSparseRequest, mode: str, *, sink_logits: torch.Tensor | None = None,
+) -> None:
+    """Bound built-in CSR selector work and compact metadata before selector mutation."""
+    from mirai.core.models.bsa_csr_triton import _MAX_CSR_MEMBERSHIPS, _MAX_CSR_ROWS
+    from mirai.core.models.bsa_execution_planner import (
+        _MAX_CSR_METADATA_BYTES, _MAX_CSR_SELECTOR_WORK, _require_triton_csr_device,
+        _triton_csr_shape_capacity,
+    )
+
+    tokens, heads, _ = _triton_csr_shape_capacity(request, sink_logits=sink_logits)
+    query_memberships = tokens * heads
+
+    kv_heads = request.key.shape[1]
+    rows = keys = work = 0
+    max_query_row = max_key_row = 0
+    ab = ABPicker()
+    hva = HVAPicker.block
+    spade = SPADEPicker()
+    for sample in request.layout.samples:
+        video = sample.video.numel()
+        global_queries = sample.global_queries.numel()
+        global_keys = sample.global_keys.numel()
+        global_row = bool(global_queries)
+        if video < 1:
+            raise ValueError("Triton CSR selector requires nonempty video samples.")
+        if mode == "ab_sparse":
+            groups = math.ceil(video / ab.query_block)
+            blocks = math.ceil(video / ab.key_block)
+            budget = max(1, math.ceil(request.density * blocks))
+            selected = min(video, ab.key_block * budget)
+            # PPS saturation may revisit every key block once per iteration.
+            work += heads * groups * (blocks * blocks if budget < blocks else 1)
+            largest_query = max(min(video, ab.query_block), global_queries)
+            largest_key = max(selected + global_keys, video + global_keys if global_row else 0)
+        elif mode == "hva":
+            groups = math.prod(math.ceil(size / tile) for size, tile in zip(sample.grid, hva))
+            selected = video
+            # Keep the Flex selector's assignment/scoring bound and reserve the
+            # worst-case restart-and-merge comparisons made by HVAPicker.
+            work += (heads + kv_heads) * video * groups + heads * groups * groups
+            merge_work = (
+                video * groups * (groups - 1) // 2
+                + 4 * groups * groups * (groups * groups - 1) // 3
+                + groups * (groups + 1) * (groups - 1) // 6
+            )
+            work += heads * merge_work
+            largest_query = max(video, global_queries)
+            largest_key = video + global_keys
+        elif mode == "spade":
+            groups = max(math.prod(math.ceil(size / tile) for size, tile in zip(sample.grid, shape))
+                         for shape in spade.candidates)
+            selected = video
+            work += heads * (groups * groups + len(spade.candidates) * video)
+            largest_query = max(video, global_queries)
+            largest_key = video + global_keys
+        else:
+            raise ValueError("Unknown built-in block-sparse selector mode.")
+
+        rows += heads * (groups + global_row)
+        keys += heads * (groups * (selected + global_keys) + global_row * (video + global_keys))
+        max_query_row = max(max_query_row, largest_query)
+        max_key_row = max(max_key_row, largest_key)
+        if (rows > _MAX_CSR_ROWS or keys > _MAX_CSR_MEMBERSHIPS
+                or work > _MAX_CSR_SELECTOR_WORK):
+            raise ValueError("Triton CSR selector exceeds its bounded row, membership, or build-work capacity.")
+
+    metadata_bytes = 4 * (query_memberships + rows + 1 + keys * 2)
+    max_row_temporary_bytes = max(8 * max_query_row, 4 * max_key_row)
+    if (query_memberships > _MAX_CSR_MEMBERSHIPS
+            or metadata_bytes + max_row_temporary_bytes > _MAX_CSR_METADATA_BYTES):
+        raise ValueError("Triton CSR selector exceeds its bounded metadata capacity.")
+    _require_triton_csr_device(request.query.device)
+    request.validate()
+
+
 class BlockSparseRun:
     """Clip-scoped selector, RNG and execution-planner state."""
 
@@ -781,15 +871,18 @@ class BlockSparseRun:
             raise ValueError("Block-sparse attention requires a clip-scoped step and CFG branch.")
         builtin_flex = (self.policy.execution_planner == "flex" and self.policy.selector == "none"
                         and self.selector is None)
+        builtin_csr = (self.policy.execution_planner == "triton_csr" and self.policy.selector == "none"
+                       and self.selector is None)
         builtin_transaction = (self.policy.execution_planner in {"flex", "triton_csr"}
                                and self.policy.selector == "none" and self.selector is None)
+        large_csr = layout.tokens > 1024 and builtin_csr
         large_psa_flex = (layout.tokens > 1024 and self.policy.execution_planner == "flex"
                           and self.policy.selector == "psa" and self.selector is not None)
         if large_psa_flex:
             from mirai.core.models.bsa_selectors import SelectorRun
 
             large_psa_flex = isinstance(self.selector, SelectorRun) and self.selector.selector == "psa"
-        if layout.tokens > 1024 and not builtin_flex and not large_psa_flex:
+        if layout.tokens > 1024 and not builtin_flex and not large_psa_flex and not large_csr:
             raise ValueError("Block-sparse eager reference is limited to 1024 packed tokens.")
         density = self.policy.density
         if self.allot_densities is not None:
@@ -801,6 +894,8 @@ class BlockSparseRun:
                                      step=self.step, branch=self.branch, layer=layer, clip=self.clip)
         if builtin_flex and layout.tokens > 1024:
             _admit_flex_selector(request, self.policy.mode)
+        elif large_csr:
+            _admit_triton_csr_selector(request, self.policy.mode, sink_logits=sink_logits)
         elif large_psa_flex:
             from mirai.core.models.bsa_selectors import _psa_flex_capacity
 
@@ -821,8 +916,13 @@ class BlockSparseRun:
         if layout.tokens > 1024:
             from mirai.core.models.bsa_execution_planner import BSAExecutionPlanner
 
-            if type(self.scheduler) is not BSAExecutionPlanner or self.scheduler.mode != "flex":
-                raise ValueError("Large block-sparse plans require the built-in Flex executor.")
+            large_executor = (
+                type(self.scheduler) is BSAExecutionPlanner
+                and ((self.scheduler.mode == "flex" and (builtin_flex or large_psa_flex))
+                     or (self.scheduler.mode == "triton_csr" and large_csr))
+            )
+            if not large_executor:
+                raise ValueError("Large block-sparse plans require a supported built-in executor.")
         if self.selector is not None:
             if self.west_adapter_guard is not None:
                 self.west_adapter_guard()
@@ -850,6 +950,11 @@ class BlockSparseRun:
                 from mirai.core.models.bsa_execution_planner import _MAX_FLEX_BUILD_WORK
 
                 picker = HVAPicker(self.state, merge_work_limit=_MAX_FLEX_BUILD_WORK,
+                                   anchor_backend=self.policy.hva_anchor_backend)
+            elif large_csr:
+                from mirai.core.models.bsa_execution_planner import _MAX_CSR_SELECTOR_WORK
+
+                picker = HVAPicker(self.state, merge_work_limit=_MAX_CSR_SELECTOR_WORK,
                                    anchor_backend=self.policy.hva_anchor_backend)
             else:
                 picker = HVAPicker(self.state, anchor_backend=self.policy.hva_anchor_backend)

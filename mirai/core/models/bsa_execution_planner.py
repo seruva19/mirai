@@ -18,7 +18,7 @@ from typing import Callable, Sequence
 import torch
 
 from mirai.core.models.block_sparse_video_attention import (
-    BlockSparsePlan, BlockSparseRequest, _block_sparse_scores, block_sparse_attention,
+    BlockSparsePlan, BlockSparseRequest, BlockSparseRow, _block_sparse_scores, block_sparse_attention,
 )
 
 
@@ -214,6 +214,8 @@ _MAX_PLAN_ROWS = 8192
 _MAX_PLAN_MEMBERSHIPS = 1_048_576
 _MAX_FLEX_BLOCK_METADATA = 262_144
 _MAX_FLEX_BUILD_WORK = 16_777_216
+_MAX_CSR_SELECTOR_WORK = 16_777_216
+_MAX_CSR_METADATA_BYTES = 24 * 1024 * 1024
 _MAX_COALESCED_WORKSPACE_BYTES = 16 * 1024 * 1024
 _TILED_EXECUTOR_REVISION = "coalesced-kv-tiles-v1"
 
@@ -255,6 +257,80 @@ def _flex_plan_capacity(request: BlockSparseRequest, plan: BlockSparsePlan, *,
     work = sum(min(row.queries.numel(), blocks) * min(row.keys.numel(), blocks) for row in plan.rows)
     if work > _MAX_FLEX_BUILD_WORK:
         raise ValueError("Flex sparse plan exceeds its bounded metadata build work.")
+
+
+def _triton_csr_shape_capacity(
+    request: BlockSparseRequest, *, sink_logits: torch.Tensor | None = None,
+) -> tuple[int, int, int]:
+    """Check the compact executor's launch geometry before plan validation allocates."""
+    from mirai.core.models.bsa_csr_triton import _MAX_CSR_MEMBERSHIPS, _SUPPORTED_HEAD_DIMS
+
+    query, key = request.query, request.key
+    tokens = request.layout.tokens
+    if (type(tokens) is not int or tokens < 1 or query.ndim != 3 or key.ndim != 3
+            or query.shape[0] != tokens or key.shape[0] != tokens
+            or query.device != key.device or query.dtype != key.dtype
+            or query.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or query.shape[-1] != key.shape[-1] or query.shape[-1] not in _SUPPORTED_HEAD_DIMS):
+        raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
+    heads, kv_heads = query.shape[1], key.shape[1]
+    if (heads < 1 or heads > 65_535 or kv_heads < 1 or heads % kv_heads
+            or tokens * heads > _MAX_CSR_MEMBERSHIPS):
+        raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
+    if sink_logits is not None and (
+        sink_logits.ndim != 2 or sink_logits.shape[1] != heads or sink_logits.device != query.device
+        or not sink_logits.is_floating_point() or sink_logits.shape[0] > _MAX_CSR_MEMBERSHIPS
+    ):
+        raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
+    return tokens, heads, query.shape[-1]
+
+
+def _triton_csr_plan_capacity(request: BlockSparseRequest, plan: BlockSparsePlan
+                               ) -> tuple[int, int, int, int]:
+    """Bound logical rows and compact CSR metadata before allocating device buffers."""
+    from mirai.core.models.bsa_csr_triton import _MAX_CSR_MEMBERSHIPS, _MAX_CSR_ROWS
+
+    tokens, heads, dimension = _triton_csr_shape_capacity(request)
+    if not isinstance(plan, BlockSparsePlan) or not isinstance(plan.rows, tuple):
+        raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
+    row_count = len(plan.rows)
+    if not 1 <= row_count <= _MAX_CSR_ROWS:
+        raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
+    query_memberships = key_memberships = max_query_row = max_key_row = 0
+    for row in plan.rows:
+        if (not isinstance(row, BlockSparseRow) or not isinstance(row.queries, torch.Tensor)
+                or not isinstance(row.keys, torch.Tensor) or not isinstance(row.log_weights, torch.Tensor)
+                or row.queries.ndim != 1 or row.keys.ndim != 1 or row.log_weights.shape != row.keys.shape):
+            raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
+        query_count, key_count = row.queries.numel(), row.keys.numel()
+        if query_count < 1 or key_count < 1:
+            raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
+        query_memberships += query_count
+        key_memberships += key_count
+        max_query_row = max(max_query_row, query_count)
+        max_key_row = max(max_key_row, key_count)
+        if (query_memberships > _MAX_CSR_MEMBERSHIPS or key_memberships > _MAX_CSR_MEMBERSHIPS):
+            raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
+    if query_memberships != tokens * heads or key_memberships < row_count:
+        raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
+
+    metadata_bytes = 4 * (query_memberships + row_count + 1 + key_memberships * 2)
+    max_row_temporary_bytes = max(8 * max_query_row, 4 * max_key_row)
+    if metadata_bytes + max_row_temporary_bytes > _MAX_CSR_METADATA_BYTES:
+        raise ValueError("Triton CSR metadata exceeds its bounded allocation limit.")
+    return row_count, query_memberships, key_memberships, dimension
+
+
+def _require_triton_csr_device(device: torch.device) -> None:
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        raise ValueError("Triton CSR sparse execution requires a CUDA device.")
+    try:
+        capability = torch.cuda.get_device_capability(device)
+    except Exception as exc:  # pragma: no cover - device runtime failure
+        raise ValueError("Triton CSR sparse execution could not determine CUDA capability.") from exc
+    if capability < (8, 0):
+        raise ValueError("Triton CSR sparse execution requires CUDA SM80 or newer.")
 
 
 def _logical_signature(plan: BlockSparsePlan) -> tuple[str, tuple[int, int, int]]:
@@ -701,11 +777,7 @@ def _execute_triton_csr(
 ) -> torch.Tensor:
     """Execute a validated logical plan through the compact Triton CSR kernel."""
     q, k = request.query, request.key
-    if q.device.type != "cuda" or not torch.cuda.is_available():
-        raise ValueError("Triton CSR sparse execution requires a CUDA device.")
-    capability = torch.cuda.get_device_capability(q.device)
-    if capability < (8, 0):
-        raise ValueError("Triton CSR sparse execution requires CUDA SM80 or newer.")
+    _require_triton_csr_device(q.device)
     if (q.ndim != 3 or k.ndim != 3 or value.shape != k.shape
             or q.device != k.device or value.device != k.device or q.dtype != k.dtype or value.dtype != k.dtype
             or q.shape[0] != request.layout.tokens or k.shape[0] != request.layout.tokens
@@ -716,34 +788,12 @@ def _execute_triton_csr(
         raise ValueError("Triton CSR sparse execution supports inference without gradients only.")
 
     # Import the optional kernel and its canonical limits only on this execution path.
-    from mirai.core.models.bsa_csr_triton import (
-        _MAX_CSR_MEMBERSHIPS, _MAX_CSR_ROWS, _SUPPORTED_HEAD_DIMS, bsa_csr_triton_attention,
+    from mirai.core.models.bsa_csr_triton import bsa_csr_triton_attention
+
+    _row_count, _query_memberships, key_memberships, _dimension = _triton_csr_plan_capacity(
+        request, plan,
     )
-
-    tokens, heads, dim = q.shape[0], q.shape[1], q.shape[2]
-    row_count = len(plan.rows)
-    query_memberships = sum(row.queries.numel() for row in plan.rows)
-    key_memberships = sum(row.keys.numel() for row in plan.rows)
-    if (not plan.rows or row_count > _MAX_CSR_ROWS
-            or row_count > 2**31 - 1
-            or type(tokens) is not int or tokens < 1 or tokens > 2**31 - 1
-            or type(heads) is not int or heads < 1
-            or tokens * heads > _MAX_CSR_MEMBERSHIPS
-            or query_memberships != tokens * heads or query_memberships > _MAX_CSR_MEMBERSHIPS
-            or key_memberships < row_count or key_memberships > _MAX_CSR_MEMBERSHIPS
-            or key_memberships > 2**31 - 1
-            or dim not in _SUPPORTED_HEAD_DIMS or q.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
-        raise ValueError("Block-sparse plan exceeds Triton CSR shape or metadata limits.")
-    if any(row.queries.numel() < 1 or row.keys.numel() < 1
-           or row.log_weights.shape != row.keys.shape for row in plan.rows):
-        raise ValueError("Triton CSR execution requires nonempty rows with per-key log weights.")
-
-    # Bound the complete compact metadata footprint before allocating device tensors.
-    # This map stores one row ID per token/head; it is not a token-pair visibility mask.
-    metadata_bytes = 4 * (tokens * heads + row_count + 1 + key_memberships * 2)
-    max_row_temporary_bytes = max(max(8 * row.queries.numel(), 4 * row.keys.numel()) for row in plan.rows)
-    if metadata_bytes + max_row_temporary_bytes > 24 * 1024 * 1024:
-        raise ValueError("Triton CSR metadata exceeds its bounded allocation limit.")
+    tokens, heads = request.query.shape[:2]
 
     offsets = [0]
     for row in plan.rows:
