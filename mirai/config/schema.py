@@ -1807,6 +1807,21 @@ class TrainingConfig:
             raise ConfigError("memory.sharq_activation_decomp must be a boolean.")
         if not isinstance(memory_table.get("packed_bitplane_streaming", False), bool):
             raise ConfigError("memory.packed_bitplane_streaming must be a boolean.")
+        if type(memory_table.get("pytorch_grouped_mm_dw", False)) is not bool:
+            raise ConfigError("memory.pytorch_grouped_mm_dw must be a boolean.")
+        if type(memory_table.get("pytorch_scaled_addmm", False)) is not bool:
+            raise ConfigError("memory.pytorch_scaled_addmm must be a boolean.")
+        cudagraph_partition_memory_budget = memory_table.get(
+            "cudagraph_partition_memory_budget", 0
+        )
+        if (
+            type(cudagraph_partition_memory_budget) is not int
+            or cudagraph_partition_memory_budget < 0
+        ):
+            raise ConfigError(
+                "memory.cudagraph_partition_memory_budget must be a "
+                "nonnegative integer."
+            )
         memory_allowed = {
             "hardware_policy",
             "activation_checkpointing_policy",
@@ -3987,9 +4002,9 @@ class TrainingConfig:
             quant_grid_rotation_mode=str(memory_table.get("quant_grid_rotation_mode", "off")).strip().lower(),
             moe_fused_gated_mlp=bool(memory_table.get("moe_fused_gated_mlp", False)),
             moe_fused_gated_mlp_backend=str(memory_table.get("moe_fused_gated_mlp_backend", "reference")).strip().lower(),
-            pytorch_grouped_mm_dw=bool(memory_table.get("pytorch_grouped_mm_dw", False)),
-            pytorch_scaled_addmm=bool(memory_table.get("pytorch_scaled_addmm", False)),
-            cudagraph_partition_memory_budget=int(memory_table.get("cudagraph_partition_memory_budget", 0)),
+            pytorch_grouped_mm_dw=memory_table.get("pytorch_grouped_mm_dw", False),
+            pytorch_scaled_addmm=memory_table.get("pytorch_scaled_addmm", False),
+            cudagraph_partition_memory_budget=cudagraph_partition_memory_budget,
             moe_routed_gemm=str(memory_table.get("moe_routed_gemm", "disabled")),
             moe_routed_gemm_tuning=str(
                 memory_table.get("moe_routed_gemm_tuning", "off")

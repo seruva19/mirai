@@ -61,8 +61,28 @@ class CompilationContract(unittest.TestCase):
         with mock.patch("mirai.core.training.runtime.compilation._inductor_budget_options", return_value=options):
             policy = CompilationPolicy(enabled=True, mode="reduce-overhead", dynamic=True, cudagraph_partition_memory_budget=128)
             self.assertEqual(policy.compile_kwargs(), {"options": options, "dynamic": True})
-        with self.assertRaisesRegex(ValueError, "must be >= 0"):
-            CompilationPolicy(cudagraph_partition_memory_budget=-1)
+        invalid_budgets = (-1, True, 1.5, "128")
+        with mock.patch(
+            "mirai.core.training.runtime.compilation._inductor_budget_options"
+        ) as budget_probe:
+            for value in invalid_budgets:
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(
+                        ValueError, "cudagraph_partition_memory_budget"
+                    ):
+                        CompilationPolicy(
+                            cudagraph_partition_memory_budget=value
+                        ).compile_kwargs()
+                    with self.assertRaisesRegex(
+                        ValueError, "cudagraph_partition_memory_budget"
+                    ):
+                        CompilationPolicy.from_training_config(
+                            SimpleNamespace(),
+                            SimpleNamespace(
+                                cudagraph_partition_memory_budget=value
+                            ),
+                        )
+            budget_probe.assert_not_called()
 
     def test_disabled_path_preserves_exact_forward_and_has_no_side_effects(self) -> None:
         pipeline = _Pipeline()

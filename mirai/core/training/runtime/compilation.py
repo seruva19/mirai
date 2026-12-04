@@ -58,8 +58,14 @@ class CompilationPolicy:
         scope = str(self.scope).strip().lower()
         mode = str(self.mode).strip().lower()
         buckets = tuple(int(value) for value in self.token_buckets)
-        if self.cudagraph_partition_memory_budget < 0:
-            raise ValueError("memory.cudagraph_partition_memory_budget must be >= 0.")
+        if (
+            type(self.cudagraph_partition_memory_budget) is not int
+            or self.cudagraph_partition_memory_budget < 0
+        ):
+            raise ValueError(
+                "memory.cudagraph_partition_memory_budget must be a "
+                "nonnegative integer."
+            )
         if scope not in _COMPILE_SCOPES:
             raise ValueError(
                 "training.compile_scope must be one of: full, regional."
@@ -99,8 +105,8 @@ class CompilationPolicy:
                 int(value)
                 for value in getattr(training, "compile_token_buckets", ())
             ),
-            cudagraph_partition_memory_budget=int(
-                getattr(memory, "cudagraph_partition_memory_budget", 0)
+            cudagraph_partition_memory_budget=getattr(
+                memory, "cudagraph_partition_memory_budget", 0
             ),
         )
 

@@ -11,6 +11,41 @@ from mirai.core.training.runtime.contract import validate_training_runtime_confi
 
 
 class ConfigTests(unittest.TestCase):
+    def test_typed_memory_compile_options_preserve_values_and_defaults(self) -> None:
+        defaults = TrainingConfig.from_dict({})
+        self.assertIs(defaults.memory.pytorch_grouped_mm_dw, False)
+        self.assertIs(defaults.memory.pytorch_scaled_addmm, False)
+        self.assertEqual(defaults.memory.cudagraph_partition_memory_budget, 0)
+
+        cfg = TrainingConfig.from_dict(
+            {
+                "memory": {
+                    "pytorch_grouped_mm_dw": True,
+                    "pytorch_scaled_addmm": False,
+                    "cudagraph_partition_memory_budget": 128,
+                }
+            }
+        )
+        self.assertIs(cfg.memory.pytorch_grouped_mm_dw, True)
+        self.assertIs(cfg.memory.pytorch_scaled_addmm, False)
+        self.assertEqual(cfg.memory.cudagraph_partition_memory_budget, 128)
+
+    def test_typed_memory_compile_options_reject_coercions(self) -> None:
+        invalid_values = (
+            ("pytorch_grouped_mm_dw", "false"),
+            ("pytorch_grouped_mm_dw", 1),
+            ("pytorch_scaled_addmm", "false"),
+            ("pytorch_scaled_addmm", 0),
+            ("cudagraph_partition_memory_budget", 1.5),
+            ("cudagraph_partition_memory_budget", True),
+            ("cudagraph_partition_memory_budget", -1),
+            ("cudagraph_partition_memory_budget", "128"),
+        )
+        for key, value in invalid_values:
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(ConfigError, key):
+                    TrainingConfig.from_dict({"memory": {key: value}})
+
     def test_inference_audio_source_is_typed_and_task_scoped(self) -> None:
         cfg = TrainingConfig.from_dict(
             {"inference": {"task": "a2v", "input_audio": "voice.wav"}}

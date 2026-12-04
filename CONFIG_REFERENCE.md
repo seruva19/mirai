@@ -6706,6 +6706,8 @@ packed option quantizes activations before the fused projection.
 - **Type:** bool
 - **Default:** `false`
 
+Use an unquoted TOML boolean for this setting and for `pytorch_scaled_addmm`.
+
 Experimental grouped adapter weight gradients for the explicit
 `torch_grouped` dW backend. Compatible CUDA builds use the public 2D × 2D
 `torch.nn.functional.grouped_mm` operator with aligned matrix strides and
