@@ -106,7 +106,9 @@
     {"path": "mirai/core/models/lingbot_video/preemptive_monitoring.py", "checks": ["model_family", "static"]},
     {"path": "mirai/core/training/policies/preemptive_monitoring.py", "checks": ["moe_adaptation", "static", "training_lifecycle"]},
     {"path": "mirai/core/models/quantization.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/models/attention_backends.py", "checks": ["model_family", "static"]},
+    {"path": "mirai/core/models/attention_backends.py", "checks": ["inference", "model_family", "static"]},
+    {"path": "mirai/core/models/magi2_preview/flex_attention.py", "checks": ["inference", "model_family", "static"]},
+    {"path": "mirai/core/models/mxfp4_sequence_attention_triton.py", "checks": ["inference", "model_family", "static"]},
     {"path": "mirai/core/models/magi2_preview/refiner_cuda_graph.py", "checks": ["inference", "model_family", "static"]},
     {"path": "mirai/core/models/magi2_preview/contracts/refiner_cuda_graph_cpu.py", "checks": ["inference", "static"]},
     {"path": "mirai/core/models/magi2_preview/contracts/refiner_cuda_graph_cuda.py", "checks": ["model_family", "static"]},
@@ -580,7 +582,7 @@
     },
     {
       "name": "inference",
-      "paths": ["mirai/core/inference/", "mirai/core/models/native_video.py", "mirai/core/models/lingbot_video/pipeline.py", "mirai/vendors/lingbot_video/transformer_lingbot_video.py", "mirai/core/models/agnes_video/basa.py", "mirai/core/models/agnes_video/pipeline.py", "mirai/vendors/agnes_video/dit.py", "mirai/core/training/preview/", "mirai/core/training/calibration/allot.py", "mirai/core/training/calibration/west.py", "mirai/core/models/lingbot_video/rhymeflow.py", "mirai/core/models/lingbot_video/contracts/rhymeflow.py", "mirai/core/models/agnes_video/rhymeflow.py", "mirai/core/models/agnes_video/contracts/rhymeflow.py", "mirai/core/models/magi2_preview/rhymeflow.py", "mirai/core/models/magi2_preview/contracts/rhymeflow.py", "mirai/core/models/basa_attention.py", "mirai/core/models/lowbit_dit_attention.py", "mirai/core/models/mxfp4_pnq_triton.py", "mirai/core/models/open_vc_attention.py", "mirai/core/models/nvfp4_sparse_attention.py", "mirai/core/models/block_sparse_video_attention.py", "mirai/core/models/hva_anchor_triton.py", "mirai/core/models/bsa_selector_names.py", "mirai/core/models/bsa_selectors.py", "mirai/core/models/bsa_execution_planner.py", "scripts/tools/calibrate_allot.py", "scripts/tools/calibrate_west.py", "scripts/agent/probe_lowbit_dit_attention.py", "scripts/agent/probe_basa_attention.py", "scripts/agent/probe_bsa_execution_planner.py", "scripts/agent/probe_sparse_cache.py", "scripts/infer.py", "inference/"],
+      "paths": ["mirai/core/inference/", "mirai/core/models/native_video.py", "mirai/core/models/lingbot_video/pipeline.py", "mirai/vendors/lingbot_video/transformer_lingbot_video.py", "mirai/core/models/agnes_video/basa.py", "mirai/core/models/agnes_video/pipeline.py", "mirai/vendors/agnes_video/dit.py", "mirai/core/training/preview/", "mirai/core/training/calibration/allot.py", "mirai/core/training/calibration/west.py", "mirai/core/models/lingbot_video/rhymeflow.py", "mirai/core/models/lingbot_video/contracts/rhymeflow.py", "mirai/core/models/agnes_video/rhymeflow.py", "mirai/core/models/agnes_video/contracts/rhymeflow.py", "mirai/core/models/magi2_preview/rhymeflow.py", "mirai/core/models/magi2_preview/contracts/rhymeflow.py", "mirai/core/models/basa_attention.py", "mirai/core/models/attention_backends.py", "mirai/core/models/lowbit_dit_attention.py", "mirai/core/models/magi2_preview/flex_attention.py", "mirai/core/models/mxfp4_pnq_triton.py", "mirai/core/models/mxfp4_sequence_attention_triton.py", "mirai/core/models/open_vc_attention.py", "mirai/core/models/nvfp4_sparse_attention.py", "mirai/core/models/block_sparse_video_attention.py", "mirai/core/models/hva_anchor_triton.py", "mirai/core/models/bsa_selector_names.py", "mirai/core/models/bsa_selectors.py", "mirai/core/models/bsa_execution_planner.py", "scripts/tools/calibrate_allot.py", "scripts/tools/calibrate_west.py", "scripts/agent/probe_lowbit_dit_attention.py", "scripts/agent/probe_basa_attention.py", "scripts/agent/probe_bsa_execution_planner.py", "scripts/agent/probe_sparse_cache.py", "scripts/infer.py", "inference/"],
       "commands": [
         "python -m pytest mirai/core/models/contracts/flashinfer_dit_ops.py -q -k 'not sm120'",
         "python -m pytest mirai/core/inference/contracts/conditioning.py tests/test_inference_session.py tests/test_lingbot_native_inference.py tests/test_cfg_batching.py tests/test_preview_solvers.py tests/test_sampler_parity.py tests/test_expert_feature_cache.py -q",
@@ -646,6 +648,7 @@
         "mirai/core/inference/contracts/bsa_execution_planner.py",
         "scripts/agent/probe_bsa_execution_planner.py",
         "mirai/core/models/attention_backends.py",
+        "mirai/core/models/mxfp4_sequence_attention_triton.py",
         "mirai/core/models/contracts/attention_backends.py",
         "mirai/core/models/providers.py",
         "mirai/core/models/lingbot_video/",

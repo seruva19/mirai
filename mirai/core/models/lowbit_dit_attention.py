@@ -591,6 +591,12 @@ def _load_native_mxfp4_pnq_packer():
     return pack_mxfp4_pnq
 
 
+def _load_native_mxfp4_sequence_attention():
+    """Lazily load the fused sequence-axis MXFP4 Triton module."""
+    from mirai.core.models import mxfp4_sequence_attention_triton
+    return mxfp4_sequence_attention_triton
+
+
 def _execute_native_mxfp4_matmul(a: MXFP4UOSPayload, b: MXFP4UOSPayload) -> torch.Tensor:
     if a.columns != b.columns or a.logical_columns != b.logical_columns:
         raise ValueError("native MXFP4 operands require the same logical contraction width")
@@ -703,6 +709,7 @@ def _mxfp4_native_attention_impl(
     policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None,
     sink: torch.Tensor | None, softcap: float, causal: bool,
     window: tuple[int, int] | None, native_pv: bool, staged_pnq: bool = False,
+    fused_triton: bool = False,
 ) -> torch.Tensor:
     expected = LowBitMode.MX_FP4_SEQUENCE_V if native_pv else LowBitMode.MX_FP4
     if query.is_cuda and torch.cuda.is_current_stream_capturing():
@@ -710,6 +717,8 @@ def _mxfp4_native_attention_impl(
     _validate_inputs(query, key, value)
     if staged_pnq and not native_pv:
         raise ValueError("staged MXFP4 PNQ requires sequence-axis V mode")
+    if fused_triton and (not native_pv or staged_pnq):
+        raise ValueError("fused Triton attention requires sequence-axis V without staged PNQ")
     if policy.mode != expected:
         raise ValueError(f"native MXFP4 attention policy requires {expected.value}")
     if value.shape[-1] == 0:
@@ -732,18 +741,57 @@ def _mxfp4_native_attention_impl(
     batch, nq, hq, dim = query.shape
     nk, hk = key.shape[1:3]
     sink_count = 0 if sink is None else sink.shape[0]
-    # PNQ reduction includes all key and sink columns; budget rows at padded width.
+    # V uses whole 32-column UOS groups even when the Triton launch rounds to
+    # the next power-of-two key tile.
     padded_score_width = ((nk + sink_count + 31) // 32) * 32
-    query_tile = min(nq, policy.max_score_elements // padded_score_width)
-    if query_tile < 1:
-        raise ValueError("native MXFP4 attention score budget cannot fit one padded row")
+    fused_module = None
+    if fused_triton:
+        available, reason = native_mxfp4_attention_status(query.device)
+        if not available:
+            raise RuntimeError(f"native MXFP4 attention unavailable: {reason}")
+        try:
+            fused_module = _load_native_mxfp4_sequence_attention()
+        except Exception as exc:
+            raise RuntimeError(f"native MXFP4 fused sequence attention unavailable: {exc}") from exc
+        qk_columns = 1 << (dim - 1).bit_length()
+        value_width = int(value.shape[-1])
+        if (dim < fused_module.MIN_SCORE_DIM or dim > fused_module.MAX_SCORE_DIM
+                or qk_columns < fused_module.MIN_SCORE_DIM
+                or qk_columns > fused_module.MAX_SCORE_DIM):
+            raise ValueError(
+                "fused MXFP4 sequence attention score dimensions must be in [64, 256]"
+            )
+        if (value_width < fused_module.MIN_VALUE_CHANNELS
+                or value_width > fused_module.MAX_VALUE_CHANNELS):
+            raise ValueError(
+                "fused MXFP4 sequence attention value channels must be in [16, 128]"
+            )
+        total_columns = nk + sink_count
+        if total_columns > fused_module.MAX_TOTAL_KEYS:
+            raise ValueError(
+                "fused MXFP4 sequence attention key and sink columns exceed 256"
+            )
+        physical_cta_score_elements = fused_module.mxfp4_sequence_attention_score_elements_per_cta(
+            total_columns,
+        )
+        if policy.max_score_elements < physical_cta_score_elements:
+            raise ValueError(
+                "fused MXFP4 sequence attention score budget cannot fit one physical CTA"
+            )
+        query_tile = fused_module.QUERY_TILE_ROWS
+    else:
+        # PNQ reduction includes all key and sink columns; budget rows at padded width.
+        query_tile = min(nq, policy.max_score_elements // padded_score_width)
+        if query_tile < 1:
+            raise ValueError("native MXFP4 attention score budget cannot fit one padded row")
     logical_mask = _native_attention_mask(
         attn_mask, device=query.device, batch=batch, heads=hq, queries=nq,
         keys=nk, query_tile=query_tile,
     )
-    available, reason = native_mxfp4_attention_status(query.device)
-    if not available:
-        raise RuntimeError(f"native MXFP4 attention unavailable: {reason}")
+    if not fused_triton:
+        available, reason = native_mxfp4_attention_status(query.device)
+        if not available:
+            raise RuntimeError(f"native MXFP4 attention unavailable: {reason}")
 
     q = query.float().transpose(1, 2)
     k, v = key.float().transpose(1, 2), value.float().transpose(1, 2)
@@ -764,6 +812,58 @@ def _mxfp4_native_attention_impl(
         v_decoded = mxfp4_uos_quantize(v)
 
     output = torch.empty((*query.shape[:-1], value_width), device=query.device, dtype=query.dtype)
+    if fused_triton:
+        if fused_module is None:
+            raise RuntimeError("fused MXFP4 sequence attention loader was not initialized")
+        raw_operand = fused_module.MXFP4SequenceRawOperand
+        request_type = fused_module.MXFP4SequenceAttentionRequest
+        launch = fused_module.launch_mxfp4_sequence_attention
+
+        def raw_rows(payload: MXFP4UOSPayload, start: int, stop: int):
+            rows = _payload_row_slice(payload, start, stop)
+            return raw_operand(
+                codes=rows.codes, scales=rows.scales, rows=rows.rows, columns=rows.columns,
+            )
+
+        for batch_index in range(batch):
+            for head_index in range(hq):
+                kv_head = head_index // factor
+                q_start = (batch_index * hq + head_index) * nq
+                k_start = (batch_index * hk + kv_head) * nk
+                v_start = (batch_index * hk + kv_head) * value_width
+                head_mask = (None if logical_mask is None else
+                             logical_mask[batch_index, head_index])
+                if (head_mask is not None and head_mask.dtype != torch.bool
+                        and not head_mask.is_floating_point()):
+                    # The eager native path interprets every non-boolean mask as
+                    # an additive bias; the Triton ABI accepts floating masks.
+                    head_mask = head_mask.float()
+                head_sink = (None if sink is None or sink_count == 0
+                             else sink[:, head_index])
+                request = request_type(
+                    query=raw_rows(q_payload, q_start, q_start + nq),
+                    key=raw_rows(k_payload, k_start, k_start + nk),
+                    value=raw_rows(v_payload, v_start, v_start + value_width),
+                    logical_dim=dim,
+                    key_length=nk,
+                    attn_mask=head_mask,
+                    sink_logits=head_sink,
+                    softcap=softcap,
+                    causal=causal,
+                    window=window,
+                    output_dtype=query.dtype,
+                )
+                result = launch(request)
+                if (not isinstance(result, torch.Tensor)
+                        or result.shape != (nq, value_width)
+                        or result.device != query.device
+                        or result.dtype != query.dtype):
+                    raise RuntimeError(
+                        "fused MXFP4 sequence attention returned an invalid output"
+                    )
+                output[batch_index, :, head_index] = result
+        return output
+
     for batch_index in range(batch):
         for head_index in range(hq):
             kv_head = head_index // factor
@@ -872,6 +972,21 @@ def mxfp4_sequence_v_triton_pnq_attention(
         )
 
 
+def mxfp4_sequence_v_triton_fused_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+    policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
+    sink: torch.Tensor | None = None, softcap: float = 0.0,
+    causal: bool = False, window: tuple[int, int] | None = None,
+) -> torch.Tensor:
+    """Run fused Triton PNQ attention with sequence-axis-V native semantics."""
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        return _mxfp4_native_attention_impl(
+            query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
+            softcap=softcap, causal=causal, window=window, native_pv=True,
+            fused_triton=True,
+        )
+
+
 def lowbit_attention_reference(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
     policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
@@ -935,6 +1050,8 @@ def lowbit_varlen_attention(
             function = mxfp4_sequence_v_native_attention
         elif kernel == "native_sequence_v_triton_pnq":
             function = mxfp4_sequence_v_triton_pnq_attention
+        elif kernel == "native_sequence_v_triton_fused":
+            function = mxfp4_sequence_v_triton_fused_attention
         elif kernel == "native_mpfa":
             from mirai.core.models.nvfp4_sparse_attention import native_mpfa_attention
             function = native_mpfa_attention

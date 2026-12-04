@@ -121,6 +121,9 @@ configuration and compatibility rules are documented in
   denominator remains the logical-width FP32 reduction of those decoded
   probabilities; this stages PNQ packing only and does not fuse QK, softmax,
   and PV.
+- **MXFP4 fused sequence attention** — Experimental, default-off native SM12x
+  Triton prototype for complete-row QK/PNQ/PV with power-of-two padding and a
+  256-column key-plus-sink cap; unsupported configurations fail closed.
 - **Low-bit video attention reference** — Experimental, default-off bounded
   PyTorch references for VC FP8 and MXFP4 inference, with an explicit kernel
   provider contract. Optional SM12x MXFP4 paths use native QK or QK/PV GEMMs

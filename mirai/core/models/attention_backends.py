@@ -91,6 +91,7 @@ ATTENTION_BACKEND_SPECS = {
     "mx_fp4_sequence_v": AttentionBackendSpec("mx_fp4_sequence_v", "lowbit_reference"),
     "mx_fp4_sequence_v_native": AttentionBackendSpec("mx_fp4_sequence_v_native", "lowbit_native_mxfp4"),
     "mx_fp4_sequence_v_triton_pnq": AttentionBackendSpec("mx_fp4_sequence_v_triton_pnq", "lowbit_native_mxfp4"),
+    "mx_fp4_sequence_v_triton_fused": AttentionBackendSpec("mx_fp4_sequence_v_triton_fused", "lowbit_native_mxfp4"),
     "mx_fp4_sequence_v_cuda": AttentionBackendSpec("mx_fp4_sequence_v_cuda", "lowbit_kernel"),
     "vc_fp8_cuda": AttentionBackendSpec("vc_fp8_cuda", "lowbit_kernel"),
     "mx_fp4_cuda": AttentionBackendSpec("mx_fp4_cuda", "lowbit_kernel"),
@@ -117,7 +118,7 @@ _SAGE_CAPABILITIES = {
 }
 _LOWBIT_BACKENDS = frozenset({"vc_fp8", "mx_fp4", "mx_fp4_native_qk",
                               "mx_fp4_sequence_v", "mx_fp4_sequence_v_native",
-                              "mx_fp4_sequence_v_triton_pnq",
+                              "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_triton_fused",
                               "mx_fp4_sequence_v_cuda", "vc_fp8_cuda", "mx_fp4_cuda",
                               "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq",
                               "qk4v8_mpfa", "qk4v8_mpfa_native",
@@ -131,7 +132,7 @@ def _lowbit_policy(name: str, *, vsqa: VSQARequest | None = None):
         mode = "nvfp4_vsqa"
     elif name == "mx_fp4_native_qk":
         mode = "mx_fp4"
-    elif name in {"mx_fp4_sequence_v", "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_cuda"}:
+    elif name in {"mx_fp4_sequence_v", "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_triton_fused", "mx_fp4_sequence_v_cuda"}:
         mode = "mx_fp4_sequence_v"
     elif name == "qk4v8_mpfa_native":
         mode = "qk4v8_mpfa"
@@ -595,7 +596,7 @@ def dispatch_attention(
         from mirai.core.models.lowbit_dit_attention import (
             execute_lowbit_kernel, lowbit_attention_reference,
             mxfp4_native_qk_attention, mxfp4_sequence_v_native_attention,
-            mxfp4_sequence_v_triton_pnq_attention,
+            mxfp4_sequence_v_triton_pnq_attention, mxfp4_sequence_v_triton_fused_attention,
         )
         if name == "nvfp4_vsqa_native_qk":
             from mirai.core.models.nvfp4_sparse_attention import native_vsqa_qk_attention
@@ -612,6 +613,8 @@ def dispatch_attention(
             function = mxfp4_sequence_v_native_attention
         elif name == "mx_fp4_sequence_v_triton_pnq":
             function = mxfp4_sequence_v_triton_pnq_attention
+        elif name == "mx_fp4_sequence_v_triton_fused":
+            function = mxfp4_sequence_v_triton_fused_attention
         else:
             function = execute_lowbit_kernel if name.endswith("_cuda") else lowbit_attention_reference
         return function(query, key, value, policy=_lowbit_policy(name, vsqa=vsqa), attn_mask=attn_mask)
@@ -751,6 +754,8 @@ def dispatch_varlen_attention(
             kernel = "native_sequence_v"
         elif name == "mx_fp4_sequence_v_triton_pnq":
             kernel = "native_sequence_v_triton_pnq"
+        elif name == "mx_fp4_sequence_v_triton_fused":
+            kernel = "native_sequence_v_triton_fused"
         elif name == "qk4v8_mpfa_native":
             kernel = "native_mpfa"
         return lowbit_varlen_attention(

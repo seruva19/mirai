@@ -465,6 +465,7 @@ class Magi2LowBitAttentionBackend:
             kernel=("native_qk" if self.name == "mx_fp4_native_qk"
                     else "native_sequence_v" if self.name == "mx_fp4_sequence_v_native"
                     else "native_sequence_v_triton_pnq" if self.name == "mx_fp4_sequence_v_triton_pnq"
+                    else "native_sequence_v_triton_fused" if self.name == "mx_fp4_sequence_v_triton_fused"
                     else "native_mpfa" if self.name == "qk4v8_mpfa_native"
                     else self.name.endswith("_cuda")),
         )
@@ -485,7 +486,8 @@ def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend
     if requested in VSQA_BACKENDS:
         raise Magi2FlexAttentionUnsupported("VSQA requires a supported fixed-length video layout and gate lineage.")
     if requested in {"vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v",
-                     "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_cuda",
+                     "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq",
+                     "mx_fp4_sequence_v_triton_fused", "mx_fp4_sequence_v_cuda",
                      "vc_fp8_cuda", "mx_fp4_cuda",
                      "qk4v8_mpfa", "qk4v8_mpfa_native", "qk4v8_mpfa_cuda"}:
         return Magi2LowBitAttentionBackend(requested)

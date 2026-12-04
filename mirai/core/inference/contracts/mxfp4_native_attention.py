@@ -1,6 +1,7 @@
 """CPU contracts for packed MXFP4 attention payloads and backend separation."""
 
 import math
+import os
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -16,6 +17,7 @@ from mirai.core.models.lowbit_dit_attention import (
     lowbit_varlen_attention,
     mxfp4_native_qk_attention,
     mxfp4_sequence_v_native_attention,
+    mxfp4_sequence_v_triton_fused_attention,
     mxfp4_sequence_v_triton_pnq_attention,
     mxfp4_uos_pack,
     mxfp4_uos_quantize,
@@ -167,6 +169,49 @@ def test_native_mxfp4_backend_names_are_explicit_on_cpu() -> None:
     assert isinstance(pv_adapter, Magi2LowBitAttentionBackend)
     assert qk_adapter.name == "mx_fp4_native_qk"
     assert pv_adapter.name == "mx_fp4_sequence_v_native"
+
+
+def test_fused_sequence_v_is_opt_in_and_fails_closed_on_cpu(monkeypatch) -> None:
+    query = torch.randn(1, 5, 1, 64)
+    key = torch.randn(1, 33, 1, 64)
+    value = torch.randn(1, 33, 1, 16)
+    sdpa_calls = []
+    eager_sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def record_sdpa(*args, **kwargs):
+        sdpa_calls.append(tuple(args[0].shape))
+        return eager_sdpa(*args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", record_sdpa)
+    default_status = attention_backend_status("auto", device=torch.device("cpu"))
+    assert default_status.available
+    assert default_status.reason == "PyTorch automatic SDPA"
+    default_output = dispatch_attention(query, key, value)
+    assert default_output.shape == (1, 5, 1, 16)
+    assert sdpa_calls == [(1, 1, 5, 64)]
+
+    fused_status = attention_backend_status(
+        "mx_fp4_sequence_v_triton_fused", device=torch.device("cpu"),
+    )
+    assert not fused_status.available
+    assert fused_status.reason == "native MXFP4 attention requires a CUDA device"
+    with pytest.raises(RuntimeError, match="CUDA|unavailable"):
+        dispatch_attention(query, key, value, backend="mx_fp4_sequence_v_triton_fused")
+    assert sdpa_calls == [(1, 1, 5, 64)]
+
+
+def test_fused_sequence_v_budgets_physical_cta_before_packing(monkeypatch) -> None:
+    q, k, v = torch.zeros(1, 5, 1, 64), torch.zeros(1, 15, 1, 64), torch.zeros(1, 15, 1, 16)
+    monkeypatch.setattr(lowbit_module, "native_mxfp4_attention_status", lambda device: (True, "fake"))
+    module = SimpleNamespace(
+        MIN_SCORE_DIM=64, MAX_SCORE_DIM=256, MIN_VALUE_CHANNELS=16, MAX_VALUE_CHANNELS=128,
+        MAX_TOTAL_KEYS=256, QUERY_TILE_ROWS=16,
+        mxfp4_sequence_attention_score_elements_per_cta=lambda total: 16 * max(64, 1 << (total - 1).bit_length()),
+    )
+    monkeypatch.setattr(lowbit_module, "_load_native_mxfp4_sequence_attention", lambda: module)
+    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V, max_score_elements=1023)
+    with pytest.raises(ValueError, match="physical CTA"):
+        mxfp4_sequence_v_triton_fused_attention(q, k, v, policy=policy)
 
 
 @pytest.mark.parametrize(
@@ -437,3 +482,90 @@ def test_native_query_tiles_without_sinks(monkeypatch, function, mode) -> None:
     expected = lowbit_attention_reference(q, k, v, policy=LowBitAttentionPolicy(mode), causal=True)
     torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
     assert [rows for rows, features in calls if features == 32] == [2, 2, 1] * 2
+
+
+@pytest.fixture
+def sm12x_fused_attention_device():
+    if os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1":
+        pytest.skip("requires a remote GPU test lease")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires an exclusive SM12x CUDA device")
+    device = torch.device("cuda")
+    available, reason = lowbit_module.native_mxfp4_attention_status(device)
+    assert available, reason
+    return device
+
+
+def test_fused_sequence_v_packed_matches_staged_pnq_on_ragged_gqa(
+    sm12x_fused_attention_device,
+) -> None:
+    device = sm12x_fused_attention_device
+    torch.manual_seed(953)
+    query = torch.randn(5, 4, 64, device=device)
+    key = torch.randn(33, 2, 64, device=device)
+    value = torch.randn(33, 2, 64, device=device)
+    cu_seqlens_q = torch.tensor([0, 5], dtype=torch.int32, device=device)
+    cu_seqlens_k = torch.tensor([0, 33], dtype=torch.int32, device=device)
+    sink = torch.tensor([[.2, -.3, .1, -.4]], device=device)
+    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V, max_score_elements=16 * 64)
+
+    with torch.no_grad():
+        fused = lowbit_varlen_attention(
+            query, key, value, cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=5, max_seqlen_k=33, policy=policy, sink=sink, softcap=1.7,
+            kernel="native_sequence_v_triton_fused",
+        )
+        staged = lowbit_varlen_attention(
+            query, key, value, cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=5, max_seqlen_k=33, policy=policy, sink=sink, softcap=1.7,
+            kernel="native_sequence_v_triton_pnq",
+        )
+
+    assert fused.shape == (5, 4, 64)
+    assert fused.dtype == query.dtype
+    assert torch.isfinite(fused).all()
+    assert torch.isfinite(staged).all()
+    # Both paths use MXFP4 for Q/K, sequence-axis V, and PNQ weights. The
+    # tolerance covers FP32 native reduction rounding at the same quantization.
+    torch.testing.assert_close(fused, staged, rtol=2e-4, atol=2e-4)
+
+
+@pytest.mark.parametrize("mask_kind", ["bool", "additive"])
+@pytest.mark.parametrize("with_sink", [False, True])
+def test_fused_sequence_v_dense_matches_staged_masks_and_empty_rows(
+    sm12x_fused_attention_device, mask_kind, with_sink,
+) -> None:
+    device = sm12x_fused_attention_device
+    torch.manual_seed(967)
+    query = torch.randn(1, 5, 4, 64, device=device)
+    key = torch.randn(1, 33, 2, 64, device=device)
+    value = torch.randn(1, 33, 2, 64, device=device)
+    if mask_kind == "bool":
+        mask = torch.ones(1, 4, 5, 33, dtype=torch.bool, device=device)
+        mask[0, 1, 2, ::3] = False
+        mask[0, 2, 1, :] = False
+    else:
+        mask = torch.randn(1, 4, 5, 33, device=device) * .1
+        mask[0, 1, 2, ::3] = -torch.inf
+        mask[0, 2, 1, :] = -torch.inf
+    sink = torch.zeros(1, 4, device=device) if with_sink else None
+    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V, max_score_elements=16 * 64)
+
+    with torch.no_grad():
+        fused = mxfp4_sequence_v_triton_fused_attention(
+            query, key, value, policy=policy, attn_mask=mask, sink=sink,
+            softcap=1.7, causal=True,
+        )
+        staged = mxfp4_sequence_v_triton_pnq_attention(
+            query, key, value, policy=policy, attn_mask=mask, sink=sink,
+            softcap=1.7, causal=True,
+        )
+
+    assert fused.shape == (1, 5, 4, 64)
+    assert fused.dtype == query.dtype
+    assert torch.isfinite(fused).all()
+    assert torch.isfinite(staged).all()
+    # The kernels share FP32 accumulation and MXFP4 operand/PNQ quantization;
+    # compare after those defined rounding steps, including masked zero rows.
+    torch.testing.assert_close(fused, staged, rtol=2e-4, atol=2e-4)
+    assert torch.equal(fused[0, 1, 2], torch.zeros_like(fused[0, 1, 2]))
