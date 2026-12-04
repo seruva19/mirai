@@ -313,6 +313,7 @@ class _GroupedNativeGradientTileProducer:
             return torch.empty(0, dtype=torch.int64, device=self.device)
         return _rank_native_rows(x, dy, keep, 0)
 
+    @torch.no_grad()
     def _compute_span(self, x, dy, chosen, out_start, out_stop, in_start, in_stop):
         rows = out_stop - out_start
         width = in_stop - in_start
@@ -324,7 +325,14 @@ class _GroupedNativeGradientTileProducer:
         row_chunk = available // row_bytes
         if row_chunk < 1:
             raise ValueError("LRMoE tile producer exceeds the staging buffer limit")
-        total = torch.zeros((rows, width), device=self.device, dtype=dtype)
+        direct_out = (
+            0 < chosen.numel() <= row_chunk
+            and self.device.type in ("cpu", "cuda")
+            and dtype in (torch.float32, torch.float64)
+        )
+        total = (torch.empty((rows, width), device=self.device, dtype=dtype)
+                 if direct_out else
+                 torch.zeros((rows, width), device=self.device, dtype=dtype))
         for row_start in range(0, chosen.numel(), row_chunk):
             row_stop = min(chosen.numel(), row_start + row_chunk)
             ids = chosen[row_start:row_stop]
@@ -333,9 +341,15 @@ class _GroupedNativeGradientTileProducer:
             dy_batch = torch.empty((count, rows), device=self.device, dtype=dtype)
             x_batch.copy_(x[:, in_start:in_stop].index_select(0, ids))
             dy_batch.copy_(dy[:, out_start:out_stop].index_select(0, ids))
-            product = dy_batch.transpose(0, 1) @ x_batch
-            total.add_(product)
-            del product, x_batch, dy_batch
+            if direct_out:
+                torch.mm(dy_batch.transpose(0, 1), x_batch, out=total)
+                # The prior zero-initialized accumulation canonicalizes signed zero.
+                total.add_(0.0)
+            else:
+                product = dy_batch.transpose(0, 1) @ x_batch
+                total.add_(product)
+                del product
+            del x_batch, dy_batch
         return total.to(dtype=self.dtype).reshape(-1).contiguous()
 
     def iter_tiles(self):

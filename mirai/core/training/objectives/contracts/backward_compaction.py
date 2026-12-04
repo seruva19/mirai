@@ -1057,6 +1057,101 @@ def test_native_fp4_registry_ignores_empty_and_no_grad_uses():
     assert all(accumulator.count == 1 for accumulator in accumulators)
 
 
+def test_grouped_native_tile_producer_writes_single_chunk_mm_out_with_reference_parity():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from mirai.core.training.objectives import backward_compaction as compaction
+
+    x = torch.tensor([
+        [-0.0, 1.0], [0.0, -0.0], [1.0, -1.0], [2.0, 0.0],
+    ], requires_grad=True)
+    dy = torch.tensor([
+        [1.0, -0.0, 0.0], [0.0, -1.0, 0.0],
+        [0.0, 0.0, 2.0], [0.0, 1.0, -1.0],
+    ], requires_grad=True)
+    producer = compaction._GroupedNativeGradientTileProducer(
+        (x,), (dy,), (0,), 1.0, (1, 3, 2), torch.float32, torch.device("cpu"),
+    )
+    chosen = producer._selected_rows(x, dy)
+    with torch.no_grad():
+        x_batch = torch.empty((chosen.numel(), 2), dtype=torch.float32)
+        dy_batch = torch.empty((chosen.numel(), 3), dtype=torch.float32)
+        x_batch.copy_(x.detach().index_select(0, chosen))
+        dy_batch.copy_(dy.detach().index_select(0, chosen))
+        expected = torch.zeros((3, 2), dtype=torch.float32)
+        expected.add_(dy_batch.transpose(0, 1) @ x_batch)
+
+    class RecordMM(TorchDispatchMode):
+        def __init__(self):
+            self.default_calls = 0
+            self.out_calls = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.mm.default:
+                self.default_calls += 1
+            elif func is torch.ops.aten.mm.out:
+                self.out_calls += 1
+            return func(*args, **(kwargs or {}))
+
+    recorded = RecordMM()
+    with recorded:
+        tiles = list(producer.iter_tiles())
+    assert recorded.out_calls == 1 and recorded.default_calls == 0
+    assert len(tiles) == 1 and tiles[0].start == 0
+    assert tiles[0].values.dtype == torch.float32 and not tiles[0].values.requires_grad
+    assert torch.equal(tiles[0].values.view(torch.int32), expected.reshape(-1).view(torch.int32))
+
+
+def test_grouped_native_tile_producer_keeps_ordered_mm_add_for_multiple_chunks(monkeypatch):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from mirai.core.training.objectives import backward_compaction as compaction
+
+    generator = torch.Generator().manual_seed(29)
+    x = torch.randn(4, 2, generator=generator)
+    dy = torch.randn(4, 3, generator=generator)
+    producer = compaction._GroupedNativeGradientTileProducer(
+        (x,), (dy,), (0,), 1.0, (1, 3, 2), torch.float32, torch.device("cpu"),
+    )
+    chosen = producer._selected_rows(x, dy)
+    output_bytes = 3 * 2 * torch.empty((), dtype=torch.float32).element_size()
+    row_bytes = (3 + 2) * torch.empty((), dtype=torch.float32).element_size()
+    monkeypatch.setattr(
+        compaction, "_GROUPED_STAGING_BYTES",
+        2 * output_bytes + chosen.numel() * 8 + 2 * row_bytes,
+    )
+    row_chunk = (
+        compaction._GROUPED_STAGING_BYTES - 2 * output_bytes - chosen.numel() * 8
+    ) // row_bytes
+    assert row_chunk == 2
+    with torch.no_grad():
+        expected = torch.zeros((3, 2), dtype=torch.float32)
+        for row_start in range(0, chosen.numel(), row_chunk):
+            ids = chosen[row_start:row_start + row_chunk]
+            x_batch = torch.empty((ids.numel(), 2), dtype=torch.float32)
+            dy_batch = torch.empty((ids.numel(), 3), dtype=torch.float32)
+            x_batch.copy_(x.index_select(0, ids))
+            dy_batch.copy_(dy.index_select(0, ids))
+            product = dy_batch.transpose(0, 1) @ x_batch
+            expected.add_(product)
+
+    class RecordMM(TorchDispatchMode):
+        def __init__(self):
+            self.default_calls = 0
+            self.out_calls = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.mm.default:
+                self.default_calls += 1
+            elif func is torch.ops.aten.mm.out:
+                self.out_calls += 1
+            return func(*args, **(kwargs or {}))
+
+    recorded = RecordMM()
+    with recorded:
+        tiles = list(producer.iter_tiles())
+    assert recorded.default_calls == 2 and recorded.out_calls == 0
+    assert torch.equal(tiles[0].values.view(torch.int32), expected.reshape(-1).view(torch.int32))
+
+
 def test_grouped_native_tile_producer_matches_materialized_gradient_and_covers_rows():
     from mirai.core.training.objectives.backward_compaction import (
         _GroupedNativeGradientTileProducer, _grouped_native_weight_gradient,
