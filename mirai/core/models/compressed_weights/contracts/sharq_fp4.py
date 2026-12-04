@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import builtins
+import importlib
 import sys
 import types
 from itertools import product
@@ -117,7 +119,11 @@ def test_native_backend_probe_reports_official_numerical_incompatibility(monkeyp
     assert "legacy grouped_nvfp4_v1" in probe.reason
     assert "different activation quantization" in probe.reason
     assert "rounds to BF16 before the residual" in probe.reason
-    monkeypatch.setattr(gemm.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(
+        gemm.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "triton" else None,
+    )
     assert gemm.probe_backend("sharq_nvfp4_sm120", device=device).available
     monkeypatch.setattr(gemm, "_cuda_capability", lambda device: (8, 0))
     assert not gemm.probe_backend("sharq_nvfp4_sm120", device=device).available
@@ -714,3 +720,233 @@ def test_config_wires_policy_and_rejects_incompatible_selections():
         assert MoEOptimizationPolicy.from_memory_config(dense.memory).moe_gemm_backend_forward == "sharq_nvfp4_dense_sm120"
     with pytest.raises(ValueError, match="requires memory.sharq_activation_decomp"):
         TrainingConfig.from_dict({"memory": {**memory, "moe_gemm_backend_forward": "sharq_nvfp4_dense_sm120", "sharq_activation_decomp": False}})
+
+    sparse = TrainingConfig.from_dict({"memory": {
+        **memory,
+        "moe_gemm_backend_forward": "sharq_nvfp4_sparse_triton_sm120",
+    }})
+    sparse_policy = MoEOptimizationPolicy.from_memory_config(sparse.memory)
+    assert sparse_policy.moe_gemm_backend_forward == "sharq_nvfp4_sparse_triton_sm120"
+    with pytest.raises(ValueError, match="pair48"):
+        TrainingConfig.from_dict({"memory": {
+            **memory,
+            "moe_gemm_backend_forward": "sharq_nvfp4_sparse_triton_sm120",
+            "sharq_selector": "element24",
+        }})
+    with pytest.raises(ValueError, match="requires memory.sharq_activation_decomp"):
+        TrainingConfig.from_dict({"memory": {
+            **memory,
+            "moe_gemm_backend_forward": "sharq_nvfp4_sparse_triton_sm120",
+            "sharq_activation_decomp": False,
+        }})
+
+
+def test_sparse_triton_backend_probe_fails_closed_without_exact_capability(monkeypatch):
+    device = types.SimpleNamespace(type="cuda")
+    monkeypatch.setattr(gemm, "_cuda_capability", lambda _device: (12, 0))
+    monkeypatch.setattr(gemm.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(torch, "_scaled_mm", lambda *args, **kwargs: None, raising=False)
+    monkeypatch.setattr(torch, "float4_e2m1fn_x2", object(), raising=False)
+    monkeypatch.setattr(torch, "float8_e4m3fn", object(), raising=False)
+
+    probe = gemm.probe_backend("sharq_nvfp4_sparse_triton_sm120", device=device)
+    assert not probe.available and "Triton" in probe.reason
+
+    monkeypatch.setattr(gemm.importlib.util, "find_spec", lambda name: object())
+    assert gemm.probe_backend("sharq_nvfp4_sparse_triton_sm120", device=device).available
+    monkeypatch.setattr(torch, "_scaled_mm", None)
+    probe = gemm.probe_backend("sharq_nvfp4_sparse_triton_sm120", device=device)
+    assert not probe.available and "dense" in probe.reason.lower()
+
+    monkeypatch.setattr(torch, "_scaled_mm", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gemm, "_cuda_capability", lambda _device: (11, 9))
+    probe = gemm.probe_backend("sharq_nvfp4_sparse_triton_sm120", device=device)
+    assert not probe.available and "SM120" in probe.reason
+    monkeypatch.setattr(gemm, "_cuda_capability", lambda _device: (12, 0))
+    probe = gemm.probe_backend(
+        "sharq_nvfp4_sparse_triton_sm120",
+        device=types.SimpleNamespace(type="cpu"),
+    )
+    assert not probe.available and "CUDA device" in probe.reason
+
+
+def test_sparse_triton_dispatch_does_not_enter_external_provider(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sharq_fp4
+
+    calls = []
+    payload = _shared_sharq_payload(n=8, k=128)
+    rows = torch.randn(3, 128)
+    ends = torch.tensor([1, 1, 3])
+
+    def sparse(rows_, payload_, ends_, selector):
+        calls.append((ends_, selector))
+        return rows_.new_zeros((rows_.shape[0], payload_.meta.shape[0]))
+
+    monkeypatch.setattr(sharq_fp4, "_sparse_triton_forward", sparse)
+    monkeypatch.setattr(sharq_fp4, "_native_forward", lambda *args: pytest.fail("external provider path"))
+    monkeypatch.setattr(sharq_fp4, "_dense_native_forward", lambda *args: pytest.fail("dense-only route"))
+    monkeypatch.setattr(sharq_fp4, "_load_native_provider", lambda: pytest.fail("provider must not load"))
+    result = sharq_grouped_fp4(
+        rows,
+        payload,
+        ends,
+        selector="pair48",
+        backend=SharQBackend.SM120_SPARSE_TRITON,
+    )
+    assert result.shape == (3, payload.meta.shape[0])
+    assert calls == [((1, 1, 3), "pair48")]
+
+
+def test_sparse_triton_forward_passes_pair48_q32_abi_and_adds_before_bf16(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sharq_fp4
+
+    base = _shared_sharq_payload(n=5, k=128)
+    payload = GroupedFP4Payload(
+        base.codes,
+        base.scales,
+        torch.ones_like(base.global_scales),
+        base.meta,
+        base.nvfp4_scale_rule,
+    )
+    rows = torch.full((1, 128), 2688.0, dtype=torch.bfloat16)
+    calls = []
+
+    def sparse_product(activation_codes, pair_ids, activation_scales, weight_codes, weight_scales):
+        calls.append((activation_codes, pair_ids, activation_scales, weight_codes, weight_scales))
+        return torch.ones((activation_codes.shape[0], payload.meta.shape[0]), dtype=torch.float32)
+
+    def dense_residual(codes, scales, weight_codes, weight_scales, **kwargs):
+        assert kwargs["rows"] == 1 and kwargs["n"] == 5 and kwargs["k"] == 128
+        assert kwargs["activation_global_scale"].item() == 1.0
+        assert kwargs["weight_global_scale"].item() == 1.0
+        return torch.full((1, 5), -0.999, dtype=torch.float32)
+
+    sparse_module = types.ModuleType(
+        "mirai.core.models.compressed_weights.quantization.sharq_sparse_triton"
+    )
+    sparse_module.sharq_triton_sparse_product = sparse_product
+    monkeypatch.setitem(sys.modules, sparse_module.__name__, sparse_module)
+    monkeypatch.setattr(gemm, "probe_backend", lambda *args, **kwargs: types.SimpleNamespace(available=True, reason="mock"))
+    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sharq_fp4, "_native_nvfp4_product", dense_residual)
+    monkeypatch.setattr(sharq_fp4, "_load_native_provider", lambda: pytest.fail("provider must not load"))
+
+    result = sharq_fp4._sparse_triton_forward(rows, payload, (1, 0, 0), "pair48")
+
+    prepared = prepare_sharq_activation(rows, selector="pair48")
+    assert len(calls) == 1
+    activation_codes, pair_ids, activation_scales, weight_codes, weight_scales = calls[0]
+    assert torch.equal(activation_codes, prepared.pair48_sparse.packed_codes)
+    assert torch.equal(pair_ids, prepared.pair48_sparse.pair_ids)
+    assert torch.equal(activation_scales, prepared.sparse_scale_codes_q32)
+    assert weight_codes.data_ptr() == payload.codes[0].data_ptr()
+    assert weight_codes.shape == (5 * 8, 8) and weight_codes.is_contiguous()
+    expected_scale_view = sharq_weight_scale_views(payload).sparse[0]
+    assert weight_scales.untyped_storage().data_ptr() == payload.scales.untyped_storage().data_ptr()
+    assert weight_scales.stride(-1) == 2 and torch.equal(weight_scales, expected_scale_view)
+
+    branchwise_bf16 = torch.tensor([1.0, -0.999], dtype=torch.float32).to(torch.bfloat16).sum()
+    assert branchwise_bf16.item() == 0.0
+    torch.testing.assert_close(result, torch.full((1, 5), 0.001, dtype=torch.bfloat16), rtol=0, atol=0)
+
+
+def test_sparse_triton_module_defers_optional_triton_import(monkeypatch):
+    module_name = "mirai.core.models.compressed_weights.quantization.sharq_sparse_triton"
+    previous = sys.modules.pop(module_name, None)
+    imported = []
+    original_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == "triton" or name.startswith("triton."):
+            imported.append(name)
+            raise AssertionError("Triton must load only at the sparse execution seam")
+        return original_import(name, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(builtins, "__import__", guarded_import)
+        module = importlib.import_module(module_name)
+        assert callable(module.sharq_triton_sparse_product)
+    finally:
+        sys.modules.pop(module_name, None)
+        if previous is not None:
+            sys.modules[module_name] = previous
+    assert imported == []
+
+
+def _prepared_pair48_sparse_product_oracle(prepared, weight_codes, weight_scale_codes):
+    """Decode the prepared pairs and gather only their matching NVFP4 weight lanes."""
+    pair48 = prepared.pair48_sparse
+    assert pair48 is not None
+    rows, groups, _ = pair48.packed_codes.shape
+    columns = int(weight_scale_codes.shape[0])
+    activation = _decode_e2m1(_unpack_nibbles(pair48.packed_codes)).reshape(rows, groups, 8, 2)
+    weights = _decode_e2m1(_unpack_nibbles(weight_codes)).reshape(columns, groups, 32)
+    pair_ids = pair48.pair_ids.long()
+    lanes = torch.arange(2, dtype=torch.long)
+    activation_scales = _decode_e4m3(prepared.sparse_scale_codes_q32)
+    weight_scales = _decode_e4m3(weight_scale_codes)
+    result = torch.zeros((rows, columns), dtype=torch.float32)
+    for row in range(rows):
+        for group in range(groups):
+            positions = pair_ids[row, group].unsqueeze(-1) * 2 + lanes
+            selected_weights = weights[:, group, :].index_select(
+                -1, positions.reshape(-1)
+            ).reshape(columns, 8, 2)
+            pair_products = (
+                activation[row, group].unsqueeze(0) * selected_weights
+            ).sum(dim=-1)
+            scaled = pair_products * (
+                activation_scales[row, group] * weight_scales[:, group]
+            ).unsqueeze(-1)
+            result[row] += scaled.sum(dim=-1)
+    return result
+
+
+def test_prepared_pair48_sparse_decode_gather_matches_reference_weight_product():
+    torch.manual_seed(741)
+    rows = torch.randn(3, 128)
+    rows[0, :8] = torch.tensor([10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    rows[1, 32:40] = 0.0
+    payload = _shared_sharq_payload(n=7, k=128)
+    expert = 2
+    prepared = prepare_sharq_activation(rows, selector="pair48")
+    parts = sharq_decompose(rows, selector="pair48")
+    sparse, residual = _decode_pair48_preparation(prepared, k=128)
+    torch.testing.assert_close(sparse, parts.sparse, rtol=0, atol=0)
+    torch.testing.assert_close(residual, parts.residual, rtol=0, atol=0)
+
+    scale_views = sharq_weight_scale_views(payload)
+    local_product = _prepared_pair48_sparse_product_oracle(
+        prepared,
+        payload.codes[expert].reshape(-1, 8),
+        scale_views.sparse[expert],
+    )
+    actual = local_product * prepared.global_scale * scale_views.global_scales[expert]
+    decoded_weight = dequantize_microscaling(
+        payload.codes[expert],
+        payload.scales[expert],
+        payload.global_scales[expert],
+        payload.meta,
+        dtype=torch.float32,
+        device=rows.device,
+    )
+    expected = parts.sparse @ decoded_weight.t()
+    torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-6)
+
+
+@pytest.mark.parametrize("groups", [3, 1028])
+def test_sparse_triton_kernel_rejects_unsupported_q32_geometry_before_cuda(groups):
+    from mirai.core.models.compressed_weights.quantization.sharq_sparse_triton import (
+        sharq_triton_sparse_product,
+    )
+
+    activation_codes = torch.zeros((1, groups, 8), dtype=torch.uint8)
+    pair_ids = torch.zeros_like(activation_codes)
+    activation_scales = torch.zeros((1, groups), dtype=torch.uint8)
+    weight_codes = torch.zeros((2 * groups, 8), dtype=torch.uint8)
+    weight_scales = torch.zeros((2, groups), dtype=torch.uint8)
+    message = "K divisible by 128" if groups == 3 else "K/32 <= 1024"
+    with pytest.raises(RuntimeError, match=message):
+        sharq_triton_sparse_product(
+            activation_codes, pair_ids, activation_scales, weight_codes, weight_scales
+        )

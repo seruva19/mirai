@@ -822,6 +822,9 @@ configuration and compatibility rules are documented in
   see [`sharq_activation_decomp`](CONFIG_REFERENCE.md#sharq_activation_decomp)
   for artifact, gradient, provider and evaluation requirements.
   [(paper)](https://arxiv.org/abs/2606.26587)
+- **Mirai-native compact pair48 Triton SharQ** — Experimental and default-off.
+  The SM120 backend runs the sparse product locally with Triton and uses the
+  native NVFP4 residual.
 - **SHq, PrismQuant and INT8 MXFP4 references** — Experimental typed SHq
   artifact and calibrated Prism linear adapters, plus opt-in grouped INT8
   MXFP4 execution. See [`quant_grid_rotation_mode`](CONFIG_REFERENCE.md#quant_grid_rotation_mode)

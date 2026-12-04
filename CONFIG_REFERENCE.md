@@ -6481,7 +6481,7 @@ Grouped-GEMM primitive below `moe_dispatch`. `auto` inherits dispatch selection;
 
 - **Type:** str
 - **Default:** `""`
-- **Allowed / range:** `""` (inherit), `auto`, `bmm`, `persistent`, `torch_grouped`, `deepgemm_fp8`, `scaled_mm_fp8`, `scaled_mm_fp4`, `triton_nf4_w4a16`, `grouped_fp8_fp4_ref`, `sm120_grouped_fp8_fp4`, `sm120_flashinfer_mxfp8_mxfp4`, `sm120_flashinfer_nvfp4`, `sharq_nvfp4_sm120`, `sharq_nvfp4_dense_sm120`
+- **Allowed / range:** `""` (inherit), `auto`, `bmm`, `persistent`, `torch_grouped`, `deepgemm_fp8`, `scaled_mm_fp8`, `scaled_mm_fp4`, `triton_nf4_w4a16`, `grouped_fp8_fp4_ref`, `sm120_grouped_fp8_fp4`, `sm120_flashinfer_mxfp8_mxfp4`, `sm120_flashinfer_nvfp4`, `sharq_nvfp4_sm120`, `sharq_nvfp4_dense_sm120`, `sharq_nvfp4_sparse_triton_sm120`
 
 Forward matmul override. `deepgemm_fp8` uses stored 128×128 FP8 weights and online 1×128 activation scales; it requires `frozen_weight_quantization="fp8"`, DeepGEMM, CUDA SM90, and expert widths divisible by 128. Routed execution accepts stable unequal group boundaries, including empty groups, gathers token rows before the role-specific FP8 projection, and combines grouped output rows directly into weighted token results without an assignment-order output buffer. Input gradients remain high precision, and routing-coefficient and adapter gradients remain differentiable through the adjacent combine and adapter seams.
 
@@ -6546,6 +6546,12 @@ output. It requires CUDA SM120 and a compatible PyTorch build; unsupported
 operators fail explicitly. See `sharq_activation_decomp` for the shared-scale
 artifact and activation requirements.
 
+`sharq_nvfp4_sparse_triton_sm120` requests Mirai's local Triton pair48 sparse
+product with the native dense NVFP4 residual. It requires CUDA SM120, Triton,
+and the shared-scale artifact and activation constraints specified under
+`sharq_activation_decomp`. Missing operators or kernel failures propagate
+without an external-provider or reference fallback.
+
 `triton_nf4_w4a16` is experimental for double-quantized NF4 compressed
 linear layers and routed experts. It requires Triton, CUDA SM80 or newer, and
 FP16 or BF16 input. Forward decodes weight tiles inside the matmul and
@@ -6599,7 +6605,8 @@ token-choice routed compressed experts. Requires uniform resident NVFP4
 `compressed_weights`, `active_dequant` or `chunked_dequant`, host routing,
 standard expert autograd, and `moe_gemm_backend_forward="grouped_fp8_fp4_ref"`
 for the PyTorch reference, `"sharq_nvfp4_sm120"` for the optional provider, or
-`"sharq_nvfp4_dense_sm120"` for the dense SM120 backend.
+`"sharq_nvfp4_dense_sm120"` for the dense SM120 backend, or
+`"sharq_nvfp4_sparse_triton_sm120"` for the local sparse Triton backend.
 It is incompatible with PACT, fused gated expert execution, expert precision
 plans, routed GEMM fusion, temporal caching, in-backward expert updates and
 ragged, aliased or FlexMoE-masked experts.
@@ -6634,6 +6641,17 @@ codes and global multipliers are preserved. Two dense NVFP4 products are
 summed in FP32 before conversion to the input dtype; this does not use sparse
 physical execution. The identity straight-through input gradient and LoRA
 paths are the same as in the reference.
+
+The local sparse Triton backend requires CUDA SM120, Triton, BF16 contiguous
+rows, `sharq_selector="pair48"`, and K divisible by 128 with K/32 at most
+1024. It uses the same shared-32-channel weight artifact as the prepared
+provider. Triton computes the compact pair48 sparse product; PyTorch's native
+block-scaled NVFP4 operation computes the dense residual. Both branches retain
+the projection-global multipliers and are summed in FP32 before conversion to
+the input dtype. Missing Triton or native NVFP4 support and kernel failures
+propagate without falling back to an external provider or reference path. The
+identity straight-through input gradient and LoRA paths are the same as in the
+reference.
 
 An existing packed artifact with unaliased, standard-rule NVFP4 grouped experts
 can be converted explicitly:

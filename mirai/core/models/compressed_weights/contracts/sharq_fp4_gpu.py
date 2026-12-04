@@ -21,6 +21,7 @@ from mirai.core.models.compressed_weights.packed.packed_state import (
     export_compressed_weights_packed_state, load_compressed_weights_packed_state,
 )
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
+from mirai.core.moe.runtime import gemm
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120")
@@ -185,3 +186,57 @@ def _run_sm120_routed_mlp_and_adapter_gradients(backend, selector):
     reference_gradients = torch.autograd.grad(reference_loss, reference_variables)
     for gradient, reference_gradient in zip(gradients, reference_gradients):
         torch.testing.assert_close(gradient, reference_gradient, rtol=0.1, atol=0.03)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120")
+def test_sm120_sparse_triton_odd_rows_features_empty_group_and_input_gradient(monkeypatch):
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires CUDA SM120")
+    if importlib.util.find_spec("triton") is None:
+        pytest.skip("requires Triton")
+    probe = gemm.probe_backend(
+        "sharq_nvfp4_sparse_triton_sm120", device=torch.device("cuda")
+    )
+    if not probe.available:
+        pytest.skip(probe.reason)
+
+    # This route is implemented by Mirai's Triton kernel and must not consult
+    # the optional external SharQ provider.
+    monkeypatch.setitem(sys.modules, "mirai_sharq_provider", None)
+    torch.manual_seed(845)
+    encoded = [
+        quantize_sharq_shared_weight(
+            torch.randn(37, 128) * scale,
+            max_elements=37 * 128,
+        )
+        for scale in (1, 2, 4)
+    ]
+    payload = GroupedFP4Payload(
+        torch.stack([value[0] for value in encoded]).cuda(),
+        torch.stack([value[1] for value in encoded]).cuda(),
+        torch.stack([value[2] for value in encoded]).cuda(),
+        encoded[0][3],
+    )
+    # Five input rows and 37 output features exercise partial row and column tiles;
+    # expert 1 receives no rows.
+    boundaries = torch.tensor([2, 2, 5], device="cuda", dtype=torch.int32)
+    x = torch.randn(5, 128, device="cuda", dtype=torch.bfloat16)
+    x[0, :8] = 1
+    x.requires_grad_()
+    xr = x.detach().clone().requires_grad_()
+
+    actual = sharq_grouped_fp4(
+        x,
+        payload,
+        boundaries,
+        selector="pair48",
+        backend=SharQBackend.SM120_SPARSE_TRITON,
+    )
+    reference = sharq_grouped_fp4(xr, payload, boundaries, selector="pair48")
+    loss, reference_loss = actual.float().square().mean(), reference.float().square().mean()
+    assert actual.shape == reference.shape == (5, 37)
+    assert actual.dtype == torch.bfloat16
+    torch.testing.assert_close(actual, reference, rtol=0.03, atol=0.08)
+    torch.testing.assert_close(loss, reference_loss, rtol=0.03, atol=0.08)
+    dx, dx_ref = torch.autograd.grad(loss, x)[0], torch.autograd.grad(reference_loss, xr)[0]
+    torch.testing.assert_close(dx, dx_ref, rtol=0.05, atol=0.01)

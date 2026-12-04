@@ -77,6 +77,7 @@ class SharQBackend(str, Enum):
     REFERENCE = "reference"
     SM120_PROVIDER = "sm120_provider"
     SM120_DENSE = "sm120_dense"
+    SM120_SPARSE_TRITON = "sm120_sparse_triton"
 
 
 def sharq_weight_scale_views(payload: GroupedFP4Payload) -> SharQWeightScaleViews:
@@ -319,9 +320,9 @@ def _load_native_provider():
     )
 
 
-def _require_sm120_device(device: torch.device) -> None:
+def _require_sm120_device(device: torch.device, *, backend: str = "native provider") -> None:
     if device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 0):
-        raise RuntimeError("SharQ native provider requires CUDA SM120")
+        raise RuntimeError(f"SharQ {backend} requires CUDA SM120")
 
 
 def _native_nvfp4_weight_payload(weight_codes, weight_scale_codes, *, n: int, k: int):
@@ -448,6 +449,39 @@ def _prepared_native_forward(inputs, payload, ends, views, provider):
     return result.to(inputs.dtype)
 
 
+def sharq_triton_sparse_product(
+    activation_codes: torch.Tensor,
+    pair_ids: torch.Tensor,
+    activation_scales: torch.Tensor,
+    weight_codes: torch.Tensor,
+    weight_scales: torch.Tensor,
+) -> torch.Tensor:
+    """Load and run Mirai's local Triton pair48 sparse product lazily."""
+    from .sharq_sparse_triton import sharq_triton_sparse_product as run_sparse_product
+
+    return run_sparse_product(
+        activation_codes,
+        pair_ids,
+        activation_scales,
+        weight_codes,
+        weight_scales,
+    )
+
+
+def _native_forward_geometry(inputs, payload, selector, *, backend: str = "native provider"):
+    """Validate the common shape, dtype, device and scale constraints for SM120 SharQ."""
+    _require_sm120_device(inputs.device, backend=backend)
+    n, k = payload.meta.shape
+    if (payload.meta.format != "nvfp4" or selector != "pair48" or inputs.dtype != torch.bfloat16
+            or k % 128 or k // 32 > 1024 or not inputs.is_contiguous()
+            or not payload.codes.is_contiguous() or not payload.global_scales.is_contiguous()):
+        raise RuntimeError(f"SharQ {backend} requires contiguous BF16 rows and canonical NVFP4 payloads, pair48 and K divisible by 128 (K/32 <= 1024)")
+    if not bool(torch.isfinite(inputs).all().item()):
+        raise ValueError("SharQ activations must be finite")
+    views = sharq_weight_scale_views(payload)
+    return n, k, views
+
+
 def _native_forward(inputs, payload, ends, selector):
     """Call a prepared SharQ provider, falling back to grouped_nvfp4_v1.
 
@@ -457,15 +491,7 @@ def _native_forward(inputs, payload, ends, selector):
     global scales and adds a dense residual before converting to the input dtype.
     The legacy grouped entrypoint retains its original grouped boundary.
     """
-    _require_sm120_device(inputs.device)
-    n, k = payload.meta.shape
-    if (payload.meta.format != "nvfp4" or selector != "pair48" or inputs.dtype != torch.bfloat16
-            or k % 128 or k // 32 > 1024 or not inputs.is_contiguous()
-            or not payload.codes.is_contiguous() or not payload.global_scales.is_contiguous()):
-        raise RuntimeError("SharQ native provider requires contiguous BF16 rows and canonical NVFP4 payloads, pair48 and K divisible by 128 (K/32 <= 1024)")
-    if not bool(torch.isfinite(inputs).all().item()):
-        raise ValueError("SharQ activations must be finite")
-    views = sharq_weight_scale_views(payload)
+    n, _, views = _native_forward_geometry(inputs, payload, selector)
     if not inputs.shape[0]:
         return inputs.new_empty((0, n))
     provider_name, provider = _load_native_provider()
@@ -476,6 +502,25 @@ def _native_forward(inputs, payload, ends, selector):
             or result.device != inputs.device or result.dtype != inputs.dtype):
         raise RuntimeError("SharQ SM120 provider returned an incompatible output")
     return result
+
+
+def _sparse_triton_forward(inputs, payload, ends, selector):
+    """Run the bundled pair48 Triton sparse product and native dense residual."""
+    n, _, views = _native_forward_geometry(
+        inputs,
+        payload,
+        selector,
+        backend="sparse Triton backend",
+    )
+    if not inputs.shape[0]:
+        return inputs.new_empty((0, n))
+    return _prepared_native_forward(
+        inputs,
+        payload,
+        ends,
+        views,
+        sharq_triton_sparse_product,
+    )
 
 
 def _dense_native_forward(inputs, payload, ends, selector):
@@ -531,6 +576,8 @@ class _SharQGrouped(torch.autograd.Function):
             return _native_forward(inputs, payload, ends, selector)
         if backend == SharQBackend.SM120_DENSE:
             return _dense_native_forward(inputs, payload, ends, selector)
+        if backend == SharQBackend.SM120_SPARSE_TRITON:
+            return _sparse_triton_forward(inputs, payload, ends, selector)
         pieces = []
         start = 0
         for expert, stop in enumerate(ends):
