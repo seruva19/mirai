@@ -133,7 +133,7 @@ def _validate(
     return names, actual_widths, down[1]  # type: ignore[return-value]
 
 
-def _evaluate(tokens, scores, layout, mask, spec, source, loras, widths):
+def _evaluate(tokens, scores, layout, mask, spec, source, loras, widths, *, native_activation_backward=False):
     names, widths, output_width = _validate(tokens, scores, layout, mask, spec, source, loras, widths)
     accumulation_dtype = torch.float64 if tokens.dtype == torch.float64 else torch.float32
     output = torch.zeros((layout.token_count, output_width), device=tokens.device, dtype=accumulation_dtype)
@@ -169,7 +169,15 @@ def _evaluate(tokens, scores, layout, mask, spec, source, loras, widths):
                 result = result + F.linear(F.linear(value, a), b) * lora.scale
             return result
 
-        hidden = gated_activation(project(0, rows), project(1, rows), spec.activation, output_dtype=rows.dtype)
+        gate, up = project(0, rows), project(1, rows)
+        if native_activation_backward:
+            from mirai.core.moe.runtime.triton_gated_moe import gated_activation_with_triton_backward
+
+            hidden = gated_activation_with_triton_backward(
+                gate, up, spec.activation, output_dtype=rows.dtype,
+            )
+        else:
+            hidden = gated_activation(gate, up, spec.activation, output_dtype=rows.dtype)
         value = project(2, hidden)
         weighted = value.to(accumulation_dtype) * flat_scores.index_select(0, slots).to(accumulation_dtype).unsqueeze(1)
         output = output.index_add(0, token_ids, weighted)
@@ -193,6 +201,7 @@ def gated_moe_recompute(
     source: FrozenGatedSource, *, mask: torch.Tensor | None = None,
     loras: tuple[GatedLoRA | None, GatedLoRA | None, GatedLoRA | None] = (None, None, None),
     widths: tuple[int, ...] | None = None,
+    _native_activation_backward: bool = False,
 ) -> torch.Tensor:
     """Recompute the expert MLP in backward from a frozen packed generation."""
     if mask is None:
@@ -205,21 +214,24 @@ def gated_moe_recompute(
     factors = tuple(t for lora in loras for t in ((None, None) if lora is None else (lora.a, lora.b)))
     scales = tuple(None if lora is None else float(lora.scale) for lora in loras)
     return _GatedRecompute.apply(tokens, scores, layout.boundaries, layout.assignment_rows, mask,
-                                 *factors, layout, spec, source, widths, scales, *packed)
+                                 bool(_native_activation_backward), *factors,
+                                 layout, spec, source, widths, scales, *packed)
 
 
 class _GatedRecompute(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, tokens, scores, boundaries, order, mask, *args):
+    def forward(ctx, tokens, scores, boundaries, order, mask, native_activation_backward, *args):
         factors, layout, spec, source, widths, scales, packed = args[:6], *args[6:11], args[11:]
         ctx.save_for_backward(tokens, scores, boundaries, order, mask, *factors, *packed)
         ctx.layout, ctx.spec, ctx.source, ctx.widths, ctx.scales = layout, spec, source, widths, scales
+        ctx.native_activation_backward = bool(native_activation_backward)
         ctx.packed_ids = tuple(id(t) for t in packed)
         ctx.autocast_enabled = torch.is_autocast_enabled(tokens.device.type)
         ctx.autocast_dtype = torch.get_autocast_dtype(tokens.device.type)
         loras = tuple(None if s is None else GatedLoRA(factors[2*i], factors[2*i+1], s)
                       for i, s in enumerate(scales))
-        return _evaluate(tokens, scores, layout, mask, spec, source, loras, widths)
+        return _evaluate(tokens, scores, layout, mask, spec, source, loras, widths,
+                         native_activation_backward=ctx.native_activation_backward)
 
     @staticmethod
     @once_differentiable
@@ -246,7 +258,8 @@ class _GatedRecompute(torch.autograd.Function):
                 device_type=tokens.device.type, enabled=ctx.autocast_enabled, dtype=ctx.autocast_dtype,
             ):
                 output = _evaluate(replay[0], replay[1], ctx.layout, local_mask,
-                                   ctx.spec, ctx.source, loras, ctx.widths)
+                                   ctx.spec, ctx.source, loras, ctx.widths,
+                                   native_activation_backward=ctx.native_activation_backward)
                 wanted = tuple(t for t in replay if t is not None and t.requires_grad)
                 values = torch.autograd.grad(output, wanted, grad_output, allow_unused=True) if wanted else ()
             iterator = iter(values)
@@ -255,7 +268,7 @@ class _GatedRecompute(torch.autograd.Function):
                     gradient = next(iterator)
                     if gradient is not None:
                         grads[index].add_(gradient)
-        return (grads[0], grads[1], None, None, None, *grads[2:],
+        return (grads[0], grads[1], None, None, None, None, *grads[2:],
                 None, None, None, None, None, *(None for _ in state[6:]))
 
 

@@ -1,4 +1,4 @@
-"""Opt-in split Triton producer/consumer path for gated expert projections."""
+"""Opt-in Triton dependent-launch and native derivative path for gated experts."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
 
 try:
     import triton as _triton
@@ -20,6 +21,8 @@ from mirai.core.moe.runtime.fused_gated_moe import (
     GatedKernelMode,
     FrozenGatedSource,
     _validate,
+    gated_activation,
+    gated_moe_recompute,
     run_gated_kernel,
 )
 
@@ -131,8 +134,57 @@ if _has_pdl_api():
         _tl.store(output_ptr + offsets, activated, mask=mask)
 
 
+    @_triton.jit
+    def _gated_activation_derivative(
+        gate_ptr,
+        up_ptr,
+        silu_ptr,
+        grad_output_ptr,
+        grad_gate_ptr,
+        grad_up_ptr,
+        elements,
+        ACTIVATION: _tl.constexpr,
+        BLOCK: _tl.constexpr,
+    ):
+        offsets = _tl.program_id(0) * BLOCK + _tl.arange(0, BLOCK)
+        mask = offsets < elements
+        raw_gate = _tl.load(gate_ptr + offsets, mask=mask, other=0.0).to(_tl.float32)
+        raw_up = _tl.load(up_ptr + offsets, mask=mask, other=0.0).to(_tl.float32)
+        grad_output = _tl.load(
+            grad_output_ptr + offsets, mask=mask, other=0.0
+        ).to(_tl.float32)
+
+        if ACTIVATION == "swiglu7":
+            gate = _tl.minimum(raw_gate, 7.0, propagate_nan=_tl.PropagateNan.ALL)
+            up = _tl.maximum(
+                _tl.minimum(raw_up, 7.0, propagate_nan=_tl.PropagateNan.ALL),
+                -7.0,
+                propagate_nan=_tl.PropagateNan.ALL,
+            )
+            sigmoid = 1.0 / (1.0 + _tl.exp(-1.702 * gate))
+            activated_gate = gate * sigmoid
+            gate_derivative = sigmoid + 1.702 * gate * sigmoid * (1.0 - sigmoid)
+            # The reference clamp derivative is one at the inclusive upper edge.
+            gate_derivative = _tl.where(raw_gate <= 7.0, gate_derivative, 0.0)
+            up_derivative = (raw_up >= -7.0) & (raw_up <= 7.0)
+            grad_gate = grad_output * gate_derivative * (up + 1.0)
+            grad_up = grad_output * activated_gate * up_derivative
+        elif ACTIVATION == "silu":
+            sigmoid = 1.0 / (1.0 + _tl.exp(-raw_gate))
+            silu = _tl.load(silu_ptr + offsets, mask=mask, other=0.0).to(_tl.float32)
+            grad_silu = (grad_output * raw_up).to(gate_ptr.dtype.element_ty).to(_tl.float32)
+            silu_derivative = sigmoid * (1.0 + raw_gate * (1.0 - sigmoid))
+            grad_gate = grad_silu * silu_derivative
+            grad_up = grad_output * silu
+        else:
+            _tl.static_assert(False, "unsupported gated activation derivative")
+
+        _tl.store(grad_gate_ptr + offsets, grad_gate, mask=mask)
+        _tl.store(grad_up_ptr + offsets, grad_up, mask=mask)
+
+
 class TritonPDLGatedKernel:
-    """BF16 split gate/up projection and activation with a real PDL edge."""
+    """Inference-only BF16 gate/up projection and activation with a real PDL edge."""
 
     capabilities = GatedKernelCapabilities(
         modes=frozenset({GatedKernelMode.SPLIT}),
@@ -236,6 +288,77 @@ class TritonPDLGatedKernel:
         return output
 
 
+class _TritonGatedActivation(torch.autograd.Function):
+    """Canonical BF16 activation forward with a native Triton derivative epilogue."""
+
+    @staticmethod
+    def forward(ctx, gate, up, activation, output_dtype):
+        silu = F.silu(gate) if activation == "silu" else gate
+        ctx.activation = activation
+        ctx.save_for_backward(gate, up, silu)
+        return gated_activation(gate, up, activation, output_dtype=output_dtype)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        gate, up, silu = ctx.saved_tensors
+        if grad_output is None:
+            return torch.zeros_like(gate), torch.zeros_like(up), None, None
+        if grad_output.shape != gate.shape or grad_output.device != gate.device:
+            raise ValueError("Triton gated activation gradient must match its BF16 gate/up inputs")
+        if not grad_output.is_floating_point():
+            raise ValueError("Triton gated activation gradient must be floating point")
+        grad_gate = torch.empty_like(gate)
+        grad_up = torch.empty_like(up)
+        elements = int(gate.numel())
+        _gated_activation_derivative[(_triton.cdiv(elements, 256),)](
+            gate,
+            up,
+            silu,
+            grad_output.contiguous(),
+            grad_gate,
+            grad_up,
+            elements,
+            ACTIVATION=ctx.activation,
+            BLOCK=256,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        return grad_gate, grad_up, None, None
+
+
+def gated_activation_with_triton_backward(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    activation: str,
+    *,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Use the reference BF16 forward and a native Triton gate/up derivative."""
+    if activation not in {"silu", "swiglu7"}:
+        raise ValueError("Triton gated activation backward supports silu and swiglu7 only")
+    if gate.shape != up.shape or gate.device != up.device:
+        raise ValueError("Triton gated activation gate/up tensors must match shape and device")
+    if (gate.device.type != "cuda" or gate.dtype != torch.bfloat16
+            or up.dtype != torch.bfloat16):
+        raise ValueError("Triton gated activation backward requires CUDA BF16 gate/up tensors")
+    if not gate.is_contiguous() or not up.is_contiguous():
+        raise ValueError("Triton gated activation backward requires contiguous gate/up tensors")
+    if output_dtype not in {None, torch.bfloat16}:
+        raise ValueError("Triton gated activation backward preserves BF16 output rounding")
+    if int(gate.numel()) >= 2**31:
+        raise ValueError("Triton gated activation offsets must fit signed 32-bit indices")
+    if not _has_pdl_api():
+        raise RuntimeError("Triton gated activation backward requires the Triton PDL runtime")
+    if torch.is_autocast_enabled("cuda"):
+        raise RuntimeError("Triton gated activation backward does not support CUDA autocast")
+    if not gate.numel():
+        return gated_activation(gate, up, activation, output_dtype=output_dtype)
+    return _TritonGatedActivation.apply(
+        gate, up, activation, gate.dtype if output_dtype is None else output_dtype,
+    )
+
+
 def gated_moe_triton_pdl(
     tokens: torch.Tensor,
     scores: torch.Tensor,
@@ -247,14 +370,13 @@ def gated_moe_triton_pdl(
     loras: tuple[Any | None, Any | None, Any | None] = (None, None, None),
     widths: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """Run an opt-in inference-only routed gated MLP through Triton PDL."""
+    """Run Triton PDL inference or frozen-generation recompute with native activation gradients."""
     if tokens.device.type != "cuda":
         raise RuntimeError("Triton PDL gated experts require CUDA tensors")
-    if torch.is_grad_enabled():
-        raise RuntimeError("Triton PDL gated experts require torch.no_grad() or inference_mode()")
     if mask is not None:
         raise RuntimeError("Triton PDL gated experts do not support expert masks")
-    if any(lora is not None for lora in loras):
+    training = torch.is_grad_enabled()
+    if not training and any(lora is not None for lora in loras):
         raise RuntimeError("Triton PDL gated experts do not support expert LoRA")
     default_mask = torch.ones_like(scores, dtype=torch.bool)
     names, actual_widths, output_width = _validate(
@@ -272,6 +394,34 @@ def gated_moe_triton_pdl(
         raise RuntimeError("Triton PDL gated experts require frozen source weights")
 
     kernel = TritonPDLGatedKernel(spec.activation)
+    if training:
+        # Keep the PDL producer/consumer inference-only; replay packed bases for input grads.
+        if isinstance(source, DenseGatedSource):
+            raise RuntimeError("Triton PDL backward requires resident frozen packed expert storage")
+        if any(tensor.device != tokens.device for tensor in payloads):
+            raise RuntimeError("Triton PDL backward requires resident packed weights on the token device")
+        if any(
+            lora is not None and (lora.a.device != tokens.device or lora.b.device != tokens.device)
+            for lora in loras
+        ):
+            raise RuntimeError("Triton PDL backward requires CUDA expert LoRA factors on the token device")
+        if layout.token_count * layout.top_k * actual_widths[0] >= 2**31:
+            raise ValueError("Triton PDL gated activation offsets must fit signed 32-bit indices")
+        TritonPDLGatedKernel.check_available()
+        if torch.cuda.current_device() != tokens.device.index:
+            raise RuntimeError("Triton PDL gated backward requires the input device to be current")
+        if tuple(torch.cuda.get_device_capability(tokens.device)) not in kernel.capabilities.supported_compute_capabilities:
+            raise RuntimeError("Triton PDL gated backward requires a declared SM90+ architecture")
+        if torch.is_autocast_enabled("cuda"):
+            raise RuntimeError("Triton PDL gated backward does not support CUDA autocast")
+        with torch.cuda.device(tokens.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Triton PDL gated backward does not support CUDA graph capture")
+        return gated_moe_recompute(
+            tokens, scores, layout, spec, source, mask=default_mask, loras=loras, widths=widths,
+            _native_activation_backward=True,
+        )
+
     TritonPDLGatedKernel.check_available()
     output = torch.zeros((layout.token_count, output_width), device=tokens.device, dtype=torch.float32)
     flat_mask = default_mask.reshape(-1)
@@ -324,4 +474,8 @@ def gated_moe_triton_pdl(
     return output.to(tokens.dtype)
 
 
-__all__ = ["TritonPDLGatedKernel", "gated_moe_triton_pdl"]
+__all__ = [
+    "TritonPDLGatedKernel",
+    "gated_activation_with_triton_backward",
+    "gated_moe_triton_pdl",
+]

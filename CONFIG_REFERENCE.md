@@ -6898,8 +6898,11 @@ on supported CUDA SM90, SM100, and SM120 devices. It dequantizes
 one active expert at a time and uses a Triton projection producer and a
 same-stream activation consumer with a programmatic dependency. The down
 projection uses the existing BF16 linear operation. This backend requires
-Triton GDC and `launch_pdl`, and rejects gradients, LoRA, autocast, CUDA graph
-capture, masked routes, and ragged intermediate widths.
+Triton GDC and `launch_pdl`. With gradients enabled it uses the reference
+forward and rematerializes resident packed experts in backward, with a Triton
+SiLU or SwiGLU7 derivative and deterministic fixed-scale expert LoRA support.
+It rejects LoRA in the no-grad PDL path. Autocast, CUDA graph capture, masked
+routes, and ragged intermediate widths are unsupported in both paths.
 
 The experimental `"triton_packed_nvfp4"` backend runs SiLU or SwiGLU7 inference
 on CUDA SM120 with resident standard-scale NVFP4 weights and BF16 input and
