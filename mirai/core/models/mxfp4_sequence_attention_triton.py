@@ -5,12 +5,13 @@ sink row. Q/K and V use the existing row-major MXFP4 UOS payload layout. The
 logical score dimension controls the attention divisor; Q/K payload columns
 may include the Hadamard padding used by the caller.
 
-The kernel supports at most 256 logical key and sink columns, a physical key
-tile from 64 through 256 columns, score dimensions from 64 through 256, and 16
-through 128 value channels. PNQ uses one 32-value scale group at a time and the
-existing E2M1 tie rule. Inputs whose positive shifted probabilities require an
-E8M0 exponent outside [-127, 127] fail closed. The host wrapper synchronizes
-once after the launch to check numeric status.
+The short kernel handles at most 256 logical key and sink columns in one
+bounded score tile. Longer rows use 64-column tiles in two ordered passes, up
+to 32,768 total columns. Score dimensions remain from 64 through 256, and
+value channels from 16 through 128. PNQ uses one 32-value scale group at a
+time and the existing E2M1 tie rule. Inputs whose positive shifted
+probabilities require an E8M0 exponent outside [-127, 127] fail closed. The
+host wrapper synchronizes once after the launch to check numeric status.
 """
 
 from __future__ import annotations
@@ -29,13 +30,25 @@ from mirai.core.models.mxfp4_pnq_triton import _mxfp4_pnq_code_and_decode
 
 QUERY_TILE_ROWS = 16
 MIN_KEY_TILE = 64
-MAX_TOTAL_KEYS = 256
+SHORT_MAX_TOTAL_KEYS = 256
+LONG_MAX_TOTAL_KEYS = 32768
+LONG_KEY_TILE = 64
+MAX_TOTAL_KEYS = LONG_MAX_TOTAL_KEYS
 MIN_SCORE_DIM = 64
 MAX_SCORE_DIM = 256
 MIN_VALUE_CHANNELS = 16
 MAX_VALUE_CHANNELS = 128
+SUPPORTED_INTEGER_MASK_DTYPES = (
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
 MIN_SCORE_ELEMENTS_PER_CTA = QUERY_TILE_ROWS * MIN_KEY_TILE
-MAX_SCORE_ELEMENTS_PER_CTA = QUERY_TILE_ROWS * MAX_TOTAL_KEYS
+SHORT_MAX_SCORE_ELEMENTS_PER_CTA = QUERY_TILE_ROWS * SHORT_MAX_TOTAL_KEYS
+LONG_MAX_SCORE_ELEMENTS_PER_CTA = QUERY_TILE_ROWS * LONG_KEY_TILE
+MAX_SCORE_ELEMENTS_PER_CTA = SHORT_MAX_SCORE_ELEMENTS_PER_CTA
 
 MaskWindow: TypeAlias = tuple[int, int]
 
@@ -47,7 +60,9 @@ def mxfp4_sequence_attention_score_elements_per_cta(
     if not isinstance(total_key_and_sink_columns, int):
         raise TypeError("total key and sink columns must be an integer")
     if not 1 <= total_key_and_sink_columns <= MAX_TOTAL_KEYS:
-        raise ValueError("key and sink columns must be in [1, 256]")
+        raise ValueError(f"key and sink columns must be in [1, {MAX_TOTAL_KEYS}]")
+    if total_key_and_sink_columns > SHORT_MAX_TOTAL_KEYS:
+        return LONG_MAX_SCORE_ELEMENTS_PER_CTA
     block_n = max(MIN_KEY_TILE, triton.next_power_of_2(total_key_and_sink_columns))
     return QUERY_TILE_ROWS * block_n
 
@@ -138,19 +153,133 @@ def _mxfp4_sequence_attention_kernel(
         & (qk_groups[None, :] < query_scale_groups),
         other=127,
     )
+    scores = _mxfp4_sequence_score_tile(
+        q,
+        q_scale,
+        K,
+        SK,
+        MASK,
+        SINK,
+        query_rows,
+        key_columns,
+        MASK_STRIDE_Q,
+        MASK_STRIDE_K,
+        SINK_STRIDE,
+        Q_ROWS,
+        K_ROWS,
+        QK_COLUMNS,
+        LOGICAL_DIM,
+        SINK_COUNT,
+        TOTAL_COLUMNS,
+        SOFTCAP,
+        CAUSAL,
+        WINDOW_LEFT,
+        WINDOW_RIGHT,
+        HAS_MASK,
+        MASK_IS_BOOL,
+        HAS_SINK,
+        BM,
+        BN,
+        BK_BYTES,
+    )
+    invalid_scores = tl.sum(
+        ((scores != scores) | (scores == float("inf"))).to(tl.int32),
+        axis=1,
+    )
+    has_invalid_scores = tl.sum(invalid_scores, 0) > 0
+    row_max = tl.max(scores, axis=1)
+    row_max_finite = (
+        (row_max == row_max)
+        & (row_max != float("inf"))
+        & (row_max != float("-inf"))
+    )
+    row_max = tl.where(row_max_finite, row_max, 0.0)
+    (
+        numerator,
+        denominator,
+        has_invalid_probabilities,
+        has_invalid_exponents,
+    ) = _mxfp4_sequence_probability_value_partial(
+        scores,
+        row_max,
+        query_rows,
+        key_columns,
+        0,
+        V,
+        SV,
+        Q_ROWS,
+        K_ROWS,
+        TOTAL_COLUMNS,
+        VALUE_ROWS,
+        VALUE_COLUMNS,
+        BM,
+        BN,
+        BV,
+    )
+    status_flags = (
+        (has_invalid_scores | has_invalid_probabilities).to(tl.int32)
+        | (has_invalid_exponents.to(tl.int32) << 1)
+    )
+    tl.store(STATUS + tl.program_id(0), status_flags)
+    denominator = tl.where(denominator > 0.0, denominator, 1.0)
+    value_rows = tl.arange(0, BV)
+    result = tl.div_rn(numerator, denominator[:, None])
+    tl.store(
+        OUT + query_rows[:, None] * VALUE_ROWS + value_rows[None, :],
+        result,
+        mask=(query_rows[:, None] < Q_ROWS)
+        & (value_rows[None, :] < VALUE_ROWS),
+    )
+
+
+@triton.jit
+def _mxfp4_sequence_score_tile(
+    q,
+    q_scale,
+    K,
+    SK,
+    MASK,
+    SINK,
+    query_rows,
+    key_columns,
+    MASK_STRIDE_Q: tl.constexpr,
+    MASK_STRIDE_K: tl.constexpr,
+    SINK_STRIDE: tl.constexpr,
+    Q_ROWS: tl.constexpr,
+    K_ROWS: tl.constexpr,
+    QK_COLUMNS: tl.constexpr,
+    LOGICAL_DIM: tl.constexpr,
+    SINK_COUNT: tl.constexpr,
+    TOTAL_COLUMNS: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    MASK_IS_BOOL: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK_BYTES: tl.constexpr,
+):
+    """Compute one absolute-aligned QK tile and apply attention modifiers."""
+    qk_bytes = tl.arange(0, BK_BYTES)
+    qk_groups = tl.arange(0, BK_BYTES // 16)
+    query_byte_columns = QK_COLUMNS // 2
+    query_scale_groups = QK_COLUMNS // 32
+    key_columns_i64 = key_columns.to(tl.int64)
     k = tl.load(
-        K + key_columns[None, :] * query_byte_columns + qk_bytes[:, None],
+        K + key_columns_i64[None, :] * query_byte_columns + qk_bytes[:, None],
         mask=(key_columns[None, :] < K_ROWS)
         & (qk_bytes[:, None] < query_byte_columns),
         other=0,
     )
     k_scale = tl.load(
-        SK + key_columns[:, None] * query_scale_groups + qk_groups[None, :],
+        SK + key_columns_i64[:, None] * query_scale_groups + qk_groups[None, :],
         mask=(key_columns[:, None] < K_ROWS)
         & (qk_groups[None, :] < query_scale_groups),
         other=127,
     )
-
     scores = tl.dot_scaled(q, q_scale, "e2m1", k, k_scale, "e2m1")
     # ATen CUDA multiplies by a rounded reciprocal for scalar division.
     scores = scores * tl.div_rn(1.0, math.sqrt(LOGICAL_DIM))
@@ -159,9 +288,10 @@ def _mxfp4_sequence_attention_kernel(
 
     key_visible = key_columns[None, :] < K_ROWS
     if HAS_MASK:
+        query_rows_i64 = query_rows.to(tl.int64)
         mask_values = tl.load(
-            MASK + query_rows[:, None] * MASK_STRIDE_Q
-            + key_columns[None, :] * MASK_STRIDE_K,
+            MASK + query_rows_i64[:, None] * MASK_STRIDE_Q
+            + key_columns_i64[None, :] * MASK_STRIDE_K,
             mask=(query_rows[:, None] < Q_ROWS)
             & (key_columns[None, :] < K_ROWS),
             other=(1 if MASK_IS_BOOL else 0),
@@ -183,11 +313,10 @@ def _mxfp4_sequence_attention_kernel(
         )
 
     scores = tl.where(key_visible, scores, float("-inf"))
-
     if HAS_SINK:
         sink_columns = (key_columns >= K_ROWS) & (key_columns < TOTAL_COLUMNS)
         sink_values = tl.load(
-            SINK + (key_columns - K_ROWS) * SINK_STRIDE,
+            SINK + (key_columns_i64 - K_ROWS) * SINK_STRIDE,
             mask=sink_columns,
             other=0.0,
         )
@@ -196,21 +325,34 @@ def _mxfp4_sequence_attention_kernel(
     logical_columns = key_columns[None, :] < TOTAL_COLUMNS
     scores = tl.where(logical_columns, scores, float("-inf"))
     query_is_valid = query_rows < Q_ROWS
-    scores = tl.where(query_is_valid[:, None], scores, float("-inf"))
-    invalid_scores = tl.sum(
-        ((scores != scores) | (scores == float("inf"))).to(tl.int32),
-        axis=1,
-    )
-    has_invalid_scores = tl.sum(invalid_scores, 0) > 0
-    row_max = tl.max(scores, axis=1)
-    row_max_finite = (
-        (row_max == row_max)
-        & (row_max != float("inf"))
-        & (row_max != float("-inf"))
-    )
-    row_max = tl.where(row_max_finite, row_max, 0.0)
+    return tl.where(query_is_valid[:, None], scores, float("-inf"))
+
+
+@triton.jit
+def _mxfp4_sequence_probability_value_partial(
+    scores,
+    row_max,
+    query_rows,
+    key_columns,
+    key_tile_start,
+    V,
+    SV,
+    Q_ROWS: tl.constexpr,
+    K_ROWS: tl.constexpr,
+    TOTAL_COLUMNS: tl.constexpr,
+    VALUE_ROWS: tl.constexpr,
+    VALUE_COLUMNS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BV: tl.constexpr,
+):
+    """Quantize one globally grouped PNQ tile and compute its PV partial."""
+    logical_columns = key_columns[None, :] < TOTAL_COLUMNS
+    query_is_valid = query_rows < Q_ROWS
     probabilities = libdevice.exp(scores - row_max[:, None])
-    probabilities = tl.where(logical_columns, probabilities, 0.0)
+    probabilities = tl.where(
+        logical_columns & query_is_valid[:, None], probabilities, 0.0,
+    )
     invalid_probabilities = tl.sum(
         (
             (probabilities != probabilities)
@@ -239,11 +381,6 @@ def _mxfp4_sequence_attention_kernel(
     has_invalid_exponents = (
         tl.sum(tl.sum(invalid_exponents.to(tl.int32), axis=1), axis=0) > 0
     )
-    status_flags = (
-        (has_invalid_scores | has_invalid_probabilities).to(tl.int32)
-        | (has_invalid_exponents.to(tl.int32) << 1)
-    )
-    tl.store(STATUS + tl.program_id(0), status_flags)
     safe_exponent = tl.minimum(
         tl.maximum(tl.where(exponent_finite, exponent, 0.0), -127.0),
         127.0,
@@ -256,24 +393,21 @@ def _mxfp4_sequence_attention_kernel(
     low, high = tl.split(packed_codes)
     packed_probabilities = low | (high << 4)
     pnq_scale_codes = (safe_exponent + 127).to(tl.uint8)
-    denominator = tl.sum(
-        tl.where(
-            tl.arange(0, BN)[None, :] < TOTAL_COLUMNS,
-            decoded.reshape(BM, BN),
-            0.0,
-        ),
-        axis=1,
+    decoded = decoded.reshape(BM, BN)
+    denominator_partial = tl.sum(
+        tl.where(logical_columns, decoded, 0.0), axis=1,
     )
-    denominator = tl.where(denominator > 0.0, denominator, 1.0)
 
     value_rows = tl.arange(0, BV)
-    value_byte_columns = tl.arange(0, BN // 2)
+    value_byte_columns = key_tile_start // 2 + tl.arange(0, BN // 2)
     value_groups = tl.arange(0, BN // 32)
     value_packed_columns = VALUE_COLUMNS // 2
     value_scale_groups = VALUE_COLUMNS // 32
+    value_byte_columns_i64 = value_byte_columns.to(tl.int64)
+    value_rows_i64 = value_rows.to(tl.int64)
     v_packed = tl.load(
-        V + value_rows[None, :] * value_packed_columns
-        + value_byte_columns[:, None],
+        V + value_rows_i64[None, :] * value_packed_columns
+        + value_byte_columns_i64[:, None],
         mask=(value_rows[None, :] < VALUE_ROWS)
         & (value_byte_columns[:, None] < value_packed_columns),
         other=0,
@@ -284,15 +418,17 @@ def _mxfp4_sequence_attention_kernel(
     low_nibble = tl.where(first_key[:, None] < K_ROWS, low_nibble, 0)
     high_nibble = tl.where(first_key[:, None] + 1 < K_ROWS, high_nibble, 0)
     v_packed = low_nibble | (high_nibble << 4)
+    value_scale_columns = key_tile_start // 32 + value_groups
+    value_scale_columns_i64 = value_scale_columns.to(tl.int64)
     v_scale = tl.load(
-        SV + value_rows[:, None] * value_scale_groups + value_groups[None, :],
+        SV + value_rows_i64[:, None] * value_scale_groups
+        + value_scale_columns_i64[None, :],
         mask=(value_rows[:, None] < VALUE_ROWS)
-        & (value_groups[None, :] < value_scale_groups)
-        & (value_groups[None, :] * 32 < K_ROWS),
+        & (value_scale_columns[None, :] < value_scale_groups)
+        & (value_scale_columns[None, :] * 32 < K_ROWS),
         other=127,
     )
-
-    numerator = tl.dot_scaled(
+    numerator_partial = tl.dot_scaled(
         packed_probabilities,
         pnq_scale_codes,
         "e2m1",
@@ -300,13 +436,196 @@ def _mxfp4_sequence_attention_kernel(
         v_scale,
         "e2m1",
     )
+    return (
+        numerator_partial,
+        denominator_partial,
+        has_invalid_probabilities,
+        has_invalid_exponents,
+    )
+
+
+@triton.jit
+def _mxfp4_sequence_attention_long_kernel(
+    Q,
+    K,
+    V,
+    SQ,
+    SK,
+    SV,
+    MASK,
+    SINK,
+    OUT,
+    STATUS,
+    MASK_STRIDE_Q: tl.constexpr,
+    MASK_STRIDE_K: tl.constexpr,
+    SINK_STRIDE: tl.constexpr,
+    Q_ROWS: tl.constexpr,
+    K_ROWS: tl.constexpr,
+    VALUE_ROWS: tl.constexpr,
+    QK_COLUMNS: tl.constexpr,
+    VALUE_COLUMNS: tl.constexpr,
+    LOGICAL_DIM: tl.constexpr,
+    SINK_COUNT: tl.constexpr,
+    TOTAL_COLUMNS: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    MASK_IS_BOOL: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK_BYTES: tl.constexpr,
+    BV: tl.constexpr,
+):
+    program_id = tl.program_id(0)
+    query_rows = program_id.to(tl.int64) * BM + tl.arange(0, BM)
+    qk_bytes = tl.arange(0, BK_BYTES)
+    qk_groups = tl.arange(0, BK_BYTES // 16)
+    query_byte_columns = QK_COLUMNS // 2
+    query_scale_groups = QK_COLUMNS // 32
+    query_rows_i64 = query_rows.to(tl.int64)
+    q = tl.load(
+        Q + query_rows_i64[:, None] * query_byte_columns + qk_bytes[None, :],
+        mask=(query_rows[:, None] < Q_ROWS)
+        & (qk_bytes[None, :] < query_byte_columns),
+        other=0,
+    )
+    q_scale = tl.load(
+        SQ + query_rows_i64[:, None] * query_scale_groups + qk_groups[None, :],
+        mask=(query_rows[:, None] < Q_ROWS)
+        & (qk_groups[None, :] < query_scale_groups),
+        other=127,
+    )
+
+    row_max = tl.full((BM,), float("-inf"), tl.float32)
+    has_invalid_scores = tl.full((), False, tl.int1)
+    for tile_index in range(0, tl.cdiv(TOTAL_COLUMNS, BN)):
+        key_tile_start = tile_index * BN
+        key_columns = key_tile_start + tl.arange(0, BN)
+        scores = _mxfp4_sequence_score_tile(
+            q,
+            q_scale,
+            K,
+            SK,
+            MASK,
+            SINK,
+            query_rows,
+            key_columns,
+            MASK_STRIDE_Q,
+            MASK_STRIDE_K,
+            SINK_STRIDE,
+            Q_ROWS,
+            K_ROWS,
+            QK_COLUMNS,
+            LOGICAL_DIM,
+            SINK_COUNT,
+            TOTAL_COLUMNS,
+            SOFTCAP,
+            CAUSAL,
+            WINDOW_LEFT,
+            WINDOW_RIGHT,
+            HAS_MASK,
+            MASK_IS_BOOL,
+            HAS_SINK,
+            BM,
+            BN,
+            BK_BYTES,
+        )
+        invalid_scores = tl.sum(
+            ((scores != scores) | (scores == float("inf"))).to(tl.int32),
+            axis=1,
+        )
+        has_invalid_scores = has_invalid_scores | (tl.sum(invalid_scores, 0) > 0)
+        row_max = tl.maximum(row_max, tl.max(scores, axis=1))
+    row_max_finite = (
+        (row_max == row_max)
+        & (row_max != float("inf"))
+        & (row_max != float("-inf"))
+    )
+    row_max = tl.where(row_max_finite, row_max, 0.0)
+
+    numerator = tl.full((BM, BV), 0.0, tl.float32)
+    denominator = tl.full((BM,), 0.0, tl.float32)
+    has_invalid_probabilities = tl.full((), False, tl.int1)
+    has_invalid_exponents = tl.full((), False, tl.int1)
+    for tile_index in range(0, tl.cdiv(TOTAL_COLUMNS, BN)):
+        key_tile_start = tile_index * BN
+        key_columns = key_tile_start + tl.arange(0, BN)
+        scores = _mxfp4_sequence_score_tile(
+            q,
+            q_scale,
+            K,
+            SK,
+            MASK,
+            SINK,
+            query_rows,
+            key_columns,
+            MASK_STRIDE_Q,
+            MASK_STRIDE_K,
+            SINK_STRIDE,
+            Q_ROWS,
+            K_ROWS,
+            QK_COLUMNS,
+            LOGICAL_DIM,
+            SINK_COUNT,
+            TOTAL_COLUMNS,
+            SOFTCAP,
+            CAUSAL,
+            WINDOW_LEFT,
+            WINDOW_RIGHT,
+            HAS_MASK,
+            MASK_IS_BOOL,
+            HAS_SINK,
+            BM,
+            BN,
+            BK_BYTES,
+        )
+        (
+            numerator_partial,
+            denominator_partial,
+            invalid_probability_tile,
+            invalid_exponent_tile,
+        ) = _mxfp4_sequence_probability_value_partial(
+            scores,
+            row_max,
+            query_rows,
+            key_columns,
+            key_tile_start,
+            V,
+            SV,
+            Q_ROWS,
+            K_ROWS,
+            TOTAL_COLUMNS,
+            VALUE_ROWS,
+            VALUE_COLUMNS,
+            BM,
+            BN,
+            BV,
+        )
+        numerator = numerator + numerator_partial
+        denominator = denominator + denominator_partial
+        has_invalid_probabilities = (
+            has_invalid_probabilities | invalid_probability_tile
+        )
+        has_invalid_exponents = has_invalid_exponents | invalid_exponent_tile
+
+    denominator = tl.where(denominator > 0.0, denominator, 1.0)
     result = tl.div_rn(numerator, denominator[:, None])
+    value_rows = tl.arange(0, BV)
     tl.store(
         OUT + query_rows[:, None] * VALUE_ROWS + value_rows[None, :],
         result,
         mask=(query_rows[:, None] < Q_ROWS)
         & (value_rows[None, :] < VALUE_ROWS),
     )
+    status_flags = (
+        has_invalid_scores.to(tl.int32)
+        | has_invalid_probabilities.to(tl.int32)
+        | (has_invalid_exponents.to(tl.int32) << 1)
+    )
+    tl.store(STATUS + program_id.to(tl.int64), status_flags)
 
 
 def _validate_raw_operand(name: str, operand: MXFP4SequenceRawOperand) -> None:
@@ -382,12 +701,16 @@ def launch_mxfp4_sequence_attention(
             raise ValueError("per-head sink logits must be a floating scalar or vector")
         if sink.device != q.codes.device:
             raise ValueError("sink logits must be on the Q/K/V device")
-        if bool((torch.isnan(sink) | torch.isposinf(sink)).any()):
-            raise ValueError("sink logits cannot contain NaN or positive infinity")
+        if sink.numel():
+            sink_max = float(sink.amax().float().item())
+            if math.isnan(sink_max) or sink_max == math.inf:
+                raise ValueError("sink logits cannot contain NaN or positive infinity")
         sink_count, sink_stride = int(sink.numel()), int(sink.stride(0))
     total_columns = request.key_length + sink_count
     if total_columns > MAX_TOTAL_KEYS:
-        raise ValueError("key and sink columns exceed the fused kernel cap of 256")
+        raise ValueError(
+            f"key and sink columns exceed the fused kernel cap of {MAX_TOTAL_KEYS}"
+        )
 
     mask = request.attn_mask
     mask_stride_q = mask_stride_k = 0
@@ -397,15 +720,18 @@ def launch_mxfp4_sequence_attention(
     else:
         if mask.device != q.codes.device:
             raise ValueError("attention mask must be on the Q/K/V device")
-        if mask.dtype != torch.bool and not mask.is_floating_point():
-            raise ValueError("attention mask must be boolean or floating-point")
+        if (mask.dtype != torch.bool and not mask.is_floating_point()
+                and mask.dtype not in SUPPORTED_INTEGER_MASK_DTYPES):
+            raise ValueError("attention mask must be boolean, integer, or floating-point")
+        if mask.is_floating_point() and mask.numel():
+            mask_max = float(mask.amax().float().item())
+            if math.isnan(mask_max) or mask_max == math.inf:
+                raise ValueError("attention mask cannot contain NaN or positive infinity")
         try:
             mask = torch.broadcast_to(mask, (q.rows, request.key_length))
         except RuntimeError as exc:
             raise ValueError("attention mask is not broadcastable to [query_rows, key_length]") from exc
         mask_is_bool = mask.dtype == torch.bool
-        if not mask_is_bool and bool((torch.isnan(mask) | torch.isposinf(mask)).any()):
-            raise ValueError("attention mask cannot contain NaN or positive infinity")
         mask_stride_q, mask_stride_k = (int(mask.stride(0)), int(mask.stride(1)))
         mask_ptr = mask
 
@@ -421,10 +747,17 @@ def launch_mxfp4_sequence_attention(
         device=q.codes.device,
         dtype=torch.int32,
     )
-    block_n = max(MIN_KEY_TILE, triton.next_power_of_2(total_columns))
+    is_long = total_columns > SHORT_MAX_TOTAL_KEYS
+    block_n = LONG_KEY_TILE if is_long else max(
+        MIN_KEY_TILE, triton.next_power_of_2(total_columns),
+    )
     block_d_bytes = triton.next_power_of_2(q.columns // 2)
     block_v = triton.next_power_of_2(v.rows)
-    _mxfp4_sequence_attention_kernel[(triton.cdiv(q.rows, QUERY_TILE_ROWS),)](
+    kernel = (
+        _mxfp4_sequence_attention_long_kernel
+        if is_long else _mxfp4_sequence_attention_kernel
+    )
+    kernel[(triton.cdiv(q.rows, QUERY_TILE_ROWS),)](
         q.codes,
         k.codes,
         v.codes,

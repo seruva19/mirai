@@ -686,12 +686,19 @@ def _pnq_payload_and_denominator(
 def _native_attention_mask(
     attn_mask: torch.Tensor | None, *, device: torch.device,
     batch: int, heads: int, queries: int, keys: int, query_tile: int,
+    reduce_source: bool = False,
 ) -> torch.Tensor | None:
     if attn_mask is None:
         return None
     if attn_mask.device != device:
         raise ValueError("attention mask must be on the Q/K/V device")
     mask = torch.broadcast_to(attn_mask, (batch, heads, queries, keys))
+    if reduce_source and not attn_mask.is_complex():
+        if attn_mask.is_floating_point():
+            maximum = float(attn_mask.amax().float().item())
+            if math.isnan(maximum) or maximum == math.inf:
+                raise ValueError("attention mask cannot contain NaN or positive infinity")
+        return mask
     if mask.dtype != torch.bool:
         invalid = torch.zeros((), dtype=torch.bool, device=device)
         for batch_index in range(batch):
@@ -769,7 +776,7 @@ def _mxfp4_native_attention_impl(
         total_columns = nk + sink_count
         if total_columns > fused_module.MAX_TOTAL_KEYS:
             raise ValueError(
-                "fused MXFP4 sequence attention key and sink columns exceed 256"
+                f"fused MXFP4 sequence attention key and sink columns exceed {fused_module.MAX_TOTAL_KEYS}"
             )
         physical_cta_score_elements = fused_module.mxfp4_sequence_attention_score_elements_per_cta(
             total_columns,
@@ -786,7 +793,7 @@ def _mxfp4_native_attention_impl(
             raise ValueError("native MXFP4 attention score budget cannot fit one padded row")
     logical_mask = _native_attention_mask(
         attn_mask, device=query.device, batch=batch, heads=hq, queries=nq,
-        keys=nk, query_tile=query_tile,
+        keys=nk, query_tile=query_tile, reduce_source=fused_triton,
     )
     if not fused_triton:
         available, reason = native_mxfp4_attention_status(query.device)
@@ -834,9 +841,8 @@ def _mxfp4_native_attention_impl(
                 head_mask = (None if logical_mask is None else
                              logical_mask[batch_index, head_index])
                 if (head_mask is not None and head_mask.dtype != torch.bool
-                        and not head_mask.is_floating_point()):
-                    # The eager native path interprets every non-boolean mask as
-                    # an additive bias; the Triton ABI accepts floating masks.
+                        and not head_mask.is_floating_point()
+                        and head_mask.dtype not in fused_module.SUPPORTED_INTEGER_MASK_DTYPES):
                     head_mask = head_mask.float()
                 head_sink = (None if sink is None or sink_count == 0
                              else sink[:, head_index])

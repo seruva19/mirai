@@ -569,3 +569,105 @@ def test_fused_sequence_v_dense_matches_staged_masks_and_empty_rows(
     # compare after those defined rounding steps, including masked zero rows.
     torch.testing.assert_close(fused, staged, rtol=2e-4, atol=2e-4)
     assert torch.equal(fused[0, 1, 2], torch.zeros_like(fused[0, 1, 2]))
+
+
+@pytest.mark.parametrize("score_dim,value_channels", [(64, 16), (96, 32)])
+@pytest.mark.parametrize("mask_kind", ["bool", "additive"])
+def test_fused_sequence_v_long_context_matches_staged_strided_masks_and_sinks(
+    sm12x_fused_attention_device, score_dim, value_channels, mask_kind,
+) -> None:
+    from mirai.core.models import mxfp4_sequence_attention_triton as fused_module
+
+    device = sm12x_fused_attention_device
+    assert fused_module.mxfp4_sequence_attention_score_elements_per_cta(321) == 16 * 64
+    torch.manual_seed(983)
+    query = torch.randn(1, 17, 4, score_dim, device=device)
+    key = torch.randn(1, 289, 2, score_dim, device=device)
+    value = torch.randn(1, 289, 2, value_channels, device=device)
+    if mask_kind == "bool":
+        mask_storage = torch.empty(1, 4, 17, 578, dtype=torch.bool, device=device)
+        mask = mask_storage[..., ::2]
+        mask.fill_(True)
+        mask[..., 7::11] = False
+        mask[0, 2, 16] = False
+    else:
+        mask_storage = torch.empty(1, 4, 17, 578, dtype=torch.float32, device=device)
+        mask = mask_storage[..., ::2]
+        mask.copy_(torch.randn(1, 4, 17, 289, device=device) * .1)
+        mask[..., 7::11] = -torch.inf
+        mask[0, 2, 16] = -torch.inf
+    assert mask.stride(-1) == 2
+    # K=289 puts 31 sink logits in the 256:320 tile and the last sink in the next tile.
+    sink = torch.randn(32, 4, device=device) * .1
+    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V, max_score_elements=16 * 64)
+
+    with torch.no_grad():
+        fused = mxfp4_sequence_v_triton_fused_attention(
+            query, key, value, policy=policy, attn_mask=mask, sink=sink,
+        )
+        staged = mxfp4_sequence_v_triton_pnq_attention(
+            query, key, value, policy=policy, attn_mask=mask, sink=sink,
+        )
+
+    assert fused.shape == (1, 17, 4, value_channels)
+    assert fused.dtype == query.dtype
+    assert torch.isfinite(fused).all()
+    assert torch.isfinite(staged).all()
+    torch.testing.assert_close(fused, staged, rtol=2e-4, atol=2e-4)
+    assert torch.equal(fused[0, 16, 2], torch.zeros_like(fused[0, 16, 2]))
+
+
+@pytest.mark.parametrize("sink_count", [0, 32])
+def test_fused_sequence_v_long_context_empty_rows_return_zero(
+    sm12x_fused_attention_device, sink_count,
+) -> None:
+    device = sm12x_fused_attention_device
+    query = torch.zeros(1, 17, 1, 64, device=device)
+    key = torch.zeros(1, 289, 1, 64, device=device)
+    value = torch.ones(1, 289, 1, 16, device=device)
+    mask_storage = torch.full((1, 1, 1, 578), -torch.inf, device=device)
+    mask = mask_storage[..., ::2].expand(1, 1, 17, 289)
+    sink = torch.zeros(sink_count, 1, device=device) if sink_count else None
+    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V, max_score_elements=16 * 64)
+
+    with torch.no_grad():
+        fused = mxfp4_sequence_v_triton_fused_attention(
+            query, key, value, policy=policy, attn_mask=mask, sink=sink,
+        )
+        staged = mxfp4_sequence_v_triton_pnq_attention(
+            query, key, value, policy=policy, attn_mask=mask, sink=sink,
+        )
+
+    assert torch.equal(fused, torch.zeros_like(fused))
+    assert torch.equal(staged, torch.zeros_like(staged))
+    torch.testing.assert_close(fused, staged, rtol=0, atol=0)
+
+
+def test_fused_sequence_v_long_context_preserves_full_row_pnq_quantization(
+    sm12x_fused_attention_device,
+) -> None:
+    device = sm12x_fused_attention_device
+    query = torch.zeros(1, 17, 1, 64, device=device)
+    key = torch.zeros(1, 289, 1, 64, device=device)
+    value = torch.zeros(1, 289, 1, 16, device=device)
+    value[:, :32] = 1
+    mask_storage = torch.full((1, 1, 1, 578), -torch.inf, device=device)
+    mask_base = mask_storage[..., ::2]
+    mask_base[..., :32] = math.log(.7)
+    mask_base[..., 256:288] = 0
+    mask = mask_base.expand(1, 1, 17, 289)
+    assert mask.stride(-1) == 2
+    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V, max_score_elements=16 * 64)
+
+    with torch.no_grad():
+        fused = mxfp4_sequence_v_triton_fused_attention(
+            query, key, value, policy=policy, attn_mask=mask,
+        )
+        staged = mxfp4_sequence_v_triton_pnq_attention(
+            query, key, value, policy=policy, attn_mask=mask,
+        )
+
+    expected = torch.full_like(fused, 3 / 7)
+    # Full-row PNQ quantization maps the .7 group to .75 and the unit group to 1.
+    torch.testing.assert_close(fused, expected, rtol=2e-5, atol=2e-5)
+    torch.testing.assert_close(fused, staged, rtol=2e-4, atol=2e-4)

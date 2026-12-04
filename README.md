@@ -122,8 +122,8 @@ configuration and compatibility rules are documented in
   probabilities; this stages PNQ packing only and does not fuse QK, softmax,
   and PV.
 - **MXFP4 fused sequence attention** — Experimental, default-off native SM12x
-  Triton prototype for complete-row QK/PNQ/PV with power-of-two padding and a
-  256-column key-plus-sink cap; unsupported configurations fail closed.
+  Triton QK/PNQ/PV backend. Long contexts use a separate row-maximum pass and
+  support up to 32,768 key-plus-sink columns.
 - **Low-bit video attention reference** — Experimental, default-off bounded
   PyTorch references for VC FP8 and MXFP4 inference, with an explicit kernel
   provider contract. Optional SM12x MXFP4 paths use native QK or QK/PV GEMMs

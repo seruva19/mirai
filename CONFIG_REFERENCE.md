@@ -207,12 +207,13 @@ not selected by `auto`.
 `mx_fp4_sequence_v_triton_fused` is an experimental, default-off prototype for
 native SM12x Triton inference. It routes through the lazy low-bit owner for
 dense and packed LingBot and Agnes inference and packed MAGI-2 Preview
-attention. Each CTA processes 16 query rows and the complete key-plus-sink row,
-padded to the next power of two with a minimum width of 64. The logical
-key-plus-sink row is capped at 256 columns; Q/K dimensions must be 64–256 and
-value channels 16–128. Unsupported layouts or configurations fail closed. It
-is not selected by `auto`; no latency, quality, or parity claim is made for
-this prototype.
+attention. Each CTA processes 16 query rows. Up to 256 key-plus-sink columns
+fit in one tile padded to a power of two with a minimum width of 64. Longer
+contexts use two passes over 64-column tiles, first finding the complete row
+maximum and then accumulating PNQ/PV and the decoded denominator. The logical
+row is capped at 32,768 columns. Q/K dimensions must be 64–256 and value
+channels 16–128. Unsupported layouts or configurations fail closed. The
+backend must be selected explicitly.
 
 `mx_fp4_sequence_v_cuda` selects a distinct, explicitly registered fused provider
 for the `MX_FP4_SEQUENCE_V` reference contract. For each query row, the provider
