@@ -8,6 +8,75 @@ import pytest
 import torch
 
 
+def test_direct_paged_fp4_config_is_opt_in_and_requires_paged_pool() -> None:
+    from mirai.config.schema import ConfigError, MemoryConfig
+
+    assert MemoryConfig().unified_paged_vram_direct_fp4 is False
+    with pytest.raises(ConfigError, match="must be a boolean"):
+        MemoryConfig(unified_paged_vram_direct_fp4=1)
+    with pytest.raises(ConfigError, match="requires unified_paged_vram_pool"):
+        MemoryConfig(unified_paged_vram_direct_fp4=True)
+    configured = MemoryConfig(
+        unified_paged_vram_pool=True, unified_paged_vram_pool_gib=1,
+        unified_paged_vram_direct_fp4=True,
+    )
+    assert configured.unified_paged_vram_direct_fp4 is True
+
+
+@pytest.mark.parametrize(
+    ("format", "native_layout"),
+    (("nvfp4", False), ("nvfp4", True), ("mxfp4", True)),
+)
+def test_direct_paged_fp4_arena_omits_padded_gather_rows(format: str, native_layout: bool) -> None:
+    from mirai.core.models.magi2_preview.packed_mlp_graph import (
+        Magi2PackedPageBinding, _PackedField, _PackedLayout,
+    )
+
+    groups, rows, columns, page_bytes, spare_pages = 2, 64, 64, 256, 3
+    width = 32 if format == "mxfp4" else 16
+    blocks = (rows * columns + width - 1) // width
+    fields = []
+    for projection in ("W_gate", "W_up", "W_down"):
+        shapes = ((groups, blocks, width // 2), (groups, blocks), (groups,))
+        for suffix, shape, dtype in zip(
+            ("codes", "scales", "global_scale"), shapes,
+            (torch.uint8, torch.uint8, torch.float32), strict=True,
+        ):
+            count = 1
+            for dimension in shape:
+                count *= dimension
+            size_bytes = count * (4 if dtype is torch.float32 else 1)
+            fields.append(_PackedField(projection, f"{projection}_{suffix}", shape, dtype, size_bytes))
+    layout = _PackedLayout(
+        format, native_layout, "standard", groups,
+        ((groups, rows, columns),) * 3, (torch.bfloat16,) * 3, tuple(fields),
+    )
+
+    gather_bytes = Magi2PackedPageBinding.required_arena_bytes(layout, page_bytes, spare_pages)
+    direct_bytes = Magi2PackedPageBinding.required_arena_bytes(
+        layout, page_bytes, spare_pages, direct_fp4=True,
+    )
+    field_pages = tuple((field.size_bytes + page_bytes - 1) // page_bytes for field in fields)
+    padded_gather_pages = len(field_pages) * max(field_pages)
+    assert gather_bytes - direct_bytes == padded_gather_pages * page_bytes
+    assert direct_bytes == (
+        sum(field_pages) + (padded_gather_pages * 8 + page_bytes - 1) // page_bytes + spare_pages
+    ) * page_bytes
+
+
+def test_direct_paged_fp4_rejects_required_sampler_graph_before_binding() -> None:
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._sampler_graph_mode = "required"
+    with pytest.raises(ValueError, match="sequential staging"):
+        pipeline.prepare_inference_paged_experts(
+            device="cpu", arena_bytes=1, residency_bytes=1, direct_fp4=True,
+        )
+    assert getattr(pipeline, "_paged_expert_binding", None) is None
+
+
 def test_sampler_graph_options_and_actual_attention_boundaries() -> None:
     from mirai.core.models.magi2_preview.pipeline import Magi2PreviewModelFamilyProvider
     from mirai.core.models.magi2_preview.sampler_graph import _Layout

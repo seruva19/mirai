@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from threading import RLock, get_ident
-from typing import Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 from uuid import uuid4
 
 from mirai.core.models.compressed_weights.execution.expert_device_cache import ExpertDeviceCacheKey
@@ -15,6 +15,9 @@ from mirai.core.moe.runtime.temporal_expert_cache import (
 from mirai.core.training.residency.unified_paged_pool import (
     PageHandle, PageKind, PageReadLease, PageWriteLease, UnifiedPagedPool,
 )
+
+if TYPE_CHECKING:
+    import torch
 
 
 @dataclass(frozen=True)
@@ -32,12 +35,33 @@ class GraphPageSpec:
             raise ValueError("Graph page-table dimensions must be positive integers.")
 
 
+@dataclass(frozen=True)
+class DirectPageCaptureDescriptor:
+    """Fixed arena and page-table addresses for a page-aware graph operator.
+
+    ``page_table[field * max_pages_per_handle + logical_page]`` contains an
+    arena page index. Consumers must bound logical offsets by the matching
+    ``logical_sizes`` entry before translating them through the table.
+    """
+
+    arena_storage: torch.Tensor
+    page_table: torch.Tensor
+    page_bytes: int
+    max_pages_per_handle: int
+    logical_sizes: tuple[int, ...]
+    capacity_bytes: int
+
+
 class PagedGraphExecutor(Protocol):
     """Device implementation of ordered transfer, publication, and replay.
 
     Implementations own a fixed device page table and a pool-backed gather
-    workspace or a documented direct page-aware operator. Publication must be
-    ordered after transfers and earlier graph readers on the consuming stream.
+    workspace or a documented direct page-aware operator. Direct callbacks
+    return stable output storage disjoint from the published weight pages and
+    page-table storage; a pool-backed output workspace remains leased through
+    capture invalidation.
+    Publication must be ordered after transfers and earlier graph readers on
+    the consuming stream.
     """
 
     def queue(self, handle: PageHandle, source: tuple[Any, ...], *, stream: Any) -> None: ...
@@ -47,6 +71,11 @@ class PagedGraphExecutor(Protocol):
     def capture(
         self, handles: tuple[PageHandle, ...], workspace: PageHandle, *, stream: Any,
         compute: Callable[[tuple[Any, ...]], Any] | None = None,
+    ) -> Any: ...
+
+    def capture_direct(
+        self, handles: tuple[PageHandle, ...], *, stream: Any,
+        compute: Callable[[DirectPageCaptureDescriptor], Any],
     ) -> Any: ...
 
     def replay(self, graph: Any, handles: tuple[PageHandle, ...], *, stream: Any) -> Any: ...
@@ -60,17 +89,25 @@ class PagedGraphExecutor(Protocol):
 class _CapturedPages:
     owner: Any
     graph: Any
-    workspace: PageHandle
-    workspace_lease: PageWriteLease
+    workspace: PageHandle | None
+    workspace_lease: PageWriteLease | None
     output: Any
     sizes: tuple[int, ...]
     computation: Any = None
+    direct_descriptor: DirectPageCaptureDescriptor | None = None
     valid: bool = True
     failed: bool = False
 
 
 class PagedGraphOutput:
-    """A replay result consumed on the replay stream before release."""
+    """A replay result consumed on the replay stream before release.
+
+    For direct captures, the compute callback owns the result storage. That
+    storage must remain valid for the capture lifetime and disjoint from the
+    published weight pages and page-table storage; a pool-backed output
+    workspace stays leased until graph invalidation. Release fences consumers
+    of the returned tensor.
+    """
 
     def __init__(self, owner: DevicePagedGraphExecutor, capture: _CapturedPages, stream: Any) -> None:
         self._owner, self._capture, self._stream = owner, capture, stream
@@ -79,6 +116,8 @@ class PagedGraphOutput:
     def bytes_for(self, index: int) -> Any:
         if self._released or not self._capture.valid:
             raise RuntimeError("The paged graph output is no longer leased.")
+        if self._capture.direct_descriptor is not None:
+            raise RuntimeError("Direct page-aware captures have no gathered output.")
         if type(index) is not int or not 0 <= index < len(self._capture.sizes):
             raise IndexError("Paged graph output index is out of range.")
         return self._capture.output[index].reshape(-1)[:self._capture.sizes[index]]
@@ -98,12 +137,14 @@ class PagedGraphOutput:
 
 
 class DevicePagedGraphExecutor:
-    """One fixed CUDA page table and one captured gather with explicit leases.
+    """One fixed CUDA page table and a captured gather or direct operator.
 
-    The gather workspace must be a contiguous suffix obtained using
-    ``pool.request_contiguous_workspace(..., suffix=True)`` before those pages
-    are occupied. Its bytes and the table are both charged to the pool. Calls
-    are serialized by the owner; outputs must be consumed on the replay stream.
+    The gather path uses a contiguous suffix workspace obtained with
+    ``pool.request_contiguous_workspace(..., suffix=True)``. The direct path
+    passes the fixed arena and page table to its compute callback without a
+    gather workspace. The table and any gather workspace are charged to the
+    pool. Calls are serialized by the owner; outputs are consumed on the replay
+    stream.
     """
 
     def __init__(self, pool: UnifiedPagedPool, spec: GraphPageSpec) -> None:
@@ -133,6 +174,7 @@ class DevicePagedGraphExecutor:
             raise
         self._table, self._table_lease = table, table_lease
         self._device_table, self._host_tables = device_table, host_tables
+        self._arena_storage = pool._storage.reshape(-1)
         self._host_table_events: list[Any | None] = [None, None]
         self._published: tuple[PageHandle, ...] | None = None
         self._last_use = None
@@ -241,7 +283,7 @@ class DevicePagedGraphExecutor:
         if self._active_output is not None:
             raise RuntimeError("Release the previous graph output before publication.")
         self._validate_handles(handles)
-        if self._capture is not None:
+        if self._capture is not None and self._capture.workspace is not None:
             limit = self._capture.workspace.pages[0]
             if any(page >= limit for handle in handles for page in handle.pages):
                 raise ValueError("Published weights overlap the gather workspace.")
@@ -357,12 +399,89 @@ class DevicePagedGraphExecutor:
         self._capture = result
         return result
 
+    def capture_direct(
+        self, handles: tuple[PageHandle, ...], *, stream: Any,
+        compute: Callable[[DirectPageCaptureDescriptor], Any],
+    ) -> Any:
+        """Capture a page-aware operator without gathering fields to a workspace.
+
+        The callback receives the same frozen descriptor during warmup and
+        capture and must return a tensor with stable storage disjoint from the
+        published weight pages and page-table storage. If that storage is
+        pool-backed, its owner keeps a workspace lease active through graph
+        invalidation. Replay returns the same captured tensor; release fences
+        consumers before another output is published.
+        """
+        import torch
+
+        self._check(stream)
+        if self._capture is not None:
+            raise RuntimeError("Invalidate the existing paged graph before capturing another.")
+        if self._published != handles:
+            raise ValueError("Capture handles must match the latest publication.")
+        self._validate_handles(handles)
+        if not callable(compute):
+            raise TypeError("Direct paged graph capture requires a compute callback.")
+        if stream.cuda_stream == torch.cuda.default_stream(self.pool.device).cuda_stream:
+            raise ValueError("CUDA graph capture requires a non-default stream.")
+
+        descriptor = DirectPageCaptureDescriptor(
+            arena_storage=self._arena_storage,
+            page_table=self._device_table,
+            page_bytes=self.pool.page_bytes,
+            max_pages_per_handle=self.spec.max_pages_per_handle,
+            logical_sizes=tuple(handle.size_bytes for handle in handles),
+            capacity_bytes=self.pool.capacity_bytes,
+        )
+        leases: list[PageReadLease] = []
+        graph = None
+        try:
+            self._wait_last(stream)
+            self._acquire(handles, stream, leases)
+            with torch.cuda.stream(stream):
+                warm_result = compute(descriptor)
+                if not isinstance(warm_result, torch.Tensor) or warm_result.device != self.pool.device:
+                    raise ValueError("Direct paged graph computation must return a tensor on the pool device.")
+                graph = torch.cuda.CUDAGraph()
+                graph.capture_begin()
+                try:
+                    computation = compute(descriptor)
+                finally:
+                    graph.capture_end()
+                if (not isinstance(computation, torch.Tensor)
+                        or computation.device != warm_result.device
+                        or computation.dtype != warm_result.dtype
+                        or computation.shape != warm_result.shape):
+                    raise ValueError("Captured direct paged graph computation must match its warm-up tensor.")
+            result = _CapturedPages(
+                self, graph, None, None, None,
+                tuple(handle.size_bytes for handle in handles), computation,
+                direct_descriptor=descriptor,
+            )
+            self._finish(stream, leases)
+        except BaseException:
+            if leases and not self._broken:
+                try:
+                    event = self._finish(stream, leases)
+                except BaseException:
+                    if graph is not None:
+                        self._failed_graphs.append(graph)
+                    raise
+                if graph is not None:
+                    self._retired.append((graph, event))
+            elif graph is not None:
+                self._failed_graphs.append(graph)
+            raise
+        self._capture = result
+        return result
+
     def _check_graph(self, graph: Any, *, allow_failed: bool = False) -> _CapturedPages:
         if not isinstance(graph, _CapturedPages) or graph.owner is not self or graph is not self._capture or not graph.valid:
             raise ValueError("Paged graph is stale or belongs to another executor.")
         if graph.failed and not allow_failed:
             raise RuntimeError("Paged graph replay failed; invalidate the capture.")
-        self.pool._entry(graph.workspace)
+        if graph.workspace is not None:
+            self.pool._entry(graph.workspace)
         return graph
 
     def replay(self, graph: Any, handles: tuple[PageHandle, ...], *, stream: Any) -> PagedGraphOutput:
@@ -408,7 +527,8 @@ class DevicePagedGraphExecutor:
         if self._active_output is not None:
             raise RuntimeError("Release the previous graph output before invalidation.")
         self._wait_last(stream)
-        event = self._finish(stream, [capture.workspace_lease])
+        leases = [capture.workspace_lease] if capture.workspace_lease is not None else []
+        event = self._finish(stream, leases)
         capture.valid = False
         self._capture = None
         self._retired.append((capture, event))
@@ -912,5 +1032,8 @@ class TemporalPagedReference:
         return queued
 
 
-__all__ = ["DevicePagedGraphExecutor", "GraphPageSpec", "PagedGraphExecutor", "PagedGraphOutput",
-           "TemporalPagedReference", "require_paged_graph_executor"]
+__all__ = [
+    "DevicePagedGraphExecutor", "DirectPageCaptureDescriptor", "GraphPageSpec",
+    "PagedGraphExecutor", "PagedGraphOutput", "TemporalPagedReference",
+    "require_paged_graph_executor",
+]

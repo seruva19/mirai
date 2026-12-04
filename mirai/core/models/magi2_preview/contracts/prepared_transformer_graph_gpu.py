@@ -6,6 +6,73 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize(
+    ("quant_format", "native_layout"),
+    (("nvfp4", False), ("nvfp4", True), ("mxfp4", True)),
+)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_direct_fp4_page_graph_matches_gather_and_omits_gather_workspace(
+    quant_format: str, native_layout: bool,
+) -> None:
+    pytest.importorskip("triton")
+    from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
+    from mirai.core.models.magi2_preview.quantized_experts import (
+        MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+    )
+    from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device)[0] < 8:
+        pytest.skip("CUDA SM80 or newer is required")
+    torch.manual_seed(427)
+    store = Magi2PackedExpertStore(
+        num_groups=2, quant_format=quant_format,
+        native_nvfp4_layout=native_layout and quant_format == "nvfp4",
+    )
+    assert store.has_native_fp4_layout is native_layout
+    with torch.no_grad():
+        for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+            store.quantize_dense(key, torch.randn(2, 64, 64, dtype=torch.bfloat16))
+
+    layout, _ = Magi2PackedPageBinding._describe(store)
+    page_bytes, spare_pages = 256, 64
+    gather_bytes = Magi2PackedPageBinding.required_arena_bytes(layout, page_bytes, spare_pages)
+    direct_bytes = Magi2PackedPageBinding.required_arena_bytes(
+        layout, page_bytes, spare_pages, direct_fp4=True,
+    )
+    direct = Magi2PackedPageBinding(
+        planner=DeviceResidencyPlanner(direct_bytes), owner="magi-direct-fp4-contract",
+        max_arena_bytes=direct_bytes, page_bytes=page_bytes, device=device,
+        spare_pages=spare_pages, pool_graph_inputs=True, direct_fp4=True,
+    )
+    gather = Magi2PackedPageBinding(
+        planner=DeviceResidencyPlanner(gather_bytes), owner="magi-gather-fp4-contract",
+        max_arena_bytes=gather_bytes, page_bytes=page_bytes, device=device,
+        spare_pages=spare_pages, pool_graph_inputs=True,
+    )
+    try:
+        ends = torch.tensor([2, 4], dtype=torch.int32, device=device)
+        captures = []
+        with torch.no_grad():
+            for group_ends in ([2, 4], [0, 4]):
+                ends.copy_(torch.tensor(group_ends, dtype=torch.int32, device=device))
+                rows = torch.randn(4, 64, dtype=torch.bfloat16, device=device)
+                gathered = gather.run(store, rows, ends)
+                direct_result = direct.run(store, rows, ends)
+                torch.testing.assert_close(direct_result, gathered, rtol=0, atol=0)
+                captures.append((direct._capture, gather._capture))
+        assert direct._workspace is None and gather._workspace is not None
+        assert direct._capture.direct_descriptor is not None
+        assert gather._capture.direct_descriptor is None
+        assert direct._input_lease is not None and direct._mlp_workspace.output_workspace is not None
+        assert (direct._mlp_workspace.output_workspace.data_ptr()
+                == direct._input_lease.contiguous_bytes().data_ptr())
+        assert captures[0][0] is captures[1][0] and captures[0][1] is captures[1][1]
+    finally:
+        direct.close()
+        gather.close()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_two_layer_prepared_transformer_graph_matches_eager(monkeypatch) -> None:
     pytest.importorskip("triton")

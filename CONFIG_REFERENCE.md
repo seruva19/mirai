@@ -6134,6 +6134,17 @@ the graph. Nested CUDA capture is unsupported. Compare output
 parity, latency, peak VRAM and host RAM with resident packed inference on a
 representative generation before using this experimental mode.
 
+### `unified_paged_vram_direct_fp4`
+
+- **Type:** bool
+- **Default:** `False`
+- **Allowed / range:** `True` with `unified_paged_vram_pool=true`, compatible NVFP4 or MXFP4 packed experts, and `sampler_graph="off"`
+
+Enables direct device page-table reads of packed expert fields during per-layer
+CUDA Graph replay. The arena omits the contiguous gather workspace. The packed
+fields, page table, and any configured graph input workspace still count toward
+the arena budget. The setting fails when the direct FP4 backend is unavailable.
+
 ### `unified_paged_vram_pool_gib`
 
 - **Type:** float

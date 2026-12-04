@@ -6,12 +6,39 @@ import pytest
 import torch
 from unittest import mock
 
-from mirai.core.moe.runtime.graph_compatible_offload import GraphPageSpec, require_paged_graph_executor
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = tl = None
+
+from mirai.core.moe.runtime.graph_compatible_offload import (
+    DirectPageCaptureDescriptor, GraphPageSpec, require_paged_graph_executor,
+)
 from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
 from mirai.core.training.residency.unified_paged_pool import PageKind, UnifiedPagedPool
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
+
+if triton is not None:
+    @triton.jit
+    def _copy_direct_pages(
+        arena_storage, page_table, output, output_offset: tl.constexpr,
+        logical_size: tl.constexpr, page_bytes: tl.constexpr,
+        max_pages_per_handle: tl.constexpr, field: tl.constexpr, block: tl.constexpr,
+    ):
+        offsets = tl.program_id(0) * block + tl.arange(0, block)
+        mask = offsets < logical_size
+        logical_pages = offsets // page_bytes
+        physical_pages = tl.load(
+            page_table + field * max_pages_per_handle + logical_pages,
+            mask=mask, other=0,
+        )
+        addresses = physical_pages * page_bytes + offsets % page_bytes
+        values = tl.load(arena_storage + addresses, mask=mask, other=0)
+        tl.store(output + output_offset + offsets, values, mask=mask)
 
 
 def _load(pool, key, value, producer):
@@ -90,6 +117,89 @@ def test_device_executor_captures_and_replays_remapped_multipage_weights():
         executor.replay(graph, (replacement, second), stream=consumer)
     executor.close()
     pool.invalidate(filler)
+    pool.close()
+
+
+def test_direct_page_capture_reads_nonadjacent_pages_and_republishes_equal_sizes():
+    if triton is None:
+        pytest.skip("requires Triton for the direct page-aware operator")
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    planner = DeviceResidencyPlanner(12 * 64)
+    pool = UnifiedPagedPool(planner=planner, owner="direct_graph_probe", capacity_bytes=12 * 64,
+                            page_bytes=64, device=device)
+    executor = require_paged_graph_executor(pool, GraphPageSpec(2, 2, 64))
+    blocker_a, _ = pool.request("blocker_a", 64, kind=PageKind.WEIGHT)
+    spacer, _ = pool.request("spacer", 64, kind=PageKind.WEIGHT)
+    blocker_b, _ = pool.request("blocker_b", 64, kind=PageKind.WEIGHT)
+    pool.invalidate(blocker_a)
+    pool.invalidate(blocker_b)
+    first, _ = pool.request("first", 70, kind=PageKind.WEIGHT)
+    second, _ = pool.request("second", 48, kind=PageKind.WEIGHT)
+    assert first.pages[1] != first.pages[0] + 1
+
+    producer, consumer = torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)
+    executor.queue(first, (torch.full((70,), 11, dtype=torch.uint8, pin_memory=True),), stream=producer)
+    executor.queue(second, (torch.full((48,), 21, dtype=torch.uint8, pin_memory=True),), stream=producer)
+    handles = (first, second)
+    executor.publish(handles, stream=consumer)
+    output_storage = torch.empty((70 + 48,), dtype=torch.uint8, device=device)
+    descriptors = []
+
+    def compute(descriptor):
+        assert isinstance(descriptor, DirectPageCaptureDescriptor)
+        descriptors.append(descriptor)
+        output_offset = 0
+        for field, logical_size in enumerate(descriptor.logical_sizes):
+            _copy_direct_pages[(triton.cdiv(logical_size, 128),)](
+                descriptor.arena_storage, descriptor.page_table, output_storage,
+                output_offset, logical_size, descriptor.page_bytes,
+                descriptor.max_pages_per_handle, field, 128,
+            )
+            output_offset += logical_size
+        return output_storage
+
+    with mock.patch("torch.index_select", side_effect=AssertionError("direct capture must not gather")):
+        graph = executor.capture_direct(handles, stream=consumer, compute=compute)
+        assert graph.workspace is None and graph.workspace_lease is None and graph.output is None
+        assert graph.direct_descriptor.logical_sizes == (70, 48)
+        assert graph.direct_descriptor.max_pages_per_handle == 2
+        assert graph.direct_descriptor.page_table is executor._device_table
+        assert graph.direct_descriptor.arena_storage.numel() == pool.capacity_bytes
+        assert all(descriptor is graph.direct_descriptor for descriptor in descriptors)
+        first_output = executor.replay(graph, handles, stream=consumer)
+        with torch.cuda.stream(consumer):
+            first_result = first_output.result().clone()
+            with pytest.raises(RuntimeError, match="no gathered output"):
+                first_output.bytes_for(0)
+        first_output.release()
+    consumer.synchronize()
+    assert torch.equal(first_result.cpu(), torch.cat((
+        torch.full((70,), 11, dtype=torch.uint8), torch.full((48,), 21, dtype=torch.uint8),
+    )))
+
+    pool.reap()
+    pool.invalidate(first)
+    replacement_blocker, _ = pool.request("replacement_blocker", 64, kind=PageKind.WEIGHT)
+    replacement, _ = pool.request("replacement", 70, kind=PageKind.WEIGHT)
+    assert replacement.pages != first.pages and replacement.pages[1] != replacement.pages[0] + 1
+    executor.queue(replacement, (torch.full((70,), 27, dtype=torch.uint8, pin_memory=True),), stream=producer)
+    handles = (replacement, second)
+    executor.publish(handles, stream=consumer)
+    with mock.patch("torch.index_select", side_effect=AssertionError("direct replay must not gather")):
+        replacement_output = executor.replay(graph, handles, stream=consumer)
+        with torch.cuda.stream(consumer):
+            replacement_result = replacement_output.result().clone()
+        replacement_output.release()
+    consumer.synchronize()
+    assert torch.equal(replacement_result.cpu(), torch.cat((
+        torch.full((70,), 27, dtype=torch.uint8), torch.full((48,), 21, dtype=torch.uint8),
+    )))
+
+    executor.invalidate(graph, stream=consumer)
+    executor.close()
+    for handle in (spacer, second, replacement_blocker, replacement):
+        pool.invalidate(handle)
     pool.close()
 
 

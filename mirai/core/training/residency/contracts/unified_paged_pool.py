@@ -6,6 +6,7 @@ from unittest import mock
 from types import SimpleNamespace
 from collections import deque
 import weakref
+from dataclasses import FrozenInstanceError
 
 import pytest
 import torch
@@ -14,6 +15,7 @@ from mirai.config.schema import ConfigError, MemoryConfig, TrainingConfig
 from mirai.core.models.compressed_weights.execution.expert_device_cache import ExpertDeviceCache
 from mirai.core.models.magi2_preview.packed_mlp_graph import PackedMlpGraphCache
 from mirai.core.moe.runtime.graph_compatible_offload import (
+    DirectPageCaptureDescriptor,
     DevicePagedGraphExecutor,
     GraphPageSpec,
     TemporalPagedReference,
@@ -542,6 +544,19 @@ def test_device_executor_rejects_a_cpu_pool():
     with pytest.raises(RuntimeError, match="requires a CUDA pool"):
         require_paged_graph_executor(pool, GraphPageSpec(2, 2, 4))
     pool.close()
+
+
+def test_direct_page_capture_descriptor_is_frozen_with_exact_logical_sizes():
+    descriptor = DirectPageCaptureDescriptor(
+        arena_storage=torch.empty(4096, dtype=torch.uint8),
+        page_table=torch.empty(8, dtype=torch.int64), page_bytes=64,
+        max_pages_per_handle=2, logical_sizes=(70, 48), capacity_bytes=4096,
+    )
+    assert descriptor.logical_sizes == (70, 48)
+    assert descriptor.max_pages_per_handle == 2
+    assert descriptor.capacity_bytes == 4096
+    with pytest.raises(FrozenInstanceError):
+        descriptor.logical_sizes = (64, 64)
 
 
 def test_full_table_staging_ring_returns_nonblocking_backpressure():

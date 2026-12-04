@@ -1904,19 +1904,27 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             manager.release_device()
 
     def prepare_inference_paged_experts(self, *, device: Any, arena_bytes: int,
-                                        residency_bytes: int) -> None:
+                                        residency_bytes: int, direct_fp4: bool = False) -> None:
         """Validate host-backed expert fields and bind one shared graph arena."""
         from importlib import import_module
 
         from .packed_mlp_graph import Magi2PackedPageBinding
         from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
 
+        if type(direct_fp4) is not bool:
+            raise ValueError("MAGI-2 direct_fp4 must be a boolean.")
+        if direct_fp4 and getattr(self, "_sampler_graph_mode", "off") == "required":
+            raise ValueError(
+                "Direct paged FP4 cannot be combined with required sampler capture, which uses sequential staging."
+            )
         target = torch.device(device)
         if target.type != "cuda" or target.index is None:
             raise ValueError("Paged MAGI experts require an explicit CUDA device index.")
         if getattr(self, "_paged_expert_binding", None) is not None:
             if self._paged_expert_binding.device != target:
                 raise ValueError("Paged MAGI experts cannot change devices while bound.")
+            if self._paged_expert_binding.direct_fp4 != direct_fp4:
+                raise ValueError("Paged MAGI direct FP4 mode cannot change while the expert binding is active.")
             return
         if self.transformer.training or getattr(self, "_block_swap_manager", None) is not None:
             raise ValueError("Paged MAGI experts require eval mode and no block swapping.")
@@ -1930,7 +1938,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         layers = tuple(iter_magi2_moe_layers(self.transformer))
         if not layers or len(layers) != len(self._expert_stores):
             raise ValueError("Paged MAGI experts require one packed store for every routed layer.")
-        expected_format = ("nvfp4", "mxfp4") if self._fused_fp4_experts else (
+        if direct_fp4 and not self._fused_fp4_experts:
+            raise ValueError("Direct paged MAGI FP4 requires fused NVFP4 or MXFP4 expert weights.")
+        expected_format = ("nvfp4", "mxfp4") if (direct_fp4 or self._fused_fp4_experts) else (
             MAGI2_FUSED_GGUF_FORMATS if self._fused_gguf_experts else
             (("int4",) if self._fused_int4_experts else ())
         )
@@ -1944,6 +1954,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     or getattr(module, "_mirai_expert_aliases", None) is not None):
                 raise ValueError("Paged MAGI experts do not support expert adapters or aliases.")
             current, tensors = Magi2PackedPageBinding._describe(store)
+            if direct_fp4 and layout is None:
+                Magi2PackedPageBinding._validate_direct_layout(current)
             gate, up, down = current.weight_shapes
             if (gate != up or down != (gate[0], gate[2], gate[1])
                     or any(dtype not in (torch.float16, torch.bfloat16) for dtype in current.weight_dtypes)):
@@ -1955,7 +1967,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             layout = current
         page_bytes = 64 * 1024
         spare_pages = self._paged_graph_input_workspace_pages
-        required = Magi2PackedPageBinding.required_arena_bytes(layout, page_bytes, spare_pages)
+        required = Magi2PackedPageBinding.required_arena_bytes(
+            layout, page_bytes, spare_pages, direct_fp4=direct_fp4,
+        )
         if required > arena_bytes or required > residency_bytes:
             raise MemoryError(f"Paged MAGI arena requires {required} bytes, exceeding its configured budget.")
         binding = Magi2PackedPageBinding(
@@ -1963,6 +1977,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             max_arena_bytes=arena_bytes, page_bytes=page_bytes, device=target,
             spare_pages=spare_pages, pool_graph_inputs=spare_pages > 0,
             activation_backend=str(getattr(self._moe_optimization_policy, "moe_activation_backend", "torch")),
+            direct_fp4=direct_fp4,
         )
         self._paged_expert_binding = binding
         try:

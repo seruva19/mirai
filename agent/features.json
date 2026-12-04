@@ -3375,10 +3375,12 @@
       ],
       "config_keys": [
         "memory.unified_paged_vram_pool",
+        "memory.unified_paged_vram_direct_fp4",
         "memory.unified_paged_vram_pool_gib"
       ],
       "disabled_config": {
         "memory.unified_paged_vram_pool": false,
+        "memory.unified_paged_vram_direct_fp4": false,
         "memory.unified_paged_vram_pool_gib": 0.0
       },
       "contract_paths": [

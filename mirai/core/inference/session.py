@@ -388,6 +388,7 @@ class InferenceSession:
         )
         emit_runtime_policy_notes(runtime_policy_notes)
         paged = cfg.memory.unified_paged_vram_pool
+        paged_direct_fp4 = cfg.memory.unified_paged_vram_direct_fp4
         paged_arena_bytes = paged_residency_bytes = 0
         if paged:
             arena_value = cfg.memory.unified_paged_vram_pool_gib * 1024**3
@@ -437,7 +438,13 @@ class InferenceSession:
             if torch.cuda.get_device_capability(paged_device)[0] < 8:
                 raise ValueError("Paged expert inference requires CUDA SM80 or newer.")
         trainer_cfg = replace(
-            cfg, memory=replace(cfg.memory, unified_paged_vram_pool=False, device_residency_budget_gib=0.0),
+            cfg,
+            memory=replace(
+                cfg.memory,
+                unified_paged_vram_pool=False,
+                unified_paged_vram_direct_fp4=False,
+                device_residency_budget_gib=0.0,
+            ),
         ) if paged else cfg
         trainer = Trainer(trainer_cfg)
 
@@ -553,8 +560,10 @@ class InferenceSession:
         try:
             if paged:
                 trainer.pipeline.prepare_inference_paged_experts(
-                    device=compute_device, arena_bytes=paged_arena_bytes,
+                    device=compute_device,
+                    arena_bytes=paged_arena_bytes,
                     residency_bytes=paged_residency_bytes,
+                    **({"direct_fp4": True} if paged_direct_fp4 else {}),
                 )
             if place_on_device and not stage_text_encoder:
                 # Same placement contract as training: without it the denoiser
@@ -623,6 +632,7 @@ class InferenceSession:
             )
             session._paged_arena_bytes = paged_arena_bytes if paged else 0
             session._paged_residency_bytes = paged_residency_bytes if paged else 0
+            session._paged_direct_fp4 = bool(paged and paged_direct_fp4)
             session._stage_text_encoder_before_denoiser = stage_text_encoder
             session._base_placement_dirty = bool(stage_text_encoder and place_on_device)
             trainer.pipeline.set_text_encoder_weight_quantization(
@@ -748,8 +758,14 @@ class InferenceSession:
             try:
                 if getattr(self, "_paged_arena_bytes", 0):
                     self.pipeline.prepare_inference_paged_experts(
-                        device=self._compute_device, arena_bytes=self._paged_arena_bytes,
+                        device=self._compute_device,
+                        arena_bytes=self._paged_arena_bytes,
                         residency_bytes=self._paged_residency_bytes,
+                        **(
+                            {"direct_fp4": True}
+                            if getattr(self, "_paged_direct_fp4", False)
+                            else {}
+                        ),
                     )
                 self._place_fn(
                     self.pipeline,

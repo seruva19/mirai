@@ -752,6 +752,7 @@ class MemoryConfig:
     expert_transfer_profile_path: str = ""
     device_residency_budget_gib: float = 0.0
     unified_paged_vram_pool: bool = False
+    unified_paged_vram_direct_fp4: bool = False
     unified_paged_vram_pool_gib: float = 0.0
     quantize_experts_on_load: bool = False
     router_quantization: str = "disabled"
@@ -826,6 +827,10 @@ class MemoryConfig:
     def __post_init__(self) -> None:
         if type(self.unified_paged_vram_pool) is not bool:
             raise ConfigError("memory.unified_paged_vram_pool must be a boolean.")
+        if type(self.unified_paged_vram_direct_fp4) is not bool:
+            raise ConfigError("memory.unified_paged_vram_direct_fp4 must be a boolean.")
+        if self.unified_paged_vram_direct_fp4 and not self.unified_paged_vram_pool:
+            raise ConfigError("memory.unified_paged_vram_direct_fp4 requires unified_paged_vram_pool.")
         if (type(self.unified_paged_vram_pool_gib) not in {int, float}
                 or not math.isfinite(self.unified_paged_vram_pool_gib)
                 or self.unified_paged_vram_pool_gib < 0):
@@ -1872,6 +1877,7 @@ class TrainingConfig:
             "expert_transfer_profile_path",
             "device_residency_budget_gib",
             "unified_paged_vram_pool",
+            "unified_paged_vram_direct_fp4",
             "unified_paged_vram_pool_gib",
             "quantize_experts_on_load",
             "router_quantization",
@@ -3966,6 +3972,7 @@ class TrainingConfig:
                 memory_table.get("device_residency_budget_gib", 0.0)
             ),
             unified_paged_vram_pool=memory_table.get("unified_paged_vram_pool", False),
+            unified_paged_vram_direct_fp4=memory_table.get("unified_paged_vram_direct_fp4", False),
             unified_paged_vram_pool_gib=memory_table.get("unified_paged_vram_pool_gib", 0.0),
             quantize_experts_on_load=bool(
                 memory_table.get("quantize_experts_on_load", False)

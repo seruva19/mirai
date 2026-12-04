@@ -5,9 +5,13 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import GroupedFP4PageTable
+    from mirai.core.moe.runtime.graph_compatible_offload import DirectPageCaptureDescriptor
 
 
 @dataclass
@@ -127,18 +131,24 @@ class _PackedMlpWorkspace:
     tile_rows: torch.Tensor
     tile_ends: torch.Tensor
     activation_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
+    output_workspace: torch.Tensor | None = None
 
 
 def _execute_packed_mlp(
     store: Any, layout: _PackedLayout, payload: tuple[torch.Tensor, ...],
     rows: torch.Tensor, ends: torch.Tensor, activation_backend: str,
     workspace: _PackedMlpWorkspace | None = None,
+    page_descriptor: DirectPageCaptureDescriptor | None = None,
 ) -> torch.Tensor:
     from .grouped_moe import _ConfiguredSwiGlu7, _swiglu7_forward
 
     fields: dict[str, list[torch.Tensor]] = {key: [] for key in ("W_gate", "W_up", "W_down")}
-    for descriptor, value in zip(layout.fields, payload, strict=True):
-        fields[descriptor.projection].append(value.view(descriptor.dtype).reshape(descriptor.shape))
+    if page_descriptor is None:
+        for descriptor, value in zip(layout.fields, payload, strict=True):
+            fields[descriptor.projection].append(value.view(descriptor.dtype).reshape(descriptor.shape))
+        direct_fields = None
+    else:
+        direct_fields = _direct_page_fields(layout, page_descriptor)
 
     if workspace is not None:
         from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import prepare_persistent_tile_ends
@@ -146,6 +156,20 @@ def _execute_packed_mlp(
         prepare_persistent_tile_ends(ends, workspace.tile_rows, workspace.tile_ends)
 
     def project(key: str, values: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+        if direct_fields is not None:
+            from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import (
+                grouped_fp4_page_table_projection,
+            )
+
+            page_fields = direct_fields[key]
+            projection_index = ("W_gate", "W_up", "W_down").index(key)
+            columns = layout.weight_shapes[projection_index][2]
+            return grouped_fp4_page_table_projection(
+                values, page_fields, ends, columns=columns, max_group_rows=rows.shape[0],
+                transposed_storage=layout.native_fp4_layout, format=layout.format, out=out,
+                tile_ends=None if workspace is None else workspace.tile_ends,
+                output_workspace=None if workspace is None else workspace.output_workspace,
+            )
         return store.fused_packed_projection_from_fields(
             key, fields[key], values, ends, max_group_rows=rows.shape[0],
             transposed=False, persistent=True, out=out,
@@ -165,12 +189,44 @@ def _execute_packed_mlp(
     return project("W_down", hidden)
 
 
+def _direct_page_fields(
+    layout: _PackedLayout, descriptor: DirectPageCaptureDescriptor,
+) -> dict[str, GroupedFP4PageTable]:
+    from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import GroupedFP4PageTable
+
+    if (len(descriptor.logical_sizes) != len(layout.fields)
+            or tuple(descriptor.logical_sizes) != tuple(field.size_bytes for field in layout.fields)):
+        raise ValueError("Direct MAGI page sizes do not match the captured packed field layout.")
+    field_indices = {(field.projection, field.name): index for index, field in enumerate(layout.fields)}
+    result = {}
+    for key in ("W_gate", "W_up", "W_down"):
+        names = (f"{key}_codes", f"{key}_scales", f"{key}_global_scale")
+        try:
+            indices = tuple(field_indices[(key, name)] for name in names)
+        except KeyError as exc:
+            raise ValueError("Direct MAGI FP4 fields must contain codes, scales, and global scales.") from exc
+        result[key] = GroupedFP4PageTable(
+            arena_bytes=descriptor.arena_storage,
+            page_table=descriptor.page_table,
+            page_bytes=descriptor.page_bytes,
+            max_pages_per_field=descriptor.max_pages_per_handle,
+            codes_field_index=indices[0],
+            scales_field_index=indices[1],
+            global_scales_field_index=indices[2],
+            codes_length_bytes=descriptor.logical_sizes[indices[0]],
+            scales_length_bytes=descriptor.logical_sizes[indices[1]],
+            global_scales_length_bytes=descriptor.logical_sizes[indices[2]],
+        )
+    return result
+
+
 class Magi2PackedPageBinding:
     """One explicitly budgeted page arena shared by sequential MAGI expert layers.
 
-    Packed fields stay on the host. The arena accounts for the page table,
-    padded gather workspace and one full layer of packed weights. If enabled,
-    fixed graph inputs and named MLP buffers also use an arena workspace. Other
+    Packed fields stay on the host. The gather path accounts for the page
+    table, padded gather workspace and one full layer of packed weights. The
+    direct FP4 path omits the gather workspace. If enabled, fixed graph inputs
+    and named MLP buffers also use an arena workspace. Other
     CUDA Graph allocations and temporary pinned host copies are separate.
     Calls and teardown are serialized by this object. Page reuse is ordered on
     the execution stream, and a bounded queue limits outstanding host staging.
@@ -179,7 +235,8 @@ class Magi2PackedPageBinding:
 
     def __init__(self, *, planner: Any, owner: str, max_arena_bytes: int,
                  page_bytes: int, device: torch.device | str, activation_backend: str = "torch",
-                 spare_pages: int = 0, pool_graph_inputs: bool = False) -> None:
+                 spare_pages: int = 0, pool_graph_inputs: bool = False,
+                 direct_fp4: bool = False) -> None:
         from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
 
         if not isinstance(planner, DeviceResidencyPlanner) or not planner.enabled:
@@ -190,6 +247,8 @@ class Magi2PackedPageBinding:
             raise ValueError("Paged MAGI expert page size must be positive and divisible by eight.")
         if type(spare_pages) is not int or spare_pages < 0:
             raise ValueError("Paged MAGI spare pages must be a non-negative integer.")
+        if type(direct_fp4) is not bool:
+            raise ValueError("Paged MAGI direct_fp4 must be a boolean.")
         target = torch.device(device)
         if target.type != "cuda" or target.index is None:
             raise ValueError("Paged MAGI experts require an explicit CUDA device index.")
@@ -197,9 +256,24 @@ class Magi2PackedPageBinding:
             raise ValueError("Paged MAGI expert reservation needs a non-empty owner.")
         if activation_backend not in {"torch", "triton"}:
             raise ValueError("Paged MAGI experts require the torch or triton activation backend.")
+        if direct_fp4:
+            try:
+                from mirai.core.models.compressed_weights.quantization import grouped_fp4_triton
+            except ImportError as exc:
+                raise ValueError("Direct paged MAGI FP4 requires the persistent Triton page-table backend.") from exc
+            if (not callable(getattr(grouped_fp4_triton, "grouped_fp4_page_table_projection", None))
+                    or not hasattr(grouped_fp4_triton, "GroupedFP4PageTable")):
+                raise ValueError("Direct paged MAGI FP4 requires the persistent Triton page-table backend.")
+            try:
+                capability = torch.cuda.get_device_capability(target)
+            except (AssertionError, RuntimeError, ValueError) as exc:
+                raise ValueError("Direct paged MAGI FP4 requires an available explicit CUDA device.") from exc
+            if capability[0] < 8:
+                raise ValueError("Direct paged MAGI FP4 requires CUDA SM80 or newer.")
         self.planner, self.owner = planner, owner.strip()
         self.max_arena_bytes, self.page_bytes, self.device = max_arena_bytes, page_bytes, target
         self.spare_pages = spare_pages
+        self.direct_fp4 = direct_fp4
         self._pool_graph_inputs = pool_graph_inputs
         self._input_lease = None
         self.activation_backend = activation_backend
@@ -245,11 +319,61 @@ class Magi2PackedPageBinding:
         return layout, tuple(tensors)
 
     @staticmethod
-    def required_arena_bytes(layout: _PackedLayout, page_bytes: int, spare_pages: int = 0) -> int:
+    def required_arena_bytes(
+        layout: _PackedLayout, page_bytes: int, spare_pages: int = 0, *, direct_fp4: bool = False,
+    ) -> int:
+        if type(page_bytes) is not int or page_bytes <= 0:
+            raise ValueError("Paged MAGI arena page size must be a positive integer.")
+        if type(spare_pages) is not int or spare_pages < 0:
+            raise ValueError("Paged MAGI spare pages must be a non-negative integer.")
+        if type(direct_fp4) is not bool:
+            raise ValueError("Paged MAGI direct_fp4 must be a boolean.")
+        if direct_fp4:
+            Magi2PackedPageBinding._validate_direct_layout(layout)
         pages = tuple((field.size_bytes + page_bytes - 1) // page_bytes for field in layout.fields)
         rows = len(pages) * max(pages)
         table_pages = (rows * 8 + page_bytes - 1) // page_bytes
-        return (sum(pages) + rows + table_pages + spare_pages) * page_bytes
+        gather_pages = 0 if direct_fp4 else rows
+        return (sum(pages) + gather_pages + table_pages + spare_pages) * page_bytes
+
+    @staticmethod
+    def _validate_direct_layout(layout: _PackedLayout) -> None:
+        if not isinstance(layout, _PackedLayout) or layout.format not in {"nvfp4", "mxfp4"}:
+            raise ValueError("Direct paged MAGI supports only NVFP4 and MXFP4 expert layouts.")
+        if (type(layout.native_fp4_layout) is not bool or layout.groups <= 0
+                or len(layout.weight_shapes) != 3 or len(layout.weight_dtypes) != 3
+                or len(layout.fields) != 9):
+            raise ValueError("Direct paged MAGI requires one complete three-projection FP4 layout.")
+        if layout.format == "mxfp4" and not layout.native_fp4_layout:
+            raise ValueError("Direct paged MAGI MXFP4 requires its native contraction-major layout.")
+        width = 32 if layout.format == "mxfp4" else 16
+        expected_names = ("codes", "scales", "global_scale")
+        for key, weight_shape, weight_dtype in zip(
+            ("W_gate", "W_up", "W_down"), layout.weight_shapes, layout.weight_dtypes, strict=True,
+        ):
+            if (len(weight_shape) != 3 or weight_shape[0] != layout.groups
+                    or any(type(dimension) is not int or dimension <= 0 for dimension in weight_shape)
+                    or weight_dtype not in (torch.float16, torch.bfloat16)):
+                raise ValueError("Direct paged MAGI requires positive FP16 or BF16 projection shapes.")
+            selected = tuple(field for field in layout.fields if field.projection == key)
+            if tuple(field.name for field in selected) != tuple(f"{key}_{name}" for name in expected_names):
+                raise ValueError("Direct paged MAGI FP4 fields must contain codes, scales, and global scales.")
+            blocks = (weight_shape[1] * weight_shape[2] + width - 1) // width
+            expected_shapes = (
+                (layout.groups, blocks, width // 2),
+                (layout.groups, blocks),
+                (layout.groups,),
+            )
+            if (tuple(field.shape for field in selected) != expected_shapes
+                    or tuple(field.dtype for field in selected) != (torch.uint8, torch.uint8, torch.float32)):
+                raise ValueError("Direct paged MAGI FP4 field shapes or dtypes are unsupported.")
+            for field, shape in zip(selected, expected_shapes, strict=True):
+                count = 1
+                for dimension in shape:
+                    count *= dimension
+                element_size = 4 if field.dtype == torch.float32 else 1
+                if field.size_bytes != count * element_size:
+                    raise ValueError("Direct paged MAGI FP4 field byte lengths do not match their layout.")
 
     def _initialize(self, layout: _PackedLayout) -> None:
         from mirai.core.moe.runtime.graph_compatible_offload import GraphPageSpec, require_paged_graph_executor
@@ -257,14 +381,20 @@ class Magi2PackedPageBinding:
 
         pages = tuple((field.size_bytes + self.page_bytes - 1) // self.page_bytes for field in layout.fields)
         rows = len(pages) * max(pages)
-        required = self.required_arena_bytes(layout, self.page_bytes, self.spare_pages)
+        required = self.required_arena_bytes(
+            layout, self.page_bytes, self.spare_pages, direct_fp4=self.direct_fp4,
+        )
         if required > self.max_arena_bytes:
             raise MemoryError(f"Paged MAGI arena requires {required} bytes, limit is {self.max_arena_bytes}.")
         pool = UnifiedPagedPool(planner=self.planner, owner=self.owner, capacity_bytes=required,
                                 page_bytes=self.page_bytes, device=self.device)
         try:
             executor = require_paged_graph_executor(pool, GraphPageSpec(len(pages), max(pages), self.page_bytes))
-            workspace, _ = pool.request_contiguous_workspace("magi-packed-gather", rows * self.page_bytes, suffix=True)
+            workspace = None
+            if not self.direct_fp4:
+                workspace, _ = pool.request_contiguous_workspace(
+                    "magi-packed-gather", rows * self.page_bytes, suffix=True,
+                )
             stream = torch.cuda.Stream(device=self.device)
         except BaseException:
             if "executor" in locals():
@@ -406,6 +536,7 @@ class Magi2PackedPageBinding:
         self._mlp_workspace = _PackedMlpWorkspace(
             *(views[name] for name in ("gate", "up", "hidden", "output", "tile_rows", "tile_ends")),
             activation_scratch=activation_scratch,
+            output_workspace=storage,
         )
 
     def run(self, store: Any, rows: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
@@ -418,6 +549,8 @@ class Magi2PackedPageBinding:
             if torch.cuda.is_current_stream_capturing():
                 raise ValueError("Paged MAGI graphs cannot run inside another CUDA capture.")
         layout, tensors = self._describe(store)
+        if self.direct_fp4 and self._layout is None:
+            self._validate_direct_layout(layout)
         if not ends.numel() or ends.numel() != layout.groups or rows.shape[1] != layout.weight_shapes[0][1]:
             raise ValueError("Paged MAGI graph input does not match the packed expert layout.")
         bucket = 1 << (rows.shape[0] - 1).bit_length()
@@ -453,10 +586,19 @@ class Magi2PackedPageBinding:
                     self._static_ends.copy_(safe_ends)
                     self._static_ends[-1:].fill_(bucket)
                     if self._capture is None:
-                        self._capture = self._executor.capture(
-                            handles, self._workspace, stream=self._stream,
-                            compute=lambda payload: self._compute(store, payload),
-                        )
+                        if self.direct_fp4:
+                            self._capture = self._executor.capture_direct(
+                                handles, stream=self._stream,
+                                compute=lambda descriptor: _execute_packed_mlp(
+                                    store, self._layout, (), self._static_rows, self._static_ends,
+                                    self.activation_backend, self._mlp_workspace, page_descriptor=descriptor,
+                                ),
+                            )
+                        else:
+                            self._capture = self._executor.capture(
+                                handles, self._workspace, stream=self._stream,
+                                compute=lambda payload: self._compute(store, payload),
+                            )
                         self._capture_key = key
                     result_lease = self._executor.replay(self._capture, handles, stream=self._stream)
                     try:

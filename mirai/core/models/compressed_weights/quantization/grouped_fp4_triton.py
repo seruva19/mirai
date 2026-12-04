@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import triton
 import triton.language as tl
 import torch
@@ -9,6 +11,65 @@ import torch
 from .gguf_quant import GGUF_TYPE_SIZE, _table, gguf_num_superblocks
 from .int4_quant import INT4_BLOCK_SIZE, validate_int4_layout
 from .output_buffer import validate_output_buffer
+
+
+@dataclass(frozen=True)
+class GroupedFP4PageTable:
+    """Published page-table fields for one packed grouped FP4 projection.
+
+    The three field indices address rows in ``page_table``. Their logical
+    lengths are bytes, before the graph table's unused page tail is padded.
+    The caller keeps the published page leases alive through kernel completion.
+    """
+
+    arena_bytes: torch.Tensor
+    page_table: torch.Tensor
+    page_bytes: int
+    max_pages_per_field: int
+    codes_field_index: int
+    scales_field_index: int
+    global_scales_field_index: int
+    codes_length_bytes: int
+    scales_length_bytes: int
+    global_scales_length_bytes: int
+
+
+@triton.jit
+def _page_table_byte(
+    Arena, PageTable, byte_offset, caller_mask,
+    FIELD_INDEX: tl.constexpr, LENGTH_BYTES: tl.constexpr,
+    PAGE_BYTES: tl.constexpr, MAX_PAGES: tl.constexpr, ARENA_PAGES: tl.constexpr,
+):
+    byte_offset = byte_offset.to(tl.int64)
+    logical_valid = caller_mask & (byte_offset >= 0) & (byte_offset < LENGTH_BYTES)
+    safe_offset = tl.where(logical_valid, byte_offset, 0)
+    logical_page = safe_offset // PAGE_BYTES
+    in_page = safe_offset % PAGE_BYTES
+    table_valid = logical_valid & (logical_page < MAX_PAGES)
+    table_index = FIELD_INDEX * MAX_PAGES + logical_page
+    page_id = tl.load(PageTable + table_index, table_valid, -1).to(tl.int64)
+    page_valid = table_valid & (page_id >= 0) & (page_id < ARENA_PAGES)
+    safe_page_id = tl.where(page_valid, page_id, 0)
+    arena_offset = safe_page_id * PAGE_BYTES + in_page
+    return tl.load(Arena + arena_offset, page_valid, 0).to(tl.uint32)
+
+
+@triton.jit
+def _page_table_fp32(
+    Arena, PageTable, group, FIELD_INDEX: tl.constexpr, LENGTH_BYTES: tl.constexpr,
+    PAGE_BYTES: tl.constexpr, MAX_PAGES: tl.constexpr, ARENA_PAGES: tl.constexpr,
+):
+    byte_offset = group.to(tl.int64) * 4
+    b0 = _page_table_byte(Arena, PageTable, byte_offset, True, FIELD_INDEX, LENGTH_BYTES,
+                          PAGE_BYTES, MAX_PAGES, ARENA_PAGES)
+    b1 = _page_table_byte(Arena, PageTable, byte_offset + 1, True, FIELD_INDEX, LENGTH_BYTES,
+                          PAGE_BYTES, MAX_PAGES, ARENA_PAGES)
+    b2 = _page_table_byte(Arena, PageTable, byte_offset + 2, True, FIELD_INDEX, LENGTH_BYTES,
+                          PAGE_BYTES, MAX_PAGES, ARENA_PAGES)
+    b3 = _page_table_byte(Arena, PageTable, byte_offset + 3, True, FIELD_INDEX, LENGTH_BYTES,
+                          PAGE_BYTES, MAX_PAGES, ARENA_PAGES)
+    bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    return bits.to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -78,36 +139,71 @@ def _gguf_value(Codes, Grid, Signs, group, flat, valid, BLOCKS: tl.constexpr, GG
 @triton.jit
 def _packed_tile(
     X, Codes, Scales, Global, Y, group, row_start, end, column_tile,
-    K: tl.constexpr, N: tl.constexpr, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
+    K: tl.constexpr, N: tl.constexpr, M: tl.constexpr, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
     TRANSPOSED_STORAGE: tl.constexpr, MX: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GGUF_BYTES: tl.constexpr, INT4: tl.constexpr,
+    PAGED: tl.constexpr, PAGE_BYTES: tl.constexpr, MAX_PAGES: tl.constexpr, ARENA_PAGES: tl.constexpr,
+    CODE_FIELD: tl.constexpr, SCALE_FIELD: tl.constexpr, GLOBAL_FIELD: tl.constexpr,
+    CODE_LENGTH_BYTES: tl.constexpr, SCALE_LENGTH_BYTES: tl.constexpr, GLOBAL_LENGTH_BYTES: tl.constexpr,
 ):
-    rows = row_start + tl.arange(0, BM)
-    cols = column_tile * BN + tl.arange(0, BN)
+    if PAGED:
+        rows = row_start.to(tl.int64) + tl.arange(0, BM).to(tl.int64)
+        cols = column_tile.to(tl.int64) * BN + tl.arange(0, BN).to(tl.int64)
+        row_valid = (rows >= 0) & (rows < end) & (rows < M)
+    else:
+        rows = row_start + tl.arange(0, BM)
+        cols = column_tile * BN + tl.arange(0, BN)
+        row_valid = rows < end
     if GGUF_BYTES == 0 and not INT4:
-        group_scale = tl.load(Global + group)
+        if PAGED:
+            group_scale = _page_table_fp32(
+                Codes, Scales, group, GLOBAL_FIELD, GLOBAL_LENGTH_BYTES,
+                PAGE_BYTES, MAX_PAGES, ARENA_PAGES,
+            )
+        else:
+            group_scale = tl.load(Global + group)
     acc = tl.full((BM, BN), 0, tl.float32)
     for start in range(tl.cdiv(K, BK)):
-        inputs = start * BK + tl.arange(0, BK)
+        if PAGED:
+            inputs = start.to(tl.int64) * BK + tl.arange(0, BK).to(tl.int64)
+        else:
+            inputs = start * BK + tl.arange(0, BK)
         valid = (inputs[:, None] < K) & (cols[None, :] < N)
         if TRANSPOSED_STORAGE:
             flat = cols[None, :] * K + inputs[:, None]
         else:
             flat = inputs[:, None] * N + cols[None, :]
+        if PAGED:
+            flat = flat.to(tl.int64)
         if GGUF_BYTES:
             weights = _gguf_value(Codes, Scales, Global, group, flat, valid, BLOCKS, GGUF_BYTES)
         else:
-            packed = tl.load(Codes + group * (BLOCKS * SCALE_WIDTH // 2) + flat // 2, valid, 0)
+            if PAGED:
+                code_offset = group.to(tl.int64) * (BLOCKS * SCALE_WIDTH // 2) + flat // 2
+                packed = _page_table_byte(
+                    Codes, Scales, code_offset, valid, CODE_FIELD, CODE_LENGTH_BYTES,
+                    PAGE_BYTES, MAX_PAGES, ARENA_PAGES,
+                )
+            else:
+                packed = tl.load(Codes + group * (BLOCKS * SCALE_WIDTH // 2) + flat // 2, valid, 0)
             nibble = (packed >> (4 * (flat & 1))) & 15
-            scale = tl.load(Scales + group * BLOCKS + flat // SCALE_WIDTH, valid, 0)
             if INT4:
+                scale = tl.load(Scales + group * BLOCKS + flat // SCALE_WIDTH, valid, 0)
                 signed = nibble.to(tl.int32)
                 weights = tl.where(signed < 8, signed, signed - 16).to(tl.float32) * scale
             else:
+                if PAGED:
+                    scale_offset = group.to(tl.int64) * BLOCKS + flat // SCALE_WIDTH
+                    scale = _page_table_byte(
+                        Codes, Scales, scale_offset, valid, SCALE_FIELD, SCALE_LENGTH_BYTES,
+                        PAGE_BYTES, MAX_PAGES, ARENA_PAGES,
+                    )
+                else:
+                    scale = tl.load(Scales + group * BLOCKS + flat // SCALE_WIDTH, valid, 0)
                 weights = _fp4_value(nibble) * _fp4_scale(scale, group_scale, MX)
-        x = tl.load(X + rows[:, None] * K + inputs[None, :], (rows[:, None] < end) & (inputs[None, :] < K), 0)
+        x = tl.load(X + rows[:, None] * K + inputs[None, :], row_valid[:, None] & (inputs[None, :] < K), 0)
         acc = tl.dot(x, weights.to(X.dtype.element_ty), acc)
-    tl.store(Y + rows[:, None] * N + cols[None, :], acc, (rows[:, None] < end) & (cols[None, :] < N))
+    tl.store(Y + rows[:, None] * N + cols[None, :], acc, row_valid[:, None] & (cols[None, :] < N))
 
 
 @triton.jit
@@ -126,16 +222,21 @@ def _grouped_fp4(
     if row_start < end:
         _packed_tile(
             X, Codes, Scales, Global, Y, group, row_start, end, tl.program_id(2),
-            K, N, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
+            K, N, 0, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
+            False, 8, 1, 1, 0, 0, 0, 0, 0, 0,
         )
 
 
 @triton.jit
 def _persistent_grouped_packed(
     X, Codes, Scales, Global, Ends, TileEnds, Y,
-    GROUPS: tl.constexpr, K: tl.constexpr, N: tl.constexpr, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
+    GROUPS: tl.constexpr, K: tl.constexpr, N: tl.constexpr, M: tl.constexpr,
+    BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
     TRANSPOSED_STORAGE: tl.constexpr, MX: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GGUF_BYTES: tl.constexpr, INT4: tl.constexpr,
+    PAGED: tl.constexpr, PAGE_BYTES: tl.constexpr, MAX_PAGES: tl.constexpr, ARENA_PAGES: tl.constexpr,
+    CODE_FIELD: tl.constexpr, SCALE_FIELD: tl.constexpr, GLOBAL_FIELD: tl.constexpr,
+    CODE_LENGTH_BYTES: tl.constexpr, SCALE_LENGTH_BYTES: tl.constexpr, GLOBAL_LENGTH_BYTES: tl.constexpr,
 ):
     column_tiles: tl.constexpr = tl.cdiv(N, BN)
     tile_count = tl.load(TileEnds + GROUPS - 1)
@@ -149,13 +250,23 @@ def _persistent_grouped_packed(
                 low = middle + 1
             else:
                 high = middle
-        begin = tl.load(Ends + low - 1, mask=low > 0, other=0)
-        end = tl.load(Ends + low)
-        tile_begin = tl.load(TileEnds + low - 1, mask=low > 0, other=0)
-        row_start = begin + (row_tile - tile_begin) * BM
+        if PAGED:
+            begin = tl.load(Ends + low - 1, mask=low > 0, other=0).to(tl.int64)
+            end = tl.load(Ends + low).to(tl.int64)
+            begin = tl.minimum(tl.maximum(begin, 0), M)
+            end = tl.minimum(tl.maximum(end, 0), M)
+            tile_begin = tl.load(TileEnds + low - 1, mask=low > 0, other=0).to(tl.int64)
+            row_start = begin + (row_tile.to(tl.int64) - tile_begin) * BM
+        else:
+            begin = tl.load(Ends + low - 1, mask=low > 0, other=0)
+            end = tl.load(Ends + low)
+            tile_begin = tl.load(TileEnds + low - 1, mask=low > 0, other=0)
+            row_start = begin + (row_tile - tile_begin) * BM
         _packed_tile(
             X, Codes, Scales, Global, Y, low, row_start, end, task % column_tiles,
-            K, N, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
+            K, N, M, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
+            PAGED, PAGE_BYTES, MAX_PAGES, ARENA_PAGES, CODE_FIELD, SCALE_FIELD, GLOBAL_FIELD,
+            CODE_LENGTH_BYTES, SCALE_LENGTH_BYTES, GLOBAL_LENGTH_BYTES,
         )
 
 
@@ -188,7 +299,9 @@ def _launch_packed_projection(
             raise ValueError("Persistent packed tile ends must be a contiguous int32 group vector.")
         programs = min(x.shape[0] * triton.cdiv(columns, 32), torch.cuda.get_device_properties(x.device).multi_processor_count)
         _persistent_grouped_packed[(programs,)](
-            *args, tile_ends, result, groups, *dimensions, num_warps=4, enable_fp_fusion=not gguf_bytes,
+            *args, tile_ends, result, groups, *dimensions[:2], 0, *dimensions[2:],
+            False, 8, 1, 1, 0, 0, 0, 0, 0, 0,
+            num_warps=4, enable_fp_fusion=not gguf_bytes,
         )
     else:
         if tile_ends is not None:
@@ -231,6 +344,134 @@ def grouped_fp4_projection(
         x, codes, scales, global_scales, ends, result, columns=columns, blocks=blocks, width=width,
         transposed=transposed_storage, mx=format == "mxfp4", max_group_rows=max_group_rows, persistent=persistent,
         tile_ends=tile_ends,
+    )
+    return result
+
+
+def grouped_fp4_page_table_projection(
+    x, page_fields: GroupedFP4PageTable, ends, *, columns: int, max_group_rows: int,
+    transposed_storage: bool, format: str, out=None, tile_ends=None, output_workspace=None,
+):
+    """Apply packed FP4 weights directly from a published fixed page table.
+
+    Field rows contain codes, scales, and FP32 global scales at byte offset
+    zero. Logical lengths exclude any tail pages padded in the published table.
+    ``tile_ends`` may be precomputed by the caller for graph replay. If an
+    output is a view into the arena, ``output_workspace`` must be the active
+    leased contiguous workspace view containing it; the graph owner guarantees
+    that lease is disjoint from published weight pages.
+    """
+    if format not in {"nvfp4", "mxfp4"}:
+        raise ValueError("Grouped page-table projection needs NVFP4 or MXFP4 payloads.")
+    if not isinstance(page_fields, GroupedFP4PageTable):
+        raise ValueError("Grouped page-table projection needs typed page fields.")
+    if (not x.is_cuda or x.ndim != 2 or x.dtype not in {torch.float16, torch.bfloat16}
+            or not x.is_contiguous()):
+        raise ValueError("Grouped page-table FP4 needs contiguous CUDA FP16 or BF16 activations.")
+    if ends.ndim != 1 or ends.dtype not in {torch.int32, torch.int64} or ends.device != x.device or not ends.is_contiguous():
+        raise ValueError("Grouped page-table FP4 needs contiguous device group ends.")
+    if type(columns) is not int or type(max_group_rows) is not int or min(columns, max_group_rows) <= 0:
+        raise ValueError("Grouped page-table FP4 projection dimensions must be positive integers.")
+    if type(transposed_storage) is not bool:
+        raise ValueError("Grouped page-table FP4 storage orientation must be boolean.")
+
+    arena = page_fields.arena_bytes
+    table = page_fields.page_table
+    page_bytes = page_fields.page_bytes
+    max_pages = page_fields.max_pages_per_field
+    fields = (
+        page_fields.codes_field_index,
+        page_fields.scales_field_index,
+        page_fields.global_scales_field_index,
+    )
+    lengths = (
+        page_fields.codes_length_bytes,
+        page_fields.scales_length_bytes,
+        page_fields.global_scales_length_bytes,
+    )
+    if (not isinstance(arena, torch.Tensor) or arena.device != x.device or arena.dtype != torch.uint8
+            or not arena.is_contiguous() or not arena.numel()):
+        raise ValueError("Grouped page-table FP4 arena must be nonempty contiguous device bytes.")
+    if (not isinstance(table, torch.Tensor) or table.device != x.device or table.dtype != torch.int64
+            or table.ndim != 1 or not table.is_contiguous() or not table.numel()):
+        raise ValueError("Grouped page-table FP4 page table must be a flat contiguous int64 device tensor.")
+    if type(page_bytes) is not int or page_bytes < 8 or page_bytes % 8:
+        raise ValueError("Grouped page-table FP4 page bytes must be positive and divisible by eight.")
+    if type(max_pages) is not int or max_pages <= 0 or table.numel() % max_pages:
+        raise ValueError("Grouped page-table FP4 maximum pages must divide the flat table length.")
+    if arena.numel() % page_bytes:
+        raise ValueError("Grouped page-table FP4 arena length must contain whole pages.")
+    if any(type(value) is not int for value in fields + lengths):
+        raise ValueError("Grouped page-table FP4 field indices and lengths must be integers.")
+    field_count = table.numel() // max_pages
+    if (len(set(fields)) != len(fields) or any(index < 0 or index >= field_count for index in fields)
+            or any(length <= 0 for length in lengths)):
+        raise ValueError("Grouped page-table FP4 fields must name distinct nonempty table rows.")
+    if any(triton.cdiv(length, page_bytes) > max_pages for length in lengths):
+        raise ValueError("Grouped page-table FP4 logical field exceeds the published page bound.")
+    if output_workspace is not None:
+        if (out is None or not isinstance(output_workspace, torch.Tensor)
+                or output_workspace.device != x.device or output_workspace.dtype != torch.uint8
+                or not output_workspace.is_contiguous() or not output_workspace.numel()):
+            raise ValueError("Grouped page-table FP4 output workspace must be a nonempty contiguous byte view with an output.")
+        arena_start, arena_end = arena.data_ptr(), arena.data_ptr() + arena.numel()
+        workspace_start = output_workspace.data_ptr()
+        workspace_end = workspace_start + output_workspace.numel()
+        table_start = table.data_ptr()
+        table_end = table_start + table.numel() * table.element_size()
+        if (workspace_start < arena_start or workspace_end > arena_end
+                or workspace_start < table_end and table_start < workspace_end):
+            raise ValueError("Grouped page-table FP4 output workspace must lie inside the arena and outside the page table.")
+
+    groups = ends.numel()
+    if groups <= 0 or x.shape[1] <= 0:
+        raise ValueError("Grouped page-table FP4 projection dimensions must be positive.")
+    width = 32 if format == "mxfp4" else 16
+    if x.shape[1] > ((1 << 63) - 1) // columns:
+        raise ValueError("Grouped page-table FP4 flattened projection exceeds int64 addressing.")
+    blocks = triton.cdiv(x.shape[1] * columns, width)
+    expected_lengths = (groups * blocks * (width // 2), groups * blocks, groups * 4)
+    if lengths != expected_lengths:
+        raise ValueError("Grouped page-table FP4 logical lengths do not match the canonical grouped layout.")
+    if any(length > (1 << 63) - 1 for length in lengths):
+        raise ValueError("Grouped page-table FP4 field length exceeds int64 addressing.")
+
+    if tile_ends is not None and (
+        tile_ends.shape != ends.shape or tile_ends.dtype != torch.int32
+        or tile_ends.device != ends.device or not tile_ends.is_contiguous()
+    ):
+        raise ValueError("Grouped page-table FP4 tile ends must be a contiguous int32 group vector.")
+    inputs = (x, table, ends) + (() if tile_ends is None else (tile_ends,))
+    if output_workspace is None:
+        inputs += (arena,)
+    if out is None:
+        result = x.new_empty((x.shape[0], columns))
+    else:
+        validate_output_buffer(out, shape=(x.shape[0], columns), dtype=x.dtype, device=x.device, inputs=inputs)
+        result = out
+        if output_workspace is not None:
+            out_start = out.data_ptr()
+            out_end = out_start + out.numel() * out.element_size()
+            if out_start < workspace_start or out_end > workspace_end:
+                raise ValueError("Grouped page-table FP4 output must lie inside its leased workspace view.")
+    if x.shape[0] == 0:
+        return result
+
+    if tile_ends is None:
+        rows_per_group = ends.diff(prepend=ends.new_zeros(1))
+        tile_ends = torch.cumsum((rows_per_group + 15) // 16, dim=0, dtype=torch.int32)
+    programs = min(
+        x.shape[0] * triton.cdiv(columns, 32),
+        torch.cuda.get_device_properties(x.device).multi_processor_count,
+    )
+    arena_pages = arena.numel() // page_bytes
+    _persistent_grouped_packed[(programs,)](
+        x, arena, table, arena, ends, tile_ends, result,
+        groups, x.shape[1], columns, x.shape[0], blocks, width, transposed_storage, format == "mxfp4",
+        16, 32, 32, 0, False,
+        True, page_bytes, max_pages, arena_pages,
+        *fields, *lengths,
+        num_warps=4,
     )
     return result
 
