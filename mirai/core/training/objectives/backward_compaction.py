@@ -261,7 +261,7 @@ class _GroupedNativeGradientTileProducer:
     replayable = True
 
     def __init__(self, activations, grad_outputs, expert_ids, fraction, weight_shape,
-                 weight_dtype, device) -> None:
+                 weight_dtype, device, selected_ids=None) -> None:
         shape = tuple(int(value) for value in weight_shape)
         if (len(shape) != 3 or any(value <= 0 for value in shape)
                 or not isinstance(weight_dtype, torch.dtype)
@@ -274,6 +274,7 @@ class _GroupedNativeGradientTileProducer:
         self.device = device
         self.dtype = weight_dtype
         self.fraction = float(fraction)
+        self._selected_ids = None if selected_ids is None else frozenset(selected_ids)
         self._entries, self._compute_dtype, self._in_features, self._out_features = (
             _validated_grouped_native_operands(activations, grad_outputs, expert_ids, device)
         )
@@ -339,7 +340,10 @@ class _GroupedNativeGradientTileProducer:
         for expert in range(self.shape[0]):
             entry = self._entries.get(expert)
             chosen = None
-            if entry is not None:
+            full = None
+            if entry is not None and self._selected_ids is not None and expert not in self._selected_ids:
+                full = _full_native_weight_gradient(*entry, self.dtype)
+            elif entry is not None:
                 chosen = self._selected_rows(*entry)
             try:
                 for out_start, out_stop, in_start, in_stop in self._spans(
@@ -348,7 +352,11 @@ class _GroupedNativeGradientTileProducer:
                     rows = out_stop - out_start
                     width = in_stop - in_start
                     start = (expert * out_features + out_start) * in_features + in_start
-                    if entry is None or chosen is None or not chosen.numel():
+                    if full is not None:
+                        # Do not let a yielded view retain the full expert matrix
+                        # while the next expert is computed.
+                        values = full[out_start:out_stop, in_start:in_stop].reshape(-1).clone()
+                    elif entry is None or chosen is None or not chosen.numel():
                         values = torch.zeros((rows * width,), device=self.device, dtype=self.dtype)
                     else:
                         x, dy = entry
@@ -357,7 +365,14 @@ class _GroupedNativeGradientTileProducer:
                         )
                     yield CanonicalGradientTile(start, values)
             finally:
-                del chosen
+                del chosen, full
+
+
+def _full_native_weight_gradient(activation, grad_output, weight_dtype):
+    # PyTorch 2.8 mm_mat2_backward, column-major mat2 branch: forward uses
+    # a contiguous weight row transposed as mat2; cast back as leaf autograd does.
+    # https://github.com/pytorch/pytorch/blob/v2.8.0/torch/csrc/autograd/FunctionsManual.cpp
+    return grad_output.transpose(0, 1).mm(activation).to(dtype=weight_dtype)
 
 
 def _grouped_native_weight_gradient(
@@ -486,6 +501,70 @@ class _NativeGroupedGradient(torch.autograd.Function):
         return (grad_weight, None, None, None, *input_grads)
 
 
+class _NativeMixedGroupedGradient(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, weight, expert_ids, selected_ids, fraction, registry, *operands):
+        activations, outputs = operands[::2], operands[1::2]
+        ctx.save_for_backward(*(x.to(dtype=y.dtype) for x, y in zip(activations, outputs)))
+        ctx.weight = weight
+        ctx.expert_ids = expert_ids
+        ctx.selected_ids = selected_ids
+        ctx.fraction = fraction
+        ctx.registry = registry
+        ctx.set_materialize_grads(False)
+        return tuple(outputs)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        if torch.is_grad_enabled():
+            raise RuntimeError("LRMoE grouped projection supports first-order backward only")
+        activations = ctx.saved_tensors
+        weight = ctx.weight
+        ticket = ctx.registry.ticket_for(weight)
+        with torch.autocast(device_type=weight.device.type, enabled=False):
+            if ticket is not None:
+                if weight.grad is not None:
+                    raise RuntimeError("FP4 tiled production requires sole ownership of the weight gradient")
+                producer = _GroupedNativeGradientTileProducer(
+                    activations, grad_outputs, ctx.expert_ids, ctx.fraction,
+                    weight.shape, weight.dtype, weight.device, ctx.selected_ids,
+                )
+                ticket.registry.produce(ticket, producer)
+                grad_weight = None
+            else:
+                selected = [(expert, x, dy) for expert, x, dy in
+                            zip(ctx.expert_ids, activations, grad_outputs)
+                            if expert in ctx.selected_ids]
+                grad_weight = _grouped_native_weight_gradient(
+                    tuple(x for _, x, _ in selected),
+                    tuple(dy for _, _, dy in selected),
+                    tuple(expert for expert, _, _ in selected), ctx.fraction,
+                    weight.shape, weight.dtype, weight.device,
+                )
+                for expert, x, dy in zip(ctx.expert_ids, activations, grad_outputs):
+                    if expert not in ctx.selected_ids and dy is not None:
+                        grad_weight[expert].copy_(_full_native_weight_gradient(x, dy, weight.dtype))
+        input_grads = tuple(value for grad in grad_outputs for value in (None, grad))
+        return (grad_weight, None, None, None, None, *input_grads)
+
+
+def _mixed_native_projection_supported(weight, active):
+    """Bound explicit saved casts, one full expert dW and its leaf cast."""
+    out_features, in_features = weight.shape[1:]
+    if (out_features <= 1 or in_features <= 1
+            or weight.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+            or weight.device.type not in ("cpu", "cuda")
+            or any(rows.layout != torch.strided or not rows.is_contiguous()
+                   for _, rows in active)):
+        return False
+    # Eight bytes per element conservatively covers supported execution dtypes.
+    # GEMM library workspaces and the existing FP4 accumulator are separate.
+    saved_cast_bytes = sum(rows.shape[0] for _, rows in active) * in_features * 8
+    matrix_bytes = 2 * out_features * in_features * 8
+    tile_bytes = 2 * _GROUPED_PRODUCER_TILE_ELEMENTS * 8
+    return saved_cast_bytes + matrix_bytes + tile_bytes <= _GROUPED_STAGING_BYTES
+
+
 def _validate_native_weight(weight: torch.Tensor) -> None:
     if (not isinstance(weight, torch.nn.Parameter) or not weight.is_leaf
             or not weight.requires_grad or weight.ndim != 3
@@ -530,26 +609,43 @@ class NativeExpertCompaction:
         active = [(expert, rows) for expert, rows in enumerate(splits) if rows.numel()]
         if not active:
             return splits[0].new_zeros((0, owner.w2.shape[1]))
+        from mirai.core.training.objectives.fp4_training_recipe import (
+            current_fp32_gradient_producer_registry,
+        )
+        registry = current_fp32_gradient_producer_registry()
+        mixed = (any(expert in selected for expert, _ in active)
+                 and any(expert not in selected for expert, _ in active))
+        mixed_weights = {
+            id(weight) for weight in (owner.w1, owner.w2, owner.w3)
+            if mixed and registry is not None and registry.ticket_for(weight) is not None
+            and _mixed_native_projection_supported(weight, active)
+        }
         gates, ups = [], []
         for expert, rows in active:
             w1, w3 = owner.w1[expert], owner.w3[expert]
-            if expert in selected:
-                w1, w3 = w1.detach(), w3.detach()
+            if expert in selected or id(owner.w1) in mixed_weights:
+                w1 = w1.detach()
+            if expert in selected or id(owner.w3) in mixed_weights:
+                w3 = w3.detach()
             gates.append(rows @ w1.transpose(-2, -1))
             ups.append(rows @ w3.transpose(-2, -1))
 
-        # Dense autograd gradients of unrouted-selection expert rows land in the
-        # same parameter gradient, so exact tiled production requires every
-        # active expert row to be compaction-selected in this microbatch.
         producer_eligible = all(expert in selected for expert, _ in active)
 
         def bind(weight, inputs, outputs):
-            positions = [i for i, (expert, _) in enumerate(active) if expert in selected]
+            mixed_weight = id(weight) in mixed_weights
+            positions = [i for i, (expert, _) in enumerate(active)
+                         if mixed_weight or expert in selected]
             if not positions:
                 return outputs
             ids = tuple(active[i][0] for i in positions)
             operands = tuple(value for i in positions for value in (inputs[i], outputs[i]))
-            replaced = _NativeGroupedGradient.apply(weight, ids, fraction, producer_eligible, *operands)
+            if mixed_weight:
+                replaced = _NativeMixedGroupedGradient.apply(
+                    weight, ids, selected, fraction, registry, *operands,
+                )
+            else:
+                replaced = _NativeGroupedGradient.apply(weight, ids, fraction, producer_eligible, *operands)
             for position, output in zip(positions, replaced):
                 outputs[position] = output
             return outputs
@@ -561,7 +657,7 @@ class NativeExpertCompaction:
         outputs = []
         for (expert, _), rows in zip(active, hidden):
             weight = owner.w2[expert]
-            if expert in selected:
+            if expert in selected or id(owner.w2) in mixed_weights:
                 weight = weight.detach()
             outputs.append(rows @ weight.transpose(-2, -1))
         return torch.cat(bind(owner.w2, hidden, outputs), dim=0)

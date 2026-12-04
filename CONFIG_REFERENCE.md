@@ -3040,8 +3040,15 @@ selected-expert optimizers except hidden-buffer `selected_expert_mesh`.
 It requires token-choice routing, stable `sort`/`argsort` dispatch, resident
 dense weights, and no competing kernel, offload, activation compression, or
 expert parameter gradient hooks. The `mxfp4_grad` and `nvfp4_grad` accumulator
-modes can consume tiled dW for supported native projections. The optimizer's selected rows
-must match each expert bank without parameter-storage aliases. Each bank accepts
+modes can consume tiled dW for supported native projections. For a registered,
+single-use projection with both selected and nonselected routed experts, this
+includes a full per-expert dW matrix for each nonselected expert, cast to the
+parameter dtype before tiling. Saved casts, the full matrix, its dtype cast and
+tile copies must fit a 64 MiB bound per projection; unsupported layouts, singleton matrix
+dimensions and larger geometries use the dense gradient path. Reused parameters
+also use dense gradients. The bound excludes the FP4 accumulator and backend
+workspaces. The optimizer's selected rows must match each expert bank without
+parameter-storage aliases. Each bank accepts
 at most 1,048,576 routed rows total and 131,072 rows per expert. Full budget
 uses the native arithmetic while the enabled path still validates the binding
 and row limits. A training forward without a supported expert projection fails.

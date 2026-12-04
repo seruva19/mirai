@@ -6,6 +6,7 @@ import torch
 from mirai.core.training.objectives.contracts.backward_compaction import (
     _multi_expert_pass, _native_block, _routed_pass,
     exercise_native_grouped_fp4_fallbacks,
+    exercise_native_grouped_mixed_fp4,
     exercise_native_grouped_tiled_fp4_matches_dense_harvest,
 )
 
@@ -89,5 +90,16 @@ def test_native_grouped_tiled_fp4_matches_dense_harvest_cuda(format, dtype):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the configured remote GPU")
-def test_native_grouped_fp4_fallbacks_cuda():
-    exercise_native_grouped_fp4_fallbacks(device="cuda")
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("dtype,autocast", [
+    (torch.float32, False), (torch.bfloat16, False), (torch.float32, True),
+])
+def test_native_grouped_mixed_fp4_cuda(monkeypatch, format, dtype, autocast):
+    exercise_native_grouped_mixed_fp4(
+        monkeypatch, format, device="cuda", dtype=dtype, autocast=autocast,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the configured remote GPU")
+def test_native_grouped_fp4_fallbacks_cuda(monkeypatch):
+    exercise_native_grouped_fp4_fallbacks(monkeypatch, device="cuda")

@@ -612,7 +612,7 @@ def test_native_mixed_role_training_and_selected_checkpoint_resume():
         torch.testing.assert_close(left, right, rtol=0, atol=0)
 
 
-def _tiled_fp4_pass(block, fraction, registry=None):
+def _tiled_fp4_pass(block, fraction, registry=None, pre_backward=None):
     from mirai.core.training.objectives.fp4_training_recipe import (
         active_fp32_gradient_producer_registry,
     )
@@ -629,6 +629,8 @@ def _tiled_fp4_pass(block, fraction, registry=None):
     with active_backward_compaction(BackwardCompaction("lrmoe", fraction)):
         with forward_context:
             output = block._run_selected_experts(values, scores, indices, drop_slots=False)
+        if pre_backward is not None:
+            pre_backward()
         loss = output.float().square().sum()
         loss.backward()
     grads = tuple(getattr(block.experts, key).grad for key in ("w1", "w2", "w3"))
@@ -680,17 +682,221 @@ def test_native_grouped_tiled_fp4_matches_dense_harvest_cpu(format):
     exercise_native_grouped_tiled_fp4_matches_dense_harvest(format, device="cpu")
 
 
-def exercise_native_grouped_fp4_fallbacks(*, device, dtype=torch.float32):
+def exercise_native_grouped_mixed_fp4(monkeypatch, format, *, device, dtype, autocast):
+    from mirai.core.training.objectives import backward_compaction as compaction
+    from mirai.core.training.objectives.fp4_training_recipe import FP32GradientAccumulator, RandomStreams
+
+    actual, _ = _native_block(enabled=True, dtype=dtype, device=device, selected_ids=(0, 1))
+    reference, _ = _native_block(enabled=True, dtype=dtype, device=device, selected_ids=(0, 1))
+    for block in (actual, reference):
+        block.experts.linear_extension()._grouped_cuda = lambda _: True
+    weights = tuple(getattr(actual.experts, key) for key in ("w1", "w2", "w3"))
+    registry, accumulators, streams = _fp4_registry(weights, format, 61)
+    with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=autocast):
+        expected = _tiled_fp4_pass(reference, .5)
+
+    captured = {}
+    with monkeypatch.context() as patch:
+        def unexpected_dense(*_args, **_kwargs):
+            raise AssertionError("mixed direct production materialized a bank gradient")
+
+        patch.setattr(compaction, "_grouped_native_weight_gradient", unexpected_dense)
+        zeros = torch.zeros
+        bank_shapes = {tuple(weight.shape) for weight in weights}
+
+        def guarded_zeros(*args, **kwargs):
+            size = args[0] if len(args) == 1 else args
+            if isinstance(size, (tuple, list, torch.Size)) and tuple(size) in bank_shapes:
+                raise AssertionError("mixed direct production allocated a dense bank gradient")
+            return zeros(*args, **kwargs)
+
+        patch.setattr(torch, "zeros", guarded_zeros)
+        for key, accumulator in zip(("w1", "w2", "w3"), accumulators):
+            add_tiles = accumulator.add_tiles
+
+            def capture(producer, key=key, add_tiles=add_tiles):
+                captured[key] = torch.cat([tile.values.clone() for tile in producer.iter_tiles()]).reshape(
+                    producer.shape
+                )
+                add_tiles(producer)
+
+            patch.setattr(accumulator, "add_tiles", capture)
+
+        def before_backward():
+            assert all(registry.ticket_for(weight) is not None for weight in weights)
+            assert all(accumulator.count == 0 for accumulator in accumulators)
+
+        with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=autocast):
+            result = _tiled_fp4_pass(actual, .5, registry, before_backward)
+
+    assert all(grad is None for grad in result[4])
+    assert all(accumulator.count == 1 and not accumulator.overflow for accumulator in accumulators)
+    for left, right in zip(result[:2], expected[:2]):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    tolerance = .02 if dtype == torch.bfloat16 or autocast else 1e-5
+    for left, right in zip(result[2:4], expected[2:4]):
+        torch.testing.assert_close(left, right, rtol=tolerance, atol=tolerance)
+    expected_streams = RandomStreams(61)
+    for key, accumulator, dense in zip(("w1", "w2", "w3"), accumulators, expected[4]):
+        value = captured[key]
+        assert torch.equal(value[2], dense[2])
+        torch.testing.assert_close(value[:2], dense[:2], rtol=tolerance, atol=tolerance)
+        replay = FP32GradientAccumulator(format, expected_streams, key)
+        replay.add(value)
+        assert torch.equal(accumulator.buffer.view(torch.int32), replay.buffer.view(torch.int32))
+    assert streams.state_dict() == expected_streams.state_dict()
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("dtype,autocast", [
+    (torch.float32, False), (torch.bfloat16, False), (torch.float32, True),
+])
+def test_native_grouped_mixed_fp4_cpu(monkeypatch, format, dtype, autocast):
+    exercise_native_grouped_mixed_fp4(
+        monkeypatch, format, device="cpu", dtype=dtype, autocast=autocast,
+    )
+
+
+def test_native_mixed_fp4_only_detaches_registered_projection():
+    actual, _ = _native_block(enabled=True, selected_ids=(0, 1))
+    reference, _ = _native_block(enabled=True, selected_ids=(0, 1))
+    for block in (actual, reference):
+        block.experts.linear_extension()._grouped_cuda = lambda _: True
+    registry, accumulators, _ = _fp4_registry((actual.experts.w1,), "mxfp4", 67)
+    expected = _tiled_fp4_pass(reference, .5)
+    result = _tiled_fp4_pass(actual, .5, registry)
+    assert result[4][0] is None and accumulators[0].count == 1
+    for left, right in zip(result[:4], expected[:4]):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    for left, right in zip(result[4][1:], expected[4][1:]):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+
+
+def test_native_mixed_fp4_layout_and_staging_limit(monkeypatch):
+    from mirai.core.training.objectives import backward_compaction as compaction
+
+    weight = torch.nn.Parameter(torch.empty(2, 4, 4))
+    active = [(0, torch.empty(4, 4))]
+    bound = 4 * 4 * 8 + 2 * 4 * 4 * 8 + 2 * compaction._GROUPED_PRODUCER_TILE_ELEMENTS * 8
+    monkeypatch.setattr(compaction, "_GROUPED_STAGING_BYTES", bound)
+    assert compaction._mixed_native_projection_supported(weight, active)
+    monkeypatch.setattr(compaction, "_GROUPED_STAGING_BYTES", bound - 1)
+    assert not compaction._mixed_native_projection_supported(weight, active)
+    monkeypatch.setattr(compaction, "_GROUPED_STAGING_BYTES", bound * 2)
+    assert not compaction._mixed_native_projection_supported(weight, [(0, active[0][1].t())])
+    assert not compaction._mixed_native_projection_supported(torch.nn.Parameter(torch.empty(2, 1, 4)), active)
+    assert not compaction._mixed_native_projection_supported(torch.nn.Parameter(torch.empty(2, 4, 1)), active)
+
+
+def test_native_mixed_fp4_tiles_one_full_gemm_per_unselected_expert(monkeypatch):
+    import weakref
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from mirai.core.training.objectives import backward_compaction as compaction
+
+    monkeypatch.setattr(compaction, "_GROUPED_PRODUCER_TILE_ELEMENTS", 7)
+    generator = torch.Generator().manual_seed(73)
+    xs = tuple(torch.randn(3, 13, generator=generator).bfloat16() for _ in range(3))
+    dys = tuple(torch.randn(3, 5, generator=generator).bfloat16() for _ in range(3))
+    shape = (4, 5, 13)
+    expected = [dy.t().mm(x).float() for x, dy in zip(xs[1:], dys[1:])]
+    producer = compaction._GroupedNativeGradientTileProducer(
+        xs, dys, (0, 1, 2), .5, shape, torch.float32, torch.device("cpu"), (0,),
+    )
+    selected_producer = compaction._GroupedNativeGradientTileProducer(
+        xs[:1], dys[:1], (0,), .5, shape, torch.float32, torch.device("cpu"),
+    )
+    selected = torch.cat([tile.values for tile in selected_producer.iter_tiles()]).reshape(shape)[0]
+    original = compaction._full_native_weight_gradient
+    full_refs, mm_shapes = [], []
+
+    def record_full(x, dy, dtype):
+        if full_refs:
+            assert full_refs[-1]() is None
+        result = original(x, dy, dtype)
+        full_refs.append(weakref.ref(result))
+        return result
+
+    class RecordMM(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.mm.default:
+                mm_shapes.append((tuple(args[0].shape), tuple(args[1].shape)))
+            return func(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(compaction, "_full_native_weight_gradient", record_full)
+    with RecordMM():
+        tiles = list(producer.iter_tiles())
+    assert len(full_refs) == 2 and full_refs[-1]() is None
+    assert mm_shapes.count(((5, 3), (3, 13))) == 2
+    assert all(tile.values.numel() <= 7 for tile in tiles)
+    result = torch.cat([tile.values for tile in tiles]).reshape(shape)
+    assert torch.equal(result[0], selected)
+    assert torch.equal(result[1], expected[0]) and torch.equal(result[2], expected[1])
+    assert torch.count_nonzero(result[3]) == 0
+
+
+@pytest.mark.parametrize("dtype,autocast", [
+    (torch.float32, False), (torch.bfloat16, False), (torch.float32, True),
+])
+def test_native_mixed_fp4_multiple_uses_keep_dense_gradients(dtype, autocast):
+    from mirai.core.training.objectives.fp4_training_recipe import active_fp32_gradient_producer_registry
+
+    actual, _ = _native_block(enabled=True, dtype=dtype, selected_ids=(0, 1))
+    reference, _ = _native_block(enabled=True, dtype=dtype, selected_ids=(0, 1))
+    for block in (actual, reference):
+        block.experts.linear_extension()._grouped_cuda = lambda _: True
+    weights = tuple(getattr(actual.experts, key) for key in ("w1", "w2", "w3"))
+    registry, accumulators, _ = _fp4_registry(weights, "mxfp4", 71)
+
+    def run(block, producer_registry):
+        context = (active_fp32_gradient_producer_registry(producer_registry)
+                   if producer_registry is not None else nullcontext())
+        outputs, inputs = [], []
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=autocast):
+            with active_backward_compaction(BackwardCompaction("lrmoe", .5)):
+                with context:
+                    for scale in (.7, 1., 1.3):
+                        values = torch.tensor([[1., -.2, .5, .3], [-.3, .7, .4, 1.]],
+                                              dtype=dtype).mul(scale).requires_grad_()
+                        scores = torch.tensor([[.4, .6], [.3, .7]], dtype=dtype).requires_grad_()
+                        indices = torch.tensor([[0, 2], [1, 2]])
+                        inputs.append((values, scores))
+                        outputs.append(block._run_selected_experts(values, scores, indices, drop_slots=False))
+                if producer_registry is not None:
+                    assert all(producer_registry.ticket_for(weight) is None for weight in weights)
+                    assert all(accumulator.count == 0 for accumulator in accumulators)
+                for output in outputs:
+                    output.float().square().sum().backward()
+        return outputs, inputs
+
+    result, result_inputs = run(actual, registry)
+    expected, expected_inputs = run(reference, None)
+    tolerance = .02 if dtype == torch.bfloat16 or autocast else 1e-5
+    for left, right in zip(result, expected):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    for pair, reference_pair in zip(result_inputs, expected_inputs):
+        for value, reference_value in zip(pair, reference_pair):
+            torch.testing.assert_close(value.grad, reference_value.grad, rtol=tolerance, atol=tolerance)
+    assert all(accumulator.count == 0 for accumulator in accumulators)
+    for weight, key in zip(weights, ("w1", "w2", "w3")):
+        assert weight.grad is not None
+        torch.testing.assert_close(weight.grad, getattr(reference.experts, key).grad,
+                                   rtol=tolerance, atol=tolerance)
+
+
+def exercise_native_grouped_fp4_fallbacks(monkeypatch, *, device, dtype=torch.float32):
+    from mirai.core.training.objectives import backward_compaction as compaction
+
     unrouted, _ = _native_block(enabled=True, dtype=dtype, device=device, selected_ids=(0, 1))
     unrouted_reference, _ = _native_block(enabled=True, dtype=dtype, device=device, selected_ids=(0, 1))
     for block in (unrouted, unrouted_reference):
         block.experts.linear_extension()._grouped_cuda = lambda _: True
     weights = tuple(getattr(unrouted.experts, key) for key in ("w1", "w2", "w3"))
     registry, accumulators, _ = _fp4_registry(weights, "mxfp4", 41)
-    actual = _tiled_fp4_pass(unrouted, .5, registry)
-    expected = _tiled_fp4_pass(unrouted_reference, .5)
-    # Expert 2 is routed but not compaction-selected, so its dense rows share the
-    # parameter gradient and every projection must fall back to materialization.
+    with monkeypatch.context() as patch:
+        patch.setattr(compaction, "_GROUPED_STAGING_BYTES", 16 * 1024)
+        actual = _tiled_fp4_pass(unrouted, .5, registry)
+        expected = _tiled_fp4_pass(unrouted_reference, .5)
+    # The mixed producer's explicit staging bound rejects this geometry.
     assert all(grad is not None for grad in actual[4])
     assert all(accumulator.count == 0 for accumulator in accumulators)
     for left, right in zip(actual[4], expected[4]):
@@ -717,8 +923,8 @@ def exercise_native_grouped_fp4_fallbacks(*, device, dtype=torch.float32):
     assert all(accumulator.count == 0 for accumulator in accumulators)
 
 
-def test_native_grouped_fp4_fallbacks_cpu():
-    exercise_native_grouped_fp4_fallbacks(device="cpu")
+def test_native_grouped_fp4_fallbacks_cpu(monkeypatch):
+    exercise_native_grouped_fp4_fallbacks(monkeypatch, device="cpu")
 
 
 def _reused_native_fp4_pass(block, other, forward_reversed, backward_reversed, registry):
