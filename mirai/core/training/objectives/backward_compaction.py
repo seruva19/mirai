@@ -456,7 +456,6 @@ class _NativeGroupedGradient(torch.autograd.Function):
             )
             registry = current_fp32_gradient_producer_registry()
             if registry is not None:
-                registry.note_projection(weight)
                 ctx.producer_registry = registry
         ctx.set_materialize_grads(False)
         return tuple(outputs)
@@ -589,6 +588,14 @@ class NativeExpertCompaction:
         fraction = policy.effective_fraction if training else 1.0
         selected = frozenset(self.bank.selected_ids)
         splits = torch.split(tokens, count_list, dim=0)
+        if torch.is_grad_enabled() and tokens.numel():
+            from mirai.core.training.objectives.fp4_training_recipe import (
+                current_fp32_gradient_producer_registry,
+            )
+            registry = current_fp32_gradient_producer_registry()
+            if registry is not None:
+                for weight in self.bank.weights:
+                    registry.note_projection(weight)
         if training and fraction < 1 and self._grouped_cuda(tokens):
             return self._run_grouped(owner, splits, selected, fraction)
 

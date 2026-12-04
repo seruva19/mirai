@@ -1003,6 +1003,67 @@ def test_fp32_producer_registry_enforces_single_use_ticket_state_and_close():
             pass
 
 
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("dense_source", ["backward", "callback"])
+def test_fp4_producer_and_dense_gradient_fail_before_harvest(monkeypatch, format, dense_source):
+    from mirai.core.training.objectives.fp4_training_recipe import (
+        FP32GradientAccumulator,
+        current_fp32_gradient_producer_registry,
+    )
+
+    first = nn.Parameter(torch.ones(8))
+    second = nn.Parameter(torch.ones(8))
+    discarded = []
+    original_discard = FP32GradientAccumulator.discard
+
+    def record_discard(accumulator):
+        discarded.append((accumulator.count, accumulator.buffer is not None))
+        original_discard(accumulator)
+
+    monkeypatch.setattr(FP32GradientAccumulator, "discard", record_discard)
+
+    class ProducerWithBypass(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, weight):
+            ctx.weight = weight
+            ctx.registry = current_fp32_gradient_producer_registry()
+            ctx.registry.note_projection(weight)
+            return weight.sum()
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            gradient = torch.ones_like(ctx.weight) * grad_output
+            ticket = ctx.registry.ticket_for(ctx.weight)
+            assert ticket is not None
+            ctx.registry.produce(ticket, _DenseSliceProducer(gradient, 4))
+            return gradient if dense_source == "backward" else None
+
+    config = SimpleNamespace(training=SimpleNamespace(fp4_training_recipe=f"{format}_grad"))
+
+    def compute(batch):
+        contribution = second.sum() if batch["index"] == 0 else ProducerWithBypass.apply(second)
+        loss = first.sum() + contribution
+        return TrainingLossResult(loss, loss.detach(), [], [], [], [], [], diagnostics={})
+
+    callbacks = []
+
+    def after_backward(_loss):
+        callbacks.append(None)
+        if dense_source == "callback" and len(callbacks) == 2:
+            second.grad = torch.ones_like(second)
+
+    with pytest.raises(RuntimeError, match="sole ownership"):
+        accumulate_training_gradients(
+            trainer=SimpleNamespace(config=config, compute_loss_result=compute),
+            grad_accum=2, build_batch=lambda index: {"index": index},
+            params=[first, second], gradient_cpu_offload=False, fp4_seed=71,
+            on_backward_completed=after_backward,
+        )
+    assert len(callbacks) == 2
+    assert discarded == [(1, True), (2, True)]
+    assert first.grad is None and second.grad is None
+
+
 def test_lrmoe_selected_expert_config_admits_only_fp4_accumulator_modes():
     base = {"model": {"params": {"moe_expert_backend": "loop"}},
             "adapter": {"type": "selected_expert"},

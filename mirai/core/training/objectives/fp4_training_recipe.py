@@ -573,7 +573,7 @@ class FP32GradientProducerRegistry:
             raise ValueError("FP4 producer registry accumulators must be unique")
         self._targets = {id(item.parameter): item for item in items}
         self._claimed: set[int] = set()
-        self._uses: dict[int, int] = {}
+        self._uses: dict[int, tuple[int, int]] = {}
         self._lock = threading.Lock()
         self.open = True
 
@@ -616,6 +616,12 @@ class FP32GradientProducerRegistry:
             ticket.target.accumulator.add_tiles(producer)
             if key in self._uses:
                 self._uses[key] = (self._uses[key][0], ticket.target.accumulator.transaction_version)
+
+    def ensure_no_dense_contributions(self) -> None:
+        """Reject dense gradients for parameters already produced in this microbatch."""
+        with self._lock:
+            if any(self._targets[key].parameter.grad is not None for key in self._claimed):
+                raise RuntimeError("FP4 tiled production requires sole ownership of the weight gradient")
 
     def close(self) -> None:
         self.open = False

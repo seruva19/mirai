@@ -721,6 +721,113 @@ def test_native_grouped_fp4_fallbacks_cpu():
     exercise_native_grouped_fp4_fallbacks(device="cpu")
 
 
+def _reused_native_fp4_pass(block, other, forward_reversed, backward_reversed, registry):
+    from mirai.core.training.objectives.fp4_training_recipe import (
+        active_fp32_gradient_producer_registry,
+    )
+
+    device, dtype = block.experts.w1.device, block.experts.w1.dtype
+    extension = block.experts.linear_extension()
+    forward_order = ("other", "selected") if forward_reversed else ("selected", "other")
+    backward_order = ("other", "selected") if backward_reversed else ("selected", "other")
+    routes = {
+        "selected": [[0, 1], [1, 0]],
+        "other": ([[0, 2], [1, 2]] if other == "mixed" else
+                  [[2, 2], [2, 2]] if other == "unselected" else [[0, 1], [1, 0]]),
+    }
+    outputs, inputs = {}, {}
+    policy = BackwardCompaction("lrmoe", .5)
+    forward_context = (active_fp32_gradient_producer_registry(registry)
+                       if registry is not None else nullcontext())
+    with active_backward_compaction(policy):
+        with forward_context:
+            for kind in forward_order:
+                is_other = kind == "other"
+                extension._grouped_cuda = lambda _, grouped=not (is_other and other == "loop"): grouped
+                policy.fraction = 1. if is_other and other == "full_budget" else .5
+                block.experts.train(not (is_other and other == "eval"))
+                values = torch.tensor([[1., -.2, .5, .3], [-.3, .7, .4, 1.]],
+                                      device=device, dtype=dtype).requires_grad_()
+                scores = torch.tensor([[.4, .6], [.3, .7]],
+                                      device=device, dtype=dtype).requires_grad_()
+                indices = torch.tensor(routes[kind], device=device)
+                inputs[kind] = (values, scores)
+                outputs[kind] = block._run_selected_experts(values, scores, indices, drop_slots=False)
+        block.experts.train()
+        if registry is not None:
+            assert all(registry.ticket_for(getattr(block.experts, key)) is None
+                       for key in ("w1", "w2", "w3"))
+        for kind in backward_order:
+            outputs[kind].float().square().sum().backward()
+    return outputs, inputs
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("other", ["mixed", "unselected", "loop", "full_budget", "eval"])
+@pytest.mark.parametrize("forward_reversed", [False, True])
+@pytest.mark.parametrize("backward_reversed", [False, True])
+def test_reused_native_fp4_bank_harvests_one_dense_gradient(
+    format, other, forward_reversed, backward_reversed,
+):
+    actual, _ = _native_block(enabled=True, selected_ids=(0, 1))
+    reference, _ = _native_block(enabled=True, selected_ids=(0, 1))
+    actual_weights = tuple(getattr(actual.experts, key) for key in ("w1", "w2", "w3"))
+    reference_weights = tuple(getattr(reference.experts, key) for key in ("w1", "w2", "w3"))
+    registry, accumulators, streams = _fp4_registry(actual_weights, format, 53)
+    _, reference_accumulators, reference_streams = _fp4_registry(reference_weights, format, 53)
+    for weight, accumulator, expected in zip(actual_weights, accumulators, reference_accumulators):
+        prior = torch.full_like(weight, .125)
+        accumulator.add(prior)
+        expected.add(prior)
+    actual_outputs, actual_inputs = _reused_native_fp4_pass(
+        actual, other, forward_reversed, backward_reversed, registry,
+    )
+    expected_outputs, expected_inputs = _reused_native_fp4_pass(
+        reference, other, forward_reversed, backward_reversed, None,
+    )
+    assert all(accumulator.count == 1 for accumulator in accumulators)
+    assert streams.state_dict() == reference_streams.state_dict()
+    for kind in ("selected", "other"):
+        torch.testing.assert_close(actual_outputs[kind], expected_outputs[kind], rtol=0, atol=0)
+        for value, expected in zip(actual_inputs[kind], expected_inputs[kind]):
+            torch.testing.assert_close(value.grad, expected.grad, rtol=0, atol=0)
+    for weight, reference_weight, accumulator, expected in zip(
+        actual_weights, reference_weights, accumulators, reference_accumulators,
+    ):
+        assert weight.grad is not None and reference_weight.grad is not None
+        torch.testing.assert_close(weight.grad, reference_weight.grad, rtol=0, atol=0)
+        accumulator.add(weight.grad)
+        expected.add(reference_weight.grad)
+        assert accumulator.count == expected.count == 2
+        assert torch.equal(accumulator.buffer.view(torch.int32), expected.buffer.view(torch.int32))
+    assert streams.state_dict() == reference_streams.state_dict()
+
+
+def test_native_fp4_registry_ignores_empty_and_no_grad_uses():
+    from mirai.core.training.objectives.fp4_training_recipe import (
+        active_fp32_gradient_producer_registry,
+    )
+
+    block, _ = _native_block(enabled=True, selected_ids=(0, 1, 2))
+    extension = block.experts.linear_extension()
+    extension._grouped_cuda = lambda _: True
+    weights = tuple(getattr(block.experts, key) for key in ("w1", "w2", "w3"))
+    registry, accumulators, _ = _fp4_registry(weights, "mxfp4", 59)
+    values = torch.tensor([[1., 0., -.5, .2], [0., 1., .3, -.4]], requires_grad=True)
+    scores = torch.full((2, 2), .5, requires_grad=True)
+    indices = torch.tensor([[0, 1], [1, 2]])
+    with active_backward_compaction(BackwardCompaction("lrmoe", .5)):
+        with active_fp32_gradient_producer_registry(registry):
+            extension.run_for_loop(block.experts, torch.empty(0, 4), torch.tensor([0, 0, 0]))
+            with torch.no_grad():
+                block._run_selected_experts(values, scores, indices, drop_slots=False)
+            output = block._run_selected_experts(values, scores, indices, drop_slots=False)
+        assert all(registry.ticket_for(weight) is not None for weight in weights)
+        output.square().sum().backward()
+    assert all(weight.grad is None for weight in weights)
+    assert all(accumulator.count == 1 for accumulator in accumulators)
+
+
 def test_grouped_native_tile_producer_matches_materialized_gradient_and_covers_rows():
     from mirai.core.training.objectives.backward_compaction import (
         _GroupedNativeGradientTileProducer, _grouped_native_weight_gradient,

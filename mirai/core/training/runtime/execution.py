@@ -177,10 +177,10 @@ def accumulate_training_gradients(
                     raise RuntimeError("lrmoe requires the training-step context")
                 previous_projections = compaction.projections
             producer_context = nullcontext()
+            producer_registry = None
             if fp4_producer_targets is not None:
-                producer_context = active_fp32_gradient_producer_registry(
-                    FP32GradientProducerRegistry(fp4_producer_targets),
-                )
+                producer_registry = FP32GradientProducerRegistry(fp4_producer_targets)
+                producer_context = active_fp32_gradient_producer_registry(producer_registry)
             with producer_context:
                 loss_result = _compute_loss_result(trainer, batch)
             if compaction is not None and compaction.projections == previous_projections:
@@ -227,6 +227,8 @@ def accumulate_training_gradients(
             if callable(on_backward_completed):
                 on_backward_completed(loss_value)
             if fp4_accumulators is not None:
+                if producer_registry is not None:
+                    producer_registry.ensure_no_dense_contributions()
                 for parameter, accumulator in zip(params, fp4_accumulators):
                     # Producer contributions never materialize parameter.grad, so
                     # their overflow state is only visible on the accumulator.
@@ -266,6 +268,10 @@ def accumulate_training_gradients(
     except BaseException as exc:
         if gradient_buffer is not None:
             gradient_buffer.discard()
+        if fp4_accumulators is not None:
+            for parameter, accumulator in zip(params, fp4_accumulators):
+                parameter.grad = None
+                accumulator.discard()
         if isinstance(exc, RuntimeError) and callable(oom_error_predicate) and oom_error_predicate(exc):
             report_fatal_training_error(exc)
             raise SystemExit(oom_guidance_message(original_error=str(exc))) from exc
