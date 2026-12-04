@@ -255,8 +255,10 @@ def mxfp4_uos_quantize_sequence(value: torch.Tensor, *, block_size: int = 32) ->
     return rotated.transpose(-1, -2)
 
 
-def mxfp4_uos_pack(value: torch.Tensor, *, block_size: int = 32) -> MXFP4UOSPayload:
-    """Pack last-axis MXFP4 UOS blocks in the layout consumed by ``tl.dot_scaled``."""
+def _mxfp4_uos_pack_and_decoded(
+    value: torch.Tensor, *, block_size: int = 32,
+) -> tuple[MXFP4UOSPayload, torch.Tensor]:
+    """Pack UOS blocks and retain the decoded block tensor from the shared encoder."""
     if block_size != 32:
         raise ValueError("MXFP4 requires 32-element blocks")
     if not isinstance(value, torch.Tensor) or value.ndim < 1:
@@ -272,16 +274,23 @@ def mxfp4_uos_pack(value: torch.Tensor, *, block_size: int = 32) -> MXFP4UOSPayl
     width = length + ((-length) % block_size)
     padded = F.pad(value.float(), (0, width - length))
     blocks = padded.reshape(*padded.shape[:-1], -1, block_size)
-    codes, scale_codes, _ = _mxfp4_uos_encode(blocks)
+    codes, scale_codes, decoded = _mxfp4_uos_encode(blocks)
     matrix = codes.reshape(rows, -1, block_size)
     packed = matrix[..., 0::2] | (matrix[..., 1::2] << 4)
-    return MXFP4UOSPayload(
+    payload = MXFP4UOSPayload(
         codes=packed.reshape(rows * (width // block_size), block_size // 2).contiguous(),
         scales=scale_codes.reshape(rows * (width // block_size)).contiguous(),
         rows=rows,
         columns=width,
         logical_columns=length,
     )
+    return payload, decoded
+
+
+def mxfp4_uos_pack(value: torch.Tensor, *, block_size: int = 32) -> MXFP4UOSPayload:
+    """Pack last-axis MXFP4 UOS blocks in the layout consumed by ``tl.dot_scaled``."""
+    payload, _ = _mxfp4_uos_pack_and_decoded(value, block_size=block_size)
+    return payload
 
 
 def mxfp4_uos_unpack(payload: MXFP4UOSPayload) -> torch.Tensor:
@@ -593,10 +602,17 @@ def _execute_native_mxfp4_matmul(a: MXFP4UOSPayload, b: MXFP4UOSPayload) -> torc
     return output
 
 
-def _pnq_payload_and_denominator(shifted: torch.Tensor) -> tuple[MXFP4UOSPayload, torch.Tensor, torch.Tensor]:
-    payload = mxfp4_uos_pack(torch.exp(shifted.float()))
-    decoded = mxfp4_uos_unpack(payload).reshape(*shifted.shape[:-1], payload.columns)
-    weights = decoded[..., :shifted.shape[-1]]
+def _pnq_payload_and_denominator(
+    shifted: torch.Tensor, *, native_pv: bool,
+) -> tuple[MXFP4UOSPayload | None, torch.Tensor, torch.Tensor]:
+    probabilities = torch.exp(shifted.float())
+    if native_pv:
+        payload, decoded_blocks = _mxfp4_uos_pack_and_decoded(probabilities)
+        decoded = decoded_blocks.reshape(*probabilities.shape[:-1], payload.columns)
+        weights = decoded[..., :shifted.shape[-1]]
+    else:
+        payload = None
+        weights = mxfp4_uos_quantize(probabilities)
     return payload, weights, weights.sum(dim=-1, keepdim=True)
 
 
@@ -653,7 +669,7 @@ def _mxfp4_native_attention_impl(
     batch, nq, hq, dim = query.shape
     nk, hk = key.shape[1:3]
     sink_count = 0 if sink is None else sink.shape[0]
-    # PNQ packs complete key-plus-sink rows and materializes padded decoded values.
+    # PNQ reduction includes all key and sink columns; budget rows at padded width.
     padded_score_width = ((nk + sink_count + 31) // 32) * 32
     query_tile = min(nq, policy.max_score_elements // padded_score_width)
     if query_tile < 1:
@@ -710,9 +726,13 @@ def _mxfp4_native_attention_impl(
                     query_offset=start, mask_validated=True,
                 )
                 shifted, _ = _weights(scores, head_sink, sink_validated=True)
-                p_payload, weights, denominator = _pnq_payload_and_denominator(shifted)
+                p_payload, weights, denominator = _pnq_payload_and_denominator(
+                    shifted, native_pv=native_pv,
+                )
                 denominator = torch.where(denominator > 0, denominator, torch.ones_like(denominator))
                 if native_pv:
+                    if p_payload is None:
+                        raise RuntimeError("native MXFP4 PV requires a packed PNQ payload")
                     if (p_payload.columns != v_rows.columns
                             or p_payload.logical_columns != v_rows.logical_columns):
                         raise RuntimeError("native MXFP4 PNQ and sequence-axis V payload widths diverged")

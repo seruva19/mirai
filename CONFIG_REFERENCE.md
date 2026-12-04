@@ -183,7 +183,9 @@ It is selected explicitly and is never part of `auto`.
 quantization of `mx_fp4`. `mx_fp4_sequence_v` is a separate reference that
 quantizes values along the key sequence axis. Its `mx_fp4_sequence_v_native`
 counterpart uses packed MXFP4 GEMMs for QK and PV. Softmax, pre-normalization
-quantization and denominator handling run in PyTorch. The two native modes
+quantization and denominator handling run in PyTorch. The QK-only path uses
+decoded probability weights directly. The native PV path derives packed
+probabilities and their denominator from the same quantization. The two native modes
 require CUDA SM12x and Triton 3.6 or newer with `tl.dot_scaled`; they are
 inference-only. They process one batch and query head at a time in query tiles,
 retaining all keys and sinks in each row. The policy's `max_score_elements`

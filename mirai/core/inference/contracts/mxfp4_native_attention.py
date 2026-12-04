@@ -81,6 +81,44 @@ def test_pnq_payload_matches_reference_when_sink_crosses_block_boundary() -> Non
     torch.testing.assert_close(decoded.sum(-1, keepdim=True), reference_denominator, rtol=0, atol=0)
 
 
+def test_native_pnq_encoding_preserves_codes_weights_and_denominator() -> None:
+    # Model 31 keys plus two sinks; the final row is fully masked.
+    shifted = torch.full((1, 1, 3, 33), -torch.inf)
+    shifted[0, 0, 0, :31] = torch.linspace(-5.0, 0.0, 31)
+    shifted[0, 0, 0, 31:] = torch.tensor([-1.0, -0.5])
+    shifted[0, 0, 1, :31] = torch.linspace(-9.0, -1.0, 31)
+    shifted[0, 0, 1, 3::5] = -torch.inf
+    probabilities = torch.exp(shifted.float())
+    reference_weights = mxfp4_uos_quantize(probabilities)
+    reference_denominator = reference_weights.sum(dim=-1, keepdim=True)
+    reference_payload = mxfp4_uos_pack(probabilities)
+
+    qk_payload, qk_weights, qk_denominator = lowbit_module._pnq_payload_and_denominator(
+        shifted, native_pv=False,
+    )
+    pv_payload, pv_weights, pv_denominator = lowbit_module._pnq_payload_and_denominator(
+        shifted, native_pv=True,
+    )
+
+    assert qk_payload is None
+    assert pv_payload is not None
+    assert pv_payload.rows == 3
+    assert pv_payload.logical_columns == 33
+    assert pv_payload.columns == 64
+    assert torch.equal(pv_payload.codes, reference_payload.codes)
+    assert torch.equal(pv_payload.scales, reference_payload.scales)
+    decoded_payload = mxfp4_uos_unpack(pv_payload).reshape(1, 1, 3, 64)[..., :33]
+    torch.testing.assert_close(qk_weights, reference_weights, rtol=0, atol=0)
+    torch.testing.assert_close(pv_weights, reference_weights, rtol=0, atol=0)
+    torch.testing.assert_close(decoded_payload, reference_weights, rtol=0, atol=0)
+    torch.testing.assert_close(qk_denominator, reference_denominator, rtol=0, atol=0)
+    torch.testing.assert_close(pv_denominator, reference_denominator, rtol=0, atol=0)
+    assert torch.equal(qk_denominator[..., 2, :], torch.zeros_like(qk_denominator[..., 2, :]))
+    assert torch.equal(pv_denominator[..., 2, :], torch.zeros_like(pv_denominator[..., 2, :]))
+    assert not pv_payload.codes.reshape(3, 2, 16)[2].any()
+    assert torch.equal(pv_payload.scales.reshape(3, 2)[2], torch.full((2,), 127, dtype=torch.uint8))
+
+
 def test_sequence_axis_v_reference_is_explicit_and_distinct() -> None:
     value_heads = torch.zeros(1, 1, 33, 2)
     value_heads[0, 0, 0, 0] = 100.0
@@ -185,7 +223,9 @@ def test_native_query_tiles_preserve_full_row_attention(
 
     calls = []
     packs = []
+    pnq_payload_shapes = []
     pack = lowbit_module.mxfp4_uos_pack
+    pack_and_decoded = lowbit_module._mxfp4_uos_pack_and_decoded
 
     def fake_matmul(a, b):
         calls.append((a.rows, b.rows, b.codes.data_ptr()))
@@ -195,9 +235,15 @@ def test_native_query_tiles_preserve_full_row_attention(
         packs.append(tuple(tensor.shape))
         return pack(tensor, **kwargs)
 
+    def record_pack_and_decoded(tensor, **kwargs):
+        if tensor.ndim == 4 and tuple(tensor.shape[:2]) == (1, 1) and tensor.shape[-1] == 33:
+            pnq_payload_shapes.append(tuple(tensor.shape))
+        return pack_and_decoded(tensor, **kwargs)
+
     monkeypatch.setattr(lowbit_module, "native_mxfp4_attention_status", lambda device: (True, "fake"))
     monkeypatch.setattr(lowbit_module, "_execute_native_mxfp4_matmul", fake_matmul)
     monkeypatch.setattr(lowbit_module, "mxfp4_uos_pack", record_pack)
+    monkeypatch.setattr(lowbit_module, "_mxfp4_uos_pack_and_decoded", record_pack_and_decoded)
     # 31 keys plus two sinks occupy two physical 32-element PNQ blocks.
     policy = LowBitAttentionPolicy(mode, max_score_elements=64 * tile_rows)
     actual = function(q, k, v, policy=policy, attn_mask=mask, sink=sink,
@@ -219,16 +265,16 @@ def test_native_query_tiles_preserve_full_row_attention(
     assert len({pointer for _, _, pointer in qk}) == 2 * 2
     assert packs.count((2, 4, 5, 8)) == 1
     assert packs.count((2, 2, 31, 8)) == 1
-    pnq_packs = [shape for shape in packs if shape[:2] == (1, 1) and shape[-1] == 33]
-    assert len(pnq_packs) == len(qk)
-    assert all(shape[-2] * 64 <= policy.max_score_elements for shape in pnq_packs)
+    assert all(shape[-2] * 64 <= policy.max_score_elements for shape in pnq_payload_shapes)
     if mode == LowBitMode.MX_FP4_SEQUENCE_V:
         pv = [call for call in calls if call[1] == 7]
         assert len(pv) == len(qk)
         assert len({pointer for _, _, pointer in pv}) == 2 * 2
         assert packs.count((2, 2, 7, 33)) == 1
+        assert len(pnq_payload_shapes) == len(qk)
     else:
         assert len(calls) == len(qk)
+        assert not pnq_payload_shapes
 
 
 @pytest.mark.parametrize(
