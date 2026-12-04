@@ -28,6 +28,8 @@ _ROW_WIDTH = 32
 _MAX_ROWS = 65536 // _ROW_WIDTH
 _BLOCK = 128
 _FUSED_OUTPUT_ROWS = 4
+_FUSED_DW_OUTPUT_ROWS = 16
+_FUSED_DW_REDUCTION_ROWS = 16
 _BF16_MAGNITUDE_LUT_SIZE = 1 << 15
 
 
@@ -151,6 +153,86 @@ if _triton is not None:
 
         if HAS_PRIOR:
             previous = _tl.load(prior_ptr + element_offsets, mask=element_mask, other=0.0)
+            decoded = previous + decoded
+        _tl.store(output_ptr + element_offsets, decoded, mask=element_mask)
+
+
+    @_triton.jit
+    def _mxfp4_dw_fused_block_kernel(
+        x_ptr,
+        dy_ptr,
+        scale_lut_ptr,
+        random_ptr,
+        prior_ptr,
+        output_ptr,
+        K: _tl.constexpr,
+        O: _tl.constexpr,
+        I: _tl.constexpr,
+        HAS_PRIOR: _tl.constexpr,
+        BM: _tl.constexpr,
+        BN: _tl.constexpr,
+        BK: _tl.constexpr,
+    ):
+        output_rows = (
+            _tl.program_id(0) * BM + _tl.arange(0, BM)
+        ).to(_tl.int64)
+        input_columns = (
+            _tl.program_id(1) * BN + _tl.arange(0, BN)
+        ).to(_tl.int64)
+        row_mask = output_rows < O
+        column_mask = input_columns < I
+
+        accumulator = _tl.zeros((BM, BN), _tl.float32)
+        for reduction_start in range(0, K, BK):
+            reduction_rows = reduction_start + _tl.arange(0, BK)
+            reduction_mask = reduction_rows < K
+
+            # Load the saved [K, O] dy rows contiguously, then transpose for
+            # the [O, K] left operand consumed by the native BF16 dot.
+            dy_tile = _tl.load(
+                dy_ptr
+                + reduction_rows[:, None] * O
+                + output_rows[None, :],
+                mask=reduction_mask[:, None] & row_mask[None, :],
+                other=0.0,
+            )
+            x_tile = _tl.load(
+                x_ptr
+                + reduction_rows[:, None] * I
+                + input_columns[None, :],
+                mask=reduction_mask[:, None] & column_mask[None, :],
+                other=0.0,
+            )
+            accumulator = _tl.dot(_tl.trans(dy_tile), x_tile, accumulator)
+
+        element_offsets = (
+            output_rows[:, None] * I + input_columns[None, :]
+        )
+        element_mask = row_mask[:, None] & column_mask[None, :]
+
+        # Match the producer's add_(0.0) before the BF16 leaf cast.
+        accumulator = _tl.where(accumulator == 0.0, 0.0, accumulator)
+        leaf = accumulator.to(_tl.bfloat16).to(_tl.float32)
+        maxima = _tl.max(_tl.abs(leaf), axis=1)
+        magnitude_bits = (
+            maxima.to(_tl.bfloat16)
+            .to(_tl.uint16, bitcast=True)
+            .to(_tl.int32)
+        )
+        row_scale = _tl.load(
+            scale_lut_ptr + magnitude_bits,
+            mask=row_mask,
+            other=1.0,
+        )
+        random = _tl.load(random_ptr + element_offsets, mask=element_mask, other=0.0)
+        decoded = _mxfp4_round_decode(leaf, row_scale[:, None], random)
+
+        if HAS_PRIOR:
+            previous = _tl.load(
+                prior_ptr + element_offsets,
+                mask=element_mask,
+                other=0.0,
+            )
             decoded = previous + decoded
         _tl.store(output_ptr + element_offsets, decoded, mask=element_mask)
 
@@ -335,4 +417,116 @@ def mxfp4_dw_fused_k1_epilogue(
     return output
 
 
-__all__ = ["mxfp4_gradient_epilogue", "mxfp4_dw_fused_k1_epilogue"]
+def mxfp4_dw_fused_block_epilogue(
+    x: torch.Tensor,
+    dy: torch.Tensor,
+    scale_lut: torch.Tensor,
+    random: torch.Tensor,
+    prior: torch.Tensor | None,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    """Fuse an exact-admitted multirow BF16 dW GEMM with MXFP4 accumulation.
+
+    ``x`` and ``dy`` are the already-selected saved operands with shapes
+    ``[K, I]`` and ``[K, O]``, where ``2 <= K <= 256``. Their caller must
+    certify that all nonzero BF16 feature exponents are in ``[-30, 30]`` and
+    that the common-lattice integer bound keeps every FP32 partial sum exact.
+    This proof is required because a different GEMM reduction tree is only
+    equivalent to the reference when every partial sum is exact.
+
+    ``scale_lut`` is the canonical device FP32 table of length 32768 indexed
+    by unsigned BF16 magnitude bits. ``random`` and ``prior`` are flat
+    expert-local ``[O*I]`` slices, and ``output`` is a fresh contiguous
+    ``[O, I]`` FP32 result. ``I`` must be divisible by 32 so each output row
+    aligns with the canonical flat MXFP4 scale and RNG groups. Selection,
+    numerical admission, and random-stream ownership remain with the caller.
+    """
+    if _torch is None or _triton is None:
+        _runtime()
+        raise AssertionError("unreachable")
+
+    if not all(_torch.is_tensor(value) for value in (x, dy, scale_lut, random, output)):
+        raise TypeError("Fused MXFP4 dW operands, LUT, RNG, and output must be tensors.")
+    if prior is not None and not _torch.is_tensor(prior):
+        raise TypeError("Fused MXFP4 dW prior must be a tensor or None.")
+    if x.ndim != 2 or dy.ndim != 2:
+        raise ValueError("Fused MXFP4 dW operands must have shapes [K, I] and [K, O].")
+    reduction_rows, input_width = x.shape
+    dy_rows, output_width = dy.shape
+    if not 2 <= reduction_rows <= 256 or dy_rows != reduction_rows:
+        raise ValueError("Fused MXFP4 dW requires matching 2 <= K <= 256 operands.")
+    if input_width < 1 or input_width % _ROW_WIDTH != 0 or output_width < 1:
+        raise ValueError("Fused MXFP4 dW requires I divisible by 32 and O positive.")
+
+    numel = output_width * input_width
+    if tuple(scale_lut.shape) != (_BF16_MAGNITUDE_LUT_SIZE,):
+        raise ValueError("Fused MXFP4 scale LUT must have 32768 entries.")
+    if tuple(random.shape) != (numel,) or tuple(output.shape) != (output_width, input_width):
+        raise ValueError("Fused MXFP4 RNG and output must match the expert-local [O, I] bank.")
+    if prior is not None and tuple(prior.shape) != (numel,):
+        raise ValueError("Fused MXFP4 prior must be a flat expert-local [O*I] slice.")
+
+    tensors = (
+        (x, dy, scale_lut, random, output)
+        if prior is None
+        else (x, dy, scale_lut, random, prior, output)
+    )
+    if (
+        x.dtype != _torch.bfloat16
+        or dy.dtype != _torch.bfloat16
+        or scale_lut.dtype != _torch.float32
+        or random.dtype != _torch.float32
+    ):
+        raise TypeError("Fused MXFP4 dW requires BF16 operands and FP32 LUT/RNG.")
+    if output.dtype != _torch.float32 or (prior is not None and prior.dtype != _torch.float32):
+        raise TypeError("Fused MXFP4 dW prior and output must use FP32.")
+    if any(tensor.device != x.device for tensor in tensors):
+        raise ValueError("Fused MXFP4 dW tensors must share one CUDA device.")
+    if x.device.type != "cuda":
+        raise ValueError("Fused MXFP4 dW Triton kernel requires CUDA tensors.")
+    if any(not tensor.is_contiguous() for tensor in tensors):
+        raise ValueError("Fused MXFP4 dW tensors must be contiguous.")
+    if any(tensor.requires_grad for tensor in tensors):
+        raise ValueError("Fused MXFP4 dW tensors must not require gradients.")
+    output_storage = output.untyped_storage().data_ptr()
+    if any(
+        tensor.numel() and tensor.untyped_storage().data_ptr() == output_storage
+        for tensor in tensors[:-1]
+    ):
+        raise ValueError("Fused MXFP4 dW output must use fresh storage.")
+
+    capability = _torch.cuda.get_device_capability(x.device)
+    if capability < (8, 0):
+        raise RuntimeError("Fused MXFP4 dW Triton kernel requires CUDA SM80 or newer.")
+
+    prior_ptr = x if prior is None else prior
+    _mxfp4_dw_fused_block_kernel[
+        (
+            _triton.cdiv(output_width, _FUSED_DW_OUTPUT_ROWS),
+            input_width // _ROW_WIDTH,
+        )
+    ](
+        x,
+        dy,
+        scale_lut,
+        random,
+        prior_ptr,
+        output,
+        K=reduction_rows,
+        O=output_width,
+        I=input_width,
+        HAS_PRIOR=prior is not None,
+        BM=_FUSED_DW_OUTPUT_ROWS,
+        BN=_ROW_WIDTH,
+        BK=_FUSED_DW_REDUCTION_ROWS,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return output
+
+
+__all__ = [
+    "mxfp4_gradient_epilogue",
+    "mxfp4_dw_fused_k1_epilogue",
+    "mxfp4_dw_fused_block_epilogue",
+]

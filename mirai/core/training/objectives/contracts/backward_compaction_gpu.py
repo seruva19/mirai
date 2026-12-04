@@ -252,3 +252,120 @@ def test_mxfp4_rank_one_dw_fused_epilogue_cuda_matches_staged_bits():
         absent_reference = absent_prior.reshape(output_width, input_width) + torch.zeros_like(output)
         assert absent.data_ptr() == absent_output.data_ptr()
         assert torch.equal(absent.view(torch.int32), absent_reference.view(torch.int32))
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote GPU lease",
+)
+def test_mxfp4_block_dw_fused_epilogue_cuda_matches_stochastic_reference():
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import _decode_e2m1
+    from mirai.core.training.objectives.fp4_gradient_epilogue_triton import (
+        mxfp4_dw_fused_block_epilogue,
+    )
+    from mirai.core.training.objectives.backward_compaction import (
+        _mxfp4_bf16_dw_exact_bound,
+    )
+    from mirai.core.training.objectives.fp4_training_recipe import (
+        _mxfp4_bf16_scale_lut,
+        stochastic_e2m1,
+    )
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    device = torch.device("cuda")
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("requires CUDA SM80 or newer")
+    root = Path(__file__).resolve().parents[5]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0):
+        output_width, input_width = 7, 96
+        output_scale = torch.tensor(
+            [1, 2, 4, 8, 16, 32, 64], dtype=torch.int32, device=device,
+        )
+        input_scale = torch.tensor([1, 2, 4], dtype=torch.int32, device=device)
+        features = torch.arange(input_width, dtype=torch.int32, device=device)
+        outputs = torch.arange(output_width, dtype=torch.int32, device=device)
+        scale_lut = _mxfp4_bf16_scale_lut(device).contiguous()
+
+        for selected_rows in (2, 17, 256):
+            pair_count = (selected_rows + 1) // 2
+            pairs = torch.arange(pair_count, dtype=torch.int32, device=device)
+            row_ids = torch.arange(selected_rows, dtype=torch.int64, device=device)
+            pair_ids = row_ids // 2
+
+            x_magnitude = (pairs[:, None] * 5 + features[None, :] * 3).remainder(4) + 4
+            x_sign = torch.where(features.remainder(2) == 0, 1, -1)
+            x_lattice = x_magnitude * x_sign[None, :]
+            x_rows = x_lattice * input_scale[features // 32][None, :]
+            x = x_rows.index_select(0, pair_ids).to(torch.bfloat16).contiguous()
+
+            dy_base = (
+                (pairs[:, None] * 3 + outputs[None, :] * 2).remainder(4) + 4
+            ) * output_scale[None, :]
+            opposite_on_even_outputs = torch.where(outputs.remainder(2) == 0, -1, 1)
+            row_direction = torch.where(
+                row_ids.remainder(2)[:, None] == 0,
+                torch.ones_like(row_ids, dtype=torch.int32)[:, None],
+                opposite_on_even_outputs[None, :],
+            )
+            dy_lattice = dy_base.index_select(0, pair_ids) * row_direction
+            if selected_rows % 2:
+                last_row = row_ids == selected_rows - 1
+                dy_lattice = torch.where(
+                    last_row[:, None] & (outputs[None, :].remainder(2) == 0),
+                    0,
+                    dy_lattice,
+                )
+            dy = dy_lattice.to(torch.bfloat16).contiguous()
+            assert _mxfp4_bf16_dw_exact_bound(x, dy)
+
+            # Integer-lattice products keep the selected-row reduction exact before BF16 rounding.
+            products = (
+                dy.to(torch.int32).transpose(0, 1)[:, :, None]
+                * x.to(torch.int32)[None, :, :]
+            )
+            dense_sum = products.sum(dim=1)
+            leaf = dense_sum.to(torch.float32).to(torch.bfloat16).to(torch.float32)
+            assert torch.count_nonzero(leaf) > 0
+            assert torch.count_nonzero(leaf == 0) > 0
+            assert torch.any(leaf > 0) and torch.any(leaf < 0)
+
+            blocks = leaf.reshape(-1, 32)
+            maxima = blocks.abs().amax(dim=1)
+            magnitude_bits = maxima.to(torch.bfloat16).view(torch.uint16).to(torch.int64)
+            scales = scale_lut[magnitude_bits]
+            assert torch.unique(scales[maxima > 0]).numel() > 1
+            normalized = blocks / scales[:, None]
+
+            numel = output_width * input_width
+            offsets = torch.arange(numel, dtype=torch.int32, device=device)
+            random = (offsets * 37 + 13).remainder(97).to(torch.float32) / 97.0
+            random[::11] = 0.5
+            random = random.contiguous()
+            codes = stochastic_e2m1(normalized, random.reshape(-1, 32))
+            decoded = (_decode_e2m1(codes) * scales[:, None]).reshape(
+                output_width, input_width,
+            )
+
+            output = torch.empty((output_width, input_width), dtype=torch.float32, device=device)
+            returned = mxfp4_dw_fused_block_epilogue(
+                x, dy, scale_lut, random, None, output,
+            )
+            assert returned.data_ptr() == output.data_ptr()
+            assert torch.equal(
+                returned.view(torch.int32),
+                decoded.contiguous().view(torch.int32),
+            )
+
+            prior = ((offsets * 13 + 7).remainder(19) - 9).to(torch.float32) * 0.25
+            prior[0] = -0.0
+            prior = prior.contiguous()
+            accumulated_output = torch.empty_like(output)
+            accumulated = mxfp4_dw_fused_block_epilogue(
+                x, dy, scale_lut, random, prior, accumulated_output,
+            )
+            expected_accumulated = prior.reshape(output_width, input_width) + decoded
+            assert accumulated.data_ptr() == accumulated_output.data_ptr()
+            assert torch.equal(
+                accumulated.view(torch.int32),
+                expected_accumulated.contiguous().view(torch.int32),
+            )

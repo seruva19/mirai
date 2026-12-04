@@ -153,6 +153,107 @@ _GROUPED_STAGING_BYTES = 64 * 1024 * 1024
 _GROUPED_BATCH_LIMIT = 16
 _GROUPED_MATRIX_TILE = 512
 _GROUPED_PRODUCER_TILE_ELEMENTS = 4096
+_MXFP4_DW_FUSED_MAX_ROWS = 256
+_MXFP4_DW_EXACT_SUM_LIMIT = 1 << 24
+_MXFP4_DW_MIN_MAGNITUDE = 2.0**-30
+_MXFP4_DW_MAX_MAGNITUDE = 2.0**30
+
+
+def _mxfp4_bf16_row_coefficient_maxima(value: torch.Tensor) -> torch.Tensor | None:
+    """Return per-row maxima of exact BF16 lattice coefficients, or reject.
+
+    A normal BF16 value with floor exponent ``a`` is ``m * 2**(a - 7)``
+    for an integer significand ``m`` in ``[128, 255]``. For a feature whose
+    minimum retained exponent is ``e``, multiplying by ``2**(7 - e)`` gives
+    the exact integer coefficient ``m * 2**(a - e)``. The exponent is read
+    from BF16 bits, and all coefficient arithmetic stays on the operand's
+    device. Feature chunks bound the temporary workspace independently of
+    the projection width.
+    """
+    if (value.ndim != 2 or value.dtype != torch.bfloat16
+            or value.shape[0] < 1 or value.shape[1] < 1):
+        return None
+
+    rows, features = value.shape
+    feature_chunk = max(1, _GROUPED_PRODUCER_TILE_ELEMENTS // rows)
+    row_maxima = torch.zeros((rows,), dtype=torch.float64, device=value.device)
+    all_valid = torch.ones((), dtype=torch.bool, device=value.device)
+    for start in range(0, features, feature_chunk):
+        stop = min(features, start + feature_chunk)
+        chunk = value[:, start:stop].contiguous()
+        magnitude = chunk.float().abs()
+        valid = torch.isfinite(magnitude) & (
+            (magnitude == 0)
+            | ((magnitude >= _MXFP4_DW_MIN_MAGNITUDE)
+               & (magnitude <= _MXFP4_DW_MAX_MAGNITUDE))
+        )
+        all_valid = all_valid & valid.all()
+
+        # All admitted nonzero values are normal. Clearing the sign bit and
+        # reading the biased exponent therefore gives floor(log2(abs(value)))
+        # exactly, without a floating-point log or a host-side approximation.
+        magnitude_bits = chunk.view(torch.int16).to(torch.int32) & 0x7FFF
+        floor_exponents = (magnitude_bits >> 7) - 127
+        nonzero = magnitude != 0
+        feature_has_value = nonzero.any(dim=0)
+        feature_minimum = torch.where(
+            nonzero, floor_exponents, torch.full_like(floor_exponents, 127),
+        ).amin(dim=0)
+        feature_minimum = torch.where(
+            feature_has_value, feature_minimum, torch.zeros_like(feature_minimum),
+        )
+        scale = torch.ldexp(
+            torch.ones_like(feature_minimum, dtype=torch.float64),
+            7 - feature_minimum,
+        )
+        coefficients = magnitude.to(torch.float64) * scale[None, :]
+        row_maxima = torch.maximum(row_maxima, coefficients.amax(dim=1))
+
+    if not bool(all_valid.item()):
+        return None
+    return row_maxima
+
+
+def _mxfp4_bf16_dw_exact_bound(x: torch.Tensor, dy: torch.Tensor) -> bool:
+    """Prove every FP32 partial dW sum exact for one retained expert.
+
+    For each feature, let ``e`` be the minimum floor binary exponent among
+    its nonzero retained magnitudes. A normal BF16 magnitude is
+    ``m * 2**(a - 7)`` for integer ``m`` in ``[128, 255]``; therefore its
+    coefficient ``m * 2**(a - e)`` is an exact integer. The row-wise product
+    of the largest x and dy coefficients bounds every coefficient product
+    for every input/output pair. The sum of those nonnegative row bounds is
+    computed in FP64. Each product has at most 16 significant bits, and any
+    integer sum at or below ``2**24`` is exact in FP64; an integer above the
+    threshold cannot round down across it. Thus the admission comparison is
+    exact even when a rejected bound is too large to represent every low bit.
+
+    For a fixed input/output pair, every product shares the lattice
+    ``2**(e_x + e_dy - 14)``. If the bound is at most ``2**24``, every signed
+    partial sum under any reduction order has an integer coefficient with
+    magnitude at most ``2**24``. All such FP32 sums are exact, as are the
+    BF16 products and multiplication by the shared power of two. The admitted
+    exponent range puts every nonzero product and partial sum inside FP32's
+    normal exponent range, so the power-of-two scaling cannot underflow or
+    overflow. The fused GEMM therefore matches the reference single-chunk
+    FP32 reduction before its BF16 leaf cast, independent of the reduction
+    tree. A larger bound is rejected and uses the staged reference producer.
+    """
+    if (x.ndim != 2 or dy.ndim != 2 or x.shape[0] != dy.shape[0]
+            or x.dtype != torch.bfloat16 or dy.dtype != torch.bfloat16
+            or x.device != dy.device or x.layout != torch.strided
+            or dy.layout != torch.strided or x.shape[0] < 2
+            or x.shape[0] > _MXFP4_DW_FUSED_MAX_ROWS
+            or not x.shape[1] or not dy.shape[1]):
+        return False
+    x_maxima = _mxfp4_bf16_row_coefficient_maxima(x)
+    if x_maxima is None:
+        return False
+    dy_maxima = _mxfp4_bf16_row_coefficient_maxima(dy)
+    if dy_maxima is None:
+        return False
+    bound = (x_maxima * dy_maxima).sum(dtype=torch.float64)
+    return bool((torch.isfinite(bound) & (bound <= _MXFP4_DW_EXACT_SUM_LIMIT)).item())
 
 
 def _native_rank_plan(rows, keep, row_bytes, reserved_bytes):
@@ -321,7 +422,10 @@ class _GroupedNativeGradientTileProducer:
             self._fused_k1_rows[expert] = chosen
         return chosen
 
-    def _reference_single_chunk_fits(self) -> bool:
+    def _reference_single_chunk_fits(self, retained_rows: int = 1) -> bool:
+        """Match ``_compute_span``'s direct-mm staging test for this K."""
+        if retained_rows < 1:
+            return True
         element_bytes = torch.empty((), dtype=self._compute_dtype).element_size()
         for out_start, out_stop, in_start, in_stop in self._spans(
             self.shape[1], self.shape[2], self.max_tile_elements,
@@ -330,14 +434,26 @@ class _GroupedNativeGradientTileProducer:
             width = in_stop - in_start
             output_bytes = rows * width * element_bytes
             row_bytes = (width + rows) * element_bytes
-            # One selected row must fit the reference producer's direct mm path.
-            available = _GROUPED_STAGING_BYTES - 2 * output_bytes - 8
-            if row_bytes <= 0 or available // row_bytes < 1:
+            # _compute_span reserves two outputs and the retained int64 indices
+            # before deciding whether the entire selected reduction is one mm.
+            available = (
+                _GROUPED_STAGING_BYTES - 2 * output_bytes - retained_rows * 8
+            )
+            if row_bytes <= 0 or retained_rows > available // row_bytes:
                 return False
         return True
 
-    def prepare_mxfp4_fused_k1(self) -> dict[int, int | None] | None:
-        """Admit the whole bank before the accumulator draws randomness."""
+    def prepare_mxfp4_fused(
+        self,
+    ) -> tuple[dict[int, int | None], frozenset[int]] | None:
+        """Admit the whole bank before the accumulator previews randomness.
+
+        The returned mapping retains the existing K=0/1 route: ``None`` means
+        the expert contributes no selected row and ``0`` is the single-row
+        kernel's row id. Experts in the second result use the exact-admitted
+        multirow kernel instead. Any failed bank-wide constraint selects the
+        unchanged staged producer for the entire bank.
+        """
         if (self.device.type != "cuda" or self.dtype != torch.bfloat16
                 or self._compute_dtype != torch.float32 or self.shape[2] % 32):
             return None
@@ -355,38 +471,59 @@ class _GroupedNativeGradientTileProducer:
                     or x.device != self.device or dy.device != self.device):
                 return None
 
-        has_selected_rows = any(
-            min(x.shape[0], math.ceil(x.shape[0] * self.fraction)) > 0
-            for x, _dy in self._entries.values()
-        )
-        if has_selected_rows and not self._reference_single_chunk_fits():
-            return None
         self._fused_k1_rows = {}
-        selected_ids: dict[int, int | None] = {expert: None for expert in range(self.shape[0])}
-        # BF16 products within this range are normal and exact in FP32, with
-        # at most 16 significant bits and no reduction-order dependence.
-        lower, upper = 2.0**-30, 2.0**30
+        selected_ids: dict[int, int | None] = {
+            expert: None for expert in range(self.shape[0])
+        }
+        block_experts: set[int] = set()
+        capacity_by_rows: dict[int, bool] = {}
+        lower, upper = _MXFP4_DW_MIN_MAGNITUDE, _MXFP4_DW_MAX_MAGNITUDE
         for expert, (x, dy) in self._entries.items():
             keep = min(x.shape[0], math.ceil(x.shape[0] * self.fraction))
-            if keep > 1:
+            if keep > _MXFP4_DW_FUSED_MAX_ROWS:
                 return None
             chosen = self._selected_rows(x, dy, expert)
             if chosen.numel() != keep:
                 return None
             if not keep:
                 continue
-            x_row = x.detach().index_select(0, chosen).float().abs()
-            dy_row = dy.detach().index_select(0, chosen).float().abs()
-            x_valid = torch.isfinite(x_row) & (
-                (x_row == 0) | ((x_row >= lower) & (x_row <= upper))
-            )
-            dy_valid = torch.isfinite(dy_row) & (
-                (dy_row == 0) | ((dy_row >= lower) & (dy_row <= upper))
-            )
-            if not bool((x_valid.all() & dy_valid.all()).item()):
+            # The fused kernel computes one reduction. Preserve the same
+            # reference admission limit for its actual selected-row count.
+            if keep not in capacity_by_rows:
+                capacity_by_rows[keep] = self._reference_single_chunk_fits(keep)
+            if not capacity_by_rows[keep]:
                 return None
-            selected_ids[expert] = 0
-        return selected_ids
+
+            x_selected = x.detach().index_select(0, chosen).contiguous()
+            dy_selected = dy.detach().index_select(0, chosen).contiguous()
+            if keep == 1:
+                x_magnitude = x_selected.float().abs()
+                dy_magnitude = dy_selected.float().abs()
+                x_valid = torch.isfinite(x_magnitude) & (
+                    (x_magnitude == 0)
+                    | ((x_magnitude >= lower) & (x_magnitude <= upper))
+                )
+                dy_valid = torch.isfinite(dy_magnitude) & (
+                    (dy_magnitude == 0)
+                    | ((dy_magnitude >= lower) & (dy_magnitude <= upper))
+                )
+                if not bool((x_valid.all() & dy_valid.all()).item()):
+                    return None
+                selected_ids[expert] = 0
+                continue
+
+            if not _mxfp4_bf16_dw_exact_bound(x_selected, dy_selected):
+                return None
+            block_experts.add(expert)
+
+        return selected_ids, frozenset(block_experts)
+
+    def prepare_mxfp4_fused_k1(self) -> dict[int, int | None] | None:
+        """Compatibility admission for banks that need only the K=0/1 kernel."""
+        admission = self.prepare_mxfp4_fused()
+        if admission is None or admission[1]:
+            return None
+        return admission[0]
 
     def mxfp4_fused_k1_operands(self, expert: int, selected_id: int | None):
         """Return contiguous, detached kernel operands without copying a bank."""
@@ -405,9 +542,23 @@ class _GroupedNativeGradientTileProducer:
         # index_select copies only the retained row, even when the saved source
         # has noncontiguous strides; the Triton ABI never receives a bank copy.
         return (
-            x.detach().index_select(0, chosen),
-            dy.detach().index_select(0, chosen),
+            x.detach().index_select(0, chosen).contiguous(),
+            dy.detach().index_select(0, chosen).contiguous(),
             0,
+        )
+
+    def mxfp4_fused_block_operands(self, expert: int):
+        """Gather exactly one expert's retained rows for the fused block ABI."""
+        entry = self._entries.get(expert)
+        chosen = self._fused_k1_rows.get(expert) if self._fused_k1_rows is not None else None
+        if (entry is None or chosen is None
+                or not 2 <= chosen.numel() <= _MXFP4_DW_FUSED_MAX_ROWS):
+            raise RuntimeError("fused MXFP4 multirow dW selection is unavailable")
+        x, dy = entry
+        # A compact copy satisfies the kernel ABI without copying unselected rows.
+        return (
+            x.detach().index_select(0, chosen).contiguous(),
+            dy.detach().index_select(0, chosen).contiguous(),
         )
 
     @torch.no_grad()

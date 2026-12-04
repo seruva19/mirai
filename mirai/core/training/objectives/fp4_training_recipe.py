@@ -3,8 +3,8 @@
 References: https://arxiv.org/abs/2607.24953,
 https://arxiv.org/abs/2611.39032, https://arxiv.org/abs/2610.32229,
 https://arxiv.org/abs/2610.24343, https://arxiv.org/abs/2601.22813,
-and https://arxiv.org/abs/2609.33601. These are numerical reference
-operations; they do not implement a fused CUDA producer or an on-chip GEMM.
+and https://arxiv.org/abs/2609.33601. The numerical reference operations
+remain unfused; exact LRMoE dW fusion is an optional, owner-gated Triton path.
 """
 
 from __future__ import annotations
@@ -480,15 +480,26 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
     size = 32
     blocks = (numel + size - 1) // size
     fused_rows = None
+    fused_block_experts: frozenset[int] = frozenset()
     fused_epilogue = None
+    fused_block_epilogue = None
     scale_lut = None
-    prepare_fused = getattr(producer, "prepare_mxfp4_fused_k1", None)
+    prepare_fused = getattr(producer, "prepare_mxfp4_fused", None)
+    prepare_fused_k1 = getattr(producer, "prepare_mxfp4_fused_k1", None)
     trusted = getattr(producer, "_mxfp4_single_pass_token", None) is _TRUSTED_LRMOE_MXFP4_PRODUCER
-    if (triton_epilogue and trusted and callable(prepare_fused)
+    if (triton_epilogue and trusted
+            and (callable(prepare_fused) or callable(prepare_fused_k1))
             and (previous is None or previous.is_contiguous())):
-        fused_rows = prepare_fused()
+        if callable(prepare_fused):
+            admission = prepare_fused()
+            if admission is not None:
+                fused_rows, fused_block_experts = admission
+        else:
+            # This producer contract exposes only the single-row admission map.
+            fused_rows = prepare_fused_k1()
         if fused_rows is not None:
             from mirai.core.training.objectives.fp4_gradient_epilogue_triton import (
+                mxfp4_dw_fused_block_epilogue as fused_block_epilogue,
                 mxfp4_dw_fused_k1_epilogue as fused_epilogue,
             )
 
@@ -504,9 +515,13 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
     prior = None if previous is None else previous.reshape(-1)
 
     if fused_rows is not None:
+        bank_experts = set(range(shape[0]))
         if (fused_epilogue is None or scale_lut is None
                 or len(fused_rows) != shape[0]
-                or set(fused_rows) != set(range(shape[0]))):
+                or set(fused_rows) != bank_experts
+                or not fused_block_experts.issubset(bank_experts)
+                or any(fused_rows[expert] is not None for expert in fused_block_experts)
+                or (fused_block_experts and fused_block_epilogue is None)):
             raise RuntimeError("fused MXFP4 dW admission did not cover the whole bank")
         in_features, out_features = shape[2], shape[1]
         expert_elements = out_features * in_features
@@ -516,21 +531,35 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
         for expert in range(shape[0]):
             start = expert * expert_elements
             stop = start + expert_elements
-            selected_id = fused_rows[expert]
-            if selected_id is None:
-                x, dy, selected_id = empty_x, empty_dy, None
-            else:
-                x, dy, selected_id = producer.mxfp4_fused_k1_operands(expert, selected_id)
             prior_slice = None if prior is None else prior[start:stop]
-            fused_epilogue(
-                x,
-                dy,
-                selected_id,
-                scale_lut,
-                random_flat[start:stop],
-                prior_slice,
-                output[start:stop].view(out_features, in_features),
-            )
+            output_slice = output[start:stop].view(out_features, in_features)
+            if expert in fused_block_experts:
+                x, dy = producer.mxfp4_fused_block_operands(expert)
+                fused_block_epilogue(
+                    x,
+                    dy,
+                    scale_lut,
+                    random_flat[start:stop],
+                    prior_slice,
+                    output_slice,
+                )
+            else:
+                selected_id = fused_rows[expert]
+                if selected_id is None:
+                    x, dy, selected_id = empty_x, empty_dy, None
+                else:
+                    x, dy, selected_id = producer.mxfp4_fused_k1_operands(
+                        expert, selected_id,
+                    )
+                fused_epilogue(
+                    x,
+                    dy,
+                    selected_id,
+                    scale_lut,
+                    random_flat[start:stop],
+                    prior_slice,
+                    output_slice,
+                )
         # Surface asynchronous kernel failures before consuming the preview.
         torch.cuda.current_stream(device).synchronize()
         streams._commit_preview(stream, pending_counter)

@@ -12,12 +12,32 @@ from mirai.core.moe.runtime.routed_gemm import RoutedGroupLayout
 from mirai.core.training.objectives.backward_compaction import (
     BackwardCompaction,
     NativeExpertBank,
+    _mxfp4_bf16_dw_exact_bound,
     active_backward_compaction,
     bind_native_expert_compaction,
     compacted_linear,
     grouped_weight_gradient,
     select_velocity_tokens,
 )
+
+
+def test_mxfp4_multirow_dw_admits_exact_fp32_lattice():
+    # 256 * 255**2 fits FP32's exact integer range. The second feature
+    # shares the same coefficients at a different binary exponent.
+    magnitude = torch.full((256, 1), 255 / 128, dtype=torch.bfloat16)
+    x = torch.cat((magnitude, magnitude * 2**-10), dim=1)
+    dy = magnitude.clone()
+    dy[::2].neg_()
+    assert _mxfp4_bf16_dw_exact_bound(x, dy)
+
+
+def test_mxfp4_multirow_dw_rejects_order_sensitive_and_nonfinite_inputs():
+    # Computing 2**24 + 1 in FP32 before cancellation would lose the 1.
+    x = torch.tensor([[2**24], [1.0], [-2**24]], dtype=torch.bfloat16)
+    dy = torch.ones_like(x)
+    assert not _mxfp4_bf16_dw_exact_bound(x, dy)
+    x[0, 0] = float("nan")
+    assert not _mxfp4_bf16_dw_exact_bound(x, dy)
 
 
 def _expert_pass(fraction, *, step=0, warmup=0):

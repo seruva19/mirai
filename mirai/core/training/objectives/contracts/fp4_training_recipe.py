@@ -859,6 +859,41 @@ def test_triton_gradient_epilogue_failure_preserves_transaction(monkeypatch, fai
         assert calls == []
 
 
+def test_fused_mxfp4_multirow_launch_failure_rolls_back_whole_bank(monkeypatch):
+    from mirai.core.training.objectives import fp4_gradient_epilogue_triton as epilogue
+
+    gradient = torch.ones((2, 1, 32), dtype=torch.bfloat16)
+    producer = _DenseSliceProducer(gradient, 32)
+    producer.prepare_mxfp4_fused = lambda: ({0: None, 1: None}, frozenset({0, 1}))
+    operands = (torch.ones((2, 32), dtype=torch.bfloat16),
+                torch.ones((2, 1), dtype=torch.bfloat16))
+    producer.mxfp4_fused_block_operands = lambda expert: operands
+    launches = []
+
+    def launch(x, dy, scale_lut, random, prior, output):
+        launches.append((random.clone(), prior.clone()))
+        if len(launches) == 2:
+            raise RuntimeError("second expert launch failed")
+        output.fill_(123.0)
+        return output
+
+    monkeypatch.setattr(epilogue, "mxfp4_dw_fused_block_epilogue", launch)
+    streams = RandomStreams(961)
+    accumulator = FP32GradientAccumulator("mxfp4", streams, "lrmoe", triton_epilogue=True)
+    accumulator.add(gradient)
+    prior = accumulator.buffer
+    values = prior.clone()
+    state = streams.state_dict()
+    version = accumulator.transaction_version
+    with pytest.raises(RuntimeError, match="second expert launch failed"):
+        _produce_trusted_lrmoe_tiles(accumulator, producer)
+
+    assert len(launches) == 2 and producer.iterations == 0
+    assert accumulator.buffer is prior and torch.equal(prior, values)
+    assert accumulator.transaction_version == version
+    assert streams.state_dict() == state
+
+
 @pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
 @pytest.mark.parametrize("shape", [(19, 35), (3, 5, 11)])
 def test_canonical_tile_accumulation_bitwise_matches_dense_reference(format, shape):
