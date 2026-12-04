@@ -454,6 +454,7 @@ class TrainingSection:
     batch_size: int = 2
     gradient_accumulation: int = 1
     fp4_training_recipe: str = "off"
+    fp4_lrmoe_triton_epilogue: bool = False
     backward_compaction_mode: str = "off"
     backward_compaction_fraction: float = 1.0
     backward_compaction_warmup_steps: int = 0
@@ -1485,6 +1486,7 @@ class TrainingConfig:
             "batch_size",
             "gradient_accumulation",
             "fp4_training_recipe",
+            "fp4_lrmoe_triton_epilogue",
             "backward_compaction_mode",
             "backward_compaction_fraction",
             "backward_compaction_warmup_steps",
@@ -1554,6 +1556,12 @@ class TrainingConfig:
             "policy_options",
         }
         _forbid_unknown("training", training_table, training_allowed)
+        if not isinstance(
+            training_table.get("fp4_lrmoe_triton_epilogue", False), bool
+        ):
+            raise ConfigError(
+                "training.fp4_lrmoe_triton_epilogue must be a boolean."
+            )
         compaction_warmup_raw = training_table.get("backward_compaction_warmup_steps", 0)
         if isinstance(compaction_warmup_raw, bool) or not isinstance(compaction_warmup_raw, int):
             raise ConfigError("training.backward_compaction_warmup_steps must be an integer.")
@@ -3236,6 +3244,9 @@ class TrainingConfig:
             batch_size=int(training_table.get("batch_size", 2)),
             gradient_accumulation=int(training_table.get("gradient_accumulation", 1)),
             fp4_training_recipe=str(training_table.get("fp4_training_recipe", "off")).strip().lower(),
+            fp4_lrmoe_triton_epilogue=bool(
+                training_table.get("fp4_lrmoe_triton_epilogue", False)
+            ),
             backward_compaction_mode=str(training_table.get("backward_compaction_mode", "off")).strip().lower(),
             backward_compaction_fraction=float(training_table.get("backward_compaction_fraction", 1.0)),
             backward_compaction_warmup_steps=int(training_table.get("backward_compaction_warmup_steps", 0)),
@@ -4124,6 +4135,15 @@ class TrainingConfig:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
         if training.fp4_training_recipe not in {"off", "mxfp4_grad", "nvfp4_grad", "mxfp4_hybrid", "nvfp4_hybrid"}:
             raise ConfigError("training.fp4_training_recipe must be off, mxfp4_grad, nvfp4_grad, mxfp4_hybrid, or nvfp4_hybrid.")
+        if training.fp4_lrmoe_triton_epilogue and (
+            training.fp4_training_recipe != "mxfp4_grad"
+            or training.backward_compaction_mode != "lrmoe"
+        ):
+            raise ConfigError(
+                "training.fp4_lrmoe_triton_epilogue requires "
+                "training.fp4_training_recipe='mxfp4_grad' and "
+                "training.backward_compaction_mode='lrmoe'."
+            )
         if training.fp4_training_recipe != "off" and (
             training.gradient_cpu_offload or training.optimizer_cpu_offload
             or optimizer.in_backward_expert_step

@@ -1,5 +1,8 @@
 """CUDA parity contracts for native selected-expert backward compaction."""
 
+import os
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -105,3 +108,53 @@ def test_native_grouped_mixed_fp4_cuda(monkeypatch, format, dtype, autocast):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the configured remote GPU")
 def test_native_grouped_fp4_fallbacks_cuda(monkeypatch):
     exercise_native_grouped_fp4_fallbacks(monkeypatch, device="cuda")
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the configured exclusive remote GPU lease",
+)
+def test_mxfp4_gradient_epilogue_cuda_matches_stochastic_reference():
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import _decode_e2m1
+    from mirai.core.training.objectives.fp4_training_recipe import stochastic_e2m1
+    from mirai.core.training.objectives.fp4_gradient_epilogue_triton import (
+        mxfp4_gradient_epilogue,
+    )
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    device = torch.device("cuda")
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("requires CUDA SM80 or newer")
+    root = Path(__file__).resolve().parents[5]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0):
+        pattern = torch.tensor(
+            [
+                -0.0, 0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5,
+                5.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            ],
+            dtype=torch.float32,
+            device=device,
+        )
+        bounded = torch.where(pattern.abs() <= 1.5, pattern, 1.5).repeat(2)
+        normalized = torch.stack((bounded, pattern.repeat(2), bounded))
+        scale = torch.tensor((2.0**-127, 1.0, 2.0**127), dtype=torch.float32, device=device)
+        rows = (normalized * scale[:, None]).contiguous()
+        random = torch.full_like(rows, 0.5)
+        random[0, 3] = torch.nextafter(random[0, 3], torch.zeros((), device=device))
+        random[1, 2] = torch.nextafter(random[1, 2], torch.zeros((), device=device))
+        random[1, 3] = 0.5
+        random[2, 4] = torch.nextafter(random[2, 4], torch.zeros((), device=device))
+        valid = 71
+
+        safe_scale = torch.where(scale > 0, scale, torch.ones_like(scale))
+        normalized_reference = rows / safe_scale[:, None]
+        codes = stochastic_e2m1(normalized_reference, random)
+        decoded = (_decode_e2m1(codes) * scale[:, None]).reshape(-1)[:valid]
+
+        actual = mxfp4_gradient_epilogue(rows, scale, random, None, valid=valid)
+        torch.testing.assert_close(actual, decoded, rtol=0, atol=0)
+        assert torch.equal(torch.signbit(actual[:2]), torch.tensor([True, False], device=device))
+
+        prior = torch.linspace(-0.25, 0.25, valid, dtype=torch.float32, device=device)
+        accumulated = mxfp4_gradient_epilogue(rows, scale, random, prior, valid=valid)
+        torch.testing.assert_close(accumulated, prior + decoded, rtol=0, atol=0)

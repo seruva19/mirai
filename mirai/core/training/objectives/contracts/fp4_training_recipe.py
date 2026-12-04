@@ -714,6 +714,151 @@ def _produce_trusted_lrmoe_tiles(accumulator, producer):
     registry.produce(ticket, producer)
 
 
+def test_triton_gradient_epilogue_policy_is_mxfp4_only():
+    assert not FP32GradientAccumulator("mxfp4", RandomStreams(1), "p").triton_epilogue
+    assert FP32GradientAccumulator(
+        "mxfp4", RandomStreams(1), "p", triton_epilogue=True,
+    ).triton_epilogue
+    with pytest.raises(TypeError, match="boolean"):
+        FP32GradientAccumulator(
+            "mxfp4", RandomStreams(1), "p", triton_epilogue=1,
+        )
+    with pytest.raises(ValueError, match="requires MXFP4"):
+        FP32GradientAccumulator("nvfp4", RandomStreams(1), "p", triton_epilogue=True)
+
+
+def test_triton_gradient_epilogue_mock_matches_trusted_lrmoe_reference(monkeypatch):
+    from mirai.core.training.objectives import fp4_gradient_epilogue_triton as triton_epilogue
+
+    monkeypatch.setattr(fp4_recipe, "_GRADIENT_CHUNK_ELEMENTS", 64)
+    calls = []
+
+    def mocked_epilogue(rows, scale, random, prior, *, valid):
+        calls.append((
+            tuple(rows.shape), tuple(scale.shape), tuple(random.shape),
+            None if prior is None else prior.clone(), valid,
+        ))
+        normalized = rows / scale[:, None]
+        codes = fp4_recipe.stochastic_e2m1(normalized, random)
+        decoded = (fp4_recipe._decode_e2m1(codes) * scale[:, None]).reshape(-1)[:valid]
+        return decoded if prior is None else prior + decoded
+
+    monkeypatch.setattr(triton_epilogue, "mxfp4_gradient_epilogue", mocked_epilogue)
+    reference_streams = RandomStreams(941)
+    reference = FP32GradientAccumulator("mxfp4", reference_streams, "lrmoe")
+    fused_streams = RandomStreams(941)
+    fused = FP32GradientAccumulator(
+        "mxfp4", fused_streams, "lrmoe", triton_epilogue=True,
+    )
+    parts = [
+        torch.linspace(-1.5, 2.1, 73),
+        torch.cos(torch.arange(73, dtype=torch.float32) * 0.07),
+    ]
+    first_reference = None
+    for index, part in enumerate(parts):
+        reference.add(part)
+        _produce_trusted_lrmoe_tiles(fused, _DenseSliceProducer(part, 17))
+        assert torch.equal(fused.buffer.view(torch.int32), reference.buffer.view(torch.int32))
+        assert fused.count == reference.count and not fused.overflow
+        assert fused_streams.state_dict() == reference_streams.state_dict()
+        if index == 0:
+            first_reference = reference.buffer.clone()
+
+    assert [call[0] for call in calls] == [(2, 32), (1, 32), (2, 32), (1, 32)]
+    assert [call[1] for call in calls] == [(2,), (1,), (2,), (1,)]
+    assert [call[2] for call in calls] == [(2, 32), (1, 32), (2, 32), (1, 32)]
+    assert [call[4] for call in calls] == [64, 9, 64, 9]
+    assert calls[0][3] is None and calls[1][3] is None
+    assert torch.equal(calls[2][3], first_reference[:64])
+    assert torch.equal(calls[3][3], first_reference[64:])
+
+
+def test_triton_gradient_epilogue_is_not_used_for_dense_or_replay_paths(monkeypatch):
+    from mirai.core.training.objectives import fp4_gradient_epilogue_triton as triton_epilogue
+
+    calls = []
+    monkeypatch.setattr(
+        triton_epilogue,
+        "mxfp4_gradient_epilogue",
+        lambda *args, **kwargs: (calls.append((args, kwargs))
+                                 or torch.zeros(kwargs["valid"], dtype=torch.float32)),
+    )
+    gradient = torch.linspace(-1, 1, 73)
+    expected = FP32GradientAccumulator("mxfp4", RandomStreams(947), "lrmoe")
+    dense = FP32GradientAccumulator(
+        "mxfp4", RandomStreams(947), "lrmoe", triton_epilogue=True,
+    )
+    expected.add(gradient)
+    dense.add(gradient)
+    assert torch.equal(dense.buffer.view(torch.int32), expected.buffer.view(torch.int32))
+    assert calls == []
+
+    expected_tiles = FP32GradientAccumulator("mxfp4", RandomStreams(953), "lrmoe")
+    replay = FP32GradientAccumulator(
+        "mxfp4", RandomStreams(953), "lrmoe", triton_epilogue=True,
+    )
+    expected_tiles.add(gradient)
+    producer = _DenseSliceProducer(gradient, 17)
+    replay.add_tiles(producer)
+    assert producer.iterations == 2
+    assert torch.equal(replay.buffer.view(torch.int32), expected_tiles.buffer.view(torch.int32))
+    assert calls == []
+
+
+@pytest.mark.parametrize("failure", ["normalized_overflow", "unsupported_device"])
+def test_triton_gradient_epilogue_failure_preserves_transaction(monkeypatch, failure):
+    gradient = torch.linspace(-1, 1, 64)
+    streams = RandomStreams(967)
+    accumulator = FP32GradientAccumulator(
+        "mxfp4", streams, "lrmoe", triton_epilogue=True,
+    )
+    accumulator.add(gradient * 0.25)
+    saved_buffer = accumulator.buffer
+    saved_values = saved_buffer.clone()
+    saved_count = accumulator.count
+    saved_state = streams.state_dict()
+    saved_version = accumulator.transaction_version
+    producer_gradient = torch.full((64,), 7.0) if failure == "normalized_overflow" else gradient
+
+    if failure == "normalized_overflow":
+        from mirai.core.training.objectives import fp4_gradient_epilogue_triton as triton_epilogue
+
+        calls = []
+        monkeypatch.setattr(
+            fp4_recipe,
+            "_gradient_scale_from_maxima",
+            lambda maxima, _format: torch.ones_like(maxima),
+        )
+        monkeypatch.setattr(
+            triton_epilogue,
+            "mxfp4_gradient_epilogue",
+            lambda *args, **kwargs: calls.append((args, kwargs)),
+        )
+        message = "stochastic FP4 input exceeds representable range"
+        error = OverflowError
+    else:
+        from mirai.core.training.objectives import fp4_gradient_epilogue_triton as triton_epilogue
+
+        # Exercise the real function's CPU device guard without requiring Triton.
+        monkeypatch.setattr(triton_epilogue, "_torch", torch)
+        monkeypatch.setattr(triton_epilogue, "_triton", object())
+        message = "requires CUDA tensors"
+        error = ValueError
+
+    with pytest.raises(error, match=message):
+        _produce_trusted_lrmoe_tiles(
+            accumulator, _DenseSliceProducer(producer_gradient, 32),
+        )
+
+    assert accumulator.buffer is saved_buffer
+    assert torch.equal(accumulator.buffer.view(torch.int32), saved_values.view(torch.int32))
+    assert accumulator.count == saved_count and not accumulator.overflow
+    assert accumulator.transaction_version == saved_version
+    assert streams.state_dict() == saved_state
+    if failure == "normalized_overflow":
+        assert calls == []
+
+
 @pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
 @pytest.mark.parametrize("shape", [(19, 35), (3, 5, 11)])
 def test_canonical_tile_accumulation_bitwise_matches_dense_reference(format, shape):

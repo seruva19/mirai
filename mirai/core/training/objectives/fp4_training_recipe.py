@@ -448,8 +448,16 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
     streams: RandomStreams,
     *,
     stream: str,
+    triton_epilogue: bool = False,
 ) -> torch.Tensor | None:
     """Accumulate trusted LRMoE dW tiles in one pass using MXFP4 row scales."""
+    epilogue: Callable[..., torch.Tensor] | None = None
+    if triton_epilogue:
+        # Keep Triton optional and import it only for the explicit native path.
+        from mirai.core.training.objectives.fp4_gradient_epilogue_triton import (
+            mxfp4_gradient_epilogue as epilogue,
+        )
+
     shape, device, _dtype, tile_elements, numel = _canonical_producer_metadata(producer)
     size = 32
     blocks = (numel + size - 1) // size
@@ -482,15 +490,30 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
             nonfinite = True
             produced = last
             continue
-        scale = _gradient_scale_from_maxima(rows.abs().amax(dim=1), "mxfp4")
+        maxima = rows.abs().amax(dim=1)
+        scale = _gradient_scale_from_maxima(maxima, "mxfp4")
         safe = torch.where(scale > 0, scale, torch.ones_like(scale))
-        normalized = (rows / safe[:, None]).float()
-        codes = stochastic_e2m1(normalized, random[first:last])
-        decoded = (_decode_e2m1(codes) * scale[:, None]).reshape(-1)[:valid].float()
         start = first * size
-        output[start:start + valid] = (
-            decoded if prior is None else prior[start:start + valid] + decoded
-        )
+        if epilogue is not None:
+            # The fused kernel deliberately omits input range checks. Validate
+            # with one maximum per row, without materializing normalized tiles.
+            if bool(((maxima / safe) > 6.0).any().item()):
+                raise OverflowError("stochastic FP4 input exceeds representable range")
+            prior_chunk = None if prior is None else prior[start:start + valid]
+            output[start:start + valid] = epilogue(
+                rows,
+                scale,
+                random[first:last],
+                prior_chunk,
+                valid=valid,
+            )
+        else:
+            normalized = (rows / safe[:, None]).float()
+            codes = stochastic_e2m1(normalized, random[first:last])
+            decoded = (_decode_e2m1(codes) * scale[:, None]).reshape(-1)[:valid].float()
+            output[start:start + valid] = (
+                decoded if prior is None else prior[start:start + valid] + decoded
+            )
         produced = last
     if produced != blocks:
         raise RuntimeError("canonical gradient producer block coverage is inconsistent")
@@ -545,10 +568,22 @@ def _accumulate_gradient_chunks(gradient: torch.Tensor, previous: torch.Tensor |
 class FP32GradientAccumulator:
     """Own one FP32 buffer until commit or overflow; inputs are per microbatch."""
 
-    def __init__(self, format: str, streams: RandomStreams, stream: str) -> None:
+    def __init__(
+        self,
+        format: str,
+        streams: RandomStreams,
+        stream: str,
+        *,
+        triton_epilogue: bool = False,
+    ) -> None:
         if format not in {"mxfp4", "nvfp4"} or not stream:
             raise ValueError("invalid accumulator policy")
+        if type(triton_epilogue) is not bool:
+            raise TypeError("triton_epilogue must be a boolean")
+        if triton_epilogue and format != "mxfp4":
+            raise ValueError("the Triton gradient epilogue requires MXFP4")
         self.format, self.streams, self.stream = format, streams, stream
+        self.triton_epilogue = triton_epilogue
         self.buffer: torch.Tensor | None = None
         self.count = 0
         self.overflow = False
@@ -602,7 +637,11 @@ class FP32GradientAccumulator:
         if self.buffer is not None and (self.buffer.shape != shape or self.buffer.device != device):
             raise ValueError("microbatch gradient layout changed")
         result = _accumulate_trusted_mxfp4_gradient_tiles(
-            producer, self.buffer, self.streams, stream=self.stream,
+            producer,
+            self.buffer,
+            self.streams,
+            stream=self.stream,
+            triton_epilogue=self.triton_epilogue,
         )
         self._record_tile_result(result)
 

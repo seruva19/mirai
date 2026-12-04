@@ -2692,6 +2692,38 @@
       "promotion_evidence": ""
     },
     {
+      "name": "fp4_lrmoe_triton_epilogue",
+      "kind": "training_policy",
+      "owner": "mirai/core/training/objectives/fp4_training_recipe.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "documentation"
+      ],
+      "symbols": [
+        "_accumulate_trusted_mxfp4_gradient_tiles"
+      ],
+      "config_keys": [
+        "training.fp4_lrmoe_triton_epilogue"
+      ],
+      "disabled_config": {
+        "training.fp4_lrmoe_triton_epilogue": false
+      },
+      "contract_paths": [
+        "mirai/core/training/objectives/contracts/fp4_training_recipe.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/training/objectives/fp4_training_recipe.py",
+      "readme_claim": "MXFP4 LRMoE Triton gradient epilogue",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "fp4_training_stability_and_qad",
       "kind": "training_policy",
       "owner": "mirai/core/training/objectives/fp4_training_recipe.py",

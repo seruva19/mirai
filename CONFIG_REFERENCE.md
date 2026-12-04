@@ -3042,6 +3042,28 @@ The Python reference also exposes transpose-invariant FP4 weight tiles,
 Hadamard/MS-EDEN, and teacher-forced Theseus QAD. The native Theseus policy is
 described under [`policy_options`](#policy_options).
 
+### `fp4_lrmoe_triton_epilogue`
+
+- **Type / default:** bool / `false`
+- **Allowed:** `false`, `true`
+
+Enables the experimental Triton epilogue for the trusted canonical MXFP4
+gradient tile path in native LRMoE selected-expert training. It performs
+stochastic E2M1 rounding, value decoding and FP32 accumulator addition for
+bounded tiles. The existing per-row E8M0 tile-scale reduction and named random
+stream are unchanged; the kernel does not fuse dW GEMM. Generic dense and replay
+producers and NVFP4 accumulation retain their existing paths.
+
+Requires `training.backward_compaction_mode="lrmoe"` and
+`training.fp4_training_recipe="mxfp4_grad"`. CUDA SM80+ and Triton are
+required for the trusted tile path. An incompatible recipe or compaction mode
+is rejected. If a trusted tile requests Triton without Triton installed or on
+unsupported hardware, execution fails explicitly. Other untrusted or dense
+contributions keep their existing path when the flag is enabled. No performance
+or quality improvement is established. Evaluate matched MXFP4 LRMoE runs with
+identical seeds and batches; compare gradients and measure step latency, peak
+VRAM and host RAM on the target workload.
+
 ### `backward_compaction_mode`
 
 - **Type / default:** str / `"off"`

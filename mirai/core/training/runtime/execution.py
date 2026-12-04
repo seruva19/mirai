@@ -142,7 +142,10 @@ def accumulate_training_gradients(
 
         streams = RandomStreams(fp4_seed)
         fp4_accumulators = [FP32GradientAccumulator(fp4_mode.removesuffix("_grad"), streams,
-                                                    f"parameter.{index}")
+                                                    f"parameter.{index}",
+                                                    triton_epilogue=bool(
+                                                        getattr(config_training, "fp4_lrmoe_triton_epilogue", False)
+                                                    ))
                             for index, _ in enumerate(params)]
         if in_backward_experts is None and gradient_buffer is None:
             fp4_producer_targets = tuple(

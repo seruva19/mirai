@@ -805,6 +805,17 @@ configuration and compatibility rules are documented in
   See [`fp4_training_recipe`](CONFIG_REFERENCE.md#fp4_training_recipe)
   for supported execution and evaluation requirements.
   [(papers)](https://arxiv.org/abs/2607.24953)
+- **MXFP4 LRMoE Triton gradient epilogue** — Experimental, default-off Triton
+  path for stochastic E2M1 rounding, MXFP4 decode and FP32 accumulation of
+  trusted canonical gradient tiles in native LRMoE selected-expert training.
+  Enable with `training.fp4_lrmoe_triton_epilogue=true`; it requires
+  `training.fp4_training_recipe=mxfp4_grad` and
+  `training.backward_compaction_mode=lrmoe`. Only trusted canonical MXFP4 tiles
+  use this epilogue; other untrusted, dense/replay and NVFP4 contributions keep
+  their existing paths. It preserves the existing random stream and PyTorch
+  tile-scale reduction and does not fuse dW GEMM. See
+  [`fp4_lrmoe_triton_epilogue`](CONFIG_REFERENCE.md#fp4_lrmoe_triton_epilogue)
+  for supported scope.
 - **Theseus QAD for routed experts** — Experimental, default-off progressive
   teacher-forced distillation for resident LingBot selected-expert training,
   with a plain INT4 projection reference. See
