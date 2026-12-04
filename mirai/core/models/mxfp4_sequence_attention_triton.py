@@ -152,9 +152,10 @@ def _mxfp4_sequence_attention_kernel(
     )
 
     scores = tl.dot_scaled(q, q_scale, "e2m1", k, k_scale, "e2m1")
-    scores = tl.div_rn(scores, math.sqrt(LOGICAL_DIM))
+    # ATen CUDA multiplies by a rounded reciprocal for scalar division.
+    scores = scores * tl.div_rn(1.0, math.sqrt(LOGICAL_DIM))
     if SOFTCAP > 0.0:
-        scores = SOFTCAP * libdevice.tanh(tl.div_rn(scores, SOFTCAP))
+        scores = SOFTCAP * libdevice.tanh(scores * tl.div_rn(1.0, SOFTCAP))
 
     key_visible = key_columns[None, :] < K_ROWS
     if HAS_MASK:
@@ -223,7 +224,9 @@ def _mxfp4_sequence_attention_kernel(
     probability_groups = probabilities.reshape(BM, BN // 32, 32)
     group_max = tl.max(probability_groups, axis=2)
     exponent = tl.ceil(
-        libdevice.log2(tl.where(group_max > 0.0, group_max / 7.25, 1.0))
+        libdevice.log2(
+            tl.where(group_max > 0.0, group_max * tl.div_rn(1.0, 7.25), 1.0)
+        )
     )
     exponent_finite = (
         (exponent == exponent)
@@ -297,7 +300,7 @@ def _mxfp4_sequence_attention_kernel(
         v_scale,
         "e2m1",
     )
-    result = numerator / denominator[:, None]
+    result = tl.div_rn(numerator, denominator[:, None])
     tl.store(
         OUT + query_rows[:, None] * VALUE_ROWS + value_rows[None, :],
         result,
