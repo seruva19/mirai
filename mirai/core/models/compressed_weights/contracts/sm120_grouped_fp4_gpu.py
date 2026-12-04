@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 import torch
@@ -13,6 +14,7 @@ from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import 
     GroupedFP4Payload, grouped_fp8_fp4_native, grouped_fp8_fp4_reference,
     grouped_mxfp8_mxfp4_flashinfer_sm120, grouped_nvfp4_flashinfer_sm120, grouped_nvfp4_reference,
 )
+from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
 
 
 pytestmark = pytest.mark.skipif(
@@ -46,7 +48,13 @@ def test_sm120_mixed_candidate_output_loss_and_gradients(fmt, rule, ends):
     try:
         candidate = grouped_fp8_fp4_native(x, payload, offsets).float() + x.float() @ a @ b
     except RuntimeError as exc:
-        if "requires CUTLASS Operator API" in str(exc) or "no SM120 CUTLASS grouped operator" in str(exc) or "does not support this mixed" in str(exc) or "requires PyTorch FP8" in str(exc):
+        if (
+            "requires CUTLASS Operator API" in str(exc)
+            or "no SM120 CUTLASS grouped operator" in str(exc)
+            or "does not support this mixed" in str(exc)
+            or "requires PyTorch FP8" in str(exc)
+            or "requires Triton Gluon" in str(exc)
+        ):
             if os.environ.get("MIRAI_REQUIRE_SM120_GROUPED_FP8_FP4") == "1":
                 pytest.fail(f"required exact native candidate unavailable: {exc}")
             pytest.skip(f"no exact native candidate: {exc}")
@@ -62,6 +70,74 @@ def test_sm120_mixed_candidate_output_loss_and_gradients(fmt, rule, ends):
     reference_grad = torch.autograd.grad(reference_loss, (xr, ar, br))
     for actual, expected in zip(actual_grad, reference_grad):
         torch.testing.assert_close(actual, expected, rtol=0.06, atol=0.01)
+
+
+@pytest.mark.skipif(
+    os.environ.get("MIRAI_REQUIRE_SM120_MIXED_Q16") != "1",
+    reason="set MIRAI_REQUIRE_SM120_MIXED_Q16=1 for the required native Q16 ISA contract",
+)
+def test_sm120_mixed_q16_candidate_required_output_loss_dx_and_lora_gradients():
+    root = Path(__file__).resolve().parents[5]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0.0):
+        _sm120_mixed_q16_required_contract()
+
+
+def _sm120_mixed_q16_required_contract():
+    if not torch.cuda.is_available():
+        pytest.fail("MIRAI_REQUIRE_SM120_MIXED_Q16=1 requires an available CUDA device")
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.fail("MIRAI_REQUIRE_SM120_MIXED_Q16=1 requires exact CUDA SM120")
+    torch.manual_seed(1733)
+    device = torch.device("cuda")
+    experts, n, k, rank = 3, 13, 128, 4
+    base = torch.randn(n, k, device=device)
+    base[:, 16:32] *= 4
+    base[:, 48:64] *= 0.25
+    base[:, 80:96] *= 2
+    weights = torch.stack((base * 0.25, base, base * 3))
+    parts = [quantize_microscaling("nvfp4", weight) for weight in weights]
+    payload = GroupedFP4Payload(
+        torch.stack([part[0] for part in parts]),
+        torch.stack([part[1] for part in parts]),
+        torch.stack([part[2] for part in parts]),
+        parts[0][3],
+    )
+    local_scales = payload.scales.reshape(experts, n, k // 16)
+    assert payload.global_scales[0] != payload.global_scales[2]
+    assert torch.any(local_scales[0, :, 0] != local_scales[0, :, 1])
+
+    ends = (3, 3, 11)  # Expert 1 is empty; both active expert groups are ragged.
+    offsets = torch.tensor(ends, device=device, dtype=torch.int32)
+    x = torch.randn(ends[-1], k, device=device, dtype=torch.bfloat16, requires_grad=True)
+    xr = x.detach().clone().requires_grad_()
+    lora_a = (torch.randn(experts, k, rank, device=device) / 128).requires_grad_()
+    lora_b = (torch.randn(experts, rank, n, device=device) / 16).requires_grad_()
+    lora_ar = lora_a.detach().clone().requires_grad_()
+    lora_br = lora_b.detach().clone().requires_grad_()
+    starts = (0, *ends[:-1])
+
+    actual_base = grouped_fp8_fp4_native(x, payload, offsets)
+    reference_base = grouped_fp8_fp4_reference(xr, payload, offsets)
+    actual_lora = torch.cat([
+        x[start:stop].float() @ lora_a[expert] @ lora_b[expert]
+        for expert, (start, stop) in enumerate(zip(starts, ends, strict=True))
+        if stop > start
+    ])
+    reference_lora = torch.cat([
+        xr[start:stop].float() @ lora_ar[expert] @ lora_br[expert]
+        for expert, (start, stop) in enumerate(zip(starts, ends, strict=True))
+        if stop > start
+    ])
+    actual = actual_base.float() + actual_lora
+    reference = reference_base.float() + reference_lora
+    torch.testing.assert_close(actual, reference, rtol=0.04, atol=0.4)
+
+    loss, reference_loss = actual.square().mean(), reference.square().mean()
+    torch.testing.assert_close(loss, reference_loss, rtol=0.02, atol=0.02)
+    actual_gradients = torch.autograd.grad(loss, (x, lora_a, lora_b))
+    reference_gradients = torch.autograd.grad(reference_loss, (xr, lora_ar, lora_br))
+    for actual_gradient, reference_gradient in zip(actual_gradients, reference_gradients, strict=True):
+        torch.testing.assert_close(actual_gradient, reference_gradient, rtol=0.06, atol=0.01)
 
 
 def test_sm120_rejects_unaligned_packed_k_before_launch():

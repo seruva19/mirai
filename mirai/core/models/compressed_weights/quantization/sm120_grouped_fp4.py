@@ -15,6 +15,8 @@ import torch
 
 from .microscaling_quant import (
     MicroscalingMeta,
+    _decode_e4m3,
+    _decode_e8m0,
     dequantize_microscaling,
     normalize_nvfp4_scale_rule,
     quantize_microscaling,
@@ -121,7 +123,155 @@ def _ends(boundaries: torch.Tensor, *, rows: int, columns: int, fmt: str) -> Gro
     return layout
 
 
+def _native_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
+    """Run MXFP8 x NVFP4 through two raw Q16 products per Q32 group."""
+    if inputs.device.type != "cuda" or torch.cuda.get_device_capability(inputs.device) != (12, 0):
+        raise RuntimeError("native mixed Q16 FP8/NVFP4 requires CUDA SM120")
+    if inputs.dtype != torch.bfloat16:
+        raise RuntimeError("native mixed Q16 FP8/NVFP4 requires BF16 activations and output")
+    if meta.format != "nvfp4":
+        raise RuntimeError("native mixed Q16 FP8/NVFP4 requires NVFP4 weights")
+    if not GroupedFP4Layout(ends, int(inputs.shape[0]), int(meta.shape[1]), meta.format).row_aligned_payload:
+        raise RuntimeError("native mixed Q16 FP8/NVFP4 requires K divisible by 32")
+    if not all(hasattr(torch, name) for name in ("uint16", "uint32")):
+        raise RuntimeError("native mixed Q16 FP8/NVFP4 requires PyTorch 16-bit and 32-bit unsigned views")
+    with torch.cuda.device(inputs.device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("native mixed Q16 FP8/NVFP4 does not support CUDA graph capture")
+    if not inputs.shape[0]:
+        return inputs.new_empty((0, int(meta.shape[0])))
+
+    try:
+        from .sm120_grouped_fp4_gluon import run_nvfp4_mixed_q16
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("native mixed Q16 FP8/NVFP4 requires Triton Gluon") from exc
+
+    rows, k = map(int, inputs.shape)
+    groups, n = int(codes.shape[0]), int(meta.shape[0])
+    q32_count, q16_count = k // 32, k // 16
+    x_codes, x_scale_codes, _, _ = quantize_microscaling("mxfp8_e4m3", inputs)
+    x_codes = x_codes.reshape(rows, k).contiguous()
+    x_scale_codes = x_scale_codes.reshape(rows, q32_count).contiguous()
+    x_scales = _decode_e8m0(x_scale_codes).contiguous()
+    weight_codes = codes.reshape(groups, n, k // 2).contiguous()
+    local_scales = _decode_e4m3(scales.reshape(groups, n, q16_count))
+    effective_scales = (local_scales * global_scales.reshape(groups, 1, 1)).contiguous()
+
+    active_groups = []
+    start = 0
+    for group, stop in enumerate(ends):
+        if stop > start:
+            active_groups.append((group, start, stop))
+        start = stop
+
+    guard_conditions: dict[str, list[torch.Tensor]] = {
+        "activation": [],
+        "weight_scale": [],
+        "weight_decode": [],
+        "paired_scale": [],
+        "accumulator": [],
+    }
+
+    def record_guard(category: str, condition: torch.Tensor) -> None:
+        guard_conditions[category].append(condition.any().reshape(()))
+
+    x_code_blocks = x_codes.reshape(rows, q32_count, 32)
+    x_abs_codes = x_code_blocks & 0x7F
+    x_has_nan = x_abs_codes == 0x7F
+    x_min_codes = torch.where(x_abs_codes != 0, x_abs_codes, torch.full_like(x_abs_codes, 0xFF)).amin(dim=-1)
+    x_has_nonzero = x_min_codes != 0xFF
+    x_min_codes = torch.where(x_has_nonzero, x_min_codes, torch.zeros_like(x_min_codes))
+    x_max_codes = x_abs_codes.amax(dim=-1)
+    x_min_values = _decode_e4m3(x_min_codes) * x_scales
+    x_max_values = _decode_e4m3(x_max_codes) * x_scales
+    record_guard("activation", ~torch.isfinite(x_scales))
+    record_guard("activation", x_has_nan)
+    record_guard("activation", ~torch.isfinite(x_max_values))
+    record_guard("activation", x_has_nonzero & (x_min_values == 0))
+
+    weight_blocks = weight_codes.reshape(groups, n, q16_count, 8)
+    nonzero_weight = ((weight_blocks & 0x77) != 0).any(dim=-1)
+    float32_limit = float(torch.finfo(torch.float32).max)
+    output_limit = min(float32_limit, float(torch.finfo(inputs.dtype).max)) * 0.5
+    for group, group_start, group_stop in active_groups:
+        local = local_scales[group]
+        effective = effective_scales[group]
+        record_guard("weight_scale", ~torch.isfinite(effective))
+        record_guard("weight_scale", (local != 0) & (effective == 0))
+
+        effective_abs = effective.abs()
+        record_guard("weight_decode", ~torch.isfinite(effective_abs * 6.0))
+        weight_underflow = nonzero_weight[group] & (effective != 0) & ((effective_abs * 0.5) == 0)
+        record_guard("weight_decode", weight_underflow)
+
+        activation_group_scales = x_scales[group_start:group_stop]
+        activation_min = activation_group_scales.amin(dim=0)
+        activation_max = activation_group_scales.amax(dim=0)
+        weight_max = effective_abs.amax(dim=0)
+        weight_min = torch.where(effective_abs > 0, effective_abs, torch.inf).amin(dim=0)
+        paired_max = activation_max.repeat_interleave(2) * weight_max
+        paired_min = activation_min.repeat_interleave(2) * weight_min
+        record_guard("paired_scale", ~torch.isfinite(paired_max))
+        record_guard("paired_scale", weight_min.isfinite() & (paired_min == 0))
+
+        # Bound every FP32 partial-sum prefix with headroom before the BF16 cast.
+        bound = (
+            activation_max.to(torch.float64).amax()
+            * effective_abs.to(torch.float64).amax()
+            * q16_count
+            * 43008.0
+        )
+        record_guard("accumulator", ~torch.isfinite(bound) | (bound >= output_limit))
+
+    guard_messages = (
+        "native mixed Q16 FP8/NVFP4 activation scales cause nonfinite or underflowed values",
+        "native mixed Q16 FP8/NVFP4 local x global weight scales are nonfinite or underflowed",
+        "native mixed Q16 FP8/NVFP4 decoded weight values can overflow or underflow",
+        "native mixed Q16 FP8/NVFP4 activation x weight scales are nonfinite or underflowed",
+        "native mixed Q16 FP8/NVFP4 scale range exceeds the finite accumulator bound",
+    )
+    guard_bits = [torch.stack(conditions).any() for conditions in guard_conditions.values() if conditions]
+    if guard_bits:
+        bit_weights = torch.ones((len(guard_bits),), dtype=torch.int64, device=inputs.device)
+        bit_weights = bit_weights << torch.arange(len(guard_bits), dtype=torch.int64, device=inputs.device)
+        failure_mask = int((torch.stack(guard_bits).to(torch.int64) * bit_weights).sum().item())
+        if failure_mask:
+            for bit, message in enumerate(guard_messages):
+                if failure_mask & (1 << bit):
+                    raise RuntimeError(message)
+
+    work_items = []
+    start = 0
+    for group, stop in enumerate(ends):
+        for tile_start in range(start, stop, 16):
+            work_items.append((group, tile_start, stop))
+        start = stop
+    if not work_items:
+        raise RuntimeError("native mixed Q16 FP8/NVFP4 has routed rows but no nonempty expert tiles")
+    if len(work_items) > 2**31 - 1 or (n + 7) // 8 > 65535:
+        raise RuntimeError("native mixed Q16 FP8/NVFP4 launch grid exceeds CUDA grid limits")
+
+    work = torch.tensor(work_items, dtype=torch.int64, device=inputs.device).contiguous()
+    output = torch.empty((rows, n), dtype=torch.float32, device=inputs.device)
+    run_nvfp4_mixed_q16(
+        inputs,
+        x_codes,
+        x_scales,
+        weight_codes,
+        effective_scales,
+        work,
+        output,
+    )
+    return output.to(inputs.dtype)
+
+
 def _native_forward(inputs, codes, scales, global_scales, meta, ends):
+    if meta.format == "nvfp4":
+        return _native_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends)
+    return _cutlass_native_forward(inputs, codes, scales, global_scales, meta, ends)
+
+
+def _cutlass_native_forward(inputs, codes, scales, global_scales, meta, ends):
     """Discover and run only a provider-declared SM120 mixed-operand operator."""
     if inputs.device.type != "cuda" or torch.cuda.get_device_capability(inputs.device) != (12, 0):
         raise RuntimeError("native grouped FP8/FP4 requires CUDA SM120")
@@ -402,7 +552,7 @@ def grouped_fp8_fp4_reference(
 def grouped_fp8_fp4_native(
     inputs: torch.Tensor, payload: GroupedFP4Payload, boundaries: torch.Tensor,
 ) -> torch.Tensor:
-    """Run an exact matching SM120 CUTLASS candidate or raise without fallback."""
+    """Run an exact matching SM120 mixed-operand provider or raise without fallback."""
     return _grouped_fp8_fp4(inputs, payload, boundaries, native=True)
 
 

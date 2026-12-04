@@ -125,6 +125,17 @@ def _triton_importable() -> bool:
     return importlib.util.find_spec("triton") is not None
 
 
+def _triton_gluon_importable() -> bool:
+    if not _triton_importable():
+        return False
+    try:
+        from triton.experimental import gluon  # noqa: F401
+        from triton.experimental.gluon import language  # noqa: F401
+    except (ImportError, OSError):
+        return False
+    return True
+
+
 def grouped_mm_op():
     """Return the grouped-mm callable, preferring the PUBLIC name.
 
@@ -290,9 +301,20 @@ def probe_backend(name: str, *, device=None) -> BackendProbe:
             return BackendProbe(name, False, "sm120_grouped_fp8_fp4 requires a CUDA device")
         if _cuda_capability(device) != (12, 0):
             return BackendProbe(name, False, "sm120_grouped_fp8_fp4 requires CUDA SM120")
-        if importlib.util.find_spec("cutlass") is None:
-            return BackendProbe(name, False, "sm120_grouped_fp8_fp4 requires CUTLASS Operator API")
-        return BackendProbe(name, True, "SM120 detected; the exact operator is discovered at execution")
+        cutlass_available = importlib.util.find_spec("cutlass") is not None
+        gluon_available = _triton_gluon_importable()
+        if not cutlass_available and not gluon_available:
+            return BackendProbe(
+                name, False,
+                "sm120_grouped_fp8_fp4 requires CUTLASS Operator API or Triton Gluon",
+            )
+        providers = "CUTLASS" if cutlass_available else "Triton Gluon"
+        if cutlass_available and gluon_available:
+            providers = "CUTLASS or Triton Gluon"
+        return BackendProbe(
+            name, True,
+            f"SM120 and {providers} detected; weight-format support is validated at execution",
+        )
     if name in {"sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4"}:
         if device is not None and getattr(device, "type", None) != "cuda":
             return BackendProbe(name, False, f"{name} requires a CUDA device")

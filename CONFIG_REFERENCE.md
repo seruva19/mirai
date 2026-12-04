@@ -6605,12 +6605,13 @@ uniform FP4 weights, `expert_weight_access="active_dequant"` or
 autograd, and disabled routed-GEMM fusion. It does not select a native SM120
 grouped mixed-precision kernel.
 
-`sm120_grouped_fp8_fp4` requests the same routed operation from a CUTLASS
-Operator API provider on CUDA SM120. It requires BF16 activations and output,
-row-aligned input channels divisible by 32, and a provider that advertises the
-exact mixed operand types, scale layouts, epilogue, boundaries, and SM120 target. NVFP4 uses the stored
-per-expert global scale as a decode multiplier. Missing operators or unsupported
-layouts fail explicitly. The optional CUTLASS package is imported on use.
+`sm120_grouped_fp8_fp4` requests native mixed grouped GEMM on CUDA SM120. It
+requires BF16 activations and output and row-aligned input channels divisible
+by 32. MXFP4 uses a compatible CUTLASS Operator API provider. NVFP4 uses a
+Triton Gluon kernel with two mixed tensor-core products per 32-channel tile so
+each 16-channel weight block retains its own scale and the stored expert global
+scale. Providers are imported on use. Missing operators, unsupported layouts,
+and unsafe numerical ranges fail explicitly.
 
 `sm120_flashinfer_mxfp8_mxfp4` is an experimental, forward-only grouped
 MXFP8-by-MXFP4 backend using [FlashInfer 0.7.6](https://docs.flashinfer.ai/generated/flashinfer.gemm.group_gemm_mxfp8_mxfp4_nt_groupwise.html).
