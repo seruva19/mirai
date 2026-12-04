@@ -1242,3 +1242,74 @@ def test_cuda_flex_rejects_unsupported_inputs_with_lease():
             mask[0, 0] = float("inf")
             with pytest.raises(ValueError, match="positive infinity"):
                 block_sparse_attention(request, value, lambda _: plan, scheduler=planner, attn_mask=mask)
+
+
+@pytest.mark.skipif(os.environ.get("MIRAI_RUN_BSA_GPU") != "1" or not torch.cuda.is_available(),
+                    reason="requires an exclusive GPU lease")
+def test_cuda_hva_anchor_assignment_matches_local_reference_with_lease():
+    from mirai.core.models.hva_anchor_triton import hva_anchor_assign
+    from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+    root = Path(__file__).resolve().parents[4]
+    with acquire_gpu_lease(lock_path=str(resolve_lease_lock_path(root)), timeout_seconds=0), torch.no_grad():
+        if torch.cuda.get_device_capability()[0] < 8:
+            pytest.skip("HVA anchor Triton assignment requires SM80 or newer")
+
+        def reference(data, centers, grid, block):
+            cell_grid = tuple((size + tile - 1) // tile for size, tile in zip(grid, block))
+            center_axes = [torch.arange(size, device="cuda") for size in cell_grid]
+            center_coords = torch.stack(torch.meshgrid(*center_axes, indexing="ij"), dim=-1).reshape(-1, 3)
+            token_axes = [torch.arange(size, device="cuda") for size in grid]
+            token_coords = torch.stack(torch.meshgrid(*token_axes, indexing="ij"), dim=-1).reshape(-1, 3)
+            home = torch.div(token_coords, torch.tensor(block, device="cuda"), rounding_mode="floor")
+            local = (home[:, None, :] - center_coords[None, :, :]).abs().amax(-1) <= 1
+            assert int(local.sum(dim=-1).max()) <= 27
+            distances = torch.cdist(data, centers).masked_fill(~local, float("inf"))
+            labels = distances.argmin(-1)
+            ordered = distances.topk(min(2, centers.shape[0]), largest=False).values
+            nearest = ordered[:, 0]
+            second = (ordered[:, 1] if centers.shape[0] > 1
+                      else torch.full_like(nearest, float("inf")))
+            return labels, nearest, second
+
+        ragged_grid, ragged_block, features = (5, 5, 5), (2, 2, 2), 5
+        cell_grid = tuple((size + tile - 1) // tile for size, tile in zip(ragged_grid, ragged_block))
+        center_count = cell_grid[0] * cell_grid[1] * cell_grid[2]
+        feature_offsets = torch.arange(features, device="cuda", dtype=torch.float32) * 0.125
+        centers = (torch.arange(center_count, device="cuda", dtype=torch.float32)[:, None] * 0.5
+                   + feature_offsets[None, :]).contiguous()
+        token_axes = [torch.arange(size, device="cuda") for size in ragged_grid]
+        token_coords = torch.stack(torch.meshgrid(*token_axes, indexing="ij"), dim=-1).reshape(-1, 3)
+        home = torch.div(token_coords, torch.tensor(ragged_block, device="cuda"), rounding_mode="floor")
+        home_index = (home[:, 0] * cell_grid[1] + home[:, 1]) * cell_grid[2] + home[:, 2]
+        noise = ((torch.arange(home_index.numel(), device="cuda", dtype=torch.float32) % 3) + 1)[:, None] * 0.0625
+        ragged_data = (centers[home_index] + noise).contiguous()
+
+        singleton_grid, singleton_block = (1, 1, 1), (2, 2, 2)
+        singleton_data = torch.tensor([[0.25, -0.5, 0.75]], device="cuda", dtype=torch.float32)
+        singleton_centers = torch.zeros((1, 3), device="cuda", dtype=torch.float32)
+
+        tie_grid, tie_block = (1, 1, 2), (1, 1, 1)
+        tie_data = torch.ones((2, 1), device="cuda", dtype=torch.float32)
+        tie_centers = torch.tensor([[0.0], [2.0]], device="cuda", dtype=torch.float32)
+
+        cases = (
+            (ragged_data, centers, ragged_grid, ragged_block, home_index),
+            (singleton_data, singleton_centers, singleton_grid, singleton_block, None),
+            (tie_data, tie_centers, tie_grid, tie_block, torch.zeros((2,), device="cuda", dtype=torch.long)),
+        )
+        outputs = []
+        for data, centers, grid, block, expected_labels in cases:
+            labels, nearest, second = hva_anchor_assign(data, centers, grid=grid, block=block)
+            reference_labels, reference_nearest, reference_second = reference(data, centers, grid, block)
+            assert torch.equal(labels, reference_labels)
+            torch.testing.assert_close(nearest, reference_nearest, rtol=1e-5, atol=5e-4)
+            torch.testing.assert_close(second, reference_second, rtol=1e-5, atol=5e-4)
+            if expected_labels is not None:
+                assert torch.equal(labels, expected_labels)
+            outputs.append((labels, nearest, second))
+        tie_labels, tie_nearest, tie_second = outputs[2]
+        assert torch.equal(tie_labels, torch.zeros((2,), device="cuda", dtype=torch.long))
+        assert torch.equal(tie_nearest, torch.ones((2,), device="cuda", dtype=torch.float32))
+        assert torch.equal(tie_second, torch.ones((2,), device="cuda", dtype=torch.float32))
+        assert torch.isposinf(outputs[1][2]).all()

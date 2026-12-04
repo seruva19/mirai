@@ -319,6 +319,135 @@ def test_hva_gqa_shares_k_clustering_and_preserves_anchor_cadence(monkeypatch):
     assert all(state._states[key].step == 5 for key in cond_keys)
 
 
+def test_hva_triton_policy_uses_mocked_anchor_dispatch_and_matches_torch(monkeypatch):
+    from mirai.core.models import block_sparse_video_attention as bsa
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+
+    q, k, v = _inputs()
+    layout = _layout()
+    calls = []
+
+    def mocked_assign(data, centers, *, grid, block):
+        calls.append((grid, block))
+        dims = tuple(math.ceil(grid[index] / block[index]) for index in range(3))
+        axes = [torch.arange(size, device=data.device) for size in dims]
+        center_coords = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
+        axes = [torch.arange(size, device=data.device) for size in grid]
+        token_coords = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
+        home = torch.div(token_coords, torch.tensor(block, device=data.device), rounding_mode="floor")
+        local = (home[:, None, :] - center_coords[None, :, :]).abs().amax(-1) <= 1
+        distances = torch.cdist(data, centers).masked_fill(~local, float("inf"))
+        labels = distances.argmin(-1)
+        if centers.shape[0] > 1:
+            nearest = distances.topk(2, largest=False).values
+            first, second = nearest[:, 0], nearest[:, 1]
+        else:
+            first = distances[:, 0]
+            second = torch.full_like(first, float("inf"))
+        return labels, first, second
+
+    monkeypatch.setattr(bsa, "_dispatch_hva_anchor_triton", mocked_assign)
+    torch_run = BlockSparseRun(BlockSparsePolicy("hva"), seed=13)
+    triton_run = BlockSparseRun(BlockSparsePolicy("hva", hva_anchor_backend="triton"), seed=13)
+    for step in (0, 1, 3, 4, 5):
+        outputs = []
+        for run in (torch_run, triton_run):
+            run.begin_branch(step, "cond")
+            try:
+                outputs.append(run.attention(q + step * 0.01, k, v, layout=layout, layer=2))
+            finally:
+                run.end_branch()
+        assert torch.equal(outputs[0], outputs[1])
+        assert torch_run.state._states.keys() == triton_run.state._states.keys()
+        for key in torch_run.state._states:
+            reference = torch_run.state._states[key]
+            candidate = triton_run.state._states[key]
+            assert torch.equal(reference.labels, candidate.labels)
+            assert torch.equal(reference.subset, candidate.subset)
+            assert torch.equal(reference.centers, candidate.centers)
+            assert reference.step == candidate.step == step
+
+    # Steps 0, 3 (gap), and 4 (interval) are anchors; steps 1 and 5 reuse subsets.
+    assert len(calls) == 3 * len(layout.samples) * (q.shape[1] + k.shape[1])
+    assert BlockSparsePolicy("hva", hva_anchor_backend="triton").hva_anchor_backend == "triton"
+    with pytest.raises(ValueError, match="require HVA mode"):
+        BlockSparsePolicy("spade", hva_anchor_backend="triton")
+    with pytest.raises(ValueError, match="without a selector"):
+        BlockSparsePolicy("hva", selector="park", hva_anchor_backend="triton")
+
+
+def test_hva_triton_dispatch_fails_closed_and_picker_rolls_back(monkeypatch):
+    import builtins
+
+    from mirai.core.models import block_sparse_video_attention as bsa
+
+    with pytest.raises(ValueError, match="require CUDA"):
+        bsa._require_hva_triton_device(torch.device("cpu"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (7, 5))
+    with pytest.raises(ValueError, match="SM80"):
+        bsa._require_hva_triton_device(torch.device("cuda"))
+
+    original_import = builtins.__import__
+
+    def missing_kernel(name, *args, **kwargs):
+        if name == "mirai.core.models.hva_anchor_triton":
+            raise ImportError("mock missing Triton kernel")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", missing_kernel)
+    with pytest.raises(RuntimeError, match="assignment is unavailable"):
+        bsa._load_hva_anchor_assign()
+    monkeypatch.setattr(builtins, "__import__", original_import)
+
+    monkeypatch.setattr(bsa, "_require_hva_triton_device", lambda _device: None)
+    data = torch.zeros(2, 3)
+    centers = torch.zeros(1, 3)
+
+    def sentinel_labels(*_args, **_kwargs):
+        return (torch.full((2,), -1, dtype=torch.long), torch.ones(2), torch.full((2,), float("inf")))
+
+    monkeypatch.setattr(bsa, "_load_hva_anchor_assign", lambda: sentinel_labels)
+    with pytest.raises(ValueError, match="outside the center range"):
+        bsa._dispatch_hva_anchor_triton(data, centers, grid=(1, 1, 2), block=(1, 1, 1))
+
+    def valid_infinite_second(*_args, **_kwargs):
+        return (torch.zeros(2, dtype=torch.long), torch.ones(2), torch.full((2,), float("inf")))
+
+    monkeypatch.setattr(bsa, "_load_hva_anchor_assign", lambda: valid_infinite_second)
+    _, _, second = bsa._dispatch_hva_anchor_triton(data, centers, grid=(1, 1, 2), block=(1, 1, 1))
+    assert torch.isinf(second).all()
+
+    q, k, _ = _inputs()
+    layout = _layout()
+    state = HVAState("clip", max_entries=64, max_tokens=1000)
+    picker = HVAPicker(state, block=(1, 2, 2), anchor_interval=2, anchor_backend="triton")
+    calls = 0
+    fail = False
+
+    def fail_after_partial_update(data, centers, *, grid, block):
+        nonlocal calls, fail
+        calls += 1
+        if fail and calls == 3:
+            raise RuntimeError("mock kernel failure")
+        labels = torch.zeros(data.shape[0], dtype=torch.long, device=data.device)
+        first = torch.ones(data.shape[0], dtype=torch.float32, device=data.device)
+        second = torch.full_like(first, 2.0)
+        return labels, first, second
+
+    monkeypatch.setattr(bsa, "_dispatch_hva_anchor_triton", fail_after_partial_update)
+    request = BlockSparseRequest(q, k, layout, step=0, branch="cond", clip="clip")
+    picker(request)
+    before = dict(state._states)
+    assert before and all(entry.step == 0 for entry in before.values())
+    calls = 0
+    fail = True
+    request = BlockSparseRequest(q, k, layout, step=2, branch="cond", clip="clip")
+    with pytest.raises(RuntimeError, match="mock kernel failure"):
+        picker(request)
+    assert state._states == before
+    assert all(entry.step == 0 for entry in state._states.values())
+
+
 def test_hva_gqa_state_isolated_by_branch_layer_sample_and_head():
     q, k, _ = _inputs()
     layout = _layout()

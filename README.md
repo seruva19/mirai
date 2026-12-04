@@ -150,6 +150,10 @@ configuration and compatibility rules are documented in
   [(BASA paper)](https://arxiv.org/abs/2610.08772)
 - **Block-sparse video attention reference** — Experimental, default-off eager
   AB, HVA and SPADE selectors for bounded LingBot, Agnes, and MAGI-2 preview inference.
+- **Triton HVA anchor assignment** — Experimental, default-off CUDA backend for
+  HVA's existing 3-D neighborhood of up to 27 centroid cells. It requires
+  `inference.hva_anchor_backend="triton"`, HVA mode with no selector, CUDA
+  SM80+, and Triton.
 - **Modular attention selector reference** — Optional PARK, GSRS, iCATS, WEST,
   MC-Sparse, PSA and EG-Sparse selectors for bounded LingBot, Agnes and MAGI-2 preview inference.
   [(AB)](https://arxiv.org/abs/2610.39663),

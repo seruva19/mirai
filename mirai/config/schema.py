@@ -402,6 +402,7 @@ class InferenceConfig:
     diffusion_cache_threshold: float = 0.0
     diffusion_cache_max_reuse: int = 1
     sparse_attention_mode: str = "dense"
+    hva_anchor_backend: str = "torch"
     sparse_attention_density: float = 0.5
     sparse_attention_selector: str = "none"
     sparse_attention_west_prior_path: str = ""
@@ -904,6 +905,7 @@ class TrainingConfig:
                 "diffusion_cache_threshold",
                 "diffusion_cache_max_reuse",
                 "sparse_attention_mode",
+                "hva_anchor_backend",
                 "sparse_attention_density",
                 "sparse_attention_selector",
                 "sparse_attention_west_prior_path",
@@ -1204,6 +1206,7 @@ class TrainingConfig:
                 f"got '{cfg_mode}'."
             )
         sparse_mode = str(inference_table.get("sparse_attention_mode", "dense")).strip().lower()
+        hva_anchor_backend = inference_table.get("hva_anchor_backend", "torch")
         sparse_density = inference_table.get("sparse_attention_density", 0.5)
         selector = inference_table.get("sparse_attention_selector", "none")
         west_prior = inference_table.get("sparse_attention_west_prior_path", "")
@@ -1216,6 +1219,8 @@ class TrainingConfig:
         if not isinstance(selector, str) or not isinstance(west_prior, str):
             raise ConfigError("Sparse-attention selector and WEST prior path must be strings.")
         selector, west_prior = selector.strip().lower(), west_prior.strip()
+        if not isinstance(hva_anchor_backend, str):
+            raise ConfigError("inference.hva_anchor_backend must be 'torch' or 'triton'.")
         west_prior = _validate_no_control_path("inference.sparse_attention_west_prior_path", west_prior)
         esea_schedule_path = inference_table.get("esea_schedule_path", "")
         if not isinstance(esea_schedule_path, str):
@@ -1236,6 +1241,13 @@ class TrainingConfig:
         sparse_window_1d = inference_table.get("sparse_attention_window_1d", 256)
         if sparse_mode not in {"dense", "basa", "ab_sparse", "hva", "spade"} or sparse_layout not in {"3d", "1d"}:
             raise ConfigError("Invalid inference sparse-attention mode or layout.")
+        if hva_anchor_backend not in {"torch", "triton"}:
+            raise ConfigError("inference.hva_anchor_backend must be 'torch' or 'triton'.")
+        if hva_anchor_backend == "triton" and (sparse_mode != "hva" or selector != "none"):
+            raise ConfigError(
+                "inference.hva_anchor_backend='triton' requires "
+                "sparse_attention_mode='hva' and sparse_attention_selector='none'."
+            )
         if type(sparse_density) not in {int, float} or not 0 < sparse_density <= 1:
             raise ConfigError("inference.sparse_attention_density must be in (0, 1].")
         if selector not in ("none", *SELECTORS):
@@ -4456,6 +4468,7 @@ class TrainingConfig:
                 diffusion_cache_threshold=float(diffusion_threshold),
                 diffusion_cache_max_reuse=diffusion_max_reuse,
                 sparse_attention_mode=sparse_mode,
+                hva_anchor_backend=hva_anchor_backend,
                 sparse_attention_density=float(sparse_density),
                 sparse_attention_selector=selector,
                 sparse_attention_west_prior_path=west_prior,

@@ -28,6 +28,7 @@ class BlockSparsePolicy:
     west_prior_path: str = ""
     execution_planner: str = "off"
     execution_profile_path: str = ""
+    hva_anchor_backend: str = "torch"
 
     def __post_init__(self) -> None:
         if self.mode not in {"ab_sparse", "hva", "spade"}:
@@ -44,6 +45,10 @@ class BlockSparsePolicy:
                 or any(ch in self.execution_profile_path for ch in "\n\r\t")
                 or self.execution_profile_path and self.execution_planner != "tessera"):
             raise ValueError("Invalid block-sparse execution planner or profile.")
+        if not isinstance(self.hva_anchor_backend, str) or self.hva_anchor_backend not in {"torch", "triton"}:
+            raise ValueError("Unknown HVA anchor assignment backend.")
+        if self.hva_anchor_backend == "triton" and (self.mode != "hva" or self.selector != "none"):
+            raise ValueError("Triton HVA anchors require HVA mode without a selector.")
 
 
 @dataclass(frozen=True)
@@ -351,6 +356,55 @@ class _ClusterState:
     centers: torch.Tensor
 
 
+def _dispatch_hva_anchor_triton(
+    data: torch.Tensor,
+    centers: torch.Tensor,
+    *,
+    grid: tuple[int, int, int],
+    block: tuple[int, int, int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _require_hva_triton_device(data.device)
+    if centers.device != data.device:
+        raise ValueError("Triton HVA anchors require matching CUDA tensors.")
+    if (data.dtype != torch.float32 or centers.dtype != torch.float32
+            or not data.is_contiguous() or not centers.is_contiguous()):
+        raise ValueError("Triton HVA anchors require contiguous FP32 tensors.")
+    hva_anchor_assign = _load_hva_anchor_assign()
+    result = hva_anchor_assign(data, centers, grid=grid, block=block)
+    if not isinstance(result, tuple) or len(result) != 3:
+        raise ValueError("Triton HVA anchors returned an invalid result tuple.")
+    labels, nearest_distance, second_distance = result
+    expected_shape = (data.shape[0],)
+    if (not isinstance(labels, torch.Tensor) or labels.shape != expected_shape
+            or labels.dtype != torch.long or labels.device != data.device):
+        raise ValueError("Triton HVA anchors returned invalid labels.")
+    if any(not isinstance(distance, torch.Tensor) or distance.shape != expected_shape
+           or distance.dtype != torch.float32 or distance.device != data.device
+           for distance in (nearest_distance, second_distance)):
+        raise ValueError("Triton HVA anchors returned invalid distances.")
+    if labels.numel() and bool(((labels < 0) | (labels >= centers.shape[0])).any()):
+        raise ValueError("Triton HVA anchors returned a label outside the center range.")
+    if any(bool((torch.isnan(distance) | (distance < 0)).any())
+           for distance in (nearest_distance, second_distance)):
+        raise ValueError("Triton HVA anchors returned an invalid distance value.")
+    return labels, nearest_distance, second_distance
+
+
+def _require_hva_triton_device(device: torch.device) -> None:
+    if device.type != "cuda":
+        raise ValueError("Triton HVA anchors require CUDA tensors.")
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        raise ValueError("Triton HVA anchors require CUDA SM80 or newer.")
+
+
+def _load_hva_anchor_assign():
+    try:
+        from mirai.core.models.hva_anchor_triton import hva_anchor_assign
+    except (ImportError, RuntimeError) as exc:
+        raise RuntimeError("Triton HVA anchor assignment is unavailable.") from exc
+    return hva_anchor_assign
+
+
 class HVAState:
     """Transient, bounded assignments for a single explicitly identified clip."""
 
@@ -369,10 +423,13 @@ class HVAState:
 
     def update(self, x: torch.Tensor, grid: tuple[int, int, int], block: tuple[int, int, int],
                *, key: tuple, step: int, anchor_interval: int, subset_fraction: float,
-               indices: torch.Tensor, lineage: tuple = ()) -> torch.Tensor:
+               indices: torch.Tensor, lineage: tuple = (), anchor_backend: str = "torch") -> torch.Tensor:
         if type(lineage) is not tuple:
             raise ValueError("HVA state lineage must be a tuple.")
-        signature = (grid, block, tuple(x.shape), str(x.dtype), str(x.device), tuple(indices.tolist()), lineage)
+        if not isinstance(anchor_backend, str) or anchor_backend not in {"torch", "triton"}:
+            raise ValueError("Unknown HVA anchor assignment backend.")
+        signature = (grid, block, tuple(x.shape), str(x.dtype), str(x.device), tuple(indices.tolist()),
+                     lineage, anchor_backend)
         old = self._states.get(key)
         if old is not None and (old.signature != signature or step <= old.step):
             raise ValueError("HVA state lineage changed or the step did not advance.")
@@ -388,21 +445,27 @@ class HVAState:
             lattice = torch.arange(x.shape[0], device=x.device).reshape(grid)
             blocks = _blocks(lattice.reshape(-1), grid, block)
             centers = torch.stack([data[index].mean(0) for index in blocks])
-            dims = tuple(math.ceil(grid[i] / block[i]) for i in range(3))
-            axes = [torch.arange(size, device=x.device) for size in dims]
-            center_coords = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
-            axes = [torch.arange(size, device=x.device) for size in grid]
-            token_coords = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
-            home = torch.div(token_coords, torch.tensor(block, device=x.device), rounding_mode="floor")
-            local = (home[:, None, :] - center_coords[None, :, :]).abs().amax(-1) <= 1
-            distances = torch.cdist(data, centers).masked_fill(~local, float("inf"))
-            labels = distances.argmin(-1)
-            if centers.shape[0] > 1:
-                nearest = distances.topk(2, largest=False).values
-                ratio = nearest[:, 0] / nearest[:, 1].clamp_min(1e-12)
+            if anchor_backend == "triton":
+                labels, nearest_distance, second_distance = _dispatch_hva_anchor_triton(
+                    data.contiguous(), centers.contiguous(), grid=grid, block=block)
+                ratio = nearest_distance / second_distance.clamp_min(1e-12)
                 ratio = torch.nan_to_num(ratio, nan=0.0)
             else:
-                ratio = data.new_zeros(x.shape[0])
+                dims = tuple(math.ceil(grid[i] / block[i]) for i in range(3))
+                axes = [torch.arange(size, device=x.device) for size in dims]
+                center_coords = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
+                axes = [torch.arange(size, device=x.device) for size in grid]
+                token_coords = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
+                home = torch.div(token_coords, torch.tensor(block, device=x.device), rounding_mode="floor")
+                local = (home[:, None, :] - center_coords[None, :, :]).abs().amax(-1) <= 1
+                distances = torch.cdist(data, centers).masked_fill(~local, float("inf"))
+                labels = distances.argmin(-1)
+                if centers.shape[0] > 1:
+                    nearest = distances.topk(2, largest=False).values
+                    ratio = nearest[:, 0] / nearest[:, 1].clamp_min(1e-12)
+                    ratio = torch.nan_to_num(ratio, nan=0.0)
+                else:
+                    ratio = data.new_zeros(x.shape[0])
             count = min(x.shape[0], max(1, math.ceil(subset_fraction * x.shape[0])))
             subset = ratio.topk(count).indices
         else:
@@ -431,6 +494,7 @@ class HVAPicker:
     query_tile: int = 128
     key_tile: int = 128
     merge_work_limit: int | None = None
+    anchor_backend: str = "torch"
 
     def __call__(self, request: BlockSparseRequest) -> BlockSparsePlan:
         saved = self.state._states.copy()
@@ -446,6 +510,7 @@ class HVAPicker:
                 or self.anchor_interval < 1 or not 0 < self.subset_fraction <= 1
                 or type(self.query_tile) is not int or type(self.key_tile) is not int
                 or min(self.query_tile, self.key_tile) < 1
+                or not isinstance(self.anchor_backend, str) or self.anchor_backend not in {"torch", "triton"}
                 or self.merge_work_limit is not None and (type(self.merge_work_limit) is not int
                                                           or self.merge_work_limit < 1)):
             raise ValueError("HVA requires matching clip lineage and valid refresh, subset, and tile settings.")
@@ -459,10 +524,16 @@ class HVAPicker:
             k_clusters: dict[int, tuple[list[torch.Tensor], torch.Tensor]] = {}
             for head in range(query_heads):
                 kh = head // heads_per_kv
-                kwargs = dict(grid=sample.grid, block=self.block, step=request.step,
-                              anchor_interval=self.anchor_interval, subset_fraction=self.subset_fraction,
-                              indices=sample.video,
-                              lineage=(query_heads, kv_heads, heads_per_kv, kh))
+                kwargs = dict(
+                    grid=sample.grid,
+                    block=self.block,
+                    step=request.step,
+                    anchor_interval=self.anchor_interval,
+                    subset_fraction=self.subset_fraction,
+                    indices=sample.video,
+                    anchor_backend=self.anchor_backend,
+                    lineage=(query_heads, kv_heads, heads_per_kv, kh),
+                )
                 prefix = (request.branch, request.layer, sample_id)
                 q_labels = self.state.update(request.query[sample.video, head],
                                              key=(*prefix, head, "q"), **kwargs)
@@ -774,9 +845,10 @@ class BlockSparseRun:
             if builtin_flex and layout.tokens > 1024:
                 from mirai.core.models.bsa_execution_planner import _MAX_FLEX_BUILD_WORK
 
-                picker = HVAPicker(self.state, merge_work_limit=_MAX_FLEX_BUILD_WORK)
+                picker = HVAPicker(self.state, merge_work_limit=_MAX_FLEX_BUILD_WORK,
+                                   anchor_backend=self.policy.hva_anchor_backend)
             else:
-                picker = HVAPicker(self.state)
+                picker = HVAPicker(self.state, anchor_backend=self.policy.hva_anchor_backend)
         else:
             picker = SPADEPicker()
         try:

@@ -1652,7 +1652,8 @@ compiled execution, competing caches, MAGI-2 sampler graphs and ESEA are
 unsupported. Agnes and MAGI-2 support the modular selectors. ALLOT remains LingBot-only and supports the built-in selectors
 under the restrictions below. The default executor is eager; an optional
 FlexAttention executor is described under `bsa_execution_planner`.
-`hva_triton` is not a valid backend or mode. HVA clip state is bounded,
+`hva_triton` is not a valid mode; select Triton HVA anchor assignment with
+`hva_anchor_backend`. HVA clip state is bounded,
 branch-specific and discarded after generation, with at most 64 MiB of cached
 assignment tensors. HVA keeps one K cluster state per native KV head and one Q
 cluster state per query head; query heads sharing a KV head reuse its assignments,
@@ -1694,6 +1695,24 @@ python scripts/agent/probe_basa_attention.py --shape 2 32 32 --text 128 --window
 
 The probe reports per-iteration latency, median, peak allocated CUDA memory and
 sampled peak process RSS for each mode; it is not a model-quality evaluation.
+
+### `hva_anchor_backend`
+
+- **Type:** str
+- **Default:** `"torch"`
+- **Allowed:** `"torch"`, `"triton"`
+
+Selects the anchor-assignment implementation for HVA. `torch` preserves the
+existing PyTorch path. `triton` enables the experimental CUDA path and requires
+`sparse_attention_mode="hva"` with `sparse_attention_selector="none"`. It
+assigns anchors over HVA's existing 3-D one-cell neighborhood of at most 27
+centroid cells, using FP32 Euclidean distances and row-major center indices for
+exact ties. It requires CUDA SM80+ and an available Triton runtime; unsupported
+devices or environments fail explicitly. Anchor assignments are recomputed on
+the existing HVA cadence. HVA clip and branch state remains transient and is
+discarded after generation; the backend adds no persisted or replayed anchor
+state. Different FP32 reduction order can change assignments from the
+`torch.cdist` reference around close ties.
 
 ### `sparse_attention_density`
 

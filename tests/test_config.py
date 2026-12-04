@@ -61,6 +61,43 @@ class ConfigTests(unittest.TestCase):
                 {"inference": {"task": "a2v", "input_audio": 3}}
             )
 
+    def test_hva_anchor_backend_is_explicit_and_hva_scoped(self) -> None:
+        self.assertEqual(TrainingConfig.from_dict({}).inference.hva_anchor_backend, "torch")
+        cfg = TrainingConfig.from_dict(
+            {
+                "inference": {
+                    "sparse_attention_mode": "hva",
+                    "hva_anchor_backend": "triton",
+                }
+            }
+        )
+        self.assertEqual(cfg.inference.hva_anchor_backend, "triton")
+
+        for value in ("hva_triton", "TRITON", "torch ", None):
+            with self.subTest(hva_anchor_backend=value):
+                with self.assertRaisesRegex(ConfigError, "hva_anchor_backend"):
+                    TrainingConfig.from_dict(
+                        {"inference": {"hva_anchor_backend": value}}
+                    )
+        with self.assertRaisesRegex(ConfigError, "requires sparse_attention_mode='hva'"):
+            TrainingConfig.from_dict(
+                {"inference": {"hva_anchor_backend": "triton"}}
+            )
+        with self.assertRaisesRegex(ConfigError, "sparse_attention_selector='none'"):
+            TrainingConfig.from_dict(
+                {
+                    "inference": {
+                        "sparse_attention_mode": "hva",
+                        "sparse_attention_selector": "park",
+                        "hva_anchor_backend": "triton",
+                    }
+                }
+            )
+        with self.assertRaisesRegex(ConfigError, "Invalid inference sparse-attention mode"):
+            TrainingConfig.from_dict(
+                {"inference": {"sparse_attention_mode": "hva_triton"}}
+            )
+
     def test_explicit_default_family_uses_provider_owned_defaults(self) -> None:
         cfg = load_config(self._write('[model]\ntype = "lingbot-video"\n'))
         self.assertEqual(cfg.model.path, "./models/lingbot_video")

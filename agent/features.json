@@ -3580,6 +3580,40 @@
       "promotion_evidence": ""
     },
     {
+      "name": "hva_triton_anchor_assignment",
+      "kind": "inference",
+      "owner": "mirai/core/models/block_sparse_video_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "_dispatch_hva_anchor_triton"
+      ],
+      "config_keys": [
+        "inference.hva_anchor_backend"
+      ],
+      "disabled_config": {
+        "inference.hva_anchor_backend": "torch"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/block_sparse_video_attention.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/block_sparse_video_attention.py",
+      "readme_claim": "Triton HVA anchor assignment",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2607.03012",
+      "promotion_evidence": ""
+    },
+    {
       "name": "imatrix_tensor_precision_calibration",
       "kind": "compressed_weight",
       "owner": "mirai/core/moe/calibration/precision.py",
