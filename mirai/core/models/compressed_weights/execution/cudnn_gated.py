@@ -65,7 +65,8 @@ def run_cudnn_gated_routed(owner, tokens, top_scores, top_indices, policy):
             or policy.pytorch_grouped_mm_dw or policy.pytorch_scaled_addmm):
         raise RuntimeError("cuDNN gated experts require SiLU/SwiGLU7 without other expert execution overrides")
 
-    names = tuple(owner.projection_for_role(role) for role in ("gate", "up", "down"))
+    roles = ("gate", "up", "down")
+    names = tuple(owner.projection_for_role(role) for role in roles)
     shapes = tuple(owner.expert_weight_shape(name) for name in names)
     if (len(shapes[0]) != 3 or shapes[0] != shapes[1] or len(shapes[2]) != 3
             or any(shape[0] != owner.num_experts for shape in shapes)
@@ -87,12 +88,12 @@ def run_cudnn_gated_routed(owner, tokens, top_scores, top_indices, policy):
         if shapes[0][2] % 32:
             raise ValueError("cuDNN packed FP4 requires input K divisible by 32")
         if owner._quant_format == "mxfp4":
-            projections = tuple(_source_projection(owner, name) for name in names)
+            projections = tuple(_source_projection(owner, role) for role in roles)
             views = tuple(_projection_view(projection, tokens.device) for projection in projections)
             if any(bool((view[1] == 0xFF).any().item()) for view in views):
                 raise ValueError("cuDNN packed MXFP4 rejects NaN E8M0 scale byte 255")
         else:
-            projections = tuple(_source_nvfp4_projection(owner, name) for name in names)
+            projections = tuple(_source_nvfp4_projection(owner, role) for role in roles)
             views = tuple(_nvfp4_projection_view(projection, tokens.device, mode="nvfp4") for projection in projections)
             if any(bool(((view[1] & 0x7F) == 0x7F).any().item()) for view in views):
                 raise ValueError("cuDNN packed NVFP4 rejects NaN E4M3 scale bytes")
