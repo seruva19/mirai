@@ -186,3 +186,31 @@ def test_magi2_i2v_rejects_audio_before_encoding(native_pipeline):
     with pytest.raises(ValueError, match="without external audio"):
         pipeline.prepare_inference_conditioning(request.validate(), device="cpu", generator=torch.Generator())
     assert calls == []
+
+
+def test_magi2_encode_image_references_releases_cuda_cache_and_rejects_empty(tmp_path, monkeypatch):
+    from mirai.core.models.magi2_preview.conditioning import encode_image_references
+    from mirai.vendors.magi2_preview.model import vae2_2
+
+    vae_path = tmp_path / "Wan2.2_VAE.pth"
+    vae_path.touch()
+
+    with pytest.raises(ValueError, match="at least one reference image"):
+        encode_image_references([], vae_path=vae_path, mode="square", long_edge=320, device="cpu")
+
+    emptied = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+    monkeypatch.setattr(
+        vae2_2,
+        "get_vae2_2",
+        lambda *_, **__: SimpleNamespace(
+            encode=lambda pixels: torch.zeros((1, 48, 1, pixels.shape[-2] // 16, pixels.shape[-1] // 16))
+        ),
+    )
+
+    refs = encode_image_references(
+        [Image.new("RGB", (64, 32))], vae_path=vae_path, mode="original", long_edge=64, device="cpu"
+    )
+    assert refs.features.shape == (1, 1, 48, 1, 2, 4)
+    assert emptied == [True]

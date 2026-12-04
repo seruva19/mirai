@@ -943,7 +943,10 @@ class InferenceSession:
             if timings is not None:
                 timings["denoise_s"] = _sync_perf_counter() - _denoise_t0
                 if conditioning_scope is not None:
-                    timings["denoise_s"] -= timings["conditioning_s"]
+                    timings["denoise_s"] = max(
+                        0.0,
+                        timings["denoise_s"] - float(timings.get("conditioning_s", 0.0)),
+                    )
             torch.save(serialize_inference_latent(pred), out_path.with_suffix(".pt"))
         refined = False
         if refine and ran_denoise_loop:

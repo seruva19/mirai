@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +63,8 @@ def encode_image_references(
 ) -> Magi2ImageReferences:
     from mirai.vendors.magi2_preview.model.vae2_2 import get_vae2_2
 
+    if not images:
+        raise ValueError("MAGI-2 image conditioning requires at least one reference image.")
     frames = []
     for image in images:
         if isinstance(image, Image.Image):
@@ -75,8 +78,13 @@ def encode_image_references(
         raise FileNotFoundError(f"MAGI-2 reference image encoder is missing at {vae_path}.")
     # Torch 2.8 Dynamo can fail to guard the causal encoder's mutable frame cache.
     vae = get_vae2_2(str(vae_path), device=device, weight_dtype=torch.float32, eager=True)
-    latents = [vae.encode(frame.to(device))[0] for frame in frames]
-    del vae
+    try:
+        latents = [vae.encode(frame.to(device))[0] for frame in frames]
+    finally:
+        del vae
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     sizes = torch.tensor([[latent.shape[-2:] for latent in latents]], dtype=torch.long)
     if any(latent.shape[:2] != (48, 1) for latent in latents):
         raise ValueError("MAGI-2 image encoder must return [48, 1, H, W] per image.")
