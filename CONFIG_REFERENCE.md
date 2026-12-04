@@ -6901,6 +6901,14 @@ projection uses the existing BF16 linear operation. This backend requires
 Triton GDC and `launch_pdl`, and rejects gradients, LoRA, autocast, CUDA graph
 capture, masked routes, and ragged intermediate widths.
 
+The experimental `"triton_packed_nvfp4"` backend runs SiLU or SwiGLU7 inference
+on CUDA SM120 with resident standard-scale NVFP4 weights and BF16 input and
+output. The gate and up projections use native NVFP4 products, then apply
+their independent global scale factors before the fused activation. The down
+projection uses the existing BF16 linear operation. This backend requires
+input channels divisible by 32 and rejects LoRA, autocast, and CUDA graph
+capture.
+
 ### `pytorch_grouped_mm_dw`
 
 - **Type:** bool

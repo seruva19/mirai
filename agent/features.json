@@ -8783,6 +8783,44 @@
       "readme_claims": [],
       "provenance": "https://triton-lang.org/main/python-api/triton.language.extra.cuda.html",
       "promotion_evidence": ""
+    },
+    {
+      "name": "triton_packed_nvfp4_gated_moe",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/moe/runtime/triton_packed_gated_moe.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "TritonPackedNVFP4GatedKernel",
+        "NVFP4ProjectionPayload"
+      ],
+      "config_keys": [
+        "memory.moe_fused_gated_mlp",
+        "memory.moe_fused_gated_mlp_backend"
+      ],
+      "disabled_config": {
+        "memory.moe_fused_gated_mlp": false,
+        "memory.moe_fused_gated_mlp_backend": "reference"
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/cudnn_gated_moe.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/fused_gated_moe.py",
+      "readme_claim": "Experimental packed NVFP4 gated experts",
+      "readme_claims": [],
+      "provenance": "https://triton-lang.org/main/python-api/generated/triton.language.dot_scaled.html",
+      "promotion_evidence": ""
     }
   ]
 }

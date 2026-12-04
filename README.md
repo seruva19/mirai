@@ -698,6 +698,8 @@ configuration and compatibility rules are documented in
 - **Experimental Triton PDL SwiGLU7/SiLU gated MoE** — Select `triton_pdl` for
   BF16 inference with a dependent activation launch on supported CUDA devices.
   See [`moe_fused_gated_mlp_backend`](CONFIG_REFERENCE.md#moe_fused_gated_mlp_backend).
+- **Experimental packed NVFP4 gated experts** — Select `triton_packed_nvfp4`
+  for SM120 inference with packed gate/up projections and independent global scales.
 - **Experimental PyTorch GEMM and graph options** — Optional public grouped
   weight gradients, FP8 residual accumulation, and compiler budget settings
   are selected through configuration and checked against runtime capabilities.

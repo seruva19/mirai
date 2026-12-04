@@ -323,15 +323,20 @@ class MoEOptimizationPolicy:
         if quant_grid_rotation_mode not in {"off", "int8_mxfp4_ref", "int8_mxfp4_sm80", "int8_mxfp4_torch_sm80"}:
             raise ValueError("memory.quant_grid_rotation_mode must be off, int8_mxfp4_ref, int8_mxfp4_sm80, or int8_mxfp4_torch_sm80.")
         gated_backend = str(self.moe_fused_gated_mlp_backend).strip().lower()
-        if gated_backend not in {"reference", "cudnn", "cudnn_packed", "triton_pdl"}:
+        if gated_backend not in {
+            "reference", "cudnn", "cudnn_packed", "triton_pdl", "triton_packed_nvfp4"
+        }:
             raise ValueError(
                 "memory.moe_fused_gated_mlp_backend must be reference, cudnn, "
-                "cudnn_packed, or triton_pdl."
+                "cudnn_packed, triton_pdl, or triton_packed_nvfp4."
             )
-        if gated_backend in {"cudnn", "cudnn_packed", "triton_pdl"} and not self.moe_fused_gated_mlp:
+        if gated_backend in {
+            "cudnn", "cudnn_packed", "triton_pdl", "triton_packed_nvfp4"
+        } and not self.moe_fused_gated_mlp:
             raise ValueError(
                 "memory.moe_fused_gated_mlp_backend='cudnn', 'cudnn_packed', "
-                "or 'triton_pdl' requires memory.moe_fused_gated_mlp=true."
+                "'triton_pdl', or 'triton_packed_nvfp4' requires "
+                "memory.moe_fused_gated_mlp=true."
             )
         routed_gemm = normalize_routed_gemm_mode(self.moe_routed_gemm)
         routed_tuning = str(self.moe_routed_gemm_tuning).strip().lower()

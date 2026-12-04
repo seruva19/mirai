@@ -2195,6 +2195,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 from .cudnn_gated import run_cudnn_gated_routed
 
                 return run_cudnn_gated_routed(self, tokens, top_scores, top_indices, policy)
+            if policy.moe_fused_gated_mlp_backend == "triton_packed_nvfp4":
+                from .cudnn_gated import run_triton_packed_nvfp4_gated_routed
+
+                return run_triton_packed_nvfp4_gated_routed(
+                    self, tokens, top_scores, top_indices, policy
+                )
             return self._run_gated_reference(tokens, top_scores, top_indices, policy)
         temporal = getattr(self, "_temporal_expert_run", None)
         if temporal is not None:
