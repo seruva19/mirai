@@ -214,16 +214,22 @@ logits use the same logical contracts as the other low-bit references.
 
 `qk4v8_mpfa_native` is a separate experimental, inference-only SM120 backend.
 It uses PyTorch block-scaled NVFP4 QK and tensorwise E4M3 PV matmuls with the
-same Q/K centering, rank-one correction, full-sequence per-head V scale, and
-logical probability blocks as the reference. The online denominator uses the
-unrounded exponential; only the numerator operand is rounded to E4M3. Packed
-documents are evaluated separately, and masks, GQA, sink logits, softcap and
-output dtype follow the reference. Physical FP8 dimensions are zero-padded and
-trimmed. The reference score limit applies; quantized payloads and physical
-padding are additional workspace. CUDA graph capture, gradients and an empty
-value dimension are unsupported. Both the NVFP4 and FP8 PyTorch backends must
-be available; incompatible operators fail on use without a fallback. The
-synthetic fake-provider contract is `python -m pytest
+same full-sequence Q/K centering, rank-one correction, full-sequence per-head V
+scale, and logical probability blocks as the reference. It tiles native QK,
+bias, and attention scores along queries for each batch/head; the policy's
+`max_score_elements` bounds each logical tile across all keys and sinks, and
+fails closed when one complete key-plus-sink row cannot fit. The online
+denominator uses the unrounded exponential; only the numerator operand is
+rounded to E4M3. Global keys precede sink logits, and `value_block_size` keeps
+the reference's key-plus-sink recurrence partition. Packed documents are
+evaluated separately, and masks, GQA, sink logits, softcap and output dtype
+follow the reference. The eager reference retains its full-score allocation
+and original total score limit; native quantized payloads and hardware padding
+are additional workspace. Physical FP8 dimensions are zero-padded and trimmed.
+CUDA graph capture, gradients and an empty value dimension are unsupported.
+Both the NVFP4 and FP8 PyTorch backends must be available; incompatible
+operators fail on use without a fallback. The synthetic fake-provider contract
+is `python -m pytest
 mirai/core/inference/contracts/nvfp4_sparse_attention.py -k native_mpfa -q`.
 On an exclusive SM120 device, the strict synthetic parity contract is
 `python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py

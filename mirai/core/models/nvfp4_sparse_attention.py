@@ -621,6 +621,109 @@ def _validate_native_vsqa_qk_request(query: torch.Tensor, key: torch.Tensor, val
         raise RuntimeError(f"{label} unavailable: {reason}")
 
 
+def _native_mpfa_attention_tiled(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
+    policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None,
+    sink: torch.Tensor | None, softcap: float, causal: bool,
+    window: tuple[int, int] | None,
+) -> torch.Tensor:
+    """Run native MpFA with bounded per-head query score tiles."""
+    from mirai.core.models.lowbit_dit_attention import (
+        _logits, _native_attention_mask,
+    )
+
+    batch, nq, heads, dim = query.shape
+    nk, kvheads = key.shape[1:3]
+    sink_count = 0 if sink is None else sink.shape[0]
+    score_width = nk + sink_count
+    query_tile = min(nq, policy.max_score_elements // score_width)
+    if query_tile < 1:
+        raise ValueError("native MpFA score budget cannot fit one complete query row")
+    available, reason = native_mpfa_status(query.device)
+    if not available:
+        raise RuntimeError(f"native MpFA unavailable: {reason}")
+
+    logical_mask = _native_attention_mask(
+        attn_mask, device=query.device, batch=batch, heads=heads,
+        queries=nq, keys=nk, query_tile=query_tile,
+    )
+    q = query.float().transpose(1, 2)
+    k = key.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
+    v = value.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
+    if not bool(torch.isfinite(v).all()):
+        raise ValueError("native MpFA values must be representable in FP32")
+
+    # Center and quantize each complete sequence once; query tiling applies only
+    # to the native score product and its rank-one compensation.
+    qmean, kmean = q.mean(-2, keepdim=True), k.mean(-2, keepdim=True)
+    qc, kc = q - qmean, k - kmean
+    qscore, q_payload = _nvfp4_rows(qc)
+    kscore, k_payload = _nvfp4_rows(kc)
+
+    value_scale = v.abs().amax(dim=(-2, -1), keepdim=True) / 448
+    native_value_scale = torch.where(value_scale > 0, value_scale, torch.ones_like(value_scale))
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import _encode_e4m3
+
+    value_codes = _encode_e4m3(v / native_value_scale)
+    total_keys = nk + sink_count
+    positions = torch.arange(nk, device=query.device)
+    output = torch.empty((*query.shape[:-1], value.shape[-1]), device=query.device, dtype=query.dtype)
+    scale = math.sqrt(dim)
+
+    for batch_index in range(batch):
+        for head_index in range(heads):
+            head_values = value_codes[batch_index:batch_index + 1, head_index:head_index + 1]
+            head_scale = native_value_scale[batch_index:batch_index + 1, head_index:head_index + 1]
+            if sink_count:
+                head_values = F.pad(head_values, (0, 0, 0, sink_count))
+                sink_logits = sink[:, head_index].float().view(1, 1, 1, sink_count)
+            for start in range(0, nq, query_tile):
+                stop = min(nq, start + query_tile)
+                rows = torch.arange(start, stop, device=query.device)
+                native_scores = _native_vsqa_qk(
+                    q_payload, k_payload, batch=batch_index, head=head_index,
+                    rows=rows, positions=positions,
+                ) / scale
+                q_block = q[batch_index:batch_index + 1, head_index:head_index + 1, start:stop]
+                head_qmean = qmean[batch_index:batch_index + 1, head_index:head_index + 1]
+                head_kmean = kmean[batch_index:batch_index + 1, head_index:head_index + 1]
+                head_kcentered = kc[batch_index:batch_index + 1, head_index:head_index + 1]
+                score_bias = (
+                    head_qmean @ head_kcentered.transpose(-1, -2)
+                    + q_block @ head_kmean.transpose(-1, -2)
+                ) / scale
+                mask = (None if logical_mask is None else
+                        logical_mask[batch_index:batch_index + 1, head_index:head_index + 1, start:stop])
+                scores = _logits(
+                    qscore[batch_index:batch_index + 1, head_index:head_index + 1, start:stop],
+                    kscore[batch_index:batch_index + 1, head_index:head_index + 1],
+                    original_dim=dim, attn_mask=mask, permutation=None,
+                    causal=causal, window=window, softcap=softcap,
+                    score_bias=score_bias, precomputed_scores=native_scores,
+                    query_offset=start, mask_validated=True,
+                )
+                if sink_count:
+                    scores = torch.cat((scores, sink_logits.expand(1, 1, stop - start, -1)), dim=-1)
+                shape = (1, 1, stop - start, 1)
+                state = OnlineAttentionState(
+                    scores.new_full(shape, -torch.inf), scores.new_zeros(shape),
+                    scores.new_zeros((1, 1, stop - start, value.shape[-1])),
+                )
+                for key_start in range(0, total_keys, policy.value_block_size):
+                    key_stop = min(key_start + policy.value_block_size, total_keys)
+                    state = online_attention_update(
+                        state, scores[..., key_start:key_stop],
+                        head_values[..., key_start:key_stop, :], probability="fp8",
+                        native_value_scale=head_scale,
+                    )
+                denominator = torch.where(state.denominator > 0, state.denominator,
+                                          torch.ones_like(state.denominator))
+                output[batch_index, start:stop, head_index] = (
+                    state.numerator / denominator
+                ).reshape(stop - start, value.shape[-1]).to(query.dtype)
+    return output
+
+
 def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *,
                               policy: LowBitAttentionPolicy, attn_mask: torch.Tensor | None = None,
                               sink: torch.Tensor | None = None, softcap: float = 0.0,
@@ -650,55 +753,33 @@ def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, valu
                               softcap=softcap, causal=causal, window=window)
         if policy.vsqa.sparsity > 0:
             return _sparse_vsqa_reference(query, key, value, policy=policy, quantized=quantized)
-    if batch * heads * nq * (nk + sink_count) > policy.max_score_elements:
-        raise ValueError("low-bit attention reference score budget exceeded")
     if native_mpfa:
         if value.shape[-1] == 0:
             raise ValueError("native MpFA requires a nonempty value dimension")
-        available, reason = native_mpfa_status(query.device)
-        if not available:
-            raise RuntimeError(f"native MpFA unavailable: {reason}")
+        return _native_mpfa_attention_tiled(
+            query, key, value, policy=policy, attn_mask=attn_mask, sink=sink,
+            softcap=softcap, causal=causal, window=window,
+        )
+    if batch * heads * nq * (nk + sink_count) > policy.max_score_elements:
+        raise ValueError("low-bit attention reference score budget exceeded")
     q = query.float().transpose(1, 2)
     k = key.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
     v = value.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
-    if native_mpfa and not bool(torch.isfinite(v).all()):
-        raise ValueError("native MpFA values must be representable in FP32")
     bias = None
-    native_scores = None
-    native_value_scale = None
     if quantized and policy.mode == LowBitMode.NVFP4_VSQA:
         qscore, kscore, bias = _zen_inputs(q, k)
         v = _nvfp4(v)
     elif quantized and policy.mode == LowBitMode.QK4V8_MPFA:
         qmean, kmean = q.mean(-2, keepdim=True), k.mean(-2, keepdim=True)
         qc, kc = q - qmean, k - kmean
-        if native_mpfa:
-            qscore, q_payload = _nvfp4_rows(qc)
-            kscore, k_payload = _nvfp4_rows(kc)
-            rows = torch.arange(nq, device=query.device)
-            positions = torch.arange(nk, device=query.device)
-            native_scores = q.new_empty((batch, heads, nq, nk))
-            for b in range(batch):
-                for h in range(heads):
-                    native_scores[b, h] = _native_vsqa_qk(
-                        q_payload, k_payload, batch=b, head=h, rows=rows, positions=positions,
-                    )[0, 0] / math.sqrt(dim)
-        else:
-            qscore, kscore = _nvfp4(qc), _nvfp4(kc)
+        qscore, kscore = _nvfp4(qc), _nvfp4(kc)
         bias = (qmean @ kc.transpose(-1, -2) + q @ kmean.transpose(-1, -2)) / math.sqrt(dim)
         value_scale = v.abs().amax(dim=(-2, -1), keepdim=True) / 448
-        if native_mpfa:
-            from mirai.core.models.compressed_weights.quantization.microscaling_quant import _encode_e4m3
-
-            native_value_scale = torch.where(value_scale > 0, value_scale, torch.ones_like(value_scale))
-            v = _encode_e4m3(v / native_value_scale)
-        else:
-            v = _quant_e4m3(v, value_scale)
+        v = _quant_e4m3(v, value_scale)
     else:
         qscore, kscore = q, k
     scores = _logits(qscore, kscore, original_dim=dim, attn_mask=attn_mask, permutation=None,
-                     causal=causal, window=window, softcap=softcap, score_bias=bias,
-                     precomputed_scores=native_scores)
+                     causal=causal, window=window, softcap=softcap, score_bias=bias)
     if sink_count:
         extra = sink.float().T.view(1, heads, 1, -1).expand(batch, -1, nq, -1)
         scores = torch.cat((scores, extra), dim=-1)
@@ -710,7 +791,7 @@ def _nvfp4_attention_reference_impl(query: torch.Tensor, key: torch.Tensor, valu
     for start in range(0, scores.shape[-1], policy.value_block_size):
         stop = min(start + policy.value_block_size, scores.shape[-1])
         state = online_attention_update(state, scores[..., start:stop], v[..., start:stop, :],
-                                        probability=probability, native_value_scale=native_value_scale)
+                                        probability=probability)
     output = state.numerator / torch.where(state.denominator > 0, state.denominator,
                                             torch.ones_like(state.denominator))
     return output.transpose(1, 2).to(query.dtype)

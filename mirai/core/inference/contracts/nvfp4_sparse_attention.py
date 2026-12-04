@@ -767,6 +767,183 @@ def test_native_mpfa_fake_scaled_matmuls_preserve_reference_and_dispatch(monkeyp
                                rtol=2e-3, atol=2e-3)
 
 
+@pytest.mark.parametrize("mask_kind", ["boolean", "additive"])
+def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(monkeypatch, mask_kind):
+    from mirai.core.models import lowbit_dit_attention as lowbit_owner
+    from mirai.core.models import nvfp4_sparse_attention as owner
+    from mirai.core.models.compressed_weights.quantization import native_fp4
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+        MicroscalingMeta, dequantize_microscaling,
+    )
+
+    def fake_payload(codes, scales, rows, columns, *, block_size, scale_dtype,
+                     padded_rows, padded_columns):
+        assert block_size == 16 and padded_rows % 32 == 0 and padded_columns % 128 == 0
+        meta = MicroscalingMeta("nvfp4", 16, (rows, columns), 0)
+        decoded = dequantize_microscaling(codes, scales, torch.ones(()), meta,
+                                         dtype=torch.float32, device=codes.device)
+        return F.pad(decoded, (0, padded_columns - columns, 0, padded_rows - rows)), None
+
+    qk_mm_shapes = []
+    pv_mm_shapes = []
+
+    def fake_mm(a, b, *scales, out_dtype, use_fast_accum, **kwargs):
+        assert out_dtype == torch.float32 and not use_fast_accum
+        if scales:
+            assert scales == (None, None)
+            qk_mm_shapes.append((a.shape[0], b.shape[-1]))
+        else:
+            pv_mm_shapes.append((a.shape, b.shape))
+        return a.float() @ b.float()
+
+    torch.manual_seed(1171)
+    query_tokens, key_tokens, heads, value_dim = 37, 23, 2, 13
+    q = torch.randn(1, query_tokens, heads, 17, dtype=torch.bfloat16)
+    k = torch.randn(1, key_tokens, 1, 17, dtype=torch.bfloat16)
+    v = torch.randn(1, key_tokens, 1, value_dim, dtype=torch.bfloat16)
+    v[:, :2] *= 32
+    if mask_kind == "boolean":
+        mask = torch.ones(1, heads, query_tokens, key_tokens, dtype=torch.bool)
+        mask[0, 1, 3:8, 1::3] = False
+        mask[0, 0, -1] = False
+    else:
+        mask = torch.randn(1, heads, query_tokens, key_tokens) * .05
+        mask[0, 1, 3:8, 1::3] = -torch.inf
+        mask[0, 0, -1] = -torch.inf
+    sink = torch.tensor([[-torch.inf, .5], [-torch.inf, -.7]])
+    options = dict(attn_mask=mask, sink=sink, softcap=.7, causal=True, window=(4, 1))
+    reference_policy = LowBitAttentionPolicy(LowBitMode.QK4V8_MPFA, value_block_size=7)
+    expected = lowbit_attention_reference(q, k, v, policy=reference_policy, **options)
+    tiled_policy = LowBitAttentionPolicy(
+        LowBitMode.QK4V8_MPFA, value_block_size=7, max_score_elements=50,
+    )
+    assert q.shape[0] * heads * query_tokens * (key_tokens + sink.shape[0]) > tiled_policy.max_score_elements
+    with pytest.raises(ValueError, match="score budget"):
+        lowbit_attention_reference(q, k, v, policy=tiled_policy, **options)
+
+    qk_tiles = []
+    qk = owner._native_vsqa_qk
+
+    def record_qk(q_payload, k_payload, *, batch, head, rows, positions):
+        qk_tiles.append((batch, head, rows[0].item(), rows.numel(), positions.numel()))
+        return qk(q_payload, k_payload, batch=batch, head=head, rows=rows, positions=positions)
+
+    centered = []
+    quantize_rows = owner._nvfp4_rows
+
+    def record_centered_rows(tensor):
+        centered.append(tensor.clone())
+        return quantize_rows(tensor)
+
+    logits_tiles = []
+    logits = lowbit_owner._logits
+
+    def record_logits(q_tile, k_full, **kwargs):
+        bias = kwargs["score_bias"]
+        scores = kwargs["precomputed_scores"]
+        logits_tiles.append((q_tile.shape[-2], kwargs["query_offset"], bias.shape[-2],
+                             scores.shape[-2], scores.shape[-1]))
+        return logits(q_tile, k_full, **kwargs)
+
+    pv_blocks = []
+    pv_scales = []
+    online_update = owner.online_attention_update
+
+    def record_update(state, scores, values, **kwargs):
+        pv_blocks.append(scores.shape[-1])
+        pv_scales.append(kwargs["native_value_scale"].clone())
+        if scores.shape[-1] == 4:
+            assert torch.count_nonzero(values[..., -2:, :]) == 0
+        return online_update(state, scores, values, **kwargs)
+
+    monkeypatch.setattr(owner, "native_mpfa_status", lambda device: (True, "mock"))
+    monkeypatch.setattr(owner, "_native_vsqa_qk", record_qk)
+    monkeypatch.setattr(owner, "_nvfp4_rows", record_centered_rows)
+    monkeypatch.setattr(owner, "online_attention_update", record_update)
+    monkeypatch.setattr(lowbit_owner, "_logits", record_logits)
+    monkeypatch.setattr(native_fp4, "_native_payload", fake_payload)
+    monkeypatch.setattr(torch, "_scaled_mm", fake_mm, raising=False)
+
+    actual = owner.native_mpfa_attention(q, k, v, policy=tiled_policy, **options)
+    torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
+    assert actual.dtype == q.dtype
+    assert torch.equal(actual[0, -1, 0], torch.zeros_like(actual[0, -1, 0]))
+
+    query_tile = tiled_policy.max_score_elements // (key_tokens + sink.shape[0])
+    query_starts = range(0, query_tokens, query_tile)
+    expected_qk_tiles = [
+        (0, head, start, min(query_tile, query_tokens - start), key_tokens)
+        for head in range(heads) for start in query_starts
+    ]
+    assert qk_tiles == expected_qk_tiles
+    assert qk_mm_shapes == [(32, 32)] * len(expected_qk_tiles)
+    assert all(rows * (key_tokens + sink.shape[0]) <= tiled_policy.max_score_elements
+               for _, _, _, rows, _ in qk_tiles)
+    expected_logits_tiles = [
+        (min(query_tile, query_tokens - start), start, min(query_tile, query_tokens - start),
+         min(query_tile, query_tokens - start), key_tokens)
+        for _head in range(heads) for start in query_starts
+    ]
+    assert logits_tiles == expected_logits_tiles
+    assert len(centered) == 2
+    q_heads = q.float().transpose(1, 2)
+    k_heads = k.float().transpose(1, 2).repeat_interleave(heads, 1)
+    torch.testing.assert_close(centered[0], q_heads - q_heads.mean(-2, keepdim=True), rtol=0, atol=0)
+    torch.testing.assert_close(centered[1], k_heads - k_heads.mean(-2, keepdim=True), rtol=0, atol=0)
+
+    block_widths = [7, 7, 7, 4]
+    assert pv_blocks == block_widths * len(expected_qk_tiles)
+    expected_scale = v.float().transpose(1, 2).repeat_interleave(heads, 1)
+    expected_scale = expected_scale.abs().amax(dim=(-2, -1), keepdim=True) / 448
+    tile_updates = len(query_starts) * len(block_widths)
+    for head in range(heads):
+        observed = pv_scales[head * tile_updates:(head + 1) * tile_updates]
+        assert all(torch.equal(scale, expected_scale[:, head:head + 1]) for scale in observed)
+    assert pv_mm_shapes
+
+
+@pytest.mark.parametrize("invalid_value", [float("nan"), float("inf")])
+def test_native_mpfa_query_tiles_fail_closed_before_qk(monkeypatch, invalid_value):
+    from mirai.core.models import nvfp4_sparse_attention as owner
+
+    q = torch.ones(1, 3, 1, 4)
+    k = torch.ones(1, 9, 1, 4)
+    v = torch.ones(1, 9, 1, 2)
+    sink = torch.zeros(2, 1)
+    qk_calls = []
+    status_calls = []
+    monkeypatch.setattr(owner, "_native_vsqa_qk", lambda *args, **kwargs: qk_calls.append(args))
+    monkeypatch.setattr(owner, "native_mpfa_status",
+                        lambda device: status_calls.append(device) or (True, "mock"))
+
+    with pytest.raises(ValueError, match="one complete query row"):
+        owner.native_mpfa_attention(
+            q, k, v, policy=LowBitAttentionPolicy(
+                LowBitMode.QK4V8_MPFA, max_score_elements=10,
+            ), sink=sink,
+        )
+    assert not status_calls and not qk_calls
+
+    bad_mask = torch.zeros(1, 1, 3, 9)
+    bad_mask[0, 0, 2, 8] = torch.nan
+    with pytest.raises(ValueError, match="attention mask cannot contain NaN or positive infinity"):
+        owner.native_mpfa_attention(
+            q, k, v, policy=LowBitAttentionPolicy(
+                LowBitMode.QK4V8_MPFA, max_score_elements=22,
+            ), attn_mask=bad_mask, sink=sink,
+        )
+    assert not qk_calls
+
+    monkeypatch.setattr(owner, "native_mpfa_status", lambda device: (False, "no FP8"))
+    with pytest.raises(RuntimeError, match="native MpFA unavailable: no FP8"):
+        owner.native_mpfa_attention(
+            q, k, v, policy=LowBitAttentionPolicy(
+                LowBitMode.QK4V8_MPFA, max_score_elements=22,
+            ), sink=sink,
+        )
+    assert not qk_calls
+
+
 def test_native_mpfa_pv_padding_and_exact_online_denominator(monkeypatch):
     from mirai.core.models import nvfp4_sparse_attention as owner
     from mirai.core.models.compressed_weights.quantization.microscaling_quant import _encode_e4m3

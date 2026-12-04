@@ -171,13 +171,18 @@ def test_native_mpfa_strict_reference_parity(sm120, dtype, tile):
     mask[..., -1, :] = -torch.inf
     sink = torch.tensor([[-torch.inf, .5], [-torch.inf, -.7], [-torch.inf, -2.],
                          [-torch.inf, -1.]], device=sm120)
-    policy = LowBitAttentionPolicy(LowBitMode.QK4V8_MPFA, value_block_size=tile)
+    reference_policy = LowBitAttentionPolicy(LowBitMode.QK4V8_MPFA, value_block_size=tile)
+    policy = LowBitAttentionPolicy(
+        LowBitMode.QK4V8_MPFA, value_block_size=tile,
+        max_score_elements=2 * (k.shape[1] + sink.shape[0]),
+    )
     options = dict(policy=policy, attn_mask=mask, sink=sink, softcap=.7, causal=True, window=(4, 2))
+    reference_options = dict(options, policy=reference_policy)
     old_tf32 = torch.backends.cuda.matmul.allow_tf32
     try:
         torch.backends.cuda.matmul.allow_tf32 = False
         with torch.no_grad():
-            expected = lowbit_attention_reference(q, k, v, **options)
+            expected = lowbit_attention_reference(q, k, v, **reference_options)
             actual = native_mpfa_attention(q, k, v, **options)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
