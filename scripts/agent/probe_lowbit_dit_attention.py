@@ -23,7 +23,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", action="append", required=True,
                         choices=("vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v",
-                                 "mx_fp4_sequence_v_native", "vc_fp8_cuda", "mx_fp4_cuda",
+                                 "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_cuda",
+                                 "vc_fp8_cuda", "mx_fp4_cuda",
                                  "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa", "qk4v8_mpfa_native",
                                  "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda", "flash4", "sage2"))
     parser.add_argument("--provider-factory", default="", help="Explicit module:factory for a kernel provider.")
@@ -100,6 +101,18 @@ def run_probe(args: argparse.Namespace) -> None:
             peak = torch.cuda.max_memory_allocated() - baseline
             delta = output.float() - dense
             scale = dense.square().mean().sqrt().clamp_min(1e-12)
+            reference_metrics = {}
+            if backend == "mx_fp4_sequence_v_cuda":
+                reference = dispatch_attention(q, k, v, backend="mx_fp4_sequence_v")
+                reference_delta = output.float() - reference.float()
+                reference_scale = reference.float().square().mean().sqrt().clamp_min(1e-12)
+                reference_metrics = {
+                    "oracle_backend": "mx_fp4_sequence_v",
+                    "max_abs_error_vs_sequence_v_reference": float(reference_delta.abs().max()),
+                    "normalized_rmse_vs_sequence_v_reference": float(
+                        reference_delta.square().mean().sqrt() / reference_scale
+                    ),
+                }
             results.append({
                 "backend": backend,
                 "execution": ("eager_reference" if backend in {"vc_fp8", "mx_fp4", "mx_fp4_sequence_v", "nvfp4_vsqa", "qk4v8_mpfa"}
@@ -113,8 +126,11 @@ def run_probe(args: argparse.Namespace) -> None:
                 "normalized_rmse_vs_fp32_dense": float(delta.square().mean().sqrt() / scale),
                 "incremental_peak_cuda_allocated_bytes": peak,
                 "sampled_peak_process_rss_mb": tracker.snapshot()["tracked_process_peak_rss_mb"],
+                **reference_metrics,
             })
             del output, delta
+            if backend == "mx_fp4_sequence_v_cuda":
+                del reference, reference_delta
         report = {"device": torch.cuda.get_device_name(device),
                   "capability": list(torch.cuda.get_device_capability(device)),
                   "torch": torch.__version__, "shape": shape, "dtype": "bfloat16",

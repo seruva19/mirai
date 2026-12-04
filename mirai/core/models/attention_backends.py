@@ -90,6 +90,7 @@ ATTENTION_BACKEND_SPECS = {
     "mx_fp4_native_qk": AttentionBackendSpec("mx_fp4_native_qk", "lowbit_native_mxfp4"),
     "mx_fp4_sequence_v": AttentionBackendSpec("mx_fp4_sequence_v", "lowbit_reference"),
     "mx_fp4_sequence_v_native": AttentionBackendSpec("mx_fp4_sequence_v_native", "lowbit_native_mxfp4"),
+    "mx_fp4_sequence_v_cuda": AttentionBackendSpec("mx_fp4_sequence_v_cuda", "lowbit_kernel"),
     "vc_fp8_cuda": AttentionBackendSpec("vc_fp8_cuda", "lowbit_kernel"),
     "mx_fp4_cuda": AttentionBackendSpec("mx_fp4_cuda", "lowbit_kernel"),
     "nvfp4_vsqa": AttentionBackendSpec("nvfp4_vsqa", "lowbit_reference"),
@@ -115,7 +116,7 @@ _SAGE_CAPABILITIES = {
 }
 _LOWBIT_BACKENDS = frozenset({"vc_fp8", "mx_fp4", "mx_fp4_native_qk",
                               "mx_fp4_sequence_v", "mx_fp4_sequence_v_native",
-                              "vc_fp8_cuda", "mx_fp4_cuda",
+                              "mx_fp4_sequence_v_cuda", "vc_fp8_cuda", "mx_fp4_cuda",
                               "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq",
                               "qk4v8_mpfa", "qk4v8_mpfa_native",
                               "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"})
@@ -128,7 +129,7 @@ def _lowbit_policy(name: str, *, vsqa: VSQARequest | None = None):
         mode = "nvfp4_vsqa"
     elif name == "mx_fp4_native_qk":
         mode = "mx_fp4"
-    elif name in {"mx_fp4_sequence_v", "mx_fp4_sequence_v_native"}:
+    elif name in {"mx_fp4_sequence_v", "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_cuda"}:
         mode = "mx_fp4_sequence_v"
     elif name == "qk4v8_mpfa_native":
         mode = "qk4v8_mpfa"

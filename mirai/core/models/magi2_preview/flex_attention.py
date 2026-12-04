@@ -484,7 +484,8 @@ def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend
     if requested in VSQA_BACKENDS:
         raise Magi2FlexAttentionUnsupported("VSQA requires a supported fixed-length video layout and gate lineage.")
     if requested in {"vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v",
-                     "mx_fp4_sequence_v_native", "vc_fp8_cuda", "mx_fp4_cuda",
+                     "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_cuda",
+                     "vc_fp8_cuda", "mx_fp4_cuda",
                      "qk4v8_mpfa", "qk4v8_mpfa_native", "qk4v8_mpfa_cuda"}:
         return Magi2LowBitAttentionBackend(requested)
     if requested == "flash4":

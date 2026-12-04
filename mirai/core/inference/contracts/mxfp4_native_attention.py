@@ -149,6 +149,9 @@ def test_native_mxfp4_backend_names_are_explicit_on_cpu() -> None:
         q = torch.ones(1, 2, 1, 8)
         with pytest.raises(RuntimeError, match="native MXFP4 attention unavailable"):
             dispatch_attention(q, q, q, backend=backend)
+    provider_status = attention_backend_status("mx_fp4_sequence_v_cuda", device=torch.device("cpu"))
+    assert not provider_status.available
+    assert provider_status.reason == "CUDA device required"
 
     qk_adapter = resolve_magi2_flex_attention(SimpleNamespace(attention_backend="mx_fp4_native_qk"))
     pv_adapter = resolve_magi2_flex_attention(SimpleNamespace(attention_backend="mx_fp4_sequence_v_native"))

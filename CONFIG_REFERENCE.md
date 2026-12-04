@@ -132,7 +132,7 @@ Compute/param dtype ([`base.py`](mirai/core/models/base.py), models/*).
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `open_vc`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `nvfp4_vsqa_compiled_efq`, `qk4v8_mpfa`, `qk4v8_mpfa_native`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
+- **Allowed / range:** `auto`, `cudnn`, `flash`, `flash3`, `flash4`, `flex`, `sage`, `sage2`, `flashinfer_nvfp4_sm120`, `open_vc`, `vc_fp8`, `mx_fp4`, `mx_fp4_native_qk`, `mx_fp4_sequence_v`, `mx_fp4_sequence_v_native`, `mx_fp4_sequence_v_cuda`, `vc_fp8_cuda`, `mx_fp4_cuda`, `nvfp4_vsqa`, `nvfp4_vsqa_native_qk`, `nvfp4_vsqa_compiled_efq`, `qk4v8_mpfa`, `qk4v8_mpfa_native`, `nvfp4_vsqa_cuda`, `qk4v8_mpfa_cuda`
 
 Model-agnostic attention kernel policy. `auto` uses PyTorch SDPA for
 dense/masked attention; for packed variable-length attention it selects an
@@ -154,8 +154,9 @@ references. The former jointly permutes keys and values by per-KV-head value
 clusters, de-means value blocks, quantizes residuals and uses ExpCast for the
 probability product while restoring means using unquantized softmax mass. The
 latter applies normalized Q/K Hadamard rotation, E2M1 MXFP4 UOS and PNQ using
-the same quantized exponential weights in numerator and denominator. The UOS
-7.25 boundary selects a power-of-two scale; E2M1 saturates at 6. Masks retain
+the same quantized exponential weights in numerator and denominator. Each
+32-value UOS block uses an E8M0 scale of `2 ** ceil(log2(amax / 7.25))` and
+nearest E2M1 levels up to 6. Masks retain
 their original logical key positions; packed documents and GQA remain isolated.
 MAGI-2 sink logits contribute to the denominator with zero values, while model
 output gating remains outside attention. All-masked rows with no finite sink
@@ -181,30 +182,42 @@ It is selected explicitly and is never part of `auto`.
 
 `mx_fp4_native_qk` uses packed MXFP4 hardware QK and the channel-axis value
 quantization of `mx_fp4`. `mx_fp4_sequence_v` is a separate reference that
-quantizes values along the key sequence axis. Its `mx_fp4_sequence_v_native`
-counterpart uses packed MXFP4 GEMMs for QK and PV. Softmax, pre-normalization
-quantization and denominator handling run in PyTorch. The QK-only path uses
-decoded probability weights directly. The native PV path derives packed
-probabilities and their denominator from the same quantization. The two native modes
-require CUDA SM12x and Triton 3.6 or newer with `tl.dot_scaled`; they are
-inference-only. They process one batch and query head at a time in query tiles,
+quantizes V in 32-value E2M1/E8M0 UOS blocks along the key sequence axis. Its
+`mx_fp4_sequence_v_native` counterpart uses packed MXFP4 GEMMs for QK and PV;
+softmax, PNQ quantization and denominator handling remain in PyTorch. The QK-only
+path uses decoded probability weights directly. The native PV path derives packed
+probabilities and their denominator from the same quantization. These two
+`_native` modes require CUDA SM12x and Triton 3.6 or newer with `tl.dot_scaled`;
+they are inference-only. They process one batch and query head at a time in query tiles,
 retaining all keys and sinks in each row. The policy's `max_score_elements`
 (default 4,194,304) bounds each materialized score or PNQ temporary, including
 the PNQ row width rounded up to a multiple of 32. It is not a total-memory
 limit; Q/K/V, payloads, outputs and concurrent temporaries are separate. A
 request fails when the limit cannot fit one padded key-plus-sink row.
 
-`vc_fp8_cuda` and `mx_fp4_cuda` select an explicitly registered kernel provider.
-They fail if none is registered or if the provider does not advertise the mode,
-actual CUDA capability, and requested mask/GQA/sink/softcap features. No such
-kernel ships with Mirai. The CPU numerical contract is `python -m pytest
+`mx_fp4_sequence_v_cuda` selects a distinct, explicitly registered fused provider
+for the `MX_FP4_SEQUENCE_V` reference contract. For each query row, the provider
+must compute one maximum across all key and sink logits before exponentiation;
+tile-local shifts followed by rescaling do not preserve UOS quantization. It must
+decode the E2M1/E8M0 PNQ probabilities and use those same decoded values in both
+the PV numerator and the denominator. The denominator sums decoded probabilities
+over keys and sinks, while only key probabilities multiply sequence-axis V.
+
+`vc_fp8_cuda`, `mx_fp4_cuda` and `mx_fp4_sequence_v_cuda` select explicitly
+registered kernel providers. Each fails if none is registered or if the provider
+does not advertise its exact mode, actual CUDA capability, and requested
+mask/GQA/sink/softcap features. `mx_fp4_cuda` retains the channel-axis `MX_FP4`
+contract; the sequence-axis provider must advertise `MX_FP4_SEQUENCE_V`. No such
+full attention kernel ships with Mirai. The CPU numerical contract is `python -m pytest
 mirai/core/inference/contracts/lowbit_dit_attention.py -q`.
 On an exclusive CUDA device, `python scripts/agent/probe_lowbit_dit_attention.py
 --backend vc_fp8 --backend mx_fp4 --backend flash4 --backend sage2` records
 synthetic FP32-dense error, latency and memory. It labels the first two as eager
-references. For a registered native provider add `--provider-factory
-module:factory` and select `--backend vc_fp8_cuda` or `--backend mx_fp4_cuda`;
-an unavailable requested kernel fails the probe.
+references. For a registered provider add `--provider-factory module:factory`
+and select `--backend vc_fp8_cuda`, `--backend mx_fp4_cuda` or
+`--backend mx_fp4_sequence_v_cuda`; the sequence-axis provider also reports its
+error against the paired `mx_fp4_sequence_v` reference. An unavailable requested
+kernel fails the probe.
 
 `qk4v8_mpfa` selects an experimental inference-only eager reference using
 centered, block-scaled NVFP4 Q/K, rank-one score compensation, FP8 probability
