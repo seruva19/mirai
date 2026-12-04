@@ -234,6 +234,14 @@ class _NVFP4Rows:
     columns: int
 
 
+@dataclass(frozen=True)
+class _NativeFP4QKRightOperand:
+    matrix: torch.Tensor
+    scales: torch.Tensor
+    rows: int
+    columns: int
+
+
 def _nvfp4_rows(value: torch.Tensor) -> tuple[torch.Tensor, _NVFP4Rows]:
     """Quantize the entire input before exposing row-aligned native payloads."""
     from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
@@ -284,29 +292,52 @@ def native_vsqa_compiled_efq_status(device: torch.device) -> tuple[bool, str]:
     return True, "PyTorch SM120 block-scaled NVFP4 QK with compiled EFQ recurrence"
 
 
-def _native_vsqa_qk(query: _NVFP4Rows, key: _NVFP4Rows, *, batch: int, head: int,
-                    rows: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-    """Multiply selected raw quantized rows without changing their scale scopes."""
+def _native_fp4_qk_right_operand(key: _NVFP4Rows, *, batch: int, key_head: int,
+                                 positions: torch.Tensor) -> _NativeFP4QKRightOperand:
+    """Pack selected key rows into a reusable physical QK right operand."""
+    from mirai.core.models.compressed_weights.quantization.native_fp4 import _native_payload
+
+    key_count = positions.numel()
+    padded_keys = key_count + (-key_count) % 32
+    padded_columns = key.columns + (-key.columns) % 128
+    k_codes = key.codes[batch, key_head].index_select(0, positions).reshape(-1, 8)
+    k_scales = key.scales[batch, key_head].index_select(0, positions).reshape(-1)
+    matrix, scales = _native_payload(
+        k_codes, k_scales, key_count, key.columns, block_size=16,
+        scale_dtype=torch.float8_e4m3fn, padded_rows=padded_keys,
+        padded_columns=padded_columns,
+    )
+    return _NativeFP4QKRightOperand(matrix, scales, key_count, key.columns)
+
+
+def _native_vsqa_qk(query: _NVFP4Rows, key: _NVFP4Rows, *, batch: int,
+                    query_head: int, rows: torch.Tensor, positions: torch.Tensor,
+                    key_head: int | None = None,
+                    key_operand: _NativeFP4QKRightOperand | None = None) -> torch.Tensor:
+    """Multiply selected quantized rows; VSQA uses matching query and key heads by default."""
     from mirai.core.models.compressed_weights.quantization.native_fp4 import _native_payload
 
     if query.columns != key.columns:
         raise ValueError("native VSQA QK payload widths differ")
+    if key_head is None:
+        key_head = query_head
     row_count, key_count = rows.numel(), positions.numel()
     padded_rows = row_count + (-row_count) % 32
-    padded_keys = key_count + (-key_count) % 32
     padded_columns = query.columns + (-query.columns) % 128
-    q_codes = query.codes[batch, head].index_select(0, rows).reshape(-1, 8)
-    k_codes = key.codes[batch, head].index_select(0, positions).reshape(-1, 8)
-    q_scales = query.scales[batch, head].index_select(0, rows).reshape(-1)
-    k_scales = key.scales[batch, head].index_select(0, positions).reshape(-1)
+    q_codes = query.codes[batch, query_head].index_select(0, rows).reshape(-1, 8)
+    q_scales = query.scales[batch, query_head].index_select(0, rows).reshape(-1)
     a, sa = _native_payload(q_codes, q_scales, row_count, query.columns, block_size=16,
                             scale_dtype=torch.float8_e4m3fn, padded_rows=padded_rows,
                             padded_columns=padded_columns)
-    b, sb = _native_payload(k_codes, k_scales, key_count, key.columns, block_size=16,
-                            scale_dtype=torch.float8_e4m3fn, padded_rows=padded_keys,
-                            padded_columns=padded_columns)
+    if key_operand is None:
+        key_operand = _native_fp4_qk_right_operand(
+            key, batch=batch, key_head=key_head, positions=positions,
+        )
+    if key_operand.rows != key_count or key_operand.columns != key.columns:
+        raise ValueError("native VSQA QK key operand does not match the selected rows")
     scale = query.global_scale * key.global_scale
-    result = torch._scaled_mm(a, b.t(), sa, sb, out_dtype=torch.float32, use_fast_accum=False)
+    result = torch._scaled_mm(a, key_operand.matrix.t(), sa, key_operand.scales,
+                              out_dtype=torch.float32, use_fast_accum=False)
     result = result[:row_count, :key_count]
     if not bool(torch.isfinite(scale) & (scale > 0)):
         if bool((result == 0).all()):
@@ -539,7 +570,7 @@ def _sparse_vsqa_reference(query: torch.Tensor, key: torch.Tensor, value: torch.
                                 continue
                             ks = kscore[b:b + 1, h:h + 1, kstart:stop].index_select(-2, positions)
                             if native_qk:
-                                fine = _native_vsqa_qk(q_payload, k_payload, batch=b, head=h,
+                                fine = _native_vsqa_qk(q_payload, k_payload, batch=b, query_head=h,
                                                        rows=local, positions=positions + kstart)
                                 selected_alpha = alpha[b:b + 1, h:h + 1].index_select(-2, local)
                                 selected_beta = beta[b:b + 1, h:h + 1, kstart:stop].index_select(-2, positions)
@@ -648,8 +679,8 @@ def _native_mpfa_attention_tiled(
         queries=nq, keys=nk, query_tile=query_tile,
     )
     q = query.float().transpose(1, 2)
-    k = key.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
-    v = value.float().transpose(1, 2).repeat_interleave(heads // kvheads, 1)
+    k = key.float().transpose(1, 2)
+    v = value.float().transpose(1, 2)
     if not bool(torch.isfinite(v).all()):
         raise ValueError("native MpFA values must be representable in FP32")
 
@@ -670,57 +701,65 @@ def _native_mpfa_attention_tiled(
     output = torch.empty((*query.shape[:-1], value.shape[-1]), device=query.device, dtype=query.dtype)
     scale = math.sqrt(dim)
 
+    heads_per_kv_head = heads // kvheads
     for batch_index in range(batch):
-        for head_index in range(heads):
-            head_values = value_codes[batch_index:batch_index + 1, head_index:head_index + 1]
-            head_scale = native_value_scale[batch_index:batch_index + 1, head_index:head_index + 1]
+        for kv_head_index in range(kvheads):
+            key_operand = _native_fp4_qk_right_operand(
+                k_payload, batch=batch_index, key_head=kv_head_index, positions=positions,
+            )
+            head_values = value_codes[batch_index:batch_index + 1, kv_head_index:kv_head_index + 1]
+            head_scale = native_value_scale[batch_index:batch_index + 1, kv_head_index:kv_head_index + 1]
             if sink_count:
                 head_values = F.pad(head_values, (0, 0, 0, sink_count))
-                sink_logits = sink[:, head_index].float().view(1, 1, 1, sink_count)
-            for start in range(0, nq, query_tile):
-                stop = min(nq, start + query_tile)
-                rows = torch.arange(start, stop, device=query.device)
-                native_scores = _native_vsqa_qk(
-                    q_payload, k_payload, batch=batch_index, head=head_index,
-                    rows=rows, positions=positions,
-                ) / scale
-                q_block = q[batch_index:batch_index + 1, head_index:head_index + 1, start:stop]
-                head_qmean = qmean[batch_index:batch_index + 1, head_index:head_index + 1]
-                head_kmean = kmean[batch_index:batch_index + 1, head_index:head_index + 1]
-                head_kcentered = kc[batch_index:batch_index + 1, head_index:head_index + 1]
-                score_bias = (
-                    head_qmean @ head_kcentered.transpose(-1, -2)
-                    + q_block @ head_kmean.transpose(-1, -2)
-                ) / scale
-                mask = (None if logical_mask is None else
-                        logical_mask[batch_index:batch_index + 1, head_index:head_index + 1, start:stop])
-                scores = _logits(
-                    qscore[batch_index:batch_index + 1, head_index:head_index + 1, start:stop],
-                    kscore[batch_index:batch_index + 1, head_index:head_index + 1],
-                    original_dim=dim, attn_mask=mask, permutation=None,
-                    causal=causal, window=window, softcap=softcap,
-                    score_bias=score_bias, precomputed_scores=native_scores,
-                    query_offset=start, mask_validated=True,
-                )
+            first_query_head = kv_head_index * heads_per_kv_head
+            for head_index in range(first_query_head, first_query_head + heads_per_kv_head):
                 if sink_count:
-                    scores = torch.cat((scores, sink_logits.expand(1, 1, stop - start, -1)), dim=-1)
-                shape = (1, 1, stop - start, 1)
-                state = OnlineAttentionState(
-                    scores.new_full(shape, -torch.inf), scores.new_zeros(shape),
-                    scores.new_zeros((1, 1, stop - start, value.shape[-1])),
-                )
-                for key_start in range(0, total_keys, policy.value_block_size):
-                    key_stop = min(key_start + policy.value_block_size, total_keys)
-                    state = online_attention_update(
-                        state, scores[..., key_start:key_stop],
-                        head_values[..., key_start:key_stop, :], probability="fp8",
-                        native_value_scale=head_scale,
+                    sink_logits = sink[:, head_index].float().view(1, 1, 1, sink_count)
+                for start in range(0, nq, query_tile):
+                    stop = min(nq, start + query_tile)
+                    rows = torch.arange(start, stop, device=query.device)
+                    native_scores = _native_vsqa_qk(
+                        q_payload, k_payload, batch=batch_index, query_head=head_index,
+                        key_head=kv_head_index, rows=rows, positions=positions,
+                        key_operand=key_operand,
+                    ) / scale
+                    q_block = q[batch_index:batch_index + 1, head_index:head_index + 1, start:stop]
+                    head_qmean = qmean[batch_index:batch_index + 1, head_index:head_index + 1]
+                    head_kmean = kmean[batch_index:batch_index + 1, kv_head_index:kv_head_index + 1]
+                    head_kcentered = kc[batch_index:batch_index + 1, kv_head_index:kv_head_index + 1]
+                    score_bias = (
+                        head_qmean @ head_kcentered.transpose(-1, -2)
+                        + q_block @ head_kmean.transpose(-1, -2)
+                    ) / scale
+                    mask = (None if logical_mask is None else
+                            logical_mask[batch_index:batch_index + 1, head_index:head_index + 1, start:stop])
+                    scores = _logits(
+                        qscore[batch_index:batch_index + 1, head_index:head_index + 1, start:stop],
+                        kscore[batch_index:batch_index + 1, kv_head_index:kv_head_index + 1],
+                        original_dim=dim, attn_mask=mask, permutation=None,
+                        causal=causal, window=window, softcap=softcap,
+                        score_bias=score_bias, precomputed_scores=native_scores,
+                        query_offset=start, mask_validated=True,
                     )
-                denominator = torch.where(state.denominator > 0, state.denominator,
-                                          torch.ones_like(state.denominator))
-                output[batch_index, start:stop, head_index] = (
-                    state.numerator / denominator
-                ).reshape(stop - start, value.shape[-1]).to(query.dtype)
+                    if sink_count:
+                        scores = torch.cat((scores, sink_logits.expand(1, 1, stop - start, -1)), dim=-1)
+                    shape = (1, 1, stop - start, 1)
+                    state = OnlineAttentionState(
+                        scores.new_full(shape, -torch.inf), scores.new_zeros(shape),
+                        scores.new_zeros((1, 1, stop - start, value.shape[-1])),
+                    )
+                    for key_start in range(0, total_keys, policy.value_block_size):
+                        key_stop = min(key_start + policy.value_block_size, total_keys)
+                        state = online_attention_update(
+                            state, scores[..., key_start:key_stop],
+                            head_values[..., key_start:key_stop, :], probability="fp8",
+                            native_value_scale=head_scale,
+                        )
+                    denominator = torch.where(state.denominator > 0, state.denominator,
+                                              torch.ones_like(state.denominator))
+                    output[batch_index, start:stop, head_index] = (
+                        state.numerator / denominator
+                    ).reshape(stop - start, value.shape[-1]).to(query.dtype)
     return output
 
 

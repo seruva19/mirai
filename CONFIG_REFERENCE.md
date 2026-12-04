@@ -214,8 +214,8 @@ logits use the same logical contracts as the other low-bit references.
 
 `qk4v8_mpfa_native` is a separate experimental, inference-only SM120 backend.
 It uses PyTorch block-scaled NVFP4 QK and tensorwise E4M3 PV matmuls with the
-same full-sequence Q/K centering, rank-one correction, full-sequence per-head V
-scale, and logical probability blocks as the reference. It tiles native QK,
+same full-sequence Q/K centering, rank-one correction, full-sequence per-KV-head
+V scale, and logical probability blocks as the reference. It tiles native QK,
 bias, and attention scores along queries for each batch/head; the policy's
 `max_score_elements` bounds each logical tile across all keys and sinks, and
 fails closed when one complete key-plus-sink row cannot fit. The online
@@ -223,7 +223,9 @@ denominator uses the unrounded exponential; only the numerator operand is
 rounded to E4M3. Global keys precede sink logits, and `value_block_size` keeps
 the reference's key-plus-sink recurrence partition. Packed documents are
 evaluated separately, and masks, GQA, sink logits, softcap and output dtype
-follow the reference. The eager reference retains its full-score allocation
+follow the reference. Native K and E4M3 V retain the input KV-head count; each
+physical NVFP4 key operand is shared across the query tiles and query-head
+group assigned to that KV head. The eager reference retains its full-score allocation
 and original total score limit; native quantized payloads and hardware padding
 are additional workspace. Physical FP8 dimensions are zero-padded and trimmed.
 CUDA graph capture, gradients and an empty value dimension are unsupported.

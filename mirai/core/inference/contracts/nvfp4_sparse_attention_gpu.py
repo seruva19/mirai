@@ -53,7 +53,9 @@ def test_native_vsqa_qk_payload_matches_decoded_rows(sm120):
         with torch.no_grad():
             qhat, q_payload = _nvfp4_rows(q)
             khat, k_payload = _nvfp4_rows(k)
-            actual = _native_vsqa_qk(q_payload, k_payload, batch=1, head=1, rows=rows, positions=keys)[0, 0]
+            actual = _native_vsqa_qk(
+                q_payload, k_payload, batch=1, query_head=1, rows=rows, positions=keys,
+            )[0, 0]
             expected = qhat[1, 1].index_select(0, rows) @ khat[1, 1].index_select(0, keys).T
     finally:
         torch.backends.cuda.matmul.allow_tf32 = old_tf32

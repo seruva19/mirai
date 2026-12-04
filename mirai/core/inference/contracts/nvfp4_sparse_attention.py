@@ -732,14 +732,14 @@ def test_native_mpfa_fake_scaled_matmuls_preserve_reference_and_dispatch(monkeyp
     monkeypatch.setattr(native_fp4, "_native_payload", fake_payload)
     monkeypatch.setattr(torch, "_scaled_mm", fake_mm, raising=False)
     torch.manual_seed(919)
-    q = torch.randn(1, 7, 2, 17, dtype=torch.bfloat16)
-    k = torch.randn(1, 19, 1, 17, dtype=torch.bfloat16)
-    v = torch.randn(1, 19, 1, 13, dtype=torch.bfloat16)
+    q = torch.randn(1, 7, 4, 17, dtype=torch.bfloat16)
+    k = torch.randn(1, 19, 2, 17, dtype=torch.bfloat16)
+    v = torch.randn(1, 19, 2, 13, dtype=torch.bfloat16)
     v[:, :2] *= 32
-    mask = torch.ones(1, 2, 7, 19, dtype=torch.bool)
-    mask[..., 1::3] = False
-    mask[:, :, -1] = False
-    sink = torch.tensor([[-torch.inf, .5], [-torch.inf, -.7]])
+    mask = torch.ones(1, 4, 7, 19, dtype=torch.bool)
+    mask[:, 1, 3:5, 1::3] = False
+    mask[:, 0, -1] = False
+    sink = torch.tensor([[-torch.inf, .5, -.2, .7], [-torch.inf, -.7, .4, -.1]])
     policy = LowBitAttentionPolicy(LowBitMode.QK4V8_MPFA, value_block_size=7)
     options = dict(policy=policy, attn_mask=mask, sink=sink, softcap=.7, causal=True, window=(4, 2))
     expected = lowbit_attention_reference(q, k, v, **options)
@@ -748,9 +748,10 @@ def test_native_mpfa_fake_scaled_matmuls_preserve_reference_and_dispatch(monkeyp
     assert actual.dtype == q.dtype and torch.count_nonzero(actual[0, -1, 0]) == 0
     assert "qk" in calls and "pv" in calls
     qh = q.float().transpose(1, 2)
-    kh = k.float().transpose(1, 2).repeat_interleave(2, 1)
+    kh = k.float().transpose(1, 2)
     torch.testing.assert_close(scopes[0], qh - qh.mean(-2, keepdim=True), rtol=0, atol=0)
     torch.testing.assert_close(scopes[1], kh - kh.mean(-2, keepdim=True), rtol=0, atol=0)
+    assert scopes[1].shape[1] == k.shape[2]
 
     torch.testing.assert_close(dispatch_attention(q, k, v, backend="qk4v8_mpfa_native", attn_mask=mask),
                                dispatch_attention(q, k, v, backend="qk4v8_mpfa", attn_mask=mask),
@@ -797,20 +798,22 @@ def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(monkeyp
         return a.float() @ b.float()
 
     torch.manual_seed(1171)
-    query_tokens, key_tokens, heads, value_dim = 37, 23, 2, 13
+    query_tokens, key_tokens, heads, kvheads, value_dim = 37, 23, 4, 2, 13
     q = torch.randn(1, query_tokens, heads, 17, dtype=torch.bfloat16)
-    k = torch.randn(1, key_tokens, 1, 17, dtype=torch.bfloat16)
-    v = torch.randn(1, key_tokens, 1, value_dim, dtype=torch.bfloat16)
+    k = torch.randn(1, key_tokens, kvheads, 17, dtype=torch.bfloat16)
+    v = torch.randn(1, key_tokens, kvheads, value_dim, dtype=torch.bfloat16)
     v[:, :2] *= 32
     if mask_kind == "boolean":
         mask = torch.ones(1, heads, query_tokens, key_tokens, dtype=torch.bool)
         mask[0, 1, 3:8, 1::3] = False
+        mask[0, 3, 10:14, 2::4] = False
         mask[0, 0, -1] = False
     else:
         mask = torch.randn(1, heads, query_tokens, key_tokens) * .05
         mask[0, 1, 3:8, 1::3] = -torch.inf
+        mask[0, 3, 10:14, 2::4] = -torch.inf
         mask[0, 0, -1] = -torch.inf
-    sink = torch.tensor([[-torch.inf, .5], [-torch.inf, -.7]])
+    sink = torch.tensor([[-torch.inf, .5, -.2, .7], [-torch.inf, -.7, .4, -.1]])
     options = dict(attn_mask=mask, sink=sink, softcap=.7, causal=True, window=(4, 1))
     reference_policy = LowBitAttentionPolicy(LowBitMode.QK4V8_MPFA, value_block_size=7)
     expected = lowbit_attention_reference(q, k, v, policy=reference_policy, **options)
@@ -824,9 +827,18 @@ def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(monkeyp
     qk_tiles = []
     qk = owner._native_vsqa_qk
 
-    def record_qk(q_payload, k_payload, *, batch, head, rows, positions):
-        qk_tiles.append((batch, head, rows[0].item(), rows.numel(), positions.numel()))
-        return qk(q_payload, k_payload, batch=batch, head=head, rows=rows, positions=positions)
+    def record_qk(q_payload, k_payload, *, batch, query_head, key_head, rows, positions,
+                  key_operand):
+        qk_tiles.append((batch, query_head, key_head, rows[0].item(), rows.numel(), positions.numel()))
+        return qk(q_payload, k_payload, batch=batch, query_head=query_head,
+                  key_head=key_head, rows=rows, positions=positions, key_operand=key_operand)
+
+    key_operand_packs = []
+    pack_key_operand = owner._native_fp4_qk_right_operand
+
+    def record_key_operand(k_payload, *, batch, key_head, positions):
+        key_operand_packs.append((batch, key_head, positions.numel()))
+        return pack_key_operand(k_payload, batch=batch, key_head=key_head, positions=positions)
 
     centered = []
     quantize_rows = owner._nvfp4_rows
@@ -858,6 +870,7 @@ def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(monkeyp
 
     monkeypatch.setattr(owner, "native_mpfa_status", lambda device: (True, "mock"))
     monkeypatch.setattr(owner, "_native_vsqa_qk", record_qk)
+    monkeypatch.setattr(owner, "_native_fp4_qk_right_operand", record_key_operand)
     monkeypatch.setattr(owner, "_nvfp4_rows", record_centered_rows)
     monkeypatch.setattr(owner, "online_attention_update", record_update)
     monkeypatch.setattr(lowbit_owner, "_logits", record_logits)
@@ -872,13 +885,15 @@ def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(monkeyp
     query_tile = tiled_policy.max_score_elements // (key_tokens + sink.shape[0])
     query_starts = range(0, query_tokens, query_tile)
     expected_qk_tiles = [
-        (0, head, start, min(query_tile, query_tokens - start), key_tokens)
+        (0, head, head // (heads // kvheads), start,
+         min(query_tile, query_tokens - start), key_tokens)
         for head in range(heads) for start in query_starts
     ]
     assert qk_tiles == expected_qk_tiles
     assert qk_mm_shapes == [(32, 32)] * len(expected_qk_tiles)
+    assert key_operand_packs == [(0, kv_head, key_tokens) for kv_head in range(kvheads)]
     assert all(rows * (key_tokens + sink.shape[0]) <= tiled_policy.max_score_elements
-               for _, _, _, rows, _ in qk_tiles)
+               for _, _, _, _, rows, _ in qk_tiles)
     expected_logits_tiles = [
         (min(query_tile, query_tokens - start), start, min(query_tile, query_tokens - start),
          min(query_tile, query_tokens - start), key_tokens)
@@ -887,18 +902,20 @@ def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(monkeyp
     assert logits_tiles == expected_logits_tiles
     assert len(centered) == 2
     q_heads = q.float().transpose(1, 2)
-    k_heads = k.float().transpose(1, 2).repeat_interleave(heads, 1)
+    k_heads = k.float().transpose(1, 2)
     torch.testing.assert_close(centered[0], q_heads - q_heads.mean(-2, keepdim=True), rtol=0, atol=0)
     torch.testing.assert_close(centered[1], k_heads - k_heads.mean(-2, keepdim=True), rtol=0, atol=0)
+    assert centered[1].shape[1] == kvheads
 
     block_widths = [7, 7, 7, 4]
     assert pv_blocks == block_widths * len(expected_qk_tiles)
-    expected_scale = v.float().transpose(1, 2).repeat_interleave(heads, 1)
+    expected_scale = v.float().transpose(1, 2)
     expected_scale = expected_scale.abs().amax(dim=(-2, -1), keepdim=True) / 448
     tile_updates = len(query_starts) * len(block_widths)
     for head in range(heads):
         observed = pv_scales[head * tile_updates:(head + 1) * tile_updates]
-        assert all(torch.equal(scale, expected_scale[:, head:head + 1]) for scale in observed)
+        kv_head = head // (heads // kvheads)
+        assert all(torch.equal(scale, expected_scale[:, kv_head:kv_head + 1]) for scale in observed)
     assert pv_mm_shapes
 
 
