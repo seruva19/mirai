@@ -14,6 +14,9 @@ from mirai.config.schema import TrainingConfig
 from mirai.core.models.compressed_weights import CompressedGroupedExperts
 from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
     MicroscalingMeta,
+    _decode_e2m1,
+    _decode_e4m3,
+    _unpack_nibbles,
     dequantize_microscaling,
     quantize_microscaling,
 )
@@ -22,6 +25,7 @@ from mirai.core.models.compressed_weights.quantization.sharq_fp4 import (
     _dense_activation_payload,
     _load_native_provider,
     _mask,
+    prepare_sharq_activation,
     sharq_decompose,
     sharq_grouped_fp4,
     sharq_weight_scale_views,
@@ -86,6 +90,86 @@ def test_dense_backend_probe_checks_hardware_and_torch_surface(monkeypatch):
     assert "CUDA device" in gemm.probe_backend(
         "sharq_nvfp4_dense_sm120", device=types.SimpleNamespace(type="cpu")
     ).reason
+
+
+def _decode_pair48_preparation(prepared, *, k):
+    pair48 = prepared.pair48_sparse
+    assert pair48 is not None
+    rows, blocks, _ = pair48.packed_codes.shape
+    retained_codes = _unpack_nibbles(pair48.packed_codes).reshape(rows, blocks, 8, 2)
+    lane_offsets = torch.arange(2, device=pair48.packed_codes.device).reshape(1, 1, 1, 2)
+    positions = (pair48.pair_ids.long().unsqueeze(-1) * 2 + lane_offsets).reshape(
+        rows, blocks, 16
+    )
+    logical_codes = torch.zeros(
+        (rows, blocks, 32), dtype=torch.uint8, device=pair48.packed_codes.device
+    )
+    logical_codes.scatter_(2, positions, retained_codes.reshape(rows, blocks, 16))
+    sparse_scale = _decode_e4m3(prepared.sparse_scale_codes_q32) * prepared.global_scale
+    sparse = (_decode_e2m1(logical_codes) * sparse_scale.unsqueeze(-1)).reshape(rows, -1)[:, :k]
+
+    residual_codes = _unpack_nibbles(prepared.residual_codes_q16)
+    residual_scale = _decode_e4m3(prepared.residual_scale_codes_q16) * prepared.global_scale
+    residual = (_decode_e2m1(residual_codes) * residual_scale.unsqueeze(-1)).reshape(rows, -1)[:, :k]
+    return sparse, residual
+
+
+def test_pair48_logical_preparation_reconstructs_reference_with_zero_ties():
+    rows = torch.zeros((2, 64), dtype=torch.float32)
+    rows[0, 0] = 10.0  # Pair 0 wins; tied zero-valued pair 1 must still be retained.
+    rows[0, 8:16] = 1.0  # Equal candidate scores select the first two pairs.
+    rows[0, 34] = 2.0  # Pair 1 wins by score, but emitted IDs remain ascending.
+
+    prepared = prepare_sharq_activation(rows, selector="pair48")
+    pair48 = prepared.pair48_sparse
+    assert pair48 is not None
+    assert prepared.sparse_codes_q32.shape == (2, 2, 16)
+    assert prepared.sparse_scale_codes_q32.shape == (2, 2)
+    assert prepared.residual_codes_q16.shape == (2, 4, 8)
+    assert prepared.residual_scale_codes_q16.shape == (2, 4)
+    assert pair48.packed_codes.shape == (2, 2, 8)
+    assert pair48.pair_ids.shape == (2, 2, 8)
+    assert pair48.packed_codes.dtype == torch.uint8
+    assert pair48.pair_ids.dtype == torch.uint8
+    assert prepared.sparse_scale_codes_q32.dtype == torch.uint8
+    assert prepared.residual_codes_q16.dtype == torch.uint8
+    assert prepared.residual_scale_codes_q16.dtype == torch.uint8
+    assert prepared.global_scale.dtype == torch.float32 and prepared.global_scale.ndim == 0
+
+    expected_first_block_ids = torch.tensor([0, 1, 4, 5, 8, 9, 12, 13], dtype=torch.uint8)
+    assert torch.equal(pair48.pair_ids[0, 0], expected_first_block_ids)
+    assert torch.equal(pair48.pair_ids[1, 0], expected_first_block_ids)
+    assert pair48.pair_ids[0, 1, :2].tolist() == [0, 1]
+    assert torch.all(pair48.pair_ids[..., 1:] > pair48.pair_ids[..., :-1])
+    # Pair 1 is selected despite both lanes quantizing to zero; its ID remains
+    # present between pair 0 and the following selector group.
+    retained_nibbles = _unpack_nibbles(pair48.packed_codes)
+    assert retained_nibbles[0, 0, 2:4].tolist() == [0, 0]
+    assert torch.count_nonzero(pair48.pair_ids[1, 0]) > 0  # selected all-zero ties
+
+    sparse, residual = _decode_pair48_preparation(prepared, k=rows.shape[1])
+    reference = sharq_decompose(rows, selector="pair48")
+    torch.testing.assert_close(sparse, reference.sparse, rtol=0, atol=0)
+    torch.testing.assert_close(residual, reference.residual, rtol=0, atol=0)
+
+    dense_only = prepare_sharq_activation(
+        rows, selector="pair48", include_pair48_sparse=False
+    )
+    assert dense_only.pair48_sparse is None
+    assert torch.equal(dense_only.sparse_codes_q32, prepared.sparse_codes_q32)
+    assert torch.equal(dense_only.sparse_scale_codes_q32, prepared.sparse_scale_codes_q32)
+    assert torch.equal(dense_only.residual_codes_q16, prepared.residual_codes_q16)
+    assert torch.equal(dense_only.residual_scale_codes_q16, prepared.residual_scale_codes_q16)
+    assert torch.equal(dense_only.global_scale, prepared.global_scale)
+
+
+def test_pair48_logical_preparation_preserves_ragged_row_tail():
+    rows = torch.arange(-35, 35, dtype=torch.float32).reshape(2, 35)
+    prepared = prepare_sharq_activation(rows, selector="pair48")
+    sparse, residual = _decode_pair48_preparation(prepared, k=35)
+    reference = sharq_decompose(rows, selector="pair48")
+    torch.testing.assert_close(sparse, reference.sparse, rtol=0, atol=0)
+    torch.testing.assert_close(residual, reference.residual, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("selector", ["element24", "pair48"])

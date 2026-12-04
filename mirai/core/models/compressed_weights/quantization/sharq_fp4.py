@@ -34,6 +34,37 @@ class SharQDecomposition:
 
 
 @dataclass(frozen=True)
+class SharQPair48SparsePayload:
+    """Logical compact pair48 values before any hardware-specific swizzle.
+
+    ``packed_codes`` contains 16 retained E2M1 lanes per q32 block (8 bytes,
+    low nibble first). ``pair_ids`` contains the corresponding eight pair IDs
+    in ascending order; each ID is in ``[0, 16)`` relative to its 32-channel
+    scale block, and each pair's two lanes stay adjacent in ``packed_codes``.
+    """
+
+    packed_codes: torch.Tensor  # uint8 [rows, q32 blocks, 8]
+    pair_ids: torch.Tensor  # uint8 [rows, q32 blocks, 8]
+
+
+@dataclass(frozen=True)
+class SharQActivationPreparation:
+    """Canonical logical E2M1/E4M3 activation codes shared by SharQ paths.
+
+    All codes are ordinary row-major logical data, not physical hardware
+    swizzles. Sparse q32 codes retain the full 32-channel logical block for the
+    current dense path; ``pair48_sparse`` is its optional compact pair48 view.
+    """
+
+    sparse_codes_q32: torch.Tensor  # uint8 [rows, ceil(K/32), 16]
+    sparse_scale_codes_q32: torch.Tensor  # uint8 E4M3 [rows, ceil(K/32)]
+    residual_codes_q16: torch.Tensor  # uint8 [rows, ceil(K/16), 8]
+    residual_scale_codes_q16: torch.Tensor  # uint8 E4M3 [rows, ceil(K/16)]
+    global_scale: torch.Tensor  # scalar FP32, shared by both branches for one expert
+    pair48_sparse: SharQPair48SparsePayload | None
+
+
+@dataclass(frozen=True)
 class SharQWeightScaleViews:
     """Logical scale-code views over a single canonical NVFP4 weight payload."""
 
@@ -111,6 +142,103 @@ def _decode_groups(values: torch.Tensor, *, group: int, global_scale: torch.Tens
     return _encode_groups(values, group=group, global_scale=global_scale)[2]
 
 
+def prepare_sharq_activation(
+    inputs: torch.Tensor,
+    *,
+    selector: str = "element24",
+    include_pair48_sparse: bool | None = None,
+    validate_finite: bool = True,
+) -> SharQActivationPreparation:
+    """Build canonical logical activation codes for one expert's row group.
+
+    Selection and E2M1/E4M3 quantization use the same reference helpers as
+    :func:`sharq_decompose`. Pair48 compact codes are emitted by default only
+    for the pair48 selector; callers such as the current dense native path can
+    disable that derived view while reusing the exact same quantization. Set
+    ``validate_finite=False`` only after validating the complete routed input.
+    The returned data is unswizzled and contains no provider-specific metadata.
+    """
+    if inputs.ndim != 2 or not inputs.is_floating_point() or inputs.shape[1] <= 0:
+        raise ValueError("SharQ activations must be a floating [rows, positive K] matrix")
+    if selector not in {"element24", "pair48"}:
+        raise ValueError("SharQ selector must be element24 or pair48")
+    if include_pair48_sparse is not None and not isinstance(include_pair48_sparse, bool):
+        raise ValueError("include_pair48_sparse must be a boolean or None")
+    make_pair48 = selector == "pair48" if include_pair48_sparse is None else include_pair48_sparse
+    if make_pair48 and selector != "pair48":
+        raise ValueError("A compact SharQ sparse payload requires the pair48 selector")
+    if validate_finite and inputs.shape[0] and not bool(torch.isfinite(inputs).all().item()):
+        raise ValueError("SharQ activations must be finite")
+
+    source = inputs.detach().float()
+    rows, k = (int(size) for size in source.shape)
+    blocks32 = (k + 31) // 32
+    blocks16 = (k + 15) // 16
+    if rows == 0:
+        # No activation rows define an expert scale; retain the canonical clamp
+        # floor while returning correctly shaped, empty logical payloads.
+        empty = lambda shape: torch.empty(shape, dtype=torch.uint8, device=source.device)
+        pair48 = (
+            SharQPair48SparsePayload(
+                empty((rows, blocks32, 8)), empty((rows, blocks32, 8))
+            )
+            if make_pair48 else None
+        )
+        return SharQActivationPreparation(
+            sparse_codes_q32=empty((rows, blocks32, 16)),
+            sparse_scale_codes_q32=empty((rows, blocks32)),
+            residual_codes_q16=empty((rows, blocks16, 8)),
+            residual_scale_codes_q16=empty((rows, blocks16)),
+            global_scale=source.new_tensor(1e-30),
+            pair48_sparse=pair48,
+        )
+
+    global_scale = (source.abs().amax() / (448.0 * 6.0)).clamp(min=1e-30)
+    mask = _mask(source, selector)
+    sparse_codes, sparse_scale_codes, sparse = _encode_groups(
+        torch.where(mask, source, 0.0), group=32, global_scale=global_scale
+    )
+    residual_codes, residual_scale_codes, _ = _encode_groups(
+        source - sparse, group=16, global_scale=global_scale
+    )
+    sparse_codes_q32 = _pack_nibbles(sparse_codes).reshape(rows, blocks32, 16)
+    residual_codes_q16 = _pack_nibbles(residual_codes).reshape(rows, blocks16, 8)
+
+    pair48 = None
+    if make_pair48:
+        padded_k = blocks32 * 32
+        padded_source = F.pad(source, (0, padded_k - k))
+        pair_mask = mask if padded_k == k else _mask(padded_source, "pair48")
+        selected_pairs = pair_mask.reshape(rows, blocks32, 4, 4, 2).all(dim=-1)
+        local_ids = torch.arange(4, device=source.device, dtype=torch.int64).reshape(1, 1, 1, 4)
+        ordered_local_ids = torch.where(
+            selected_pairs, local_ids, torch.full_like(local_ids, 4)
+        ).sort(dim=-1).values[..., :2]
+        pair_offsets = (
+            torch.arange(4, device=source.device, dtype=torch.int64).reshape(1, 1, 4, 1)
+            * 4
+        )
+        pair_ids = (ordered_local_ids + pair_offsets).reshape(rows, blocks32, 8).to(torch.uint8)
+        code_pairs = sparse_codes.reshape(rows, blocks32, 16, 2)
+        retained_codes = code_pairs.gather(
+            dim=2,
+            index=pair_ids.long().unsqueeze(-1).expand(rows, blocks32, 8, 2),
+        )
+        pair48 = SharQPair48SparsePayload(
+            packed_codes=_pack_nibbles(retained_codes.reshape(rows, blocks32, 16)),
+            pair_ids=pair_ids,
+        )
+
+    return SharQActivationPreparation(
+        sparse_codes_q32=sparse_codes_q32,
+        sparse_scale_codes_q32=sparse_scale_codes,
+        residual_codes_q16=residual_codes_q16,
+        residual_scale_codes_q16=residual_scale_codes,
+        global_scale=global_scale,
+        pair48_sparse=pair48,
+    )
+
+
 @dataclass(frozen=True)
 class _DenseActivationPayload:
     sparse_codes: torch.Tensor
@@ -120,24 +248,27 @@ class _DenseActivationPayload:
     global_scale: torch.Tensor
 
 
-def _dense_activation_payload(inputs: torch.Tensor, *, selector: str) -> _DenseActivationPayload:
-    """Encode one expert's rows with the same FP32 quantization as the reference."""
-    source = inputs.detach().float()
-    global_scale = (source.abs().amax() / (448.0 * 6.0)).clamp(min=1e-30)
-    mask = _mask(source, selector)
-    sparse_codes, sparse_scales, sparse = _encode_groups(
-        torch.where(mask, source, 0.0), group=32, global_scale=global_scale
-    )
-    residual_codes, residual_scales, _ = _encode_groups(
-        source - sparse, group=16, global_scale=global_scale
-    )
-    # The dense hardware interprets each 16-channel scale separately.
+def _dense_activation_payload_from_preparation(
+    prepared: SharQActivationPreparation,
+) -> _DenseActivationPayload:
+    """View canonical logical codes as block-16 operands for the dense path."""
+    # Splitting each q32 code block into two q16 blocks is a view; only the
+    # duplicated scale codes are materialized. Hardware swizzling happens later.
     return _DenseActivationPayload(
-        _pack_nibbles(sparse_codes).reshape(-1, 8),
-        sparse_scales.repeat_interleave(2, dim=-1).reshape(-1),
-        _pack_nibbles(residual_codes).reshape(-1, 8),
-        residual_scales.reshape(-1), global_scale,
+        prepared.sparse_codes_q32.reshape(-1, 8),
+        prepared.sparse_scale_codes_q32.repeat_interleave(2, dim=-1).reshape(-1),
+        prepared.residual_codes_q16.reshape(-1, 8),
+        prepared.residual_scale_codes_q16.reshape(-1),
+        prepared.global_scale,
     )
+
+
+def _dense_activation_payload(inputs: torch.Tensor, *, selector: str) -> _DenseActivationPayload:
+    """Compatibility view over shared logical preparation for dense operands."""
+    prepared = prepare_sharq_activation(
+        inputs, selector=selector, include_pair48_sparse=False, validate_finite=False
+    )
+    return _dense_activation_payload_from_preparation(prepared)
 
 
 def sharq_decompose(inputs: torch.Tensor, *, selector: str = "element24") -> SharQDecomposition:
