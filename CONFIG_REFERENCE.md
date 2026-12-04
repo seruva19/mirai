@@ -241,6 +241,9 @@ physical NVFP4 key operand is shared across the query tiles and query-head
 group assigned to that KV head. The eager reference retains its full-score allocation
 and original total score limit; native quantized payloads and hardware padding
 are additional workspace. Physical FP8 dimensions are zero-padded and trimmed.
+Prepared E4M3 V blocks are retained per batch/KV head only when multiple query
+heads reuse them and their padded storage fits an internal 64 MiB one-head
+staging budget. Otherwise the native path packs each block when consumed.
 CUDA graph capture, gradients and an empty value dimension are unsupported.
 Both the NVFP4 and FP8 PyTorch backends must be available; incompatible
 operators fail on use without a fallback. The synthetic fake-provider contract

@@ -768,8 +768,21 @@ def test_native_mpfa_fake_scaled_matmuls_preserve_reference_and_dispatch(monkeyp
                                rtol=2e-3, atol=2e-3)
 
 
+def test_native_mpfa_pv_staging_estimate_counts_per_block_padding():
+    from mirai.core.models import nvfp4_sparse_attention as owner
+
+    one_key_blocks = owner._native_mpfa_pv_staging_bytes(33, 5, 1)
+    sixteen_key_blocks = owner._native_mpfa_pv_staging_bytes(33, 5, 16)
+    assert one_key_blocks == 33 * 16 * 16
+    assert sixteen_key_blocks == 3 * 16 * 16
+    assert one_key_blocks > sixteen_key_blocks
+
+
 @pytest.mark.parametrize("mask_kind", ["boolean", "additive"])
-def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(monkeypatch, mask_kind):
+@pytest.mark.parametrize("staging_budget", [1024, 1023])
+def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(
+    monkeypatch, mask_kind, staging_budget,
+):
     from mirai.core.models import lowbit_dit_attention as lowbit_owner
     from mirai.core.models import nvfp4_sparse_attention as owner
     from mirai.core.models.compressed_weights.quantization import native_fp4
@@ -859,18 +872,35 @@ def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(monkeyp
 
     pv_blocks = []
     pv_scales = []
+    pv_operand_packs = []
+    pv_operand_created_ids = []
+    pv_operand_selections = []
+    pack_pv_operand = owner._native_mpfa_pv_right_operand
+
+    def record_pv_operand(value_codes):
+        operand = pack_pv_operand(value_codes)
+        pv_operand_packs.append(tuple(value_codes.shape))
+        pv_operand_created_ids.append(id(operand))
+        return operand
+
     online_update = owner.online_attention_update
 
     def record_update(state, scores, values, **kwargs):
         pv_blocks.append(scores.shape[-1])
         pv_scales.append(kwargs["native_value_scale"].clone())
+        operand = kwargs["native_value_operand"]
+        pv_operand_selections.append(
+            None if operand is None else (id(operand), operand.key_count)
+        )
         if scores.shape[-1] == 4:
             assert torch.count_nonzero(values[..., -2:, :]) == 0
         return online_update(state, scores, values, **kwargs)
 
+    monkeypatch.setattr(owner, "_NATIVE_MPFA_PV_STAGING_BUDGET_BYTES", staging_budget)
     monkeypatch.setattr(owner, "native_mpfa_status", lambda device: (True, "mock"))
     monkeypatch.setattr(owner, "_native_vsqa_qk", record_qk)
     monkeypatch.setattr(owner, "_native_fp4_qk_right_operand", record_key_operand)
+    monkeypatch.setattr(owner, "_native_mpfa_pv_right_operand", record_pv_operand)
     monkeypatch.setattr(owner, "_nvfp4_rows", record_centered_rows)
     monkeypatch.setattr(owner, "online_attention_update", record_update)
     monkeypatch.setattr(lowbit_owner, "_logits", record_logits)
@@ -901,6 +931,9 @@ def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(monkeyp
     ]
     assert logits_tiles == expected_logits_tiles
     assert len(centered) == 2
+    assert owner._native_mpfa_pv_staging_bytes(
+        key_tokens + sink.shape[0], value_dim, tiled_policy.value_block_size,
+    ) == 1024
     q_heads = q.float().transpose(1, 2)
     k_heads = k.float().transpose(1, 2)
     torch.testing.assert_close(centered[0], q_heads - q_heads.mean(-2, keepdim=True), rtol=0, atol=0)
@@ -909,6 +942,15 @@ def test_native_mpfa_query_tiles_match_reference_without_full_score_gemm(monkeyp
 
     block_widths = [7, 7, 7, 4]
     assert pv_blocks == block_widths * len(expected_qk_tiles)
+    expected_pack_groups = kvheads if staging_budget == 1024 else len(expected_qk_tiles)
+    assert pv_operand_packs == [(width, value_dim) for width in block_widths] * expected_pack_groups
+    if staging_budget == 1024:
+        assert [selection[1] for selection in pv_operand_selections] == (
+            block_widths * len(expected_qk_tiles)
+        )
+        assert all(selection[0] in pv_operand_created_ids for selection in pv_operand_selections)
+    else:
+        assert pv_operand_selections == [None] * len(pv_blocks)
     expected_scale = v.float().transpose(1, 2)
     expected_scale = expected_scale.abs().amax(dim=(-2, -1), keepdim=True) / 448
     tile_updates = len(query_starts) * len(block_widths)

@@ -179,15 +179,18 @@ def _compiled_efq_online_attention_update(state: OnlineAttentionState, scores: t
 
 def online_attention_update(state: OnlineAttentionState, scores: torch.Tensor, values: torch.Tensor,
                             *, probability: str, efq: EFQParameters = DEFAULT_EFQ_PARAMETERS,
-                            native_value_scale: torch.Tensor | None = None) -> OnlineAttentionState:
+                            native_value_scale: torch.Tensor | None = None,
+                            native_value_operand: _NativeMPFAPVRightOperand | None = None) -> OnlineAttentionState:
     """Accumulate one logical KV block, including all-masked and empty blocks."""
     from mirai.core.models.lowbit_dit_attention import _quant_e4m3
 
     _validate_online_attention_update(state, scores, values)
     if scores.shape[-1] == 0:
         return state
+    if native_value_operand is not None and native_value_scale is None:
+        raise ValueError("native PV prepared operand requires a value scale")
     if probability == "efq":
-        if native_value_scale is not None:
+        if native_value_scale is not None or native_value_operand is not None:
             raise ValueError("native PV requires FP8 probability operands")
         return OnlineAttentionState(*_online_efq_tensor_update(
             state.row_max, state.denominator, state.numerator, scores, values,
@@ -208,7 +211,9 @@ def online_attention_update(state: OnlineAttentionState, scores: torch.Tensor, v
     if native_value_scale is not None:
         if probability != "fp8":
             raise ValueError("native PV requires FP8 probability operands")
-        product = _native_mpfa_pv(denominator_operand, values, native_value_scale)
+        product = _native_mpfa_pv(
+            denominator_operand, values, native_value_scale, value_operand=native_value_operand,
+        )
     else:
         product = torch.matmul(operand, values)
     return OnlineAttentionState(new_max, factor * state.denominator + denominator_operand.sum(-1, keepdim=True),
@@ -240,6 +245,30 @@ class _NativeFP4QKRightOperand:
     scales: torch.Tensor
     rows: int
     columns: int
+
+
+@dataclass(frozen=True)
+class _NativeMPFAPVRightOperand:
+    """One zero-padded E4M3 value block in the native PV right-hand layout."""
+
+    matrix: torch.Tensor
+    key_count: int
+    width: int
+
+
+_NATIVE_MPFA_PV_STAGING_BUDGET_BYTES = 64 * 1024 * 1024
+
+
+def _native_mpfa_pv_staging_bytes(total_keys: int, width: int, block_size: int) -> int:
+    """Estimate physical FP8 panels for one batch/KV head, including per-block padding."""
+    if (type(total_keys) is not int or total_keys < 0 or type(width) is not int or width < 1
+            or type(block_size) is not int or block_size < 1):
+        raise ValueError("native MpFA PV staging dimensions must be nonnegative with positive width and block size")
+    full_blocks, tail_keys = divmod(total_keys, block_size)
+    padded_full_keys = block_size + (-block_size) % 16
+    padded_tail_keys = tail_keys + (-tail_keys) % 16
+    padded_width = width + (-width) % 16
+    return padded_width * (full_blocks * padded_full_keys + padded_tail_keys)
 
 
 def _nvfp4_rows(value: torch.Tensor) -> tuple[torch.Tensor, _NVFP4Rows]:
@@ -359,9 +388,31 @@ def native_mpfa_status(device: torch.device) -> tuple[bool, str]:
     return True, "PyTorch SM120 NVFP4 QK and E4M3 PV with eager MpFA normalization"
 
 
+def _native_mpfa_pv_right_operand(value_codes: torch.Tensor) -> _NativeMPFAPVRightOperand:
+    """Pack one logical key block as a zero-padded, reusable E4M3 right operand."""
+    if value_codes.ndim != 2 or value_codes.dtype != torch.uint8:
+        raise ValueError("native MpFA PV values must be a rank-two uint8 E4M3 payload")
+    key_count, width = value_codes.shape
+    padded_columns = key_count + (-key_count) % 16
+    padded_width = width + (-width) % 16
+    if key_count:
+        right = F.pad(value_codes.transpose(0, 1),
+                      (0, padded_columns - key_count, 0, padded_width - width))
+        right = right.contiguous()
+    else:
+        right = value_codes.new_zeros((padded_width, padded_columns))
+    matrix = right.view(torch.float8_e4m3fn).transpose(0, 1)
+    return _NativeMPFAPVRightOperand(matrix, key_count, width)
+
+
 def _native_mpfa_pv(probability: torch.Tensor, value_codes: torch.Tensor,
-                    value_scale: torch.Tensor) -> torch.Tensor:
-    """Multiply one logical block using zero-padded tensorwise E4M3 operands."""
+                    value_scale: torch.Tensor, *,
+                    value_operand: _NativeMPFAPVRightOperand | None = None) -> torch.Tensor:
+    """Multiply one logical block using zero-padded tensorwise E4M3 operands.
+
+    ``value_operand`` reuses a previously packed V block. Omitting it retains
+    the raw private PV seam and packs the supplied codes for this call.
+    """
     from mirai.core.models.compressed_weights.quantization.microscaling_quant import _encode_e4m3
 
     batch, heads, rows, columns = probability.shape
@@ -372,6 +423,13 @@ def _native_mpfa_pv(probability: torch.Tensor, value_codes: torch.Tensor,
     padded_rows = rows + (-rows) % 16
     padded_columns = columns + (-columns) % 16
     padded_width = width + (-width) % 16
+    if value_operand is not None:
+        if (not isinstance(value_operand, _NativeMPFAPVRightOperand) or batch != 1 or heads != 1
+                or value_operand.key_count != columns or value_operand.width != width
+                or value_operand.matrix.shape != (padded_columns, padded_width)
+                or value_operand.matrix.dtype != torch.float8_e4m3fn
+                or value_operand.matrix.device != probability.device):
+            raise ValueError("native MpFA PV prepared V operand does not match its logical block")
     probability_scale = probability.new_tensor(1 / 448)
     probability_codes = _encode_e4m3(probability / probability_scale)
     unit_scale = torch.ones(1, device=probability.device, dtype=torch.float32)
@@ -379,10 +437,9 @@ def _native_mpfa_pv(probability: torch.Tensor, value_codes: torch.Tensor,
     for b in range(batch):
         for h in range(heads):
             left = F.pad(probability_codes[b, h], (0, padded_columns - columns, 0, padded_rows - rows))
-            right = F.pad(value_codes[b, h].transpose(0, 1),
-                          (0, padded_columns - columns, 0, padded_width - width))
             left = left.contiguous().view(torch.float8_e4m3fn)
-            right = right.contiguous().view(torch.float8_e4m3fn).transpose(0, 1)
+            right = (value_operand.matrix if value_operand is not None else
+                     _native_mpfa_pv_right_operand(value_codes[b, h]).matrix)
             result = torch._scaled_mm(left, right, scale_a=unit_scale, scale_b=unit_scale,
                                       out_dtype=torch.float32, use_fast_accum=False)
             if (not isinstance(result, torch.Tensor) or result.shape != (padded_rows, padded_width)
@@ -674,6 +731,15 @@ def _native_mpfa_attention_tiled(
     if not available:
         raise RuntimeError(f"native MpFA unavailable: {reason}")
 
+    total_keys = nk + sink_count
+    pv_staging_bytes = _native_mpfa_pv_staging_bytes(
+        total_keys, value.shape[-1], policy.value_block_size,
+    )
+    reuse_native_pv = (
+        pv_staging_bytes <= _NATIVE_MPFA_PV_STAGING_BUDGET_BYTES
+        and heads // kvheads > 1
+    )
+
     logical_mask = _native_attention_mask(
         attn_mask, device=query.device, batch=batch, heads=heads,
         queries=nq, keys=nk, query_tile=query_tile,
@@ -696,7 +762,6 @@ def _native_mpfa_attention_tiled(
     from mirai.core.models.compressed_weights.quantization.microscaling_quant import _encode_e4m3
 
     value_codes = _encode_e4m3(v / native_value_scale)
-    total_keys = nk + sink_count
     positions = torch.arange(nk, device=query.device)
     output = torch.empty((*query.shape[:-1], value.shape[-1]), device=query.device, dtype=query.dtype)
     scale = math.sqrt(dim)
@@ -711,6 +776,14 @@ def _native_mpfa_attention_tiled(
             head_scale = native_value_scale[batch_index:batch_index + 1, kv_head_index:kv_head_index + 1]
             if sink_count:
                 head_values = F.pad(head_values, (0, 0, 0, sink_count))
+            pv_operands = None
+            if reuse_native_pv:
+                pv_operands = tuple(
+                    _native_mpfa_pv_right_operand(
+                        head_values[0, 0, key_start:min(key_start + policy.value_block_size, total_keys), :],
+                    )
+                    for key_start in range(0, total_keys, policy.value_block_size)
+                )
             first_query_head = kv_head_index * heads_per_kv_head
             for head_index in range(first_query_head, first_query_head + heads_per_kv_head):
                 if sink_count:
@@ -748,18 +821,21 @@ def _native_mpfa_attention_tiled(
                         scores.new_full(shape, -torch.inf), scores.new_zeros(shape),
                         scores.new_zeros((1, 1, stop - start, value.shape[-1])),
                     )
-                    for key_start in range(0, total_keys, policy.value_block_size):
+                    for block_index, key_start in enumerate(range(0, total_keys, policy.value_block_size)):
                         key_stop = min(key_start + policy.value_block_size, total_keys)
                         state = online_attention_update(
                             state, scores[..., key_start:key_stop],
                             head_values[..., key_start:key_stop, :], probability="fp8",
                             native_value_scale=head_scale,
+                            native_value_operand=(None if pv_operands is None else pv_operands[block_index]),
                         )
                     denominator = torch.where(state.denominator > 0, state.denominator,
                                               torch.ones_like(state.denominator))
                     output[batch_index, start:stop, head_index] = (
                         state.numerator / denominator
                     ).reshape(stop - start, value.shape[-1]).to(query.dtype)
+            if pv_operands is not None:
+                del pv_operands
     return output
 
 
