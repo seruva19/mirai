@@ -1032,8 +1032,16 @@ class Wan2_2_VAE:
         return self
 
 
-def get_vae2_2(model_path, device="cuda", weight_dtype=torch.float32) -> Wan2_2_VAE:
-    vae = Wan2_2_VAE(vae_pth=model_path).to(device).to(weight_dtype)
+def get_vae2_2(model_path, device="cuda", weight_dtype=torch.float32, *, eager=False) -> Wan2_2_VAE:
+    vae = Wan2_2_VAE(vae_pth=model_path, device=device).to(weight_dtype)
+    if eager:
+        from inspect import unwrap
+
+        for module in vae.vae.modules():
+            compiled_forward = type(module).forward
+            forward = unwrap(compiled_forward)
+            if forward is not compiled_forward:
+                module.forward = forward.__get__(module, type(module))
     vae.vae.requires_grad_(False)
     vae.vae.eval()
     gc.collect()

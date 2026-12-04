@@ -102,6 +102,7 @@
     {"path": "mirai/vendors/magi2_preview/", "checks": ["model_family", "static"]},
     {"path": "mirai/vendors/qwen3_moe_fused/", "checks": ["moe_routing", "static"]},
     {"path": "tests/test_magi2_preview_contract.py", "checks": ["agent_validation", "compressed_weights", "model_family", "static"]},
+    {"path": "tests/test_magi2_conditioning.py", "checks": ["agent_validation", "inference", "static"]},
     {"path": "tests/test_magi2_attention_training.py", "checks": ["agent_validation", "model_family", "static"]},
     {"path": "tests/test_magi2_nf4_experts.py", "checks": ["agent_validation", "compressed_weights", "model_family", "static"]},
     {"path": "tests/test_grouped_mm_chunking.py", "checks": ["agent_validation", "model_family", "moe_routing", "static"]},
@@ -403,6 +404,7 @@
       "commands": [
         "python -m pytest mirai/core/inference/contracts/conditioning.py tests/test_inference_session.py tests/test_lingbot_native_inference.py tests/test_cfg_batching.py tests/test_preview_solvers.py tests/test_sampler_parity.py tests/test_expert_feature_cache.py -q"
         ,"python -m pytest tests/test_joint_media_inference.py tests/test_joint_media_preview.py -q"
+        ,"python -m pytest tests/test_magi2_conditioning.py -q"
       ],
       "invariants": [
         "single and batched CFG preserve conditioning order",

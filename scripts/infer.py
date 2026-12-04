@@ -333,6 +333,32 @@ def _write_routing_trace(pipeline, path: Path, *, metadata: dict) -> str:
     return f"{len(trace)} entries, {sorted(shapes)} shapes -> {path}"
 
 
+def _memory_timings() -> dict:
+    mib = 1024 * 1024
+    if sys.platform == "win32":
+        import psutil
+
+        peak_host_bytes = psutil.Process().memory_info().peak_wset
+    else:
+        import resource
+
+        peak_host_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if sys.platform != "darwin":
+            peak_host_bytes *= 1024
+
+    values = {"peak_host_rss_mb": peak_host_bytes / mib}
+    if torch.cuda.is_available():
+        gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
+        values.update(
+            gpu={"name": gpu.name, "vram_mib": gpu.total_memory / mib, "sm": [gpu.major, gpu.minor]},
+            peak_vram_mb=torch.cuda.max_memory_allocated() / mib,
+            peak_reserved_vram_mb=torch.cuda.max_memory_reserved() / mib,
+        )
+    else:
+        values["peak_vram_mb"] = None
+    return values
+
+
 def main() -> int:
     args = parse_args()
     adapter_path = str(args.adapter).strip()
@@ -347,7 +373,6 @@ def main() -> int:
     denoise_s = 0.0
     decode_s = 0.0
     refine_s = 0.0
-    peak_vram_mb: float | None = None
     refine_request = None
     if bool(args.refine):
         # ``None`` is preserved rather than filled in: the model family owns the
@@ -482,8 +507,6 @@ def main() -> int:
             payload["routing_trace_out"] = routing_trace_out
             payload["routing_trace"] = routing_trace_summary
         if collect_timings:
-            if torch.cuda.is_available():
-                peak_vram_mb = torch.cuda.max_memory_allocated() / (1024 * 1024)
             Path(timings_out_path).write_text(
                 json.dumps(
                     {
@@ -492,7 +515,7 @@ def main() -> int:
                         "denoise_s": denoise_s,
                         "decode_s": decode_s,
                         "refine_s": refine_s,
-                        "peak_vram_mb": peak_vram_mb,
+                        **_memory_timings(),
                     }
                 ),
                 encoding="utf-8",

@@ -1,0 +1,29 @@
+# Run on one exclusive A100 per invocation. Match the checkpoint, runtime,
+# seeds, and inputs when comparing 40 GB and 80 GB cards.
+warmup_runs = 0
+runs_per_seed = 1
+
+[[arm]]
+name = "t2v"
+config = "../../configs/magi2_preview/inference_nf4.toml"
+prompt = "A red paper boat drifts gently across a pond."
+seeds = [42, 43]
+steps = 100
+cfg_scale = 5.0
+frames = 57
+height = 256
+width = 448
+scheduler = "unipc"
+
+[[arm]]
+name = "i2v"
+config = "../../configs/magi2_preview/inference_i2v_nf4.toml"
+input_image = "../../models/benchmark/first.png"
+prompt = "A red paper boat drifts gently across a pond."
+seeds = [42, 43]
+steps = 100
+cfg_scale = 5.0
+frames = 57
+height = 256
+width = 448
+scheduler = "unipc"

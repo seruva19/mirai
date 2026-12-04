@@ -1117,10 +1117,11 @@ Keeps native text-encoder weights on their compute device across repeated `Infer
 - **Type:** bool
 - **Default:** `False`
 
-Encodes T2V prompts on the compute device before placing the denoiser, then
-offloads the text encoder and places the denoiser once for the complete sampling
-loop. This bounds peak accelerator residency when the two components cannot
-co-reside. It requires a native pipeline, is incompatible with
+Encodes T2V prompts on the compute device before placing the denoiser. Providers
+with staged media support, including MAGI-2 Preview I2V, also prepare input media
+before loading the text encoder. The runtime offloads the text encoder and places
+the denoiser once for the complete sampling loop. This bounds peak accelerator
+residency when the components cannot co-reside. It requires a native pipeline, is incompatible with
 `keep_text_encoder_resident=true` and `--compile-mode`, and does not alter the
 encoded conditioning ([`session.py`](mirai/core/inference/session.py)).
 

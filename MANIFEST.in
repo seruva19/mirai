@@ -4,7 +4,7 @@ recursive-include assets *.png
 recursive-include notebooks *.ipynb
 recursive-include agent *.md *.json
 recursive-include configs *.toml
-recursive-include inference *.py *.json
+recursive-include inference *.py *.json *.toml
 recursive-include model_support *.md
 recursive-include scripts *.py
 recursive-include tests *.py
