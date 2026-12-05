@@ -94,7 +94,7 @@ behavioral probes for the invariants declared beside them. Use
 `python scripts/agent/check.py --changed <paths>` to select the smallest sufficient
 set. `--run` executes the fast gate; use `--max-cost extended` for broader
 validation. GPU evidence additionally requires `--max-cost gpu
---allow-remote-gpu` in the configured remote environment. Deferred contracts
+--allow-remote-gpu` on a dedicated CUDA GPU. Deferred contracts
 produce `incomplete`, never `passed`. An unowned path is an architecture error
 and fails closed. `--all-local --run --max-cost extended` executes the complete
 manifest-driven CPU gate without relying on pytest filename discovery.
@@ -110,8 +110,7 @@ architecture correctness may not regress; efficiency claims require recorded
 time or token improvement. `scripts/agent/run_agent_evaluation.py` executes randomized
 trials from pinned baseline/candidate snapshots through shell-free adapters;
 hidden graders remain external to the repository. Executable GPU validation runs
-only in the configured remote GPU environment after confirming its exclusive GPU
-lease is free.
+only on a dedicated CUDA GPU.
 
 ## Extension protocol
 

@@ -45,7 +45,7 @@ def calibrate_expert_precision(
     contrast_sensitivity: str = "reconstruction",
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Run an isolated leased calibration session and write a schema-v2 plan."""
+    """Run an isolated GPU calibration session and write a schema-v2 plan."""
 
     validate_training_runtime_config(config)
     provider = get_model_family_provider(str(config.model.type))

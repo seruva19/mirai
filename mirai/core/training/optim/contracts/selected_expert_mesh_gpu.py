@@ -1,6 +1,6 @@
 """CUDA contracts for selected-expert hidden MESH.
 
-With an exclusive GPU lease, set MIRAI_RUN_MESH_MIXED_GPU=1 and run
+On a dedicated CUDA GPU, set MIRAI_RUN_MESH_MIXED_GPU=1 and run
 ``python -m pytest mirai/core/training/optim/contracts/selected_expert_mesh_gpu.py -q -s``
 to print the mixed-role measurements on an exact SM80, SM90 or SM120 device.
 The peak allocated figure includes the workload and checkpoint save, and is not

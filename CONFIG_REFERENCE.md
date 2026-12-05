@@ -535,8 +535,8 @@ RhymeFlow and the separate refiner are unsupported. The trained gate remains
 available during ordinary inference and is applied at the saved sparse stage.
 
 Correctness contracts: `python -m pytest
-mirai/core/models/adapters/contracts/vsqa_training.py -q`. After obtaining an
-exclusive GPU lease, run `python -m pytest
+mirai/core/models/adapters/contracts/vsqa_training.py -q`. On a dedicated CUDA
+GPU, run `python -m pytest
 mirai/core/models/adapters/contracts/vsqa_training_gpu.py -q` for CUDA
 autocast, output, loss, input and trainable gradient parity, and checkpoint
 recompute. A representative evaluation compares matched held-out prompts and
@@ -1986,11 +1986,11 @@ to eager rows. A profile containing only slower candidates also falls back.
 For native workloads, `capture_tiled_profile` accepts an already selected
 `BlockSparseRequest`, value tensor and `BlockSparsePlan`, plus a timing callback.
 The caller supplies the exact mask, causal, sink, softcap and query-chunk options,
-acquires the exclusive GPU lease, and synchronizes its measurements. It must call
+uses a dedicated CUDA GPU, and synchronizes its measurements. It must call
 capture under the same grad/autocast settings used by the target inference call.
 Capture checks output parity before timing (including dtype-specific tolerances);
 gradient parity requires separate verification. For example, with `request`,
-`value` and `plan` from the target selector and an exclusive lease already held:
+`value` and `plan` from the target selector on a dedicated CUDA GPU:
 
 ```python
 import statistics
@@ -2088,7 +2088,7 @@ budget is empirical for the calibration split and device, not a latency
 guarantee for other prompts. `--budget-kind frame` multiplies the supplied
 milliseconds by the requested frame count; `trajectory` uses milliseconds
 per complete denoise. The optimizer fails rather than exceeding its exact
-frontier and expansion limits. Calibration requires a free exclusive GPU lease.
+frontier and expansion limits. Calibration requires a dedicated CUDA GPU.
 
 Use a config with the requirements above and `keep_vae_resident=false`. The
 optional `esea_schedule_path` selects a fixed schedule for the all-full-density
@@ -2166,7 +2166,7 @@ sparse_cache_coupling = "recap"
 diffusion_cache_threshold = 0.01
 ```
 
-For a synthetic CUDA attention probe with an exclusive GPU lease, run
+For a synthetic CUDA attention probe on a dedicated CUDA GPU, run
 `python scripts/agent/probe_sparse_cache.py --tokens 2048 --heads 8 --head-dim 64 --block-size 128 --mass 0.99`.
 This reports dense/anchor/sparse latency, peak CUDA and sampled host memory,
 retained blocks, and numerical error. A model-level paired held-out video
@@ -2678,7 +2678,7 @@ python scripts/tools/calibrate_learned_expert_prefetch.py capture --config confi
 python scripts/tools/calibrate_learned_expert_prefetch.py fit --trace pairs.pt --output predictor.pt
 ```
 
-Capture runs with an exclusive GPU lease and explicit trajectory, pair and
+Capture runs on a dedicated CUDA GPU with explicit trajectory, pair and
 memory bounds. Fitting is CPU-only and reports held-out cross-entropy alongside
 the training-set empirical-prior baseline; a lower loss does not establish a
 transfer or latency benefit. Set this key to the resulting artifact path and
@@ -4222,7 +4222,7 @@ Optimizer registry ([`optimizer.py`](mirai/core/training/optim/optimizer.py)). A
 A bounded synthetic mixed-role fit exercises hidden MESH, SkewAdam, and a
 selected-expert AdamW baseline with ordinary AdamW for backbone and router.
 Run the CPU contract with `python -m pytest mirai/core/training/optim/contracts/selected_expert_mesh.py -k synthetic_mixed_role_fit -q -s`.
-With an exclusive GPU lease, set `MIRAI_RUN_MESH_MIXED_GPU=1` and run the
+On a dedicated CUDA GPU, set `MIRAI_RUN_MESH_MIXED_GPU=1` and run the
 corresponding `selected_expert_mesh_gpu.py` contract on exact SM80, SM90 or
 SM120. The probe prints loss, optimizer state, hidden momentum, ordinary
 gradient tensor bytes, and CUDA peak allocated bytes; its seeded workload is
@@ -4252,7 +4252,7 @@ max_grad_norm = inf
 
 `flash_adamw` is the PyTorch reference for grouped 8-bit moments and a BF16 weight with one signed correction byte. It uses 32-element groups, with FP16 scales in addition to the approximately five bytes per parameter for the weight, correction, and moments. `flash_adamw_fused` uses the optional `flashoptim==0.1.4` backend (`pip install flashoptim==0.1.4`) on Linux CUDA and does not fall back silently. Both use LR-scaled decoupled weight decay and the compressed BF16 FlashOptim 0.1.4 checkpoint tensor format; the reference does not import uncompressed or ordinary AdamW optimizer states. Device skip and deferred scaling are unsupported. Selection and backend are part of optimizer resume identity. Evaluate these modes with the optimizer contracts and a representative BF16 adapter-training A/B run before relying on them.
 
-Run the CUDA optimizer probes only with an exclusive GPU lease: `MIRAI_RUN_OPTIMIZER_GPU=1 python -m pytest mirai/core/training/optim/contracts/flash_adamw_gpu.py -q`. The FlashOptim probe requires the optional backend to be installed.
+Run the CUDA optimizer probes on a dedicated CUDA GPU: `MIRAI_RUN_OPTIMIZER_GPU=1 python -m pytest mirai/core/training/optim/contracts/flash_adamw_gpu.py -q`. The FlashOptim probe requires the optional backend to be installed.
 
 ### `lr`
 

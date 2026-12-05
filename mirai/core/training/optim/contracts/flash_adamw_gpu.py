@@ -1,4 +1,4 @@
-"""Explicitly enabled single-GPU probes; run only under an exclusive lease."""
+"""Explicitly enabled single-GPU probes; run on a dedicated CUDA GPU."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from mirai.core.training.optim.philox_adamw import PhiloxAdamW  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("MIRAI_RUN_OPTIMIZER_GPU") != "1",
-    reason="requires an explicitly leased GPU",
+    reason="requires an explicitly enabled CUDA GPU run",
 )
 
 
