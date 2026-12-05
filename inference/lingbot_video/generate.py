@@ -302,8 +302,8 @@ def _load_batch_entries(path: str) -> list[dict]:
 def run_batch(args: argparse.Namespace, *, config_path: str) -> int:
     """Build ONE InferenceSession and loop generate() over the batch file.
 
-    Amortizes the ~15 s model build/placement across every prompt (the whole
-    point of A4) instead of paying it per prompt as the single-shot CLI does.
+    Amortizes model build and placement across prompts instead of repeating it
+    per prompt as the single-shot CLI does.
     """
     from mirai.core.inference.session import InferenceSession
 

@@ -3091,7 +3091,7 @@ def test_nf4_grouped_execution_matches_the_reference_loop_on_its_own_weights(
     access: str,
     expert_autograd: str,
 ) -> None:
-    """Invariant 5: the packed path reproduces the vendored math exactly.
+    """The packed path reproduces the vendored math exactly.
 
     The comparison runs the reference per-expert loop on the dequantized
     weights, so any difference is execution, not quantization error.

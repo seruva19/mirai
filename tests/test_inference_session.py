@@ -5,11 +5,11 @@ model once and calling ``generate()`` many times changes *when* the fixed build
 cost is paid, never the numerics. These tests pin that equivalence on the tiny
 ``sparse_moe_test`` validation fixture (CPU, no real assets):
 
-  (a) session.generate() x2 (same seed) == two independent scripts/infer.py
-      runs: byte-identical latents (.pt) and payloads (modulo output paths);
-  (c) --batch-prompts builds the model ONCE and emits N outputs;
-  (d) the resident-weight flags default OFF are byte-identical to today, and
-      switching them ON does not change numerics (only offload timing).
+- session.generate() x2 (same seed) == two independent scripts/infer.py
+  runs: byte-identical latents (.pt) and payloads (modulo output paths);
+- --batch-prompts builds the model ONCE and emits N outputs;
+- the resident-weight flags default OFF match the standard path byte-for-byte,
+  and switching them ON does not change numerics (only offload timing).
 """
 
 from __future__ import annotations
@@ -443,7 +443,7 @@ class InferenceSessionEquivalenceTests(unittest.TestCase):
             self.assertEqual(_strip(sess_a), _strip(sess_b))
 
     def test_resident_flags_default_off_are_byte_identical(self) -> None:
-        """(d) The resident flags default OFF leave the pipeline offload hooks
+        """The resident flags default OFF leave the pipeline offload hooks
         untouched and produce the same latent; turning them ON keeps the latent
         byte-identical (amortization must not change numerics)."""
         from mirai.core.inference.session import InferenceSession

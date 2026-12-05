@@ -73,8 +73,8 @@ _ALIASES = {
 def normalize_moe_gemm_backend(value: str | None) -> str:
     """Normalize the MAIN backend key (``memory.moe_gemm_backend``).
 
-    Empty / unset resolves to ``auto`` (the byte-identical alias of today's
-    dispatch). Raises ``ValueError`` on an unknown name.
+    Empty / unset resolves to ``auto`` (the default dispatch behavior).
+    Raises ``ValueError`` on an unknown name.
     """
     text = str(value if value is not None else "auto").strip().lower()
     text = _ALIASES.get(text, text)
@@ -512,8 +512,8 @@ def grouped_mm_stride_violations(
 
 # ``torch grouped_mm`` processes strictly fewer than 1024 groups in a single
 # call: despite the ATen message ``RuntimeError: Can't process more than 1024
-# groups``, the check rejects 1024 itself (probed on H100/torch 2.9.1: 1023
-# groups succeed, 1024 and above fail). A packed MoE layer that flattens a
+# groups``, the check rejects 1024 itself (PyTorch grouped_mm requires fewer
+# than 1024 groups per call). A packed MoE layer that flattens a
 # second axis onto the group axis (e.g. head * num_experts) exceeds it, so
 # every call site routes through :func:`run_grouped_mm`, which splits the work
 # into contiguous group segments. The limit is a property of the primitive, not

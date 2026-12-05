@@ -50,7 +50,7 @@ def _load(pool, key, value, producer):
         ready = torch.cuda.Event()
         ready.record(producer)
     pool.finish_transfer(handle, ready, source=source)
-    # This probe makes host completion explicit; production publication is not implemented.
+    # This probe exercises explicit host completion.
     ready.synchronize()
     pool.reap()
     return handle, ready

@@ -36,7 +36,7 @@ expert_weight_access = "chunked_dequant"
 expert_dequant_chunk_size = 16
 # Fully resident: no block streaming.
 weight_residency_strategy = "disabled"
-# A workstation GPU also drives the desktop; leave allocator headroom.
+# Reserve allocator headroom for runtime and system overhead.
 cuda_memory_fraction = 0.95
 minimum_system_memory_gib = 8.0
 

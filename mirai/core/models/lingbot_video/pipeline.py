@@ -2807,7 +2807,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             encoder_attention_mask,
         )
         # ``forward`` receives the model-conditioning coordinate. Both constant
-        # and dynamic training paths now pass post-shift sigma, as do inference
+        # and dynamic training paths pass post-shift sigma, as do inference
         # solvers, so downstream timestep-aware policies must consume it as-is.
         runtime_sigmas = timestep_tensor.detach().float().clamp(1e-5, 1.0 - 1e-5)
         timestep_adapter_stats = self._sync_timestep_adapter_masks(
@@ -2966,7 +2966,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 )
             )
         # Raw (unweighted) per-step aux VALUES for telemetry -- emitted even
-        # when the corresponding loss weights are 0 (monitoring-gap request).
+        # when the corresponding loss weights are 0.
         # Detached: never touches the loss graph, defaults stay bit-identical.
         moe_balance_raw = (
             float(torch.stack(balance_terms).mean().detach().float().cpu().item())
@@ -3223,7 +3223,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 float(self.model_config.params.flow_shift),
             )
         rank = int(self._lora_report.rank)
-        # Non-differentiable schedule/band mask (F-C substrate): applied as a
+        # Non-differentiable schedule/band mask: applied as a
         # plain buffer, checkpoint-safe exactly like tlora/bands.
         mask = per_sample_rank_mask(sigmas, rank=rank, policy=policy)
         uniform = mask.amin(dim=0)

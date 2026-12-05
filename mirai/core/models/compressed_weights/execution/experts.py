@@ -191,9 +191,9 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         super().__init__()
         if torch is None:  # pragma: no cover
             raise RuntimeError("CompressedGroupedExperts requires torch.")
-        # Direct construction predates provider-owned execution specs. Keep the
-        # canonical fallback as a compatibility boundary; shipping preparation
-        # requires and passes the model-owned spec explicitly.
+        # Fallback to the canonical execution spec when constructed directly
+        # without a provider-owned spec; shipping preparation requires and
+        # passes the model-owned spec explicitly.
         resolved_spec = (
             execution_spec
             or getattr(base, "mirai_expert_mlp_spec", None)
@@ -2699,8 +2699,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
 
         Opt-in via memory.moe_kernel_backend='rotated_int8'. Consumes int8 weights
         through a cuBLAS bmm with the Hadamard rotation moved to activations and
-        the scale applied as an epilogue; the expensive per-weight rotation
-        matmul is deleted. Not bit-identical to the dequant default (reduction
+        the scale applied as an epilogue; per-weight rotation matmul is
+        skipped. Not bit-identical to the dequant default (reduction
         order and rounding placement differ), so it must stay explicitly
         selected and never be reached through 'auto'.
         """
@@ -3176,8 +3176,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             from ..quantization.rotated_int8 import rotated_int8_linear
 
             # w2's input is silu(gate)*up, produced inside this chunk, so its
-            # rotation cannot be hoisted above the loop like w1/w3. Cheaper
-            # regardless: K here is moe_intermediate (768), not hidden (2048).
+            # rotation cannot be hoisted above the loop like w1/w3. K is the
+            # expert intermediate dimension here.
             g2 = int(getattr(self, "w2_group_size"))
             q2, s2 = self._quantized_expert_batch("w2", active, device=device)
             expert_output = rotated_int8_linear(

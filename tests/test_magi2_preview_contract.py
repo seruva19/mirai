@@ -1622,9 +1622,8 @@ def test_magi2_load_and_forward_path_imports_without_diffusers() -> None:
 
 
 # Reference values below were recorded from the vendored Flow-UniPC scheduler
-# while it still derived from the Diffusers SchedulerMixin/ConfigMixin pair
 # (diffusers 0.38.0.dev0, torch 2.8.0, CPU, float32). They pin the numerical
-# behavior of the de-mixined scheduler and stay checkable without Diffusers.
+# behavior of the standalone scheduler and stay checkable without Diffusers.
 _REFERENCE_TIMESTEPS = [999, 922, 817, 666, 428]
 _REFERENCE_SIGMAS = [
     0.9996664524078369,
@@ -1788,7 +1787,7 @@ def test_magi2_wrong_width_text_embedding_is_rejected_as_lineage_mismatch() -> N
     like = torch.zeros(2, 1, 1, 1, 1)
     with pytest.raises(ValueError, match="lineage"):
         pipeline._text_features({"t5": torch.zeros(2, 3, 4096)}, batch=2, like=like)
-    # A scalar-per-sample payload is the shape the removed fabrication accepted.
+    # A scalar-per-sample payload is rejected rather than broadcast.
     with pytest.raises(ValueError, match="lineage"):
         pipeline._text_features({"t5": torch.ones(2)}, batch=2, like=like)
     with pytest.raises(ValueError, match="latent batch"):

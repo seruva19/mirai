@@ -40,7 +40,7 @@ block_swap_prefetch_depth = 1
 block_residency_planner = "phase_aware"
 block_swap_transfer_strategy = "flat_ring"
 max_pinned_host_gib = 16.0
-# A workstation GPU also drives the desktop; leave allocator headroom.
+# Reserve allocator headroom for runtime and system overhead.
 cuda_memory_fraction = 0.95
 # Free-RAM guard for the host side of caching and checkpoint writes.
 minimum_system_memory_gib = 16.0

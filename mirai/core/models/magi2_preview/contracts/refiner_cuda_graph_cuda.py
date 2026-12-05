@@ -1,7 +1,7 @@
 """CUDA capture/replay probe for the production MAGI-2 refiner graph owner.
 
 The probe uses a reduced dense refiner and synthetic compact branches. It is a
-future accelerator contract, not a substitute for a released-checkpoint
+low-level accelerator contract probe, not a substitute for a released-checkpoint
 generation probe: it checks staged and resident full-branch capture, replay with
 new values through fixed input addresses, eager fixed-attention parity, frozen
 metadata rejection, memory-accounting terms, stream restoration, teardown, and

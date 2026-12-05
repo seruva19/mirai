@@ -110,8 +110,7 @@ def _problem(groups: int, *, k: int = 8, n: int = 8, seed: int = 0):
 
 def test_group_limit_matches_the_documented_primitive_cap() -> None:
     # The ATen check rejects 1024 groups despite its "more than 1024" message
-    # (probed on H100/torch 2.9.1: 1023 succeeds, 1024 fails), so the usable
-    # cap is 1023.
+    # (1023 succeeds, 1024 fails), so the usable cap is 1023.
     assert GROUPED_MM_MAX_GROUPS == 1023
 
 

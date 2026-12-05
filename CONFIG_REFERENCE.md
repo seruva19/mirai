@@ -1627,8 +1627,7 @@ the captured tensors require approximately
 must choose their own cap and available host/GPU memory. Outputs are retained
 in their native dtype, and individual records are widened for offline math.
 
-To probe a real GPU, use the configured remote environment with its exclusive
-GPU lease free. Keep `base.toml` unchanged for baseline; copy it to
+To probe on a dedicated CUDA GPU, keep `base.toml` unchanged for baseline; copy it to
 `candidate.toml` and set `esea_schedule_path = "schedule.json"` under
 `[inference]`. With the same loaded checkpoint and a prompt and seed excluded
 from calibration, run both commands with the same arguments:
@@ -1692,8 +1691,7 @@ generally biased. These references require a paired held-out video evaluation
 against `dense`, measuring output quality, complete-generation latency and peak
 host and device memory, before practical use.
 
-For a synthetic BF16 dense-parity probe in the configured remote GPU environment
-with its exclusive lease free, run:
+For a synthetic BF16 dense-parity probe on a dedicated CUDA GPU, run:
 
 ```bash
 MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/block_sparse_video_attention.py -k cuda_dense_reference -q
@@ -1713,7 +1711,7 @@ host once per forward; window indices are cached by shift parity within that
 forward. Window key/value packing can increase transient memory.
 
 An optional synthetic CUDA latency and memory comparison, run from the project
-root in the configured remote GPU environment with its exclusive lease free, is:
+root on a dedicated CUDA GPU, is:
 
 ```bash
 python scripts/agent/probe_basa_attention.py --shape 2 32 32 --text 128 --window 0 8 8 --heads 8 --head-dim 64 --backend auto --warmup 3 --iterations 10
@@ -1924,8 +1922,7 @@ when they have finite sink logits. Failed launches restore HVA clip
 assignments and AB sampler generator state. Unsupported inputs raise instead
 of falling back. This executor makes no speed or quality claim.
 
-For subsequent parity and synthetic latency/L2 inspection in the configured
-remote GPU environment after acquiring its exclusive lease:
+For subsequent parity and synthetic latency/L2 inspection on a dedicated CUDA GPU:
 
 ```bash
 MIRAI_RUN_BSA_GPU=1 python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k 'cuda_scheduler_parity_with_lease or cuda_tiled_attention_gradients_with_lease' -q
@@ -1943,7 +1940,7 @@ The probe reports total synchronized latency and peak device and host memory.
 Measurements report the selected executor and tile specification. Capture compares each
 candidate's output with the eager baseline before timing and writes a new file;
 it does not overwrite an existing profile. `--selector` also supports `spade`
-and `psa`. The fixed synthetic FP32 request is a smoke workload; its profile is
+and `psa`. The fixed synthetic FP32 request is a minimal validation workload; its profile is
 not a calibration of a native model request. `--cold` includes replanning each
 call; omit it to measure cache reuse. Nsight Compute reports individual PyTorch
 kernels; metric availability and access depend on the GPU and profiler
@@ -2125,8 +2122,8 @@ with fixed seeds and the same sampler and shape. Record output-video quality,
 and workload fingerprints before considering a quality or performance claim.
 
 For later contract verification, use the CPU command below. Run the second
-command only in the configured remote CUDA environment with its exclusive GPU
-lease free; it exercises native timing, decoding and calibration on a tiny model.
+command on a dedicated CUDA GPU; it exercises native timing, decoding and
+calibration on a tiny model.
 
 ```bash
 python -m pytest mirai/core/inference/contracts/allot_sparsity_plan.py -q
@@ -3061,7 +3058,7 @@ and optimizer state. They exclude
 against BF16 with paired seeds, including gradient accumulation and resume;
 no model-quality or resource improvement is established. The CPU contract is
 `python -m pytest mirai/core/training/objectives/contracts/fp4_training_recipe.py -q`.
-In the configured remote GPU environment with an exclusive lease, run
+On a dedicated CUDA GPU, run
 `python -m pytest mirai/core/training/objectives/contracts/fp4_training_recipe_gpu.py -q`.
 It compares each microbatch and final optimizer gradient to the materialized
 `quantize_gradient` reference with matching stream counters across both formats,
@@ -3216,7 +3213,7 @@ provides a deterministic paired synthetic reference; it does not establish model
 quality, latency or memory savings. The selected-expert CPU contract is
 `python -m pytest mirai/core/training/objectives/contracts/backward_compaction.py -q`;
 its CUDA contract is `python -m pytest mirai/core/training/objectives/contracts/backward_compaction_gpu.py -q`
-in the configured remote GPU environment with an exclusive lease. The following
+on a dedicated CUDA GPU. The following
 commands run the same seeded native routed-expert workload in separate processes;
 `loop` is the per-expert sub-full reference, `grouped` is the CUDA grouped path,
 and `full` retains the enabled binding at budget one:
@@ -4500,7 +4497,7 @@ moe_routed_gemm = "disabled"
 weight_residency_strategy = "disabled"
 ```
 
-One candidate provider configuration uses `model.attention_backend = "auto"` (SDPA), `model.params.moe_expert_backend = "loop"`, `memory.moe_routed_gemm = "disabled"`, and dense resident expert weights; other graph operations are checked at runtime. CPU contract tests cover parity and state. With an exclusive CUDA device, run `$env:MIRAI_RUN_SONAR_GPU_PEAK="1"; python -m pytest mirai/core/training/optim/contracts/in_backward_experts.py -k cuda_peak -q` to compare steady-state incremental peak allocation against the deferred optimizer path. This feature remains experimental pending representative model quality, latency, host-memory and VRAM measurements.
+One candidate provider configuration uses `model.attention_backend = "auto"` (SDPA), `model.params.moe_expert_backend = "loop"`, `memory.moe_routed_gemm = "disabled"`, and dense resident expert weights; other graph operations are checked at runtime. CPU contract tests cover parity and state. On a dedicated CUDA GPU, run `MIRAI_RUN_SONAR_GPU_PEAK=1 python -m pytest mirai/core/training/optim/contracts/in_backward_experts.py -k cuda_peak -q` to compare steady-state incremental peak allocation against the deferred optimizer path. This feature is experimental and disabled by default.
 
 ### `selected_expert_ids`
 
@@ -6633,7 +6630,7 @@ host-routing and autograd requirements as `grouped_fp8_fp4_ref`; input
 gradients retain the reference decoder. It pads nonempty expert rows and
 output channels for the provider and removes that padding after the operation.
 CUDA graph capture is unsupported. FlashInfer is imported only on use and an
-unavailable or different version fails explicitly. The remote SM120 contract in
+unavailable or different version fails explicitly. The SM120 CUDA contract in
 `mirai/core/models/compressed_weights/contracts/sm120_grouped_fp4_gpu.py`
 compares output, loss, and input and adapter gradients against the reference;
 latency and memory must be evaluated on a representative routed workload.

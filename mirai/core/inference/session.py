@@ -1,7 +1,7 @@
 """Load-once, generate-many inference session.
 
 ``InferenceSession.from_config`` runs the one-time build that
-``scripts/infer.py`` performs per process today: register builtin components,
+``scripts/infer.py`` performs per process: register builtin components,
 load the runtime config, construct the :class:`Trainer`, load an optional
 checkpoint/adapter, switch to eval, set the LoRA scale, resolve the inference
 mode, and place the pipeline on the compute device. ``session.generate`` then
@@ -9,8 +9,8 @@ runs a single denoise loop + latent dump + VAE decode and returns the same
 payload dict ``scripts/infer.py`` prints.
 
 Building the model once and calling ``generate`` many times amortizes the fixed
-~15 s build/placement cost across N prompts (N x (build + denoise) collapses to
-build + N x denoise). The numerics of a single ``generate`` call are identical
+build and placement cost across multiple prompts instead of repeating setup per
+generation. The numerics of a single ``generate`` call are identical
 to a single ``scripts/infer.py`` run for the same seed and geometry.
 """
 
@@ -567,9 +567,8 @@ class InferenceSession:
                 )
             if place_on_device and not stage_text_encoder:
                 # Same placement contract as training: without it the denoiser
-                # stays in host RAM and the denoise loop silently runs on CPU
-                # (hours instead of minutes for a real MoE family). CPU-only
-                # hosts keep the pre-placement fp32 semantics.
+                # stays in host RAM and the denoise loop silently runs on CPU.
+                # CPU-only hosts keep the pre-placement fp32 semantics.
                 if compute_device.type == "cuda":
                     _place_fn(
                         trainer.pipeline,
@@ -1101,7 +1100,7 @@ class InferenceSession:
             raise ValueError(
                 f"Model family '{provider.model_type}' does not support paired CFG in this runtime."
             )
-        # Invariant 4: a family that ships a default negative prompt degrades
+        # A family that ships a default negative prompt degrades
         # measurably under an empty one, so no path may reach the denoise loop
         # with that combination silently. This is a warning, not a failure: an
         # empty unconditional is a legitimate deliberate request (ablation,

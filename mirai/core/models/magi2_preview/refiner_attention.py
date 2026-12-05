@@ -607,7 +607,7 @@ class Magi2RefinerFlexAttentionBackend:
     because only the compiled lowering is fused, while CPU execution stays
     eager so reference verification runs without an inductor toolchain.
     ``compile_block_mask`` remains an accepted compatibility field; compact
-    block metadata is now constructed directly and has no dense mask to compile.
+    block metadata is constructed directly and has no dense mask to compile.
     """
 
     compile_kernel: bool | None = None

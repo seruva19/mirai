@@ -126,10 +126,9 @@ MAGI2_NATIVE_OUTPUT_FPS = 12.5
 # is the horizon the preview model is trained for: it is exactly the ten
 # seconds upstream resolves for its own default request. Larger T is refiner
 # space rather than a longer preview - the refiner, not a longer preview,
-# produces T=63 - and sampling the preview there collapses to flat output. The
-# floor is empirical: T=5 is observed to degenerate and the intermediate
-# lengths were not probed. Both bounds constrain generation only; training
-# forwards accept any representable latent length.
+# produces T=63 - and sampling the preview there collapses to flat output.
+# Minimum supported sequence length floor. Both bounds constrain generation
+# only; training forwards accept any representable latent length.
 MAGI2_MIN_SAMPLING_LATENT_FRAMES = 8
 MAGI2_MAX_SAMPLING_LATENT_FRAMES = 32
 

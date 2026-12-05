@@ -22,7 +22,7 @@ task = "text_to_video"
 denoising_strength = 1.0
 cfg_mode = "batched"
 prompt_rewriter = "lingbot_json"
-# Sequential component occupancy: the streamed denoiser wants the whole card.
+# Sequential component occupancy: reserve device memory headroom for streamed blocks.
 keep_text_encoder_resident = false
 keep_vae_resident = false
 # Number of transformer blocks streamed from host RAM. Raise it until the
@@ -40,7 +40,7 @@ frozen_weight_quantization_strategy = "disabled"
 weight_residency_strategy = "block_swap"
 # One block in flight ahead of the one being computed.
 block_swap_prefetch_depth = 1
-# A workstation GPU also drives the desktop; leave allocator headroom.
+# Reserve allocator headroom for runtime and system overhead.
 cuda_memory_fraction = 0.95
 minimum_system_memory_gib = 8.0
 

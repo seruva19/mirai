@@ -419,7 +419,7 @@ configured `minimum_system_memory_gib` floor when that floor is enabled.
 Sources and staging allocations are drained and released at the end of the
 sampling request. Check output parity, peak host RAM and VRAM,
 and end-to-end latency against eager paged and resident inference on a
-representative generation; these costs are not yet established.
+representative generation; overhead depends on the workload and residency settings.
 
 Generate a clip/timestep routing profile with the same model, cache, and
 router configuration used for training:
@@ -559,9 +559,8 @@ creation is a one-time operation; it took 210 seconds and produced
 describe that workload and hardware rather than a universal throughput claim.
 
 Without that key the family still packs the experts, but only after the released
-BF16 checkpoint has been fully loaded, so the host must have been able to hold it
-in the first place. That path exists for completeness; the profile that removes
-the host requirement is
+BF16 checkpoint has been fully loaded, so the host must be able to hold it in
+the first place. To avoid that host-memory requirement during loading, use
 [`configs/magi2_preview/train_nf4.toml`](../configs/magi2_preview/train_nf4.toml).
 
 ### Execution

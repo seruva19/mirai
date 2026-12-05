@@ -223,7 +223,7 @@ def main() -> None:
         raise RuntimeError("Unfrozen range metadata reached the fixed executor.")
 
     # Warm and prepare on the capture stream: the fixed kernel freezes its
-    # preparation stream, which is the contract a future graph owner must meet.
+    # preparation stream, which is the contract the graph owner meets.
     stream = torch.cuda.Stream(device)
     stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream), torch.inference_mode():

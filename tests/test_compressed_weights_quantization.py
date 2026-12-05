@@ -2266,7 +2266,7 @@ class CompressedWeightPackedPreloadTests(unittest.TestCase):
             self.assertTrue(torch.equal(q_g, q_l), f"{key} int8 mismatch")
             self.assertTrue(torch.equal(s_g, s_l), f"{key} scale mismatch")
             self.assertEqual(s_g.dtype, torch.float32)
-            # Non-contiguous -> gather declines (measured slower than per-expert).
+            # Non-contiguous -> gather declines.
             self.assertIsNone(
                 experts._quantized_expert_batch_gather(key, [1, 2, 5], device=device)
             )
