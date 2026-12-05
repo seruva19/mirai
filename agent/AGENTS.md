@@ -176,6 +176,37 @@ candidate quality observations with split and artifact fingerprints. Routing
 health telemetry alone is not promotion evidence
 ([arXiv:2604.14419](https://arxiv.org/abs/2604.14419)).
 
+### Model family admission gate
+
+Mirai is primarily a single-GPU adapter trainer; inference support follows
+trainable families rather than driving admission on its own. A candidate model
+family may enter the supported surface only when all five criteria hold:
+
+1. **Dynamic sparse-MoE video denoiser:** the main video denoiser FFN contains a
+   learned, data-dependent router verified against the model graph or checkpoint
+   trace. No minimum expert count or active-parameter ratio is imposed; dense
+   denoisers, timestep-split checkpoint schedules without a learned router, and
+   models whose MoE blocks live only in text encoders or planners do not qualify.
+2. **Trainable open checkpoint:** an undistilled base or teacher denoiser
+   checkpoint is publicly available under terms permitting fine-tuning and native
+   local execution, with a reproducible reference for numerical parity.
+   Inference-only families are not admitted; distilled few-step checkpoints are
+   allowed only as optional inference variants within an already admitted
+   trainable family.
+3. **Supported offline adapter objective:** adapters can be trained on offline
+   recorded media with a diffusion or rectified-flow objective (including
+   chunk-level Diffusion Forcing) without requiring a live simulator, RL loop, or
+   multi-copy distillation (such as DMD or Self-Forcing) on a single GPU.
+4. **Verified single-GPU training cycle (SM80+):** the full cycle
+   (`train -> save -> load in a clean process -> verify`) passes on a single
+   declared CUDA SM80+ GPU with measured peak VRAM, host RAM, and step latency
+   (no multi-GPU requirement and no real-time SLA).
+5. **Generative backbone boundary:** Mirai integrates only the generative
+   denoiser, VAE, and conditioning encoders. External application stacks (game
+   engines, coding or planning agents, dialogue state machines) remain outside
+   Mirai. Compatible task checkpoints sharing an admitted backbone are added as
+   profiles or variants rather than separate families.
+
 For a model family, vendor only runtime-used attributed native modules, implement
 `NativeVideoPipeline`, register one `ModelFamilyProvider`, declare capabilities,
 keep prompt/latent/VAE semantics family-owned, add `configs/<family>/`, and prove
