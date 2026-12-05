@@ -464,18 +464,45 @@ def _require_compiled_pact_runtime(device):
 
 @lru_cache(maxsize=3)
 def _compiled_pact_nonlinear_backward(activation):
-    def graph(grad_output, gate_codes, gate_scales, gate_global, up_codes, up_scales,
-              up_global, gate_mask, below_mask, above_mask, output_dtype):
-        # A compiler fallback must never silently execute this graph eagerly.
+    # Separate function definitions give each activation its own Dynamo code
+    # object so distinct mask/operand signatures never exhaust recompile_limit.
+    if activation == "silu":
+        def graph_silu(grad_output, gate_codes, gate_scales, gate_global, up_codes, up_scales,
+                       up_global, gate_mask, below_mask, above_mask, output_dtype):
+            if not torch.compiler.is_compiling():
+                raise RuntimeError("PACT compiled backward cannot fall back to eager execution.")
+            dg, du = _pact_nonlinear_tensor_backward(
+                grad_output, gate_codes, gate_scales, gate_global, up_codes, up_scales,
+                up_global, gate_mask, below_mask, above_mask, "silu",
+            )
+            return dg.to(output_dtype), None if du is None else du.to(output_dtype)
+
+        return torch.compile(graph_silu, backend="inductor", fullgraph=True, dynamic=True)
+
+    if activation == "gelu7":
+        def graph_gelu7(grad_output, gate_codes, gate_scales, gate_global, up_codes, up_scales,
+                        up_global, gate_mask, below_mask, above_mask, output_dtype):
+            if not torch.compiler.is_compiling():
+                raise RuntimeError("PACT compiled backward cannot fall back to eager execution.")
+            dg, du = _pact_nonlinear_tensor_backward(
+                grad_output, gate_codes, gate_scales, gate_global, up_codes, up_scales,
+                up_global, gate_mask, below_mask, above_mask, "gelu7",
+            )
+            return dg.to(output_dtype), None if du is None else du.to(output_dtype)
+
+        return torch.compile(graph_gelu7, backend="inductor", fullgraph=True, dynamic=True)
+
+    def graph_swiglu7(grad_output, gate_codes, gate_scales, gate_global, up_codes, up_scales,
+                      up_global, gate_mask, below_mask, above_mask, output_dtype):
         if not torch.compiler.is_compiling():
             raise RuntimeError("PACT compiled backward cannot fall back to eager execution.")
         dg, du = _pact_nonlinear_tensor_backward(
             grad_output, gate_codes, gate_scales, gate_global, up_codes, up_scales,
-            up_global, gate_mask, below_mask, above_mask, activation,
+            up_global, gate_mask, below_mask, above_mask, "swiglu7",
         )
         return dg.to(output_dtype), None if du is None else du.to(output_dtype)
 
-    return torch.compile(graph, backend="inductor", fullgraph=True, dynamic=True)
+    return torch.compile(graph_swiglu7, backend="inductor", fullgraph=True, dynamic=True)
 
 
 class _PactNonlinear(torch.autograd.Function):

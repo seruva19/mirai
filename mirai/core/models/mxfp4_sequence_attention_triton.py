@@ -9,8 +9,9 @@ The short kernel handles at most 256 logical key and sink columns in one
 bounded score tile. Longer rows use 64-column tiles in two ordered passes, up
 to 32,768 total columns. Score dimensions remain from 64 through 256, and
 value channels from 16 through 128. PNQ uses one 32-value scale group at a
-time and the existing E2M1 tie rule. Inputs whose positive shifted
-probabilities require an E8M0 exponent outside [-127, 127] fail closed. The
+time and the existing E2M1 tie rule. Shifted softmax probability groups whose
+E8M0 exponent underflows below -127 flush to zero (matching zero-block UOS
+encoding), while non-finite or overflow exponents (> 127) fail closed. The
 host wrapper synchronizes once after the launch to check numeric status.
 """
 
@@ -365,9 +366,11 @@ def _mxfp4_sequence_probability_value_partial(
 
     probability_groups = probabilities.reshape(BM, BN // 32, 32)
     group_max = tl.max(probability_groups, axis=2)
+    scaled_group_max = group_max * tl.div_rn(1.0, 7.25)
+    has_scaled_max = scaled_group_max > 0.0
     exponent = tl.ceil(
         libdevice.log2(
-            tl.where(group_max > 0.0, group_max * tl.div_rn(1.0, 7.25), 1.0)
+            tl.where(has_scaled_max, scaled_group_max, 1.0)
         )
     )
     exponent_finite = (
@@ -376,18 +379,20 @@ def _mxfp4_sequence_probability_value_partial(
         & (exponent != float("-inf"))
     )
     invalid_exponents = (
-        (exponent < -127.0) | (exponent > 127.0) | ~exponent_finite
+        (exponent > 127.0) | ~exponent_finite
     ) & query_is_valid[:, None]
     has_invalid_exponents = (
         tl.sum(tl.sum(invalid_exponents.to(tl.int32), axis=1), axis=0) > 0
     )
+    active_group = has_scaled_max & (exponent >= -127.0) & exponent_finite
     safe_exponent = tl.minimum(
-        tl.maximum(tl.where(exponent_finite, exponent, 0.0), -127.0),
+        tl.where(active_group, exponent, 0.0),
         127.0,
     )
     pnq_scale = libdevice.exp2(safe_exponent)
+    safe_probabilities = tl.where(active_group[:, :, None], probability_groups, 0.0)
     pnq_code, decoded = _mxfp4_pnq_code_and_decode(
-        probability_groups, pnq_scale[:, :, None],
+        safe_probabilities, pnq_scale[:, :, None],
     )
     packed_codes = pnq_code.to(tl.uint8).reshape(BM, BN // 2, 2)
     low, high = tl.split(packed_codes)

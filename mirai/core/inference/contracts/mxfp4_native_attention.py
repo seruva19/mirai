@@ -671,3 +671,60 @@ def test_fused_sequence_v_long_context_preserves_full_row_pnq_quantization(
     # Full-row PNQ quantization maps the .7 group to .75 and the unit group to 1.
     torch.testing.assert_close(fused, expected, rtol=2e-5, atol=2e-5)
     torch.testing.assert_close(fused, staged, rtol=2e-4, atol=2e-4)
+
+
+def test_pnq_flushes_sub_e8m0_probability_groups_to_zero() -> None:
+    # Scores ~95 below the row max produce exp(-95) ~ 5.5e-42 (< 7.25 * 2^-128).
+    # PNQ must flush such tail probability groups to zero without raising,
+    # while explicit mxfp4_uos_pack still rejects out-of-range inputs.
+    shifted = torch.zeros(1, 1, 2, 64)
+    shifted[:, :, 0, :32] = -95.0
+    shifted[:, :, 1, :32] = -102.0
+    shifted[..., 32:] = 0.0
+
+    ref_weights, ref_denom = pnq_unnormalized(shifted)
+    _, qk_weights, qk_denom = lowbit_module._pnq_payload_and_denominator(
+        shifted, native_pv=False,
+    )
+    payload, pv_weights, pv_denom = lowbit_module._pnq_payload_and_denominator(
+        shifted, native_pv=True,
+    )
+
+    assert payload is not None
+    assert torch.equal(ref_weights[..., :32], torch.zeros_like(ref_weights[..., :32]))
+    assert torch.equal(ref_weights, qk_weights)
+    assert torch.equal(ref_weights, pv_weights)
+    assert torch.equal(ref_denom, qk_denom)
+    assert torch.equal(ref_denom, pv_denom)
+    assert payload.scales.reshape(2, 2)[:, 0].tolist() == [127, 127]
+    with pytest.raises(ValueError, match="outside the E8M0 range"):
+        mxfp4_uos_pack(torch.tensor([[float("nan")] + [0.0] * 31]))
+    with pytest.raises(ValueError, match="outside the E8M0 range"):
+        pnq_unnormalized(torch.tensor([[float("nan")] + [0.0] * 31]))
+
+
+def test_fused_sequence_v_flushes_sub_e8m0_probability_groups_to_zero(
+    sm12x_fused_attention_device,
+) -> None:
+    device = sm12x_fused_attention_device
+    query = torch.zeros(1, 16, 1, 64, device=device)
+    key = torch.zeros(1, 64, 1, 64, device=device)
+    value = torch.zeros(1, 64, 1, 16, device=device)
+    value[:, :32] = 1.0
+    value[:, 32:] = 2.0
+    mask = torch.zeros(1, 1, 16, 64, device=device)
+    mask[:, :, :8, :32] = -95.0
+    mask[:, :, 8:, :32] = -102.0
+    policy = LowBitAttentionPolicy(LowBitMode.MX_FP4_SEQUENCE_V, max_score_elements=16 * 64)
+
+    with torch.no_grad():
+        fused = mxfp4_sequence_v_triton_fused_attention(
+            query, key, value, policy=policy, attn_mask=mask,
+        )
+        staged = mxfp4_sequence_v_triton_pnq_attention(
+            query, key, value, policy=policy, attn_mask=mask,
+        )
+
+    expected = torch.full_like(fused, 2.0)
+    torch.testing.assert_close(fused, expected, rtol=2e-5, atol=2e-5)
+    torch.testing.assert_close(fused, staged, rtol=2e-4, atol=2e-4)

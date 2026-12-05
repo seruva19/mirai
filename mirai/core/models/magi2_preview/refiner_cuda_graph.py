@@ -312,6 +312,8 @@ class Magi2RefinerGraph:
             raise ValueError("MAGI-2 refiner CUDA graphs require a CUDA compute device.")
         if not torch.cuda.is_available():
             raise RuntimeError("MAGI-2 refiner CUDA graphs require an available CUDA device.")
+        if self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self.transformer = transformer
         self.source_epoch = int(source_epoch)
         self._host_limits = host_limits

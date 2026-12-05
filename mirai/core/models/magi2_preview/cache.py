@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from typing import Any
 
@@ -153,7 +154,10 @@ class Magi2PreviewNativeCacheEncoder:
         video = video.div(127.5).sub(1.0)
         vae = self._load_vae()
         device = next(vae.vae.parameters()).device
-        latent = vae.encode(video.unsqueeze(0).to(device=device, dtype=torch.float32))
+        set_stance = getattr(torch.compiler, "set_stance", None)
+        ctx = set_stance("force_eager") if callable(set_stance) else contextlib.nullcontext()
+        with ctx:
+            latent = vae.encode(video.unsqueeze(0).to(device=device, dtype=torch.float32))
         return latent[0].detach().cpu().float().contiguous(), bucket
 
     def encode_clip(self, media_path: Path) -> None:

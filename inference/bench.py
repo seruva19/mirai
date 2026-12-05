@@ -257,12 +257,14 @@ def _resolve_prompt(arm: dict[str, Any], base_dir: Path) -> str:
     return str(prompt)
 
 
-def _resolve_negative(arm: dict[str, Any], base_dir: Path) -> str:
+def _resolve_negative(arm: dict[str, Any], base_dir: Path) -> str | None:
     if arm.get("negative_prompt_file"):
         return Path(_resolve_path(str(arm["negative_prompt_file"]), base_dir)).read_text(
             encoding="utf-8"
         ).strip()
-    return str(arm.get("negative_prompt", ""))
+    if "negative_prompt" in arm:
+        return str(arm["negative_prompt"])
+    return None
 
 
 def _resolve_path(value: str, base_dir: Path) -> str:
@@ -280,7 +282,7 @@ def _run_infer_subprocess(
     *,
     arm: dict[str, Any],
     prompt: str,
-    negative_prompt: str,
+    negative_prompt: str | None,
     seed: int,
     out_path: Path,
     timings_path: Path,
@@ -295,8 +297,7 @@ def _run_infer_subprocess(
         config_path,
         "--prompt",
         prompt,
-        "--negative-prompt",
-        negative_prompt,
+        *(["--negative-prompt", negative_prompt] if negative_prompt is not None else []),
         "--seed",
         str(seed),
         "--steps",

@@ -58,10 +58,14 @@ def test_sm120_native_quantized_reference_and_layer_cache_residency():
           f"native step ms={native_ms:.3f}, peak bytes={native_peak}")
 
     model = torch.nn.ModuleList([_host().to(device), _host().to(device)])
+    for owner in model:
+        for adapter in owner.expert_lora.values():
+            adapter.to(dtype=torch.bfloat16)
+    routed_base = torch.randn(8, 16, device=device, dtype=torch.bfloat16)
     torch.cuda.reset_peak_memory_stats(device)
     with active_moe_optimization_policy(MoEOptimizationPolicy(pact_nvfp4_dataflow=True)):
         for owner in model:
-            owner.run_direct_routed(base, torch.ones(8, 1, device=device),
+            owner.run_direct_routed(routed_base, torch.ones(8, 1, device=device, dtype=torch.bfloat16),
                                     torch.zeros(8, 1, dtype=torch.long, device=device))
     torch.cuda.synchronize(device)
     report = pact_cache_residency(model)
@@ -113,7 +117,7 @@ def test_sm120_compiled_nonlinear_gradients_and_routed_step():
     output = pact_nonlinear(gate, up, "swiglu7", compiled_backward=True)
     (dg,) = torch.autograd.grad(output, gate, dy, create_graph=True)
     with pytest.raises(RuntimeError, match="differentiate twice"):
-        torch.autograd.grad(dg.sum(), dy)
+        dg.sum().backward()
     with torch.no_grad():
         assert not pact_nonlinear(gate, up, "swiglu7", compiled_backward=True).requires_grad
 

@@ -23,7 +23,8 @@ def _api(device: torch.device, *, sm120: bool = False):
         raise RuntimeError("FlashInfer DiT requires SM120 for H3 or SM80+ for BF16 norm.")
     try:
         package = importlib.import_module("flashinfer")
-        if str(getattr(package, "__version__", "")).split("+")[0] != "0.7.6":
+        version = str(getattr(package, "__version__", "")).split("+", 1)[0]
+        if version != "0.7.6" and not version.startswith("0.7.6.post"):
             raise RuntimeError("FlashInfer 0.7.6 is required.")
         return importlib.import_module("flashinfer.diffusion_ops")
     except ImportError as exc:
@@ -77,9 +78,16 @@ def residual_adaln_flashinfer(p: ResidualAdaLN) -> tuple[torch.Tensor, torch.Ten
             raise ValueError("FlashInfer residual AdaLN biases must be FP32 [3072] on the input device.")
     if not math.isfinite(p.eps) or p.eps <= 0:
         raise ValueError("epsilon must be positive and finite.")
+    zero_bias = None
+    if p.gate_bias is None or p.scale_bias is None or p.shift_bias is None:
+        # FlashInfer 0.7.6.post1 dereferences empty bias buffers on SM120 when None is passed.
+        zero_bias = torch.zeros((3072,), device=p.x.device, dtype=torch.float32)
     return _api(p.x.device).fused_dit_gate_residual_layernorm_scale_shift(
-        p.x, p.residual, p.gate, p.scale, p.shift, gate_bias=p.gate_bias,
-        scale_bias=p.scale_bias, shift_bias=p.shift_bias, epsilon=p.eps,
+        p.x, p.residual, p.gate, p.scale, p.shift,
+        gate_bias=p.gate_bias if p.gate_bias is not None else zero_bias,
+        scale_bias=p.scale_bias if p.scale_bias is not None else zero_bias,
+        shift_bias=p.shift_bias if p.shift_bias is not None else zero_bias,
+        epsilon=p.eps,
     )
 
 

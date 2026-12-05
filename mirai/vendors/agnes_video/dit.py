@@ -58,7 +58,7 @@ class ModalityDispatcher:
     def __init__(self, modality_mapping):
         self.permute_mapping = torch.argsort(modality_mapping)
         self.inv_permute_mapping = torch.argsort(self.permute_mapping)
-        self.group_size_cpu = torch.bincount(modality_mapping, minlength=3).tolist()
+        self.group_size_cpu = torch.bincount(modality_mapping.cpu(), minlength=3).tolist()
 
 
 class _FrozenNormAffine(torch.autograd.Function):
@@ -236,7 +236,8 @@ class Attention(nn.Module):
             selected = self._released_attention_functions[key][0]
             self._backend_resolutions[("released_auto", key, False)] = selected
             return selected
-        cache_key = (backend, str(device), bool(needs_backward))
+        deterministic = bool(torch.are_deterministic_algorithms_enabled())
+        cache_key = (backend, str(device), bool(needs_backward), deterministic)
         if cache_key in self._backend_resolutions:
             return self._backend_resolutions[cache_key]
         devices = [device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []
@@ -247,12 +248,12 @@ class Attention(nn.Module):
                 return (varlen_attention_backward_status(candidate, device=device)
                         if needs_backward else attention_backend_status(candidate, device=device, varlen=True))
             selected = backend
-            if backend == "auto":
+            if backend == "auto" and not deterministic:
                 for candidate in ("flash4", "flash3"):
                     if status_for(candidate).available:
                         selected = candidate
                         break
-            elif backend in {"flash3", "flash4", "flex", "sage", "sage2", "flashinfer_nvfp4_sm120", "vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v", "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_cuda", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa", "qk4v8_mpfa_native", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"} and needs_backward:
+            elif backend in {"flash3", "flash4", "flex", "sage", "sage2", "flashinfer_nvfp4_sm120", "vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v", "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_triton_fused", "mx_fp4_sequence_v_cuda", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa", "qk4v8_mpfa_native", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"} and needs_backward:
                 status = status_for(backend)
                 if not status.available:
                     raise RuntimeError(f"attention backend {backend!r} cannot backpropagate: {status.reason}.")
@@ -283,7 +284,7 @@ class Attention(nn.Module):
                                                            is_causal=False).transpose(1, 2)
                 outputs.append(output.squeeze(0))
             return torch.cat(outputs)
-        if selected in {"flash3", "flash4", "flex", "sage", "sage2", "flashinfer_nvfp4_sm120", "vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v", "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_cuda", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa", "qk4v8_mpfa_native", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
+        if selected in {"flash3", "flash4", "flex", "sage", "sage2", "flashinfer_nvfp4_sm120", "vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v", "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_triton_fused", "mx_fp4_sequence_v_cuda", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa", "qk4v8_mpfa_native", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
             lengths = cu_seqlens[1:] - cu_seqlens[:-1]
             maximum = int(lengths.max())
             return dispatch_varlen_attention(query, key, value,

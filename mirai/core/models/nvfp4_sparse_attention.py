@@ -189,7 +189,11 @@ def _triton_efq_online_attention_update(state: OnlineAttentionState, scores: tor
     from mirai.core.models.vsqa_efq_triton import update_vsqa_efq_block
 
     updated = update_vsqa_efq_block(
-        state.row_max, state.denominator, state.numerator, scores, values,
+        state.row_max.contiguous(),
+        state.denominator.contiguous(),
+        state.numerator.contiguous(),
+        scores.contiguous(),
+        values.contiguous(),
         tau=efq.tau, h=efq.h, microscale=efq.microscale,
     )
     return OnlineAttentionState(*updated)

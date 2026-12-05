@@ -27,8 +27,11 @@ def gated_activation(
     if gate.shape != up.shape:
         raise ValueError("gate and up shapes must match")
     if activation == "swiglu7":
-        g = gate.float().clamp(max=7.0)
-        u = up.float().clamp(min=-7.0, max=7.0)
+        raw_g = gate.float()
+        raw_u = up.float()
+        # Preserve inclusive boundary derivatives at +-7.0 across PyTorch versions.
+        g = torch.where(raw_g > 7.0, 7.0, raw_g)
+        u = torch.where(raw_u > 7.0, 7.0, torch.where(raw_u < -7.0, -7.0, raw_u))
         value = (g * torch.sigmoid(1.702 * g)) * (u + 1.0)
     elif activation == "silu":
         value = F.silu(gate) * up

@@ -458,6 +458,12 @@ def _require_backend(
 
 def _sdpa_selection(name: str) -> list[Any] | None:
     if name == "auto":
+        if (
+            torch.are_deterministic_algorithms_enabled()
+            and sdpa_kernel is not None
+            and SDPBackend is not None
+        ):
+            return [SDPBackend.MATH]
         return None
     if sdpa_kernel is None or SDPBackend is None:
         raise RuntimeError("explicit SDPA selection requires torch.nn.attention.")

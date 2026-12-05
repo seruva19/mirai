@@ -58,6 +58,7 @@ class ExpertDeviceCache:
         self._capacity_bytes = capacity
         self._admission_policy = policy
         self._frequency_capacity = frequency_capacity
+        self._hot_fraction = fraction
         self._entries: OrderedDict[
             ExpertDeviceCacheKey, tuple[ExpertDeviceCacheValue, int]
         ] = OrderedDict()
@@ -91,6 +92,16 @@ class ExpertDeviceCache:
         self._prefetch_transferred_bytes = 0
         self._coalesced_requests = 0
         self._transfer_fallback_requests = 0
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "ExpertDeviceCache":
+        clone = ExpertDeviceCache(
+            self._capacity_bytes,
+            admission_policy=self._admission_policy,
+            frequency_capacity=self._frequency_capacity,
+            hot_fraction=self._hot_fraction,
+        )
+        memo[id(self)] = clone
+        return clone
 
     def _observe(self, key: ExpertDeviceCacheKey) -> int:
         frequency = min(_MAX_FREQUENCY, self._frequencies.pop(key, 0) + 1)

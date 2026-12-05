@@ -62,7 +62,8 @@ def _grouped_api(device: torch.device, fmt: str):
     try:
         package = importlib.import_module("flashinfer")
         version = str(getattr(package, "__version__", ""))
-        if version.split("+")[0] != "0.7.6":
+        base = version.split("+", 1)[0]
+        if base != "0.7.6" and not base.startswith("0.7.6.post"):
             raise RuntimeError(f"FlashInfer 0.7.6 is required; found {version or 'unknown'}.")
         utils = importlib.import_module("flashinfer.utils")
         if not utils.is_sm120a_supported(device):

@@ -59,7 +59,8 @@ def _nvfp4_lora_api(device: torch.device) -> FlashinferNVFP4LoRAApi:
     try:
         package = importlib.import_module("flashinfer")
         version = str(getattr(package, "__version__", ""))
-        if version.split("+")[0] != "0.7.6":
+        base = version.split("+", 1)[0]
+        if base != "0.7.6" and not base.startswith("0.7.6.post"):
             raise RuntimeError(f"FlashInfer 0.7.6 is required; found {version or 'unknown'}.")
         quant = importlib.import_module("flashinfer.quantization")
         gemm = importlib.import_module("flashinfer.gemm")

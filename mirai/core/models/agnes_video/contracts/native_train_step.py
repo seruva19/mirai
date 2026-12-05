@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import copy
 import json
 import os
@@ -10,6 +11,8 @@ from pathlib import Path
 import tempfile
 import traceback
 from typing import Any
+
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 import torch
 
@@ -128,6 +131,41 @@ def _run_steps(session: Any, count: int) -> list[dict[str, Any]]:
     return results
 
 
+@contextmanager
+def _deterministic_cuda_execution():
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_det_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    prev_cudnn_det = torch.backends.cudnn.deterministic
+    prev_cudnn_bench = torch.backends.cudnn.benchmark
+    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    prev_flash_sdp = torch.backends.cuda.flash_sdp_enabled()
+    prev_mem_sdp = torch.backends.cuda.mem_efficient_sdp_enabled()
+    prev_cudnn_sdp = torch.backends.cuda.cudnn_sdp_enabled()
+    prev_math_sdp = torch.backends.cuda.math_sdp_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        torch.backends.cuda.enable_math_sdp(True)
+        yield
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_det_warn)
+        torch.backends.cudnn.deterministic = prev_cudnn_det
+        torch.backends.cudnn.benchmark = prev_cudnn_bench
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        torch.backends.cuda.enable_flash_sdp(prev_flash_sdp)
+        torch.backends.cuda.enable_mem_efficient_sdp(prev_mem_sdp)
+        torch.backends.cuda.enable_cudnn_sdp(prev_cudnn_sdp)
+        torch.backends.cuda.enable_math_sdp(prev_math_sdp)
+
+
 def run(config_path: str, output_path: str) -> dict[str, Any]:
     device = require_cuda()
     register_builtin_components()
@@ -135,7 +173,7 @@ def run(config_path: str, output_path: str) -> dict[str, Any]:
     if str(config.model.type) != "agnes-video":
         raise ContractUnavailable("The Agnes release contract requires model.type='agnes-video'.")
     source_sha = checkpoint_digest(config.model.path)
-    with tempfile.TemporaryDirectory(prefix="mirai-agnes-contract-") as temporary:
+    with _deterministic_cuda_execution(), tempfile.TemporaryDirectory(prefix="mirai-agnes-contract-") as temporary:
         root = Path(temporary)
         continuous = create_training_session(config=config, config_path=config_path,
                                              runtime_policy_notes=list(notes), output_dir=root / "continuous")

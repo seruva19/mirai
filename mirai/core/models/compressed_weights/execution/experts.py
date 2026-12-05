@@ -3988,7 +3988,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 # Each GGUF expert dequantizes from its own packed super-blocks;
                 # use the per-expert stack.
                 pass
-            elif self._quant_format in BLOCKWISE_FP8_FORMATS:
+            elif self._quant_format in BLOCKWISE_FP8_FORMATS or self._quant_format in MICROSCALING_FORMATS:
                 pass
             else:
                 quantized, scale = self._quantized_expert_batch(

@@ -409,7 +409,8 @@ def _flashinfer_forward(inputs, codes, scales, meta, ends):
         from flashinfer.gemm import group_gemm_mxfp8_mxfp4_nt_groupwise
     except (ImportError, OSError) as exc:
         raise RuntimeError("FlashInfer 0.7.6 grouped MXFP8/MXFP4 is required") from exc
-    if str(getattr(flashinfer, "__version__", "")).split("+", 1)[0] != "0.7.6":
+    fi_base = str(getattr(flashinfer, "__version__", "")).split("+", 1)[0]
+    if fi_base != "0.7.6" and not fi_base.startswith("0.7.6.post"):
         raise RuntimeError("FlashInfer grouped MXFP8/MXFP4 requires version 0.7.6")
     if not callable(group_gemm_mxfp8_mxfp4_nt_groupwise):
         raise RuntimeError("FlashInfer grouped MXFP8/MXFP4 entry point is not callable")
@@ -478,7 +479,8 @@ def _flashinfer_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
     except (ImportError, OSError) as exc:
         raise RuntimeError("FlashInfer 0.7.6 grouped NVFP4 is required") from exc
     version = str(getattr(flashinfer, "__version__", "")).split("+", 1)[0]
-    if version != "0.7.6" or not callable(group_gemm_nvfp4_nt_groupwise):
+    if ((version != "0.7.6" and not version.startswith("0.7.6.post"))
+            or not callable(group_gemm_nvfp4_nt_groupwise)):
         raise RuntimeError("FlashInfer 0.7.6 grouped NVFP4 is required")
     if not inputs.shape[0]:
         return inputs.new_empty((0, meta.shape[0]))

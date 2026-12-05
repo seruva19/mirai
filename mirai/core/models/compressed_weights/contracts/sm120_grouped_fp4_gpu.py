@@ -160,7 +160,8 @@ def test_sm120_flashinfer_mxfp8_mxfp4_output_loss_and_gradients(ends, n, k):
     try:
         import flashinfer
         from flashinfer.gemm import group_gemm_mxfp8_mxfp4_nt_groupwise  # noqa: F401
-        compatible = str(flashinfer.__version__).split("+", 1)[0] == "0.7.6"
+        fi_base = str(flashinfer.__version__).split("+", 1)[0]
+        compatible = fi_base == "0.7.6" or fi_base.startswith("0.7.6.post")
     except (ImportError, OSError):
         compatible = False
     if not compatible:
@@ -226,7 +227,11 @@ def test_sm120_flashinfer_direct_routed_mlp_and_adapter_gradients(quant_format, 
     try:
         import flashinfer
         from flashinfer import gemm
-        compatible = str(flashinfer.__version__).split("+", 1)[0] == "0.7.6" and callable(getattr(gemm, symbol, None))
+        fi_base = str(flashinfer.__version__).split("+", 1)[0]
+        compatible = (
+            (fi_base == "0.7.6" or fi_base.startswith("0.7.6.post"))
+            and callable(getattr(gemm, symbol, None))
+        )
     except (ImportError, OSError):
         compatible = False
     if not compatible:

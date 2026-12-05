@@ -244,7 +244,8 @@ def _flashinfer_api(device: torch.device):
     try:
         flashinfer = importlib.import_module("flashinfer")
         version = str(getattr(flashinfer, "__version__", ""))
-        if version.split("+")[0] != "0.7.6":
+        base = version.split("+", 1)[0]
+        if base != "0.7.6" and not base.startswith("0.7.6.post"):
             raise RuntimeError(f"FlashInfer 0.7.6 is required; found {version or 'unknown'}.")
         fused = importlib.import_module("flashinfer.fused_moe")
         utils = importlib.import_module("flashinfer.cute_dsl.utils")
@@ -264,7 +265,8 @@ def _bgmv_api(device: torch.device):
     try:
         flashinfer = importlib.import_module("flashinfer")
         version = str(getattr(flashinfer, "__version__", ""))
-        if version.split("+")[0] != "0.7.6":
+        base = version.split("+", 1)[0]
+        if base != "0.7.6" and not base.startswith("0.7.6.post"):
             raise RuntimeError(f"FlashInfer 0.7.6 is required; found {version or 'unknown'}.")
         return importlib.import_module("flashinfer.fused_moe").bgmv_moe
     except (ImportError, AttributeError) as exc:
@@ -669,7 +671,8 @@ def _execute_sm12x_pdl(experts, tokens, scores, indices, projections):
         from flashinfer import fused_moe as api
     except (ImportError, OSError) as exc:
         raise RuntimeError("FlashInfer 0.7.6 SM12x NVFP4 PDL is required.") from exc
-    if (str(getattr(flashinfer, "__version__", "")).split("+", 1)[0] != "0.7.6"
+    fi_base = str(getattr(flashinfer, "__version__", "")).split("+", 1)[0]
+    if ((fi_base != "0.7.6" and not fi_base.startswith("0.7.6.post"))
             or not callable(getattr(api, "SM12xNvfp4Config", None))):
         raise RuntimeError("FlashInfer 0.7.6 SM12x NVFP4 PDL is required.")
     version = _source_version(projections)

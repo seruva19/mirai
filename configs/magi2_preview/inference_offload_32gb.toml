@@ -27,7 +27,7 @@ stage_text_encoder_before_denoiser = true
 text_encoder_weight_quantization = "int8"
 keep_text_encoder_resident = false
 keep_vae_resident = false
-blocks_to_swap = 48
+blocks_to_swap = 40
 block_swap_mode = "async"
 
 [memory]

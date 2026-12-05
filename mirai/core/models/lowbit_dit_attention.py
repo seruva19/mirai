@@ -214,22 +214,39 @@ class MXFP4UOSPayload:
             raise ValueError("MXFP4 codes and scales must share a device")
 
 
-def _mxfp4_uos_scales(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _mxfp4_uos_scales(
+    blocks: torch.Tensor, *, allow_underflow: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return E8M0 scale codes and raw scales for 32-element blocks."""
     maximum = blocks.abs().amax(dim=-1, keepdim=True)
-    safe_maximum = torch.where(maximum > 0, maximum, torch.ones_like(maximum))
-    exponent = torch.ceil(torch.log2(safe_maximum / 7.25))
-    if bool(((maximum > 0) & ((exponent < -127) | (exponent > 127))).any()):
+    if not bool(torch.isfinite(maximum).all()):
         raise ValueError("MXFP4 UOS scale is outside the E8M0 range")
-    scale_exponent = torch.where(maximum > 0, exponent, torch.zeros_like(exponent))
-    scale = torch.where(maximum > 0, torch.exp2(exponent), torch.ones_like(maximum))
+    scaled = maximum / 7.25
+    if allow_underflow:
+        has_scaled = scaled > 0
+        safe_scaled = torch.where(has_scaled, scaled, torch.ones_like(scaled))
+        exponent = torch.ceil(torch.log2(safe_scaled))
+        invalid = has_scaled & ((exponent > 127) | ~torch.isfinite(exponent))
+        if bool(invalid.any()):
+            raise ValueError("MXFP4 UOS scale is outside the E8M0 range")
+        active = has_scaled & (exponent >= -127)
+    else:
+        safe_maximum = torch.where(maximum > 0, maximum, torch.ones_like(maximum))
+        exponent = torch.ceil(torch.log2(safe_maximum / 7.25))
+        if bool(((maximum > 0) & ((exponent < -127) | (exponent > 127) | ~torch.isfinite(exponent))).any()):
+            raise ValueError("MXFP4 UOS scale is outside the E8M0 range")
+        active = maximum > 0
+    scale_exponent = torch.where(active, exponent, torch.zeros_like(exponent))
+    scale = torch.where(active, torch.exp2(scale_exponent), torch.ones_like(maximum))
     scale_codes = (scale_exponent.squeeze(-1) + 127).to(torch.uint8)
     return scale_codes, scale
 
 
-def _mxfp4_uos_encode(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _mxfp4_uos_encode(
+    blocks: torch.Tensor, *, allow_underflow: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Encode E2M1 nibbles and return their decoded values for one block tensor."""
-    scale_codes, scale = _mxfp4_uos_scales(blocks)
+    scale_codes, scale = _mxfp4_uos_scales(blocks, allow_underflow=allow_underflow)
     levels = blocks.new_tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0))
     magnitude = (blocks.abs() / scale).clamp(max=6.0)
     boundaries = (levels[:-1] + levels[1:]) / 2
@@ -242,7 +259,9 @@ def _mxfp4_uos_encode(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor,
     return codes, scale_codes, decoded
 
 
-def mxfp4_uos_quantize(value: torch.Tensor, *, block_size: int = 32) -> torch.Tensor:
+def mxfp4_uos_quantize(
+    value: torch.Tensor, *, block_size: int = 32, allow_underflow: bool = False,
+) -> torch.Tensor:
     """Dequantized E2M1 values with E8M0 UOS scales on the last axis."""
     if block_size != 32:
         raise ValueError("MXFP4 requires 32-element blocks")
@@ -251,7 +270,7 @@ def mxfp4_uos_quantize(value: torch.Tensor, *, block_size: int = 32) -> torch.Te
         return value.float()
     padded = F.pad(value.float(), (0, (-length) % block_size))
     blocks = padded.reshape(*padded.shape[:-1], -1, block_size)
-    _, _, decoded = _mxfp4_uos_encode(blocks)
+    _, _, decoded = _mxfp4_uos_encode(blocks, allow_underflow=allow_underflow)
     return decoded.reshape(*padded.shape)[..., :length]
 
 
@@ -262,7 +281,7 @@ def mxfp4_uos_quantize_sequence(value: torch.Tensor, *, block_size: int = 32) ->
 
 
 def _mxfp4_uos_pack_and_decoded(
-    value: torch.Tensor, *, block_size: int = 32,
+    value: torch.Tensor, *, block_size: int = 32, allow_underflow: bool = False,
 ) -> tuple[MXFP4UOSPayload, torch.Tensor]:
     """Pack UOS blocks and retain the decoded block tensor from the shared encoder."""
     if block_size != 32:
@@ -280,7 +299,7 @@ def _mxfp4_uos_pack_and_decoded(
     width = length + ((-length) % block_size)
     padded = F.pad(value.float(), (0, width - length))
     blocks = padded.reshape(*padded.shape[:-1], -1, block_size)
-    codes, scale_codes, decoded = _mxfp4_uos_encode(blocks)
+    codes, scale_codes, decoded = _mxfp4_uos_encode(blocks, allow_underflow=allow_underflow)
     matrix = codes.reshape(rows, -1, block_size)
     packed = matrix[..., 0::2] | (matrix[..., 1::2] << 4)
     payload = MXFP4UOSPayload(
@@ -342,7 +361,7 @@ def expcast_fp8(shifted_scores: torch.Tensor) -> torch.Tensor:
 
 def pnq_unnormalized(shifted_scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize exponentials once for both PNQ accumulation paths."""
-    weights = mxfp4_uos_quantize(torch.exp(shifted_scores.float()))
+    weights = mxfp4_uos_quantize(torch.exp(shifted_scores.float()), allow_underflow=True)
     return weights, weights.sum(dim=-1, keepdim=True)
 
 
@@ -619,7 +638,9 @@ def _execute_native_mxfp4_matmul(a: MXFP4UOSPayload, b: MXFP4UOSPayload) -> torc
     return output
 
 
-def _mxfp4_pnq_pack_and_decoded(probabilities: torch.Tensor) -> tuple[MXFP4UOSPayload, torch.Tensor]:
+def _mxfp4_pnq_pack_and_decoded(
+    probabilities: torch.Tensor, *, allow_underflow: bool = False,
+) -> tuple[MXFP4UOSPayload, torch.Tensor]:
     """Use the staged Triton PNQ packer with PyTorch-derived UOS scales."""
     if not isinstance(probabilities, torch.Tensor) or probabilities.ndim < 1:
         raise TypeError("MXFP4 PNQ packing requires a tensor with a quantization axis")
@@ -636,7 +657,7 @@ def _mxfp4_pnq_pack_and_decoded(probabilities: torch.Tensor) -> tuple[MXFP4UOSPa
         raise ValueError("MXFP4 PNQ probabilities must be finite and non-negative")
     padded = F.pad(flat, (0, columns - logical_columns))
     blocks = padded.reshape(rows, groups, 32)
-    scale_codes, raw_scales = _mxfp4_uos_scales(blocks)
+    scale_codes, raw_scales = _mxfp4_uos_scales(blocks, allow_underflow=allow_underflow)
     scales = raw_scales.squeeze(-1).contiguous()
     try:
         packer = _load_native_mxfp4_pnq_packer()
@@ -672,14 +693,18 @@ def _pnq_payload_and_denominator(
     probabilities = torch.exp(shifted.float())
     if native_pv:
         if staged_pnq:
-            payload, decoded = _mxfp4_pnq_pack_and_decoded(probabilities)
+            payload, decoded = _mxfp4_pnq_pack_and_decoded(
+                probabilities, allow_underflow=True,
+            )
         else:
-            payload, decoded_blocks = _mxfp4_uos_pack_and_decoded(probabilities)
+            payload, decoded_blocks = _mxfp4_uos_pack_and_decoded(
+                probabilities, allow_underflow=True,
+            )
             decoded = decoded_blocks.reshape(*probabilities.shape[:-1], payload.columns)
         weights = decoded[..., :shifted.shape[-1]]
     else:
         payload = None
-        weights = mxfp4_uos_quantize(probabilities)
+        weights = mxfp4_uos_quantize(probabilities, allow_underflow=True)
     return payload, weights, weights.sum(dim=-1, keepdim=True)
 
 

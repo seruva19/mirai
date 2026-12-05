@@ -205,8 +205,8 @@ def test_vsqa_triton_efq_block_matches_reference_over_ragged_masked_blocks(
 
     assert [block.shape[-1] for block in score_blocks] == [33, 7, 5]
     assert actual[0][0, 0, 0, 0].item() == pytest.approx(1.25)
-    assert actual[0][0, 1, 0, 0].item() == pytest.approx(-.5)
-    assert torch.isneginf(actual[0][0, 2, 0, 0])
+    assert actual[0][0, 0, 1, 0].item() == pytest.approx(-.5)
+    assert torch.isneginf(actual[0][0, 0, 2, 0])
     assert torch.equal(actual[1][0, 0, 2], torch.zeros_like(actual[1][0, 0, 2]))
     assert torch.equal(actual[2][0, 0, 2], torch.zeros_like(actual[2][0, 0, 2]))
 
