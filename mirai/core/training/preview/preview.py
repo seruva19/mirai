@@ -6,7 +6,7 @@ import contextlib
 import hashlib
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, ContextManager
 
 from mirai.core.models.native_video import resolve_output_fps
 from mirai.core.training.preview.preview_runtime import (
@@ -183,6 +183,22 @@ def _resolve_model_compute_dtype(pipeline: Any) -> "torch.dtype":
     return torch.float32
 
 
+def _encode_native_prompt_pair(pipeline, prompt, negative_prompt, prepared, device):
+    encode_pair = getattr(pipeline, "encode_conditioned_prompt_pair", None)
+    if callable(encode_pair):
+        return encode_pair(prompt, negative_prompt, prepared=prepared, device=device)
+    encode_conditioned = getattr(pipeline, "encode_conditioned_prompt", None)
+    if callable(encode_conditioned):
+        return (
+            encode_conditioned(prompt, prepared=prepared, device=device),
+            encode_conditioned(negative_prompt, prepared=prepared, device=device),
+        )
+    return (
+        pipeline.encode_prompt(prompt, device=device),
+        pipeline.encode_prompt(negative_prompt, device=device),
+    )
+
+
 @torch.inference_mode()
 def run_native_denoise_loop(
     *,
@@ -217,6 +233,8 @@ def run_native_denoise_loop(
     encoded_context: tuple[torch.Tensor, torch.Tensor] | None = None,
     rhymeflow_keyframe_density: float = 1.0,
     rhymeflow_similarity_threshold: float | None = None,
+    conditioning_scope: Callable[[], ContextManager[None]] | None = None,
+    compute_device: torch.device | None = None,
 ) -> tuple[torch.Tensor, list[dict[str, float]]]:
     """Real denoise loop using native T5 encoding and flow matching solver.
 
@@ -259,7 +277,7 @@ def run_native_denoise_loop(
         if getattr(pipeline, "owns_native_conditioned_sampling", False) or callable(
                 getattr(pipeline, "sample_native_preview", None)):
             raise ValueError("This native sampler does not implement sparse-cache coupling.")
-    device = _resolve_model_compute_device(pipeline)
+    device = compute_device if compute_device is not None else _resolve_model_compute_device(pipeline)
     model_dtype = _resolve_model_compute_dtype(pipeline)
 
     from mirai.core.inference.conditioning import (
@@ -350,50 +368,28 @@ def run_native_denoise_loop(
     # and the initial diffusion noise without touching global RNG state.
     g = torch.Generator(device=device)
     g.manual_seed(int(seed) + int(step))
-    prepare_conditioning = getattr(
-        pipeline, "prepare_inference_conditioning", None
-    )
-    prepared = (
-        prepare_conditioning(
-            request,
-            device=str(device),
-            generator=g,
+    with conditioning_scope() if conditioning_scope else contextlib.nullcontext():
+        prepare_conditioning = getattr(pipeline, "prepare_inference_conditioning", None)
+        prepared = (
+            prepare_conditioning(request, device=str(device), generator=g)
+            if callable(prepare_conditioning)
+            else PreparedInferenceConditioning.unconditioned(request)
         )
-        if callable(prepare_conditioning)
-        else PreparedInferenceConditioning.unconditioned(request)
-    )
-    if not isinstance(prepared, PreparedInferenceConditioning):
-        raise TypeError(
-            "prepare_inference_conditioning() must return "
-            "PreparedInferenceConditioning."
-        )
-    if rhymeflow_enabled and not joint_rhymeflow and (prepared.prompt_media is not None
-            or prepared.condition_latent is not None or prepared.source_latent is not None
-            or prepared.forward_media):
-        raise ValueError("Partial RhymeFlow does not support provider-supplied media conditioning.")
+        if not isinstance(prepared, PreparedInferenceConditioning):
+            raise TypeError("prepare_inference_conditioning() must return PreparedInferenceConditioning.")
+        if rhymeflow_enabled and not joint_rhymeflow and (prepared.prompt_media is not None
+                or prepared.condition_latent is not None or prepared.source_latent is not None
+                or prepared.forward_media):
+            raise ValueError("Partial RhymeFlow does not support provider-supplied media conditioning.")
 
-    # Encode prompts via the native text encoder. Different families may return
-    # different tensor/list shapes, so normalise to a single (1, S, D) tensor.
-    if encoded_context is None:
-        pipeline.load_text_encoder(device="cpu")
-        encode_conditioned = getattr(pipeline, "encode_conditioned_prompt", None)
-        encode = (
-            (
-                lambda text: encode_conditioned(
-                    text,
-                    prepared=prepared,
-                    device=str(device),
+        if encoded_context is None:
+            try:
+                pipeline.load_text_encoder(device=str(device) if conditioning_scope else "cpu")
+                encoded_context = _encode_native_prompt_pair(
+                    pipeline, prompt, negative_prompt or "", prepared, str(device),
                 )
-            )
-            if callable(encode_conditioned)
-            else (lambda text: pipeline.encode_prompt(text, device=str(device)))
-        )
-        try:
-            context = _as_context_tensor(encode(prompt), device)
-            context_null = _as_context_tensor(encode(negative_prompt or ""), device)
-        finally:
-            pipeline.offload_text_encoder()
-    else:
+            finally:
+                pipeline.offload_text_encoder()
         context = _as_context_tensor(encoded_context[0], device)
         context_null = _as_context_tensor(encoded_context[1], device)
 

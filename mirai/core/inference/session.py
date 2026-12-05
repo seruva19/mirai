@@ -22,7 +22,7 @@ import subprocess
 import time
 import wave
 import math
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
@@ -808,6 +808,18 @@ class InferenceSession:
         self.close()
 
     # -- generation ---------------------------------------------------------
+    @contextmanager
+    def _stage_media_conditioning(self, timings: dict | None):
+        start = _sync_perf_counter() if timings is not None else 0.0
+        self.pipeline.release_base_transformer()
+        self._base_placement_dirty = True
+        yield
+        self._ensure_base_placement()
+        if self._residency_strategy not in {"", "disabled"}:
+            self.pipeline.flush_runtime_offloads()
+        if timings is not None:
+            timings["conditioning_s"] = _sync_perf_counter() - start
+
     @_release_paged_on_failure
     def generate(
         self,
@@ -1143,34 +1155,33 @@ class InferenceSession:
         media_written = False
         media_path: Path | None = None
         encoded_context = None
+        conditioning_scope = None
         if (
             getattr(self, "_stage_text_encoder_before_denoiser", False)
             and use_native
             and not decode_latent_path
         ):
-            _conditioning_t0 = _sync_perf_counter() if timings is not None else 0.0
-            if task_key != TEXT_TO_VIDEO:
+            if task_key == TEXT_TO_VIDEO:
+                with self._stage_media_conditioning(timings):
+                    self.pipeline.load_text_encoder(device=str(self._compute_device))
+                    try:
+                        encoded_context = (
+                            self.pipeline.encode_prompt(prompt, device=str(self._compute_device)),
+                            self.pipeline.encode_prompt(
+                                str(negative_prompt or ""), device=str(self._compute_device)
+                            ),
+                        )
+                    finally:
+                        self.pipeline.offload_text_encoder()
+            elif getattr(self.pipeline, "supports_staged_media_conditioning", False):
+                conditioning_scope = lambda: self._stage_media_conditioning(timings)
+                schedule_kwargs.update(
+                    conditioning_scope=conditioning_scope, compute_device=self._compute_device,
+                )
+            else:
                 raise ValueError(
-                    "inference.stage_text_encoder_before_denoiser currently supports "
-                    "text_to_video inference only."
+                    "inference.stage_text_encoder_before_denoiser is unavailable for this task."
                 )
-            self.pipeline.release_base_transformer()
-            self._base_placement_dirty = True
-            self.pipeline.load_text_encoder(device=str(self._compute_device))
-            try:
-                encoded_context = (
-                    self.pipeline.encode_prompt(prompt, device=str(self._compute_device)),
-                    self.pipeline.encode_prompt(
-                        str(negative_prompt or ""), device=str(self._compute_device)
-                    ),
-                )
-            finally:
-                self.pipeline.offload_text_encoder()
-            self._ensure_base_placement()
-            if self._residency_strategy not in {"", "disabled"}:
-                self.pipeline.flush_runtime_offloads()
-            if timings is not None:
-                timings["conditioning_s"] = _sync_perf_counter() - _conditioning_t0
         if decode_latent_path:
             try:
                 pred = deserialize_inference_latent(
@@ -1255,6 +1266,11 @@ class InferenceSession:
                 )
             if timings is not None:
                 timings["denoise_s"] = _sync_perf_counter() - _denoise_t0
+                if conditioning_scope is not None:
+                    timings["denoise_s"] = max(
+                        0.0,
+                        timings["denoise_s"] - float(timings.get("conditioning_s", 0.0)),
+                    )
             torch.save(serialize_inference_latent(pred), out_path.with_suffix(".pt"))
         refined = False
         if refine and ran_denoise_loop:

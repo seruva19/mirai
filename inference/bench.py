@@ -322,6 +322,10 @@ def _run_infer_subprocess(
         cmd += ["--adapter", _resolve_path(str(arm["adapter"]), base_dir)]
     if arm.get("fps"):
         cmd += ["--fps", str(int(arm["fps"]))]
+    if arm.get("task"):
+        cmd += ["--task", str(arm["task"])]
+    if arm.get("input_image"):
+        cmd += ["--input-image", _resolve_path(str(arm["input_image"]), base_dir)]
 
     t0 = time.perf_counter()
     proc = subprocess.run(
@@ -371,10 +375,14 @@ def _run_row(
         "run_idx": run_idx,
         "warmup": warmup,
         "load_s": timings.get("load_s"),
+        "conditioning_s": timings.get("conditioning_s"),
         "denoise_s": timings.get("denoise_s"),
         "decode_s": timings.get("decode_s"),
         "wall_s": (result or {}).get("wall_s"),
         "peak_vram_mb": timings.get("peak_vram_mb"),
+        "peak_reserved_vram_mb": timings.get("peak_reserved_vram_mb"),
+        "peak_host_rss_mb": timings.get("peak_host_rss_mb"),
+        "gpu": timings.get("gpu"),
         "precheck_ok": precheck_ok,
         "config": config,
         "git_rev": git_rev,

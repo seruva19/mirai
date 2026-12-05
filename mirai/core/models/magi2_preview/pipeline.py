@@ -18,6 +18,12 @@ from torch import nn
 from torch.nn.utils import parametrize
 
 from mirai.core.inference.cfg_schedule import CfgSchedule
+from mirai.core.inference.conditioning import (
+    IMAGE_TO_VIDEO,
+    TEXT_TO_VIDEO,
+    InferenceConditioningRequest,
+    PreparedInferenceConditioning,
+)
 from mirai.core.inference.diffusion_cache import DiffusionPredictionCache
 
 from mirai.core.models.base import (
@@ -25,6 +31,7 @@ from mirai.core.models.base import (
     ModelExtensionCapabilities,
     SyntheticBatchSpec,
 )
+from mirai.core.models.magi2_preview.conditioning import Magi2ImageReferences, encode_image_references
 from mirai.core.models.magi2_preview.quantized_experts import (
     MAGI2_FUSED_GGUF_FORMATS,
     MAGI2_PACKED_EXPERT_FORMATS,
@@ -974,6 +981,46 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             prompt = NEGATIVE_PROMPT
         self._text_encoder.to(device)
         return self._text_encoder.encode(prompt).to(device=device, dtype=torch.float32)
+
+    supports_staged_media_conditioning = True
+
+    def prepare_inference_conditioning(
+        self, request: InferenceConditioningRequest, *, device: str, generator: torch.Generator,
+    ) -> PreparedInferenceConditioning:
+        if request.task != IMAGE_TO_VIDEO:
+            return super().prepare_inference_conditioning(request, device=device, generator=generator)
+        prepared = PreparedInferenceConditioning.unconditioned(request)
+        if request.input_audio is not None:
+            raise ValueError("MAGI-2 image_to_video accepts one reference image without external audio.")
+        prepared.prompt_media = encode_image_references(
+            [request.input_image],
+            vae_path=self._asset_root() / "vae" / "Wan2.2_VAE.pth",
+            mode=self.runtime_config.evaluation_config.ref_image_type,
+            long_edge=max(request.height, request.width),
+            device=device,
+        )
+        return prepared
+
+    def encode_conditioned_prompt_pair(
+        self, prompt: str, negative_prompt: str, *,
+        prepared: PreparedInferenceConditioning, device: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        references = prepared.prompt_media
+        if not isinstance(references, Magi2ImageReferences):
+            return super().encode_conditioned_prompt_pair(
+                prompt, negative_prompt, prepared=prepared, device=device,
+            )
+        prompt = references.augment_prompt(prompt)
+        context = self.encode_prompt(prompt, device=device)
+        figure_embeddings = []
+        assert self._text_encoder is not None
+        for label in references.figure_labels:
+            indices = self._text_encoder.get_target_token_indices(prompt, label)
+            if not indices:
+                raise ValueError(f"The MAGI-2 prompt lost {label} during tokenization. Shorten the prompt.")
+            figure_embeddings.append(context[0, indices].mean(dim=0))
+        references.figure_embeddings = torch.stack(figure_embeddings).unsqueeze(0)
+        return context, self.encode_prompt(negative_prompt, device=device)
 
     def offload_text_encoder(self) -> None:
         if self._text_encoder is not None:
@@ -2227,6 +2274,18 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._last_diagnostics = state.collect()
 
     @torch.inference_mode()
+    def sample_native_conditioned_media(
+        self, *, request: InferenceConditioningRequest, prepared: PreparedInferenceConditioning,
+        **sampling: Any,
+    ) -> torch.Tensor | None:
+        if request.task == TEXT_TO_VIDEO:
+            return None
+        references = prepared.prompt_media
+        if not isinstance(references, Magi2ImageReferences) or references.figure_embeddings is None:
+            raise ValueError("MAGI-2 image conditioning requires encoded images and figure embeddings.")
+        return self.sample_native_preview(image_references=references, **sampling)
+
+    @torch.inference_mode()
     def sample_native_preview(
         self,
         *,
@@ -2242,6 +2301,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         diffusion_cache: DiffusionPredictionCache | None = None,
         block_sparse_run: Any = None,
         sampling_geometry: tuple[int, int, int] | None = None,
+        image_references: Magi2ImageReferences | None = None,
     ) -> torch.Tensor:
         """Run the shipping joint video/audio Flow-UniPC sampler.
 
@@ -2398,6 +2458,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 video_scheduler=video_scheduler,
                 audio_scheduler=audio_scheduler,
                 cfg_config=cfg,
+                ref_image_feat=image_references.features if image_references else None,
+                ref_image_feat_len=image_references.sizes if image_references else None,
+                ref_image_special_token_embedding=(
+                    image_references.figure_embeddings if image_references else None
+                ),
             ))
             if graph_forward is not None and not graph_forward.has_capture:
                 raise RuntimeError("MAGI sampler graph did not capture a transformer forward.")
@@ -2671,11 +2736,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 "MAGI-2 refinement must be validated before it runs; "
                 "validate_refinement_request() resolves the release profile."
             )
-        # MAGI-2 declares text_to_video only, so a conditioned request never
-        # reaches this stage; the parameter exists to satisfy the shared
-        # contract. ``dtype`` is discarded for the same reason: the vendored
-        # refiner fixes its own dtype policy, so the stage has no compute dtype
-        # a caller may select.
+        # The released refiner takes the Preview video latent and the same text
+        # pair. Reference image tokens belong to the Preview transformer.
         _ = request, conditioning, dtype
         return run_refine(
             pipeline=self,
@@ -2981,7 +3043,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             # projection is a valid MAGI-2 latent.
             native_cache_encoding=True,
             config_defaults_name="magi2_preview",
-            inference_tasks=("text_to_video",),
+            inference_tasks=(TEXT_TO_VIDEO, IMAGE_TO_VIDEO),
             inference_prompt_rewriters=("magi2_structured",),
             dataset_caption_formats=("raw",),
             pipeline_type=Magi2PreviewPipeline,

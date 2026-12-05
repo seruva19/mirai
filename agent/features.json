@@ -4229,6 +4229,39 @@
       "promotion_evidence": ""
     },
     {
+      "name": "magi2_first_frame_conditioning",
+      "kind": "inference",
+      "owner": "mirai/core/models/magi2_preview/conditioning.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "Magi2ImageReferences"
+      ],
+      "config_keys": [
+        "inference.task"
+      ],
+      "disabled_config": {
+        "inference.task": "text_to_video"
+      },
+      "contract_paths": [
+        "tests/test_magi2_conditioning.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "mirai/core/models/magi2_preview/conditioning.py",
+      "readme_claim": "MAGI-2 first-frame image conditioning",
+      "readme_claims": [],
+      "provenance": "https://github.com/SandAI-org/MAGI-2-preview",
+      "promotion_evidence": ""
+    },
+    {
       "name": "magi2_flex_attention_training",
       "kind": "generic",
       "owner": "mirai/core/models/magi2_preview/flex_attention.py",

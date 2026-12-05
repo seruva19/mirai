@@ -323,6 +323,7 @@ configuration and compatibility rules are documented in
   compatible native denoisers with a configurable drift bound.
 - **Batch inference sessions** — Per-request negative prompts, seeds, FPS, and
   decoding of saved latent outputs.
+- **MAGI-2 first-frame image conditioning** — Uses the released Preview reference-image path.
 - **Conditioned inference** — Provider-owned T2I, text-plus-image-to-video, and
   video-to-video inputs share one conditioning contract. TI2V keeps its
   first-frame latent fixed throughout denoising; V2V truncates the solver

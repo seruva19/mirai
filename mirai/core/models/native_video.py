@@ -295,6 +295,16 @@ class NativeVideoPipeline(BasePipeline):
             f"{type(self).__name__} does not implement native text encoder offload."
         )
 
+    def encode_conditioned_prompt_pair(
+        self, prompt: str, negative_prompt: str, *,
+        prepared: "PreparedInferenceConditioning", device: str,
+    ) -> tuple[Any, Any]:
+        """Encode both CFG branches and allow a provider to bind shared references."""
+        return (
+            self.encode_conditioned_prompt(prompt, prepared=prepared, device=device),
+            self.encode_conditioned_prompt(negative_prompt, prepared=prepared, device=device),
+        )
+
     def release_base_transformer(self) -> None:
         """Release denoiser device residency before another large component runs."""
         model = self.get_training_model()
