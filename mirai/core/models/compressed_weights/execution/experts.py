@@ -4028,9 +4028,13 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
 
     def _cached_fp8_expert(self, key, expert_idx, *, device):
         cache = self._microbatch_weight_cache
-        build = lambda: self._dequantize_expert(
-            key, expert_idx, dtype=torch.float32, device=device
-        )
+        def build():
+            weight = self._dequantize_expert(
+                key, expert_idx, dtype=torch.float32, device=device
+            )
+            if weight.untyped_storage().nbytes() > weight.numel() * weight.element_size():
+                weight = weight.clone()
+            return weight
         return cache.materialize(self, (key,), (expert_idx,), torch.float32, device, build)
 
     def _nf4_batched_preconditions_ok(self, key: str, meta: "_Nf4Meta") -> bool:
@@ -4439,11 +4443,14 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
 
         Frozen linear via ``_FrozenTritonGroupedLinear`` (count-aware, padding
         skipped); LoRA adapter added on the identical padded path."""
-        output = (
-            self._blockwise_fp8_linear(key, x, tuple(active))
-            if self._quant_format in BLOCKWISE_FP8_FORMATS
-            else _FrozenTritonGroupedLinear.apply(x, self, key, tuple(active), counts)
-        )
+        if self._quant_format in BLOCKWISE_FP8_FORMATS:
+            output = (
+                _FrozenCachedFP8BatchedLinear.apply(x, self, key, tuple(active))
+                if getattr(self, "_microbatch_weight_cache", None) is not None
+                else self._blockwise_fp8_linear(key, x, tuple(active))
+            )
+        else:
+            output = _FrozenTritonGroupedLinear.apply(x, self, key, tuple(active), counts)
         adapter = self.expert_lora[key] if key in self.expert_lora else None
         if adapter is not None:
             output = output + adapter.batched_subset_forward(x, expert_indices=expert_indices)
@@ -4460,8 +4467,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Triton analogue of ``_expert_linear_batched_requant_pair`` (w1/w3)."""
         if self._quant_format in BLOCKWISE_FP8_FORMATS:
-            out_a = self._blockwise_fp8_linear(key_a, x, tuple(active))
-            out_b = self._blockwise_fp8_linear(key_b, x, tuple(active))
+            if getattr(self, "_microbatch_weight_cache", None) is not None:
+                out_a = _FrozenCachedFP8BatchedLinear.apply(x, self, key_a, tuple(active))
+                out_b = _FrozenCachedFP8BatchedLinear.apply(x, self, key_b, tuple(active))
+            else:
+                out_a = self._blockwise_fp8_linear(key_a, x, tuple(active))
+                out_b = self._blockwise_fp8_linear(key_b, x, tuple(active))
         else:
             out_a, out_b = _FrozenTritonGroupedLinearPair.apply(
                 x, self, key_a, key_b, tuple(active), counts

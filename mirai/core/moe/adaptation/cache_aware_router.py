@@ -159,7 +159,11 @@ class MaskCoFT(nn.Module):
             weights = _gather_weights(probabilities.float() * mask, indices,
                                       normalize=normalize, route_scale=float(route_scale))
         else:
-            indices = _stable_topk(probabilities.float() * prior, top_k)
+            if bool(self.mask_is_fixed):
+                choice = probabilities.float().masked_fill(~self.fixed_mask.bool(), -torch.inf)
+                indices = _stable_topk(choice, top_k)
+            else:
+                indices = _stable_topk(probabilities.float() * prior, top_k)
             weights = _gather_weights(probabilities.float(), indices,
                                       normalize=normalize, route_scale=float(route_scale))
         return CacheAwareRoutes(indices, weights.to(probabilities.dtype))

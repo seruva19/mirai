@@ -427,6 +427,14 @@ class ExpertDeviceCache:
             prior = self._entries.pop(key, None)
             if prior is not None:
                 self._resident_bytes -= prior[1]
+            # Clone sliced views into larger batched transfer allocations so
+            # one cached expert never pins the entire gather buffer in VRAM.
+            immutable_value = tuple(
+                tensor.clone()
+                if tensor.untyped_storage().nbytes() > tensor.numel() * tensor.element_size()
+                else tensor
+                for tensor in immutable_value
+            )
             self._async_entries.discard(key)
             self._entries[key] = (immutable_value, size)
             self._resident_bytes += size

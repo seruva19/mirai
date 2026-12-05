@@ -906,6 +906,8 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                "microbatch FP4 reuse requires memory.moe_batched_dequant=false.")
         _check(not str(config.memory.expert_precision_plan_path).strip(),
                "memory.microbatch_weight_cache does not support mixed-precision expert pools.")
+        _check(str(config.memory.moe_expert_autograd).strip().lower() == "standard",
+               "memory.microbatch_weight_cache requires memory.moe_expert_autograd='standard'.")
     try:
         resolved_moe_kernel = normalize_moe_kernel_backend(config.memory.moe_kernel_backend)
         expert_access = str(config.memory.expert_weight_access).strip().lower()

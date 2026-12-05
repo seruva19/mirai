@@ -148,4 +148,5 @@ def test_config_is_default_off_and_rejects_competing_policies():
     assert TrainingConfig.from_dict(config).inference.spec_prefetch_artifact_path == "predictor.pt"
     with pytest.raises(ConfigError, match="competing"):
         TrainingConfig.from_dict({**config, "inference": {**config["inference"],
-                                                          "temporal_expert_feature_cache": True}})
+                                                          "temporal_expert_feature_cache": True,
+                                                          "temporal_expert_feature_cache_capacity_gib": 1.0}})

@@ -101,7 +101,7 @@ def test_compact_replay_matches_cpu_selected_vjp(
         assert bias is None
 
     expected = selected_block_vjp(
-        *cpu, upstream.float().cpu(), policy=policy, backend=backend, self_attention=False,
+        *cpu, upstream.float().cpu(), policy=policy, backend="auto", self_attention=False,
         attn_mask=None if mask is None else mask.cpu(), selection=_selection("cpu"))
     for actual_grad, expected_grad, need in zip(observed, expected, needs):
         if need:
@@ -146,7 +146,7 @@ def test_compact_replay_preserves_batched_strided_kv(exact_sm, monkeypatch, kv_h
             *values, upstream, policy=policy, attn_mask=None, selection=selection, replay_dtype=query.dtype)
     assert len(calls) == 1
     expected = selected_block_vjp(
-        *cpu, upstream.float().cpu(), policy=policy, backend="auto" if kv_heads == heads else "flex",
+        *cpu, upstream.float().cpu(), policy=policy, backend="auto",
         self_attention=False, attn_mask=None,
         selection=BlockSelection(selection.heavy.cpu(), selection.weights.cpu()))
     for grad, expected_grad in zip(actual, expected):

@@ -323,7 +323,7 @@ if torch is not None:
                 output = _blockwise_fp8_matmul_2d(
                     inputs.reshape(-1, inputs.shape[-1]), codes, scales, meta, native=True,
                 )
-                return output.reshape(*leading, meta.shape[0]).to(dtype=inputs.dtype) + residual
+                return (output.reshape(*leading, meta.shape[0]) + residual.float()).to(dtype=inputs.dtype)
             return output.reshape(*leading, meta.shape[0]).to(dtype=inputs.dtype)
 
         @staticmethod

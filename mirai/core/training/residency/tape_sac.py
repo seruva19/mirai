@@ -214,6 +214,10 @@ class _Tape(TorchDispatchMode):
         self._fingerprint = ""
         self._complete = False
         self._retained: dict[_Edge, _Saved | _Frozen] = {}
+        self._live_storages: dict[tuple[str, int], tuple[int, Any]] = {}
+        self._slot_groups: list[int] = []
+        self._next_group = 0
+        self._in_pack = False
         for tensor in _leaves(inputs):
             self._add_root(tensor, strong=not isinstance(tensor, torch.nn.Parameter))
         if isinstance(model, torch.nn.Module):
@@ -257,6 +261,8 @@ class _Tape(TorchDispatchMode):
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
+        if self._in_pack:
+            return func(*args, **kwargs)
         if len(self.nodes) >= _MAX_NODES:
             raise RuntimeError("TapeSAC producer tape exceeds its bounded node limit.")
         name = str(func)
@@ -324,6 +330,14 @@ class _Tape(TorchDispatchMode):
                      tensor._version, weakref.ref(tensor))
         index = len(self.slots)
         self.slots.append(slot)
+        entry = self._live_storages.get(key)
+        if entry is not None and entry[1]() is not None:
+            gid = entry[0]
+        else:
+            gid = self._next_group
+            self._next_group += 1
+            self._live_storages[key] = (gid, slot.tensor_ref)
+        self._slot_groups.append(gid)
         if self.plan is not None and index in self.plan.recompute_slots:
             return _Ticket(self, index)
         frozen = self._frozen.get(key)
@@ -331,7 +345,15 @@ class _Tape(TorchDispatchMode):
             owner = frozen.get()
             if owner.dtype != tensor.dtype:
                 raise RuntimeError("TapeSAC cannot save a reinterpreted frozen BF16 weight alias.")
-        saved = _Frozen(frozen, slot.metadata) if frozen is not None else _Saved(tensor, tensor._version)
+        if frozen is not None:
+            saved = _Frozen(frozen, slot.metadata)
+        else:
+            self._in_pack = True
+            try:
+                detached = tensor.detach()
+            finally:
+                self._in_pack = False
+            saved = _Saved(detached, tensor._version)
         if slot.edge is not None:
             self._retained[slot.edge] = saved
         return saved
@@ -366,7 +388,7 @@ class _Tape(TorchDispatchMode):
         return seen
 
     def _eligible(self, slot: _Slot) -> bool:
-        if slot.edge is None or slot.storage in self._escaped:
+        if slot.edge is None or (slot.tensor_ref() is not None and slot.storage in self._escaped):
             return False
         for index in self._closure(slot.edge):
             node = self.nodes[index]
@@ -389,8 +411,8 @@ class _Tape(TorchDispatchMode):
                 if node.event_pair:
                     node.time_ns = max(1, round(node.event_pair[0].elapsed_time(node.event_pair[1]) * 1_000_000))
                     node.event_pair = None
-        group_map: dict[tuple[str, int], int] = {}
-        groups = [group_map.setdefault(slot.storage, len(group_map)) for slot in self.slots]
+        groups = list(self._slot_groups)
+        self._live_storages.clear()
         eligible = [self._eligible(slot) for slot in self.slots]
         fingerprint = self._signature(eligible, groups)
         if self.plan is None:
@@ -410,6 +432,16 @@ class _Tape(TorchDispatchMode):
                        if i not in dropped}
         anchors = {slot.edge for i, slot in enumerate(self.slots)
                    if i not in dropped and slot.edge is not None}
+        if not dropped:
+            self._retained.clear()
+        else:
+            needed_edges: set[_Edge] = set()
+            for i in dropped:
+                for node_idx in self._closure(self.slots[i].edge, anchors):
+                    for edge in self.nodes[node_idx].edges:
+                        if edge in anchors:
+                            needed_edges.add(edge)
+            self._retained = {e: v for e, v in self._retained.items() if e in needed_edges}
         transient = max((sum(sum(self.nodes[n].sizes)
                              for n in self._closure(self.slots[i].edge, anchors))
                          for i in dropped), default=0)
@@ -427,9 +459,11 @@ class _Tape(TorchDispatchMode):
         optional = [g for g, slots in by_group.items() if all(eligible[i] for i in slots)]
         closures = {i: self._closure(s.edge) for i, s in enumerate(self.slots)
                     if eligible[i] and s.edge is not None}
-        benefit = {g: sum(sum(self.nodes[n].time_ns for n in closures[i]) for i in by_group[g])
-                   for g in optional}
-        optional.sort(key=lambda g: (-benefit[g] / max(1, self.slots[by_group[g][0]].nbytes), g))
+        benefit = {
+            g: sum(self.nodes[n].time_ns for n in {n for i in by_group[g] for n in closures[i]})
+            for g in optional
+        }
+        optional.sort(key=lambda g: (benefit[g] / max(1, self.slots[by_group[g][0]].nbytes), g))
         optional = optional[:_MAX_CANDIDATES]
         frontier: list[tuple[int, int, tuple[int, ...]]] = [(0, 0, ())]
         for group in optional:
@@ -518,8 +552,11 @@ class _Tape(TorchDispatchMode):
                 cache[index] = values
             return cache[index]
 
-        with torch.no_grad():
-            result = produce(slot.edge.node)[slot.edge.output]
+        try:
+            with torch.no_grad():
+                result = produce(slot.edge.node)[slot.edge.output]
+        finally:
+            cache.clear()
         if _metadata(result) != slot.metadata:
             raise RuntimeError("TapeSAC replay changed saved tensor metadata.")
         return result
@@ -544,16 +581,14 @@ class TapeSACController:
         if autograd._saved_tensors_hooks_get_disabled_error_message() is not None:
             raise RuntimeError("TapeSAC cannot run while saved-tensor hooks are disabled.")
         # Reject pre-existing hooks, then prevent replacement until our scope ends.
-        autograd._saved_tensors_hooks_disable(message)
-        autograd._saved_tensors_hooks_enable()
+        try:
+            autograd._saved_tensors_hooks_disable(message)
+        finally:
+            autograd._saved_tensors_hooks_enable()
         with torch.autograd.graph.saved_tensors_hooks(tape.pack, tape.unpack):
-            autograd._saved_tensors_hooks_disable(message, False)
-            try:
-                with tape:
-                    yield tape
-                tape.finish()
-            finally:
-                autograd._saved_tensors_hooks_enable()
+            with tape:
+                yield tape
+            tape.finish()
 
     def state_dict(self) -> dict[str, Any]:
         return {"version": 1, "budget_bytes": self.budget_bytes,

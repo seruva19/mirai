@@ -23,8 +23,9 @@ _LIMIT = 256
 def _philox(offset, step, key0, key1):
     c0 = offset.to(tl.uint32)
     c1 = (offset.to(tl.uint64) >> 32).to(tl.uint32)
-    c2 = step.to(tl.uint32)
-    c3 = (step.to(tl.uint64) >> 32).to(tl.uint32)
+    zeros = tl.zeros_like(c0)
+    c2 = zeros + step.to(tl.uint32)
+    c3 = zeros + (step.to(tl.uint64) >> 32).to(tl.uint32)
     k0 = key0.to(tl.uint32)
     k1 = key1.to(tl.uint32)
     for _ in range(10):

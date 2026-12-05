@@ -91,7 +91,7 @@ def test_legacy_provider_keeps_grouped_boundary_when_prepared_entrypoint_is_abse
         calls.append((inputs, codes, sparse, dense, global_scales, ends))
         return torch.zeros((inputs.shape[0], payload.meta.shape[0]), dtype=inputs.dtype)
 
-    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda device: None)
+    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda *args, **kwargs: None)
     monkeypatch.setitem(
         sys.modules, "mirai_sharq_provider",
         types.SimpleNamespace(prepared_nvfp4_v1=None, grouped_nvfp4_v1=legacy_provider),
@@ -122,7 +122,7 @@ def test_native_backend_probe_reports_official_numerical_incompatibility(monkeyp
     monkeypatch.setattr(
         gemm.importlib.util,
         "find_spec",
-        lambda name: object() if name == "triton" else None,
+        lambda name: object() if name == "mirai_sharq_provider" else None,
     )
     assert gemm.probe_backend("sharq_nvfp4_sm120", device=device).available
     monkeypatch.setattr(gemm, "_cuda_capability", lambda device: (8, 0))
@@ -171,7 +171,7 @@ def _install_cpu_prepared_native_mocks(monkeypatch, *, dense_result):
             dtype=torch.float32, device=a.codes.device,
         )
 
-    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda device: None)
+    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         gemm, "probe_backend",
         lambda *args, **kwargs: types.SimpleNamespace(available=True, reason="mock"),
@@ -273,7 +273,7 @@ def test_prepared_provider_invalid_output_does_not_retry_legacy(monkeypatch, inv
         legacy_calls.append(args)
         return torch.zeros((1, payload.meta.shape[0]), dtype=torch.bfloat16)
 
-    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda device: None)
+    monkeypatch.setattr(sharq_fp4, "_require_sm120_device", lambda *args, **kwargs: None)
     monkeypatch.setitem(
         sys.modules, "mirai_sharq_provider",
         types.SimpleNamespace(
@@ -750,7 +750,7 @@ def test_sparse_triton_backend_probe_fails_closed_without_exact_capability(monke
     monkeypatch.setattr(torch, "float8_e4m3fn", object(), raising=False)
 
     probe = gemm.probe_backend("sharq_nvfp4_sparse_triton_sm120", device=device)
-    assert not probe.available and "Triton" in probe.reason
+    assert not probe.available and "triton" in probe.reason.lower()
 
     monkeypatch.setattr(gemm.importlib.util, "find_spec", lambda name: object())
     assert gemm.probe_backend("sharq_nvfp4_sparse_triton_sm120", device=device).available

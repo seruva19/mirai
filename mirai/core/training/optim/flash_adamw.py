@@ -126,6 +126,7 @@ class FlashAdamWReference(torch.optim.Optimizer):
                     continue
                 if (
                     param.dtype != torch.bfloat16
+                    or grad.dtype != torch.bfloat16
                     or not param.is_contiguous()
                     or grad.is_sparse
                     or not grad.is_contiguous()
@@ -269,6 +270,7 @@ def build_fused_flash_adamw(params, *, lr: float, weight_decay: float):
             ]
             if any(
                 p.dtype != torch.bfloat16
+                or p.grad.dtype != torch.bfloat16
                 or not p.is_cuda
                 or not p.is_contiguous()
                 or p.grad.is_sparse

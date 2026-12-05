@@ -556,7 +556,7 @@ class Magi2PackedPageBinding:
         bucket = 1 << (rows.shape[0] - 1).bit_length()
         if bucket > torch.iinfo(ends.dtype).max:
             raise ValueError("Paged MAGI row bucket exceeds the group-end dtype.")
-        key = (rows.dtype, rows.shape[1], bucket, ends.dtype, ends.numel())
+        key = (rows.dtype, rows.shape[1], bucket, ends.numel())
         with self._lock:
             if self._closed or self._failed:
                 raise RuntimeError("Paged MAGI binding is closed or its completion could not be verified.")
@@ -568,7 +568,9 @@ class Magi2PackedPageBinding:
             try:
                 self._apply_backpressure()
                 self._stream.wait_stream(current)
-                if self._capture is not None and self._capture_key != key:
+                if self._capture is not None and (
+                    self._capture_key != key or bucket > torch.iinfo(self._static_ends.dtype).max
+                ):
                     self._executor.invalidate(self._capture, stream=self._stream)
                     self._executor._last_use.synchronize()
                     self._pool.reap()

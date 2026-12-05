@@ -19,9 +19,13 @@ from mirai.vendors.lingbot_video.transformer_lingbot_video import _lingbot_video
 
 
 class _Router(torch.nn.Module):
-    def __init__(self, target):
+    def __init__(self, target, dim=2):
         super().__init__()
-        self.weight = torch.nn.Parameter(torch.tensor([[2.0, 0.0], [0.0, 2.0], [-1.0, -1.0]]))
+        base = torch.tensor([[2.0, 0.0], [0.0, 2.0], [-1.0, -1.0]])
+        if dim > 2:
+            pad = torch.zeros((3, dim - 2))
+            base = torch.cat((base, pad), dim=-1)
+        self.weight = torch.nn.Parameter(base)
         self.cache_aware_joint_aux = TemporalCacheRouter(self.weight, capacity=2)
         self.cache_aware_joint_spatial = SpatialCacheRouter(self.weight, target_layer=target)
 
@@ -32,14 +36,14 @@ class _Router(torch.nn.Module):
         return indices, weights.gather(-1, indices), logits, weights, weights
 
 
-def _model_and_layers(device="cpu"):
+def _model_and_layers(device="cpu", dim=2):
     model = torch.nn.Module()
     model.blocks = torch.nn.ModuleList()
     layers = []
     for index in range(2):
         block = torch.nn.Module()
         block.ffn = torch.nn.Module()
-        block.ffn.router = _Router(f"blocks.{1 - index}.ffn.router")
+        block.ffn.router = _Router(f"blocks.{1 - index}.ffn.router", dim=dim)
         model.blocks.append(block)
         owner = SimpleNamespace(
             num_experts=3, expert_mlp_spec=SimpleNamespace(tensor_names=("w1", "w3", "w2")),
@@ -436,14 +440,14 @@ def test_cuda_learned_prefetch_preserves_packed_expert_lora():
     if torch.cuda.get_device_capability(device) < (8, 0):
         pytest.skip("learned expert prefetch requires SM80+")
     torch.manual_seed(613)
-    model, layer_descriptors = _model_and_layers(device)
+    model, layer_descriptors = _model_and_layers(device, dim=4)
     layers = []
     for descriptor in layer_descriptors:
         owner = CompressedGroupedExperts.from_empty(
-            num_experts=3, group_sizes=2, quant_format="int8",
+            num_experts=3, group_sizes=4, quant_format="int8",
             expert_weight_access="chunked_dequant", expert_dequant_chunk_size=2,
         )
-        for projection, shape in (("w1", (3, 4, 2)), ("w3", (3, 4, 2)), ("w2", (3, 2, 4))):
+        for projection, shape in (("w1", (3, 4, 4)), ("w3", (3, 4, 4)), ("w2", (3, 4, 4))):
             owner.load_dense_weight(projection, torch.randn(shape) / 4)
             for suffix in ("int8", "scale"):
                 name = f"{projection}_{suffix}"
@@ -454,7 +458,7 @@ def test_cuda_learned_prefetch_preserves_packed_expert_lora():
             adapter.to(device=device, dtype=torch.bfloat16)
         layers.append(TemporalExpertLayer(descriptor.name, owner))
     cache = ExpertDeviceCache(2048, admission_policy="oled_temporal")
-    tokens = torch.randn((5, 2), device=device, dtype=torch.bfloat16)
+    tokens = torch.randn((5, 4), device=device, dtype=torch.bfloat16)
     with torch.no_grad():
         baseline = []
         for block, layer in zip(model.blocks, layers):

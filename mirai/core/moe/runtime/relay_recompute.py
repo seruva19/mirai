@@ -193,7 +193,10 @@ class _RelayFunction(torch.autograd.Function):
         tokens, scores, order, _boundaries, assignment_tokens, *state = ctx.saved_tensors
         ctx.executor.validate()
         trainable = tuple(state[:ctx.trainable_count])
-        grad_tokens = torch.zeros_like(tokens) if ctx.needs_input_grad[0] else None
+        grad_tokens = (
+            torch.zeros(tokens.shape, device=tokens.device, dtype=torch.float32)
+            if ctx.needs_input_grad[0] else None
+        )
         grad_scores = scores.new_zeros(scores.numel()) if ctx.needs_input_grad[1] else None
         grad_params = [None] * len(trainable)
         for expert, (start, stop) in enumerate(zip(ctx.bounds[:-1], ctx.bounds[1:])):
@@ -218,7 +221,7 @@ class _RelayFunction(torch.autograd.Function):
                     grad_output.index_select(0, token_ids).to(dtype), allow_unused=True,
                 )
             if grad_tokens is not None:
-                grad_tokens.index_add_(0, token_ids, grads[0])
+                grad_tokens.index_add_(0, token_ids, grads[0].to(grad_tokens.dtype))
             if grad_scores is not None:
                 grad_scores.index_copy_(0, slots, grads[1])
             for index, value in enumerate(grads[2:]):
@@ -226,7 +229,8 @@ class _RelayFunction(torch.autograd.Function):
                     if grad_params[index] is None:
                         grad_params[index] = torch.zeros_like(trainable[index])
                     grad_params[index][expert].add_(value)
-        return (grad_tokens, None if grad_scores is None else grad_scores.reshape_as(scores), None, None, None,
+        return (None if grad_tokens is None else grad_tokens.to(tokens.dtype),
+                None if grad_scores is None else grad_scores.reshape_as(scores), None, None, None,
                 None, None, None, None, *grad_params, *(None for _ in state[ctx.trainable_count:]))
 
 

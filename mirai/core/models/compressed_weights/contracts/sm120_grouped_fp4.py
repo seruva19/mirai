@@ -260,9 +260,14 @@ def test_flashinfer_nvfp4_group_layout_and_reference(rule):
     actual = grouped_nvfp4_reference(x, payload, boundaries)
     expected, weights = [], []
     for group, start, stop in active:
-        quantized = dequantize_microscaling(*quantize_microscaling("nvfp4", x.detach()[start:stop]), dtype=torch.float32)
+        quantized = dequantize_microscaling(
+            *quantize_microscaling("nvfp4", x.detach()[start:stop]),
+            dtype=torch.float32,
+            device=x.device,
+        )
         weight = dequantize_microscaling(
-            payload.codes[group], payload.scales[group], payload.global_scales[group], payload.meta, dtype=torch.float32,
+            payload.codes[group], payload.scales[group], payload.global_scales[group], payload.meta,
+            dtype=torch.float32, device=x.device,
         )
         expected.append(quantized @ weight.t())
         weights.append(weight)

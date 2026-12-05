@@ -351,7 +351,7 @@ def test_sequential_packed_graph_records_transfers_and_replays_changed_inputs():
     producer.wait_stream(torch.cuda.current_stream(device))
     results = []
     with torch.no_grad(), torch.cuda.stream(owner):
-        rows = torch.randn(13, 64, device=device, dtype=torch.bfloat16)
+        rows = torch.randn(13, 32, device=device, dtype=torch.bfloat16)
         ends = torch.tensor([2, 5, 9, 13], device=device, dtype=torch.int32)
         indices = torch.arange(13, device=device)
 

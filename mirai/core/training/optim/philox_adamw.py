@@ -180,6 +180,7 @@ class PhiloxAdamW(torch.optim.Optimizer):
                     continue
                 if (
                     param.dtype != torch.bfloat16
+                    or grad.dtype != torch.bfloat16
                     or param.device.type not in {"cpu", "cuda"}
                     or not param.is_contiguous()
                     or grad.is_sparse

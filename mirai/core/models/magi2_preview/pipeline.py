@@ -2013,7 +2013,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 raise ValueError("Paged MAGI layers must share the captured codec and field layout.")
             layout = current
         page_bytes = 64 * 1024
-        spare_pages = self._paged_graph_input_workspace_pages
+        spare_pages = getattr(self, "_paged_graph_input_workspace_pages", 0)
         required = Magi2PackedPageBinding.required_arena_bytes(
             layout, page_bytes, spare_pages, direct_fp4=direct_fp4,
         )

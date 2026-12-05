@@ -285,7 +285,8 @@ def select_routes(choice_scores: torch.Tensor, native_indices: torch.Tensor,
     sim = torch.where((sim >= threshold) & (sim > 0), sim, torch.zeros_like(sim))
     total = sim.sum(dim=1, keepdim=True)
     proportions = torch.where(total > 0, sim / total.clamp_min(torch.finfo(sim.dtype).tiny), torch.zeros_like(sim))
-    return ESEASelection(kept, kept_weights + (proportions * dropped_weights.unsqueeze(1)).sum(dim=2))
+    redistributed = kept_weights + (proportions * dropped_weights.unsqueeze(1)).sum(dim=2)
+    return ESEASelection(kept, redistributed.to(dtype=native_weights.dtype))
 
 
 class ESEARuntimeSelector:

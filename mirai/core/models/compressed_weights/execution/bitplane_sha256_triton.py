@@ -65,10 +65,10 @@ def sha256_device(value: torch.Tensor) -> torch.Tensor:
             # Empty CUDA tensors may have a null data pointer; no byte is read.
             data = torch.empty(1, dtype=torch.uint8, device=value.device)
         constants = torch.tensor(_ROUND_CONSTANTS, dtype=torch.uint32, device=value.device)
-        state = torch.empty(8, dtype=torch.uint32, device=value.device)
+        state = torch.empty(24, dtype=torch.uint32, device=value.device)
         digest = torch.empty(32, dtype=torch.uint8, device=value.device)
         _, kernel = _kernel()
         for start in range(0, blocks, SHA256_BLOCKS_PER_LAUNCH):
             count = min(SHA256_BLOCKS_PER_LAUNCH, blocks - start)
-            kernel[(1,)](data, state, constants, digest, length, padded, start, count, num_warps=4)
+            kernel[(1,)](data, state, constants, digest, length, padded, start, count, num_warps=1)
     return digest
