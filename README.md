@@ -83,7 +83,7 @@ configuration and compatibility rules are documented in
 - **SAGE CFG alignment** — Experimental, default-off training-time MoE write
   alignment for supported providers. [(paper)](https://arxiv.org/abs/2609.34525)
 - **RhymeFlow Euler reference** — Experimental selected-frame scheduling for
-  LingBot video, Agnes joint audio/video, and MAGI-2 Preview with its joint audio
+  supported video-only and joint audio/video providers (see `model_support/`
   latent, using causal full-context approximations.
   [(paper)](https://arxiv.org/abs/2606.06309)
 - **Dataset bucketing** — Resolution and frame buckets.
@@ -105,13 +105,13 @@ configuration and compatibility rules are documented in
   [(FA4 paper)](https://arxiv.org/abs/2603.05451)
   [(FA4 repo)](https://github.com/Dao-AILab/flash-attention)
 - **Open-VC attention backend** — Experimental, default-off support for an
-  explicitly selected LingBot dense self-attention path. See the
+  explicitly selected supported dense self-attention path. See the
   [`attention_backend` reference](CONFIG_REFERENCE.md#attention_backend) for
   layout and runtime requirements.
 - **FlashInfer NVFP4 attention** — Experimental, default-off SM120 inference
   for compatible BF16 packed self-attention; unsupported layouts fail closed.
   [(FlashInfer)](https://docs.flashinfer.ai/api/diffusion_ops.html)
-- **FlashInfer QK RMSNorm/RoPE** — Experimental, default-off LingBot inference
+- **FlashInfer QK RMSNorm/RoPE** — Experimental, default-off inference
   for compatible dense BF16 video grids, with FP32 norm weights rounded to BF16.
   [(FlashInfer)](https://docs.flashinfer.ai/generated/flashinfer.norm.fused_qk_rmsnorm_rope.html)
 - **MXFP4 staged PNQ Triton attention** — Experimental, default-off
@@ -133,7 +133,7 @@ configuration and compatibility rules are documented in
 - **NVFP4 sparse video attention reference** — Experimental, default-off
   MpFA and VSQA/Zen/EFQ inference references with explicit provider and video
   layout contracts. An SM120 option uses PyTorch NVFP4 matmul for QK inside
-  eager sparse VSQA. Single-sample LingBot inference supports checkpoint-bound
+  eager sparse VSQA. Single-sample inference supports checkpoint-bound
   learned gates and globally visible text tokens; no full fused attention kernel
   is bundled.
   [(JetDiffusion)](https://arxiv.org/abs/2611.33268)
@@ -146,26 +146,26 @@ configuration and compatibility rules are documented in
 - **Triton-fused NVFP4 VSQA EFQ/PV state** — Experimental, default-off SM120
   option for fixed-layout VSQA with native NVFP4 QK. Triton fuses the IEEE FP32
   EFQ/PV update with online attention state while preserving original decoded
-  values; PV does not use hardware FP4. Native LingBot inference keeps the
+  values; PV does not use hardware FP4. Native inference keeps the
   learned gate bound to its checkpoint and text tokens globally visible. No
   quality or efficiency claim is made.
 - **Trainable VSQA attention curriculum** — Experimental, default-off
-  LingBot LoRA adaptation with an elementwise coarse gate and a bounded
+  LoRA adaptation with an elementwise coarse gate and a bounded
   fake-NVFP4 sparse-attention reference. [(JetDiffusion)](https://arxiv.org/abs/2611.33268)
 - **Selected-query attention backward** — Experimental, default-off training
-  policy for fixed LingBot attention, with a CPU reference and fused CUDA
+  policy for fixed attention, with a CPU reference and fused CUDA
   selected-query replay. [(LazyFlash)](https://arxiv.org/abs/2610.31911)
 - **Shifted-window attention** — Experimental, default-off local attention for
   supported native denoisers, with sample-local conditioning visibility.
   [(BASA paper)](https://arxiv.org/abs/2610.08772)
 - **Block-sparse video attention reference** — Experimental, default-off eager
-  AB, HVA and SPADE selectors for bounded LingBot, Agnes, and MAGI-2 preview inference.
+  AB, HVA and SPADE selectors for bounded inference on supported model families.
 - **Triton HVA anchor assignment** — Experimental, default-off CUDA backend for
   HVA's existing 3-D neighborhood of up to 27 centroid cells. It requires
   `inference.hva_anchor_backend="triton"`, HVA mode with no selector, CUDA
   SM80+, and Triton.
 - **Modular attention selector reference** — Optional PARK, GSRS, iCATS, WEST,
-  MC-Sparse, PSA and EG-Sparse selectors for bounded LingBot, Agnes and MAGI-2 preview inference.
+  MC-Sparse, PSA and EG-Sparse selectors for bounded inference on supported model families.
   [(AB)](https://arxiv.org/abs/2610.39663),
   [(HVA)](https://arxiv.org/abs/2607.03012),
   [(SPADE)](https://arxiv.org/abs/2608.03335)
@@ -178,12 +178,12 @@ configuration and compatibility rules are documented in
   executor for built-in AB, HVA and SPADE plans.
 - **Output-guided attention allocation** — Experimental, default-off measured
   per-layer and per-step BASA window or block-sparse selector plans for sequential
-  LingBot inference, optionally calibrated against an exact ESEA schedule.
+  supported provider inference, optionally calibrated against an exact ESEA schedule.
   [(ALLOT paper)](https://arxiv.org/abs/2610.29441)
 - **LoSA and RECAP attention caching** — Experimental, default-off retained-mass
-  attention and prediction refinement for sequential LingBot inference.
+  attention and prediction refinement for sequential inference on supported providers.
 - **ESEA error-aware sparse expert allocation** — Experimental, default-off
-  calibration and timestep/layer schedules for LingBot inference.
+  calibration and timestep/layer schedules for inference on supported providers.
   [(LoSA)](https://arxiv.org/abs/2608.12032)
   [(RECAP)](https://arxiv.org/abs/2610.26244)
 - **Native cache pipeline** — Raw-video preprocessing and indexed latent/text
@@ -341,7 +341,7 @@ configuration and compatibility rules are documented in
   request-specific subset after two denoising steps and drops excluded routed
   contributions. It is disabled by default and requires model-matched,
   paired held-out quality evidence before use.
-- **Calibrated scalar expert folding** — An experimental native LingBot
+- **Calibrated scalar expert folding** — An experimental native MoE
   inference reference replaces excluded routed experts with calibrated scalar
   projections of retained experts. It is default-off and requires a complete
   model- and adapter-matched bundle and paired held-out quality evidence.
@@ -354,15 +354,15 @@ configuration and compatibility rules are documented in
 
 ### MoE
 
-- **Masked co-adaptive routing** — An experimental, default-off LingBot-Video
+- **Masked co-adaptive routing** — An experimental, default-off native MoE
   training mode learns a shared expert working-set mask and uses its soft prior
   for inference selection. Native adapter checkpoints retain the mask. Its
   held-out video quality and transfer traffic need evaluation.
-- **CECAR baseline trace calibration** — An explicit LingBot-Video calibration
+- **CECAR baseline trace calibration** — An explicit native MoE calibration
   command records native expert accesses and fits a lineage-bound reuse predictor.
   The resulting routing policy is experimental and requires held-out evaluation.
 - **Cache-coverage auxiliary training** — Experimental, default-off temporal or
-  spatial-temporal scorers train with native LingBot-Video routing; native Top-K
+  spatial-temporal scorers train with native MoE routing; native Top-K
   selection is preserved. Held-out video quality and transfer traffic need
   evaluation.
 
@@ -454,7 +454,7 @@ configuration and compatibility rules are documented in
   joint expert projection distortion, compares routing frequency with sensitivity,
   and scores byte-constrained block allocations against full model predictions.
   [(papers)](https://arxiv.org/abs/2610.20353)
-- **Routing-consistent expert input scale** — Experimental, default-off LingBot
+- **Routing-consistent expert input scale** — Experimental, default-off MoE
   per-channel correction fitted to a sub-4-bit expert precision plan and applied
   after router selection. [(paper)](https://arxiv.org/abs/2610.30779)
 - **2:4 semi-structured frozen-expert execution** — Frozen projections retain
@@ -577,11 +577,11 @@ configuration and compatibility rules are documented in
   feature reuse is off. Strict runtime guards reject unsupported combinations.
   Evaluate output quality, hit rate, latency, and peak device and host memory
   against paired reference runs.
-- **Expert miss recovery** — Experimental, default-off LingBot inference can
+- **Expert miss recovery** — Experimental, default-off MoE inference can
   use calibrated low-rank outputs for pinned INT8 expert misses while bounded
   request-local CPU work runs. A model- and policy-matched artifact and paired
   held-out evidence are required; see `inference.expert_miss_surrogate_path`.
-- **Measured HOT/STAGE expert cache** — Experimental, default-off LingBot
+- **Measured HOT/STAGE expert cache** — Experimental, default-off MoE
   pinned-INT8 or heterogeneous-rank SVD inference divides the expert cache into demand and
   prefetch partitions. A device- and layout-matched timing profile ranks
   predicted physical projections by saved transfer time per byte. Evaluate
@@ -589,12 +589,12 @@ configuration and compatibility rules are documented in
 - **Per-expert SVD factors** — Experimental, default-off packed artifacts store
   each expert projection with its own rank and execute a reference factor pair.
   See `model.params.expert_weight_compression` for conversion and evaluation.
-- **Learned expert prefetch** — Experimental, default-off LingBot inference uses
+- **Learned expert prefetch** — Experimental, default-off MoE inference uses
   checkpointed joint cache scorers to prefetch pinned expert weights without
   changing native routes. An optional predictor calibrated on same-branch
   denoising trajectories can prefetch the first layer on the next step.
   Evaluate traffic and resource cost with paired runs.
-- **Window-budgeted expert prefetch** — Experimental, default-off LingBot inference
+- **Window-budgeted expert prefetch** — Experimental, default-off MoE inference
   can use a lineage-bound adjacent-layer predictor and measured transfer window
   to schedule pinned CPU expert weights into the device cache. See
   `inference.spec_prefetch_artifact_path` for artifact inputs and evaluation.
@@ -847,7 +847,7 @@ configuration and compatibility rules are documented in
   [`fp4_lrmoe_triton_epilogue`](CONFIG_REFERENCE.md#fp4_lrmoe_triton_epilogue)
   for supported scope.
 - **Theseus QAD for routed experts** — Experimental, default-off progressive
-  teacher-forced distillation for resident LingBot selected-expert training,
+  teacher-forced distillation for resident selected-expert training,
   with a plain INT4 projection reference. See
   [`policy_options`](CONFIG_REFERENCE.md#policy_options) for teacher memory,
   supported scope, checkpoint lineage and evaluation.
@@ -916,7 +916,7 @@ configuration and compatibility rules are documented in
   [(repo)](https://github.com/zyushun/Adam-mini)
 - **SkewAdam and MESH-Full selected-expert optimizers** — Experimental,
   default-off factored expert second moments and an explicit-momentum Sinkhorn
-  diagnostic. An optional LingBot path jointly trains the dense Transformer
+  diagnostic. An optional path jointly trains the dense Transformer
   backbone, router and selected experts. See [`optimizer.type`](CONFIG_REFERENCE.md#type) for the
   state, restrictions and evaluation path.
   [(SkewAdam)](https://arxiv.org/abs/2607.19058)

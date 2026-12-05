@@ -209,6 +209,13 @@ class _SelectedExpertMuonBase(SelectedExpertRegionMixin, torch.optim.Optimizer):
             raise ValueError(
                 "Selected-expert Muon checkpoint algorithm mismatch."
             )
+        if isinstance(state, dict) and (
+            algorithm_id.dtype != torch.int64 or algorithm_id.device.type != "cpu"
+        ):
+            state["algorithm_id"] = torch.tensor(
+                self._algorithm_id,
+                dtype=torch.int64,
+            )
         self._binding.validate_state(
             parameter,
             state,

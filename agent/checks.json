@@ -2,240 +2,1763 @@
   "schema_version": 1,
   "contract_budget": 16,
   "routing_cases": [
-    {"path": "scripts/tools/calibrate_pact_gptq.py", "checks": ["adapters", "static"]},
-    {"path": "scripts/tools/calibrate_esea.py", "checks": ["moe_routing", "static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_allot.py", "checks": ["inference", "static"]},
-    {"path": "scripts/tools/calibrate_west.py", "checks": ["inference", "static"]},
-    {"path": "scripts/tools/calibrate_cecar.py", "checks": ["moe_adaptation", "model_family", "static"]},
-    {"path": "scripts/tools/calibrate_learned_expert_prefetch.py", "checks": ["residency", "static"]},
-    {"path": "scripts/tools/capture_spec_prefetch.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "scripts/tools/profile_spec_prefetch.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "scripts/tools/calibrate_spec_prefetch.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "mirai/core/training/calibration/spec_prefetch.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "mirai/core/training/calibration/contracts/spec_prefetch.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "mirai/core/moe/calibration/cecar.py", "checks": ["moe_adaptation", "static"]},
-    {"path": "mirai/core/models/lingbot_video/cecar.py", "checks": ["moe_adaptation", "model_family", "static"]},
-    {"path": "mirai/core/models/lingbot_video/cecar_calibration.py", "checks": ["moe_adaptation", "model_family", "static"]},
-    {"path": "mirai/core/models/lingbot_video/contracts/cecar_trace_gpu.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/training/calibration/allot.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/training/calibration/esea.py", "checks": ["moe_routing", "static", "training_lifecycle"]},
-    {"path": "mirai/core/moe/calibration/diet.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/moe/contracts/diet.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/moe/contracts/diet_runtime.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/moe/storage/deletion.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/training/calibration/diet.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "mirai/core/training/calibration/contracts/diet_capture.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_diet.py", "checks": ["compressed_weights", "static"]},
-    {"path": "scripts/tools/prune_diet.py", "checks": ["compressed_weights", "static"]},
-    {"path": "README.md", "checks": ["publication"]},
-    {"path": "assets/mirai-logo.png", "checks": ["publication"]},
-    {"path": ".github/workflows/ci.yml", "checks": ["agent_validation"]},
-    {"path": "MANIFEST.in", "checks": ["publication", "static"]},
-    {"path": "pyproject.toml", "checks": ["publication", "static"]},
-    {"path": "agent/checks.json", "checks": ["agent_validation"]},
-    {"path": "conftest.py", "checks": ["agent_validation", "static"]},
-    {"path": "tests/test_config.py", "checks": ["agent_validation", "config", "static"]},
-    {"path": "tests/test_native_expert_compaction_ranking.py", "checks": ["agent_validation", "static", "training_lifecycle"]},
-    {"path": "mirai/config/schema.py", "checks": ["config", "static"]},
-    {"path": "mirai/core/lineage.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "mirai/core/moe/routing/subset.py", "checks": ["moe_routing", "static"]},
-    {"path": "mirai/core/moe/runtime/specs.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/models/adapters/contracts/pact_nvfp4_gpu.py", "checks": ["adapters", "compressed_weights", "static"]},
-    {"path": "mirai/core/moe/runtime/expert_feature_cache.py", "checks": ["inference", "residency", "static"]},
-    {"path": "mirai/core/moe/runtime/temporal_expert_cache.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/runtime/spec_prefetch.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/contracts/spec_prefetch.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/contracts/spec_prefetch_gpu.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/models/lingbot_video/spec_prefetch.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/models/lingbot_video/spec_prefetch_calibration.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/models/lingbot_video/contracts/spec_prefetch_calibration.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/models/lingbot_video/spec_prefetch_profile.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/models/lingbot_video/contracts/spec_prefetch_profile.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/moe/runtime/expert_miss_surrogate.py", "checks": ["moe_routing", "residency", "static"]},
-    {"path": "mirai/core/moe/contracts/expert_miss_surrogate.py", "checks": ["moe_routing", "residency", "static"]},
-    {"path": "mirai/core/moe/contracts/expert_miss_surrogate_gpu.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/models/lingbot_video/expert_miss_surrogate.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/moe/runtime/expert_tier_cache.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/contracts/temporal_expert_cache.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/contracts/expert_svd.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/moe/contracts/expert_svd_gpu.py", "checks": ["residency", "static"]},
-    {"path": "scripts/tools/factorize_experts_svd.py", "checks": ["compressed_weights", "static"]},
-    {"path": "scripts/tools/compress_experts_shq.py", "checks": ["compressed_weights", "static"]},
-    {"path": "scripts/tools/prepare_sharq_weights.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/moe/storage/physical_weights.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/models/lingbot_video/learned_expert_prefetch.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/models/lingbot_video/learned_expert_predictor.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/models/lingbot_video/learned_expert_calibration.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py", "checks": ["model_family", "residency", "static"]},
-    {"path": "mirai/core/moe/runtime/dynamic_expert_folding.py", "checks": ["moe_routing", "residency", "static"]},
-    {"path": "mirai/core/moe/contracts/dynamic_expert_folding.py", "checks": ["moe_routing", "residency", "static"]},
-    {"path": "mirai/core/moe/contracts/dynamic_expert_folding_gpu.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/runtime/hetero_cpu_gpu_balance.py", "checks": ["moe_routing", "residency", "static"]},
-    {"path": "mirai/core/moe/contracts/hetero_cpu_gpu_balance.py", "checks": ["moe_routing", "residency", "static"]},
-    {"path": "mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/models/compressed_weights/execution/fp8_cpu_avx512.cpp", "checks": ["compressed_weights", "residency", "static"]},
-    {"path": "mirai/core/models/compressed_weights/execution/fp8_cpu.py", "checks": ["compressed_weights", "residency", "static"]},
-    {"path": "mirai/core/moe/runtime/relay_recompute.py", "checks": ["moe_routing", "residency", "static"]},
-    {"path": "mirai/core/moe/runtime/fused_gated_moe.py", "checks": ["compressed_weights", "moe_routing", "residency", "static"]},
-    {"path": "mirai/core/moe/contracts/fused_gated_moe.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/moe/runtime/cudnn_gated_moe.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/moe/runtime/triton_gated_moe.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/moe/runtime/triton_packed_gated_moe.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/models/compressed_weights/execution/cudnn_gated.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/moe/contracts/cudnn_gated_moe.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/moe/contracts/cudnn_gated_moe_gpu.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/contracts/triton_gated_moe_gpu.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/contracts/triton_packed_gated_moe_gpu.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/contracts/fused_gated_moe_gpu.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/contracts/relay_recompute.py", "checks": ["moe_routing", "residency", "static"]},
-    {"path": "mirai/core/moe/contracts/relay_recompute_gpu.py", "checks": ["residency", "static"]},
-    {"path": "mirai/core/moe/routing/chain_of_experts.py", "checks": ["moe_routing", "static"]},
-    {"path": "mirai/core/moe/contracts/chain_of_experts.py", "checks": ["moe_routing", "static"]},
-    {"path": "mirai/core/moe/routing/prototypical.py", "checks": ["moe_routing", "static"]},
-    {"path": "mirai/core/moe/contracts/prototypical_routing.py", "checks": ["moe_adaptation", "moe_routing", "static"]},
-    {"path": "mirai/core/training/policies/prototypical_routing.py", "checks": ["moe_adaptation", "static", "training_lifecycle"]},
-    {"path": "mirai/core/moe/routing/saliency.py", "checks": ["moe_routing", "static"]},
-    {"path": "mirai/core/moe/contracts/sharp_moe.py", "checks": ["moe_adaptation", "moe_routing", "static", "training_lifecycle"]},
-    {"path": "mirai/core/training/objectives/sharp_moe.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "mirai/core/training/policies/sharp_moe.py", "checks": ["moe_adaptation", "static", "training_lifecycle"]},
-    {"path": "mirai/core/moe/routing/depth.py", "checks": ["moe_routing", "static"]},
-    {"path": "mirai/core/moe/contracts/mixture_of_depths.py", "checks": ["moe_adaptation", "moe_routing", "static"]},
-    {"path": "mirai/core/training/policies/mixture_of_depths.py", "checks": ["moe_adaptation", "static", "training_lifecycle"]},
-    {"path": "mirai/core/models/lingbot_video/depth_extensions.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/moe/calibration/flexmoe.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/training/calibration/flexmoe.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "mirai/core/training/calibration/contracts/flexmoe.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "mirai/core/moe/monitoring/fisher.py", "checks": ["moe_routing", "static"]},
-    {"path": "mirai/core/moe/monitoring/preemptive.py", "checks": ["moe_routing", "static"]},
-    {"path": "mirai/core/models/lingbot_video/preemptive_monitoring.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/training/policies/preemptive_monitoring.py", "checks": ["moe_adaptation", "static", "training_lifecycle"]},
-    {"path": "mirai/core/models/quantization.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/models/attention_backends.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/magi2_preview/flex_attention.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/mxfp4_sequence_attention_triton.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/magi2_preview/refiner_cuda_graph.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/magi2_preview/contracts/refiner_cuda_graph_cpu.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/models/magi2_preview/contracts/refiner_cuda_graph_cuda.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/models/magi2_preview/refiner_weight_staging.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/magi2_preview/contracts/refiner_weight_staging_cpu.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/models/magi2_preview/contracts/refiner_weight_staging_cuda.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/models/magi2_preview/refiner_fixed_attention.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/magi2_preview/contracts/refiner_fixed_attention_cpu.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/models/magi2_preview/contracts/refiner_fixed_attention_cuda.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/inference/contracts/mxfp4_native_attention.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/inference/contracts/mxfp4_native_attention_gpu.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/models/open_vc_attention.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/inference/contracts/open_vc_attention.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/inference/contracts/open_vc_attention_gpu.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/models/lowbit_dit_attention.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/models/mxfp4_pnq_triton.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/hva_anchor_triton.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/inference/contracts/lowbit_dit_attention.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/models/nvfp4_sparse_attention.py", "checks": ["adapters", "inference", "static"]},
-    {"path": "mirai/core/models/vsqa_efq_triton.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/adapters/contracts/vsqa_training.py", "checks": ["adapters", "static"]},
-    {"path": "mirai/core/models/adapters/contracts/vsqa_training_gpu.py", "checks": ["adapters", "model_family", "static"]},
-    {"path": "mirai/core/inference/contracts/nvfp4_sparse_attention.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/inference/contracts/lingbot_vsqa.py", "checks": ["inference", "static"]},
-    {"path": "scripts/agent/probe_lowbit_dit_attention.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/models/lazy_sparse_backward_attention.py", "checks": ["model_family", "static", "training_lifecycle"]},
-    {"path": "mirai/core/models/contracts/lazy_sparse_backward_attention.py", "checks": ["model_family", "static", "training_lifecycle"]},
-    {"path": "mirai/core/models/contracts/lazy_sparse_backward_attention_gpu.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/training/objectives/contracts/backward_compaction_gpu.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/training/objectives/fp4_training_recipe.py", "checks": ["model_family", "static", "training_lifecycle"]},
-    {"path": "mirai/core/training/objectives/contracts/fp4_training_recipe_gpu.py", "checks": ["model_family", "static", "training_lifecycle"]},
-    {"path": "scripts/agent/probe_native_expert_compaction.py", "checks": ["model_family", "static", "training_lifecycle"]},
-    {"path": "scripts/agent/probe_lazy_sparse_backward_attention.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/models/block_sparse_video_attention.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/bsa_csr_triton.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/agnes_video/basa.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/agnes_video/pipeline.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/vendors/agnes_video/dit.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/bsa_selector_names.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/models/bsa_selectors.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/models/bsa_execution_planner.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/inference/contracts/bsa_execution_planner.py", "checks": ["inference", "static"]},
-    {"path": "scripts/agent/probe_bsa_execution_planner.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/inference/contracts/bsa_selectors.py", "checks": ["inference", "static"]},
-    {"path": "mirai/core/inference/contracts/block_sparse_video_attention.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/contracts/attention_backends.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/models/flashinfer_dit_ops.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/contracts/flashinfer_dit_ops.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/compressed_weights/nf4.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/models/compressed_weights/packed/packed_stream.py", "checks": ["compressed_weights", "residency", "static"]},
-    {"path": "mirai/core/training/residency/block_swap.py", "checks": ["residency", "static", "training_lifecycle"]},
-    {"path": "mirai/core/models/adapters/lora.py", "checks": ["adapters", "static"]},
-    {"path": "mirai/core/builtins.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "scripts/export_adapter.py", "checks": ["adapters", "static"]},
-    {"path": "scripts/tools/compress_adapter_para.py", "checks": ["adapters", "static"]},
-    {"path": "mirai/core/training/observability/callbacks.py", "checks": ["logging_callbacks", "static", "training_lifecycle"]},
-    {"path": "mirai/core/dataset/cache.py", "checks": ["dataset", "static", "training_lifecycle"]},
-    {"path": "mirai/core/training/optim/optimizer.py", "checks": ["static", "training_optim", "training_lifecycle"]},
-    {"path": "mirai/core/inference/session.py", "checks": ["inference", "static"]},
-    {"path": "scripts/eval.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "scripts/train.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_adaptive_lora_ranks.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_expert_consolidation.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_expert_pruning.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_expert_precision.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_expert_input_scale.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_expert_whitening.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_flexmoe.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_moe_quantization.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_router_quantization.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "mirai/core/moe/calibration/router_quantization.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/training/calibration/contracts/router_quantization.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "mirai/core/moe/calibration/imatrix.py", "checks": ["compressed_weights", "moe_routing", "static", "training_lifecycle"]},
-    {"path": "mirai/core/training/calibration/contracts/expert_precision.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "mirai/core/training/calibration/contracts/contrast_precision.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "mirai/core/moe/calibration/expert_input_scale.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/training/calibration/expert_input_scale.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "mirai/core/training/calibration/contracts/expert_input_scale.py", "checks": ["compressed_weights", "static", "training_lifecycle"]},
-    {"path": "scripts/tools/calibrate_routing_agreement.py", "checks": ["moe_routing", "static", "training_lifecycle"]},
-    {"path": "scripts/tools/evaluate_domain_routing.py", "checks": ["moe_routing", "static"]},
-    {"path": "scripts/tools/factorize_experts_mixture_basis.py", "checks": ["compressed_weights", "static"]},
-    {"path": "scripts/tools/factorize_experts_shared_basis.py", "checks": ["compressed_weights", "static"]},
-    {"path": "scripts/tools/plan_expert_consolidation.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/moe/contracts/hierarchical_consolidation.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "mirai/core/moe/storage/upcycling.py", "checks": ["compressed_weights", "moe_routing", "static"]},
-    {"path": "scripts/tools/prune_experts.py", "checks": ["compressed_weights", "static"]},
-    {"path": "scripts/tools/upcycle_experts.py", "checks": ["compressed_weights", "static"]},
-    {"path": "scripts/tools/compress_experts_stun_sparse24.py", "checks": ["compressed_weights", "static"]},
-    {"path": "mirai/core/models/compressed_weights/flexmoe_nested.py", "checks": ["compressed_weights", "static"]},
-    {"path": "scripts/tools/compress_experts_flexmoe.py", "checks": ["compressed_weights", "static"]},
-    {"path": "scripts/tools/export_compressed_weights_packed_state.py", "checks": ["compressed_weights", "static"]},
-    {"path": "scripts/tools/estimate_moe_capacity.py", "checks": ["moe_routing", "static"]},
-    {"path": "scripts/tools/router_health_report.py", "checks": ["moe_routing", "static"]},
-    {"path": "scripts/tools/router_quantization_agreement.py", "checks": ["moe_routing", "static"]},
-    {"path": "scripts/agent/probe_moe_runtime.py", "checks": ["compressed_weights", "residency", "static"]},
-    {"path": "scripts/agent/calibrate_hetero_experts.py", "checks": ["compressed_weights", "residency", "static"]},
-    {"path": "scripts/tools/lr_find.py", "checks": ["dataset", "static", "training_lifecycle"]},
-    {"path": "scripts/tools/evaluate_backward_compaction.py", "checks": ["static", "training_lifecycle"]},
-    {"path": "scripts/download.py", "checks": ["publication", "static"]},
-    {"path": "scripts/verify_model_snapshot.py", "checks": ["publication", "static"]},
-    {"path": "mirai/core/models/lingbot_video/pipeline.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/vendors/lingbot_video/transformer_lingbot_video.py", "checks": ["inference", "model_family", "static"]},
-    {"path": "mirai/core/models/magi2_preview/", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/models/agnes_video/", "checks": ["model_family", "static"]},
-    {"path": "mirai/vendors/agnes_video/", "checks": ["model_family", "static"]},
-    {"path": "tests/test_agnes_pipeline.py", "checks": ["agent_validation", "model_family", "static"]},
-    {"path": "tests/test_agnes_sampler.py", "checks": ["agent_validation", "model_family", "static"]},
-    {"path": "tests/test_agnes_packing.py", "checks": ["agent_validation", "model_family", "static"]},
-    {"path": "tests/test_agnes_native_model.py", "checks": ["agent_validation", "model_family", "static"]},
-    {"path": "tests/test_agnes_checkpoint.py", "checks": ["agent_validation", "model_family", "static"]},
-    {"path": "mirai/vendors/magi2_preview/", "checks": ["model_family", "static"]},
-    {"path": "mirai/vendors/qwen3_moe_fused/", "checks": ["moe_routing", "static"]},
-    {"path": "tests/test_magi2_preview_contract.py", "checks": ["agent_validation", "compressed_weights", "model_family", "static"]},
-    {"path": "tests/test_magi2_conditioning.py", "checks": ["agent_validation", "inference", "static"]},
-    {"path": "tests/test_magi2_attention_training.py", "checks": ["agent_validation", "model_family", "static"]},
-    {"path": "tests/test_magi2_nf4_experts.py", "checks": ["agent_validation", "compressed_weights", "model_family", "static"]},
-    {"path": "tests/test_grouped_mm_chunking.py", "checks": ["agent_validation", "model_family", "moe_routing", "static"]},
-    {"path": "mirai/core/models/flow_shift.py", "checks": ["model_family", "static"]},
-    {"path": "mirai/core/training/data/curriculum.py", "checks": ["dataset", "static", "training_lifecycle"]},
-    {"path": "mirai/core/training/strategies/multi_task_video.py", "checks": ["static", "training_lifecycle"]},
+    {
+      "path": "scripts/tools/calibrate_pact_gptq.py",
+      "checks": [
+        "adapters",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_esea.py",
+      "checks": [
+        "moe_routing",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_allot.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_west.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_cecar.py",
+      "checks": [
+        "moe_adaptation",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_learned_expert_prefetch.py",
+      "checks": [
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/capture_spec_prefetch.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/profile_spec_prefetch.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_spec_prefetch.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/spec_prefetch.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/contracts/spec_prefetch.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/calibration/cecar.py",
+      "checks": [
+        "moe_adaptation",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/cecar.py",
+      "checks": [
+        "moe_adaptation",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/cecar_calibration.py",
+      "checks": [
+        "moe_adaptation",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/contracts/cecar_trace_gpu.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/allot.py",
+      "checks": [
+        "inference",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/esea.py",
+      "checks": [
+        "moe_routing",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/calibration/diet.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/diet.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/diet_runtime.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/storage/deletion.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/diet.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/contracts/diet_capture.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_diet.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/prune_diet.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "README.md",
+      "checks": [
+        "publication"
+      ]
+    },
+    {
+      "path": "assets/mirai-logo.png",
+      "checks": [
+        "publication"
+      ]
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "checks": [
+        "agent_validation"
+      ]
+    },
+    {
+      "path": "MANIFEST.in",
+      "checks": [
+        "publication",
+        "static"
+      ]
+    },
+    {
+      "path": "pyproject.toml",
+      "checks": [
+        "publication",
+        "static"
+      ]
+    },
+    {
+      "path": "agent/checks.json",
+      "checks": [
+        "agent_validation"
+      ]
+    },
+    {
+      "path": "conftest.py",
+      "checks": [
+        "agent_validation",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_config.py",
+      "checks": [
+        "agent_validation",
+        "config",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_native_expert_compaction_ranking.py",
+      "checks": [
+        "agent_validation",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/config/schema.py",
+      "checks": [
+        "config",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/lineage.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/routing/subset.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/specs.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/adapters/contracts/pact_nvfp4_gpu.py",
+      "checks": [
+        "adapters",
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/expert_feature_cache.py",
+      "checks": [
+        "inference",
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/temporal_expert_cache.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/spec_prefetch.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/spec_prefetch.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/spec_prefetch_gpu.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/spec_prefetch.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/spec_prefetch_calibration.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/contracts/spec_prefetch_calibration.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/spec_prefetch_profile.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/contracts/spec_prefetch_profile.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/expert_miss_surrogate.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/expert_miss_surrogate.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/expert_miss_surrogate_gpu.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/expert_miss_surrogate.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/expert_tier_cache.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/temporal_expert_cache.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/expert_svd.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/expert_svd_gpu.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/factorize_experts_svd.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/compress_experts_shq.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/prepare_sharq_weights.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/storage/physical_weights.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/learned_expert_prefetch.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/learned_expert_predictor.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/learned_expert_calibration.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py",
+      "checks": [
+        "model_family",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/dynamic_expert_folding.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/dynamic_expert_folding.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/dynamic_expert_folding_gpu.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/hetero_cpu_gpu_balance.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/hetero_cpu_gpu_balance.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/compressed_weights/execution/fp8_cpu_avx512.cpp",
+      "checks": [
+        "compressed_weights",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/compressed_weights/execution/fp8_cpu.py",
+      "checks": [
+        "compressed_weights",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/relay_recompute.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/fused_gated_moe.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/fused_gated_moe.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/cudnn_gated_moe.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/triton_gated_moe.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/runtime/triton_packed_gated_moe.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/compressed_weights/execution/cudnn_gated.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/cudnn_gated_moe.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/cudnn_gated_moe_gpu.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/triton_gated_moe_gpu.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/triton_packed_gated_moe_gpu.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/fused_gated_moe_gpu.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/relay_recompute.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/relay_recompute_gpu.py",
+      "checks": [
+        "moe_routing",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/routing/chain_of_experts.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/chain_of_experts.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/routing/prototypical.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/prototypical_routing.py",
+      "checks": [
+        "moe_adaptation",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/policies/prototypical_routing.py",
+      "checks": [
+        "moe_adaptation",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/routing/saliency.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/sharp_moe.py",
+      "checks": [
+        "moe_adaptation",
+        "moe_routing",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/objectives/sharp_moe.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/policies/sharp_moe.py",
+      "checks": [
+        "moe_adaptation",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/routing/depth.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/mixture_of_depths.py",
+      "checks": [
+        "moe_adaptation",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/policies/mixture_of_depths.py",
+      "checks": [
+        "moe_adaptation",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/depth_extensions.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/calibration/flexmoe.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/flexmoe.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/contracts/flexmoe.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/monitoring/fisher.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/monitoring/preemptive.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/preemptive_monitoring.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/policies/preemptive_monitoring.py",
+      "checks": [
+        "moe_adaptation",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/models/quantization.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/attention_backends.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/flex_attention.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/mxfp4_sequence_attention_triton.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/refiner_cuda_graph.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/contracts/refiner_cuda_graph_cpu.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/contracts/refiner_cuda_graph_cuda.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/refiner_weight_staging.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/contracts/refiner_weight_staging_cpu.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/contracts/refiner_weight_staging_cuda.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/refiner_fixed_attention.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/contracts/refiner_fixed_attention_cpu.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/contracts/refiner_fixed_attention_cuda.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/contracts/mxfp4_native_attention.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/contracts/mxfp4_native_attention_gpu.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/open_vc_attention.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/contracts/open_vc_attention.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/contracts/open_vc_attention_gpu.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lowbit_dit_attention.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/mxfp4_pnq_triton.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/hva_anchor_triton.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/contracts/lowbit_dit_attention.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/nvfp4_sparse_attention.py",
+      "checks": [
+        "adapters",
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/vsqa_efq_triton.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/adapters/contracts/vsqa_training.py",
+      "checks": [
+        "adapters",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/adapters/contracts/vsqa_training_gpu.py",
+      "checks": [
+        "adapters",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/contracts/nvfp4_sparse_attention.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/contracts/lingbot_vsqa.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/agent/probe_lowbit_dit_attention.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lazy_sparse_backward_attention.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/models/contracts/lazy_sparse_backward_attention.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/models/contracts/lazy_sparse_backward_attention_gpu.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/objectives/contracts/backward_compaction_gpu.py",
+      "checks": [
+        "model_family",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/objectives/fp4_training_recipe.py",
+      "checks": [
+        "model_family",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/objectives/contracts/fp4_training_recipe_gpu.py",
+      "checks": [
+        "model_family",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/agent/probe_native_expert_compaction.py",
+      "checks": [
+        "model_family",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/agent/probe_lazy_sparse_backward_attention.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/block_sparse_video_attention.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/bsa_csr_triton.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/agnes_video/basa.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/agnes_video/pipeline.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/vendors/agnes_video/dit.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/bsa_selector_names.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/bsa_selectors.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/bsa_execution_planner.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/contracts/bsa_execution_planner.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/agent/probe_bsa_execution_planner.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/contracts/bsa_selectors.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/contracts/block_sparse_video_attention.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/contracts/attention_backends.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/flashinfer_dit_ops.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/contracts/flashinfer_dit_ops.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/compressed_weights/nf4.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/compressed_weights/packed/packed_stream.py",
+      "checks": [
+        "compressed_weights",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/residency/block_swap.py",
+      "checks": [
+        "residency",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/models/adapters/lora.py",
+      "checks": [
+        "adapters",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/builtins.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/export_adapter.py",
+      "checks": [
+        "adapters",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/compress_adapter_para.py",
+      "checks": [
+        "adapters",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/observability/callbacks.py",
+      "checks": [
+        "logging_callbacks",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/dataset/cache.py",
+      "checks": [
+        "dataset",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/optim/optimizer.py",
+      "checks": [
+        "static",
+        "training_optim",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/inference/session.py",
+      "checks": [
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/eval.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/train.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_adaptive_lora_ranks.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_expert_consolidation.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_expert_pruning.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_expert_precision.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_expert_input_scale.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_expert_whitening.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_flexmoe.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_moe_quantization.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_router_quantization.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/calibration/router_quantization.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/contracts/router_quantization.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/calibration/imatrix.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/contracts/expert_precision.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/contracts/contrast_precision.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/calibration/expert_input_scale.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/expert_input_scale.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/calibration/contracts/expert_input_scale.py",
+      "checks": [
+        "compressed_weights",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/calibrate_routing_agreement.py",
+      "checks": [
+        "moe_routing",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/evaluate_domain_routing.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/factorize_experts_mixture_basis.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/factorize_experts_shared_basis.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/plan_expert_consolidation.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/contracts/hierarchical_consolidation.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/moe/storage/upcycling.py",
+      "checks": [
+        "compressed_weights",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/prune_experts.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/upcycle_experts.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/compress_experts_stun_sparse24.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/compressed_weights/flexmoe_nested.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/compress_experts_flexmoe.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/export_compressed_weights_packed_state.py",
+      "checks": [
+        "compressed_weights",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/estimate_moe_capacity.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/router_health_report.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/router_quantization_agreement.py",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/agent/probe_moe_runtime.py",
+      "checks": [
+        "compressed_weights",
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/agent/calibrate_hetero_experts.py",
+      "checks": [
+        "residency",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/tools/lr_find.py",
+      "checks": [
+        "dataset",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/tools/evaluate_backward_compaction.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "scripts/download.py",
+      "checks": [
+        "publication",
+        "static"
+      ]
+    },
+    {
+      "path": "scripts/verify_model_snapshot.py",
+      "checks": [
+        "publication",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/lingbot_video/pipeline.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/vendors/lingbot_video/transformer_lingbot_video.py",
+      "checks": [
+        "inference",
+        "model_family",
+        "moe_adaptation",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/magi2_preview/",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/agnes_video/",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/vendors/agnes_video/",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_agnes_pipeline.py",
+      "checks": [
+        "agent_validation",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_agnes_sampler.py",
+      "checks": [
+        "agent_validation",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_agnes_packing.py",
+      "checks": [
+        "agent_validation",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_agnes_native_model.py",
+      "checks": [
+        "agent_validation",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_agnes_checkpoint.py",
+      "checks": [
+        "agent_validation",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/vendors/magi2_preview/",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/vendors/qwen3_moe_fused/",
+      "checks": [
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_magi2_preview_contract.py",
+      "checks": [
+        "agent_validation",
+        "compressed_weights",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_magi2_conditioning.py",
+      "checks": [
+        "agent_validation",
+        "inference",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_magi2_attention_training.py",
+      "checks": [
+        "agent_validation",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_magi2_nf4_experts.py",
+      "checks": [
+        "agent_validation",
+        "compressed_weights",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_grouped_mm_chunking.py",
+      "checks": [
+        "agent_validation",
+        "model_family",
+        "moe_routing",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/models/flow_shift.py",
+      "checks": [
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "mirai/core/training/data/curriculum.py",
+      "checks": [
+        "dataset",
+        "static",
+        "training_lifecycle"
+      ]
+    },
+    {
+      "path": "mirai/core/training/strategies/multi_task_video.py",
+      "checks": [
+        "static",
+        "training_lifecycle"
+      ]
+    },
     {
       "path": "mirai/core/training/release/release_evidence_contract.py",
-      "checks": ["release", "static", "training_lifecycle"]
+      "checks": [
+        "release",
+        "static",
+        "training_lifecycle"
+      ]
     }
   ],
   "checks": [
@@ -279,8 +1802,8 @@
       "commands": [
         "python -m pytest tests/test_publication_contract.py tests/test_32gb_configs.py -q",
         "python -m pytest tests/test_config_reference_coverage.py -q",
-        "python -m pytest tests/test_snapshot_verification.py tests/test_sparse_moe_contract.py -q"
-        ,"python -m pytest tests/test_agnes_snapshot.py -q"
+        "python -m pytest tests/test_snapshot_verification.py tests/test_sparse_moe_contract.py -q",
+        "python -m pytest tests/test_agnes_snapshot.py -q"
       ],
       "invariants": [
         "public tree contains no private or development coordinates",
@@ -322,7 +1845,10 @@
     },
     {
       "name": "config",
-      "paths": ["mirai/config/", "mirai/core/training/runtime/contract.py"],
+      "paths": [
+        "mirai/config/",
+        "mirai/core/training/runtime/contract.py"
+      ],
       "commands": [
         "python -m pytest tests/test_config.py tests/test_config_reference_coverage.py tests/test_runtime_policy.py -q"
       ],
@@ -336,7 +1862,20 @@
     },
     {
       "name": "moe_routing",
-        "paths": ["mirai/core/moe/", "mirai/core/models/testbed/", "mirai/core/parity/", "mirai/vendors/qwen3_moe_fused/", "mirai/core/training/calibration/esea.py", "scripts/tools/calibrate_esea.py", "scripts/tools/calibrate_routing_agreement.py", "scripts/tools/evaluate_domain_routing.py", "scripts/tools/evaluate_local_routing_cache.py", "scripts/tools/estimate_moe_capacity.py", "scripts/tools/router_health_report.py", "scripts/tools/router_quantization_agreement.py"],
+      "paths": [
+        "mirai/core/moe/",
+        "mirai/core/models/testbed/",
+        "mirai/core/parity/",
+        "mirai/vendors/qwen3_moe_fused/",
+        "mirai/core/training/calibration/esea.py",
+        "scripts/tools/calibrate_esea.py",
+        "scripts/tools/calibrate_routing_agreement.py",
+        "scripts/tools/evaluate_domain_routing.py",
+        "scripts/tools/evaluate_local_routing_cache.py",
+        "scripts/tools/estimate_moe_capacity.py",
+        "scripts/tools/router_health_report.py",
+        "scripts/tools/router_quantization_agreement.py"
+      ],
       "commands": [
         "python -m pytest tests/test_sparse_moe_contract.py tests/test_grouped_mm_chunking.py tests/test_routing_collapse_telemetry.py mirai/core/moe/contracts/training_losses.py mirai/core/moe/contracts/dynamic_topk.py mirai/core/moe/contracts/spatiotemporal_routing.py mirai/core/moe/contracts/runtime_controls.py mirai/core/moe/contracts/autotune_warmup.py mirai/core/moe/contracts/expert_transfer_profile.py mirai/core/moe/contracts/domain_routing_testbed.py mirai/core/moe/contracts/local_routing.py mirai/core/moe/contracts/lightweight_experts.py mirai/core/moe/contracts/adjugate_experts.py mirai/core/moe/contracts/decoupled_routing.py mirai/core/moe/contracts/chain_of_experts.py mirai/core/moe/contracts/selective_sinkhorn.py mirai/core/moe/contracts/prototypical_routing.py mirai/core/moe/contracts/sharp_moe.py mirai/core/moe/contracts/mixture_of_depths.py mirai/core/moe/contracts/timestep_capacity.py mirai/core/moe/contracts/layer_router_policy.py mirai/core/moe/contracts/progressive_sparsification.py mirai/core/moe/contracts/balance_schedule.py mirai/core/moe/contracts/global_batch_balance.py mirai/core/moe/contracts/subset_routing.py mirai/core/moe/contracts/routing_health.py mirai/core/moe/contracts/parity.py -q",
         "python -m pytest mirai/core/moe/contracts/dynamic_expert_folding.py -q",
@@ -357,7 +1896,15 @@
     },
     {
       "name": "moe_adaptation",
-      "paths": ["mirai/core/training/policies/", "mirai/core/moe/adaptation/cache_aware_router.py", "mirai/core/moe/calibration/cecar.py", "mirai/core/models/lingbot_video/cecar.py", "mirai/core/models/lingbot_video/cecar_calibration.py", "scripts/tools/calibrate_cecar.py", "mirai/core/moe/contracts/cache_aware_router.py"],
+      "paths": [
+        "mirai/core/training/policies/",
+        "mirai/core/moe/adaptation/cache_aware_router.py",
+        "mirai/core/moe/calibration/cecar.py",
+        "mirai/core/models/lingbot_video/cecar.py",
+        "mirai/core/models/lingbot_video/cecar_calibration.py",
+        "scripts/tools/calibrate_cecar.py",
+        "mirai/core/moe/contracts/cache_aware_router.py"
+      ],
       "commands": [
         "python -m pytest mirai/core/moe/contracts/cache_aware_router.py -q",
         "python -m pytest mirai/core/training/policies/contracts/specialization.py mirai/core/training/policies/contracts/dispersive_loss.py mirai/core/training/policies/contracts/simbal.py mirai/core/moe/contracts/selective_sinkhorn.py mirai/core/moe/contracts/prototypical_routing.py mirai/core/moe/contracts/sharp_moe.py mirai/core/moe/contracts/mixture_of_depths.py mirai/core/training/policies/contracts/diversity.py mirai/core/training/policies/contracts/expert_dropout.py mirai/core/training/policies/contracts/router_temperature.py mirai/core/training/policies/contracts/distillation.py mirai/core/training/policies/contracts/stage_schedule.py mirai/core/training/policies/contracts/domain_specialization.py mirai/core/training/policies/contracts/moe_token_chunking.py mirai/core/training/policies/contracts/representation_preservation.py -q"
@@ -439,7 +1986,41 @@
     },
     {
       "name": "residency",
-      "paths": ["mirai/core/training/residency/", "mirai/core/models/compressed_weights/packed/", "scripts/agent/probe_moe_runtime.py", "scripts/agent/calibrate_hetero_experts.py", "scripts/tools/calibrate_learned_expert_prefetch.py", "scripts/tools/capture_spec_prefetch.py", "scripts/tools/profile_spec_prefetch.py", "mirai/core/models/lingbot_video/spec_prefetch_profile.py", "mirai/core/models/lingbot_video/contracts/spec_prefetch_profile.py", "mirai/core/models/lingbot_video/spec_prefetch_calibration.py", "mirai/core/models/lingbot_video/contracts/spec_prefetch_calibration.py", "mirai/core/models/lingbot_video/learned_expert_prefetch.py", "mirai/core/models/lingbot_video/learned_expert_predictor.py", "mirai/core/models/lingbot_video/learned_expert_calibration.py", "mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py", "mirai/core/moe/runtime/relay_recompute.py", "mirai/core/moe/contracts/relay_recompute.py", "mirai/core/moe/contracts/relay_recompute_gpu.py", "mirai/core/moe/contracts/triton_gated_moe_gpu.py", "mirai/core/moe/runtime/temporal_expert_cache.py", "mirai/core/moe/runtime/spec_prefetch.py", "mirai/core/models/lingbot_video/spec_prefetch.py", "mirai/core/moe/contracts/spec_prefetch.py", "mirai/core/moe/contracts/spec_prefetch_gpu.py", "mirai/core/moe/runtime/expert_tier_cache.py", "mirai/core/moe/contracts/temporal_expert_cache.py", "mirai/core/moe/contracts/expert_svd_gpu.py", "mirai/core/moe/runtime/hetero_cpu_gpu_balance.py", "mirai/core/moe/contracts/hetero_cpu_gpu_balance.py", "mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py", "mirai/core/models/compressed_weights/execution/fp8_cpu.py", "mirai/core/models/compressed_weights/execution/fp8_cpu_avx512.cpp"],
+      "paths": [
+        "mirai/core/training/residency/",
+        "mirai/core/models/compressed_weights/packed/",
+        "scripts/agent/probe_moe_runtime.py",
+        "scripts/agent/calibrate_hetero_experts.py",
+        "scripts/tools/calibrate_learned_expert_prefetch.py",
+        "scripts/tools/capture_spec_prefetch.py",
+        "scripts/tools/profile_spec_prefetch.py",
+        "mirai/core/models/lingbot_video/spec_prefetch_profile.py",
+        "mirai/core/models/lingbot_video/contracts/spec_prefetch_profile.py",
+        "mirai/core/models/lingbot_video/spec_prefetch_calibration.py",
+        "mirai/core/models/lingbot_video/contracts/spec_prefetch_calibration.py",
+        "mirai/core/models/lingbot_video/learned_expert_prefetch.py",
+        "mirai/core/models/lingbot_video/learned_expert_predictor.py",
+        "mirai/core/models/lingbot_video/learned_expert_calibration.py",
+        "mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py",
+        "mirai/core/moe/runtime/relay_recompute.py",
+        "mirai/core/moe/contracts/relay_recompute.py",
+        "mirai/core/moe/contracts/relay_recompute_gpu.py",
+        "mirai/core/moe/contracts/triton_gated_moe_gpu.py",
+        "mirai/core/moe/runtime/temporal_expert_cache.py",
+        "mirai/core/moe/runtime/spec_prefetch.py",
+        "mirai/core/models/lingbot_video/spec_prefetch.py",
+        "mirai/core/moe/contracts/spec_prefetch.py",
+        "mirai/core/moe/contracts/spec_prefetch_gpu.py",
+        "mirai/core/moe/runtime/expert_tier_cache.py",
+        "mirai/core/moe/contracts/temporal_expert_cache.py",
+        "mirai/core/moe/contracts/expert_svd_gpu.py",
+        "mirai/core/moe/runtime/hetero_cpu_gpu_balance.py",
+        "mirai/core/moe/contracts/hetero_cpu_gpu_balance.py",
+        "mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py",
+        "mirai/core/models/compressed_weights/execution/fp8_cpu.py",
+        "mirai/core/models/compressed_weights/execution/fp8_cpu_avx512.cpp",
+        "mirai/core/training/optim/contracts/flash_adamw_gpu.py"
+      ],
       "commands": [
         "python -m pytest tests/test_block_swap_release.py mirai/core/training/residency/contracts/block_swap.py mirai/core/training/residency/contracts/tape_sac.py mirai/core/training/residency/contracts/tape_sac_gpu.py mirai/core/training/residency/contracts/h2d_ring.py mirai/core/training/residency/contracts/device_residency.py mirai/core/training/residency/contracts/pinned_host_budget.py mirai/core/models/compressed_weights/packed/contracts/residency.py -q",
         "python -m pytest mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming.py mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming_gpu.py -q",
@@ -455,7 +2036,8 @@
         "python -m pytest mirai/core/models/lingbot_video/contracts/learned_expert_prefetch.py mirai/core/models/lingbot_video/contracts/cecar_trace_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/dynamic_expert_folding.py mirai/core/moe/contracts/dynamic_expert_folding_gpu.py -q",
         "python -m pytest mirai/core/training/residency/contracts/unified_paged_pool.py mirai/core/training/residency/contracts/unified_paged_pool_gpu.py -q",
-        "python -m pytest mirai/core/moe/contracts/hetero_cpu_gpu_balance.py mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py -q"
+        "python -m pytest mirai/core/moe/contracts/hetero_cpu_gpu_balance.py mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py -q",
+        "python -m pytest mirai/core/training/optim/contracts/flash_adamw_gpu.py -q"
       ],
       "invariants": [
         "host and device ownership never overlap unexpectedly",
@@ -467,7 +2049,12 @@
     },
     {
       "name": "adapters",
-      "paths": ["mirai/core/models/adapters/", "scripts/export_adapter.py", "scripts/tools/compress_adapter_para.py", "scripts/tools/calibrate_pact_gptq.py"],
+      "paths": [
+        "mirai/core/models/adapters/",
+        "scripts/export_adapter.py",
+        "scripts/tools/compress_adapter_para.py",
+        "scripts/tools/calibrate_pact_gptq.py"
+      ],
       "commands": [
         "python -m pytest mirai/core/models/adapters/contracts/allocation.py mirai/core/models/adapters/contracts/dropout.py mirai/core/models/adapters/contracts/expert_tensor.py mirai/core/models/adapters/contracts/gora.py mirai/core/models/adapters/contracts/para.py mirai/core/models/adapters/contracts/timestep.py mirai/core/models/adapters/contracts/interchange.py mirai/core/models/adapters/contracts/host.py mirai/core/models/adapters/contracts/pact_nvfp4.py mirai/core/models/adapters/contracts/pact_gptq_cli.py -q",
         "python -m pytest mirai/core/models/adapters/contracts/vsqa_training.py -q"
@@ -482,7 +2069,9 @@
     },
     {
       "name": "logging_callbacks",
-      "paths": ["mirai/core/training/observability/"],
+      "paths": [
+        "mirai/core/training/observability/"
+      ],
       "commands": [
         "python -m pytest tests/test_logging_callbacks_contract.py -q"
       ],
@@ -496,10 +2085,17 @@
     },
     {
       "name": "dataset",
-      "paths": ["mirai/core/dataset/", "mirai/core/training/data/", "scripts/cache.py", "scripts/tools/register_dataset.py", "scripts/tools/lr_find.py", "scripts/tools/calibrate_routing_batches.py"],
+      "paths": [
+        "mirai/core/dataset/",
+        "mirai/core/training/data/",
+        "scripts/cache.py",
+        "scripts/tools/register_dataset.py",
+        "scripts/tools/lr_find.py",
+        "scripts/tools/calibrate_routing_batches.py"
+      ],
       "commands": [
-        "python -m pytest tests/test_dataset_sampling_contract.py tests/test_dataset_bucketing.py tests/test_indexed_cache.py tests/test_cache_recovery_and_variants.py tests/test_cache_registration_lineage.py tests/test_dataset_split.py mirai/core/training/data/contracts/progressive_curriculum.py mirai/core/training/data/contracts/routing_batches.py -q"
-        ,"python -m pytest tests/test_joint_media_training.py -q"
+        "python -m pytest tests/test_dataset_sampling_contract.py tests/test_dataset_bucketing.py tests/test_indexed_cache.py tests/test_cache_recovery_and_variants.py tests/test_cache_registration_lineage.py tests/test_dataset_split.py mirai/core/training/data/contracts/progressive_curriculum.py mirai/core/training/data/contracts/routing_batches.py -q",
+        "python -m pytest tests/test_joint_media_training.py -q"
       ],
       "invariants": [
         "cache records are atomic, fingerprinted, and lineage-bound",
@@ -511,17 +2107,19 @@
     },
     {
       "name": "training_optim",
-      "paths": ["mirai/core/training/optim/"],
+      "paths": [
+        "mirai/core/training/optim/"
+      ],
       "commands": [
-          "python -m pytest tests/test_optimizer_contract.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py mirai/core/training/optim/contracts/flash_adamw.py mirai/core/training/optim/contracts/in_backward_experts.py mirai/core/training/optim/contracts/selected_expert_mixed_roles.py mirai/core/training/optim/contracts/selected_expert_mesh.py -q"
+        "python -m pytest tests/test_optimizer_contract.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py mirai/core/training/optim/contracts/flash_adamw.py mirai/core/training/optim/contracts/in_backward_experts.py mirai/core/training/optim/contracts/selected_expert_mixed_roles.py mirai/core/training/optim/contracts/selected_expert_mesh.py -q"
       ],
       "invariants": [
         "optional optimizer dependencies obey the configured fallback policy",
         "optimizer-specific scheduler and warmup constraints are explicit",
-        "optimized updates preserve their declared reference behavior"
-        ,"mixed-role native updates, model and optimizer checkpoints, and role-state byte counts agree"
-        ,"hidden MESH preserves raw gradient telemetry, selected rows, skipped updates, and checkpoint replay"
-        ,"a seeded mixed-role synthetic fit reduces loss and resumes for hidden MESH, SkewAdam, and a matched AdamW baseline"
+        "optimized updates preserve their declared reference behavior",
+        "mixed-role native updates, model and optimizer checkpoints, and role-state byte counts agree",
+        "hidden MESH preserves raw gradient telemetry, selected rows, skipped updates, and checkpoint replay",
+        "a seeded mixed-role synthetic fit reduces loss and resumes for hidden MESH, SkewAdam, and a matched AdamW baseline"
       ],
       "cost": "fast",
       "remote_gpu": false
@@ -592,7 +2190,47 @@
     },
     {
       "name": "inference",
-      "paths": ["mirai/core/inference/", "mirai/core/models/native_video.py", "mirai/core/models/lingbot_video/pipeline.py", "mirai/vendors/lingbot_video/transformer_lingbot_video.py", "mirai/core/models/agnes_video/basa.py", "mirai/core/models/agnes_video/pipeline.py", "mirai/vendors/agnes_video/dit.py", "mirai/core/training/preview/", "mirai/core/training/calibration/allot.py", "mirai/core/training/calibration/west.py", "mirai/core/models/lingbot_video/rhymeflow.py", "mirai/core/models/lingbot_video/contracts/rhymeflow.py", "mirai/core/models/agnes_video/rhymeflow.py", "mirai/core/models/agnes_video/contracts/rhymeflow.py", "mirai/core/models/magi2_preview/rhymeflow.py", "mirai/core/models/magi2_preview/contracts/rhymeflow.py", "mirai/core/models/basa_attention.py", "mirai/core/models/attention_backends.py", "mirai/core/models/lowbit_dit_attention.py", "mirai/core/models/magi2_preview/flex_attention.py", "mirai/core/models/mxfp4_pnq_triton.py", "mirai/core/models/mxfp4_sequence_attention_triton.py", "mirai/core/models/open_vc_attention.py", "mirai/core/models/nvfp4_sparse_attention.py", "mirai/core/models/vsqa_efq_triton.py", "mirai/core/models/block_sparse_video_attention.py", "mirai/core/models/bsa_csr_triton.py", "mirai/core/models/hva_anchor_triton.py", "mirai/core/models/bsa_selector_names.py", "mirai/core/models/bsa_selectors.py", "mirai/core/models/bsa_execution_planner.py", "scripts/tools/calibrate_allot.py", "scripts/tools/calibrate_west.py", "scripts/agent/probe_lowbit_dit_attention.py", "scripts/agent/probe_basa_attention.py", "scripts/agent/probe_bsa_execution_planner.py", "scripts/agent/probe_sparse_cache.py", "scripts/infer.py", "inference/"],
+      "paths": [
+        "mirai/core/inference/",
+        "mirai/core/models/native_video.py",
+        "mirai/core/models/lingbot_video/pipeline.py",
+        "mirai/vendors/lingbot_video/transformer_lingbot_video.py",
+        "mirai/core/models/agnes_video/basa.py",
+        "mirai/core/models/agnes_video/pipeline.py",
+        "mirai/vendors/agnes_video/dit.py",
+        "mirai/core/training/preview/",
+        "mirai/core/training/calibration/allot.py",
+        "mirai/core/training/calibration/west.py",
+        "mirai/core/models/lingbot_video/rhymeflow.py",
+        "mirai/core/models/lingbot_video/contracts/rhymeflow.py",
+        "mirai/core/models/agnes_video/rhymeflow.py",
+        "mirai/core/models/agnes_video/contracts/rhymeflow.py",
+        "mirai/core/models/magi2_preview/rhymeflow.py",
+        "mirai/core/models/magi2_preview/contracts/rhymeflow.py",
+        "mirai/core/models/basa_attention.py",
+        "mirai/core/models/attention_backends.py",
+        "mirai/core/models/lowbit_dit_attention.py",
+        "mirai/core/models/magi2_preview/flex_attention.py",
+        "mirai/core/models/mxfp4_pnq_triton.py",
+        "mirai/core/models/mxfp4_sequence_attention_triton.py",
+        "mirai/core/models/open_vc_attention.py",
+        "mirai/core/models/nvfp4_sparse_attention.py",
+        "mirai/core/models/vsqa_efq_triton.py",
+        "mirai/core/models/block_sparse_video_attention.py",
+        "mirai/core/models/bsa_csr_triton.py",
+        "mirai/core/models/hva_anchor_triton.py",
+        "mirai/core/models/bsa_selector_names.py",
+        "mirai/core/models/bsa_selectors.py",
+        "mirai/core/models/bsa_execution_planner.py",
+        "scripts/tools/calibrate_allot.py",
+        "scripts/tools/calibrate_west.py",
+        "scripts/agent/probe_lowbit_dit_attention.py",
+        "scripts/agent/probe_basa_attention.py",
+        "scripts/agent/probe_bsa_execution_planner.py",
+        "scripts/agent/probe_sparse_cache.py",
+        "scripts/infer.py",
+        "inference/"
+      ],
       "commands": [
         "python -m pytest mirai/core/models/contracts/flashinfer_dit_ops.py -q -k 'not sm120'",
         "python -m pytest mirai/core/inference/contracts/conditioning.py tests/test_inference_session.py tests/test_lingbot_native_inference.py tests/test_cfg_batching.py tests/test_preview_solvers.py tests/test_sampler_parity.py tests/test_expert_feature_cache.py -q",
@@ -719,7 +2357,9 @@
     },
     {
       "name": "release",
-      "paths": ["mirai/core/training/release/"],
+      "paths": [
+        "mirai/core/training/release/"
+      ],
       "commands": [
         "python -m pytest tests/test_release_evidence_contract.py -q"
       ],

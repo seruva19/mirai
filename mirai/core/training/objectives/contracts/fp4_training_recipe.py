@@ -606,7 +606,7 @@ def test_hybrid_fails_closed_for_bypassing_backend_and_missing_seed():
         block._run_selected_experts(x, scores, indices, drop_slots=False)
     extension.set_microbatch(1, 0)
     block._mirai_moe_kernel_backend = object()
-    with pytest.raises(RuntimeError, match="native loop dispatch"):
+    with pytest.raises(RuntimeError, match="requires loop dispatch"):
         block._run_selected_experts(x, scores, indices, drop_slots=False)
     block._mirai_moe_kernel_backend = None
     block.eval()
@@ -664,9 +664,9 @@ def test_hybrid_config_rejects_unsupported_compositions(override):
     for section, values in override.items():
         for key, value in values.items():
             if key == "params":
-                config[section][key].update(value)
+                config.setdefault(section, {}).setdefault(key, {}).update(value)
             else:
-                config[section][key] = value
+                config.setdefault(section, {})[key] = value
     with pytest.raises(ConfigError, match="Hybrid FP4"):
         TrainingConfig.from_dict(config)
 
@@ -877,7 +877,14 @@ def test_fused_mxfp4_multirow_launch_failure_rolls_back_whole_bank(monkeypatch):
         output.fill_(123.0)
         return output
 
+    from mirai.core.training.objectives import fp4_training_recipe as recipe_module
+
     monkeypatch.setattr(epilogue, "mxfp4_dw_fused_block_epilogue", launch)
+    monkeypatch.setattr(
+        recipe_module,
+        "_mxfp4_bf16_scale_lut",
+        lambda device: torch.ones((1 << 15,), device=device, dtype=torch.float32),
+    )
     streams = RandomStreams(961)
     accumulator = FP32GradientAccumulator("mxfp4", streams, "lrmoe", triton_epilogue=True)
     accumulator.add(gradient)
@@ -1355,7 +1362,10 @@ def test_lrmoe_selected_expert_config_admits_only_fp4_accumulator_modes():
     base = {"model": {"params": {"moe_expert_backend": "loop"}},
             "adapter": {"type": "selected_expert"},
             "optimizer": {"type": "selected_expert_adamw", "selected_expert_ids": [1]},
-            "training": {"backward_compaction_mode": "lrmoe"}}
+            "training": {
+                "backward_compaction_mode": "lrmoe",
+                "gradient_checkpointing": "off",
+            }}
     for mode in ("mxfp4_grad", "nvfp4_grad"):
         payload = copy.deepcopy(base)
         payload["training"]["fp4_training_recipe"] = mode
@@ -1364,5 +1374,5 @@ def test_lrmoe_selected_expert_config_admits_only_fp4_accumulator_modes():
     for mode in ("mxfp4_hybrid", "nvfp4_hybrid"):
         payload = copy.deepcopy(base)
         payload["training"]["fp4_training_recipe"] = mode
-        with pytest.raises(ConfigError, match="lrmoe selected experts"):
+        with pytest.raises(ConfigError, match="no competing execution or offload policy"):
             TrainingConfig.from_dict(payload)

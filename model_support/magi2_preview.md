@@ -349,7 +349,7 @@ with `memory.unified_paged_vram_pool = true` and a positive
 one bounded arena is shared across layers and released before refinement or on
 session close. Use `expert_weight_access="full_dequant"` with uniformly packed
 fields, no expert adapters or aliases, and no base block swapping or resident expert
-graph cache. See the [configuration reference](../CONFIG_REFERENCE.md#unified_paged_vram_pool)
+graph cache. See the [configuration reference](../CONFIG_REFERENCE.md)
 for the full compatibility and memory contract.
 
 For experimental full-transformer capture during native batched preview, add

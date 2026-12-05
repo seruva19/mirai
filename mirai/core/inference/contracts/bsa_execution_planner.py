@@ -1266,7 +1266,7 @@ def test_large_run_rejects_eager_modular_and_custom_executors():
         run.attention(request.query, request.key, value, layout=request.layout, layer=0)
     run.selector = None
     run.scheduler, run.scheduler_device = object(), request.query.device
-    with pytest.raises(ValueError, match="built-in Flex executor"):
+    with pytest.raises(ValueError, match="supported built-in executor"):
         run.attention(request.query, request.key, value, layout=request.layout, layer=0)
 
 

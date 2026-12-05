@@ -124,11 +124,11 @@ def test_cudnn_scale_layout_matches_128x4_physical_atoms():
         for block in blocks:
             assert int(raw[0, row // 128, block // 4, row % 32, (row // 32) % 4, block % 4]) == int(logical[0, row, block])
     assert int(raw[0, 1, 1, 0, 0, 3]) == 0
-    assert int(raw[0, 0, 1, 0, 0, 4 - 1]) == int(logical[0, 0, 3])
+    assert int(raw[0, 0, 0, 0, 0, 3]) == int(logical[0, 0, 3])
 
 
 def test_cudnn_fp4_gate_up_interleaving_is_32_row_blocks():
-    gate_codes = torch.arange(4 * 8, dtype=torch.int32).reshape(64, 8).to(torch.uint8)
+    gate_codes = torch.arange(64 * 8, dtype=torch.int32).reshape(64, 8).to(torch.uint8)
     up_codes = gate_codes + 100
     gate_scales = torch.arange(64 * 2, dtype=torch.int32).reshape(64, 2).to(torch.uint8)
     up_scales = gate_scales + 100

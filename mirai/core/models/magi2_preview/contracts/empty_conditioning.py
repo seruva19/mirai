@@ -77,7 +77,11 @@ def _rewrite(path, *, edit_metadata=None, edit_tensors=None):
         edit_metadata(provenance)
     if edit_tensors is not None:
         edit_tensors(tensors)
-    save_file(tensors, str(path), metadata={"provenance": json.dumps(provenance)})
+    save_file(
+        {key: value.contiguous() for key, value in tensors.items()},
+        str(path),
+        metadata={"provenance": json.dumps(provenance)},
+    )
 
 
 def test_real_encoder_protocol_lineage_and_batched_mask(prepared, monkeypatch):

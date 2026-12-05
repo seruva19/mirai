@@ -256,7 +256,11 @@ def test_trainer_config_binds_lingbot_fixed_attention():
     loss, _ = trainer.compute_loss({"latents": torch.randn(1, 2, 1, 2, 2),
                                     "text_embeds": torch.randn(1, 3, 16)})
     loss.backward()
-    assert all(module.to_q.weight.grad is not None for module in modules)
+    assert all(
+        any(param.requires_grad for param in module.to_q.parameters())
+        and all(param.grad is not None for param in module.to_q.parameters() if param.requires_grad)
+        for module in modules
+    )
 
 
 def test_guards_and_config_contract():

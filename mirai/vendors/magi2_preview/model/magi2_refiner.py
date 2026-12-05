@@ -32,7 +32,10 @@ from typing import (
 import torch
 import torch.nn as nn
 from einops import rearrange, repeat
-from flash_attn.layers.rotary import apply_rotary_emb
+try:
+    from flash_attn.layers.rotary import apply_rotary_emb
+except ImportError:
+    apply_rotary_emb = None
 from torch import Tensor
 from torch.nn import Parameter
 
@@ -1764,8 +1767,9 @@ class Attention(torch.nn.Module):
         v = ModalityDispatcher.inv_permute(v, inv_permute_mapping).unsqueeze(0)
 
         sin_emb, cos_emb = rope.tensor_split(2, -1)
-        q = apply_rotary_emb(q, cos_emb, sin_emb)
-        k = apply_rotary_emb(k, cos_emb, sin_emb)
+        rotary_fn = apply_rotary_emb if (apply_rotary_emb is not None and q.is_cuda) else apply_rotary_emb_torch
+        q = rotary_fn(q, cos_emb, sin_emb)
+        k = rotary_fn(k, cos_emb, sin_emb)
 
         if self.config.use_local_attn:
             auto_range_merge = bool(

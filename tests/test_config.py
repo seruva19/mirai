@@ -1892,7 +1892,7 @@ class ConfigTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(
             ConfigError,
-            "Imatrix precision calibration requires",
+            "Dataset precision calibration requires",
         ):
             load_config(
                 self._write(

@@ -59,9 +59,6 @@ dependencies = [
 [project.urls]
 Repository = "https://github.com/seruva19/mirai"
 
-[project.optional-dependencies]
-flash-adamw = ["flashoptim==0.1.4; sys_platform == 'linux'"]
-
 [tool.setuptools.packages.find]
 include = ["mirai*"]
 exclude = ["mirai.*.contracts", "mirai.*.contracts.*"]

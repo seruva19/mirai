@@ -298,7 +298,7 @@ def test_staged_sequence_v_pnq_matches_native_with_cpu_mocked_triton_abi(monkeyp
         max_seqlen_q=3, max_seqlen_k=31, policy=policy, sink=sink,
         kernel="native_sequence_v_triton_pnq",
     )
-    torch.testing.assert_close(varlen, actual.squeeze(0), rtol=0, atol=0)
+    torch.testing.assert_close(varlen, mxfp4_sequence_v_triton_pnq_attention(q, k, v, policy=policy, sink=sink).squeeze(0), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(

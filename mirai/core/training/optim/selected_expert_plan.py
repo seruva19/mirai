@@ -181,6 +181,10 @@ class SelectedExpertPlanBinding:
             raise ValueError(
                 "Selected-expert optimizer checkpoint selection mismatch."
             )
+        if isinstance(state, dict) and (
+            stored_ids.dtype != torch.int64 or stored_ids.device.type != "cpu"
+        ):
+            state["expert_ids"] = torch.tensor(expected_ids, dtype=torch.int64)
         expected_shape = (
             len(expected_ids),
             *tuple(int(value) for value in parameter.shape[1:]),

@@ -214,7 +214,7 @@ def test_nonlinear_once_differentiable_and_compilation_gates(monkeypatch):
     output = pact_nonlinear(gate, up, "swiglu7")
     (dg,) = torch.autograd.grad(output, gate, dy, create_graph=True)
     with pytest.raises(RuntimeError, match="differentiate twice"):
-        torch.autograd.grad(dg.sum(), dy)
+        dg.sum().backward()
     (plain_dg,) = torch.autograd.grad(pact_nonlinear(gate, up, "silu"), gate,
                                       torch.ones_like(gate), create_graph=True)
     assert not plain_dg.requires_grad

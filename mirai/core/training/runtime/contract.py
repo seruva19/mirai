@@ -1175,7 +1175,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
            "adapter.selected_expert_mixed_roles must be a boolean.")
     if mixed_roles:
         _check(direct_expert and skew_mesh_optimizer,
-               "adapter.selected_expert_mixed_roles requires selected-expert SkewAdam, MESH, or MESH-Full.")
+               "Mixed selected-expert roles require selected-expert SkewAdam, MESH, or MESH-Full.")
         _check(config.adapter.train_router is not False,
                "Mixed selected-expert roles train the router; adapter.train_router cannot be false.")
         _check(str(config.optimizer.weight_decay_filter).strip().lower() == "none"

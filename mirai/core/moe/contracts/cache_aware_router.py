@@ -266,8 +266,9 @@ def test_spatial_auxiliary_preserves_native_topk_and_requires_complete_checkpoin
     router.cache_aware_joint_aux = TemporalCacheRouter(router.weight, capacity=2)
     router.cache_aware_joint_spatial = SpatialCacheRouter(router.weight, target_layer="router")
     x = torch.randn(4, 3)
-    indices, weights, *_ = router(x)
-    baseline_indices, baseline_weights, *_ = baseline(x)
+    with torch.no_grad():
+        indices, weights, *_ = router(x)
+        baseline_indices, baseline_weights, *_ = baseline(x)
     assert torch.equal(indices, baseline_indices)
     assert torch.equal(weights, baseline_weights)
 
