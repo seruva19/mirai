@@ -83,8 +83,8 @@ configuration and compatibility rules are documented in
 #### Attention & Kernels
 
 - **Capability-gated attention backends** — Shared registry for PyTorch SDPA, cuDNN/Flash Attention, and optional FA3/FA4 kernels with fail-closed capability checks. [(FA3 repo)](https://github.com/Dao-AILab/flash-attention/tree/main/hopper) [(FA4 paper)](https://arxiv.org/abs/2603.05451) [(FA4 repo)](https://github.com/Dao-AILab/flash-attention)
-- **Modular attention selector reference** — Optional PARK, GSRS, iCATS, WEST, MC-Sparse, PSA, and EG-Sparse selectors for bounded inference on supported families. [(AB)](https://arxiv.org/abs/2610.39663) [(HVA)](https://arxiv.org/abs/2607.03012) [(SPADE)](https://arxiv.org/abs/2608.03335)
-- **Open-VC attention backend** — Opt-in backend for a supported dense self-attention path (experimental).
+- **Modular attention selector reference** — Optional PARK, GSRS, iCATS, WEST, MC-Sparse, PSA, and EG-Sparse selectors for bounded inference on supported families. [(AB)](https://arxiv.org/abs/2610.39663) [(HVA)](https://arxiv.org/abs/2607.03012) [(SPADE)](https://arxiv.org/abs/2608.03335) [(paper)](https://arxiv.org/abs/2609.38978) [(paper)](https://arxiv.org/abs/2610.21129) [(paper)](https://arxiv.org/abs/2610.11302) [(paper)](https://arxiv.org/abs/2606.23019) [(paper)](https://arxiv.org/abs/2610.06801) [(paper)](https://arxiv.org/abs/2609.37001) [(paper)](https://arxiv.org/abs/2610.14672)
+- **Open-VC attention backend** — Opt-in backend for a supported dense self-attention path (experimental). [(repo)](https://github.com/MachGen/open-vc-attention)
 - **FlashInfer NVFP4 attention** — SM120 inference for compatible BF16 packed self-attention; unsupported layouts fail closed (experimental). [(FlashInfer)](https://docs.flashinfer.ai/api/diffusion_ops.html)
 - **FlashInfer QK RMSNorm/RoPE** — Inference kernel for compatible dense BF16 video grids with BF16-rounded norm weights (experimental). [(FlashInfer)](https://docs.flashinfer.ai/generated/flashinfer.norm.fused_qk_rmsnorm_rope.html)
 - **MXFP4 staged PNQ Triton attention** — Native MXFP4 QK/PV GEMMs with FP32 row-global normalization and Triton E2M1 PNQ packing (experimental).
@@ -131,7 +131,7 @@ configuration and compatibility rules are documented in
 
 #### Adapters & Optimizers
 
-- **Optimizers** — AdamW, AdamW8bit, paged AdamW8bit, Prodigy, Adafactor, Lion, and CAME.
+- **Optimizers** — AdamW, AdamW8bit, paged AdamW8bit, Prodigy, Adafactor, Lion, and CAME. [(Lion)](https://arxiv.org/abs/2302.06675) [(Prodigy)](https://arxiv.org/abs/2306.06101)
 - **BF16 stochastic-rounding updates** — Opt-in unbiased mantissa dithering for BF16 parameter and moment writes without FP32 master weights. [(paper)](https://arxiv.org/abs/2502.20566)
 - **Learning-rate schedulers** — Constant, linear, cosine, cosine-restart, polynomial, and REX.
 - **LoRA lifecycle** — Targeting, rank/alpha patterns, rsLoRA, LoRA+, dropout, import, export, and sparse expert export (runtime merge capability-gated).
@@ -143,7 +143,7 @@ configuration and compatibility rules are documented in
 - **Post-hoc adaptive LoRA rank compression** — PARA applies a global spectral rank or retained-energy budget to emit a lineage-bound ragged adapter artifact. [(paper)](https://arxiv.org/abs/2604.27796)
 - **Post-hoc power-function EMA** — Reconstructs arbitrary EMA lengths post-training from two or more CPU-FP32 adapter profiles and snapshots. [(paper)](https://arxiv.org/abs/2312.02696) [(repo)](https://github.com/NVlabs/edm2)
 - **LoRA interchange** — Kohya, Diffusers, LyCORIS, and ComfyUI layouts.
-- **Optional Philox BF16 and FlashAdamW optimizers** — Alternative low-precision optimizer modes (experimental).
+- **Optional Philox BF16 and FlashAdamW optimizers** — Alternative low-precision optimizer modes (experimental). [(FlashOptim)](https://github.com/databricks/flashoptim)
 
 #### Inference & Caching
 
@@ -155,17 +155,17 @@ configuration and compatibility rules are documented in
 - **CFG scheduling and unconditional reuse** — Active guidance interval and unconditional prediction refresh cadence controls (experimental).
 - **Diffusion timestep caching** — Whole-prediction reuse for compatible native denoisers within a configurable drift bound (experimental).
 - **LoSA and RECAP attention caching** — Retained-mass attention and prediction refinement for sequential inference on supported providers (experimental). [(LoSA)](https://arxiv.org/abs/2608.12032) [(RECAP)](https://arxiv.org/abs/2610.26244)
-- **ESEA error-aware sparse expert allocation** — Calibration and timestep/layer schedules for inference on supported providers (experimental).
-- **Video warmup expert pruning** — Retains a request-specific expert subset after two denoising steps and drops excluded routed contributions (experimental).
-- **Calibrated scalar expert folding** — Replaces excluded routed experts with calibrated scalar projections of retained experts (experimental).
+- **ESEA error-aware sparse expert allocation** — Calibration and timestep/layer schedules for inference on supported providers (experimental). [(paper)](https://arxiv.org/abs/2611.36930)
+- **Video warmup expert pruning** — Retains a request-specific expert subset after two denoising steps and drops excluded routed contributions (experimental). [(paper)](https://arxiv.org/abs/2608.24938) [(paper)](https://arxiv.org/abs/2611.36547) [(paper)](https://arxiv.org/abs/2608.21240) [(paper)](https://arxiv.org/abs/2609.18063) [(paper)](https://arxiv.org/abs/2611.31869)
+- **Calibrated scalar expert folding** — Replaces excluded routed experts with calibrated scalar projections of retained experts (experimental). [(paper)](https://arxiv.org/abs/2608.24938)
 
 #### Runtime, Compilation & Memory
 
-- **Sequential text-encoder staging** — Encodes prompts before placing the denoiser, with optional INT8/NF4 encoder weights to avoid concurrent VRAM residency.
+- **Sequential text-encoder staging** — Encodes prompts before placing the denoiser, with optional INT8/NF4 encoder weights to avoid concurrent VRAM residency. [(LLM.int8)](https://arxiv.org/abs/2208.07339) [(QLoRA)](https://arxiv.org/abs/2305.14314)
 - **Regional graph compilation** — Opt-in `torch.compile` over repeated transformer blocks with token-shape bucket validation and dry-run diagnostics. [(repo)](https://github.com/pytorch/pytorch)
 - **Training-step safety** — Gradient accumulation, clipping, checkpointing, and non-finite-step handling.
 - **Selective activation residency** — Operator-selective checkpointing, bounded pinned CPU offload, layer-aware defer/prefetch, and saved-view replay. [(PyTorch DevLog)](https://docs.pytorch.org/devlogs/distributed/2026-06-23-cpu-offloading/)
-- **Low-rank activation compression** — Opt-in approximate compression of eligible saved activations.
+- **Low-rank activation compression** — Opt-in approximate compression of eligible saved activations. [(paper)](https://arxiv.org/abs/2509.23472)
 - **Asynchronous checkpoint serialization** — Single-flight immutable snapshots.
 - **Training lifecycle and observability** — EMA, validation, early stopping, previews, TensorBoard, and Weights & Biases.
 - **Checkpoint persistence and resume** — Adapter-only checkpoints, atomic artifacts, migrations, and replay-tested scenario restoration.
@@ -173,7 +173,7 @@ configuration and compatibility rules are documented in
 - **Interactive training controls** — Learning-rate finder, file/SQLite live control, and dataset compliance gates.
 - **TapeSAC activation checkpointing** — Eager producer-tape rematerialization with per-shape plans (experimental). [(paper)](https://arxiv.org/abs/2611.04897)
 - **Per-expert relay recomputation** — Routed expert replay for supported packed training paths (experimental). [(paper)](https://arxiv.org/abs/2610.07333)
-- **Heterogeneous expert balancing** — Profile-guided CPU/GPU partitioning for MAGI-2 packed streams (experimental). [(paper)](https://arxiv.org/abs/2611.40668)
+- **Heterogeneous expert balancing** — Profile-guided CPU/GPU partitioning for MAGI-2 packed streams (experimental). [(paper)](https://arxiv.org/abs/2611.40668) [(paper)](https://arxiv.org/abs/2606.10493) [(paper)](https://arxiv.org/abs/2611.27604)
 
 ### MoE
 
@@ -199,10 +199,10 @@ configuration and compatibility rules are documented in
 - **Packed INT8 expert operation** — Bounded execution contract combining gate/up rotation, INT8-backed GEMM, scale epilogues, and active-expert LoRA for `w1`/`w3`/`w2`.
 - **Frozen-router INT8 storage** — Symmetric per-output-channel INT8 storage for immutable router matrices reconstructed at execution.
 - **Calibration-free spectral expert precision** — Heavy-tailed weight-spectra planner measuring real packed formats under the global byte ceiling (experimental). [(paper)](https://arxiv.org/abs/2606.04980) [(repo)](https://github.com/Superone77/AlphaQ)
-- **Joint contrast expert precision** — Offline calibration scoring joint projection distortion and routing frequency against full predictions (experimental). [(paper)](https://arxiv.org/abs/2610.20353)
+- **Joint contrast expert precision** — Offline calibration scoring joint projection distortion and routing frequency against full predictions (experimental). [(paper)](https://arxiv.org/abs/2610.20353) [(paper)](https://arxiv.org/abs/2608.30564)
 - **Routing-consistent expert input scale** — Sub-4-bit per-channel input correction applied after router selection (experimental). [(paper)](https://arxiv.org/abs/2610.30779)
 - **Rotated W4A8 expert execution** — Four-bit frozen expert storage in a fixed Hadamard basis with quantized-activation `w4a8_int8` execution (experimental). [(repo)](https://github.com/Comfy-Org/comfy-kitchen/tree/be003b7c23c5b01328657955b8bc5d3f073d868e)
-- **Routed FP8/FP4 reference** — Evaluates MXFP8 activations against frozen MXFP4/NVFP4 experts with differentiable adapters and optional FlashInfer SM120 GEMM (experimental).
+- **Routed FP8/FP4 reference** — Evaluates MXFP8 activations against frozen MXFP4/NVFP4 experts with differentiable adapters and optional FlashInfer SM120 GEMM (experimental). [(paper)](https://arxiv.org/abs/2611.16219)
 - **SHq, PrismQuant and INT8 MXFP4 references** — Typed SHq artifacts, calibrated Prism adapters, and opt-in grouped INT8 MXFP4 execution (experimental). [(SHq)](https://arxiv.org/abs/2611.02966) [(PrismQuant)](https://arxiv.org/abs/2609.32429) [(integer-exact microscaling)](https://arxiv.org/abs/2611.00486)
 - **SHq and Prism expert artifacts** — Packed SHq expert weights with optional Prism rotation and INT4 activations in the reference executor (experimental).
 - **Paged expert prefixes and HyperQuant cold reference** — Authenticated bitplanes and scalar-lattice cold coding for compressed expert storage (experimental). [(PagedMoE)](https://arxiv.org/abs/2611.03173) [(HyperQuant)](https://arxiv.org/abs/2606.23406)
@@ -227,7 +227,7 @@ configuration and compatibility rules are documented in
 - **Native DeepGEMM FP8 experts** — SM90 DeepGEMM execution with unequal group boundaries and routing-weighted combine alongside high-precision gradient paths. [(repo)](https://github.com/deepseek-ai/DeepGEMM) [(repo)](https://github.com/deepseek-ai/DeepSeek-V3)
 - **Triton counting-sort dispatch** — Opt-in stable routing metadata for compressed expert execution (experimental).
 - **Routed grouped matrix multiplication** — CUDA mode fusing routed-row gather, assignment scatter, or weighted token reduction (experimental).
-- **Gated expert MLP reference** — CPU path evaluating resident INT8, MXFP4, or NVFP4 routed experts and deterministic LoRA with backward recomputation (experimental).
+- **Gated expert MLP reference** — CPU path evaluating resident INT8, MXFP4, or NVFP4 routed experts and deterministic LoRA with backward recomputation (experimental). [(paper)](https://arxiv.org/abs/2609.04244)
 - **Experimental Triton PDL SwiGLU7/SiLU gated MoE** — BF16 inference kernel with programmatic dependent activation launch on supported CUDA devices (experimental).
 - **Experimental packed NVFP4 gated experts** — SM120 inference with packed gate/up projections and independent global scales (experimental).
 - **Experimental PyTorch GEMM and graph options** — Configurable grouped weight gradients, FP8 residual accumulation, and compiler budget settings (experimental).
@@ -254,24 +254,24 @@ configuration and compatibility rules are documented in
 - **Re-dequantized expert backward** — Reconstructs frozen expert operands during backward instead of retaining dequantized forward tensors in autograd.
 - **Paired and chunked dequantization** — Reconstructs routed expert projections in bounded pairs or chunks per operation.
 - **Routed-expert device cache** — Byte-bounded cache retaining reconstructed INT8 experts with optional frequency-based admission control.
-- **Cache-aware expert miss coalescing** — Resolves cache hits locally, deduplicates misses, and transfers unique miss sets in one coalesced batch.
-- **Hardware-adaptive expert transfer profiles** — Versioned calibration artifact sizing cache and prefetch limits from measured compute and H2D throughput.
+- **Cache-aware expert miss coalescing** — Resolves cache hits locally, deduplicates misses, and transfers unique miss sets in one coalesced batch. [(paper)](https://arxiv.org/abs/2608.16157)
+- **Hardware-adaptive expert transfer profiles** — Versioned calibration artifact sizing cache and prefetch limits from measured compute and H2D throughput. [(paper)](https://arxiv.org/abs/2608.16157)
 - **Local-routing cache diagnostics** — Offline lineage-bound oracle curves (SCH) evaluating offloading potential across look-ahead windows and cache sizes. [(paper)](https://arxiv.org/abs/2505.16056) [(repo)](https://github.com/ljcleo/moe-lrc)
 - **Unified residency ledger** — Accounts block resident sets, transfer windows, and expert-device cache reserves in one overcommit-rejecting ledger.
-- **Bounded paged residency reference** — Fixed byte arena supporting leased weight/workspace pages, temporal request ordering, and CPU reference lookup.
+- **Bounded paged residency reference** — Fixed byte arena supporting leased weight/workspace pages, temporal request ordering, and CPU reference lookup. [(paper)](https://arxiv.org/abs/2609.12978) [(paper)](https://arxiv.org/abs/2610.40305) [(paper)](https://arxiv.org/abs/2606.21868)
 - **Hardware-tier planning** — Named hardware policies resolving conservative memory settings without altering feature defaults.
 - **Explicit disk streaming** — Streams packed experts from disk only when explicitly configured, never as an implicit fallback.
 - **Bounded stream cache and prefetch** — Host caching and asynchronous prefetch bounded by configured byte and depth limits.
 - **GPUDirect Storage transport** — Capability-gated transport placing aligned packed reads directly into device-accessible buffers.
 - **Microbatch weight quantization cache** — Reuses frozen expert representations within an accumulation step under a device residency reservation (experimental).
 - **Paged packed expert inference** — MAGI-2 Preview inference keeping packed experts in host RAM with a shared CUDA page arena (experimental).
-- **Temporal expert caching** — Cross-timestep feature reuse and optional pinned-CPU temporal weight prefetch for sequential CFG inference (experimental).
-- **Expert miss recovery** — Calibrated low-rank outputs for pinned INT8 expert misses while bounded request-local CPU work runs (experimental).
-- **Measured HOT/STAGE expert cache** — Splits demand and prefetch expert caches ranked by profiled transfer time per byte (experimental).
-- **Learned expert prefetch** — Checkpointed joint cache scorers prefetching pinned expert weights without altering native routes (experimental).
-- **Window-budgeted expert prefetch** — Adjacent-layer predictor and measured transfer window scheduling pinned CPU expert weights into device cache (experimental).
+- **Temporal expert caching** — Cross-timestep feature reuse and optional pinned-CPU temporal weight prefetch for sequential CFG inference (experimental). [(paper)](https://arxiv.org/abs/2611.36634) [(paper)](https://arxiv.org/abs/2609.33385)
+- **Expert miss recovery** — Calibrated low-rank outputs for pinned INT8 expert misses while bounded request-local CPU work runs (experimental). [(paper)](https://arxiv.org/abs/2608.21240) [(paper)](https://arxiv.org/abs/2609.18063)
+- **Measured HOT/STAGE expert cache** — Splits demand and prefetch expert caches ranked by profiled transfer time per byte (experimental). [(paper)](https://arxiv.org/abs/2609.38090) [(paper)](https://arxiv.org/abs/2611.31869)
+- **Learned expert prefetch** — Checkpointed joint cache scorers prefetching pinned expert weights without altering native routes (experimental). [(paper)](https://arxiv.org/abs/2609.04895)
+- **Window-budgeted expert prefetch** — Adjacent-layer predictor and measured transfer window scheduling pinned CPU expert weights into device cache (experimental). [(paper)](https://arxiv.org/abs/2607.24787)
 - **Cache-coverage auxiliary training** — Temporal or spatial-temporal scorers trained alongside native Top-K MoE routing (experimental).
-- **CECAR baseline trace calibration** — Records native expert accesses and fits a lineage-bound reuse predictor for experimental routing (experimental).
+- **CECAR baseline trace calibration** — Records native expert accesses and fits a lineage-bound reuse predictor for experimental routing (experimental). [(paper)](https://arxiv.org/abs/2611.20119)
 
 #### Adapters & Optimizers
 
@@ -297,11 +297,11 @@ configuration and compatibility rules are documented in
 - **FP32 router master parameters** — Accumulates router updates in FP32 before synchronizing back to the execution dtype.
 - **Experimental sparse backward** — Opt-in expert LoRA and selected-expert gradient compaction with velocity-loss position selection (experimental). [(LRMoE)](https://arxiv.org/abs/2610.37720) [(Token Hypothesis)](https://arxiv.org/abs/2611.40111)
 - **PACT NVFP4 expert LoRA reference** — Packed activation and frozen-weight execution for resident direct-routed experts with calibrated backward layout (experimental). [(paper)](https://arxiv.org/abs/2610.25048)
-- **FP4 training references** — Stochastic per-microbatch gradient approximation, hybrid FP4 selected-expert training, and distillation primitives (experimental). [(paper)](https://arxiv.org/abs/2607.24953)
+- **FP4 training references** — Stochastic per-microbatch gradient approximation, hybrid FP4 selected-expert training, and distillation primitives (experimental). [(paper)](https://arxiv.org/abs/2607.24953) [(paper)](https://arxiv.org/abs/2611.39032) [(paper)](https://arxiv.org/abs/2610.24343) [(paper)](https://arxiv.org/abs/2601.22813)
 - **MXFP4 LRMoE Triton gradient epilogue** — Triton stochastic E2M1 rounding, MXFP4 decode, and FP32 accumulation for canonical LRMoE gradient tiles (experimental).
 - **Theseus QAD for routed experts** — Progressive teacher-forced distillation with a plain INT4 projection reference for selected-expert training (experimental). [(paper)](https://arxiv.org/abs/2609.33601)
 - **ALTO selected-expert de-oscillation** — Post-update de-oscillation policy for the resident hybrid FP4 selected-expert training reference (experimental). [(paper)](https://arxiv.org/abs/2610.32229)
-- **In-backward selected-expert updates** — Applies the selected-row optimizer to expert tensors during backward and frees gradients immediately (experimental).
+- **In-backward selected-expert updates** — Applies the selected-row optimizer to expert tensors during backward and frees gradients immediately (experimental). [(paper)](https://arxiv.org/abs/2611.03577)
 - **SkewAdam and MESH-Full selected-expert optimizers** — Factored expert second moments and Sinkhorn diagnostics with optional joint backbone/router training (experimental). [(SkewAdam)](https://arxiv.org/abs/2607.19058) [(MESH)](https://arxiv.org/abs/2608.04407)
 - **MESH hidden-buffer selected-expert optimizer** — Sinkhorn update stashing selected expert gradient rows for the next backward pass (experimental). [(paper)](https://arxiv.org/abs/2608.04407)
 
@@ -352,7 +352,7 @@ configuration and compatibility rules are documented in
 - **Staged router adaptation** — Transitions router trainability and optimizer membership through checkpoint-safe scheduled stages. [(paper)](https://arxiv.org/abs/2509.16882)
 - **Router distillation** — Constrains trainable routing decisions against a frozen teacher snapshot without sharing mutable state.
 - **Dataset-domain specialization** — Applies soft affinity priors or hard expert eligibility masks per sample from dataset metadata.
-- **Masked co-adaptive routing** — Learns a shared expert working-set mask and uses its soft prior for inference selection (experimental).
+- **Masked co-adaptive routing** — Learns a shared expert working-set mask and uses its soft prior for inference selection (experimental). [(paper)](https://arxiv.org/abs/2609.34077) [(paper)](https://arxiv.org/abs/2609.04895) [(paper)](https://arxiv.org/abs/2611.20119)
 
 #### Pruning, Factorization & Compression
 
@@ -367,7 +367,7 @@ configuration and compatibility rules are documented in
 - **Structured-then-semi-structured expert compression** — Router-similarity clustering followed by quantized 2:4 physical-weight centroid compression. [(paper)](https://aclanthology.org/2025.acl-long.671/)
 - **Nested intra-expert width pruning** — FlexMoE Taylor-gradient ranking and discrete prefix-width selection producing ragged rowwise-INT8 experts. [(paper)](https://arxiv.org/abs/2606.27866)
 - **Post-compression Router-KD repair** — Offline teacher/student FP32 router repair matching full-model predictions under a held-out non-regression gate. [(paper)](https://arxiv.org/abs/2603.02217)
-- **Per-expert SVD factors** — Packed artifacts storing per-projection ranks for reference factor-pair execution (experimental).
+- **Per-expert SVD factors** — Packed artifacts storing per-projection ranks for reference factor-pair execution (experimental). [(paper)](https://arxiv.org/abs/2611.31869)
 - **DIET expert pruning** — Paired-CFG deletion calibration and ODL survivor selection preserving router groups in compacted artifacts (experimental). [(paper)](https://arxiv.org/abs/2609.37829)
 - **Task-loss router adaptation after quantization** — GEMQ-style router adaptation against the native video loss with held-out non-regression gating (experimental). [(paper)](https://arxiv.org/abs/2605.23078) [(repo)](https://github.com/jndeng/GEMQ)
 
