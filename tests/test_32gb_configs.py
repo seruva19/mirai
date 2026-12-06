@@ -133,7 +133,10 @@ class ThirtyTwoGibProfileConfigTests(unittest.TestCase):
         self.assertEqual(config.inference.cfg_mode, "batched")
         self.assertTrue(config.inference.stage_text_encoder_before_denoiser)
         self.assertEqual(config.inference.text_encoder_weight_quantization, "int8")
-        self.assertEqual(config.inference.blocks_to_swap, 48)
+        self.assertEqual(
+            config.inference.blocks_to_swap,
+            int(Magi2ModelConfig().num_layers),
+        )
         self.assertEqual(config.inference.block_swap_mode, "async")
         self.assertEqual(config.memory.frozen_weight_quantization, "nf4")
         self.assertEqual(config.memory.moe_activation_backend, "triton")
