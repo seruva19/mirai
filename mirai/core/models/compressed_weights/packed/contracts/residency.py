@@ -717,6 +717,53 @@ class IoUringBatchBridgeContractTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(scalar_calls, [12])
 
+    def test_open_batched_falls_back_to_unregistered_on_memlock_enomem(self) -> None:
+        import ctypes
+        import errno
+        from types import SimpleNamespace
+        from mirai.core.models.compressed_weights.packed.packed_stream_io import IoUringPackedShardReader
+
+        attempts: list[tuple[int, int, int, int, int]] = []
+
+        def open_batched(handle_ptr, depth, sqpoll, hugepages, fixed_slots, slot_bytes):
+            attempts.append((int(depth), int(sqpoll), int(hugepages), int(fixed_slots), int(slot_bytes)))
+            if fixed_slots > 0 or hugepages:
+                return -errno.ENOMEM
+            return 0
+
+        def fixed_slot(_handle, _slot):
+            return 0
+
+        def queue_depth(_handle):
+            return 32
+
+        def read_batch(_handle, _ops, _count, _use_fixed):
+            return 0
+
+        reader = IoUringPackedShardReader.__new__(IoUringPackedShardReader)
+        reader._bridge = SimpleNamespace(
+            mirai_uring_open_batched=open_batched,
+            mirai_uring_fixed_slot=fixed_slot,
+            mirai_uring_queue_depth=queue_depth,
+            mirai_uring_read_batch=read_batch,
+        )
+        reader._handle = ctypes.c_void_p()
+        reader._batch_available = True
+        reader.mode = "batch"
+        self.assertEqual(reader._open_batched(32), 0)
+        self.assertEqual(reader.queue_depth, 32)
+        self.assertEqual(reader._fixed_slots, 0)
+        self.assertEqual(reader.fixed_buffer_bytes, 0)
+        self.assertEqual(
+            attempts,
+            [(32, 0, 0, 32, reader._FIXED_BYTES), (32, 0, 0, 0, 0)],
+        )
+        # Explicit hugepages mode must fail closed on ENOMEM rather than silently downgrading.
+        attempts.clear()
+        reader.mode = "batch_sqpoll_hugepages"
+        self.assertEqual(reader._open_batched(32), -errno.ENOMEM)
+        self.assertEqual(len(attempts), 1)
+
 
 class PackedStreamAsyncWarmIdTests(unittest.TestCase):
     def test_cpu_expert_ids_delegate_to_normal_warmup(self) -> None:

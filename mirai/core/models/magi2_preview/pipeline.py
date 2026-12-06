@@ -849,18 +849,21 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             ):
                 raise ValueError("MAGI-2 expert lookahead requires uniformly packed expert stores.")
             attach_magi2_expert_lookahead(transformer, depth=lookahead_depth, max_experts=8)
+        backward_oracle_depth = int(getattr(self, "_packed_stream_backward_oracle_depth", 0))
+        timestep_warmup_bins = int(getattr(self, "_packed_stream_timestep_warmup_bins", 0))
+        online_lookahead_rank = int(getattr(self, "_packed_stream_online_lookahead_rank", 0))
         if any((
-            self._packed_stream_backward_oracle_depth,
-            self._packed_stream_timestep_warmup_bins,
-            self._packed_stream_online_lookahead_rank,
+            backward_oracle_depth,
+            timestep_warmup_bins,
+            online_lookahead_rank,
         )):
             from mirai.core.models.magi2_preview.expert_lookahead import attach_magi2_training_prefetch
 
             self._training_prefetch_runtime = attach_magi2_training_prefetch(
                 transformer,
-                oracle_depth=self._packed_stream_backward_oracle_depth,
-                timestep_bins=self._packed_stream_timestep_warmup_bins,
-                online_rank=self._packed_stream_online_lookahead_rank,
+                oracle_depth=backward_oracle_depth,
+                timestep_bins=timestep_warmup_bins,
+                online_rank=online_lookahead_rank,
             )
         if getattr(self, "_expert_router_backend", "torch") == "triton":
             from .router_triton import attach_inference_router
@@ -2284,7 +2287,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             ),
         )
         packed = self.data_proxy.process_input(model_input)
-        runtime = self._training_prefetch_runtime
+        runtime = getattr(self, "_training_prefetch_runtime", None)
         timestep_bin = None
         prefetch_active = (
             runtime is not None and bool(self.transformer.training) and torch.is_grad_enabled()

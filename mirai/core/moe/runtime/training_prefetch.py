@@ -222,9 +222,12 @@ class OnlineLookaheadRouterProbe(nn.Module):
         self._last_loss = 0.0
 
     def _move_for(self, x_early: torch.Tensor) -> torch.Tensor:
-        x = x_early.detach()
-        if self.down.device != x.device or self.down.dtype != x.dtype:
-            self.to(device=x.device, dtype=x.dtype)
+        target_dtype = (
+            x_early.dtype if x_early.dtype in (torch.float32, torch.float64) else torch.float32
+        )
+        x = x_early.detach().to(dtype=target_dtype)
+        if self.down.device != x.device or self.down.dtype != target_dtype:
+            self.to(device=x.device, dtype=target_dtype)
             # Rebuild SGD so param_groups always bind to the live Parameter objects after device/dtype moves.
             self.optimizer = torch.optim.SGD(self.parameters(), lr=self._lr)
         return x
@@ -255,11 +258,15 @@ class OnlineLookaheadRouterProbe(nn.Module):
         )
         if tuple(target.shape) != expected_target_shape:
             raise ValueError("Lookahead probe leading dimensions must match target logits.")
+        if x.numel() == 0 or target.numel() == 0:
+            return 0.0
         with torch.enable_grad():
             logits = self.forward(x)
+            flat_logits = logits.reshape(-1, self.num_experts)
+            flat_target = target.reshape(-1, self.num_experts)
             loss = F.kl_div(
-                F.log_softmax(logits, dim=-1),
-                F.softmax(target, dim=-1),
+                F.log_softmax(flat_logits, dim=-1),
+                F.softmax(flat_target, dim=-1),
                 reduction="batchmean",
             )
             self.optimizer.zero_grad(set_to_none=True)

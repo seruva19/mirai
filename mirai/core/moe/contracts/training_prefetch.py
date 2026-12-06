@@ -134,6 +134,18 @@ class OnlineLookaheadProbeContractTests(unittest.TestCase):
         self.assertIs(mh_probe.optimizer.param_groups[0]["params"][1], mh_probe.up)
         self.assertFalse(torch.equal(before, mh_probe.up.detach()))
         self.assertEqual(tuple(mh_probe.predict_top_k(x64, 2).shape), (4, 3, 2))
+        # Low-precision 4D [B, S, H, E] inputs must stay in float32 and normalize KL over all tokens/heads.
+        bf16_probe = OnlineLookaheadRouterProbe(16, 12, rank=4, lr=0.4, num_heads=2)
+        x_bf16 = torch.randn(2, 16, 16, dtype=torch.bfloat16, requires_grad=True)
+        t_bf16 = torch.randn(2, 16, 2, 12, dtype=torch.bfloat16)
+        first_kl = bf16_probe.observe_and_update(x_bf16, t_bf16)
+        last_kl = first_kl
+        for _ in range(25):
+            last_kl = bf16_probe.observe_and_update(x_bf16, t_bf16)
+        self.assertEqual(bf16_probe.down.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(torch.tensor(last_kl)))
+        self.assertLess(last_kl, first_kl)
+        self.assertIsNone(x_bf16.grad)
 
 
 class TrainingPrefetchConfigContractTests(unittest.TestCase):

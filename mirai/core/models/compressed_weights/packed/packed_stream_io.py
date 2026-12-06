@@ -288,8 +288,20 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             self._fixed_slots = self._queue_depth
             self._fixed_slot_bytes = self._FIXED_BYTES
             self._registered_buffer_bytes = self._fixed_slots * self._fixed_slot_bytes
-        else:
-            self._queue_depth = depth
+            return 0
+        if result == -errno.ENOMEM and not hugepages:
+            # Default Linux RLIMIT_MEMLOCK (often 8 MiB) cannot register depth * 2 MiB
+            # fixed buffers; fall back to unregistered batched reads at full queue depth.
+            result = open_batched(
+                ctypes.byref(self._handle), depth, sqpoll, 0, 0, 0,
+            )
+            if result == 0:
+                self._queue_depth = int(queue_depth(self._handle))
+                self._fixed_slots = 0
+                self._fixed_slot_bytes = 0
+                self._registered_buffer_bytes = 0
+                return 0
+        self._queue_depth = depth
         return result
 
     def readinto(self, buffer: memoryview, offset: int) -> int:
