@@ -4208,13 +4208,20 @@
         "documentation"
       ],
       "symbols": [
-        "attach_magi2_expert_lookahead"
+        "attach_magi2_expert_lookahead",
+        "attach_magi2_training_prefetch"
       ],
       "config_keys": [
-        "model.params.family_params"
+        "model.params.family_params",
+        "memory.packed_stream_backward_oracle_depth",
+        "memory.packed_stream_timestep_warmup_bins",
+        "memory.packed_stream_online_lookahead_rank"
       ],
       "disabled_config": {
-        "model.params.family_params": {}
+        "model.params.family_params": {},
+        "memory.packed_stream_backward_oracle_depth": 0,
+        "memory.packed_stream_timestep_warmup_bins": 0,
+        "memory.packed_stream_online_lookahead_rank": 0
       },
       "contract_paths": [
         "tests/test_magi2_nf4_experts.py"
@@ -5585,10 +5592,16 @@
         "memory.packed_state_preload",
         "memory.packed_stream_cache_gib",
         "memory.packed_stream_backend",
-        "memory.packed_stream_prefetch_depth"
+        "memory.packed_stream_prefetch_depth",
+        "memory.packed_stream_backward_oracle_depth",
+        "memory.packed_stream_timestep_warmup_bins",
+        "memory.packed_stream_online_lookahead_rank"
       ],
       "disabled_config": {
-        "memory.packed_stream_prefetch_depth": 0
+        "memory.packed_stream_prefetch_depth": 0,
+        "memory.packed_stream_backward_oracle_depth": 0,
+        "memory.packed_stream_timestep_warmup_bins": 0,
+        "memory.packed_stream_online_lookahead_rank": 0
       },
       "contract_paths": [
         "mirai/core/models/compressed_weights/packed/contracts/residency.py"
@@ -8855,6 +8868,79 @@
       "readme_claim": "Experimental packed NVFP4 gated experts",
       "readme_claims": [],
       "provenance": "https://triton-lang.org/main/python-api/generated/triton.language.dot_scaled.html",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "moe_training_prefetch",
+      "kind": "residency",
+      "owner": "mirai/core/moe/runtime/training_prefetch.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "BackwardExpertOraclePrefetcher",
+        "TimestepExpertWarmupPlanner",
+        "OnlineLookaheadRouterProbe"
+      ],
+      "config_keys": [
+        "memory.packed_stream_backward_oracle_depth",
+        "memory.packed_stream_timestep_warmup_bins",
+        "memory.packed_stream_online_lookahead_rank"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_backward_oracle_depth": 0,
+        "memory.packed_stream_timestep_warmup_bins": 0,
+        "memory.packed_stream_online_lookahead_rank": 0
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/training_prefetch.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Packed-stream training prefetch",
+      "readme_claims": [],
+      "provenance": "MiniMax-AI/MFlashKV rolling timestep union and detached lookahead selector",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "packed_io_uring_batch",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "MiraiUringReadOp",
+        "IoUringPackedShardReader"
+      ],
+      "config_keys": [
+        "memory.packed_stream_backend"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_backend": "staged"
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Batched io_uring packed reads",
+      "readme_claims": [],
+      "provenance": "MiniMax-AI/MFlashKV split submit/finish and QoS separation",
       "promotion_evidence": ""
     }
   ]

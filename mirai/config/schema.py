@@ -782,6 +782,9 @@ class MemoryConfig:
     # bounded host path; "gds" is explicit and fails when true GDS is unavailable.
     packed_stream_backend: str = "staged"
     packed_stream_prefetch_depth: int = 0
+    packed_stream_backward_oracle_depth: int = 0
+    packed_stream_timestep_warmup_bins: int = 0
+    packed_stream_online_lookahead_rank: int = 0
     packed_bitplane_streaming: bool = False
     # MoE kernel and dispatch selection. Config values are the public control
     # surface; execution owners validate backend availability.
@@ -837,6 +840,38 @@ class MemoryConfig:
             raise ConfigError("memory.unified_paged_vram_pool_gib must be finite and non-negative.")
         if self.unified_paged_vram_pool and self.unified_paged_vram_pool_gib <= 0:
             raise ConfigError("memory.unified_paged_vram_pool requires a positive unified_paged_vram_pool_gib.")
+        for field_name in (
+            "packed_stream_backward_oracle_depth",
+            "packed_stream_timestep_warmup_bins",
+            "packed_stream_online_lookahead_rank",
+        ):
+            raw_value = getattr(self, field_name)
+            if type(raw_value) is not int:
+                raise ConfigError(f"memory.{field_name} must be an integer.")
+        if not 0 <= self.packed_stream_backward_oracle_depth <= 4:
+            raise ConfigError("memory.packed_stream_backward_oracle_depth must be between 0 and 4.")
+        if not 0 <= self.packed_stream_timestep_warmup_bins <= 64:
+            raise ConfigError("memory.packed_stream_timestep_warmup_bins must be between 0 and 64.")
+        rank = self.packed_stream_online_lookahead_rank
+        if rank != 0 and not 4 <= rank <= 128:
+            raise ConfigError("memory.packed_stream_online_lookahead_rank must be 0 or between 4 and 128.")
+        training_prefetch = (
+            self.packed_stream_backward_oracle_depth > 0
+            or self.packed_stream_timestep_warmup_bins > 0
+            or rank > 0
+        )
+        if training_prefetch and str(self.weight_residency_strategy).strip().lower() != "stream_disk":
+            raise ConfigError(
+                "Positive packed-stream training prefetch values require weight_residency_strategy='stream_disk'."
+            )
+        if training_prefetch and float(self.packed_stream_cache_gib) <= 0:
+            raise ConfigError("Positive packed-stream training prefetch values require packed_stream_cache_gib > 0.")
+        backend = str(self.packed_stream_backend).strip().lower()
+        if training_prefetch and backend not in {"staged", "direct_io", "io_uring"}:
+            raise ConfigError(
+                "Packed-stream training prefetch requires a host-backed packed_stream_backend "
+                "(staged, direct_io, or io_uring)."
+            )
 
 
 @dataclass
@@ -1893,6 +1928,9 @@ class TrainingConfig:
             "packed_stream_cache_gib",
             "packed_stream_backend",
             "packed_stream_prefetch_depth",
+            "packed_stream_backward_oracle_depth",
+            "packed_stream_timestep_warmup_bins",
+            "packed_stream_online_lookahead_rank",
             "packed_bitplane_streaming",
             "moe_dispatch",
             "moe_dispatch_preprocess",
@@ -4012,6 +4050,15 @@ class TrainingConfig:
                 memory_table.get("packed_stream_backend", "staged")
             ),
             packed_stream_prefetch_depth=int(memory_table.get("packed_stream_prefetch_depth", 0)),
+            packed_stream_backward_oracle_depth=memory_table.get(
+                "packed_stream_backward_oracle_depth", 0
+            ),
+            packed_stream_timestep_warmup_bins=memory_table.get(
+                "packed_stream_timestep_warmup_bins", 0
+            ),
+            packed_stream_online_lookahead_rank=memory_table.get(
+                "packed_stream_online_lookahead_rank", 0
+            ),
             packed_bitplane_streaming=memory_table.get("packed_bitplane_streaming", False),
             moe_dispatch=str(memory_table.get("moe_dispatch", "vectorized")),
             moe_dispatch_preprocess=str(

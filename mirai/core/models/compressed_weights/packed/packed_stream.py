@@ -119,6 +119,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._stats_lock = threading.Lock()
         self._stream_lock = threading.Lock()
         self._streams: dict[str, Any] = {}
+        self._warm_id_streams: dict[str, Any] = {}
         self._cache = PackedStreamHostCache(cache_capacity_bytes)
         self._cache_expert_slices = bool(cache_expert_slices)
         self._warm_lock = threading.Lock()
@@ -482,21 +483,26 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     def _host_expert_slice_batch(self, key, indices):
         cache_keys = {index: packed_stream_cache_key(key, (index,), access="slice") for index in indices}
-        tensors = {index: self._cache.get(cache_key) for index, cache_key in cache_keys.items()}
-        missing = tuple(index for index in indices if tensors[index] is None)
-        runs = [
-            (start, self._executor.submit(self._read_slice_run, key, start, count))
-            for start, count in self._bounded_runs(key, missing)
-        ]
-        for start, future in runs:
-            for offset, tensor in enumerate(future.result()):
-                index = start + offset
-                # Each cached slice must own its storage so byte accounting
-                # stays accurate after other slices from the same run expire.
-                entry = (tensor.clone(),)
-                tensors[index] = entry
-                self._cache.put(cache_keys[index], entry)
-        return torch.stack([tensors[index][0] for index in indices])
+        region = self._region(key)
+        slice_nbytes = region.nbytes // max(int(region.shape[0]), 1)
+        with self._cache.reservation(tuple(cache_keys.values())):
+            tensors = {
+                index: self._cache.get(cache_key, miss_bytes=slice_nbytes)
+                for index, cache_key in cache_keys.items()
+            }
+            missing = tuple(index for index in indices if tensors[index] is None)
+            runs = self._bounded_runs(key, missing)
+            for (start, _count), run_tensor in zip(
+                runs, self._read_slice_run_batch(key, runs, priority="high"), strict=True,
+            ):
+                for offset, tensor in enumerate(run_tensor):
+                    index = start + offset
+                    # Each cached slice must own its storage so byte accounting
+                    # stays accurate after other slices from the same run expire.
+                    entry = (tensor.clone(),)
+                    tensors[index] = entry
+                    self._cache.put(cache_keys[index], entry)
+            return torch.stack([tensors[index][0] for index in indices])
 
     def warm_expert_cache(self, requests: Mapping[str, Sequence[int]]) -> bool:
         """Offer one bounded, best-effort batch of speculative host reads."""
@@ -508,6 +514,74 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         }
         if not normalized:
             return False
+        return self._offer_warm_job(lambda: self._warm_expert_cache(normalized))
+
+    def warm_expert_cache_async_ids(self, key_to_device_ids: Mapping[str, Any]) -> bool:
+        """Offer speculative reads whose CUDA expert-ID copies are synchronized off-thread."""
+
+        host_requests: dict[str, tuple[int, ...]] = {}
+        device_copies: dict[str, tuple[Any, Any, Any]] = {}
+        cuda_checked = False
+        for key, value in key_to_device_ids.items():
+            if torch.is_tensor(value):
+                ids = value.detach()
+                if ids.ndim != 1:
+                    raise ValueError("Packed stream warm-up expert IDs must be one-dimensional.")
+                if ids.numel() == 0:
+                    continue
+                if ids.device.type == "cuda":
+                    if not cuda_checked:
+                        if (
+                            self._gds is not None
+                            or not self._cache_expert_slices
+                            or not self._cache.enabled
+                        ):
+                            return False
+                        with self._warm_lock:
+                            if self._closed:
+                                return False
+                            if self._warm_future is not None and not self._warm_future.done():
+                                self._warm_dropped += 1
+                                return False
+                        cuda_checked = True
+                    device = ids.device
+                    compute_stream = torch.cuda.current_stream(device=device)
+                    ready_on_compute = torch.cuda.Event()
+                    ready_on_compute.record(compute_stream)
+                    stream = self._warm_id_stream(device)
+                    stream.wait_event(ready_on_compute)
+                    with torch.cuda.stream(stream):
+                        staging = torch.empty(ids.shape, dtype=torch.long, pin_memory=True)
+                        staging.copy_(ids, non_blocking=True)
+                        ids.record_stream(stream)
+                        event = torch.cuda.Event()
+                        event.record(stream)
+                    device_copies[str(key)] = (ids, staging, event)
+                    continue
+                host_requests[str(key)] = tuple(int(item) for item in ids.cpu().tolist())
+            else:
+                host_requests[str(key)] = tuple(int(item) for item in value)
+        if not device_copies:
+            return self.warm_expert_cache(host_requests)
+
+        def load() -> None:
+            requests: dict[str, tuple[int, ...]] = {}
+            for key, raw in host_requests.items():
+                if raw:
+                    requests[key] = tuple(sorted(set(self._normalize_indices(key, raw))))
+            for key, (_source, staging, event) in device_copies.items():
+                event.synchronize()
+                copied = tuple(int(item) for item in staging.tolist())
+                if copied:
+                    requests[key] = tuple(sorted(set(self._normalize_indices(key, copied))))
+            if requests:
+                self._warm_expert_cache(requests)
+
+        return self._offer_warm_job(load)
+
+    def _offer_warm_job(self, job) -> bool:
+        if self._gds is not None or not self._cache_expert_slices or not self._cache.enabled:
+            return False
         with self._warm_lock:
             if self._closed:
                 return False
@@ -516,23 +590,70 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 return False
             if self._warm_executor is None:
                 self._warm_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mirai-packed-warm")
-            self._warm_future = self._warm_executor.submit(self._warm_expert_cache, normalized)
+            self._warm_future = self._warm_executor.submit(job)
             self._warm_submitted += 1
             return True
 
+    def _warm_id_stream(self, device: Any) -> Any:
+        target = torch.device(device)
+        if target.index is None:
+            target = torch.device("cuda", torch.cuda.current_device())
+        key = str(target)
+        with self._stream_lock:
+            stream = self._warm_id_streams.get(key)
+            if stream is None:
+                stream = torch.cuda.Stream(device=target)
+                self._warm_id_streams[key] = stream
+            return stream
+
     def _warm_expert_cache(self, requests: Mapping[str, Sequence[int]]) -> None:
         try:
-            for key, indices in requests.items():
-                missing = tuple(
-                    index for index in indices
-                    if not self._cache.contains(packed_stream_cache_key(key, (index,), access="slice"))
-                )
-                for start, count in self._bounded_runs(key, missing):
-                    if self._closed:
-                        return
-                    for offset, tensor in enumerate(self._read_slice_run(key, start, count)):
-                        cache_key = packed_stream_cache_key(key, (start + offset,), access="slice")
-                        self._cache.put(cache_key, (tensor.clone(),))
+            reservation_keys = tuple(
+                packed_stream_cache_key(key, (index,), access="slice")
+                for key, indices in requests.items() for index in indices
+            )
+            with self._cache.reservation(reservation_keys):
+                max_wave_bytes = min(32 * 1024 * 1024, max(self._cache.capacity_bytes // 2, 1))
+                for key, indices in requests.items():
+                    missing = tuple(
+                        index for index in indices
+                        if not self._cache.contains(packed_stream_cache_key(key, (index,), access="slice"))
+                    )
+                    runs = self._bounded_runs(key, missing)
+                    if self._closed or not runs:
+                        continue
+                    region = self._region(key)
+                    slice_nbytes = max(region.nbytes // max(int(region.shape[0]), 1), 1)
+                    wave: list[tuple[int, int]] = []
+                    wave_bytes = 0
+                    for run in runs:
+                        run_bytes = run[1] * slice_nbytes
+                        if wave and wave_bytes + run_bytes > max_wave_bytes:
+                            if self._closed:
+                                return
+                            for (start, _count), run_tensor in zip(
+                                wave, self._read_slice_run_batch(key, wave, priority="low"), strict=True,
+                            ):
+                                if self._closed:
+                                    return
+                                for offset, tensor in enumerate(run_tensor):
+                                    cache_key = packed_stream_cache_key(key, (start + offset,), access="slice")
+                                    self._cache.put(cache_key, (tensor.clone(),))
+                            wave = []
+                            wave_bytes = 0
+                        wave.append(run)
+                        wave_bytes += run_bytes
+                    if wave:
+                        if self._closed:
+                            return
+                        for (start, _count), run_tensor in zip(
+                            wave, self._read_slice_run_batch(key, wave, priority="low"), strict=True,
+                        ):
+                            if self._closed:
+                                return
+                            for offset, tensor in enumerate(run_tensor):
+                                cache_key = packed_stream_cache_key(key, (start + offset,), access="slice")
+                                self._cache.put(cache_key, (tensor.clone(),))
         except Exception:
             # The demand path retries the read and owns error reporting for required weights.
             with self._warm_lock:
@@ -570,6 +691,15 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if self._backend == "io_uring":
                 snapshot["io_uring_mode"] = next(iter(self._shards.values())).mode
                 snapshot["io_uring_fixed_buffer_bytes"] = self._uring_fixed_bytes
+                snapshot["io_uring_queue_depth"] = max(
+                    (int(getattr(shard, "queue_depth", 0)) for shard in self._shards.values()), default=0,
+                )
+                snapshot["io_uring_batch_ops"] = sum(
+                    int(getattr(shard, "_batch_ops", 0)) for shard in self._shards.values()
+                )
+                snapshot["io_uring_batch_waves"] = sum(
+                    int(getattr(shard, "_batch_waves", 0)) for shard in self._shards.values()
+                )
             if self._raw_staging:
                 snapshot["cuda_staging_arena_bytes"] = (
                     _CUDA_STAGING_SLOTS * _MAX_RANGE_BYTES if self._staging_arena is not None else 0
@@ -698,6 +828,42 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             offset=region.offset + start * slice_nbytes,
             shape=(count, *region.shape[1:]),
             nbytes=count * slice_nbytes,
+        )
+
+    def _read_slice_run_batch(
+        self, key: str, runs: Sequence[tuple[int, int]], *, priority: str
+    ) -> tuple[Any, ...]:
+        region = self._region(key)
+        if not region.shape:
+            raise IndexError(f"Packed tensor {key!r} is scalar and cannot be sliced.")
+        extent = int(region.shape[0])
+        slice_nbytes = region.nbytes // max(extent, 1)
+        buffers = []
+        requests = []
+        payload_bytes = 0
+        for start, count in runs:
+            if start < 0 or count <= 0 or start + count > extent:
+                raise IndexError((start, count))
+            nbytes = count * slice_nbytes
+            buffer = torch.empty(int(nbytes), dtype=torch.uint8)
+            buffers.append((buffer, count, nbytes))
+            requests.append((memoryview(buffer.numpy()), region.offset + start * slice_nbytes))
+            payload_bytes += nbytes
+        if not requests:
+            return ()
+        started = time.perf_counter()
+        physical = self._shards[region.shard].readinto_batch(requests, priority=priority)
+        elapsed = time.perf_counter() - started
+        with self._stats_lock:
+            self._read_ops += len(requests)
+            self._read_bytes += payload_bytes
+            if self._backend in {"direct_io", "io_uring"}:
+                self._direct_io_read_bytes += sum(int(count) for count in physical)
+            self._read_seconds += float(elapsed)
+        dtype = torch_dtype(region.dtype_name)
+        return tuple(
+            buffer.view(dtype).reshape(count, *region.shape[1:])
+            for buffer, count, _nbytes in buffers
         )
 
     def _read_slice_run_to_device(

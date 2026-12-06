@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import io
 import mmap
@@ -11,6 +12,18 @@ import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+
+class MiraiUringReadOp(ctypes.Structure):
+    _fields_ = [
+        ("fd", ctypes.c_int),
+        ("length", ctypes.c_uint32),
+        ("offset", ctypes.c_uint64),
+        ("buffer", ctypes.c_void_p),
+        ("result", ctypes.c_int32),
+        ("ioprio", ctypes.c_uint16),
+        ("slot_index", ctypes.c_uint16),
+    ]
 
 
 class PackedShardReader:
@@ -23,8 +36,12 @@ class PackedShardReader:
         self.read_bytes = 0
 
     def _record_read(self, count: int) -> None:
-        with self._count_lock:
-            self.read_bytes += max(0, int(count))
+        lock = getattr(self, "_count_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._count_lock = lock
+        with lock:
+            self.read_bytes = getattr(self, "read_bytes", 0) + max(0, int(count))
 
     def readinto(self, buffer: memoryview, offset: int) -> None:
         target = buffer.cast("B")
@@ -52,6 +69,17 @@ class PackedShardReader:
                         f"Packed tensor read ended at {position} of {len(target)} bytes."
                     )
                 position += int(count)
+
+    def readinto_batch(
+        self, requests: Sequence[tuple[memoryview, int]], *, priority: str = "high"
+    ) -> list[int]:
+        if priority not in {"high", "low"}:
+            raise ValueError("Packed batch read priority must be 'high' or 'low'.")
+        physical: list[int] = []
+        for buffer, offset in requests:
+            result = self.readinto(buffer, offset)
+            physical.append(len(buffer.cast("B")) if result is None else int(result))
+        return physical
 
     def close(self) -> None:
         self.file.close()
@@ -83,8 +111,12 @@ class DirectPackedShardReader:
         self.read_bytes = 0
 
     def _record_read(self, count: int) -> None:
-        with self._count_lock:
-            self.read_bytes += max(0, int(count))
+        lock = getattr(self, "_count_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._count_lock = lock
+        with lock:
+            self.read_bytes = getattr(self, "read_bytes", 0) + max(0, int(count))
 
     def readinto(self, buffer: memoryview, offset: int) -> int:
         from .packed_storage_alignment import plan_aligned_read
@@ -105,6 +137,13 @@ class DirectPackedShardReader:
             target[:] = aligned[start:start + len(target)]
         return window.read_bytes
 
+    def readinto_batch(
+        self, requests: Sequence[tuple[memoryview, int]], *, priority: str = "high"
+    ) -> list[int]:
+        if priority not in {"high", "low"}:
+            raise ValueError("Packed batch read priority must be 'high' or 'low'.")
+        return [int(self.readinto(buffer, offset)) for buffer, offset in requests]
+
     def _read_aligned(self, buffer: memoryview, offset: int) -> int:
         return os.preadv(self.fd, [buffer], offset)
 
@@ -117,30 +156,40 @@ class DirectPackedShardReader:
 
 class IoUringPackedShardReader(DirectPackedShardReader):
     _FIXED_BYTES = 2 * 1024 * 1024
+    _FIXED_MODES = {"fixed", "fixed_sqpoll", "fixed_sqpoll_hugepages"}
+    _BATCH_MODES = {"batch", "batch_sqpoll", "batch_sqpoll_hugepages"}
+    _MODES = {"legacy", *_FIXED_MODES, *_BATCH_MODES}
 
     @property
     def fixed_buffer_bytes(self) -> int:
-        return self._FIXED_BYTES if self._fixed is not None else 0
+        return self._registered_buffer_bytes
+
+    @property
+    def queue_depth(self) -> int:
+        return self._queue_depth
 
     def __init__(self, path: Path, *, shared: IoUringPackedShardReader | None = None) -> None:
-        import ctypes
-
         super().__init__(path)
         try:
             self._owns_ring = shared is None
             if shared is not None:
-                self._bridge = shared._bridge
-                self._handle = shared._handle
-                self._ring_lock = shared._ring_lock
-                self._fixed = shared._fixed
-                self.mode = shared.mode
+                for name in (
+                    "_bridge", "_handle", "_ring_lock", "_fixed", "mode", "_queue_depth",
+                    "_fixed_slots", "_fixed_slot_bytes", "_registered_buffer_bytes", "_batch_available",
+                ):
+                    setattr(self, name, getattr(shared, name))
+                self._batch_ops = 0
+                self._batch_waves = 0
                 return
             library = os.environ.get("MIRAI_PACKED_IO_URING_LIBRARY")
             if not library:
                 raise RuntimeError("Set MIRAI_PACKED_IO_URING_LIBRARY to the compiled liburing bridge path.")
             self.mode = os.environ.get("MIRAI_PACKED_IO_URING_MODE", "legacy")
-            if self.mode not in {"legacy", "fixed", "fixed_sqpoll", "fixed_sqpoll_hugepages"}:
+            if self.mode not in self._MODES:
                 raise ValueError(f"Unsupported MIRAI_PACKED_IO_URING_MODE {self.mode!r}.")
+            depth = int(os.environ.get("MIRAI_PACKED_IO_URING_DEPTH", "64"))
+            if not 2 <= depth <= 256:
+                raise ValueError("MIRAI_PACKED_IO_URING_DEPTH must be between 2 and 256.")
             self._bridge = ctypes.CDLL(library)
             self._bridge.mirai_uring_open.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
             self._bridge.mirai_uring_open.restype = ctypes.c_int
@@ -153,30 +202,26 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             self._handle = ctypes.c_void_p()
             self._ring_lock = threading.Lock()
             self._fixed = None
+            self._fixed_slots = 0
+            self._fixed_slot_bytes = 0
+            self._registered_buffer_bytes = 0
+            self._batch_ops = 0
+            self._batch_waves = 0
+            self._batch_available = all(
+                hasattr(self._bridge, name)
+                for name in (
+                    "mirai_uring_open_batched", "mirai_uring_fixed_slot",
+                    "mirai_uring_queue_depth", "mirai_uring_read_batch",
+                )
+            )
             if self.mode == "legacy":
                 result = self._bridge.mirai_uring_open(ctypes.byref(self._handle))
+                self._queue_depth = 2
+            elif self.mode in self._FIXED_MODES:
+                result = self._open_legacy_fixed()
+                self._queue_depth = 2
             else:
-                try:
-                    open_fixed = self._bridge.mirai_uring_open_fixed
-                    fixed_buffer = self._bridge.mirai_uring_fixed_buffer
-                    read_fixed = self._bridge.mirai_uring_read_fixed
-                except AttributeError as exc:
-                    raise RuntimeError("Fixed io_uring mode requires a bridge with registered-buffer support.") from exc
-                open_fixed.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_int]
-                open_fixed.restype = ctypes.c_int
-                fixed_buffer.argtypes = [ctypes.c_void_p]
-                fixed_buffer.restype = ctypes.c_void_p
-                read_fixed.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_uint64]
-                read_fixed.restype = ctypes.c_int
-                result = open_fixed(
-                    ctypes.byref(self._handle), self.mode != "fixed",
-                    self.mode == "fixed_sqpoll_hugepages",
-                )
-                if result == 0:
-                    address = fixed_buffer(self._handle)
-                    if not address:
-                        raise RuntimeError("io_uring bridge returned no registered buffer.")
-                    self._fixed = (ctypes.c_ubyte * self._FIXED_BYTES).from_address(address)
+                result = self._open_batched(depth)
             if result < 0:
                 raise OSError(-result, f"io_uring {self.mode} initialization failed: {os.strerror(-result)}")
         except BaseException:
@@ -184,6 +229,68 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                 self._bridge.mirai_uring_close(self._handle)
             super().close()
             raise
+
+    def _open_legacy_fixed(self) -> int:
+        try:
+            open_fixed = self._bridge.mirai_uring_open_fixed
+            fixed_buffer = self._bridge.mirai_uring_fixed_buffer
+            read_fixed = self._bridge.mirai_uring_read_fixed
+        except AttributeError as exc:
+            raise RuntimeError("Fixed io_uring mode requires a bridge with registered-buffer support.") from exc
+        open_fixed.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_int]
+        open_fixed.restype = ctypes.c_int
+        fixed_buffer.argtypes = [ctypes.c_void_p]
+        fixed_buffer.restype = ctypes.c_void_p
+        read_fixed.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_uint64]
+        read_fixed.restype = ctypes.c_int
+        result = open_fixed(
+            ctypes.byref(self._handle), self.mode != "fixed",
+            self.mode == "fixed_sqpoll_hugepages",
+        )
+        if result == 0:
+            address = fixed_buffer(self._handle)
+            if not address:
+                raise RuntimeError("io_uring bridge returned no registered buffer.")
+            self._fixed = (ctypes.c_ubyte * self._FIXED_BYTES).from_address(address)
+            self._registered_buffer_bytes = self._FIXED_BYTES
+        return result
+
+    def _open_batched(self, depth: int) -> int:
+        if not self._batch_available:
+            raise RuntimeError("Batched io_uring mode requires a bridge with batch-wave support.")
+        open_batched = self._bridge.mirai_uring_open_batched
+        fixed_slot = self._bridge.mirai_uring_fixed_slot
+        queue_depth = self._bridge.mirai_uring_queue_depth
+        read_batch = self._bridge.mirai_uring_read_batch
+        open_batched.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32, ctypes.c_int,
+            ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32,
+        ]
+        open_batched.restype = ctypes.c_int
+        fixed_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        fixed_slot.restype = ctypes.c_void_p
+        queue_depth.argtypes = [ctypes.c_void_p]
+        queue_depth.restype = ctypes.c_uint32
+        read_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(MiraiUringReadOp),
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        read_batch.restype = ctypes.c_int
+        sqpoll = self.mode != "batch"
+        hugepages = self.mode == "batch_sqpoll_hugepages"
+        result = open_batched(
+            ctypes.byref(self._handle), depth, sqpoll, hugepages, depth, self._FIXED_BYTES,
+        )
+        if result == 0:
+            self._queue_depth = int(queue_depth(self._handle))
+            self._fixed_slots = self._queue_depth
+            self._fixed_slot_bytes = self._FIXED_BYTES
+            self._registered_buffer_bytes = self._fixed_slots * self._fixed_slot_bytes
+        else:
+            self._queue_depth = depth
+        return result
 
     def readinto(self, buffer: memoryview, offset: int) -> int:
         if self._fixed is None:
@@ -215,9 +322,102 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                 target[first - payload_start:last - payload_start] = fixed[first - start:last - start]
         return window.read_bytes
 
-    def _read_aligned(self, buffer: memoryview, offset: int) -> int:
-        import ctypes
+    def readinto_batch(
+        self, requests: Sequence[tuple[memoryview, int]], *, priority: str = "high"
+    ) -> list[int]:
+        if priority not in {"high", "low"}:
+            raise ValueError("Packed batch read priority must be 'high' or 'low'.")
+        if self.mode not in self._BATCH_MODES or not self._batch_available:
+            return super().readinto_batch(requests, priority=priority)
+        from .packed_storage_alignment import plan_aligned_read
 
+        targets = [buffer.cast("B") for buffer, _offset in requests]
+        if not targets:
+            return []
+        windows = [
+            plan_aligned_read(
+                offset=int(offset), nbytes=len(target), file_size=self.alignment.file_size,
+                alignment_bytes=self.alignment.alignment_bytes,
+            )
+            for target, (_buffer, offset) in zip(targets, requests, strict=True)
+        ]
+        count = len(windows)
+        for target in targets:
+            if not len(target):
+                raise ValueError("Packed batch reads require non-empty destination buffers.")
+        use_fixed = bool(
+            self._fixed_slots and all(window.read_bytes <= self._fixed_slot_bytes for window in windows)
+        )
+        # Use best-effort class (2) for both paths with distinct levels (0 vs 7)
+        # so unprivileged Linux processes never hit EPERM from CAP_SYS_NICE RT checks.
+        ioprio = (2 << 13) | (0 if priority == "high" else 7)
+        wave_limit = max(
+            1,
+            min(self._queue_depth, self._fixed_slots) if use_fixed else self._queue_depth,
+        )
+        physical: list[int] = []
+        waves_executed = 0
+        for wave_start in range(0, count, wave_limit):
+            wave_targets = targets[wave_start:wave_start + wave_limit]
+            wave_windows = windows[wave_start:wave_start + wave_limit]
+            wave_count = len(wave_windows)
+            scratches: list[mmap.mmap] = []
+            scratch_addresses: list[int] = []
+            ops = (MiraiUringReadOp * wave_count)()
+            try:
+                for index, window in enumerate(wave_windows):
+                    if use_fixed:
+                        slot_index = index
+                        address = int(self._bridge.mirai_uring_fixed_slot(self._handle, slot_index))
+                        if not address:
+                            raise RuntimeError("io_uring bridge returned no registered batch slot.")
+                    else:
+                        scratch = mmap.mmap(-1, window.read_bytes)
+                        scratches.append(scratch)
+                        address = ctypes.addressof(ctypes.c_char.from_buffer(scratch))
+                        scratch_addresses.append(address)
+                        slot_index = 0
+                    ops[index].fd = self.fd
+                    ops[index].length = window.read_bytes
+                    ops[index].offset = window.file_offset
+                    ops[index].buffer = address
+                    ops[index].result = 0
+                    ops[index].ioprio = ioprio
+                    ops[index].slot_index = slot_index
+                # Hold _ring_lock across both read_batch and fixed-slot copyout so
+                # concurrent threads sharing the ring cannot overwrite fixed slots.
+                with self._ring_lock:
+                    result = self._bridge.mirai_uring_read_batch(
+                        self._handle, ops, wave_count, int(use_fixed)
+                    )
+                    if result < 0:
+                        raise OSError(-result, f"io_uring batch read failed: {os.strerror(-result)}")
+                    for index, (target, window) in enumerate(zip(wave_targets, wave_windows, strict=True)):
+                        read = int(ops[index].result)
+                        if read < 0:
+                            raise OSError(-read, f"io_uring batch read failed: {os.strerror(-read)}")
+                        if read != window.read_bytes:
+                            raise EOFError(
+                                f"Packed io_uring batch read returned {read} of {window.read_bytes} bytes."
+                            )
+                        source_address = (
+                            int(ops[index].buffer) + window.payload_offset
+                            if use_fixed
+                            else scratch_addresses[index] + window.payload_offset
+                        )
+                        destination_address = ctypes.addressof(ctypes.c_char.from_buffer(target))
+                        ctypes.memmove(destination_address, source_address, len(target))
+                        self._record_read(read)
+                        physical.append(read)
+                waves_executed += 1
+            finally:
+                for scratch in scratches:
+                    scratch.close()
+        self._batch_ops += count
+        self._batch_waves += waves_executed
+        return physical
+
+    def _read_aligned(self, buffer: memoryview, offset: int) -> int:
         with self._ring_lock:
             address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
             result = self._bridge.mirai_uring_read(self._handle, self.fd, address, len(buffer), offset)

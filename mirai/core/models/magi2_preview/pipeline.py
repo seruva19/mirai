@@ -317,6 +317,16 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._packed_stream_backend = getattr(memory_config, "packed_stream_backend", "auto")
         self._packed_stream_cache_bytes = int(float(getattr(memory_config, "packed_stream_cache_gib", 0)) * 1024**3)
         self._packed_stream_prefetch_depth = int(getattr(memory_config, "packed_stream_prefetch_depth", 0))
+        self._packed_stream_backward_oracle_depth = int(
+            getattr(memory_config, "packed_stream_backward_oracle_depth", 0)
+        )
+        self._packed_stream_timestep_warmup_bins = int(
+            getattr(memory_config, "packed_stream_timestep_warmup_bins", 0)
+        )
+        self._packed_stream_online_lookahead_rank = int(
+            getattr(memory_config, "packed_stream_online_lookahead_rank", 0)
+        )
+        self._training_prefetch_runtime = None
         self._stream_expert_artifact = getattr(memory_config, "weight_residency_strategy", "disabled") == "stream_disk"
         self._retain_mapped_expert_buffers = (
             self._stream_expert_artifact
@@ -401,6 +411,17 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             or self._packed_stream_backend not in {"staged", "direct_io", "io_uring"}
         ):
             raise ValueError("MAGI-2 expert lookahead requires a host-backed packed stream and a positive host cache.")
+        training_prefetch_enabled = any((
+            self._packed_stream_backward_oracle_depth,
+            self._packed_stream_timestep_warmup_bins,
+            self._packed_stream_online_lookahead_rank,
+        ))
+        if training_prefetch_enabled and (
+            not self._stream_expert_artifact or not self._packed_expert_state_path
+            or self._packed_stream_cache_bytes <= 0
+            or self._packed_stream_backend not in {"staged", "direct_io", "io_uring"}
+        ):
+            raise ValueError("MAGI-2 training prefetch requires a host-backed packed stream and a positive host cache.")
         self._compact_expert_lora = family.get("expert_compact_lora", False)
         if type(self._compact_expert_lora) is not bool:
             raise ValueError("MAGI-2 expert_compact_lora must be a boolean.")
@@ -828,6 +849,19 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             ):
                 raise ValueError("MAGI-2 expert lookahead requires uniformly packed expert stores.")
             attach_magi2_expert_lookahead(transformer, depth=lookahead_depth, max_experts=8)
+        if any((
+            self._packed_stream_backward_oracle_depth,
+            self._packed_stream_timestep_warmup_bins,
+            self._packed_stream_online_lookahead_rank,
+        )):
+            from mirai.core.models.magi2_preview.expert_lookahead import attach_magi2_training_prefetch
+
+            self._training_prefetch_runtime = attach_magi2_training_prefetch(
+                transformer,
+                oracle_depth=self._packed_stream_backward_oracle_depth,
+                timestep_bins=self._packed_stream_timestep_warmup_bins,
+                online_rank=self._packed_stream_online_lookahead_rank,
+            )
         if getattr(self, "_expert_router_backend", "torch") == "triton":
             from .router_triton import attach_inference_router
 
@@ -2250,7 +2284,20 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             ),
         )
         packed = self.data_proxy.process_input(model_input)
-        prediction = self.transformer(*packed)
+        runtime = self._training_prefetch_runtime
+        timestep_bin = None
+        prefetch_active = (
+            runtime is not None and bool(self.transformer.training) and torch.is_grad_enabled()
+        )
+        if prefetch_active and runtime.planner is not None:
+            timestep_bin = runtime.planner.bin_for_timestep(float(timestep.detach().float().mean().cpu()), 1.0)
+        if prefetch_active:
+            runtime.begin_step(timestep_bin)
+        try:
+            prediction = self.transformer(*packed)
+        finally:
+            if prefetch_active:
+                runtime.finish_step(timestep_bin)
         video, audio_prediction = self.data_proxy.process_output(prediction)
         self._last_audio_prediction = audio_prediction
         self._collect_routing_diagnostics()

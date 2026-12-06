@@ -37,13 +37,20 @@ def _warm_residual_experts(hidden, streams, future_layers, max_experts):
         if aliases is not None:
             groups = aliases.to(groups.device).index_select(0, groups)
         ids, counts = groups.unique(sorted=True, return_counts=True)
-        ids = ids[counts.argsort(descending=True, stable=True)[:max_experts]].tolist()
+        ids = ids[counts.argsort(descending=True, stable=True)[:max_experts]]
         keys = tuple(view)
         if not isinstance(store, Magi2PackedExpertStore):
             keys = tuple(key for key in keys if key.endswith(tuple(f"_{suffix}" for suffix in MAGI2_NF4_GROUP_FIELDS)))
         requests.update({view.prefix + key: ids for key in keys})
     if reader is not None:
-        reader.warm_expert_cache(requests)
+        async_ids = getattr(reader, "warm_expert_cache_async_ids", None)
+        if async_ids is not None:
+            async_ids(requests)
+        else:
+            reader.warm_expert_cache({
+                key: tuple(int(value) for value in ids.cpu().tolist())
+                for key, ids in requests.items()
+            })
 
 
 def attach_magi2_expert_lookahead(transformer, *, depth: int, max_experts: int):
@@ -56,3 +63,212 @@ def attach_magi2_expert_lookahead(transformer, *, depth: int, max_experts: int):
             _warm_residual_experts(hidden, layers[index].config_mhc.num_stream, future, max_experts)
 
     transformer.block._mirai_expert_lookahead = prefetch
+
+
+def _flatten_magi2_expert_ids(experts, indices):
+    heads = torch.arange(indices.shape[0], device=indices.device)[:, None, None]
+    groups = (indices + heads * experts.num_experts).flatten()
+    aliases = getattr(experts, "_mirai_expert_alias_indices", None)
+    if aliases is not None:
+        groups = aliases.to(groups.device).index_select(0, groups)
+    return torch.unique(groups, sorted=True)
+
+
+def _stream_sample(hidden, streams):
+    stride = max(1, (hidden.shape[0] + 31) // 32)
+    sampled = hidden[::stride].reshape(-1, streams, hidden.shape[-1] // streams)
+    return sampled.mean(dim=1), stride
+
+
+class Magi2TrainingPrefetchRuntime:
+    """Family adapter for the model-agnostic packed-stream training prefetchers."""
+
+    def __init__(self, transformer, *, oracle_depth: int, timestep_bins: int, online_rank: int) -> None:
+        from mirai.core.moe.runtime.training_prefetch import (
+            BackwardExpertOraclePrefetcher,
+            OnlineLookaheadRouterProbe,
+            TimestepExpertWarmupPlanner,
+        )
+
+        self.layers = tuple(transformer.block.layers)
+        self.transformer = transformer
+        self.oracle_depth = int(oracle_depth)
+        self.timestep_bins = int(timestep_bins)
+        self.online_rank = int(online_rank)
+        self.reader = None
+        experts_by_layer = []
+        for block_index, layer in enumerate(self.layers):
+            experts = getattr(layer.mlp, "moe_mlp", None)
+            if experts is None:
+                continue
+            store = magi2_expert_store(experts)
+            view = getattr(store, "_packed_range_reader", None)
+            if view is None:
+                continue
+            if self.reader is not None and self.reader is not view.reader:
+                raise RuntimeError("MAGI-2 training prefetch requires a shared packed range reader.")
+            self.reader = view.reader
+            experts_by_layer.append((block_index, len(experts_by_layer), experts, view))
+        if self.reader is None:
+            raise ValueError("MAGI-2 training prefetch requires packed range-backed expert stores.")
+        self.oracle = (
+            BackwardExpertOraclePrefetcher(self.reader, depth=oracle_depth, max_experts_per_layer=64)
+            if oracle_depth else None
+        )
+        self.planner = TimestepExpertWarmupPlanner(num_bins=timestep_bins) if timestep_bins else None
+        self.probes = {}
+        self._captured: dict[str, tuple[int, ...]] = {}
+        self._early_inputs: dict[int, tuple[torch.Tensor, int]] = {}
+        self._target_logits = {}
+        self._wrapped = []
+        self._step_active = False
+        for block_index, moe_index, experts, view in experts_by_layer:
+            if self.online_rank:
+                mlp_config = getattr(self.layers[block_index].mlp, "config", None)
+                residual_width = int(getattr(mlp_config, "hidden_size", experts.num_heads * experts.d_head))
+                self.probes[block_index] = OnlineLookaheadRouterProbe(
+                    residual_width,
+                    experts.num_experts,
+                    rank=online_rank,
+                    num_heads=experts.num_heads,
+                )
+            original_route = experts._route
+            had_prev_observer = hasattr(experts, "_mirai_router_logits_observer")
+            prev_observer = getattr(experts, "_mirai_router_logits_observer", None)
+
+            def route(x_heads, *, observe=True, _original=original_route, _block=block_index,
+                      _moe=moe_index, _experts=experts, _view=view):
+                result = _original(x_heads, observe=observe)
+                if observe and self._step_active:
+                    self._capture_route(_block, _moe, _experts, _view, result[1])
+                return result
+
+            def observe_logits(logits, _block=block_index, _experts=experts, _prev=prev_observer):
+                if _prev is not None:
+                    _prev(logits)
+                if self._step_active and self.online_rank and torch.is_grad_enabled() and _experts.training:
+                    self._target_logits[_block] = logits.detach()
+
+            experts._route = route
+            experts._mirai_router_logits_observer = observe_logits
+            if self.oracle is not None:
+                self.oracle.register_layer(moe_index, experts)
+            self._wrapped.append((experts, original_route, had_prev_observer, prev_observer))
+
+        self._had_prev_lookahead = hasattr(transformer.block, "_mirai_expert_lookahead")
+        self._prev_lookahead = getattr(transformer.block, "_mirai_expert_lookahead", None)
+        previous = self._prev_lookahead
+
+        def observe_input(index, hidden):
+            if previous is not None:
+                previous(index, hidden)
+            if self._step_active:
+                self.observe_layer_input(index, hidden)
+
+        transformer.block._mirai_expert_lookahead = observe_input
+
+    def observe_layer_input(self, index: int, hidden) -> None:
+        if not self._step_active or not self.online_rank or hidden.shape[0] == 0 or index + 1 >= len(self.layers):
+            return
+        streams = self.layers[index].config_mhc.num_stream
+        sample, stride = _stream_sample(hidden.detach(), streams)
+        target_layer = int(index) + 1
+        experts = getattr(self.layers[target_layer].mlp, "moe_mlp", None)
+        probe = self.probes.get(target_layer)
+        if experts is None or probe is None or sample.shape[-1] != probe.d_model:
+            return
+        self._early_inputs[target_layer] = (sample, stride)
+        if probe.snapshot()["online_updates"] == 0:
+            return
+        store = magi2_expert_store(experts)
+        view = getattr(store, "_packed_range_reader", None)
+        if view is None:
+            return
+        predicted = probe.predict_top_k(sample, min(8, experts.num_experts))
+        # _flatten_magi2_expert_ids expects [num_heads, tokens, k], matching CoreMultiHeadMoE._route.
+        groups = _flatten_magi2_expert_ids(experts, predicted.permute(1, 0, 2))
+        ids = tuple(int(value) for value in groups.cpu().tolist())
+        requests = self._requests_for_ids(view, store, ids)
+        self.reader.warm_expert_cache(requests)
+
+    def _capture_route(self, block_index, moe_index, experts, view, indices) -> None:
+        groups = _flatten_magi2_expert_ids(experts, indices.detach())
+        ids = tuple(int(value) for value in groups.cpu().tolist())
+        store = magi2_expert_store(experts)
+        requests = self._requests_for_ids(view, store, ids)
+        self._captured.update(requests)
+        if self.oracle is not None:
+            self.oracle.record(moe_index, requests)
+        probe = self.probes.get(block_index)
+        if probe is None or not torch.is_grad_enabled() or not experts.training:
+            self._target_logits.pop(block_index, None)
+            self._early_inputs.pop(block_index, None)
+            return
+        target = self._target_logits.pop(block_index, None)
+        early_pair = self._early_inputs.pop(block_index, None)
+        if target is None or early_pair is None:
+            return
+        early, stride = early_pair
+        target_rows = target.detach().permute(1, 0, 2)[::stride]
+        if early.shape[0] > 0 and early.shape[0] == target_rows.shape[0]:
+            probe.observe_and_update(early, target_rows)
+
+    @staticmethod
+    def _requests_for_ids(view, store, ids):
+        keys = tuple(view)
+        if not isinstance(store, Magi2PackedExpertStore):
+            keys = tuple(
+                key for key in keys if key.endswith(tuple(f"_{suffix}" for suffix in MAGI2_NF4_GROUP_FIELDS))
+            )
+        return {view.prefix + key: tuple(ids) for key in keys}
+
+    def begin_step(self, timestep_bin: int | None) -> None:
+        self._step_active = True
+        if self.oracle is not None:
+            self.oracle.reset()
+        self._captured.clear()
+        self._early_inputs.clear()
+        self._target_logits.clear()
+        if self.planner is not None and timestep_bin is not None:
+            self.planner.warm(self.reader, timestep_bin)
+
+    def finish_step(self, timestep_bin: int | None) -> None:
+        self._step_active = False
+        self._early_inputs.clear()
+        self._target_logits.clear()
+        if self.planner is not None and timestep_bin is not None and self._captured:
+            self.planner.record(timestep_bin, self._captured)
+
+    def detach(self) -> None:
+        self._step_active = False
+        if self.oracle is not None:
+            self.oracle.detach()
+        self._captured.clear()
+        self._early_inputs.clear()
+        self._target_logits.clear()
+        if self._had_prev_lookahead:
+            self.transformer.block._mirai_expert_lookahead = self._prev_lookahead
+        elif hasattr(self.transformer.block, "_mirai_expert_lookahead"):
+            delattr(self.transformer.block, "_mirai_expert_lookahead")
+        for experts, original, had_prev_observer, prev_observer in self._wrapped:
+            experts._route = original
+            if had_prev_observer:
+                experts._mirai_router_logits_observer = prev_observer
+            elif hasattr(experts, "_mirai_router_logits_observer"):
+                delattr(experts, "_mirai_router_logits_observer")
+        self._wrapped.clear()
+
+    def snapshot(self) -> dict[str, object]:
+        return {
+            "oracle": {} if self.oracle is None else self.oracle.snapshot(),
+            "timestep": {} if self.planner is None else self.planner.snapshot(),
+            "online": {index: probe.snapshot() for index, probe in self.probes.items()},
+        }
+
+
+def attach_magi2_training_prefetch(
+    transformer, *, oracle_depth: int = 0, timestep_bins: int = 0, online_rank: int = 0
+) -> Magi2TrainingPrefetchRuntime:
+    return Magi2TrainingPrefetchRuntime(
+        transformer, oracle_depth=oracle_depth, timestep_bins=timestep_bins, online_rank=online_rank,
+    )

@@ -2631,14 +2631,14 @@ def test_magi2_lookahead_warms_future_hosts_without_changing_routes(
     )
     reader = ranged["block.layers.0.mlp.moe_mlp"]._packed_range_reader.reader
     proceed = Event()
-    read = reader._read_slice_run
+    read = reader._read_slice_run_batch
 
-    def hold_read(*args):
+    def hold_read(*args, **kwargs):
         if not proceed.wait(timeout=5):
             raise TimeoutError("Test did not release the speculative read.")
-        return read(*args)
+        return read(*args, **kwargs)
 
-    monkeypatch.setattr(reader, "_read_slice_run", hold_read)
+    monkeypatch.setattr(reader, "_read_slice_run_batch", hold_read)
     input_rows = torch.randn(5, 2, 2, 128)
     residual = input_rows.mean(1)
     try:

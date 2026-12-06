@@ -6503,6 +6503,9 @@ cc -shared -fPIC mirai/core/models/compressed_weights/packed/packed_io_uring.c -
 export MIRAI_PACKED_IO_URING_LIBRARY="$PWD/libmirai_uring.so"
 ```
 
+
+`MIRAI_PACKED_IO_URING_MODE` is `legacy` by default. `fixed`, `fixed_sqpoll`, and `fixed_sqpoll_hugepages` retain the existing single registered window. `batch`, `batch_sqpoll`, and `batch_sqpoll_hugepages` use bounded split submit/finish read waves with one registered fixed slot per queue entry. `MIRAI_PACKED_IO_URING_DEPTH` selects the clamped queue depth in `2..256` and defaults to `64`. Batch reads label demand traffic as best-effort priority level 0 and cache warm-up as best-effort priority level 7 through unprivileged Linux `IOPRIO_CLASS_BE` bits; neither mode changes file offsets, payload trimming, or tensor values. These environment variables only select the optional Linux transport implementation and are not training configuration keys.
+
 Storage transport for explicit packed disk mode. `staged` uses the bounded POSIX→host→CUDA path. `gds` requires KvikIO's asynchronous `raw_read_async` cuFile API. Compatibility must be disabled, cuFile must report true GDS, every shard mount must support direct I/O, and every shard must have Mirai's validated 4 KiB layout. The export script pads safetensors header whitespace for `gds`. Artifacts without the aligned layout require re-export. Reads expand to aligned file/device ranges and trim to the exact tensor payload. Telemetry separates logical `gds_requested_bytes` from physical `gds_read_bytes` and reports overread/trim counts. Runtime is read-only. Alignment adds at most one sequential export rewrite per shard.
 
 ### `packed_stream_prefetch_depth`
@@ -6512,6 +6515,30 @@ Storage transport for explicit packed disk mode. `staged` uses the bounded POSIX
 - **Allowed / range:** `0..16`
 
 Bounded asynchronous request slots for canonical packed expert weights. `0` preserves the established disk or RAM demand path without allocating a ring or emitting prefetch telemetry. A positive depth submits the exact `w1`/`w3`/`w2` fields for the current routed expert chunk, keeps at most `depth` transfers active, queues at most `4 × depth` identities without allocating their payloads, deduplicates identical requests, and consumes them through the established device-transfer result. Packed export and import reject provider layouts that do not use this canonical SwiGLU tensor schema. Disk mode composes with staged or GDS transport. Pageable `ram` preload gathers fields into `depth` reusable contiguous host slots and issues one side-stream H2D per field; slots are reused only after their copy event completes and page locking stays inside the residual `max_pinned_host_gib` budget. `pinned` preload directly coalesces contiguous expert runs; fully fragmented requests bypass prefetch and preserve the per-expert transfer path. Preloaded H2D is enqueued inline to avoid worker-thread overhead. This is exact schedule-aware prefetch, not predicted routing, and creates no artifact writes or SSD cache.
+
+### `packed_stream_backward_oracle_depth`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `0..4`; positive values require `weight_residency_strategy = "stream_disk"`, `packed_stream_cache_gib > 0`, and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+
+Experimental exact backward oracle warmup for packed expert slices, derived from the split-phase prefetch scheduling in MiniMax-AI/MFlashKV. `0` is fully disabled. Positive values record only host-side expert-ID tuples during MAGI-2 training forward passes and, when backward reaches layer `l`, offer the exact IDs recorded for layers `l-1` through `l-depth` to the packed host cache. No autograd tensors are retained for routing metadata. The offers are bounded best-effort cache warm-up work; routes, tensor values, forward outputs, and gradients remain the demand-path values.
+
+### `packed_stream_timestep_warmup_bins`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `0..64`; positive values require `weight_residency_strategy = "stream_disk"`, `packed_stream_cache_gib > 0`, and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+
+Experimental rolling timestep-bucket warmup derived from MiniMax-AI/MFlashKV §6.3. `0` is fully disabled. Positive values partition normalized timesteps into that many buckets, retain a short rolling window of observed routed expert IDs per bucket, and offer the rolling top-frequency union for the current bucket to the packed host cache before the MAGI-2 training forward pass. This is advisory host warm-up only and does not alter routing or precision.
+
+### `packed_stream_online_lookahead_rank`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `0` or `4..128`; positive values require `weight_residency_strategy = "stream_disk"`, `packed_stream_cache_gib > 0`, and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+
+Experimental detached low-rank lookahead router probes derived from MiniMax-AI/MFlashKV §5.5. `0` is fully disabled. Positive values allocate rank-limited probe parameters per packed MAGI-2 MoE layer, train them with KL divergence only on detached early activations and detached target router logits, and use their predictions solely for best-effort host-cache warm-up. Probe optimizer updates are isolated from backbone, normalization, target-router, and LoRA parameters; no probe gradient enters the model.
 
 ### `packed_bitplane_streaming`
 

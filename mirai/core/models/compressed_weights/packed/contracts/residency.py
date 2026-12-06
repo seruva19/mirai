@@ -601,5 +601,142 @@ class PackedStatePinBudgetTests(unittest.TestCase):
         self.assertEqual(info["pinned_bytes"], total)
 
 
+class PackedStreamCacheReservationTests(unittest.TestCase):
+    def test_reservations_skip_eviction_and_restore_lru_capacity(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import (
+            PackedStreamHostCache, packed_stream_cache_key,
+        )
+
+        cache = PackedStreamHostCache(8)
+        key_a = packed_stream_cache_key("layer0", (0,), access="slice")
+        key_b = packed_stream_cache_key("layer0", (1,), access="slice")
+        value = (torch.ones(2, dtype=torch.float32),)
+        self.assertTrue(cache.put(key_a, value))
+        with cache.reservation([key_a]):
+            self.assertFalse(cache.put(key_b, value))
+            self.assertTrue(cache.contains(key_a))
+            self.assertEqual(cache.snapshot()["cache_reservation_skips"], 1)
+            self.assertEqual(cache.snapshot()["cache_reserved_keys"], 1)
+        self.assertTrue(cache.put(key_b, value))
+        snapshot = cache.snapshot()
+        self.assertEqual(snapshot["cache_active_reservations"], 0)
+        self.assertLessEqual(snapshot["cache_resident_bytes"], 16)
+
+    def test_worst_layer_valley_tracks_miss_rate_and_bytes(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import (
+            PackedStreamHostCache, packed_stream_cache_key,
+        )
+
+        cache = PackedStreamHostCache(1024)
+        shallow = packed_stream_cache_key("shallow", (0,), access="slice")
+        deep = packed_stream_cache_key("deep", (0,), access="slice")
+        tensor = (torch.ones(1),)
+        cache.put(shallow, tensor)
+        cache.get(shallow, miss_bytes=4)
+        cache.get(deep, miss_bytes=128)
+        cache.get(deep, miss_bytes=128)
+        layers = cache.layer_snapshot()
+        self.assertEqual(layers["deep"]["misses"], 2)
+        self.assertEqual(layers["deep"]["miss_bytes"], 256)
+        snapshot = cache.snapshot()
+        self.assertEqual(snapshot["worst_layer_key"], "deep")
+        self.assertEqual(snapshot["worst_layer_miss_rate"], 1.0)
+        self.assertEqual(snapshot["worst_layer_miss_bytes"], 256)
+
+
+class IoUringBatchBridgeContractTests(unittest.TestCase):
+    def test_mock_batch_bridge_waves_priority_and_trimming(self) -> None:
+        import ctypes
+        import threading
+        from types import SimpleNamespace
+
+        from mirai.core.models.compressed_weights.packed.packed_stream_io import IoUringPackedShardReader
+
+        payload = bytes(((index * 17) ^ (index >> 8)) % 256 for index in range(8192))
+        slots = (ctypes.c_ubyte * (2 * 4096))()
+        slot_addresses = [ctypes.addressof(slots), ctypes.addressof(slots) + 4096]
+        calls = []
+
+        class Bridge:
+            def mirai_uring_fixed_slot(self, _handle, slot_index):
+                return slot_addresses[int(slot_index)]
+
+            def mirai_uring_read_batch(self, _handle, ops, count, use_fixed):
+                if int(use_fixed) != 1:
+                    raise AssertionError("fixed batch flag missing")
+                total = int(count)
+                for start in range(0, total, 2):
+                    wave = min(2, total - start)
+                    calls.append((wave, [int(ops[start + index].ioprio) for index in range(wave)]))
+                    for index in range(start, start + wave):
+                        op = ops[index]
+                        ctypes.memmove(op.buffer, payload[op.offset:op.offset + op.length], op.length)
+                        op.result = op.length
+                return 0
+
+        reader = IoUringPackedShardReader.__new__(IoUringPackedShardReader)
+        reader.alignment = SimpleNamespace(file_size=len(payload), alignment_bytes=4096)
+        reader.fd = 7
+        reader.mode = "batch"
+        reader._bridge = Bridge()
+        reader._handle = None
+        reader._ring_lock = threading.Lock()
+        reader._batch_available = True
+        reader._fixed_slots = 2
+        reader._fixed_slot_bytes = 4096
+        reader._queue_depth = 2
+        reader._batch_ops = 0
+        reader._batch_waves = 0
+        reader._stats_lock = threading.Lock()
+        reader._read_ops = 0
+        reader._read_bytes = 0
+        reader._read_seconds = 0.0
+        targets = [memoryview(bytearray(4)) for _ in range(3)]
+        offsets = [4099, 4101, 3]
+        physical = reader.readinto_batch(list(zip(targets, offsets)), priority="low")
+        self.assertEqual([len(item) for item in targets], [4, 4, 4])
+        self.assertTrue(all(count > 4 for count in physical))
+        for target, offset in zip(targets, offsets):
+            self.assertEqual(bytes(target), payload[offset:offset + 4])
+        self.assertEqual([wave for wave, _ in calls], [2, 1])
+        expected_low_ioprio = (2 << 13) | 7
+        self.assertTrue(all(value == expected_low_ioprio for _wave, priorities in calls for value in priorities))
+        self.assertEqual(reader._batch_ops, 3)
+        self.assertEqual(reader._batch_waves, 2)
+        calls.clear()
+        high_target = memoryview(bytearray(4))
+        reader.readinto_batch([(high_target, 3)], priority="high")
+        self.assertEqual(bytes(high_target), payload[3:7])
+        self.assertEqual(calls, [(1, [(2 << 13) | 0])])
+        # Non-batch modes must remain isolated on their existing readinto path.
+        calls.clear()
+        reader.mode = "fixed"
+        scalar_calls = []
+        reader.readinto = lambda buf, off: (scalar_calls.append(off), len(buf))[1]
+        reader.readinto_batch([(memoryview(bytearray(4)), 12)], priority="high")
+        self.assertEqual(calls, [])
+        self.assertEqual(scalar_calls, [12])
+
+
+class PackedStreamAsyncWarmIdTests(unittest.TestCase):
+    def test_cpu_expert_ids_delegate_to_normal_warmup(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+
+        mapping = StreamingPackedTensorMapping.__new__(StreamingPackedTensorMapping)
+        received = []
+
+        def warm(requests):
+            received.append(requests)
+            return True
+
+        mapping.warm_expert_cache = warm
+        accepted = mapping.warm_expert_cache_async_ids({
+            "layer:W_gate": torch.tensor([3, 1, 3], dtype=torch.int32),
+            "layer:W_up": (2,),
+        })
+        self.assertTrue(accepted)
+        self.assertEqual(received, [{"layer:W_gate": (3, 1, 3), "layer:W_up": (2,)}])
+
+
 if __name__ == "__main__":
     unittest.main()

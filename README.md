@@ -270,6 +270,8 @@ configuration and compatibility rules are documented in
 - **Measured HOT/STAGE expert cache** — Splits demand and prefetch expert caches ranked by profiled transfer time per byte (experimental). [(paper)](https://arxiv.org/abs/2609.38090) [(paper)](https://arxiv.org/abs/2611.31869)
 - **Learned expert prefetch** — Checkpointed joint cache scorers prefetching pinned expert weights without altering native routes (experimental). [(paper)](https://arxiv.org/abs/2609.04895)
 - **Window-budgeted expert prefetch** — Adjacent-layer predictor and measured transfer window scheduling pinned CPU expert weights into device cache (experimental). [(paper)](https://arxiv.org/abs/2607.24787)
+- **Packed-stream training prefetch** — Default-off exact backward-oracle, rolling timestep-union, and detached low-rank lookahead host-cache warm-up for packed MAGI-2 experts (experimental). Derived in part from MiniMax-AI/MFlashKV.
+- **Batched io_uring packed reads** — Optional Linux batched read waves with bounded queue depth, fixed registered slots, and QoS labels for packed expert streaming (experimental).
 - **Cache-coverage auxiliary training** — Temporal or spatial-temporal scorers trained alongside native Top-K MoE routing (experimental).
 - **CECAR baseline trace calibration** — Records native expert accesses and fits a lineage-bound reuse predictor for experimental routing (experimental). [(paper)](https://arxiv.org/abs/2611.20119)
 

@@ -2794,6 +2794,9 @@ class CoreMultiHeadMoE(nn.Module):
             gate = self.gate.view(num_heads, self.num_experts, self.d_head).float()
             router_logits = torch.einsum("shd,hed->hse", x_heads.float(), gate)
         expert_bias = self.router.expert_bias.view(num_heads, self.num_experts)
+        logits_observer = getattr(self, "_mirai_router_logits_observer", None)
+        if observe and logits_observer is not None:
+            logits_observer(router_logits)
         candidates = self._mirai_router_candidates if self.training else None
         if candidates is not None:
             candidates = candidates.to(router_logits.device)
