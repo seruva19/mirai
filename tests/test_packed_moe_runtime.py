@@ -1,0 +1,353 @@
+import pytest
+import torch
+
+from mirai.config.schema import ConfigError, MemoryConfig
+from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import packed_grouped_swiglu
+from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import (
+    probe_sm120_native_fp4_support,
+    sm120_grouped_forward_w4a16_backward,
+)
+from mirai.core.models.magi2_preview.grouped_moe import Magi2GroupedMoEPlan, Magi2QuantizedGroupedMoEBackend
+from mirai.core.models.magi2_preview.packed_mlp_graph import PackedComputeIslandGraph
+from mirai.core.models.magi2_preview.quantized_experts import MAGI2_NF4_STORE_ATTR, Magi2PackedExpertStore
+from mirai.core.moe.runtime.autotune_warmup import (
+    PACKED_GROUPED_GEMM_FORMATS,
+    PackedGroupedGemmWarmupProblem,
+    warmup_persistent_packed_grouped_gemm,
+)
+from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
+
+
+def _store():
+    rng = torch.Generator().manual_seed(7)
+    store = Magi2PackedExpertStore(num_groups=3, quant_format="int4")
+    for key in ("W_gate", "W_up", "W_down"):
+        shape = (3, 5, 4) if key == "W_down" else (3, 4, 5)
+        store.quantize_dense(key, torch.randn(shape, generator=rng) * 0.3)
+    return store
+
+
+def test_packed_config_defaults_and_types():
+    memory = MemoryConfig()
+    assert MoEOptimizationPolicy.from_memory_config(memory) == MoEOptimizationPolicy()
+    memory = MemoryConfig(moe_packed_backward=" TRITON_W4A16_FUSED ", moe_activation_quant=" FP8_E4M3 ")
+    assert memory.moe_packed_backward == "triton_w4a16_fused"
+    assert memory.moe_activation_quant == "fp8_e4m3"
+    for key in ("moe_packed_autotune_warmup", "moe_capture_packed_compute_island"):
+        with pytest.raises(ConfigError, match=key):
+            MemoryConfig(**{key: 1})
+
+
+@pytest.mark.parametrize("with_lora", [False, True])
+def test_magi2_fused_packed_backward_matches_reference(with_lora):
+    from mirai.core.models.magi2_preview.expert_lora import Magi2ExpertLoRA
+
+    torch.manual_seed(19)
+    module = torch.nn.Module()
+    setattr(module, MAGI2_NF4_STORE_ATTR, _store())
+    if with_lora:
+        adapters = torch.nn.ModuleDict({
+            key: Magi2ExpertLoRA(
+                in_features=5 if key == "W_down" else 4,
+                out_features=4 if key == "W_down" else 5,
+                num_experts=3, rank=2, alpha=2, adapter_name=key,
+            ) for key in ("W_gate", "W_up", "W_down")
+        })
+        module._mirai_expert_lora = adapters
+        with torch.no_grad():
+            for adapter in adapters.values():
+                adapter.lora_b.normal_()
+    rows = torch.randn(4, 1, 4, requires_grad=True)
+    router = torch.randn(4, 1, requires_grad=True)
+    ends = torch.tensor([1, 1, 4], dtype=torch.int32)
+    order = torch.tensor([1, 0, 3, 2])
+    reference = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan())
+    fused = Magi2QuantizedGroupedMoEBackend(
+        Magi2GroupedMoEPlan(moe_packed_backward="triton_w4a16_fused"),
+        fused_int4=True, expert_autograd="segmented_recompute",
+    )
+
+    def evaluate(backend):
+        out = backend.branch_features(module, rows, order, ends, "bmm", "bmm")
+        gradients = torch.autograd.grad((out * router.sigmoid()).sum(), (rows, router, *module.parameters()))
+        return out, gradients
+
+    expected, expected_grads = evaluate(reference)
+    actual, actual_grads = evaluate(fused)
+    torch.testing.assert_close(actual, expected)
+    for grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(grad, expected_grad)
+
+
+def test_packed_swiglu_uses_only_input_and_ends_for_recompute():
+    rng = torch.Generator().manual_seed(5)
+    w_gate_up = torch.randn(3, 12, generator=rng, dtype=torch.float64)
+    w_down = torch.randn(6, 3, generator=rng, dtype=torch.float64)
+    x = torch.randn(5, 3, generator=rng, dtype=torch.float64, requires_grad=True)
+    ends = torch.tensor([5], dtype=torch.int32)
+
+    def project(value, key, *, transposed):
+        weight = w_gate_up if key == "W_gate_up" else w_down
+        return value @ (weight.T if transposed else weight)
+
+    out = packed_grouped_swiglu(x, ends, project, gate_up_key="W_gate_up")
+    assert out.grad_fn.saved_tensors == (x, ends)
+    gate, up = (x @ w_gate_up).chunk(2, dim=-1)
+    expected = (torch.nn.functional.silu(gate) * up) @ w_down
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(torch.autograd.grad(out.sum(), x)[0], torch.autograd.grad(expected.sum(), x)[0])
+
+
+@pytest.mark.parametrize("with_lora", [False, True])
+def test_segmented_swiglu_recomputes_native_forward_point(with_lora):
+    x = torch.tensor([[0.7, -1.2]], dtype=torch.float64, requires_grad=True)
+    ends = torch.tensor([1], dtype=torch.int32)
+    lora_scale = x.new_tensor(0.3, requires_grad=True)
+    exact_scales = {"W_gate": 1.5, "W_up": 0.6, "W_down": 0.8}
+    native_scales = {"W_gate": -0.5, "W_up": 2.0, "W_down": -1.1}
+    native_calls = []
+    transposes = []
+
+    def project(value, key, *, transposed):
+        assert transposed
+        transposes.append(key)
+        return value * exact_scales[key]
+
+    def native(value, key):
+        native_calls.append(key)
+        return value * native_scales[key]
+
+    def lora(value, key):
+        return value * lora_scale if key == "W_down" else None
+
+    def reference(value, key):
+        exact = value * exact_scales[key]
+        return value.detach() * native_scales[key] + (exact - exact.detach())
+
+    out = packed_grouped_swiglu(x, ends, project, forward_fn=native, lora_fn=lora if with_lora else None)
+    assert native_calls == ["W_gate", "W_up", "W_down"]
+    hidden = torch.nn.functional.silu(reference(x, "W_gate")) * reference(x, "W_up")
+    expected = reference(hidden, "W_down")
+    if with_lora:
+        expected = expected + lora(hidden, "W_down")
+    inputs = (x, lora_scale) if with_lora else (x,)
+    torch.testing.assert_close(out, expected)
+    actual_grads = torch.autograd.grad(out.sum(), inputs)
+    torch.testing.assert_close(actual_grads, torch.autograd.grad(expected.sum(), inputs))
+    assert native_calls[3:5] == ["W_gate", "W_up"]
+    assert sorted(transposes) == sorted(exact_scales)
+
+
+@pytest.mark.parametrize("activation_quant", ["fp8_e4m3", "nvfp4"])
+def test_paged_graph_backend_rejects_native_activation_quantization(activation_quant):
+    from mirai.core.models.magi2_preview.packed_mlp_graph import Magi2PackedPageBinding
+
+    binding = object.__new__(Magi2PackedPageBinding)
+    binding.activation_backend = "torch"
+    with pytest.raises(ValueError, match="Paged MAGI graphs require moe_activation_quant='none'"):
+        Magi2QuantizedGroupedMoEBackend(
+            Magi2GroupedMoEPlan(moe_activation_quant=activation_quant),
+            fused_fp4=True, persistent_packed=True, paged_graph_provider=binding,
+        )
+
+
+def test_sm120_forward_seam_has_exact_backward():
+    probe = probe_sm120_native_fp4_support("cpu")
+    assert not probe.supported
+    assert "sm_120a" in probe.reason and "PTX" in probe.reason
+    x = torch.tensor([[2.0, 3.0]], requires_grad=True)
+    with pytest.raises(ValueError, match="opt-in"):
+        sm120_grouped_forward_w4a16_backward(x, activation_quant="nvfp4", forward_fn=lambda x: x * 2)
+    y = sm120_grouped_forward_w4a16_backward(
+        x, activation_quant="nvfp4", allow_training_forward=True,
+        forward_fn=lambda x: x * 2, backward_w4a16_fn=lambda grad: grad * 3,
+    )
+    torch.testing.assert_close(y, x * 2)
+    torch.testing.assert_close(torch.autograd.grad(y.sum(), x)[0], torch.full_like(x, 3))
+
+
+@pytest.mark.parametrize("failed_format", ["mxfp4", "nvfp4"])
+def test_flashinfer_smoke_probe_and_dispatch_are_pair_specific(monkeypatch, failed_format):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from mirai.core.models.compressed_weights.quantization import sm120_grouped_fp4 as sm120
+
+    def import_provider(name):
+        if name == "flashinfer.gemm":
+            return SimpleNamespace(
+                group_gemm_mxfp8_mxfp4_nt_groupwise=lambda: None,
+                group_gemm_nvfp4_nt_groupwise=lambda: None,
+            )
+        if name.endswith("_gluon"):
+            return SimpleNamespace(run_nvfp4_mixed_q16=lambda: None)
+        raise ImportError(name)
+
+    pending = []
+    synchronized = []
+
+    def launch(*args):
+        meta = args[-2]
+        pending.append(meta.format)
+
+    def synchronize(device):
+        fmt = pending.pop()
+        synchronized.append((device.index, fmt))
+        if fmt == failed_format:
+            raise RuntimeError("mock kernel launch failed")
+
+    def cpu_factory(factory):
+        def allocate(*args, **kwargs):
+            if isinstance(kwargs.get("device"), torch.device) and kwargs["device"].type == "cuda":
+                kwargs["device"] = "cpu"
+            return factory(*args, **kwargs)
+
+        return allocate
+
+    monkeypatch.setattr(torch, "ones", cpu_factory(torch.ones))
+    monkeypatch.setattr(torch, "zeros", cpu_factory(torch.zeros))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (12, 0))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    monkeypatch.setattr(sm120, "import_module", import_provider)
+    monkeypatch.setattr(sm120, "_flashinfer_forward", launch)
+    monkeypatch.setattr(sm120, "_flashinfer_nvfp4_forward", launch)
+    monkeypatch.setattr(sm120, "_native_nvfp4_forward", lambda *args: pending.append("gluon"))
+
+    x = torch.empty((1, 128))
+    ends = torch.tensor([1])
+    payload = SimpleNamespace(meta=SimpleNamespace(format=failed_format))
+    activation_quant = "fp8_e4m3" if failed_format == "mxfp4" else "nvfp4"
+    with monkeypatch.context() as dispatch:
+        dispatch.setattr(sm120, "grouped_mxfp8_mxfp4_flashinfer_sm120", lambda *_: pytest.fail("unverified MX"))
+        dispatch.setattr(sm120, "grouped_nvfp4_flashinfer_sm120", lambda *_: pytest.fail("unverified NV"))
+        try:
+            probe = probe_sm120_native_fp4_support("cuda:0")
+            assert probe.flashinfer_mxfp8_mxfp4_available == (failed_format != "mxfp4")
+            assert probe.flashinfer_nvfp4_available == (failed_format != "nvfp4")
+            assert probe.flashinfer_available
+            sm120._probe_sm120_native_fp4.cache_clear()
+            assert probe_sm120_native_fp4_support("cuda:0") == probe
+            probe_sm120_native_fp4_support("cuda:1")
+            assert [item for item in synchronized if item[1] != "gluon"] == [
+                (0, "mxfp4"), (0, "nvfp4"), (1, "mxfp4"), (1, "nvfp4"),
+            ]
+            dispatch.setattr(sm120, "probe_sm120_native_fp4_support", lambda _: probe)
+            with pytest.raises(RuntimeError, match="provider"):
+                sm120_grouped_forward_w4a16_backward(x, payload, ends, activation_quant=activation_quant)
+        finally:
+            sm120._probe_sm120_native_fp4.cache_clear()
+            sm120._smoke_flashinfer.cache_clear()
+
+
+def test_packed_warmup_covers_formats_and_routing_patterns():
+    seen = set()
+
+    def runner(problem, x, fields, ends, *, transposed, distribution):
+        assert ends[-1] == x.shape[0]
+        counts = ends.diff(prepend=ends.new_zeros(1))
+        if distribution == "skewed":
+            assert counts[0] == 24
+        else:
+            assert counts.count_nonzero() <= 4
+        assert all(field.shape[0] == 16 for field in fields)
+        assert x.shape[1] == (problem.out_features if transposed else problem.in_features)
+        seen.add((problem.quant_format, transposed, distribution))
+
+    problems = [PackedGroupedGemmWarmupProblem(fmt, 16, 16, 32, (32,)) for fmt in PACKED_GROUPED_GEMM_FORMATS]
+    assert warmup_persistent_packed_grouped_gemm(problems, runner=runner) == {
+        "problems": 6, "launches": 24, "distributions": 2,
+    }
+    assert len(seen) == 24
+
+
+def test_compute_island_stages_disk_fields_before_capture_and_replay():
+    from contextlib import contextmanager
+
+    store = _store()
+    inside = False
+    reads = []
+
+    class Reader:
+        @contextmanager
+        def borrow_packed_fields(self, names, ids, *, device):
+            assert not inside
+            reads.append(tuple(names))
+            yield tuple(getattr(store, name)[list(ids)].to(device) for name in names)
+
+        def __contains__(self, name):
+            return name in store._buffers
+
+    def capture(execute):
+        def replay():
+            nonlocal inside
+            inside = True
+            try:
+                execute()
+            finally:
+                inside = False
+        replay()
+        return replay
+
+    graph = PackedComputeIslandGraph(2, capture_runner=capture)
+    store._packed_range_reader = Reader()
+    for count in (3, 4, 5, 9, 3):
+        x = torch.randn((count, 4))
+        ends = torch.tensor([1, 1, count], dtype=torch.int32)
+        with torch.no_grad():
+            module = torch.nn.Module()
+            setattr(module, MAGI2_NF4_STORE_ATTR, store)
+            backend = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan(moe_packed_backward="triton_w4a16_fused"))
+            expected = backend.branch_features(module, x[:, None, :], torch.arange(count), ends, "bmm", "bmm")
+        torch.testing.assert_close(graph.run(store, x, ends), expected)
+    assert graph.stats == {"captures": 4, "replays": 5, "io_stages": 5, "active_buckets": 2}
+    assert len(reads) == 30
+    with pytest.raises(ValueError, match="SM120"):
+        PackedComputeIslandGraph(activation_quant="nvfp4", capture_runner=capture)
+
+
+def test_compute_island_retains_workspace_until_eviction_or_close(monkeypatch):
+    import weakref
+
+    from mirai.core.models.magi2_preview import packed_mlp_graph
+
+    workspaces = []
+
+    def execute(_store, _layout, _slots, _rows, _ends, _backend, workspace, **_kwargs):
+        workspaces.append(weakref.ref(workspace))
+        return workspace.output.zero_()
+
+    def capture(operation):
+        operation()
+        return lambda: None
+
+    class Completion:
+        def __init__(self, workspace_ref):
+            self.workspace_ref = workspace_ref
+            self.synchronized = False
+
+        def synchronize(self):
+            assert self.workspace_ref() is not None
+            self.synchronized = True
+
+    monkeypatch.setattr(packed_mlp_graph, "_execute_packed_mlp", execute)
+    graph = PackedComputeIslandGraph(1, capture_runner=capture)
+    store = _store()
+
+    def run(count):
+        graph.run(store, torch.ones(count, 4), torch.tensor([1, 1, count], dtype=torch.int32))
+        entry = next(iter(graph._entries.values()))
+        assert entry.workspace is workspaces[-1]()
+        entry.done = Completion(workspaces[-1])
+        return entry.done
+
+    first = run(2)
+    assert workspaces[0]() is not None
+    second = run(4)
+    assert first.synchronized and workspaces[0]() is None
+    assert workspaces[1]() is not None
+    graph.close()
+    assert second.synchronized and workspaces[1]() is None
+    assert graph.stats["active_buckets"] == 0
+

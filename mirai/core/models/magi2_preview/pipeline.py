@@ -655,6 +655,18 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._refine_settings: Magi2RefineSettings | None = None
         self._residency_request: Magi2ResidencyRequest | None = None
         self._refiner_residency_request: Magi2ResidencyRequest | None = None
+        if any((
+            getattr(memory_config, "moe_packed_backward", "reference") != "reference",
+            getattr(memory_config, "moe_activation_quant", "none") != "none",
+            getattr(memory_config, "moe_capture_packed_compute_island", False),
+        )):
+            policy = MoEOptimizationPolicy.from_memory_config(memory_config)
+            if self._expert_stores:
+                self.configure_moe_optimization_policy(policy)
+            elif not self._quantizes_experts_on_load() and self._frozen_weight_quantization in {"", "none", "off", "disabled"}:
+                raise ValueError("The packed MoE execution policy requires packed MAGI-2 experts.")
+            else:
+                self._moe_optimization_policy = policy
 
     @staticmethod
     def _build_audio_noise_generator(seed: int | None) -> torch.Generator:
@@ -1335,6 +1347,34 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         for parameter in self.transformer.parameters():
             return parameter.device
         return None
+
+    def packed_grouped_gemm_warmup_problems(self, row_buckets, *, dtype):
+        from mirai.core.moe.runtime.autotune_warmup import (
+            PACKED_GROUPED_GEMM_FORMATS,
+            PackedGroupedGemmWarmupProblem,
+        )
+
+        from .quantized_experts import MAGI2_FUSED_GATE_UP
+
+        problems = {}
+        for _, module in iter_magi2_moe_layers(self.transformer):
+            store = magi2_expert_store(module)
+            if store is None or store.quant_format not in PACKED_GROUPED_GEMM_FORMATS:
+                continue
+            span = store.cuda_arena_group_span(dtype)
+            group_counts = {span, store.num_groups % span} - {0}
+            if getattr(module, "_mirai_expert_lora", None) is not None:
+                group_counts = {1}
+            keys = (MAGI2_FUSED_GATE_UP, "W_down") if store.has_fused_gate_up else ("W_gate", "W_up", "W_down")
+            for key in keys:
+                _, width_in, width_out = store.expert_weight_shape(key)
+                for groups in sorted(group_counts):
+                    problem = PackedGroupedGemmWarmupProblem(
+                        store.quant_format, groups, width_in, width_out, row_buckets,
+                        transposed_storage=store.has_native_fp4_layout,
+                    )
+                    problems[problem] = None
+        return tuple(problems)
 
     def get_expert_tensor_specs(self) -> list[ExpertTensorSpec]:
         """Declare the router projection and the three routed tensors per layer.
@@ -2076,6 +2116,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         from .packed_mlp_graph import Magi2PackedPageBinding
         from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
 
+        if self._moe_optimization_policy.moe_activation_quant != "none":
+            raise ValueError("Paged MAGI graphs require moe_activation_quant='none'.")
         if type(direct_fp4) is not bool:
             raise ValueError("MAGI-2 direct_fp4 must be a boolean.")
         if direct_fp4 and getattr(self, "_sampler_graph_mode", "off") == "required":

@@ -497,11 +497,11 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     )
     _check(
         _warmup_rows == 0
+        or config.memory.moe_packed_autotune_warmup is True
         or str(config.memory.moe_dispatch).strip().lower() == "triton_persistent"
         or str(config.memory.moe_gemm_backend).strip().lower() == "persistent",
         "memory.moe_autotune_warmup_rows > 0 requires "
-        "memory.moe_dispatch='triton_persistent' or "
-        "memory.moe_gemm_backend='persistent'.",
+        "persistent grouped GEMM or memory.moe_packed_autotune_warmup=true.",
     )
     _gemm_backends = {"auto", "bmm", "persistent", "torch_grouped", "deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120"}
     _check(
@@ -858,6 +858,10 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         MoEOptimizationPolicy.from_memory_config(config.memory)
     except ValueError as exc:
         errors.append(str(exc))
+    _check(
+        not config.memory.moe_capture_packed_compute_island or config.memory.moe_activation_quant == "none",
+        "Packed compute-island graph capture requires memory.moe_activation_quant='none'.",
+    )
     _check(not config.adapter.pact_nvfp4_compiled_backward or config.adapter.pact_nvfp4_dataflow,
            "PACT compiled backward requires the PACT dataflow.")
     if config.adapter.pact_nvfp4_dataflow:

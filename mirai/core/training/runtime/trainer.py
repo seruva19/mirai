@@ -19,6 +19,7 @@ from mirai.core.moe.runtime.specs import (
 )
 from mirai.core.moe.runtime.autotune_warmup import (
     grouped_gemm_warmup_problems,
+    warmup_persistent_packed_grouped_gemm,
     warmup_persistent_grouped_gemm,
 )
 from mirai.core.training.runtime.contract import ALLOWED_ADAPTER_TYPES
@@ -144,6 +145,8 @@ def initialize_trainer_runtime(*, config: TrainingConfig, pipeline: Any) -> Trai
             raise ValueError("The model provider does not support hybrid FP4 selected experts.")
         pipeline.configure_hybrid_fp4_selected_experts(fp4_mode.removesuffix("_hybrid"))
     _warmup_moe_autotune(config=config, pipeline=pipeline)
+    if config.memory.moe_packed_autotune_warmup:
+        _warmup_packed_moe(config=config, pipeline=pipeline)
     pipeline.train()
     compilation_session = prepare_training_compilation(
         pipeline=pipeline,
@@ -180,6 +183,8 @@ def _warmup_moe_autotune(*, config: TrainingConfig, pipeline: Any) -> None:
     dispatch = str(getattr(config.memory, "moe_dispatch", "vectorized"))
     gemm = str(getattr(config.memory, "moe_gemm_backend", "auto"))
     if dispatch != "triton_persistent" and gemm != "persistent":
+        if config.memory.moe_packed_autotune_warmup:
+            return
         raise ValueError(
             "memory.moe_autotune_warmup_rows requires "
             "memory.moe_dispatch='triton_persistent' or "
@@ -192,6 +197,18 @@ def _warmup_moe_autotune(*, config: TrainingConfig, pipeline: Any) -> None:
             "MoE autotune warm-up requires provider-declared routed expert tensors."
         )
     warmup_persistent_grouped_gemm(problems)
+
+
+def _warmup_packed_moe(*, config: TrainingConfig, pipeline: Any) -> None:
+    if torch is None or not torch.cuda.is_available():
+        return
+    rows = config.memory.moe_autotune_warmup_rows
+    buckets = (1 << (rows - 1).bit_length(),) if rows > 0 else (16, 64, 256)
+    describe = getattr(pipeline, "packed_grouped_gemm_warmup_problems", None)
+    problems = describe(buckets, dtype=torch.bfloat16) if describe is not None else ()
+    if not problems:
+        raise ValueError("Packed MoE autotune warmup requires provider-declared supported packed expert stores.")
+    warmup_persistent_packed_grouped_gemm(problems)
 
 
 def _build_memory_feature_notes(

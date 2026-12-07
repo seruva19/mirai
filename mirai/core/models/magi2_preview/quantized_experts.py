@@ -964,15 +964,18 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             nvfp4_scale_rule=self.nvfp4_scale_rule if self.quant_format == "nvfp4" else "standard",
         )
 
-    def fused_packed_projection(self, key, start, stop, x, ends, *, max_group_rows, transposed, group_ids=None, persistent=False):
+    def fused_packed_projection(self, key, start, stop, x, ends, *, max_group_rows, transposed, group_ids=None, persistent=False,
+                                allow_cpu_reference=False, use_tuned=False):
         with ExitStack() as leases:
             packed = self._packed_segment(key, start, stop, device=x.device, group_ids=group_ids, leases=leases)
             return self.fused_packed_projection_from_fields(
                 key, packed, x, ends, max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
+                allow_cpu_reference=allow_cpu_reference, use_tuned=use_tuned,
             )
 
     def fused_packed_projection_from_fields(
         self, key, packed, x, ends, *, max_group_rows, transposed, persistent=False, out=None, tile_ends=None,
+        allow_cpu_reference=False, use_tuned=False,
     ):
         """Project from explicit packed fields with the store's codec and layout."""
         from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import (
@@ -980,25 +983,48 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         )
 
         _, rows, columns = self.expert_weight_shape(key)
+        if x.device.type == "cpu" and allow_cpu_reference:
+            weights = self._dequantize_segment(key, packed, dtype=x.dtype, device=x.device)
+            boundaries = [0, *ends.tolist()]
+            result = torch.cat([
+                x[start:stop] @ (weight.T if transposed else weight)
+                for weight, start, stop in zip(weights, boundaries[:-1], boundaries[1:], strict=True)
+            ]) if ends.numel() else x.new_empty((0, rows if transposed else columns))
+            if out is not None:
+                return out.copy_(result)
+            return result
         if self.quant_format == "int4":
             return grouped_int4_projection(
                 x, *packed, ends, columns=rows if transposed else columns,
                 max_group_rows=max_group_rows, transposed=transposed, persistent=persistent, out=out,
-                tile_ends=tile_ends,
+                tile_ends=tile_ends, use_tuned=use_tuned,
             )
         if self.quant_format in MAGI2_FUSED_GGUF_FORMATS:
             return grouped_gguf_projection(
                 x, packed[0], ends, columns=rows if transposed else columns,
                 max_group_rows=max_group_rows, transposed=transposed, format=self.quant_format, persistent=persistent,
-                out=out, tile_ends=tile_ends,
+                out=out, tile_ends=tile_ends, use_tuned=use_tuned,
             )
         if self.quant_format not in {"nvfp4", "mxfp4"}:
             raise Magi2QuantizedExpertError("The packed format has no fused projection.")
         return grouped_fp4_projection(
             x, *packed, ends, columns=rows if transposed else columns, max_group_rows=max_group_rows,
             transposed_storage=self.has_native_fp4_layout != transposed, format=self.quant_format, persistent=persistent,
-            out=out, tile_ends=tile_ends,
+            out=out, tile_ends=tile_ends, use_tuned=use_tuned,
         )
+
+    def native_grouped_activation_projection(self, key, start, stop, x, ends, *, group_ids, activation_quant):
+        from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import (
+            GroupedFP4Payload,
+            sm120_grouped_forward_w4a16_backward,
+        )
+
+        if not self.has_native_fp4_layout or (activation_quant == "nvfp4" and self.quant_format != "nvfp4"):
+            raise Magi2QuantizedExpertError("Native sm_120a activation quantization requires compatible contraction-major FP4 weights.")
+        with ExitStack() as leases:
+            fields = self._packed_segment(key, start, stop, device=x.device, group_ids=group_ids, leases=leases)
+            payload = GroupedFP4Payload(*fields, self._fp4_meta(self.expert_weight_shape(key)[1:]), self.nvfp4_scale_rule)
+            return sm120_grouped_forward_w4a16_backward(x, payload, ends, activation_quant=activation_quant)
 
     def _packed_segment(self, key, group_start, group_stop, *, device, group_ids=None, leases=None):
         self._require_loaded(key)

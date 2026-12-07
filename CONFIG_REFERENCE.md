@@ -7203,6 +7203,35 @@ rejected. No memory or latency improvement is claimed without the
 `relay_recompute_gpu` peak probe. `segmented_recompute` remains provider-owned;
 MAGI-2 implements it for packed grouped experts and rejects dense experts.
 
+### `moe_packed_backward`
+
+Defaults to `"reference"`. Select `"triton_w4a16_fused"` for grouped MAGI-2
+SwiGLU over uniform NVFP4, MXFP4, INT4, or GGUF IQ2/IQ3/IQ4 expert packs.
+The opt-in path supports expert LoRA and `moe_expert_autograd="segmented_recompute"`.
+Recompute and input gradients use the frozen packed weights.
+
+### `moe_activation_quant`
+
+Defaults to `"none"`. Select `"fp8_e4m3"` for native grouped FP8/FP4 or
+`"nvfp4"` for grouped NVFP4/NVFP4 on CUDA `sm_120a`. Requires a matching native
+provider and contraction-major FP4 expert packs. Training uses W4A16 input
+gradients. This option is incompatible with packed compute-island graph capture
+and paged expert graphs.
+
+### `moe_packed_autotune_warmup`
+
+Defaults to `false`. Tunes persistent packed expert projections at trainer startup
+with skewed and sparse synthetic routes for both projection directions. A positive
+`moe_autotune_warmup_rows` selects a power-of-two bucket. Otherwise warmup uses
+16, 64, and 256 rows.
+
+### `moe_capture_packed_compute_island`
+
+Defaults to `false`. In no-grad MAGI-2 CUDA execution, stages packed weight
+ranges before graph replay and caches up to eight compute captures for
+power-of-two row buckets. Works with resident and disk-streamed packs.
+Requires merged expert adapters and `moe_activation_quant="none"`.
+
 ### `moe_activation_backend`
 
 - **Type:** str

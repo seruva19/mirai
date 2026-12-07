@@ -5434,6 +5434,9 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         return list(validate_expert_tensor_specs(specs))
 
     def configure_moe_optimization_policy(self, policy: MoEOptimizationPolicy) -> None:
+        if (policy.moe_packed_backward != "reference" or policy.moe_activation_quant != "none"
+                or policy.moe_packed_autotune_warmup or policy.moe_capture_packed_compute_island):
+            raise ValueError("LingBot does not implement the packed grouped MoE policy.")
         if self._vsqa_policy is not None and policy.router_quantization != "disabled":
             raise ValueError("VSQA base lineage does not support runtime router quantization.")
         if policy.expert_cpu_offload_policy != "static_tokens":

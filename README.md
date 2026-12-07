@@ -193,6 +193,7 @@ configuration and compatibility rules are documented in
 - **Microscaling formats** — MXFP4 and NVFP4 reference formats expose block-scaled quantization experiments behind explicit configuration. [(paper)](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
 - **Optional NVFP4 4over6 block scaling** — Selects per-block MSE or MAE scaling for NVFP4 packing and native FP4 activation quantization.
 - **MXFP8-E4M3 round-up microscaling** — 32-value E4M3 blocks with UE8M0 scales and round-to-nearest-even encoding in lineage-checked packed artifacts. [(paper)](https://arxiv.org/abs/2506.08027) [(spec)](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
+- **Packed MAGI-2 grouped SwiGLU** — Experimental packed input gradients, segmented recompute, expert LoRA, native SM120 activation quantization, persistent GEMM warmup, and compute-island capture for supported packs.
 - **Packed expert artifacts** — Versioned serialization of quantized expert tensors, scales, shapes, and lineage for lossless payload restore.
 - **Direct packed restore** — Reconstructs the executable graph from packed weights without materializing the full BF16 base.
 - **Aligned expert shards** — Safetensors expert payloads aligned for bounded direct reads and deterministic shard addressing.

@@ -832,6 +832,10 @@ class MemoryConfig:
     moe_batched_gather: bool = False
     moe_expert_autograd: str = "standard"
     moe_activation_backend: str = "torch"
+    moe_packed_backward: str = "reference"
+    moe_activation_quant: str = "none"
+    moe_packed_autotune_warmup: bool = False
+    moe_capture_packed_compute_island: bool = False
     packed_shard_size_mb: int = 2048
     int8_workspace_mb: int = 0
     # Block-residency planning over the block-swap ring (all default = current
@@ -842,6 +846,18 @@ class MemoryConfig:
     block_swap_transfer_strategy: str = "per_tensor"
 
     def __post_init__(self) -> None:
+        value = self.moe_packed_backward
+        if not isinstance(value, str) or value.strip().lower() not in {"reference", "triton_w4a16_fused"}:
+            raise ConfigError("memory.moe_packed_backward has an unsupported value.")
+        object.__setattr__(self, "moe_packed_backward", value.strip().lower())
+        value = self.moe_activation_quant
+        if not isinstance(value, str) or value.strip().lower() not in {"none", "fp8_e4m3", "nvfp4"}:
+            raise ConfigError("memory.moe_activation_quant has an unsupported value.")
+        object.__setattr__(self, "moe_activation_quant", value.strip().lower())
+        if type(self.moe_packed_autotune_warmup) is not bool:
+            raise ConfigError("memory.moe_packed_autotune_warmup must be a bool.")
+        if type(self.moe_capture_packed_compute_island) is not bool:
+            raise ConfigError("memory.moe_capture_packed_compute_island must be a bool.")
         backend = str(self.packed_stream_backend).strip().lower()
         for field_name in (
             "packed_stream_overlap_telemetry",
@@ -2109,6 +2125,10 @@ class TrainingConfig:
             "moe_batched_gather",
             "moe_expert_autograd",
             "moe_activation_backend",
+            "moe_packed_backward",
+            "moe_activation_quant",
+            "moe_packed_autotune_warmup",
+            "moe_capture_packed_compute_island",
             "packed_shard_size_mb",
             "int8_workspace_mb",
             "block_residency_planner",
@@ -4270,6 +4290,10 @@ class TrainingConfig:
             moe_expert_autograd=str(
                 memory_table.get("moe_expert_autograd", "standard")
             ),
+            moe_packed_backward=memory_table.get("moe_packed_backward", "reference"),
+            moe_activation_quant=memory_table.get("moe_activation_quant", "none"),
+            moe_packed_autotune_warmup=memory_table.get("moe_packed_autotune_warmup", False),
+            moe_capture_packed_compute_island=memory_table.get("moe_capture_packed_compute_island", False),
             moe_activation_backend=str(
                 memory_table.get("moe_activation_backend", "torch")
             ),

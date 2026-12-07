@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import triton
 import triton.language as tl
@@ -270,6 +271,20 @@ def _persistent_grouped_packed(
         )
 
 
+# TileEnds always counts 16-row tiles, including during tuning.
+_PACKED_TUNED_CONFIGS = {}
+_PACKED_CONFIGS = [
+    triton.Config({"BM": 16, "BN": bn, "BK": bk}, num_warps=warps, num_stages=stages)
+    for bn, bk, warps, stages in ((32, 32, 4, 2), (64, 32, 4, 3), (32, 32, 2, 3), (64, 64, 8, 2))
+]
+@lru_cache(maxsize=None)
+def _packed_autotuner(device, bucket, distribution):
+    return triton.autotune(
+        configs=_PACKED_CONFIGS,
+        key=["GROUPS", "K", "N", "BLOCKS", "SCALE_WIDTH", "TRANSPOSED_STORAGE", "MX", "GGUF_BYTES", "INT4"],
+    )(_persistent_grouped_packed)
+
+
 def prepare_persistent_tile_ends(ends, rows, out):
     """Prepare BM=16 cumulative tile counts in caller-owned scratch buffers."""
     if ends.ndim != 1 or ends.dtype not in {torch.int32, torch.int64} or not ends.numel():
@@ -285,7 +300,7 @@ def prepare_persistent_tile_ends(ends, rows, out):
 
 def _launch_packed_projection(
     x, codes, scales, global_scales, ends, result, *, columns, blocks, width,
-    transposed, mx=False, gguf_bytes=0, int4=False, max_group_rows, persistent, tile_ends=None,
+    transposed, mx=False, gguf_bytes=0, int4=False, max_group_rows, persistent, tile_ends=None, tune=False, use_tuned=False,
 ):
     groups = ends.numel()
     args = (x.contiguous(), codes.contiguous(), scales.contiguous(), global_scales.contiguous(), ends.contiguous())
@@ -298,11 +313,35 @@ def _launch_packed_projection(
               or tile_ends.device != ends.device or not tile_ends.is_contiguous()):
             raise ValueError("Persistent packed tile ends must be a contiguous int32 group vector.")
         programs = min(x.shape[0] * triton.cdiv(columns, 32), torch.cuda.get_device_properties(x.device).multi_processor_count)
-        _persistent_grouped_packed[(programs,)](
-            *args, tile_ends, result, groups, *dimensions[:2], 0, *dimensions[2:],
-            False, 8, 1, 1, 0, 0, 0, 0, 0, 0,
-            num_warps=4, enable_fp_fusion=not gguf_bytes,
-        )
+        prefix = (*args, tile_ends, result, groups, *dimensions[:2], 0, *dimensions[2:6])
+        suffix = (gguf_bytes, int4, False, 8, 1, 1, 0, 0, 0, 0, 0, 0)
+        tuning_key = (x.device, x.dtype, groups, x.shape[1], columns, blocks, width, transposed, mx, gguf_bytes, int4)
+        if tune:
+            tuning_key_for_shape = (*tuning_key, x.shape[0])
+            autotuner = _packed_autotuner(x.device, x.shape[0], tune)
+            autotuner[(programs,)](
+                *prefix, **dict(zip(
+                    ("GGUF_BYTES", "INT4", "PAGED", "PAGE_BYTES", "MAX_PAGES", "ARENA_PAGES",
+                     "CODE_FIELD", "SCALE_FIELD", "GLOBAL_FIELD", "CODE_LENGTH_BYTES",
+                     "SCALE_LENGTH_BYTES", "GLOBAL_LENGTH_BYTES"), suffix, strict=True,
+                )), enable_fp_fusion=not gguf_bytes,
+            )
+            _PACKED_TUNED_CONFIGS[(tuning_key_for_shape, tune)] = autotuner.best_config
+        else:
+            config = None
+            if use_tuned:
+                bucket = 1 << (x.shape[0] - 1).bit_length()
+                shape_key = (*tuning_key, bucket)
+                distribution = 2 if max_group_rows * max(1, groups // 4) <= x.shape[0] else 1
+                config = (_PACKED_TUNED_CONFIGS.get((shape_key, distribution))
+                          or _PACKED_TUNED_CONFIGS.get((shape_key, 3 - distribution)))
+            tile = (16, 32, 32) if config is None else tuple(config.kwargs[k] for k in ("BM", "BN", "BK"))
+            options = {"num_warps": 4} if config is None else {
+                "num_warps": config.num_warps, "num_stages": config.num_stages,
+            }
+            _persistent_grouped_packed[(programs,)](
+                *prefix, *tile, *suffix, **options, enable_fp_fusion=not gguf_bytes,
+            )
     else:
         if tile_ends is not None:
             raise ValueError("Packed tile ends require persistent execution.")
@@ -312,7 +351,7 @@ def _launch_packed_projection(
 
 def grouped_fp4_projection(
     x, codes, scales, global_scales, ends, *, columns: int, max_group_rows: int,
-    transposed_storage: bool, format: str, persistent: bool = False, out=None, tile_ends=None,
+    transposed_storage: bool, format: str, persistent: bool = False, out=None, tile_ends=None, tune=False, use_tuned=False,
 ):
     """Apply packed FP4 matrices to sorted rows delimited by cumulative group ends."""
     if format not in {"nvfp4", "mxfp4"}:
@@ -344,6 +383,7 @@ def grouped_fp4_projection(
         x, codes, scales, global_scales, ends, result, columns=columns, blocks=blocks, width=width,
         transposed=transposed_storage, mx=format == "mxfp4", max_group_rows=max_group_rows, persistent=persistent,
         tile_ends=tile_ends,
+        tune=tune, use_tuned=use_tuned,
     )
     return result
 
@@ -477,7 +517,7 @@ def grouped_fp4_page_table_projection(
 
 
 def grouped_gguf_projection(
-    x, codes, ends, *, columns, max_group_rows, transposed, format, persistent=False, out=None, tile_ends=None,
+    x, codes, ends, *, columns, max_group_rows, transposed, format, persistent=False, out=None, tile_ends=None, tune=False, use_tuned=False,
 ):
     """Apply IQ2_XS, IQ3_XXS or IQ4_XS blocks to sorted expert rows."""
     grids = {"gguf_iq2": "grid_iq2xs", "gguf_iq3": "grid", "gguf_iq4": "kvalues"}
@@ -512,12 +552,13 @@ def grouped_gguf_projection(
     _launch_packed_projection(
         x, codes, table, signs, ends, result, columns=columns, blocks=blocks, width=256, transposed=transposed,
         gguf_bytes=width, max_group_rows=max_group_rows, persistent=persistent, tile_ends=tile_ends,
+        tune=tune, use_tuned=use_tuned,
     )
     return result
 
 
 def grouped_int4_projection(
-    x, codes, scales, ends, *, columns, max_group_rows, transposed, persistent=False, out=None, tile_ends=None,
+    x, codes, scales, ends, *, columns, max_group_rows, transposed, persistent=False, out=None, tile_ends=None, tune=False, use_tuned=False,
 ):
     """Apply signed block-scaled INT4 to sorted expert rows."""
     if not x.is_cuda or x.ndim != 2 or x.dtype not in {torch.float16, torch.bfloat16}:
@@ -544,5 +585,121 @@ def grouped_int4_projection(
         x, codes, scales, scales, ends, result, columns=columns, blocks=codes.shape[1],
         width=INT4_BLOCK_SIZE, transposed=transposed, int4=True, max_group_rows=max_group_rows, persistent=persistent,
         tile_ends=tile_ends,
+        tune=tune, use_tuned=use_tuned,
     )
     return result
+
+
+class _PackedGroupedLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, key, project_fn, forward_fn):
+        ctx.key = key
+        ctx.project_fn = project_fn
+        return forward_fn(x, key)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return ctx.project_fn(grad_output, ctx.key, transposed=True), None, None, None
+
+
+def packed_grouped_linear(x, key, project_fn, *, forward_fn=None):
+    """Apply a frozen packed projection with an exact transpose callback."""
+    if forward_fn is None:
+        def forward_fn(value, name):
+            return project_fn(value, name, transposed=False)
+    return _PackedGroupedLinear.apply(x, key, project_fn, forward_fn)
+
+
+def _silu_gate_backward(gate, up, grad):
+    sigmoid = gate.sigmoid()
+    return grad * up * sigmoid * (1 + gate * (1 - sigmoid)), grad * torch.nn.functional.silu(gate)
+
+
+class PackedGroupedSwiGLU(torch.autograd.Function):
+    """SwiGLU over frozen projections owned by a packed weight store."""
+
+    @staticmethod
+    def forward(ctx, x, offsets, project_fn, gate_up_key, activation, activation_backward, recompute, forward_fn):
+        ctx.project_fn = project_fn
+        ctx.gate_up_key = gate_up_key
+        ctx.activation = activation
+        ctx.activation_backward = activation_backward
+        ctx.recompute = recompute
+        gate, up = PackedGroupedSwiGLU.gates(x, gate_up_key, forward_fn)
+        hidden = activation(gate, up)
+        if recompute:
+            ctx.forward_fn = forward_fn
+            ctx.save_for_backward(x, offsets)
+        else:
+            ctx.save_for_backward(gate, up)
+        return forward_fn(hidden, "W_down")
+
+    @staticmethod
+    def gates(x, key, project):
+        if key is not None:
+            return project(x, key).chunk(2, dim=-1)
+        return project(x, "W_gate"), project(x, "W_up")
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        def transpose(value, key):
+            return ctx.project_fn(value, key, transposed=True)
+
+        if ctx.recompute:
+            x, _offsets = ctx.saved_tensors
+            gate, up = PackedGroupedSwiGLU.gates(x, ctx.gate_up_key, ctx.forward_fn)
+        else:
+            gate, up = ctx.saved_tensors
+        grad_hidden = transpose(grad_output, "W_down")
+        d_gate, d_up = ctx.activation_backward(gate, up, grad_hidden)
+        if ctx.gate_up_key is None:
+            dx = transpose(d_gate, "W_gate") + transpose(d_up, "W_up")
+        else:
+            dx = transpose(torch.cat((d_gate, d_up), dim=-1), ctx.gate_up_key)
+        return dx, None, None, None, None, None, None, None
+
+
+def packed_grouped_swiglu(
+    x, offsets, project_fn, *, gate_up_key=None, activation=None, activation_backward=None,
+    segmented_recompute=True, lora_fn=None, forward_fn=None,
+):
+    """Run packed SwiGLU, optionally checkpointing differentiable adapter deltas."""
+    if activation is None:
+        def activation(gate, up):
+            return torch.nn.functional.silu(gate) * up
+
+    if activation_backward is None:
+        activation_backward = _silu_gate_backward
+    if forward_fn is None:
+        def forward_fn(value, key):
+            return project_fn(value, key, transposed=False)
+
+    if lora_fn is None:
+        return PackedGroupedSwiGLU.apply(
+            x, offsets, project_fn, gate_up_key, activation, activation_backward, segmented_recompute, forward_fn,
+        )
+
+    class Activation(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, gate, up):
+            ctx.save_for_backward(gate, up)
+            return activation(gate, up)
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            return activation_backward(*ctx.saved_tensors, grad_output)
+
+    def execute(rows, _offsets):
+        def project(value, key):
+            base = packed_grouped_linear(value, key, project_fn, forward_fn=forward_fn)
+            delta = lora_fn(value, key)
+            return base if delta is None else base + delta
+
+        gate, up = PackedGroupedSwiGLU.gates(rows, gate_up_key, project)
+        return project(Activation.apply(gate, up), "W_down")
+
+    if segmented_recompute and torch.is_grad_enabled():
+        from torch.utils.checkpoint import checkpoint
+
+        return checkpoint(execute, x, offsets, use_reentrant=False)
+    return execute(x, offsets)

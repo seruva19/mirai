@@ -2316,6 +2316,7 @@
         "inference/lingbot_video/"
       ],
       "commands": [
+        "python -m pytest tests/test_packed_moe_runtime.py -q",
         "python -m pytest mirai/core/inference/contracts/block_sparse_video_attention.py -k magi2_cuda_dense_reference_with_lease -q",
         "python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k cuda_flex -q",
         "python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py -q",

@@ -97,6 +97,10 @@ class Magi2GroupedMoEPlan:
     forward_backend: str = "auto"
     dx_backend: str = "auto"
     routed_gemm: str = "disabled"
+    moe_packed_backward: str = "reference"
+    moe_activation_quant: str = "none"
+    moe_packed_autotune_warmup: bool = False
+    moe_capture_packed_compute_island: bool = False
 
     def __post_init__(self) -> None:
         for field, value in (
@@ -1601,18 +1605,19 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         dx_backend: str,
         offset_table: DeviceGroupOffsetTable | None = None,
         local_rows: int | None = None,
+        use_tuned: bool = False,
     ) -> torch.Tensor:
         _groups, rows, cols = store.expert_weight_shape(key)
         span = _expert_group_span(store, x_sorted)
         persistent = forward_backend == "triton_persistent_packed"
         fused_packed = persistent or forward_backend == "triton_grouped_packed"
         boundaries = None
-        if persistent and offsets.numel() <= span:
+        if persistent and not use_tuned and offsets.numel() <= span:
             metadata = ((GroupedMMSegment(0, offsets.numel(), 0, x_sorted.shape[0]), 0),)
         else:
             boundaries = [0, local_rows] if local_rows is not None else _projection_boundaries(offset_table, store)
             metadata = _packed_group_segments(
-                offsets, max_groups=span, routed=fused_packed and not persistent, boundaries=boundaries,
+                offsets, max_groups=span, routed=fused_packed and (not persistent or use_tuned), boundaries=boundaries,
             )
         segments = tuple(segment for segment, _ in metadata)
         if forward_backend == "scaled_mm_fp4":
@@ -1620,7 +1625,8 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 x_sorted, offsets, store, key, cols, offset_table=offset_table, local_rows=local_rows,
             )
         elif fused_packed:
-            output = _fused_packed_grouped_projection(x_sorted, offsets, store, key, cols, metadata, persistent=persistent)
+            output = _fused_packed_grouped_projection(x_sorted, offsets, store, key, cols, metadata, persistent=persistent, use_tuned=use_tuned,
+            )
         else:
             output = run_segmented_grouped_linear(
                 x_sorted,
@@ -1650,6 +1656,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         ctx.ends = boundaries[1:] if boundaries is not None else None
         ctx.fused_packed_metadata = metadata if fused_packed else None
         ctx.persistent_packed = persistent
+        ctx.use_tuned = use_tuned
         ctx.segment_span = int(span)
         ctx.weight_rows = int(rows)
         return output
@@ -1664,9 +1671,9 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
             if ctx.fused_packed_metadata is not None and not torch.is_grad_enabled():
                 grad_x = _fused_packed_grouped_projection(
                     grad_output, offsets, store, key, ctx.weight_rows, ctx.fused_packed_metadata,
-                    transposed=True, persistent=ctx.persistent_packed,
+                    transposed=True, persistent=ctx.persistent_packed, use_tuned=ctx.use_tuned,
                 )
-                return (grad_x, None, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
+                return (grad_x, None, None, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
             grad_x = run_segmented_grouped_linear(
                 grad_output,
                 offsets,
@@ -1688,10 +1695,12 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 columns=ctx.weight_rows,
                 transposed=True,
             )
-        return (grad_x, None, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
+        return (grad_x, None, None, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
-def _fused_packed_grouped_projection(x_sorted, offsets, store, key, columns, segments, *, transposed=False, persistent=False):
+def _fused_packed_grouped_projection(
+    x_sorted, offsets, store, key, columns, segments, *, transposed=False, persistent=False, use_tuned=False,
+):
     physical_store = store.store if isinstance(store, _ActiveExpertGroups) else store
     if not isinstance(physical_store, Magi2PackedExpertStore) or physical_store.quant_format not in (
         "nvfp4", "mxfp4", "int4", *MAGI2_FUSED_GGUF_FORMATS,
@@ -1708,6 +1717,7 @@ def _fused_packed_grouped_projection(x_sorted, offsets, store, key, columns, seg
         outputs.append(physical_store.fused_packed_projection(
             key, start, stop, x_sorted[segment.row_start:segment.row_stop], offsets[start:stop] - segment.row_start,
             max_group_rows=maximum, transposed=transposed, group_ids=group_ids, persistent=persistent,
+            **({"use_tuned": True} if use_tuned else {}),
         ))
     if not outputs:
         return x_sorted.new_empty((0, columns))
@@ -2167,8 +2177,26 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         self.fused_formats = (
             ("nvfp4", "mxfp4") * fused_fp4 + MAGI2_FUSED_GGUF_FORMATS * fused_gguf + ("int4",) * fused_int4
         )
+        self._packed_autograd = plan.moe_packed_backward == "triton_w4a16_fused" or plan.moe_activation_quant != "none"
+        self._packed_island = None
+        if plan.moe_capture_packed_compute_island:
+            from .packed_mlp_graph import PackedComputeIslandGraph
+
+            if packed_graph_cache_size or paged_graph_provider is not None:
+                raise Magi2GroupedMoEPolicyError("Select one packed expert graph mode.")
+            self._packed_island = PackedComputeIslandGraph(
+                activation_backend=activation_backend, activation_quant=plan.moe_activation_quant,
+            )
+        if (self._packed_autograd or self._packed_island is not None) and (
+            plan.routed_gemm != "disabled" or plan.forward_backend == "scaled_mm_fp4"
+            or self.expert_autograd == "relay_per_expert" or cpu_expert_max_tokens
+            or cpu_roofline_profile is not None or int8_expert_checkpoint
+        ):
+            raise Magi2GroupedMoEPolicyError("The selected packed MoE policy requires grouped device execution.")
         if persistent_packed and not self.fused_formats:
             raise Magi2GroupedMoEPolicyError("Persistent packed GEMM requires a fused packed expert mode.")
+        if plan.moe_packed_autotune_warmup and not (persistent_packed or self._packed_autograd):
+            raise Magi2GroupedMoEPolicyError("Packed MoE autotune warmup requires persistent packed GEMM.")
         self.fused_backend = "triton_persistent_packed" if persistent_packed else "triton_grouped_packed"
         self._packed_graph_cache = None
         if packed_graph_cache_size:
@@ -2179,6 +2207,8 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             self._packed_graph_cache = PackedMlpGraphCache(packed_graph_cache_size)
         self._paged_graph_provider = paged_graph_provider
         if paged_graph_provider is not None:
+            if plan.moe_activation_quant != "none":
+                raise Magi2GroupedMoEPolicyError("Paged MAGI graphs require moe_activation_quant='none'.")
             from .packed_mlp_graph import Magi2PackedPageBinding
 
             if (not isinstance(paged_graph_provider, Magi2PackedPageBinding) or not persistent_packed
@@ -2187,7 +2217,9 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                     or paged_graph_provider.activation_backend != activation_backend):
                 raise Magi2GroupedMoEPolicyError("Paged MAGI graphs require a compatible persistent packed backend.")
         if self.fused_formats and (
-            self.expert_autograd != "standard" or plan.routed_gemm != "disabled"
+            (self.expert_autograd != "standard" and not (
+                self.expert_autograd == "segmented_recompute" and plan.moe_packed_backward == "triton_w4a16_fused"
+            )) or plan.routed_gemm != "disabled"
             or cpu_expert_max_tokens or cpu_roofline_profile is not None or plan.forward_backend == "scaled_mm_fp4"
         ):
             raise Magi2GroupedMoEPolicyError(
@@ -2276,6 +2308,8 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         if self.fused_formats:
             forward_backend = self.fused_backend
         args = (x_sorted, offsets, store, key, forward_backend, dx_backend)
+        if self.plan.moe_packed_autotune_warmup:
+            return _QuantizedGroupedExpertLinear.apply(*args, offset_table, None, True)
         return (
             _QuantizedGroupedExpertLinear.apply(*args) if offset_table is None
             else _QuantizedGroupedExpertLinear.apply(*args, offset_table)
@@ -2290,6 +2324,8 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             forward_backend = self.fused_backend
         keys = (MAGI2_FUSED_GATE_UP,) if store.has_fused_gate_up else ("W_gate", "W_up")
         extra = () if offset_table is None else (offset_table,)
+        if self.plan.moe_packed_autotune_warmup:
+            extra = (offset_table, None, True)
         projections = tuple(
             _QuantizedGroupedExpertLinear.apply(x_sorted, offsets, store, key, forward_backend, dx_backend, *extra)
             for key in keys
@@ -2462,6 +2498,91 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         )
         return output.view(tokens, heads, width)
 
+    def _packed_mlp(self, module, x, offsets, offset_table, adapters=None):
+        from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import packed_grouped_swiglu
+
+        store = self._store(module)
+        if not isinstance(store, Magi2PackedExpertStore) or store.quant_format not in (
+            "nvfp4", "mxfp4", "int4", *MAGI2_FUSED_GGUF_FORMATS,
+        ):
+            raise Magi2GroupedMoEPolicyError("The packed MoE policy requires supported uniform packed experts.")
+        if not x.shape[0]:
+            return x
+        if self._packed_island is not None and not torch.is_grad_enabled():
+            if adapters is not None:
+                raise Magi2GroupedMoEPolicyError("Packed compute-island capture requires expert adapters to be merged.")
+            segments = _packed_group_segments(
+                offsets, max_groups=_expert_group_span(store, x),
+                boundaries=_projection_boundaries(offset_table, store),
+            )
+            return torch.cat([
+                self._packed_island.run(
+                    store, x[segment.row_start:segment.row_stop],
+                    offsets[segment.group_start:segment.group_stop] - segment.row_start,
+                    group_start=segment.group_start, group_stop=segment.group_stop,
+                )
+                for segment, _ in segments if segment.row_count
+            ])
+
+        activation_quant = self.plan.moe_activation_quant
+        persistent = self.fused_backend == "triton_persistent_packed" or self.plan.moe_packed_autotune_warmup
+        active, ends = _packed_expert_layout(store, offsets, offset_table) if adapters is None else (store, offsets)
+        group_ids = active.group_ids if isinstance(active, _ActiveExpertGroups) else None
+        boundaries = _projection_boundaries(offset_table, active)
+        segments = _packed_group_segments(
+            ends, max_groups=1 if adapters is not None else _expert_group_span(active, x),
+            routed=not persistent or self.plan.moe_packed_autotune_warmup, boundaries=boundaries,
+        )
+        selected = {name: set(adapter.active_expert_ids()) for name, adapter in adapters.items()} if adapters else {}
+
+        def activate(gate, up):
+            return _swiglu7_forward(
+                gate, up, output_dtype=store.expert_weight_dtype("W_down"), backend=self.activation_backend,
+            )
+
+        def activation_backward(gate, up, grad):
+            return _swiglu7_backward(gate, up, grad, backend=self.activation_backend)
+
+        def execute(segment, max_rows):
+            start, stop = segment.group_start, segment.group_stop
+            local_ends = ends[start:stop] - segment.row_start
+
+            def project(values, key, *, transposed):
+                return store.fused_packed_projection(
+                    key, start, stop, values, local_ends, max_group_rows=max_rows,
+                    transposed=transposed, group_ids=group_ids, persistent=persistent,
+                    allow_cpu_reference=True, use_tuned=self.plan.moe_packed_autotune_warmup,
+                )
+
+            def native(values, key):
+                return store.native_grouped_activation_projection(
+                    key, start, stop, values, local_ends, group_ids=group_ids, activation_quant=activation_quant,
+                )
+
+            def lora(values, key):
+                if key == MAGI2_FUSED_GATE_UP:
+                    delta = [lora(values, name) for name in ("W_gate", "W_up")]
+                    if all(value is None for value in delta):
+                        return None
+                    width = store.expert_weight_shape("W_gate")[2]
+                    return torch.cat([
+                        value if value is not None else values.new_zeros((values.shape[0], width)) for value in delta
+                    ], dim=-1)
+                if start in selected.get(key, ()):
+                    return adapters[key](values, expert_idx=start)
+                return None
+
+            return packed_grouped_swiglu(
+                x[segment.row_start:segment.row_stop], local_ends, project,
+                gate_up_key=MAGI2_FUSED_GATE_UP if store.has_fused_gate_up else None,
+                activation=activate, activation_backward=activation_backward,
+                segmented_recompute=self.expert_autograd == "segmented_recompute",
+                lora_fn=lora if adapters is not None else None,
+                forward_fn=native if activation_quant != "none" else None,
+            )
+
+        return torch.cat([execute(segment, maximum) for segment, maximum in segments if segment.row_count])
+
     def branch_features(
         self,
         module: Any,
@@ -2489,6 +2610,11 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 return x_heads.new_empty((0, x_heads.shape[-1]))
             x_sorted = x_heads.reshape(-1, x_heads.shape[-1]).index_select(0, sorted_rows)
             return self._paged_graph_provider.run(store, x_sorted, offsets)
+        if self._packed_autograd or (
+            self._packed_island is not None and not torch.is_grad_enabled()
+        ):
+            x_sorted = x_heads.flatten(0, 1).index_select(0, sorted_rows)
+            return self._packed_mlp(module, x_sorted, offsets, offset_table, adapters)
         if adapters is not None:
             if self.fused_formats:
                 forward_backend = self.fused_backend
@@ -2662,6 +2788,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                     result = _QuantizedGroupedExpertLinear.apply(
                         x, bounds, active_store, key, forward_backend, dx_backend,
                         None, x.shape[0] if offset_table is not None else None,
+                        self.plan.moe_packed_autotune_warmup,
                     )
                     if expert in selected[key]:
                         result = result + adapters[key](x, expert_idx=expert)
@@ -2718,6 +2845,10 @@ _QUANTIZED_CONSUMED_POLICY_FIELDS = _CONSUMED_POLICY_FIELDS | frozenset(
         "expert_dequant_chunk_size",
         "quantize_experts_on_load",
         "moe_expert_autograd",
+        "moe_packed_backward",
+        "moe_activation_quant",
+        "moe_packed_autotune_warmup",
+        "moe_capture_packed_compute_island",
     }
 )
 
@@ -2860,6 +2991,10 @@ def resolve_magi2_moe_execution(
         forward_backend=forward or main,
         dx_backend=dx or main,
         routed_gemm=routed_gemm,
+        moe_packed_backward=getattr(policy, "moe_packed_backward", "reference"),
+        moe_activation_quant=getattr(policy, "moe_activation_quant", "none"),
+        moe_packed_autotune_warmup=getattr(policy, "moe_packed_autotune_warmup", False),
+        moe_capture_packed_compute_island=getattr(policy, "moe_capture_packed_compute_island", False),
     )
 
 
@@ -2876,6 +3011,14 @@ def validate_grouped_moe_backend_support(
     :meth:`Magi2GroupedMoEBackend.inspect_expert_layout` at attach time.
     """
     probe_device = device if device is not None and device.type == "cuda" else None
+    if plan.moe_activation_quant != "none":
+        from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import probe_sm120_native_fp4_support
+
+        native = probe_sm120_native_fp4_support(probe_device)
+        if plan.moe_activation_quant not in native.supported_activation_quants:
+            raise Magi2GroupedMoEPolicyError(
+                native.reason or f"No sm_120a PTX provider for {plan.moe_activation_quant}."
+            )
     for role, requested in (
         ("forward", plan.forward_backend),
         ("dx", plan.dx_backend),

@@ -9205,6 +9205,45 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "magi2_packed_grouped_swiglu",
+      "kind": "moe_policy",
+      "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "Magi2QuantizedGroupedMoEBackend"
+      ],
+      "config_keys": [
+        "memory.moe_packed_backward",
+        "memory.moe_activation_quant",
+        "memory.moe_packed_autotune_warmup",
+        "memory.moe_capture_packed_compute_island"
+      ],
+      "disabled_config": {
+        "memory.moe_packed_backward": "reference",
+        "memory.moe_activation_quant": "none",
+        "memory.moe_packed_autotune_warmup": false,
+        "memory.moe_capture_packed_compute_island": false
+      },
+      "contract_paths": [
+        "tests/test_packed_moe_runtime.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "readme_claim": "Packed MAGI-2 grouped SwiGLU",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
     }
   ]
 }

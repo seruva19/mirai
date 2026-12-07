@@ -1,8 +1,9 @@
-"""Bounded CUDA Graph reuse for resident packed expert inference."""
+"""Bounded CUDA Graph reuse for packed expert inference."""
 
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from contextlib import ExitStack
 from dataclasses import dataclass
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -139,13 +140,14 @@ def _execute_packed_mlp(
     rows: torch.Tensor, ends: torch.Tensor, activation_backend: str,
     workspace: _PackedMlpWorkspace | None = None,
     page_descriptor: DirectPageCaptureDescriptor | None = None,
+    *, allow_cpu_reference: bool = False,
 ) -> torch.Tensor:
     from .grouped_moe import _ConfiguredSwiGlu7, _swiglu7_forward
 
     fields: dict[str, list[torch.Tensor]] = {key: [] for key in ("W_gate", "W_up", "W_down")}
     if page_descriptor is None:
         for descriptor, value in zip(layout.fields, payload, strict=True):
-            fields[descriptor.projection].append(value.view(descriptor.dtype).reshape(descriptor.shape))
+            fields.setdefault(descriptor.projection, []).append(value.view(descriptor.dtype).reshape(descriptor.shape))
         direct_fields = None
     else:
         direct_fields = _direct_page_fields(layout, page_descriptor)
@@ -174,11 +176,15 @@ def _execute_packed_mlp(
             key, fields[key], values, ends, max_group_rows=rows.shape[0],
             transposed=False, persistent=True, out=out,
             tile_ends=None if workspace is None else workspace.tile_ends,
+            **({"allow_cpu_reference": True} if allow_cpu_reference else {}),
         )
 
     if workspace is not None:
-        gate = project("W_gate", rows, workspace.gate)
-        up = project("W_up", rows, workspace.up)
+        if fields.get("W_gate_up"):
+            gate, up = project("W_gate_up", rows, workspace.gate).chunk(2, dim=-1)
+        else:
+            gate = project("W_gate", rows, workspace.gate)
+            up = project("W_up", rows, workspace.up)
         hidden = _swiglu7_forward(
             gate, up, output_dtype=store.expert_weight_dtype("W_down"), backend=activation_backend,
             out=workspace.hidden, scratch=workspace.activation_scratch,
@@ -742,3 +748,188 @@ class Magi2SequentialGraphStaging:
 
     def close(self) -> None:
         self._staging.close()
+
+
+@dataclass
+class _CapturedComputeIsland:
+    rows: torch.Tensor
+    ends: torch.Tensor
+    count: torch.Tensor
+    workspace: _PackedMlpWorkspace
+    replay: Any
+    slots: tuple[torch.Tensor, ...]
+    done: torch.cuda.Event | None
+    failed: bool = False
+
+    def synchronize(self) -> None:
+        if self.failed:
+            raise RuntimeError("Packed compute-island completion could not be verified.")
+        if self.done is not None:
+            self.done.synchronize()
+
+
+class PackedComputeIslandGraph:
+    """Stage packed fields before replaying a fixed-size expert MLP."""
+
+    def __init__(self, max_buckets=8, *, activation_backend="torch", activation_quant="none", capture_runner=None):
+        if type(max_buckets) is not int or max_buckets < 1:
+            raise ValueError("max_buckets must be a positive integer.")
+        if activation_quant != "none":
+            raise ValueError("Packed compute-island capture requires activation_quant='none'; SM120 providers are incompatible.")
+        self.max_buckets = max_buckets
+        self.activation_backend = activation_backend
+        self.capture_runner = capture_runner
+        self._entries = OrderedDict()
+        self._lock = Lock()
+        self._captures = self._replays = self._io_stages = 0
+        self._closed = False
+
+    def close(self) -> None:
+        """Drain in-flight replays before releasing their captured buffers."""
+        with self._lock:
+            for entry in self._entries.values():
+                entry.synchronize()
+            self._entries.clear()
+            self._closed = True
+
+    @property
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return dict(captures=self._captures, replays=self._replays,
+                        io_stages=self._io_stages, active_buckets=len(self._entries))
+
+    @staticmethod
+    def _capture(execute, stream, device):
+        warmup = torch.cuda.Stream(device=device)
+        warmup.wait_stream(stream)
+        with torch.cuda.stream(warmup):
+            execute()
+        warmup.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=warmup):
+            execute()
+        return graph.replay
+
+    @torch.no_grad()
+    def run(self, store, rows, ends, *, group_start=0, group_stop=None):
+        from .quantized_experts import MAGI2_FUSED_GGUF_FORMATS, Magi2PackedExpertStore
+
+        if not isinstance(store, Magi2PackedExpertStore) or store.quant_format not in {
+            "nvfp4", "mxfp4", "int4", *MAGI2_FUSED_GGUF_FORMATS,
+        }:
+            raise ValueError("Packed compute-island capture requires supported uniform packed experts.")
+        if rows.ndim != 2 or not rows.shape[0]:
+            raise ValueError("Packed compute-island capture needs a nonempty activation matrix.")
+        if rows.device.type != "cuda" and self.capture_runner is None:
+            raise ValueError("Packed compute-island capture requires CUDA.")
+        if rows.is_cuda:
+            with torch.cuda.device(rows.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise ValueError("Packed compute-island staging requires execution outside CUDA capture.")
+                stream = torch.cuda.current_stream(rows.device)
+        else:
+            stream = None
+        group_stop = store.num_groups if group_stop is None else group_stop
+        if not (ends.ndim == 1 and ends.numel() == group_stop - group_start > 0
+                and ends.device == rows.device and ends.dtype in (torch.int32, torch.int64)):
+            raise ValueError("Packed compute-island group ends do not match the staged expert range.")
+        projections = ("W_gate_up", "W_down") if store.has_fused_gate_up else ("W_gate", "W_up", "W_down")
+        bucket = 1 << (rows.shape[0] - 1).bit_length()
+
+        with self._lock, ExitStack() as leases:
+            if self._closed:
+                raise RuntimeError("Packed compute-island graph is closed.")
+            staged = tuple(
+                (key, name, tensor)
+                for key in projections
+                for name, tensor in zip(
+                    store._buffer_names(key),
+                    store._packed_segment(key, group_start, group_stop, device=rows.device, leases=leases),
+                    strict=True,
+                )
+            )
+            fields = tuple(
+                _PackedField(key, name, tuple(value.shape), value.dtype, value.numel() * value.element_size())
+                for key, name, value in staged
+            )
+            logical_keys = ("W_gate", "W_up", "W_down")
+            layout = _PackedLayout(
+                store.quant_format, store.has_native_fp4_layout, store.nvfp4_scale_rule, ends.numel(),
+                tuple(store.expert_weight_shape(key)[1:] for key in logical_keys),
+                tuple(store.expert_weight_dtype(key) for key in logical_keys), fields,
+            )
+            key = (rows.device, None if stream is None else stream.cuda_stream, rows.dtype, ends.dtype, layout, bucket)
+            entry = self._entries.get(key)
+            if entry is None:
+                if len(self._entries) == self.max_buckets:
+                    oldest = next(iter(self._entries))
+                    self._entries[oldest].synchronize()
+                    del self._entries[oldest]
+                reusable = next((item.slots for existing, item in self._entries.items() if existing[:-1] == key[:-1]), None)
+                slots = reusable if reusable is not None else tuple(
+                    torch.empty_like(value, memory_format=torch.contiguous_format) for _, _, value in staged
+                )
+                static_rows = rows.new_empty((bucket, rows.shape[1]))
+                static_ends = torch.empty_like(ends)
+                count = ends.new_empty(())
+                width = layout.weight_shapes[0][1]
+                hidden_dtype = layout.weight_dtypes[2]
+                scratch = None
+                if self.activation_backend == "torch":
+                    from .grouped_moe import _SWIGLU7_ROW_CHUNK
+
+                    scratch = tuple(
+                        rows.new_empty((min(bucket, _SWIGLU7_ROW_CHUNK), width), dtype=torch.float32)
+                        for _ in range(2)
+                    )
+                work = _PackedMlpWorkspace(
+                    rows.new_empty((bucket, width * (2 if store.has_fused_gate_up else 1))),
+                    rows.new_empty((bucket, width)), rows.new_empty((bucket, width), dtype=hidden_dtype),
+                    rows.new_empty((bucket, layout.weight_shapes[2][1]), dtype=hidden_dtype),
+                    torch.empty_like(ends), torch.empty_like(ends, dtype=torch.int32), scratch,
+                )
+            else:
+                if entry.failed:
+                    raise RuntimeError("Packed compute-island completion could not be verified.")
+                slots, static_rows, static_ends, count = entry.slots, entry.rows, entry.ends, entry.count
+
+            for slot, (_, _, source) in zip(slots, staged, strict=True):
+                slot.copy_(source)
+            static_rows[:rows.shape[0]].copy_(rows)
+            static_rows[rows.shape[0]:].zero_()
+            static_ends.copy_(ends)
+            count.fill_(rows.shape[0])
+            self._io_stages += 1
+            if entry is None:
+                def execute():
+                    valid = ((static_ends[0] >= 0) & torch.all(static_ends[1:] >= static_ends[:-1])
+                             & (static_ends[-1] == count))
+                    torch._assert_async(valid, "Packed compute-island ends must be cumulative and cover all rows.")
+                    safe = torch.where(valid, static_ends, torch.zeros_like(static_ends))
+                    safe[-1:].fill_(bucket)
+                    return _execute_packed_mlp(
+                        store, layout, slots, static_rows, safe, self.activation_backend, work,
+                        allow_cpu_reference=not rows.is_cuda,
+                    )
+
+                replay = (self.capture_runner(execute) if self.capture_runner is not None
+                          else self._capture(execute, stream, rows.device))
+                entry = _CapturedComputeIsland(
+                    static_rows, static_ends, count, work, replay, slots,
+                    torch.cuda.Event() if rows.is_cuda else None,
+                )
+                self._entries[key] = entry
+                self._captures += 1
+            self._entries.move_to_end(key)
+            try:
+                entry.replay()
+                result = entry.workspace.output[:rows.shape[0]].clone()
+            finally:
+                if entry.done is not None:
+                    try:
+                        entry.done.record(stream)
+                    except BaseException:
+                        entry.failed = True
+                        raise
+            self._replays += 1
+            return result

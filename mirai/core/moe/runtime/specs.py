@@ -285,10 +285,26 @@ class MoEOptimizationPolicy:
     moe_batched_gather: bool = False
     moe_expert_autograd: str = "standard"
     moe_activation_backend: str = "torch"
+    moe_packed_backward: str = "reference"
+    moe_activation_quant: str = "none"
+    moe_packed_autotune_warmup: bool = False
+    moe_capture_packed_compute_island: bool = False
     packed_shard_size_mb: int = 2048
     int8_workspace_mb: int = 0
 
     def __post_init__(self) -> None:
+        value = self.moe_packed_backward
+        if not isinstance(value, str) or value.strip().lower() not in {"reference", "triton_w4a16_fused"}:
+            raise ValueError("memory.moe_packed_backward has an unsupported value.")
+        object.__setattr__(self, "moe_packed_backward", value.strip().lower())
+        value = self.moe_activation_quant
+        if not isinstance(value, str) or value.strip().lower() not in {"none", "fp8_e4m3", "nvfp4"}:
+            raise ValueError("memory.moe_activation_quant has an unsupported value.")
+        object.__setattr__(self, "moe_activation_quant", value.strip().lower())
+        if type(self.moe_packed_autotune_warmup) is not bool:
+            raise ValueError("memory.moe_packed_autotune_warmup must be a bool.")
+        if type(self.moe_capture_packed_compute_island) is not bool:
+            raise ValueError("memory.moe_capture_packed_compute_island must be a bool.")
         access = normalize_expert_weight_access_policy(self.expert_weight_access)
         router = normalize_router_quantization_policy(self.router_quantization)
         router_calibration_path = str(
@@ -568,6 +584,10 @@ class MoEOptimizationPolicy:
             moe_batched_gather=bool(getattr(memory, "moe_batched_gather", False)),
             moe_expert_autograd=getattr(memory, "moe_expert_autograd", "standard"),
             moe_activation_backend=getattr(memory, "moe_activation_backend", "torch"),
+            moe_packed_backward=getattr(memory, "moe_packed_backward", "reference"),
+            moe_activation_quant=getattr(memory, "moe_activation_quant", "none"),
+            moe_packed_autotune_warmup=getattr(memory, "moe_packed_autotune_warmup", False),
+            moe_capture_packed_compute_island=getattr(memory, "moe_capture_packed_compute_island", False),
             packed_shard_size_mb=int(getattr(memory, "packed_shard_size_mb", 2048)),
             int8_workspace_mb=int(getattr(memory, "int8_workspace_mb", 0)),
         )
@@ -584,6 +604,10 @@ class MoEOptimizationPolicy:
             or bool(self.router_quantization_calibration_path)
             or self.kernel_backend not in {"", "auto", "torch"}
             or self.moe_activation_backend != "torch"
+            or self.moe_packed_backward != "reference"
+            or self.moe_activation_quant != "none"
+            or self.moe_packed_autotune_warmup
+            or self.moe_capture_packed_compute_island
             or self.moe_expert_autograd == "relay_per_expert"
             or self.moe_fused_gated_mlp
             or self.sharq_activation_decomp

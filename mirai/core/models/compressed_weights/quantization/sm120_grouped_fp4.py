@@ -9,7 +9,9 @@ The SM120 mixed-MMA design is described in https://arxiv.org/abs/2611.16219.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from functools import lru_cache
+from importlib import import_module
+from typing import Any, Literal
 
 import torch
 
@@ -605,3 +607,163 @@ def _grouped_fp8_fp4(
     return _GroupedFP8FP4Reference.apply(
         inputs, payload.codes, payload.scales, payload.global_scales, payload.meta, layout.ends, native,
     )
+
+
+@dataclass(frozen=True)
+class Sm120NativeFp4Probe:
+    supported: bool
+    cuda_available: bool
+    compute_capability: tuple[int, int] | None
+    target_arch: str
+    ptx_mma_supported: bool
+    gluon_available: bool
+    cutlass_available: bool
+    flashinfer_mxfp8_mxfp4_available: bool
+    flashinfer_nvfp4_available: bool
+    scaled_mm_available: bool
+    supported_activation_quants: tuple[str, ...]
+    reason: str
+
+    @property
+    def flashinfer_available(self) -> bool:
+        return self.flashinfer_mxfp8_mxfp4_available or self.flashinfer_nvfp4_available
+
+
+@lru_cache(maxsize=None)
+def _smoke_flashinfer(device_index: int, weight_format: Literal["mxfp4", "nvfp4"]) -> bool:
+    target = torch.device("cuda", device_index)
+    try:
+        with torch.no_grad(), torch.cuda.device(target):
+            x = torch.ones((4, 128), device=target, dtype=torch.bfloat16)
+            weight = x.new_ones((128, 128))
+            codes, scales, global_scale, meta = quantize_microscaling(weight_format, weight)
+            codes, scales = codes.unsqueeze(0), scales.unsqueeze(0)
+            if weight_format == "mxfp4":
+                _flashinfer_forward(x, codes, scales, meta, (4,))
+            else:
+                _flashinfer_nvfp4_forward(x, codes, scales, global_scale.reshape(1), meta, (4,))
+            torch.cuda.synchronize(target)
+    except (AssertionError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+    return True
+
+
+def probe_sm120_native_fp4_support(device: Any = None) -> Sm120NativeFp4Probe:
+    """Check SM120 and discover native providers before dispatch."""
+    target = torch.device("cuda" if device is None else device)
+    cuda = torch.cuda.is_available()
+    capability = torch.cuda.get_device_capability(target) if cuda and target.type == "cuda" else None
+    if target.type == "cuda" and target.index is None and cuda:
+        target = torch.device("cuda", torch.cuda.current_device())
+    return _probe_sm120_native_fp4(target, cuda, capability)
+
+
+@lru_cache(maxsize=8)
+def _probe_sm120_native_fp4(target, cuda, capability):
+    scaled = callable(getattr(torch, "_scaled_mm", None))
+    instruction = "mma.sync.aligned.m16n8k32.row.col.kind::f8f6f4.f32.e4m3.e2m1.f32"
+    if capability != (12, 0):
+        return Sm120NativeFp4Probe(
+            False, cuda, capability, "sm_120a", False, False, False, False, False, scaled, (),
+            f"Native packed activation quantization requires sm_120a CUDA and PTX {instruction}; got {target} {capability}.",
+        )
+
+    def available(module, symbol):
+        try:
+            return callable(getattr(import_module(module), symbol, None))
+        except (ImportError, OSError, RuntimeError):
+            return False
+
+    gluon = available(f"{__package__}.sm120_grouped_fp4_gluon", "run_nvfp4_mixed_q16")
+    cutlass = available("cutlass.operators", "get_operators")
+    mx = available("flashinfer.gemm", "group_gemm_mxfp8_mxfp4_nt_groupwise") and _smoke_flashinfer(target.index, "mxfp4")
+    nv = available("flashinfer.gemm", "group_gemm_nvfp4_nt_groupwise") and _smoke_flashinfer(target.index, "nvfp4")
+    failures = []
+    if gluon or cutlass:
+        with torch.no_grad(), torch.cuda.device(target):
+            x = torch.zeros((128, 128), device=target, dtype=torch.bfloat16)
+            for name, enabled, operation, fmt in (
+                ("Gluon PTX", gluon, _native_nvfp4_forward, "nvfp4"),
+                ("CUTLASS target_sm=120a", cutlass, _cutlass_native_forward, "mxfp4"),
+            ):
+                if not enabled:
+                    continue
+                try:
+                    codes, scales, global_scale, meta = quantize_microscaling(fmt, x)
+                    operation(x, codes.unsqueeze(0), scales.unsqueeze(0), global_scale.reshape(1), meta, (128,))
+                    torch.cuda.synchronize(target)
+                except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                    failures.append(f"{name}: {exc}")
+                    if fmt == "nvfp4":
+                        gluon = False
+                    else:
+                        cutlass = False
+    quants = tuple(q for q, supported in (("fp8_e4m3", gluon or cutlass or mx), ("nvfp4", nv)) if supported)
+    return Sm120NativeFp4Probe(
+        bool(quants), cuda, capability, "sm_120a", gluon, gluon, cutlass, mx, nv, scaled, quants,
+        "" if quants else (
+            f"Install an sm_120a Gluon, CUTLASS, or FlashInfer provider supporting PTX {instruction}. "
+            + " ".join(failures)
+        ),
+
+    )
+
+
+class _Sm120ForwardW4A16Backward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inputs, forward_fn, backward_w4a16_fn):
+        ctx.backward_w4a16_fn = backward_w4a16_fn
+        return forward_fn(inputs)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return ctx.backward_w4a16_fn(grad_output), None, None
+
+
+def sm120_grouped_forward_w4a16_backward(
+    inputs, payload=None, boundaries=None, *, activation_quant,
+    allow_training_forward=False, forward_fn=None, backward_w4a16_fn=None,
+):
+    """Use native quantized forward with an exact frozen-weight transpose for training."""
+    if activation_quant not in {"fp8_e4m3", "nvfp4"}:
+        raise ValueError("activation_quant must be fp8_e4m3 or nvfp4.")
+    training = torch.is_grad_enabled() and inputs.requires_grad
+    if training and not allow_training_forward:
+        raise ValueError("SM120 training requires explicit opt-in.")
+    if training and backward_w4a16_fn is None:
+        if payload is None or boundaries is None:
+            raise ValueError("SM120 training requires packed payloads or an exact W4A16 backward callback.")
+        from .grouped_fp4_triton import grouped_fp4_projection
+
+        def backward_w4a16_fn(grad_output):
+            return grouped_fp4_projection(
+                grad_output, payload.codes, payload.scales, payload.global_scales, boundaries,
+                columns=payload.meta.shape[1], max_group_rows=grad_output.shape[0],
+                transposed_storage=False, format=payload.meta.format, persistent=True,
+            )
+    if forward_fn is None:
+        probe = probe_sm120_native_fp4_support(inputs.device)
+        if activation_quant not in probe.supported_activation_quants:
+            raise RuntimeError(probe.reason or f"No sm_120a PTX provider for {activation_quant}.")
+        if payload is None or boundaries is None:
+            raise ValueError("Native grouped forward requires packed payload and group boundaries.")
+        if activation_quant == "nvfp4":
+            if payload.meta.format != "nvfp4" or not probe.flashinfer_nvfp4_available:
+                raise RuntimeError("NVFP4 activation quantization requires NVFP4 weights and verified FlashInfer NVFP4.")
+            native = grouped_nvfp4_flashinfer_sm120
+        elif payload.meta.format == "mxfp4":
+            if not (probe.cutlass_available or probe.flashinfer_mxfp8_mxfp4_available):
+                raise RuntimeError("MXFP4 forward requires an sm_120a CUTLASS or FlashInfer MXFP8/MXFP4 provider.")
+            native = grouped_fp8_fp4_native if probe.cutlass_available else grouped_mxfp8_mxfp4_flashinfer_sm120
+        elif payload.meta.format == "nvfp4" and probe.gluon_available:
+            native = grouped_fp8_fp4_native
+        else:
+            raise RuntimeError("NVFP4/FP8 forward requires sm_120a Gluon with mixed FP8/FP4 PTX MMA support.")
+
+        def forward_fn(value):
+            return native(value, payload, boundaries)
+
+    if training:
+        return _Sm120ForwardW4A16Backward.apply(inputs, forward_fn, backward_w4a16_fn)
+    with torch.no_grad():
+        return forward_fn(inputs)
