@@ -1,0 +1,850 @@
+from __future__ import annotations
+
+import ctypes
+import errno
+import os
+import sys
+import threading
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from mirai.config.schema import ConfigError, MemoryConfig, TrainingConfig
+from mirai.core.models.compressed_weights.packed import packed_stream, packed_stream_gds
+from mirai.core.models.compressed_weights.packed.fixed_cuda_arena import ArenaGenerationMismatchError
+from mirai.core.models.compressed_weights.packed.packed_residency import PackedStateResidencyPolicy
+from mirai.core.models.compressed_weights.packed.packed_storage_alignment import (
+    save_safetensors_with_storage_alignment,
+)
+from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+from mirai.core.models.compressed_weights.packed.packed_stream_gds import (
+    CtypesCuFileBatchBackend,
+    GdsBatchEvent,
+    GdsBatchReadRequest,
+    GdsBatchStatus,
+    GdsUnavailableError,
+    GdsVramLookaheadCache,
+    KvikioGdsReader,
+    _SpeculationCancelled,
+)
+from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedCudaTransfer
+
+
+class MockCuFileBatchBackend:
+    allow_mock_device = True
+
+    def __init__(self, *, completions_per_poll: int = 1) -> None:
+        self._compat_mode = False
+        self.completions_per_poll = completions_per_poll
+        self.open_calls = []
+        self.fds = []
+        self.submissions = []
+        self.cancel_calls = 0
+        self.close_calls = 0
+        self.status_override = None
+        self.ret_override = None
+        self.poll_error = None
+        self.cancel_error = None
+        self._pending = []
+        self._io_lock = threading.Lock()
+
+    @property
+    def compat_mode(self) -> bool:
+        return self._compat_mode
+
+    def open(self, max_batch_depth: int, allow_compat: bool) -> None:
+        self.open_calls.append((max_batch_depth, allow_compat))
+
+    def register_fd(self, fd: int) -> int:
+        self.fds.append(fd)
+        return len(self.fds) - 1
+
+    def submit(self, ops) -> int:
+        ops = list(ops)
+        self.submissions.append(ops)
+        assert not self._pending
+        self._pending = list(enumerate(ops))
+        return len(ops)
+
+    def get_status(self, min_nr: int, max_nr: int, timeout_ms: int):
+        if self.poll_error is not None:
+            raise self.poll_error
+        count = min(max_nr, self.completions_per_poll, len(self._pending))
+        events = []
+        for index, op in self._pending[:count]:
+            status = self.status_override if self.status_override is not None else GdsBatchStatus.COMPLETE
+            ret = op.size if self.ret_override is None else self.ret_override
+            if status == GdsBatchStatus.COMPLETE:
+                with self._io_lock:
+                    os.lseek(self.fds[op.file_slot], op.file_offset, os.SEEK_SET)
+                    data = os.read(self.fds[op.file_slot], op.size)
+                if len(data) != op.size:
+                    raise EOFError("mock backend could not read the requested shard bytes")
+                ctypes.memmove(op.devptr_base + op.devptr_offset, data, op.size)
+            events.append(GdsBatchEvent(index, int(status), ret))
+        self._pending = self._pending[count:]
+        return events
+
+    def cancel(self) -> None:
+        self.cancel_calls += 1
+        if self.cancel_error is not None:
+            raise self.cancel_error
+        self._pending.clear()
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self._pending.clear()
+
+
+def _source_tensor(experts: int = 5, slice_bytes: int = 4100) -> torch.Tensor:
+    values = torch.arange(experts * slice_bytes, dtype=torch.int32) % 251
+    return values.to(torch.uint8).reshape(experts, slice_bytes)
+
+
+def _write_aligned_shard(tmp_path, tensor: torch.Tensor):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / "experts.safetensors"
+    save_safetensors_with_storage_alignment(
+        save_file,
+        {"experts": tensor},
+        path,
+        metadata={},
+        alignment_bytes=4096,
+    )
+    return path
+
+
+def _mapping(
+    tmp_path,
+    *,
+    tensor=None,
+    batch_depth: int = 2,
+    lookahead_slots: int = 0,
+    backend=None,
+):
+    tensor = _source_tensor() if tensor is None else tensor
+    shard = _write_aligned_shard(tmp_path, tensor)
+    backend = MockCuFileBatchBackend() if backend is None else backend
+    mapping = StreamingPackedTensorMapping(
+        shard,
+        backend="gds",
+        gds_batch_depth=batch_depth,
+        gds_vram_lookahead_slots=lookahead_slots,
+        gds_batch_backend=backend,
+    )
+    return mapping, backend, tensor
+
+
+def test_batched_gds_reads_split_waves_and_match_exact_payloads(tmp_path) -> None:
+    mapping, backend, source = _mapping(tmp_path, batch_depth=2)
+    try:
+        actual = mapping.get_slices_to_device("experts", [4, 0, 2, 4], device="cpu")
+        expected = torch.stack([source[4], source[0], source[2], source[4]])
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert len(backend.submissions) == 2
+        assert [len(wave) for wave in backend.submissions] == [2, 1]
+        snapshot = mapping.snapshot()
+        assert snapshot["gds_batch_submits"] == 2
+        assert snapshot["gds_batch_ops"] == 3
+        assert snapshot["gds_batch_partial_polls"] > 0
+        assert snapshot["gds_overread_bytes"] > 0
+        assert snapshot["gds_trimmed_ops"] == 3
+        assert snapshot["gds_compatibility_mode"] == 0
+    finally:
+        mapping.close()
+    assert backend.close_calls == 1
+    assert all(not slot.busy for slot in getattr(mapping._gds, "_slots", ()))
+
+
+def test_batched_gds_matches_single_reads_and_copies_into_destinations(tmp_path) -> None:
+    mapping, backend, _source = _mapping(tmp_path, batch_depth=2)
+    try:
+        reader = mapping._gds
+        region = mapping._region("experts")
+        requests = [
+            GdsBatchReadRequest(region.shard, region.offset + 3, 5000),
+            GdsBatchReadRequest(region.shard, region.offset + 4100 * 2 + 17, 4100),
+            GdsBatchReadRequest(region.shard, region.offset + 4100 * 4 + 29, 2500),
+        ]
+        singles = [
+            reader.read_batch_device([request], device="cpu")[0].tensor.clone()
+            for request in requests
+        ]
+        batched = reader.read_batch_device(requests, device="cpu")
+        assert len(batched) == len(singles)
+        for actual, expected in zip(batched, singles, strict=True):
+            torch.testing.assert_close(actual.tensor, expected, rtol=0, atol=0)
+
+        destinations = [torch.empty(request.nbytes, dtype=torch.uint8) for request in requests]
+        destination_requests = [
+            GdsBatchReadRequest(request.shard, request.offset, request.nbytes, destination)
+            for request, destination in zip(requests, destinations, strict=True)
+        ]
+        copied = reader.read_batch_device(destination_requests, device="cpu")
+        for transfer, destination, expected in zip(copied, destinations, singles, strict=True):
+            assert transfer.tensor is destination
+            torch.testing.assert_close(destination, expected, rtol=0, atol=0)
+        assert mapping.snapshot()["gds_batch_errors"] == 0
+    finally:
+        mapping.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "ret_override", "error"),
+    [
+        (GdsBatchStatus.FAILED, None, GdsUnavailableError),
+        (GdsBatchStatus.TIMEOUT, None, GdsUnavailableError),
+        (GdsBatchStatus.INVALID, None, GdsUnavailableError),
+        (GdsBatchStatus.COMPLETE, 4095, EOFError),
+    ],
+)
+def test_batched_gds_failures_cancel_and_release_slots(tmp_path, status, ret_override, error) -> None:
+    backend = MockCuFileBatchBackend()
+    mapping, backend, _source = _mapping(tmp_path, batch_depth=2, backend=backend)
+    try:
+        backend.status_override = status
+        backend.ret_override = ret_override
+        reader = mapping._gds
+        region = mapping._region("experts")
+        request = GdsBatchReadRequest(region.shard, region.offset, 4096)
+        with pytest.raises(error):
+            reader.read_batch_device([request], device="cpu")
+        assert backend.cancel_calls == 1
+        assert all(not slot.busy for slot in reader._slots)
+        snapshot = mapping.snapshot()
+        assert snapshot["gds_batch_cancels"] == 1
+        assert snapshot["gds_batch_errors"] == 1
+    finally:
+        mapping.close()
+
+
+def test_ctypes_batch_backend_fails_closed_without_or_with_invalid_library(monkeypatch) -> None:
+    monkeypatch.delenv("MIRAI_PACKED_GDS_BATCH_LIBRARY", raising=False)
+    with pytest.raises(GdsUnavailableError, match="MIRAI_PACKED_GDS_BATCH_LIBRARY"):
+        CtypesCuFileBatchBackend()
+
+    monkeypatch.setenv("MIRAI_PACKED_GDS_BATCH_LIBRARY", "missing-mirai-gds-batch.so")
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(GdsUnavailableError, match="batched GDS shim|Linux"):
+        CtypesCuFileBatchBackend()
+
+
+def test_failed_batch_drain_quarantines_live_dma(tmp_path, monkeypatch) -> None:
+    quarantine = []
+    monkeypatch.setattr(packed_stream_gds, "_GDS_DMA_QUARANTINE", quarantine)
+    backend = MockCuFileBatchBackend()
+    mapping, _, source = _mapping(tmp_path, batch_depth=2, backend=backend)
+    reader = mapping._gds
+    backend.poll_error = OSError("poll failed")
+    backend.cancel_error = TimeoutError("drain timed out")
+    region = mapping._region("experts")
+    request = GdsBatchReadRequest(region.shard, region.offset, 4096)
+    try:
+        with pytest.raises(GdsUnavailableError, match="could not be drained") as exc:
+            reader.read_batch_device([request], device="cpu")
+        assert exc.value.__cause__ is backend.cancel_error
+        assert reader._drain_failed
+        assert len(backend._pending) == 1
+        with pytest.raises(GdsUnavailableError, match="could not be drained"):
+            reader.read_batch_device([request], device="cpu")
+        assert len(backend.submissions) == 1
+    finally:
+        mapping.close()
+        try:
+            assert backend.close_calls == 0
+            assert quarantine[0][0] is backend
+            assert quarantine[0][2] is reader._slots
+            buffer, = reader._quarantined_buffers
+            op = backend._pending[0][1]
+            assert buffer.data_ptr() == op.devptr_base
+            backend.poll_error = None
+            assert backend.get_status(1, 1, 100)[0].status == GdsBatchStatus.COMPLETE
+            payload_offset = region.offset - op.file_offset
+            assert torch.equal(buffer[payload_offset:payload_offset + 4096], source.flatten()[:4096])
+        finally:
+            for fd in backend.fds:
+                os.close(fd)
+
+
+def _mock_ctypes_functions(monkeypatch):
+    functions = {
+        name: mock.Mock(return_value=0)
+        for name in ("open", "register_fd", "max_op_bytes", "submit", "get_status", "cancel", "close")
+    }
+
+    def open_handle(depth, allow_compat, handle, mode):
+        handle._obj.value = 123
+        return 0
+
+    functions["open"].side_effect = open_handle
+    library = SimpleNamespace(**{f"mirai_gds_batch_{name}": fn for name, fn in functions.items()})
+    monkeypatch.setattr(ctypes, "CDLL", mock.Mock(return_value=library))
+    monkeypatch.setenv("MIRAI_PACKED_GDS_BATCH_LIBRARY", "batch.so")
+    monkeypatch.setattr(sys, "platform", "linux")
+    return functions
+
+
+def test_ctypes_batch_backend_rejects_double_open_and_serializes_close(monkeypatch) -> None:
+    functions = _mock_ctypes_functions(monkeypatch)
+    backend = CtypesCuFileBatchBackend()
+    backend.open(2, False)
+    with pytest.raises(RuntimeError, match="already open"):
+        backend.open(2, False)
+    functions["open"].assert_called_once()
+
+    polling = threading.Event()
+    release_poll = threading.Event()
+    closing = threading.Event()
+    closed = threading.Event()
+
+    def poll(handle, *_):
+        polling.set()
+        assert release_poll.wait(5)
+        assert handle.value == 123
+        return 0
+
+    def close():
+        closing.set()
+        backend.close()
+        closed.set()
+
+    functions["get_status"].side_effect = poll
+    poller = threading.Thread(target=backend.get_status, args=(0, 1, 100))
+    closer = threading.Thread(target=close)
+    poller.start()
+    try:
+        assert polling.wait(5)
+        closer.start()
+        assert closing.wait(5)
+        assert not closed.wait(0.1)
+        functions["close"].assert_not_called()
+    finally:
+        release_poll.set()
+        poller.join(5)
+        if closer.ident is not None:
+            closer.join(5)
+    assert closed.is_set()
+    backend.close()
+    functions["close"].assert_called_once()
+    assert not backend._handle
+
+
+@pytest.mark.parametrize(("code", "reason"), [
+    (errno.ENOENT, "libcufile could not be loaded"),
+    (errno.ENOSYS, "missing a required"),
+    (errno.EOPNOTSUPP, "policy is unsupported"),
+    (errno.ENOMEM, "allocate the batch handle"),
+    (errno.EIO, "batch setup failed"),
+])
+def test_ctypes_batch_backend_preserves_open_failure(monkeypatch, code, reason) -> None:
+    functions = _mock_ctypes_functions(monkeypatch)
+    functions["open"].side_effect = None
+    functions["open"].return_value = -code
+    backend = CtypesCuFileBatchBackend()
+    with pytest.raises(GdsUnavailableError, match=reason) as exc:
+        backend.open(2, False)
+    assert exc.value.__cause__.errno == code
+
+
+def _fake_kvikio(*, compat: bool, forced=False, default_mode="AUTO", fallback_allowed=True):
+    driver = mock.Mock()
+    driver.libcufile_version.return_value = (25, 10, 0)
+    def get(name):
+        values = {
+            "is_gds_available": not compat,
+            "allow_compat_mode": fallback_allowed,
+            "force_compat_mode": forced,
+        }
+        value = values[name]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    driver.get.side_effect = get
+    defaults = mock.Mock()
+    defaults.get.return_value = SimpleNamespace(name=default_mode)
+    defaults.is_compat_mode_preferred.return_value = False
+    context = mock.MagicMock()
+    defaults.set.return_value = context
+    handle = mock.Mock()
+    handle.is_direct_io_supported.return_value = True
+    kvikio = SimpleNamespace(
+        cufile_driver=driver,
+        defaults=defaults,
+        CuFile=mock.Mock(return_value=handle),
+    )
+    return kvikio, driver, defaults, handle
+
+
+@pytest.mark.parametrize("batch_depth", [0, 2])
+def test_gds_compat_mode_fails_closed_unless_explicitly_allowed(tmp_path, batch_depth) -> None:
+    shard = _write_aligned_shard(tmp_path, _source_tensor(experts=1, slice_bytes=4096))
+    kvikio, _driver, _defaults, handle = _fake_kvikio(compat=True)
+    backend = MockCuFileBatchBackend() if batch_depth else None
+    if backend is not None:
+        backend.allow_mock_device = False
+        backend._compat_mode = True
+    with mock.patch.dict(sys.modules, {
+        "kvikio": kvikio,
+        "kvikio.cufile_driver": kvikio.cufile_driver,
+        "kvikio.defaults": kvikio.defaults,
+    }):
+        with pytest.raises(GdsUnavailableError, match="packed_stream_gds_allow_compat"):
+            KvikioGdsReader(
+                {"experts": shard}, slots=1, slot_bytes=8192, allow_compat=False,
+                batch_depth=batch_depth, batch_backend=backend,
+            )
+        reader = KvikioGdsReader(
+            {"experts": shard}, slots=1, slot_bytes=8192, allow_compat=True,
+            batch_depth=batch_depth, batch_backend=backend,
+        )
+        try:
+            assert reader.snapshot()["gds_compatibility_mode"] == 1
+        finally:
+            reader.close()
+    assert handle.close.call_count >= 1
+
+
+@pytest.mark.parametrize("allow_compat", [False, True])
+@pytest.mark.parametrize("batch_depth", [0, 2])
+def test_gds_native_mode_reports_compatibility_zero(tmp_path, monkeypatch, allow_compat, batch_depth) -> None:
+    shard = _write_aligned_shard(tmp_path, _source_tensor(experts=1, slice_bytes=4096))
+    kvikio, _driver, _defaults, handle = _fake_kvikio(compat=False)
+    with mock.patch.dict(sys.modules, {
+        "kvikio": kvikio,
+        "kvikio.cufile_driver": kvikio.cufile_driver,
+        "kvikio.defaults": kvikio.defaults,
+    }):
+        backend = MockCuFileBatchBackend() if batch_depth else None
+        if backend is not None:
+            backend.allow_mock_device = False
+            monkeypatch.setattr(os, "O_DIRECT", 0, raising=False)
+        reader = KvikioGdsReader(
+            {"experts": shard}, slots=1, slot_bytes=8192, allow_compat=allow_compat,
+            batch_depth=batch_depth, batch_backend=backend,
+        )
+        try:
+            snapshot = reader.snapshot()
+            assert snapshot["gds_compatibility_mode"] == 0
+            assert snapshot["gds_direct_shards"] == 1
+        finally:
+            reader.close()
+    handle.close.assert_called()
+
+
+@pytest.mark.parametrize("batch_depth", [0, 2])
+@pytest.mark.parametrize(("forced", "mode"), [
+    (True, "AUTO"), (False, "ON"), (None, "AUTO"), (False, None),
+    (RuntimeError("query failed"), "AUTO"), (KeyError("query missing"), "AUTO"),
+])
+def test_gds_strict_mode_requires_affirmative_native_status(tmp_path, monkeypatch, batch_depth, forced, mode) -> None:
+    shard = _write_aligned_shard(tmp_path, _source_tensor(experts=1, slice_bytes=4096))
+    kvikio, driver, defaults, _ = _fake_kvikio(compat=False, forced=forced, default_mode=mode)
+    backend = MockCuFileBatchBackend() if batch_depth else None
+    if backend is not None:
+        backend.allow_mock_device = False
+    monkeypatch.setattr(packed_stream_gds, "_cufile_force_compat_query", mock.Mock(side_effect=AttributeError))
+    with mock.patch.dict(sys.modules, {"kvikio": kvikio, "kvikio.cufile_driver": driver, "kvikio.defaults": defaults}):
+        with pytest.raises(GdsUnavailableError, match="packed_stream_gds_allow_compat"):
+            KvikioGdsReader(
+                {"experts": shard}, slots=1, slot_bytes=8192, batch_depth=batch_depth, batch_backend=backend,
+            )
+    kvikio.CuFile.assert_not_called()
+
+
+def test_gds_vram_lookahead_warm_hit_and_clean_close(tmp_path) -> None:
+    mapping, _backend, source = _mapping(tmp_path, batch_depth=2, lookahead_slots=2)
+    try:
+        first = mapping.get_slices_to_device("experts", [0], device="cpu")
+        torch.testing.assert_close(first, source[:1], rtol=0, atol=0)
+        assert mapping.warm_expert_cache({"experts": [3, 1]}) is True
+        assert mapping._warm_future is not None
+        mapping._warm_future.result(timeout=5)
+        cache = mapping._gds.lookahead_cache(torch.device("cpu"), None)
+        assert cache.snapshot()["gds_vram_lookahead_active_slots"] == 1
+
+        actual = mapping.get_slices_to_device("experts", [1, 3], device="cpu")
+        torch.testing.assert_close(actual, source[[1, 3]], rtol=0, atol=0)
+        snapshot = mapping.snapshot()
+        assert snapshot["gds_vram_lookahead_hits"] == 1
+        assert snapshot["gds_vram_lookahead_misses"] >= 1
+        assert snapshot["gds_vram_lookahead_cancels"] == 0
+        mapping.close()
+        assert cache.snapshot()["gds_vram_lookahead_active_slots"] == 0
+    finally:
+        mapping.close()
+
+
+def test_gds_vram_lookahead_async_ids_and_inert_disabled_mode(tmp_path) -> None:
+    mapping, _backend, source = _mapping(tmp_path / "enabled", batch_depth=2, lookahead_slots=1)
+    try:
+        mapping.get_slices_to_device("experts", [0], device="cpu")
+        assert mapping.warm_expert_cache_async_ids({"experts": torch.tensor([2, 1])}) is True
+        mapping._warm_future.result(timeout=5)
+        actual = mapping.get_slices_to_device("experts", [1, 2], device="cpu")
+        torch.testing.assert_close(actual, source[[1, 2]], rtol=0, atol=0)
+        assert mapping.snapshot()["gds_vram_lookahead_hits"] == 1
+    finally:
+        mapping.close()
+
+    disabled, _backend, _source = _mapping(tmp_path / "disabled", batch_depth=2, lookahead_slots=0)
+    try:
+        disabled.get_slices_to_device("experts", [0], device="cpu")
+        assert disabled.warm_expert_cache({"experts": [1]}) is False
+        assert disabled.warm_expert_cache_async_ids({"experts": torch.tensor([1])}) is False
+        assert disabled.snapshot()["gds_vram_lookahead_active_slots"] == 0
+    finally:
+        disabled.close()
+
+
+def test_lookahead_cache_generation_lru_busy_and_close_contracts() -> None:
+    cache = GdsVramLookaheadCache(1)
+    assert cache.submit_lookahead("first", lambda: PackedCudaTransfer(torch.tensor([1], dtype=torch.uint8), None)) is True
+    hit = cache.acquire_demand("first")
+    assert hit is not None
+    _tensor, _ready, lease = hit
+    cache.release_slot(lease)
+    with pytest.raises(ArenaGenerationMismatchError):
+        cache.release_slot(lease)
+
+    assert cache.submit_lookahead("second", lambda: PackedCudaTransfer(torch.tensor([2], dtype=torch.uint8), None)) is True
+    snapshot = cache.snapshot()
+    assert snapshot["gds_vram_lookahead_evictions"] == 1
+    assert cache.acquire_demand("first") is None
+    second = cache.acquire_demand("second")
+    assert second is not None
+    cache.release_slot(second[2])
+
+    with cache.prioritize_demand():
+        assert cache.submit_lookahead("busy", lambda: PackedCudaTransfer(torch.tensor([3], dtype=torch.uint8), None)) is False
+    assert cache.snapshot()["gds_vram_lookahead_dropped_busy"] >= 1
+    cache.close()
+    assert cache.snapshot()["gds_vram_lookahead_active_slots"] == 0
+
+
+def test_lookahead_demand_priority_cancels_pending_without_blocking() -> None:
+    cache = GdsVramLookaheadCache(1)
+    started = threading.Event()
+    errors = []
+
+    def load_into(_storage, cancelled):
+        started.set()
+        if not cancelled.wait(timeout=3):
+            raise AssertionError("demand priority did not cancel the speculative read")
+        raise _SpeculationCancelled("cancelled")
+
+    def submit_pending():
+        try:
+            cache.submit_lookahead("pending", load_into=load_into)
+        except _SpeculationCancelled:
+            pass
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=submit_pending, daemon=True)
+    thread.start()
+    assert started.wait(timeout=3)
+    with cache.prioritize_demand():
+        assert cache.snapshot()["gds_vram_lookahead_cancels"] == 1
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert cache.snapshot()["gds_vram_lookahead_active_slots"] == 0
+    cache.close()
+    assert not errors
+
+
+def test_residency_policy_validates_gds_options() -> None:
+    with pytest.raises(ValueError, match="backend 'gds'"):
+        PackedStateResidencyPolicy("off", stream_backend="staged", gds_batch_depth=2)
+    policy = PackedStateResidencyPolicy(
+        "off",
+        stream_backend="gds",
+        gds_batch_depth=2,
+        gds_vram_lookahead_slots=1,
+        gds_allow_compat=True,
+    )
+    assert policy.gds_batch_depth == 2
+    assert policy.gds_vram_lookahead_slots == 1
+    assert policy.gds_allow_compat is True
+
+
+def test_gds_memory_config_defaults_valid_bounds_and_strict_types() -> None:
+    defaults = TrainingConfig.from_dict({})
+    assert defaults.memory.packed_stream_gds_batch_depth == 0
+    assert defaults.memory.packed_stream_gds_vram_lookahead_slots == 0
+    assert defaults.memory.packed_stream_gds_allow_compat is False
+
+    cfg = TrainingConfig.from_dict({"memory": {
+        "packed_stream_backend": "gds",
+        "packed_stream_gds_batch_depth": 128,
+        "packed_stream_gds_vram_lookahead_slots": 64,
+        "packed_stream_gds_allow_compat": True,
+    }})
+    assert cfg.memory.packed_stream_gds_batch_depth == 128
+    assert cfg.memory.packed_stream_gds_vram_lookahead_slots == 64
+    assert cfg.memory.packed_stream_gds_allow_compat is True
+    MemoryConfig(
+        packed_stream_backend="gds",
+        packed_stream_gds_batch_depth=2,
+        packed_stream_gds_vram_lookahead_slots=1,
+        packed_stream_gds_allow_compat=True,
+    )
+
+    invalid_cases = [
+        {"packed_stream_gds_batch_depth": 2},
+        {"packed_stream_gds_vram_lookahead_slots": 1},
+        {"packed_stream_gds_allow_compat": True},
+        {"packed_stream_backend": "gds", "packed_stream_gds_batch_depth": 1},
+        {"packed_stream_backend": "gds", "packed_stream_gds_batch_depth": 129},
+        {"packed_stream_backend": "gds", "packed_stream_gds_batch_depth": -1},
+        {"packed_stream_backend": "gds", "packed_stream_gds_batch_depth": True},
+        {"packed_stream_backend": "gds", "packed_stream_gds_batch_depth": 2.0},
+        {"packed_stream_backend": "gds", "packed_stream_gds_vram_lookahead_slots": 65},
+        {"packed_stream_backend": "gds", "packed_stream_gds_vram_lookahead_slots": -1},
+        {"packed_stream_backend": "gds", "packed_stream_gds_vram_lookahead_slots": False},
+        {"packed_stream_backend": "gds", "packed_stream_gds_allow_compat": 1},
+        {"packed_stream_backend": "gds", "packed_stream_gds_allow_compat": "true"},
+    ]
+    for memory in invalid_cases:
+        with pytest.raises(ConfigError, match="packed_stream_gds"):
+            TrainingConfig.from_dict({"memory": memory})
+
+
+def test_layerwise_rejects_every_enabled_gds_option() -> None:
+    layerwise = {"grad_accum_schedule": "layerwise", "gradient_accumulation": 2}
+    for key, value in (
+        ("packed_stream_gds_batch_depth", 2),
+        ("packed_stream_gds_vram_lookahead_slots", 1),
+        ("packed_stream_gds_allow_compat", True),
+    ):
+        memory = {"packed_stream_backend": "gds", key: value}
+        with pytest.raises(ConfigError, match="GDS packed streaming"):
+            TrainingConfig.from_dict({"training": dict(layerwise), "memory": memory})
+
+
+def _pipeline_inputs(**memory_overrides):
+    memory_values = {
+        "weight_residency_strategy": "stream_disk",
+        "packed_state_preload": "off",
+        "frozen_weight_packed_state_path": "packed-experts",
+        "packed_stream_backend": "gds",
+    }
+    memory_values.update(memory_overrides)
+    memory = MemoryConfig(**memory_values)
+    params = SimpleNamespace(
+        family_params={"expert_prefetch_lookahead": 1},
+        expert_quantization_rotation="off",
+        expert_precision_calibration="off",
+        moe_routing_health=False,
+        variant="test",
+        denoiser_subfolder="transformer",
+    )
+    model = SimpleNamespace(path="model", params=params)
+    return model, memory
+
+
+@pytest.mark.parametrize(("name", "value", "message"), [
+    ("packed_stream_gds_allow_compat", "false", "allow_compat must be a bool"),
+    ("packed_stream_gds_batch_depth", True, "GDS batch depth"),
+    ("packed_stream_gds_batch_depth", "2", "GDS batch depth"),
+    ("packed_stream_gds_batch_depth", 129, "GDS batch depth"),
+    ("packed_stream_gds_vram_lookahead_slots", False, "GDS VRAM lookahead slots"),
+    ("packed_stream_gds_vram_lookahead_slots", -1, "GDS VRAM lookahead slots"),
+])
+def test_magi2_pipeline_validates_raw_gds_options(name, value, message) -> None:
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    model, _ = _pipeline_inputs()
+    memory = SimpleNamespace(packed_stream_backend="gds", **{name: value})
+    with pytest.raises(ValueError, match=message):
+        Magi2PreviewPipeline(model, memory)
+
+
+def test_magi2_gds_lookahead_requires_positive_vram_slots(monkeypatch) -> None:
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    monkeypatch.setattr(
+        Magi2PreviewPipeline,
+        "_build_model",
+        lambda self: (object(), torch.nn.Module(), object()),
+    )
+    model, memory = _pipeline_inputs(packed_stream_gds_vram_lookahead_slots=2)
+    pipeline = Magi2PreviewPipeline(model, memory)
+    assert pipeline._packed_stream_gds_vram_lookahead_slots == 2
+
+    model, memory = _pipeline_inputs(packed_stream_gds_vram_lookahead_slots=0)
+    with pytest.raises(ValueError, match="positive VRAM lookahead slots"):
+        Magi2PreviewPipeline(model, memory)
+
+
+def test_magi2_host_lookahead_and_training_prefetch_rules_remain(monkeypatch) -> None:
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    monkeypatch.setattr(
+        Magi2PreviewPipeline,
+        "_build_model",
+        lambda self: (object(), torch.nn.Module(), object()),
+    )
+    model, memory = _pipeline_inputs(
+        packed_stream_backend="direct_io",
+        packed_stream_cache_gib=0.01,
+    )
+    Magi2PreviewPipeline(model, memory)
+
+    model, memory = _pipeline_inputs(packed_stream_backend="direct_io")
+    with pytest.raises(ValueError, match="positive host cache"):
+        Magi2PreviewPipeline(model, memory)
+
+    with pytest.raises(ConfigError, match="host-backed packed_stream_backend"):
+        TrainingConfig.from_dict({"memory": {
+            "weight_residency_strategy": "stream_disk",
+            "packed_stream_backend": "gds",
+            "packed_stream_backward_oracle_depth": 1,
+            "packed_stream_cache_gib": 0.01,
+        }})
+
+
+def test_magi2_restore_threads_gds_options_into_packed_loader(monkeypatch) -> None:
+    from mirai.core.models.magi2_preview import packed_experts
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    pipeline.model_config = SimpleNamespace(params=SimpleNamespace(variant="test", denoiser_subfolder="transformer"))
+    pipeline._packed_expert_state_path = "packed-experts"
+    pipeline._nf4_blocksize = 64
+    pipeline._frozen_weight_quantization = "fp8"
+    pipeline._stream_expert_artifact = True
+    pipeline._packed_stream_backend = "gds"
+    pipeline._packed_stream_cache_bytes = 0
+    pipeline._packed_stream_staging_bytes = None
+    pipeline._packed_stream_prefetch_depth = 0
+    pipeline._packed_stream_overlap_telemetry = False
+    pipeline._packed_stream_persistent_wave_arena = False
+    pipeline._packed_stream_zero_copy_reads = False
+    pipeline._packed_stream_cache_eviction = "lru"
+    pipeline._packed_stream_cache_pinned_fraction = 0.0
+    pipeline._packed_stream_gds_batch_depth = 4
+    pipeline._packed_stream_gds_vram_lookahead_slots = 3
+    pipeline._packed_stream_gds_allow_compat = True
+    pipeline._native_nvfp4_layout = False
+    pipeline._nvfp4_scale_rule = "standard"
+    pipeline._expert_quantization_rotation = "off"
+    pipeline._expert_rotation_group_size = 0
+    pipeline._expert_fused_iq1 = False
+    captured = {}
+
+    def fake_load(*args, **kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(packed_experts, "load_magi2_nf4_packed_state", fake_load)
+    pipeline._restore_packed_experts(torch.nn.Module())
+    assert captured["stream_gds_batch_depth"] == 4
+    assert captured["stream_gds_vram_lookahead_slots"] == 3
+    assert captured["stream_gds_allow_compat"] is True
+
+
+def _reduced_moe() -> torch.nn.Module:
+    from mirai.vendors.magi2_preview.model.magi2_preview import CoreMultiHeadMoE, CoreMultiHeadMoEConfig
+
+    torch.manual_seed(0)
+    module = CoreMultiHeadMoE(
+        CoreMultiHeadMoEConfig(
+            hidden_size=32,
+            num_heads=2,
+            num_experts=2,
+            top_k=1,
+            expert_intermediate_size=16,
+            num_layers=1,
+            params_dtype=torch.float32,
+            score_func="sigmoid",
+            route_norm=True,
+            route_scale=4.9,
+        )
+    )
+    for parameter in module.parameters():
+        parameter.requires_grad_(False)
+    return module
+
+
+def _container(module: torch.nn.Module) -> torch.nn.Module:
+    holder = torch.nn.Module()
+    holder.moe_mlp = module
+    container = torch.nn.Module()
+    container.mlp = holder
+    return container
+
+
+def test_packed_experts_threads_gds_options_into_stream_mapping(tmp_path, monkeypatch) -> None:
+    from mirai.core.models.magi2_preview.packed_experts import load_magi2_nf4_packed_state, save_magi2_nf4_packed_state
+    from mirai.core.models.magi2_preview.quantized_experts import quantize_magi2_experts_in_place
+
+    source = _container(_reduced_moe())
+    quantize_magi2_experts_in_place(source, quant_format="fp8")
+    artifact = save_magi2_nf4_packed_state(tmp_path / "packed", source, storage_alignment_bytes=4096)
+    captured = {}
+
+    class FakeStreamingMapping:
+        def __init__(self, *args, **kwargs):
+            captured["args"] = args
+            captured.update(kwargs)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(packed_stream, "StreamingPackedTensorMapping", FakeStreamingMapping)
+    load_magi2_nf4_packed_state(
+        artifact,
+        _container(_reduced_moe()),
+        blocksize=64,
+        quant_format="fp8",
+        range_read_backend="gds",
+        stream_gds_batch_depth=6,
+        stream_gds_vram_lookahead_slots=5,
+        stream_gds_allow_compat=True,
+    )
+    assert captured["gds_batch_depth"] == 6
+    assert captured["gds_vram_lookahead_slots"] == 5
+    assert captured["gds_allow_compat"] is True
+
+
+def test_expert_lookahead_uses_async_warm_ids_for_shared_gds_reader() -> None:
+    from mirai.core.models.magi2_preview.expert_lookahead import _warm_residual_experts
+    from mirai.core.models.magi2_preview.quantized_experts import (
+        MAGI2_NF4_STORE_ATTR,
+        Magi2PackedExpertStore,
+        PackedExpertRangeView,
+    )
+
+    warmed = []
+
+    class Reader:
+        def __iter__(self):
+            return iter(("mlp.experts_nf4",))
+
+        def warm_expert_cache_async_ids(self, requests):
+            warmed.append(requests)
+            return True
+
+    experts = torch.nn.Module()
+    experts.router = SimpleNamespace(expert_bias=torch.zeros(2))
+    experts.num_heads = 2
+    experts.num_experts = 2
+    experts.d_head = 4
+    experts._route = lambda _residual, observe=False: (
+        None,
+        torch.tensor([[[0]], [[1]]], dtype=torch.long),
+    )
+    store = Magi2PackedExpertStore(num_groups=1, quant_format="fp8")
+    store._packed_range_reader = PackedExpertRangeView(Reader(), "mlp.")
+    setattr(experts, MAGI2_NF4_STORE_ATTR, store)
+    layer = SimpleNamespace(mlp=SimpleNamespace(moe_mlp=experts))
+
+    _warm_residual_experts(torch.arange(16, dtype=torch.float32).reshape(2, 8), 1, (layer,), 1)
+
+    assert len(warmed) == 1
+    assert tuple(warmed[0]) == ("mlp.experts_nf4",)
+    assert warmed[0]["mlp.experts_nf4"].dtype == torch.long

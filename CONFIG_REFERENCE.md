@@ -6640,6 +6640,39 @@ export MIRAI_PACKED_IO_URING_LIBRARY="$PWD/libmirai_uring.so"
 
 Storage transport for explicit packed disk mode. `staged` uses the bounded POSIX→host→CUDA path. `gds` requires KvikIO's asynchronous `raw_read_async` cuFile API. Compatibility must be disabled, cuFile must report true GDS, every shard mount must support direct I/O, and every shard must have Mirai's validated 4 KiB layout. The export script pads safetensors header whitespace for `gds`. Artifacts without the aligned layout require re-export. Reads expand to aligned file/device ranges and trim to the exact tensor payload. Telemetry separates logical `gds_requested_bytes` from physical `gds_read_bytes` and reports overread/trim counts. Runtime is read-only. Alignment adds at most one sequential export rewrite per shard.
 
+### `packed_stream_gds_batch_depth`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `0`, or an integer in `[2, 128]`; nonzero values require `packed_stream_backend="gds"`. Boolean and non-integer values are rejected.
+
+Experimental batched cuFile submission for explicit GDS packed streaming. `0` is fully disabled and preserves one cuFile request per read. Positive values submit bounded waves of aligned reads through the optional batch shim and drain completions before destination storage is reused. Error, timeout, invalid, canceled, and short-read completions cancel and drain the wave fail-closed. Tensor values, payload trimming, artifact layout, and read-only behavior are unchanged.
+
+On Linux with the CUDA cuFile library installed, build the shim from the repository root and set its path before loading the model:
+
+```sh
+cc -shared -fPIC mirai/core/models/compressed_weights/packed/packed_gds_batch.c -ldl -o libmirai_gds_batch.so
+export MIRAI_PACKED_GDS_BATCH_LIBRARY="$PWD/libmirai_gds_batch.so"
+```
+
+Without a valid library, or on a host whose cuFile driver cannot open the required mode, construction fails closed. The CPU/mock validation path is `tests/test_packed_gds_batch_and_lookahead.py`; it does not assert a latency or memory advantage.
+
+### `packed_stream_gds_vram_lookahead_slots`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `0`, or an integer in `[1, 64]`; nonzero values require `packed_stream_backend="gds"`. Boolean and non-integer values are rejected.
+
+Experimental cross-block device-memory lookahead for explicit GDS packed streaming. `0` is fully disabled, allocates no lookahead slots, and makes cache warm-up offers inert. Positive values bound speculative device transfers in generation-checked slots. Demand reads take priority, stale leases fail explicitly, pending speculative work is cancellable, and shutdown drains the cache without transferring ownership to callers. Lookahead is advisory: misses use the ordinary demand read and tensor values are unchanged.
+
+### `packed_stream_gds_allow_compat`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** strict boolean; `true` requires `packed_stream_backend="gds"`
+
+Experimental permission to open cuFile compatibility mode for debug validation. `false` fails closed when native GDS is unavailable, when the driver reports compatibility mode, or when the host cannot prove direct-I/O support. `true` permits that compatibility path but does not relabel it as native GDS: snapshots report `gds_compatibility_mode=1` for compatibility mode and `0` when native GDS is active. The setting does not change artifact bytes, request alignment, payload trimming, or tensor values.
+
 ### `packed_stream_overlap_telemetry`
 
 - **Type:** bool

@@ -14,6 +14,7 @@ from mirai.core.moe.runtime.specs import normalize_packed_stream_backend
 from mirai.core.models.compressed_weights.packed.packed_stream import (
     StreamingPackedTensorMapping,
 )
+from mirai.core.models.compressed_weights.packed.packed_stream_gds import validate_gds_options
 
 try:
     import torch
@@ -175,10 +176,14 @@ class PackedStateResidencyPolicy:
     stream_cache_gib: float = 0.0
     stream_backend: str = "staged"
     stream_prefetch_depth: int = 0
+    gds_batch_depth: int = 0
+    gds_vram_lookahead_slots: int = 0
+    gds_allow_compat: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mode", normalize_packed_state_preload(self.mode))
         backend = normalize_packed_stream_backend(self.stream_backend)
+        validate_gds_options(backend, self.gds_batch_depth, self.gds_vram_lookahead_slots, self.gds_allow_compat)
         cache_gib = float(self.stream_cache_gib)
         prefetch_depth = int(self.stream_prefetch_depth)
         if cache_gib < 0.0:
@@ -203,6 +208,9 @@ class PackedStateResidencyPolicy:
                 cache_capacity_bytes=int(self.stream_cache_gib * (1024**3)),
                 backend=self.stream_backend,
                 prefetch_depth=self.stream_prefetch_depth,
+                gds_batch_depth=self.gds_batch_depth,
+                gds_vram_lookahead_slots=self.gds_vram_lookahead_slots,
+                gds_allow_compat=self.gds_allow_compat,
             )
         else:
             source = LazyPackedTensorMapping(path)

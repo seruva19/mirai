@@ -796,6 +796,9 @@ class MemoryConfig:
     # Optional direct storage-to-CUDA backend. "staged" preserves the normal
     # bounded host path; "gds" is explicit and fails when true GDS is unavailable.
     packed_stream_backend: str = "staged"
+    packed_stream_gds_batch_depth: int = 0
+    packed_stream_gds_vram_lookahead_slots: int = 0
+    packed_stream_gds_allow_compat: bool = False
     packed_stream_overlap_telemetry: bool = False
     packed_stream_persistent_wave_arena: bool = False
     packed_stream_zero_copy_reads: bool = False
@@ -874,6 +877,29 @@ class MemoryConfig:
         ):
             if type(getattr(self, field_name)) is not bool:
                 raise ConfigError(f"memory.{field_name} must be a boolean.")
+        for field_name in (
+            "packed_stream_gds_batch_depth",
+            "packed_stream_gds_vram_lookahead_slots",
+        ):
+            if type(getattr(self, field_name)) is not int:
+                raise ConfigError(f"memory.{field_name} must be an integer.")
+        if self.packed_stream_gds_batch_depth != 0 and not 2 <= self.packed_stream_gds_batch_depth <= 128:
+            raise ConfigError("memory.packed_stream_gds_batch_depth must be 0 or an integer in [2, 128].")
+        if self.packed_stream_gds_vram_lookahead_slots != 0 and not 1 <= self.packed_stream_gds_vram_lookahead_slots <= 64:
+            raise ConfigError("memory.packed_stream_gds_vram_lookahead_slots must be 0 or an integer in [1, 64].")
+        if type(self.packed_stream_gds_allow_compat) is not bool:
+            raise ConfigError("memory.packed_stream_gds_allow_compat must be a boolean.")
+        if backend != "gds" and (
+            self.packed_stream_gds_batch_depth
+            or self.packed_stream_gds_vram_lookahead_slots
+            or self.packed_stream_gds_allow_compat
+        ):
+            raise ConfigError(
+                "memory.packed_stream_gds_batch_depth, "
+                "memory.packed_stream_gds_vram_lookahead_slots, and "
+                "memory.packed_stream_gds_allow_compat require "
+                "memory.packed_stream_backend='gds'."
+            )
         direct_stream_backends = {"direct_io", "io_uring"}
         if self.packed_stream_persistent_wave_arena and backend not in direct_stream_backends:
             raise ConfigError(
@@ -2048,6 +2074,14 @@ class TrainingConfig:
             raise ConfigError("memory.pytorch_grouped_mm_dw must be a boolean.")
         if type(memory_table.get("pytorch_scaled_addmm", False)) is not bool:
             raise ConfigError("memory.pytorch_scaled_addmm must be a boolean.")
+        for field_name in (
+            "packed_stream_gds_batch_depth",
+            "packed_stream_gds_vram_lookahead_slots",
+        ):
+            if type(memory_table.get(field_name, 0)) is not int:
+                raise ConfigError(f"memory.{field_name} must be an integer.")
+        if type(memory_table.get("packed_stream_gds_allow_compat", False)) is not bool:
+            raise ConfigError("memory.packed_stream_gds_allow_compat must be a boolean.")
         cudagraph_partition_memory_budget = memory_table.get(
             "cudagraph_partition_memory_budget", 0
         )
@@ -2104,6 +2138,9 @@ class TrainingConfig:
             "packed_state_preload",
             "packed_stream_cache_gib",
             "packed_stream_backend",
+            "packed_stream_gds_batch_depth",
+            "packed_stream_gds_vram_lookahead_slots",
+            "packed_stream_gds_allow_compat",
             "packed_stream_overlap_telemetry",
             "packed_stream_persistent_wave_arena",
             "packed_stream_zero_copy_reads",
@@ -4270,6 +4307,11 @@ class TrainingConfig:
             packed_stream_backend=str(
                 memory_table.get("packed_stream_backend", "staged")
             ),
+            packed_stream_gds_batch_depth=memory_table.get("packed_stream_gds_batch_depth", 0),
+            packed_stream_gds_vram_lookahead_slots=memory_table.get(
+                "packed_stream_gds_vram_lookahead_slots", 0
+            ),
+            packed_stream_gds_allow_compat=memory_table.get("packed_stream_gds_allow_compat", False),
             packed_stream_overlap_telemetry=memory_table.get("packed_stream_overlap_telemetry", False),
             moe_device_group_offsets=memory_table.get("moe_device_group_offsets", False),
             packed_stream_persistent_wave_arena=memory_table.get("packed_stream_persistent_wave_arena", False),
@@ -4460,6 +4502,9 @@ class TrainingConfig:
                     str(memory_cfg.packed_stream_backend).strip().lower() == "gds"
                     or str(memory_cfg.weight_residency_strategy).strip().lower() == "gds"
                     or bool(getattr(memory_cfg, "packed_stream_gds", False))
+                    or bool(memory_cfg.packed_stream_gds_batch_depth)
+                    or bool(memory_cfg.packed_stream_gds_vram_lookahead_slots)
+                    or bool(memory_cfg.packed_stream_gds_allow_compat)
                 ),
             }
             for incompatibility, enabled in layerwise_incompatibilities.items():

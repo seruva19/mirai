@@ -275,6 +275,7 @@ configuration and compatibility rules are documented in
 - **Window-budgeted expert prefetch** — Adjacent-layer predictor and measured transfer window scheduling pinned CPU expert weights into device cache (experimental). [(paper)](https://arxiv.org/abs/2607.24787)
 - **Packed-stream training prefetch** — Default-off exact backward-oracle, rolling timestep-union, and detached low-rank lookahead host-cache warm-up for packed experts (experimental). Derived in part from MiniMax-AI/MFlashKV.
 - **Batched io_uring packed reads** — Optional Linux batched read waves with bounded queue depth, fixed registered slots, and QoS labels for packed expert streaming (experimental).
+- **Batched cuFile GDS and VRAM lookahead** — Default-off bounded cuFile read waves and generation-checked cross-block device lookahead for explicit packed expert streaming (experimental).
 - **Packed-stream overlap telemetry** — Deferred I/O wait and block compute overlap telemetry reporting exposed wait and ratio-of-sums stall ratio (experimental).
 - **Persistent wave arena and zero-copy O_DIRECT reads** — Reusable aligned read-wave mmap slab and aligned zero-copy O_DIRECT destinations for packed shard streaming (experimental).
 - **Scan-resistant packed-stream cache eviction** — Optional pinned-fraction and schedule-guided Belady-OPT eviction policies for cyclic packed-stream host caches (experimental).

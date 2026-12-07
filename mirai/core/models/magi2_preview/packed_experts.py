@@ -358,6 +358,9 @@ def load_magi2_nf4_packed_state(
     stream_zero_copy_reads: bool = False,
     stream_cache_eviction: str = "lru",
     stream_cache_pinned_fraction: float = 0.0,
+    stream_gds_batch_depth: int = 0,
+    stream_gds_vram_lookahead_slots: int = 0,
+    stream_gds_allow_compat: bool = False,
     require_native_nvfp4_layout: bool = False,
     nvfp4_scale_rule: str | None = None,
     rotation_selection: str = "off",
@@ -589,6 +592,9 @@ def load_magi2_nf4_packed_state(
             zero_copy_reads=stream_zero_copy_reads,
             cache_eviction=stream_cache_eviction,
             cache_pinned_fraction=stream_cache_pinned_fraction,
+            gds_batch_depth=stream_gds_batch_depth,
+            gds_vram_lookahead_slots=stream_gds_vram_lookahead_slots,
+            gds_allow_compat=stream_gds_allow_compat,
         )
         manifest_sha256 = (hashlib.sha256(manifest_bytes).hexdigest()
                            if len(manifest_bytes) <= _CHECKPOINT_PROFILE_MANIFEST_LIMIT else None)

@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-import time
-import threading
+import ctypes
+import errno
 import os
-from collections.abc import Mapping
-from contextlib import contextmanager
+import sys
+import threading
+import time
+from collections.abc import Callable, Hashable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
+from enum import IntEnum
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from mirai.core.models.compressed_weights.packed.packed_storage_alignment import (
     GDS_STORAGE_ALIGNMENT_BYTES,
@@ -18,12 +23,392 @@ from mirai.core.models.compressed_weights.packed.packed_storage_alignment import
 )
 from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedCudaTransfer
 
+from .fixed_cuda_arena import ArenaGenerationMismatchError, ArenaSlotLease, FixedCudaArena
+
 
 _GDS_OPEN_LOCK = threading.Lock()
+# A reader can be collected while cuFile still owns its destination pointers.
+_GDS_DMA_QUARANTINE: list[tuple[Any, ...]] = []
+_NATIVE_REQUIRED = (
+    "Native P2P GPUDirect Storage requires a supported Data Center GPU and nvidia-fs. "
+    "Consumer GeForce and compatibility-mode hosts require "
+    "memory.packed_stream_gds_allow_compat=true for debug/compat validation."
+)
 
 
 class GdsUnavailableError(RuntimeError):
     """Raised when explicit GDS mode cannot prove a direct storage path."""
+
+
+def validate_gds_options(backend: str, depth: int, slots: int, allow_compat: bool) -> None:
+    if type(depth) is not int or (depth != 0 and not 2 <= depth <= 128):
+        raise ValueError("GDS batch depth must be 0 or an integer between 2 and 128.")
+    if type(slots) is not int or not 0 <= slots <= 64:
+        raise ValueError("GDS VRAM lookahead slots must be an integer between 0 and 64.")
+    if type(allow_compat) is not bool:
+        raise ValueError("GDS allow_compat must be a bool.")
+    if backend != "gds" and (depth or slots or allow_compat):
+        raise ValueError("GDS batch, VRAM lookahead, and compatibility options require backend 'gds'.")
+
+
+@dataclass(frozen=True)
+class GdsBatchReadRequest:
+    shard: str
+    offset: int
+    nbytes: int
+    destination: Any | None = None
+
+
+class GdsBatchStatus(IntEnum):
+    WAITING = 0
+    PENDING = 1
+    INVALID = 2
+    CANCELED = 3
+    COMPLETE = 4
+    TIMEOUT = 5
+    FAILED = 6
+
+
+@dataclass(frozen=True)
+class GdsBatchEvent:
+    op_index: int
+    status: int
+    ret: int
+
+
+@dataclass(frozen=True)
+class GdsBatchOp:
+    file_slot: int
+    flags: int
+    devptr_base: int
+    file_offset: int
+    devptr_offset: int
+    size: int
+
+
+class CuFileBatchBackend(Protocol):
+    @property
+    def compat_mode(self) -> bool: ...
+
+    def open(self, max_batch_depth: int, allow_compat: bool) -> None: ...
+    def register_fd(self, fd: int) -> int: ...
+    def submit(self, ops: Sequence[GdsBatchOp]) -> int: ...
+    def get_status(self, min_nr: int, max_nr: int, timeout_ms: int) -> Sequence[GdsBatchEvent]: ...
+    def cancel(self) -> None:
+        """Cancel and drain all operations before permitting device storage reuse."""
+        ...
+
+    def close(self) -> None: ...
+
+
+class _CBatchOp(ctypes.Structure):
+    _fields_ = [
+        ("file_slot", ctypes.c_int32), ("flags", ctypes.c_int32),
+        ("devptr_base", ctypes.c_uint64), ("file_offset", ctypes.c_uint64),
+        ("devptr_offset", ctypes.c_uint64), ("size", ctypes.c_uint64),
+    ]
+
+
+class _CBatchEvent(ctypes.Structure):
+    _fields_ = [
+        ("op_index", ctypes.c_int32), ("status", ctypes.c_int32), ("ret", ctypes.c_int64),
+    ]
+
+
+class _CuFileError(ctypes.Structure):
+    _fields_ = [("err", ctypes.c_int), ("cuda_err", ctypes.c_int)]
+
+
+@lru_cache(maxsize=1)
+def _cufile_force_compat_query():
+    for soname in ("libcufile.so.0", "libcufile.so"):
+        try:
+            query = ctypes.CDLL(soname).cuFileGetParameterBool
+        except OSError:
+            continue
+        query.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_bool))
+        query.restype = _CuFileError
+        return query
+    raise OSError("Could not load libcufile for the compatibility query.")
+
+
+class CtypesCuFileBatchBackend:
+    def __init__(self) -> None:
+        path = os.environ.get("MIRAI_PACKED_GDS_BATCH_LIBRARY")
+        if sys.platform != "linux" or not path:
+            raise GdsUnavailableError("Batched GDS requires Linux and MIRAI_PACKED_GDS_BATCH_LIBRARY.")
+        integer, handle = ctypes.c_int, ctypes.c_void_p
+        output = ctypes.POINTER(integer)
+        signatures = {
+            "open": (integer, integer, ctypes.POINTER(handle), output),
+            "register_fd": (handle, integer, output),
+            "max_op_bytes": (handle, ctypes.POINTER(ctypes.c_uint64)),
+            "submit": (handle, ctypes.POINTER(_CBatchOp), integer, output),
+            "get_status": (handle, integer, integer, ctypes.POINTER(_CBatchEvent), output, integer),
+            "cancel": (handle,),
+            "close": (handle,),
+        }
+        try:
+            self._library = ctypes.CDLL(path)
+            self._functions = {}
+            for name, signature in signatures.items():
+                function = getattr(self._library, f"mirai_gds_batch_{name}")
+                function.argtypes = signature
+                function.restype = integer
+                self._functions[name] = function
+        except (OSError, AttributeError) as exc:
+            raise GdsUnavailableError(f"Could not load the batched GDS shim: {exc}") from exc
+        self._handle = handle()
+        self._lock = threading.RLock()
+        self._compat_mode = False
+        self.max_op_bytes = 0
+
+    @property
+    def compat_mode(self) -> bool:
+        return self._compat_mode
+
+    def _checked(self, name: str, *args: Any) -> None:
+        result = self._functions[name](*args)
+        if result < 0:
+            raise OSError(-result, f"Batched GDS {name}: {os.strerror(-result)}")
+
+    def open(self, max_batch_depth: int, allow_compat: bool) -> None:
+        with self._lock:
+            if self._handle:
+                raise RuntimeError("The cuFile batch backend is already open.")
+            mode = ctypes.c_int()
+            try:
+                self._checked("open", max_batch_depth, allow_compat, ctypes.byref(self._handle), ctypes.byref(mode))
+                limit = ctypes.c_uint64()
+                self._checked("max_op_bytes", self._handle, ctypes.byref(limit))
+            except OSError as exc:
+                self.close()
+                reason = {
+                    errno.ENOENT: "libcufile could not be loaded.",
+                    errno.ENOSYS: "libcufile is missing a required cuFile API symbol.",
+                    errno.EOPNOTSUPP: f"The host or cuFile compatibility policy is unsupported. {_NATIVE_REQUIRED}",
+                    errno.ENOMEM: "Could not allocate the batch handle.",
+                    errno.EIO: "cuFile driver initialization, properties, or batch setup failed.",
+                }.get(exc.errno, str(exc))
+                raise GdsUnavailableError(f"Could not open the cuFile batch queue. {reason}") from exc
+            self._compat_mode = bool(mode.value)
+            self.max_op_bytes = limit.value
+
+    def register_fd(self, fd: int) -> int:
+        slot = ctypes.c_int()
+        with self._lock:
+            self._checked("register_fd", self._handle, fd, ctypes.byref(slot))
+        return slot.value
+
+    def submit(self, ops: Sequence[GdsBatchOp]) -> int:
+        items = (_CBatchOp * len(ops))(*(
+            _CBatchOp(op.file_slot, op.flags, op.devptr_base, op.file_offset, op.devptr_offset, op.size)
+            for op in ops
+        ))
+        submitted = ctypes.c_int()
+        with self._lock:
+            self._checked("submit", self._handle, items, len(items), ctypes.byref(submitted))
+        return submitted.value
+
+    def get_status(self, min_nr: int, max_nr: int, timeout_ms: int) -> list[GdsBatchEvent]:
+        events = (_CBatchEvent * max_nr)()
+        count = ctypes.c_int()
+        with self._lock:
+            self._checked("get_status", self._handle, min_nr, max_nr, events, ctypes.byref(count), timeout_ms)
+        return [GdsBatchEvent(event.op_index, event.status, event.ret) for event in events[:count.value]]
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._checked("cancel", self._handle)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._handle:
+                self._checked("close", self._handle)
+                self._handle = ctypes.c_void_p()
+
+
+@dataclass(frozen=True)
+class GdsLookaheadLease:
+    key: Hashable
+    generation: int
+
+
+@dataclass
+class _LookaheadEntry:
+    generation: int
+    resources: ExitStack
+    cancelled: threading.Event
+    arena_lease: ArenaSlotLease | None
+    state: str = "pending"
+    transfer: PackedCudaTransfer | None = None
+    demand_lease: GdsLookaheadLease | None = None
+
+
+class GdsVramLookaheadCache:
+    """Bounded LRU of speculative transfers, with exclusive demand leases."""
+
+    def __init__(self, slots: int, *, arena: Any = None, stream: Any = None) -> None:
+        if type(slots) is not int or not 1 <= slots <= 64:
+            raise ValueError("GDS lookahead cache requires 1 to 64 slots.")
+        self._slots = slots
+        self._arena = arena
+        self._stream = stream
+        self._lock = threading.RLock()
+        self._drained = threading.Condition(self._lock)
+        self._entries: dict[Hashable, _LookaheadEntry] = {}
+        self._generation = 0
+        self._closed = False
+        self._clearing = False
+        self._demand = 0
+        self._stats = dict.fromkeys(("hits", "misses", "evictions", "cancels", "dropped_busy"), 0)
+
+    def _remove(self, key: Hashable) -> None:
+        entry = self._entries.pop(key)
+        try:
+            entry.resources.close()
+        finally:
+            self._drained.notify_all()
+
+    def _evict_idle(self) -> bool:
+        for key, entry in self._entries.items():
+            if entry.state == "ready":
+                self._remove(key)
+                self._stats["evictions"] += 1
+                return True
+        return False
+
+    def submit_lookahead(
+        self,
+        key: Hashable,
+        loader_fn: Callable[[], PackedCudaTransfer] | None = None,
+        *,
+        load_into: Callable[[Any, threading.Event], PackedCudaTransfer | None] | None = None,
+    ) -> bool:
+        """Load on the calling worker and publish only if the reservation survives."""
+        if (loader_fn is None) == (load_into is None):
+            raise ValueError("Provide one GDS lookahead loader.")
+        with self._lock:
+            if self._closed or self._clearing or key in self._entries:
+                return False
+            if self._demand:
+                self.note_busy()
+                return False
+            if len(self._entries) == self._slots and not self._evict_idle():
+                self.note_busy()
+                return False
+            with ExitStack() as resources:
+                lease = None
+                if self._arena is not None:
+                    lease = resources.enter_context(self._arena.lease_checked(self._stream, wait=False))
+                    if lease is None:
+                        self.note_busy()
+                        return False
+                self._generation += 1
+                entry = _LookaheadEntry(self._generation, resources.pop_all(), threading.Event(), lease)
+                self._entries[key] = entry
+        transfer = None
+        try:
+            if load_into is not None:
+                transfer = load_into(None if lease is None else lease.storage, entry.cancelled)
+            else:
+                transfer = loader_fn()
+        finally:
+            with self._lock:
+                if transfer is None or entry.cancelled.is_set():
+                    self._remove(key)
+                else:
+                    entry.transfer = transfer
+                    entry.state = "ready"
+        return transfer is not None and not entry.cancelled.is_set()
+
+    def acquire_demand(self, key: Hashable) -> tuple[Any, Any, GdsLookaheadLease] | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if self._closed or self._clearing or entry is None or entry.state != "ready":
+                self._stats["misses"] += 1
+                return None
+            if entry.arena_lease is not None:
+                entry.arena_lease.assert_valid("GDS lookahead demand")
+            lease = GdsLookaheadLease(key, entry.generation)
+            entry.demand_lease = lease
+            entry.state = "pinned"
+            self._entries[key] = self._entries.pop(key)
+            self._stats["hits"] += 1
+            return entry.transfer.tensor, entry.transfer.ready, lease
+
+    def release_slot(self, slot_lease: GdsLookaheadLease) -> None:
+        with self._lock:
+            entry = self._entries.get(slot_lease.key)
+            if entry is None or entry.generation != slot_lease.generation or entry.demand_lease is not slot_lease:
+                raise ArenaGenerationMismatchError("GDS lookahead demand lease is stale.")
+            entry.demand_lease = None
+            entry.state = "ready"
+            self._drained.notify_all()
+
+    def reclaim_for_demand(self, count: int = 1) -> None:
+        with self._lock:
+            for entry in self._entries.values():
+                if entry.state == "pending" and not entry.cancelled.is_set():
+                    entry.cancelled.set()
+                    self._stats["cancels"] += 1
+                    self._stats["evictions"] += 1
+            for _ in range(count):
+                if not self._evict_idle():
+                    break
+
+    def note_busy(self) -> None:
+        with self._lock:
+            self._stats["dropped_busy"] += 1
+
+    @contextmanager
+    def prioritize_demand(self):
+        with self._lock:
+            self._demand += 1
+            self.reclaim_for_demand(count=0)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._demand -= 1
+
+    def clear(self) -> None:
+        with self._drained:
+            if self._clearing:
+                self._drained.wait_for(lambda: not self._clearing)
+                return
+            self._clearing = True
+            try:
+                self.reclaim_for_demand(count=self._slots)
+                self._drained.wait_for(lambda: all(e.state == "ready" for e in self._entries.values()))
+                for key in tuple(self._entries):
+                    self._remove(key)
+                if self._arena is not None:
+                    self._arena.synchronize()
+            finally:
+                self._clearing = False
+                self._drained.notify_all()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            try:
+                self.clear()
+            finally:
+                self._arena = None
+                self._stream = None
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "gds_vram_lookahead_slots": self._slots,
+                "gds_vram_lookahead_active_slots": len(self._entries),
+                **{f"gds_vram_lookahead_{name}": count for name, count in self._stats.items()},
+            }
+
+
+class _SpeculationCancelled(GdsUnavailableError):
+    pass
 
 
 @dataclass
@@ -34,36 +419,57 @@ class _GdsSlot:
 
 
 class KvikioGdsReader:
-    """Read shard ranges directly into CUDA storage through KvikIO/cuFile.
+    """Read shard ranges into CUDA storage through KvikIO or batched cuFile."""
 
-    KvikIO is an optional execution dependency. Explicit GDS mode
-    rejects both KvikIO's POSIX backend and cuFile compatibility mode so a CPU
-    bounce-buffer fallback cannot be reported as GPUDirect Storage.
-    """
-
-    def __init__(self, shard_paths: Mapping[str, Path], *, slots: int, slot_bytes: int) -> None:
+    def __init__(
+        self, shard_paths: Mapping[str, Path], *, slots: int, slot_bytes: int,
+        allow_compat: bool = False, batch_depth: int = 0, vram_lookahead_slots: int = 0,
+        batch_backend: CuFileBatchBackend | None = None, allow_mock_device: bool = False,
+    ) -> None:
+        validate_gds_options("gds", batch_depth, vram_lookahead_slots, allow_compat)
         if slots < 1 or slot_bytes < GDS_STORAGE_ALIGNMENT_BYTES or slot_bytes % GDS_STORAGE_ALIGNMENT_BYTES:
             raise ValueError("GPUDirect Storage requires a positive number of aligned destination slots.")
-        try:
-            import kvikio
-            import kvikio.cufile_driver
-            import kvikio.defaults
-        except (ImportError, OSError) as exc:
-            raise GdsUnavailableError(
-                "memory.packed_stream_backend='gds' requires optional "
-                "'kvikio-cu12' (or the matching CUDA major)."
-            ) from exc
-
-        self._kvikio = kvikio
-        self._driver = kvikio.cufile_driver
-        self._defaults = kvikio.defaults
+        if batch_backend is not None and not batch_depth:
+            raise ValueError("An injected GDS batch backend requires a nonzero batch depth.")
+        if batch_depth and batch_backend is None:
+            batch_backend = CtypesCuFileBatchBackend()
+        self._allow_mock_device = batch_backend is not None and not isinstance(
+            batch_backend, CtypesCuFileBatchBackend,
+        ) and (allow_mock_device is True or getattr(batch_backend, "allow_mock_device", False) is True)
+        self._kvikio = None
+        if not self._allow_mock_device:
+            try:
+                import kvikio
+                import kvikio.cufile_driver
+                import kvikio.defaults
+            except (ImportError, OSError) as exc:
+                raise GdsUnavailableError(
+                    "memory.packed_stream_backend='gds' requires optional "
+                    "'kvikio-cu12' (or the matching CUDA major)."
+                ) from exc
+            self._kvikio = kvikio
+            self._driver = kvikio.cufile_driver
+            self._defaults = kvikio.defaults
+        self.batch_depth = batch_depth
+        self._batch_backend = None
+        self._batch_fds: dict[str, int] = {}
+        self._batch_file_slots: dict[str, int] = {}
+        self._batch_lock = threading.Lock()
+        self._drain_failed = False
+        self._quarantined_buffers: tuple[Any, ...] = ()
+        self._batch_stats = dict.fromkeys(("submits", "ops", "partial_polls", "cancels", "errors"), 0)
+        self._compat_mode_active = False
+        self._lookahead_slots = vram_lookahead_slots
+        self._lookahead_lock = threading.Lock()
+        self._lookahead: GdsVramLookaheadCache | None = None
         self._files: dict[str, Any] = {}
         self._file_sizes: dict[str, int] = {}
         self._closed = False
         self._stats_lock = threading.Lock()
-        self._slots = [_GdsSlot() for _ in range(slots)]
+        self._speculative_slot = slots if vram_lookahead_slots and not batch_depth else None
+        self._slots = [_GdsSlot() for _ in range(max(slots, batch_depth) + (self._speculative_slot is not None))]
         self._slot_bytes = slot_bytes
-        self._raw_arena = os.environ.get("MIRAI_PACKED_CUDA_ARENA", "") == "raw"
+        self._raw_arena = not self._allow_mock_device and os.environ.get("MIRAI_PACKED_CUDA_ARENA", "") == "raw"
         self._arena = None
         self._arena_lock = threading.Lock()
         self._slot_device: int | None = None
@@ -78,46 +484,124 @@ class KvikioGdsReader:
         self._trimmed_ops = 0
 
         try:
-            # KvikIO captures the process default when it constructs a file handle.
-            with _GDS_OPEN_LOCK, self._defaults.set("compat_mode", False):
-                self._open_shards(shard_paths)
+            if self._allow_mock_device:
+                for name, path in shard_paths.items():
+                    self._inspect_shard(name, path)
+            else:
+                with _GDS_OPEN_LOCK:
+                    self._open_shards(shard_paths, allow_compat)
+            if batch_depth:
+                assert batch_backend is not None
+                batch_backend.open(batch_depth, allow_compat)
+                self._batch_backend = batch_backend
+                batch_compat = self._batch_backend.compat_mode
+                if type(batch_compat) is not bool or (batch_compat and not allow_compat):
+                    raise GdsUnavailableError(_NATIVE_REQUIRED)
+                if self._compat_mode_active and not batch_compat:
+                    raise GdsUnavailableError("The cuFile batch queue cannot use the active compatibility path.")
+                self._compat_mode_active = batch_compat
+                flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                if not batch_compat and not self._allow_mock_device:
+                    flags |= os.O_DIRECT
+                for name, path in shard_paths.items():
+                    fd = os.open(path, flags)
+                    self._batch_fds[name] = fd
+                    self._batch_file_slots[name] = self._batch_backend.register_fd(fd)
         except Exception:
             self.close()
             raise
 
-    def _open_shards(self, shard_paths: Mapping[str, Path]) -> None:
-        try:
-            self._driver.initialize()
-        except (OSError, RuntimeError) as exc:
-            raise GdsUnavailableError("Could not initialize the cuFile driver.") from exc
-        if not bool(self._driver.get("is_gds_available")):
-            raise GdsUnavailableError(
-                "cuFile reports that GPUDirect Storage is unavailable. "
-                "Install/configure the GDS driver or CUDA P2P path for this "
-                "GPU, filesystem, and mount."
-            )
-        if bool(self._driver.get("allow_compat_mode")):
-            raise GdsUnavailableError(
-                "cuFile compatibility mode is enabled; Mirai refuses to "
-                "label its CPU POSIX fallback as GPUDirect Storage. Disable "
-                "allow_compat_mode in the active cufile configuration."
-            )
-        for name, path in shard_paths.items():
-            try:
-                storage = read_safetensors_storage_alignment(path)
-            except (OSError, ValueError) as exc:
-                raise GdsUnavailableError(str(exc)) from exc
-            handle = self._kvikio.CuFile(str(path), "r")
-            self._files[str(name)] = handle
-            if not callable(getattr(handle, "raw_read_async", None)):
-                raise GdsUnavailableError("GPUDirect Storage requires KvikIO's raw_read_async API.")
-            if not bool(handle.is_direct_io_supported()):
-                raise GdsUnavailableError(
-                    f"Packed shard {path.name!r} does not support direct I/O "
-                    "on its current filesystem/mount."
+    @property
+    def allows_cpu_batch(self) -> bool:
+        return self._allow_mock_device
+
+    @property
+    def vram_lookahead_enabled(self) -> bool:
+        return self._lookahead_slots > 0
+
+    @property
+    def slot_bytes(self) -> int:
+        return self._slot_bytes
+
+    def lookahead_cache(self, device: Any, stream: Any) -> GdsVramLookaheadCache:
+        if not self.vram_lookahead_enabled:
+            raise ValueError("GDS VRAM lookahead is disabled.")
+        with self._lookahead_lock:
+            if self._closed:
+                raise RuntimeError("GPUDirect Storage reader is closed.")
+            if self._lookahead is None:
+                arena = None if stream is None else FixedCudaArena(
+                    device=device, slots=self._lookahead_slots, slot_bytes=self._slot_bytes,
+                    alignment=GDS_STORAGE_ALIGNMENT_BYTES,
                 )
-            self._file_sizes[str(name)] = storage.file_size
-            self._metadata_read_bytes += storage.metadata_read_bytes
+                self._lookahead = GdsVramLookaheadCache(self._lookahead_slots, arena=arena, stream=stream)
+            return self._lookahead
+
+    def cancel_lookahead(self) -> None:
+        cache = self._lookahead
+        if cache is not None:
+            cache.reclaim_for_demand(count=0)
+
+    def _open_shards(self, shard_paths: Mapping[str, Path], allow_compat: bool) -> None:
+        try:
+            mode = self._defaults.get("compat_mode")
+            mode_name = getattr(mode, "name", mode)
+            if type(mode) is not bool and mode_name not in ("ON", "OFF", "AUTO"):
+                raise ValueError("KvikIO compatibility mode is unknown.")
+            kvikio_compat = mode is True or mode_name == "ON"
+            if mode_name == "AUTO":
+                preferred = getattr(self._defaults, "is_compat_mode_preferred", None)
+                if preferred is not None:
+                    kvikio_compat = preferred()
+                    if type(kvikio_compat) is not bool:
+                        raise ValueError("KvikIO's effective compatibility mode is unknown.")
+            self._driver.initialize()
+            native = self._driver.get("is_gds_available")
+            driver_allows_compat = self._driver.get("allow_compat_mode")
+            if type(native) is not bool or type(driver_allows_compat) is not bool:
+                raise ValueError("cuFile driver properties are unknown.")
+            compat = kvikio_compat or not native
+            if not compat:
+                try:
+                    forced = self._driver.get("force_compat_mode")
+                except (KeyError, ValueError):
+                    # CUFILE_PARAM_FORCE_COMPAT_MODE is 2 in the cuFile ABI.
+                    value = ctypes.c_bool()
+                    if _cufile_force_compat_query()(2, ctypes.byref(value)).err:
+                        raise RuntimeError("The cuFile force-compatibility query failed.")
+                    forced = value.value
+                if type(forced) is not bool:
+                    raise ValueError("cuFile force-compatibility mode is unknown.")
+                compat = forced
+        except (AttributeError, KeyError, OSError, RuntimeError, ValueError) as exc:
+            if not allow_compat:
+                raise GdsUnavailableError(f"Could not establish native cuFile mode. {_NATIVE_REQUIRED}") from exc
+            compat = True
+        if compat and not allow_compat:
+            raise GdsUnavailableError(_NATIVE_REQUIRED)
+        self._compat_mode_active = compat
+        # KvikIO captures the process default when it constructs a file handle.
+        with self._defaults.set("compat_mode", compat):
+            for name, path in shard_paths.items():
+                self._inspect_shard(name, path)
+                handle = self._kvikio.CuFile(str(path), "r")
+                self._files[name] = handle
+                api = "raw_read" if compat else "raw_read_async"
+                if not callable(getattr(handle, api, None)):
+                    raise GdsUnavailableError(f"GPUDirect Storage requires KvikIO's {api} API.")
+                if not compat and not bool(handle.is_direct_io_supported()):
+                    raise GdsUnavailableError(
+                        f"Packed shard {path.name!r} does not support direct I/O "
+                        f"on its current filesystem/mount. {_NATIVE_REQUIRED}"
+                    )
+
+    def _inspect_shard(self, name: str, path: Path) -> None:
+        try:
+            storage = read_safetensors_storage_alignment(path)
+        except (OSError, ValueError) as exc:
+            raise GdsUnavailableError(str(exc)) from exc
+        self._file_sizes[name] = storage.file_size
+        self._metadata_read_bytes += storage.metadata_read_bytes
 
     def read_device(
         self,
@@ -127,9 +611,12 @@ class KvikioGdsReader:
         nbytes: int,
         device: Any,
         destination: Any | None = None,
+        speculative: bool = False,
     ) -> Any:
         """Read one byte range and wait only for its issuing storage stream."""
 
+        if getattr(self, "batch_depth", 0):
+            return self.read_batch_device([GdsBatchReadRequest(shard, offset, nbytes, destination)], device=device)[0]
         if self._closed:
             raise RuntimeError("GPUDirect Storage reader is closed.")
         if int(nbytes) <= 0:
@@ -169,7 +656,7 @@ class KvikioGdsReader:
                 raise ValueError("GPUDirect Storage destination must be a contiguous CUDA byte range.")
             writable = torch.cuda.Event()
             writable.record(consumer)
-        with self._acquire_slot(device_index) as (index, slot):
+        with self._acquire_slot(device_index, speculative=speculative) as (index, slot):
             if slot.stream is None:
                 slot.stream = torch.cuda.Stream(device=device_index)
             stream = slot.stream
@@ -178,12 +665,17 @@ class KvikioGdsReader:
                     slot.buffer = self._allocate_slot(index, target)
                 buffer = slot.buffer[:window.read_bytes]
                 try:
-                    # Keep the request arguments alive through local stream completion.
-                    pending = handle.raw_read_async(
-                        buffer, raw_stream=int(stream.cuda_stream),
-                        size=window.read_bytes, file_offset=window.file_offset,
-                    )
-                    count = int(pending.check_bytes_done())
+                    compat = getattr(self, "_compat_mode_active", False)
+                    if compat:
+                        stream.synchronize()
+                        count = int(handle.raw_read(buffer, size=window.read_bytes, file_offset=window.file_offset))
+                    else:
+                        # Keep the request arguments alive through local stream completion.
+                        pending = handle.raw_read_async(
+                            buffer, raw_stream=int(stream.cuda_stream),
+                            size=window.read_bytes, file_offset=window.file_offset,
+                        )
+                        count = int(pending.check_bytes_done())
                     with self._stats_lock:
                         self._read_bytes += max(count, 0)
                 except BaseException:
@@ -211,23 +703,205 @@ class KvikioGdsReader:
         elapsed = time.perf_counter() - started
         with self._stats_lock:
             self._read_ops += 1
-            self._async_ops += 1
+            self._async_ops += int(not compat)
             self._requested_bytes += window.payload_bytes
             self._overread_bytes += window.overread_bytes
             self._read_seconds += float(elapsed)
             self._trimmed_ops += int(window.overread_bytes > 0)
         return PackedCudaTransfer(payload, ready)
 
+    def read_batch_device(
+        self, requests: Sequence[GdsBatchReadRequest], *, device: Any,
+        cancelled: threading.Event | None = None,
+    ) -> list[PackedCudaTransfer]:
+        if not self.batch_depth:
+            raise ValueError("Batched GPUDirect Storage is disabled.")
+        if self._closed:
+            raise RuntimeError("GPUDirect Storage reader is closed.")
+        if self._drain_failed:
+            raise GdsUnavailableError("The cuFile batch queue could not be drained.")
+        import torch
+
+        target = torch.device(device)
+        cpu = target.type == "cpu" and self._allow_mock_device
+        if not cpu and target.type != "cuda":
+            raise ValueError("GPUDirect Storage requires a CUDA target device.")
+        planned = []
+        for request in requests:
+            window = plan_aligned_read(
+                offset=request.offset, nbytes=request.nbytes, file_size=self._file_sizes[request.shard],
+            )
+            if window.read_bytes > self._slot_bytes:
+                raise ValueError("GPUDirect Storage range exceeds its aligned slot capacity.")
+            destination = request.destination
+            if destination is not None and (
+                destination.device.type != target.type
+                or (target.index is not None and destination.device.index != target.index)
+                or destination.dtype != torch.uint8 or destination.shape != (window.payload_bytes,)
+                or not destination.is_contiguous()
+            ):
+                raise ValueError("GPUDirect Storage destination must be a contiguous device byte range.")
+            planned.append((self._batch_file_slots[request.shard], window, destination))
+        transfers: list[PackedCudaTransfer] = []
+        if not planned:
+            return transfers
+        with nullcontext() if cpu else torch.cuda.device(target):
+            consumer = None if cpu else torch.cuda.current_stream(target)
+            index = -1 if cpu else consumer.device.index
+            if not cpu and any(dest is not None and dest.device != consumer.device for _, _, dest in planned):
+                raise ValueError("GPUDirect Storage destination is on another CUDA device.")
+            for start in range(0, len(planned), self.batch_depth):
+                wave = planned[start:start + self.batch_depth]
+                with self._batch_lock, ExitStack() as stack:
+                    if self._drain_failed:
+                        raise GdsUnavailableError("The cuFile batch queue could not be drained.")
+                    self._check_speculation(cancelled)
+                    slots = [stack.enter_context(self._acquire_slot(index)) for _ in wave]
+                    self._check_speculation(cancelled)
+                    transfers.extend(self._read_batch_wave(wave, slots, target, consumer, cancelled))
+        return transfers
+
+    @staticmethod
+    def _check_speculation(cancelled: threading.Event | None) -> None:
+        if cancelled is not None and cancelled.is_set():
+            raise _SpeculationCancelled("Speculative GDS read was reclaimed for demand.")
+
+    def _read_batch_wave(self, wave, slots, target, consumer, cancelled) -> list[PackedCudaTransfer]:
+        import torch
+
+        backend = self._batch_backend
+        assert backend is not None
+        started = time.perf_counter()
+        submitted = False
+        transfers = []
+        try:
+            ops = []
+            for (index, slot), (file_slot, window, _) in zip(slots, wave, strict=True):
+                if consumer is not None and slot.stream is None:
+                    slot.stream = torch.cuda.Stream(device=consumer.device)
+                with nullcontext() if slot.stream is None else torch.cuda.stream(slot.stream):
+                    if slot.buffer is None:
+                        slot.buffer = self._allocate_slot(index, target)
+                    if slot.stream is not None:
+                        # cuFile batch DMA is independent of the CUDA stream.
+                        slot.stream.synchronize()
+                limit = backend.max_op_bytes if isinstance(backend, CtypesCuFileBatchBackend) else 0
+                chunk = limit or window.read_bytes
+                for offset in range(0, window.read_bytes, chunk):
+                    ops.append(GdsBatchOp(
+                        file_slot, 0, slot.buffer.data_ptr(), window.file_offset + offset, offset,
+                        min(chunk, window.read_bytes - offset),
+                    ))
+            for start in range(0, len(ops), self.batch_depth):
+                self._check_speculation(cancelled)
+                submitted = True
+                subwave = ops[start:start + self.batch_depth]
+                if backend.submit(subwave) != len(subwave):
+                    raise OSError("The cuFile batch queue accepted only part of the wave.")
+                with self._stats_lock:
+                    self._batch_stats["submits"] += 1
+                    self._batch_stats["ops"] += len(subwave)
+                self._poll_batch(backend, subwave, cancelled)
+                submitted = False
+            for (_, slot), (_, window, destination) in zip(slots, wave, strict=True):
+                writable = None
+                if consumer is not None and destination is not None:
+                    writable = torch.cuda.Event()
+                    writable.record(consumer)
+                with nullcontext() if slot.stream is None else torch.cuda.stream(slot.stream):
+                    view = slot.buffer[window.payload_offset:window.payload_offset + window.payload_bytes]
+                    if destination is None:
+                        payload = view.clone()
+                    else:
+                        if writable is not None:
+                            slot.stream.wait_event(writable)
+                        destination.copy_(view)
+                        payload = destination
+                    ready = None
+                    if slot.stream is not None:
+                        ready = torch.cuda.Event()
+                        ready.record(slot.stream)
+                        if destination is not None:
+                            consumer.wait_event(ready)
+                    transfers.append(PackedCudaTransfer(payload, ready))
+        except BaseException as exc:
+            try:
+                if submitted:
+                    with self._stats_lock:
+                        self._batch_stats["cancels"] += 1
+                        self._batch_stats["errors"] += int(not isinstance(exc, _SpeculationCancelled))
+                    try:
+                        backend.cancel()
+                    except BaseException as drain_error:
+                        self._quarantine_batch()
+                        if not isinstance(drain_error, Exception):
+                            raise
+                        raise GdsUnavailableError("The cuFile batch queue could not be drained.") from drain_error
+            finally:
+                for _, slot in slots:
+                    if slot.stream is not None:
+                        slot.stream.synchronize()
+            if isinstance(exc, (OSError, EOFError, GdsUnavailableError)) or not isinstance(exc, Exception):
+                raise
+            raise GdsUnavailableError("Batched GPUDirect Storage read failed.") from exc
+        with self._stats_lock:
+            self._read_ops += len(wave)
+            self._async_ops += len(wave)
+            self._requested_bytes += sum(window.payload_bytes for _, window, _ in wave)
+            self._overread_bytes += sum(window.overread_bytes for _, window, _ in wave)
+            self._trimmed_ops += sum(window.overread_bytes > 0 for _, window, _ in wave)
+            self._read_seconds += time.perf_counter() - started
+        return transfers
+
+    def _quarantine_batch(self) -> None:
+        self._drain_failed = True
+        self._quarantined_buffers = tuple(slot.buffer for slot in self._slots if slot.buffer is not None)
+        _GDS_DMA_QUARANTINE.append((
+            self._batch_backend, self._batch_fds, self._slots, self._arena, self._quarantined_buffers,
+        ))
+
+    def _poll_batch(self, backend, ops, cancelled) -> None:
+        pending = set(range(len(ops)))
+        deadline = time.monotonic() + 60
+        while pending:
+            self._check_speculation(cancelled)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for cuFile batch completions.")
+            outstanding = len(pending)
+            for event in backend.get_status(1, outstanding, 20 if cancelled is not None else 100):
+                if event.op_index not in pending:
+                    raise OSError("The cuFile batch queue returned an unknown or duplicate completion.")
+                if event.status in (GdsBatchStatus.WAITING, GdsBatchStatus.PENDING):
+                    continue
+                if event.status != GdsBatchStatus.COMPLETE:
+                    raise GdsUnavailableError(f"cuFile batch operation {event.op_index} returned status {event.status}.")
+                size = ops[event.op_index].size
+                with self._stats_lock:
+                    self._read_bytes += max(event.ret, 0)
+                if event.ret != size:
+                    raise EOFError(f"Batched GPUDirect Storage read returned {event.ret} of {size} aligned bytes.")
+                pending.remove(event.op_index)
+            if pending:
+                with self._stats_lock:
+                    self._batch_stats["partial_polls"] += 1
+
     @contextmanager
-    def _acquire_slot(self, device_index: int):
+    def _acquire_slot(self, device_index: int, *, speculative: bool = False):
         with self._slot_condition:
             if self._slot_device is not None and self._slot_device != device_index:
                 raise ValueError("GPUDirect Storage slots are bound to one CUDA device.")
-            self._slot_condition.wait_for(lambda: self._closed or any(not slot.busy for slot in self._slots))
+            reserved = getattr(self, "_speculative_slot", None)
+            if speculative and reserved is None:
+                raise ValueError("GPUDirect Storage has no speculative read slot.")
+            indices = (reserved,) if speculative else range(len(self._slots) if reserved is None else reserved)
+            self._slot_condition.wait_for(lambda: self._closed or any(not self._slots[i].busy for i in indices))
             if self._closed:
                 raise RuntimeError("GPUDirect Storage reader is closed.")
+            if getattr(self, "_drain_failed", False):
+                raise GdsUnavailableError("The cuFile batch queue could not be drained.")
             self._slot_device = device_index
-            index, slot = next((index, slot) for index, slot in enumerate(self._slots) if not slot.busy)
+            index = next(i for i in indices if not self._slots[i].busy)
+            slot = self._slots[index]
             slot.busy = True
         try:
             yield index, slot
@@ -257,13 +931,21 @@ class KvikioGdsReader:
         return allocation[padding:padding + self._slot_bytes]
 
     def snapshot(self) -> dict[str, int | float | str]:
-        version = self._kvikio.cufile_driver.libcufile_version()
+        version = () if self._kvikio is None else self._driver.libcufile_version()
+        lookahead = self._lookahead
+        lookahead_stats = lookahead.snapshot() if lookahead is not None else {
+            f"gds_vram_lookahead_{name}": self._lookahead_slots if name == "slots" else 0
+            for name in ("slots", "hits", "misses", "evictions", "cancels", "dropped_busy", "active_slots")
+        }
         with self._stats_lock:
             return {
-                "gds_provider": "kvikio",
+                "gds_provider": "mock" if self._kvikio is None else "kvikio",
                 "gds_libcufile_version": ".".join(str(value) for value in version),
-                "gds_compatibility_mode": 0,
-                "gds_direct_shards": len(self._files),
+                "gds_compatibility_mode": int(self._compat_mode_active),
+                "gds_direct_shards": 0 if self._compat_mode_active else len(self._files),
+                "gds_batch_depth": self.batch_depth,
+                **{f"gds_batch_{name}": count for name, count in self._batch_stats.items()},
+                **lookahead_stats,
                 "gds_read_ops": int(self._read_ops),
                 "gds_async_read_ops": int(self._async_ops),
                 "gds_read_bytes": int(self._read_bytes),
@@ -287,16 +969,35 @@ class KvikioGdsReader:
             self._slot_condition.notify_all()
             self._slot_condition.wait_for(lambda: not any(slot.busy for slot in self._slots))
         try:
+            if getattr(self, "_lookahead_slots", 0):
+                with self._lookahead_lock:
+                    if self._lookahead is not None:
+                        self._lookahead.close()
             for slot in self._slots:
                 if slot.stream is not None:
                     slot.stream.synchronize()
         finally:
-            self._slots.clear()
-            self._arena = None
-            for handle in self._files.values():
-                try:
-                    handle.close()
-                except Exception:
-                    pass
-            self._files.clear()
-            self._file_sizes.clear()
+            try:
+                if not getattr(self, "_drain_failed", False) and getattr(self, "_batch_backend", None) is not None:
+                    with self._batch_lock:
+                        try:
+                            self._batch_backend.close()
+                        except BaseException:
+                            self._quarantine_batch()
+                            raise
+            finally:
+                if not getattr(self, "_drain_failed", False):
+                    for fd in getattr(self, "_batch_fds", {}).values():
+                        os.close(fd)
+                    if getattr(self, "_batch_backend", None) is not None:
+                        self._batch_fds.clear()
+                        self._batch_file_slots.clear()
+                    self._slots.clear()
+                    self._arena = None
+                for handle in self._files.values():
+                    try:
+                        handle.close()
+                    except Exception:
+                        pass
+                self._files.clear()
+                self._file_sizes.clear()

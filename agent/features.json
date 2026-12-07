@@ -9359,6 +9359,47 @@
       "readme_claims": [],
       "provenance": "https://aclanthology.org/2026.findings-eacl.232/",
       "promotion_evidence": ""
+    },
+    {
+      "name": "batched_cufile_gds_and_vram_lookahead",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_gds.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "CtypesCuFileBatchBackend",
+        "GdsVramLookaheadCache",
+        "KvikioGdsReader"
+      ],
+      "config_keys": [
+        "memory.packed_stream_backend",
+        "memory.packed_stream_gds_batch_depth",
+        "memory.packed_stream_gds_vram_lookahead_slots",
+        "memory.packed_stream_gds_allow_compat"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_backend": "staged",
+        "memory.packed_stream_gds_batch_depth": 0,
+        "memory.packed_stream_gds_vram_lookahead_slots": 0,
+        "memory.packed_stream_gds_allow_compat": false
+      },
+      "contract_paths": [
+        "tests/test_packed_gds_batch_and_lookahead.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Batched cuFile GDS and VRAM lookahead",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
     }
   ]
 }

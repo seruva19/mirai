@@ -314,8 +314,19 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         seed: int | None = None,
     ) -> None:
         super().__init__()
+        from mirai.core.models.compressed_weights.packed.packed_stream_gds import validate_gds_options
+
         self.model_config = model_config
         self._packed_stream_backend = getattr(memory_config, "packed_stream_backend", "auto")
+        self._packed_stream_gds_batch_depth = getattr(memory_config, "packed_stream_gds_batch_depth", 0)
+        self._packed_stream_gds_vram_lookahead_slots = getattr(
+            memory_config, "packed_stream_gds_vram_lookahead_slots", 0
+        )
+        self._packed_stream_gds_allow_compat = getattr(memory_config, "packed_stream_gds_allow_compat", False)
+        validate_gds_options(
+            self._packed_stream_backend, self._packed_stream_gds_batch_depth,
+            self._packed_stream_gds_vram_lookahead_slots, self._packed_stream_gds_allow_compat,
+        )
         self._packed_stream_cache_bytes = int(float(getattr(memory_config, "packed_stream_cache_gib", 0)) * 1024**3)
         self._packed_stream_prefetch_depth = int(getattr(memory_config, "packed_stream_prefetch_depth", 0))
         self._packed_stream_backward_oracle_depth = int(
@@ -432,12 +443,23 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._expert_prefetch_lookahead = family.get("expert_prefetch_lookahead", 0)
         if type(self._expert_prefetch_lookahead) is not int or self._expert_prefetch_lookahead not in (0, 1, 2):
             raise ValueError("MAGI-2 expert_prefetch_lookahead must be 0, 1, or 2.")
-        if self._expert_prefetch_lookahead and (
-            not self._stream_expert_artifact or not self._packed_expert_state_path
-            or self._packed_stream_cache_bytes <= 0
-            or self._packed_stream_backend not in {"staged", "direct_io", "io_uring"}
-        ):
-            raise ValueError("MAGI-2 expert lookahead requires a host-backed packed stream and a positive host cache.")
+        if self._expert_prefetch_lookahead:
+            host_lookahead = (
+                self._packed_stream_backend in {"staged", "direct_io", "io_uring"}
+                and self._packed_stream_cache_bytes > 0
+            )
+            gds_lookahead = (
+                self._packed_stream_backend == "gds"
+                and getattr(self, "_packed_stream_gds_vram_lookahead_slots", 0) > 0
+            )
+            if (
+                not self._stream_expert_artifact or not self._packed_expert_state_path
+                or not (host_lookahead or gds_lookahead)
+            ):
+                raise ValueError(
+                    "MAGI-2 expert lookahead requires a host-backed packed stream and a positive host cache, "
+                    "or GDS packed streaming with positive VRAM lookahead slots."
+                )
         training_prefetch_enabled = any((
             self._packed_stream_backward_oracle_depth,
             self._packed_stream_timestep_warmup_bins,
@@ -1264,6 +1286,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             stream_zero_copy_reads=getattr(self, "_packed_stream_zero_copy_reads", False),
             stream_cache_eviction=getattr(self, "_packed_stream_cache_eviction", "lru"),
             stream_cache_pinned_fraction=getattr(self, "_packed_stream_cache_pinned_fraction", 0.0),
+            stream_gds_batch_depth=getattr(self, "_packed_stream_gds_batch_depth", 0),
+            stream_gds_vram_lookahead_slots=getattr(self, "_packed_stream_gds_vram_lookahead_slots", 0),
+            stream_gds_allow_compat=getattr(self, "_packed_stream_gds_allow_compat", False),
             require_native_nvfp4_layout=getattr(self, "_native_nvfp4_layout", False),
             nvfp4_scale_rule=getattr(self, "_nvfp4_scale_rule", "standard"),
             rotation_selection=getattr(self, "_expert_quantization_rotation", "off"),

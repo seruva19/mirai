@@ -381,8 +381,13 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
         from mirai.core.models.compressed_weights.packed import packed_stream_gds
 
         driver = mock.Mock()
-        driver.get.side_effect = {"is_gds_available": True, "allow_compat_mode": False}.__getitem__
+        driver.get.side_effect = {
+            "is_gds_available": True,
+            "allow_compat_mode": False,
+            "force_compat_mode": False,
+        }.__getitem__
         defaults = mock.Mock()
+        defaults.get.side_effect = {"compat_mode": False}.__getitem__
         context = mock.MagicMock()
         defaults.set.return_value = context
         sync_handle = mock.Mock(spec=["close", "raw_read", "is_direct_io_supported"])

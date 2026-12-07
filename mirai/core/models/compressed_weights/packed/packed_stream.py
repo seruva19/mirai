@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from .packed_stream_prefetch import PackedStreamPrefetchRing
 from .packed_stream_prefetch import packed_prefetch_identity
 from .packed_stream_cache import PackedStreamCacheKey, PackedStreamHostCache
 from .packed_stream_cache import packed_stream_cache_key
+from .packed_stream_gds import GdsBatchReadRequest, _SpeculationCancelled, validate_gds_options
 from .packed_stream_io import contiguous_runs as _contiguous_runs
 from .packed_stream_io import DirectPackedShardReader, IoUringPackedShardReader, PackedShardReader
 from .packed_stream_io import allocate_aligned_uint8_tensor
@@ -259,16 +261,23 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         zero_copy_reads: bool = False,
         cache_eviction: str = "lru",
         cache_pinned_fraction: float = 0.0,
+        gds_batch_depth: int = 0,
+        gds_vram_lookahead_slots: int = 0,
+        gds_allow_compat: bool = False,
+        gds_batch_backend: Any | None = None,
     ):
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for packed tensor streaming.")
+        self._backend = _normalize_backend(backend)
+        validate_gds_options(self._backend, gds_batch_depth, gds_vram_lookahead_slots, gds_allow_compat)
+        if gds_batch_backend is not None and (self._backend != "gds" or not gds_batch_depth):
+            raise ValueError("An injected GDS batch backend requires backend 'gds' and nonzero batch depth.")
         self._path = Path(path)
         metadata_counts: list[int] = []
         self._regions, shard_paths = load_packed_regions(
             self._path, tensor_aliases=tensor_aliases, metadata_read=metadata_counts.append,
         )
         self._metadata_read_bytes = sum(metadata_counts)
-        self._backend = _normalize_backend(backend)
         self._overlap_telemetry = PackedStreamOverlapTelemetry() if overlap_telemetry else None
         self._report_read_optimizations = persistent_wave_arena or zero_copy_reads
         self._zero_copy_reads = zero_copy_reads and self._backend in {"direct_io", "io_uring"}
@@ -314,6 +323,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 shard.close()
             raise
         self._gds: Any | None = None
+        self._gds_batch_depth = gds_batch_depth
+        self._gds_device: Any | None = None
         workers = max(1, min(int(read_workers), _DEFAULT_READ_WORKERS))
         if self._backend == "gds":
             from .packed_stream_gds import KvikioGdsReader
@@ -327,7 +338,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             alignment = GDS_STORAGE_ALIGNMENT_BYTES
             slot_bytes = ((cap + 2 * alignment - 2) // alignment) * alignment
             try:
-                self._gds = KvikioGdsReader(shard_paths, slots=workers, slot_bytes=slot_bytes)
+                options = {}
+                if gds_batch_depth or gds_vram_lookahead_slots or gds_allow_compat:
+                    options = dict(
+                        batch_depth=gds_batch_depth, vram_lookahead_slots=gds_vram_lookahead_slots,
+                        allow_compat=gds_allow_compat, batch_backend=gds_batch_backend,
+                    )
+                self._gds = KvikioGdsReader(shard_paths, slots=workers, slot_bytes=slot_bytes, **options)
             except Exception:
                 for shard in self._shards.values():
                     shard.close()
@@ -463,33 +480,32 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         target = torch.device(device)
         runs = self._bounded_runs(str(key), unique_indices)
         if self._backend == "gds":
-            if target.type != "cuda":
+            if target.type != "cuda" and not (
+                target.type == "cpu" and self._gds_batch_depth and self._gds.allows_cpu_batch
+            ):
                 raise ValueError(
                     "memory.packed_stream_backend='gds' requires a CUDA target."
                 )
-            futures = [
-                self._executor.submit(self._read_slice_run_to_device, str(key), start, count, target)
-                for start, count in runs
-            ]
             started = time.perf_counter() if self._overlap_telemetry is not None else None
-            transfers = [future.result() for future in futures]
-            if started is not None:
-                self._record_io_wait(key, started)
-            stream = self._cuda_stream(target)
-            with torch.cuda.stream(stream):
-                for transfer in transfers:
-                    stream.wait_event(transfer.ready)
-                    transfer.tensor.record_stream(stream)
-                stacked = _stack_tensors([transfer.tensor for transfer in transfers])
-                if dtype is not None:
-                    stacked = stacked.to(dtype=dtype)
-                if reordered:
-                    stacked = stacked.index_select(
-                        0, torch.as_tensor(restore_order, device=target, dtype=torch.long),
-                    )
-                event = torch.cuda.Event()
-                event.record(stream)
-            return PackedCudaTransfer(stacked, event)
+            stream = self._cuda_stream(target) if target.type == "cuda" else None
+            target = stream.device if stream is not None else target
+            with self._gds_cached_field(str(key), unique_indices, target, stream) as hit:
+                if hit is not None:
+                    transfers = [hit]
+                elif self._gds_batch_depth:
+                    transfers = self._read_gds_run_batch(str(key), runs, target)
+                else:
+                    futures = [
+                        self._executor.submit(self._read_slice_run_to_device, str(key), start, count, target)
+                        for start, count in runs
+                    ]
+                    transfers = [future.result() for future in futures]
+                if started is not None:
+                    self._record_io_wait(key, started)
+                transfer = self._assemble_gds_transfers(
+                    transfers, target, stream, dtype, restore_order, reordered, copy=hit is not None,
+                )
+                return transfer.tensor if stream is None else transfer
 
         if self._cache_expert_slices and self._cache.enabled:
             host_tensors = (self._host_expert_slice_batch(str(key), unique_indices),)
@@ -540,6 +556,51 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         with self._stats_lock:
             self._h2d_ops += len(host_tensors)
             self._h2d_bytes += transferred
+        return PackedCudaTransfer(stacked, event)
+
+    @contextmanager
+    def _gds_cached_field(self, key, indices, target, stream):
+        if not getattr(self._gds, "vram_lookahead_enabled", False):
+            yield None
+            return
+        with self._stream_lock:
+            if self._gds_device is not None and self._gds_device != target:
+                raise ValueError("GPUDirect Storage lookahead is bound to one device.")
+            self._gds_device = target
+        cache = self._gds.lookahead_cache(target, stream)
+        hit = cache.acquire_demand((key, indices))
+        if hit is None:
+            # Demand has its own output storage; only pending I/O contends.
+            with cache.prioritize_demand():
+                yield None
+        else:
+            tensor, ready, lease = hit
+            try:
+                yield PackedCudaTransfer(tensor, ready)
+            finally:
+                cache.release_slot(lease)
+
+    @staticmethod
+    def _assemble_gds_transfers(transfers, target, stream, dtype, restore_order, reordered, *, copy):
+        with nullcontext() if stream is None else torch.cuda.stream(stream):
+            if stream is not None:
+                for transfer in transfers:
+                    stream.wait_event(transfer.ready)
+                    if not copy:
+                        transfer.tensor.record_stream(stream)
+            stacked = _stack_tensors([transfer.tensor for transfer in transfers])
+            if dtype is not None:
+                stacked = stacked.to(dtype=dtype, copy=copy and not reordered)
+            elif copy and not reordered:
+                stacked = stacked.clone()
+            if reordered:
+                stacked = stacked.index_select(
+                    0, torch.as_tensor(restore_order, device=target, dtype=torch.long),
+                )
+            event = None
+            if stream is not None:
+                event = torch.cuda.Event()
+                event.record(stream)
         return PackedCudaTransfer(stacked, event)
 
     @contextmanager
@@ -701,6 +762,14 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     def _fill_packed_slot(self, key, region, indices, slot, target, nbytes):
         if self._gds is not None:
+            if getattr(self._gds, "vram_lookahead_enabled", False):
+                transfer = self._get_slices_to_device_now(key, indices, device=target)
+                consumer = torch.cuda.current_stream(target)
+                consumer.wait_event(transfer.ready)
+                transfer.tensor.record_stream(consumer)
+                dest = slot[:nbytes].view(transfer.tensor.dtype).view(transfer.tensor.shape)
+                dest.copy_(transfer.tensor)
+                return dest
             return self._read_borrowed_gds_field(key, region, indices, slot, target)
         source = self._get_slices_to_device_now(key, indices, device="cpu")
         tensor = slot[:nbytes].view(source.dtype).view(source.shape)
@@ -734,8 +803,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             raise ValueError("Packed stream batch requires at least one expert index.")
         slice_bytes = region.nbytes // region.shape[0]
         destination = slot[:len(requested) * slice_bytes]
+        runs = self._bounded_runs(key, requested)
+        if getattr(self, "_gds_batch_depth", 0):
+            self._read_gds_run_batch(key, runs, device, destination=destination)
+            return destination.view(torch_dtype(region.dtype_name)).reshape(len(requested), *region.shape[1:])
         cursor = 0
-        for start, count in self._bounded_runs(key, requested):
+        for start, count in runs:
             nbytes = count * slice_bytes
             self._gds.read_device(
                 region.shard, offset=region.offset + start * slice_bytes, nbytes=nbytes, device=device,
@@ -746,6 +819,31 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 self._read_ops += 1
                 self._read_bytes += nbytes
         return destination.view(torch_dtype(region.dtype_name)).reshape(len(requested), *region.shape[1:])
+
+    def _read_gds_run_batch(self, key, runs, device, *, destination=None, cancelled=None):
+        region = self._region(key)
+        slice_bytes = region.nbytes // region.shape[0]
+        requests = []
+        cursor = 0
+        for start, count in runs:
+            nbytes = count * slice_bytes
+            dest = None if destination is None else destination[cursor:cursor + nbytes]
+            requests.append(GdsBatchReadRequest(region.shard, region.offset + start * slice_bytes, nbytes, dest))
+            cursor += nbytes
+        if cancelled is None:
+            transfers = self._gds.read_batch_device(requests, device=device)
+        else:
+            transfers = self._gds.read_batch_device(requests, device=device, cancelled=cancelled)
+        with self._stats_lock:
+            self._read_ops += len(runs)
+            self._read_bytes += cursor
+        return [
+            PackedCudaTransfer(
+                transfer.tensor.view(torch_dtype(region.dtype_name)).reshape(count, *region.shape[1:]),
+                transfer.ready,
+            )
+            for (_, count), transfer in zip(runs, transfers, strict=True)
+        ]
 
     def _host_expert_slice_batch(self, key, indices):
         cache_keys = {index: packed_stream_cache_key(key, (index,), access="slice") for index in indices}
@@ -771,8 +869,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             return torch.stack([tensors[index][0] for index in indices])
 
     def warm_expert_cache(self, requests: Mapping[str, Sequence[int]]) -> bool:
-        """Offer one bounded, best-effort batch of speculative host reads."""
-        if self._gds is not None or not self._cache_expert_slices or not self._cache.enabled:
+        """Offer one bounded, best-effort batch of speculative reads."""
+        if not self._can_warm_expert_cache():
             return False
         normalized = {
             key: tuple(sorted(set(self._normalize_indices(key, ids))))
@@ -797,11 +895,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     continue
                 if ids.device.type == "cuda":
                     if not cuda_checked:
-                        if (
-                            self._gds is not None
-                            or not self._cache_expert_slices
-                            or not self._cache.enabled
-                        ):
+                        if not self._can_warm_expert_cache():
                             return False
                         with self._warm_lock:
                             if self._closed:
@@ -846,19 +940,28 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         return self._offer_warm_job(load)
 
     def _offer_warm_job(self, job) -> bool:
-        if self._gds is not None or not self._cache_expert_slices or not self._cache.enabled:
+        if not self._can_warm_expert_cache():
             return False
         with self._warm_lock:
             if self._closed:
                 return False
             if self._warm_future is not None and not self._warm_future.done():
                 self._warm_dropped += 1
+                if self._gds is not None:
+                    target = self._gds_device
+                    stream = self._cuda_stream(target) if target.type == "cuda" else None
+                    self._gds.lookahead_cache(target, stream).note_busy()
                 return False
             if self._warm_executor is None:
                 self._warm_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mirai-packed-warm")
             self._warm_future = self._warm_executor.submit(job)
             self._warm_submitted += 1
             return True
+
+    def _can_warm_expert_cache(self) -> bool:
+        if self._gds is not None:
+            return self._gds_device is not None and self._gds.vram_lookahead_enabled
+        return self._cache_expert_slices and self._cache.enabled
 
     def _warm_id_stream(self, device: Any) -> Any:
         target = torch.device(device)
@@ -874,6 +977,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     def _warm_expert_cache(self, requests: Mapping[str, Sequence[int]]) -> None:
         try:
+            if self._gds is not None:
+                self._warm_gds_expert_cache(requests)
+                return
             reservation_keys = tuple(
                 packed_stream_cache_key(key, (index,), access="slice")
                 for key, indices in requests.items() for index in indices
@@ -924,6 +1030,56 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             # The demand path retries the read and owns error reporting for required weights.
             with self._warm_lock:
                 self._warm_failed += 1
+
+    def _warm_gds_expert_cache(self, requests: Mapping[str, Sequence[int]]) -> None:
+        target = self._gds_device
+        stream = self._cuda_stream(target) if target.type == "cuda" else None
+        cache = self._gds.lookahead_cache(target, stream)
+        for key, indices in requests.items():
+            if self._closed:
+                return
+            region = self._region(key)
+            nbytes = region.nbytes // region.shape[0] * len(indices)
+            if nbytes > self._gds.slot_bytes:
+                continue
+            try:
+                cache.submit_lookahead(
+                    (key, indices), load_into=partial(self._load_gds_lookahead, key, indices, target, stream, nbytes),
+                )
+            except _SpeculationCancelled:
+                return
+
+    def _load_gds_lookahead(self, key, indices, target, stream, nbytes, storage, cancelled):
+        region = self._region(key)
+        runs = self._bounded_runs(key, indices)
+        with nullcontext() if stream is None else torch.cuda.stream(stream):
+            if storage is None:
+                storage = torch.empty(nbytes, dtype=torch.uint8, device=target)
+            if self._gds.batch_depth:
+                self._read_gds_run_batch(key, runs, target, destination=storage[:nbytes], cancelled=cancelled)
+            else:
+                slice_bytes = region.nbytes // region.shape[0]
+                cursor = 0
+                for start, count in runs:
+                    if cancelled.is_set():
+                        raise _SpeculationCancelled("Speculative GDS read was reclaimed for demand.")
+                    size = count * slice_bytes
+                    self._gds.read_device(
+                        region.shard, offset=region.offset + start * slice_bytes, nbytes=size, device=target,
+                        destination=storage[cursor:cursor + size], speculative=True,
+                    )
+                    cursor += size
+                with self._stats_lock:
+                    self._read_ops += len(runs)
+                    self._read_bytes += cursor
+            if cancelled.is_set():
+                raise _SpeculationCancelled("Speculative GDS read was reclaimed for demand.")
+            event = None
+            if stream is not None:
+                event = torch.cuda.Event()
+                event.record(stream)
+            tensor = storage[:nbytes].view(torch_dtype(region.dtype_name)).reshape(len(indices), *region.shape[1:])
+        return PackedCudaTransfer(tensor, event)
 
     @property
     def overlap_telemetry(self) -> PackedStreamOverlapTelemetry | None:
@@ -1059,6 +1215,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             self._closed = True
             warmer = self._warm_executor
         if warmer is not None:
+            if self._gds is not None and self._gds_device is not None:
+                self._gds.cancel_lookahead()
             warmer.shutdown(wait=True, cancel_futures=True)
         with self._prefetch_dense_lock:
             if self._prefetch_dense_arena is not None:
