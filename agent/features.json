@@ -2,6 +2,44 @@
   "schema_version": 1,
   "features": [
     {
+      "name": "fused_gguf_iq1_grouped_expert_projection",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/grouped_fp4_triton.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "grouped_gguf_projection"
+      ],
+      "config_keys": [
+        "memory.expert_fused_iq1",
+        "memory.frozen_weight_quantization"
+      ],
+      "disabled_config": {
+        "memory.expert_fused_iq1": false,
+        "memory.frozen_weight_quantization": "none"
+      },
+      "contract_paths": [
+        "tests/test_spinquant_and_fused_iq1.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/gguf_quant.py",
+      "readme_claim": "Fused GGUF IQ1 grouped expert projection",
+      "readme_claims": [],
+      "provenance": "https://github.com/ggml-org/llama.cpp",
+      "promotion_evidence": ""
+    },
+    {
       "name": "accumulation_wide_routing_balance",
       "kind": "moe_policy",
       "owner": "mirai/core/moe/adaptation/global_balance.py",

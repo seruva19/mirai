@@ -975,9 +975,9 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             )
             _check(
                 str(config.model.params.expert_quantization_rotation).strip().lower()
-                != "learned",
+                not in {"hadamard", "learned"},
                 "memory.frozen_weight_quantization='w4a8' does not support "
-                "learned expert rotations.",
+                "expert rotations.",
             )
             _check(
                 not bool(str(config.memory.expert_precision_plan_path).strip()),

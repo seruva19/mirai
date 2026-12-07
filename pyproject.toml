@@ -78,6 +78,7 @@ exclude = ["mirai.*.contracts", "mirai.*.contracts.*"]
 testpaths = ["tests", "mirai"]
 python_files = ["test_*.py"]
 addopts = "-q"
+timeout = 120
 markers = [
     "production_contract: verifies the supported sparse-MoE native production contract",
     "moe_contract: exercises sparse-MoE training contracts",

@@ -294,12 +294,10 @@ class Magi2PackedPageBinding:
     @staticmethod
     def _describe(store: Any) -> tuple[_PackedLayout, tuple[torch.Tensor, ...]]:
         from .quantized_experts import (
-            MAGI2_FUSED_GGUF_FORMATS, MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+            MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
         )
 
-        if type(store) is not Magi2PackedExpertStore or store.quant_format not in (
-            "int4", "nvfp4", "mxfp4", *MAGI2_FUSED_GGUF_FORMATS,
-        ):
+        if type(store) is not Magi2PackedExpertStore or not store.supports_fused_packed_projection():
             raise ValueError("Paged MAGI graphs require a supported uniform packed expert store.")
         if (not store.is_fully_loaded() or store.expert_weight_access != "full_dequant"
                 or getattr(store, "_packed_range_reader", None) is not None or store.has_fused_gate_up
@@ -812,11 +810,9 @@ class PackedComputeIslandGraph:
 
     @torch.no_grad()
     def run(self, store, rows, ends, *, group_start=0, group_stop=None):
-        from .quantized_experts import MAGI2_FUSED_GGUF_FORMATS, Magi2PackedExpertStore
+        from .quantized_experts import Magi2PackedExpertStore
 
-        if not isinstance(store, Magi2PackedExpertStore) or store.quant_format not in {
-            "nvfp4", "mxfp4", "int4", *MAGI2_FUSED_GGUF_FORMATS,
-        }:
+        if not isinstance(store, Magi2PackedExpertStore) or not store.supports_fused_packed_projection():
             raise ValueError("Packed compute-island capture requires supported uniform packed experts.")
         if rows.ndim != 2 or not rows.shape[0]:
             raise ValueError("Packed compute-island capture needs a nonempty activation matrix.")

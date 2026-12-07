@@ -355,12 +355,12 @@ def test_segmented_backward_releases_weights_after_their_last_use(monkeypatch, u
 
     linear_dx = grouped_moe._grouped_linear_dx
 
-    def check_lifetimes(rows, weight, offsets, backend):
+    def check_lifetimes(rows, weight, offsets, backend, boundaries=None):
         if weight is materialized["W_gate"]():
             assert materialized["W_down"]() is None
         if weight is materialized["W_up"]():
             assert materialized["W_gate"]() is None
-        return linear_dx(rows, weight, offsets, backend)
+        return linear_dx(rows, weight, offsets, backend, boundaries=boundaries)
 
     monkeypatch.setattr(grouped_moe, "_grouped_linear_dx", check_lifetimes)
     x = torch.randn(3, 8, requires_grad=True)
@@ -583,7 +583,10 @@ def test_quantized_storage_adds_exactly_four_consumed_policy_fields() -> None:
         "expert_weight_access",
         "expert_dequant_chunk_size",
         "quantize_experts_on_load",
-        "moe_expert_autograd",
+        "moe_packed_backward",
+        "moe_activation_quant",
+        "moe_packed_autotune_warmup",
+        "moe_capture_packed_compute_island",
     }
 
 
@@ -617,6 +620,54 @@ _QUANTIZED_NON_DEFAULT_POLICY_VALUES: dict[str, dict[str, object]] = {
     "moe_batched_gather": {"moe_batched_gather": True},
     "packed_shard_size_mb": {"packed_shard_size_mb": 512},
     "int8_workspace_mb": {"int8_workspace_mb": 64},
+    "expert_device_cache_hot_fraction": {
+        "expert_device_cache_gib": 1.0,
+        "expert_device_cache_policy": "mira_hot_stage",
+        "expert_device_cache_cost_profile_path": "cost_profile.json",
+        "expert_device_cache_hot_fraction": 0.25,
+    },
+    "expert_device_cache_cost_profile_path": {
+        "expert_device_cache_gib": 1.0,
+        "expert_device_cache_policy": "mira_hot_stage",
+        "expert_device_cache_cost_profile_path": "cost_profile.json",
+    },
+    "expert_cpu_offload_policy": {
+        "expert_cpu_offload_policy": "roofline",
+        "expert_cpu_roofline_profile_path": "roofline.json",
+    },
+    "expert_cpu_roofline_profile_path": {
+        "expert_cpu_offload_policy": "roofline",
+        "expert_cpu_roofline_profile_path": "roofline.json",
+    },
+    "expert_cpu_fp8_library_path": {
+        "expert_cpu_offload_policy": "roofline",
+        "expert_cpu_roofline_profile_path": "roofline.json",
+        "expert_cpu_fp8_library_path": "fp8.so",
+    },
+    "flashinfer_graph_max_tokens": {
+        "kernel_backend": "flashinfer",
+        "flashinfer_graph_max_tokens": 64,
+    },
+    "packed_bitplane_streaming": {"packed_bitplane_streaming": True},
+    "moe_dispatch_counting_sort": {
+        "moe_dispatch_preprocess": "device",
+        "moe_dispatch_counting_sort": True,
+    },
+    "sharq_activation_decomp": {"sharq_activation_decomp": True},
+    "sharq_selector": {"sharq_selector": "pair48"},
+    "quant_grid_rotation_mode": {"quant_grid_rotation_mode": "int8_mxfp4_ref"},
+    "moe_fused_gated_mlp": {"moe_fused_gated_mlp": True},
+    "moe_fused_gated_mlp_backend": {
+        "moe_fused_gated_mlp": True,
+        "moe_fused_gated_mlp_backend": "cudnn",
+    },
+    "pact_nvfp4_dataflow": {"pact_nvfp4_dataflow": True},
+    "pact_nvfp4_compiled_backward": {
+        "pact_nvfp4_dataflow": True,
+        "pact_nvfp4_compiled_backward": True,
+    },
+    "pytorch_grouped_mm_dw": {"pytorch_grouped_mm_dw": True},
+    "pytorch_scaled_addmm": {"pytorch_scaled_addmm": True},
 }
 
 
@@ -630,9 +681,8 @@ def test_quantized_policy_rejection_covers_every_unconsumed_field() -> None:
 
 @pytest.mark.parametrize("field_name", sorted(_QUANTIZED_NON_DEFAULT_POLICY_VALUES))
 def test_quantized_policy_rejects_every_unconsumed_field(field_name: str) -> None:
-    policy = MoEOptimizationPolicy(
-        kernel_backend="grouped", **_QUANTIZED_NON_DEFAULT_POLICY_VALUES[field_name]
-    )
+    kwargs = {"kernel_backend": "grouped", **_QUANTIZED_NON_DEFAULT_POLICY_VALUES[field_name]}
+    policy = MoEOptimizationPolicy(**kwargs)
     with pytest.raises(Magi2GroupedMoEPolicyError):
         resolve_magi2_moe_execution(policy, quantized_experts=True)
 

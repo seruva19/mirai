@@ -66,9 +66,15 @@ def magi2_block_sparse_attention(module, query, key, value, layout, cp_split_siz
         return run.attention(query.squeeze(0), key.squeeze(0), value.squeeze(0), layout=layout,
                              layer=module._mirai_block_sparse_layer, sink_logits=module.sinks,
                              softcap=max(softcap, 0.0)).to(output_dtype)
-    return run.attention(query.squeeze(0), key.squeeze(0), value.squeeze(0), layout=layout,
-                         layer=module._mirai_block_sparse_layer, sink_logits=module.sinks,
-                         softcap=max(softcap, 0.0))
+    return run.attention(
+        query.to(value.dtype).squeeze(0),
+        key.to(value.dtype).squeeze(0),
+        value.squeeze(0),
+        layout=layout,
+        layer=module._mirai_block_sparse_layer,
+        sink_logits=module.sinks,
+        softcap=max(softcap, 0.0),
+    )
 
 
 def magi2_west_attention_inputs(query, key, value):

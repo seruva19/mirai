@@ -1114,7 +1114,7 @@ class Magi2Refiner:
 
     def release(self) -> None:
         """Drop the refiner off the compute device and free its VRAM."""
-        owner = self._cuda_graph_owner
+        owner = getattr(self, "_cuda_graph_owner", None)
         self._cuda_graph_owner = None
         if owner is not None:
             self._last_cuda_graph_memory_report = owner.memory_report()
@@ -1247,7 +1247,9 @@ def run_refine(
         # non-inference tensors. The graph path therefore uses plain no-grad;
         # it performs no RNG operation and keeps the solver outside capture.
         execution_context = (
-            torch.no_grad() if refiner.cuda_graph_enabled else torch.inference_mode()
+            torch.no_grad()
+            if getattr(refiner, "cuda_graph_enabled", False)
+            else torch.inference_mode()
         )
         with execution_context:
             for timestep in scheduler.timesteps:

@@ -718,6 +718,10 @@ python scripts/infer.py --config configs/magi2_preview/inference_offload.toml \
   routed expert storage.
 - **Mixed MAGI-2 expert precision** — Per-group, per-projection packing from a
   lineage-bound v2 plan with optional block Hadamard rotation.
+- **Fused GGUF IQ1 grouped expert projection** — Experimental default-off fused
+  IQ1_M grouped projection for MAGI-2 packed experts.
+- **Learned orthogonal expert quantization rotations** — Experimental
+  artifact-bound SpinQuant-style rotations for MAGI-2 packed experts.
 - **Packed MAGI-2 companion projections** — On-load `fp8` or `nf4` packing for
   attention, shared-expert, and dense MLP weights.
 - **Packed MAGI-2 RMSNorm weights** — `int8` RMSNorm storage with per-modality
@@ -745,6 +749,10 @@ python scripts/infer.py --config configs/magi2_preview/inference_offload.toml \
   saved activations with optional pinned offload and LZ4 or bitpack coding.
 - **Speculative expert prefetch** — Lookahead host-cache warming for upcoming
   expert layers via sampled residual routing.
+
+- **MAGI-2 first-frame image conditioning** — Uses the released Preview reference-image path (`inference.task = "image_to_video"`).
+- **Packed MAGI-2 grouped SwiGLU** — Experimental packed input gradients, segmented recompute, expert LoRA, native SM120 activation quantization, persistent GEMM warmup, and compute-island capture for supported packs.
+- **Native MAGI-2 transformer graph sampling** — Explicit fixed-layout batched preview mode capturing the full transformer with staged packed experts (experimental).
 
 ## Model-specific configuration
 

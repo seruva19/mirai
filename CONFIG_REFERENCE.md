@@ -1394,9 +1394,9 @@ Offline MoEQuant-style calibration gate. `affinity` lets [`scripts/tools/calibra
 
 - **Type:** str
 - **Default:** `"off"`
-- **Allowed / range:** `off`, `learned`
+- **Allowed / range:** `off`, `hadamard`, `learned`
 
-Offline expert-INT8 rotation gate. `learned` is consumed by [`scripts/tools/export_compressed_weights_packed_state.py`](scripts/tools/export_compressed_weights_packed_state.py) and requires `memory.frozen_weight_quantization="int8"`. Each grouped-expert module learns one shared Cayley-parameterized orthogonal transform for `w1/w3` and one for `w2`, starting from the fixed-Hadamard basis and minimizing Mirai's exact rowwise symmetric-INT8 reconstruction error. Hard-error checkpoints retain the best non-regressing candidate. `--rotation-optimization-steps`, `--rotation-learning-rate`, `--rotation-row-chunk-size`, `--rotation-checkpoint-interval`, `--rotation-device`, and `--rotation-max-workspace-gib` control bounded offline optimization. Schema-v5 packed artifacts store all projection mappings, exact matrices, per-module source-weight fingerprints, and initial/optimized errors. Runtime loading requires the same `learned` gate; reference dequantization and `rotated_int8` execution consume identical matrices. `off` preserves fixed-Hadamard quantization and rejects rotation-bearing artifacts.
+Expert quantization rotation gate. `hadamard` selects a fixed groupwise transform for model families that implement one; `learned` is consumed by [`scripts/tools/export_compressed_weights_packed_state.py`](scripts/tools/export_compressed_weights_packed_state.py) and requires `memory.frozen_weight_quantization="int8"`. Each grouped-expert module learns one shared Cayley-parameterized orthogonal transform for `w1/w3` and one for `w2`, starting from the fixed-Hadamard basis and minimizing Mirai's exact rowwise symmetric-INT8 reconstruction error. Hard-error checkpoints retain the best non-regressing candidate. `--rotation-optimization-steps`, `--rotation-learning-rate`, `--rotation-row-chunk-size`, `--rotation-checkpoint-interval`, `--rotation-device`, and `--rotation-max-workspace-gib` control bounded offline optimization. Schema-v5 packed artifacts store all projection mappings, exact matrices, per-module source-weight fingerprints, and initial/optimized errors. Runtime loading requires the same `learned` gate; reference dequantization and `rotated_int8` execution consume identical matrices. `off` preserves fixed-Hadamard quantization and rejects rotation-bearing artifacts.
 
 ### `router_quantization_calibration`
 
@@ -5768,6 +5768,16 @@ A8 arithmetic. Validation: `tests/test_w4a8_quantization.py`,
 `tests/test_w4a8_runtime.py`, and `tests/test_w4a8_policy.py`; model-quality
 and efficiency evaluation requires paired native LingBot generations and
 latency, peak VRAM, host RAM, and artifact-size measurements.
+
+### `expert_fused_iq1`
+
+- **Type:** bool
+- **Default:** `false`
+
+Experimental default-off gate allowing MAGI-2 `gguf_iq1` packed experts to use
+the fused grouped GGUF projection. When false, IQ1_M payloads keep the dense
+materialization reference path even when other GGUF formats are fused.
+Validation: `tests/test_spinquant_and_fused_iq1.py`.
 
 ### `nvfp4_scale_rule`
 

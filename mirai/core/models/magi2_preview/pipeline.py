@@ -360,6 +360,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._quantize_experts_on_load = bool(
             getattr(memory_config, "quantize_experts_on_load", False)
         )
+        self._expert_fused_iq1 = getattr(memory_config, "expert_fused_iq1", False)
+        if type(self._expert_fused_iq1) is not bool:
+            raise ValueError("memory.expert_fused_iq1 must be a boolean.")
+        self._expert_quantization_rotation = str(
+            getattr(model_config.params, "expert_quantization_rotation", "off") or "off"
+        ).strip().lower()
+        if self._expert_quantization_rotation not in {"off", "hadamard", "learned"}:
+            raise ValueError("model.params.expert_quantization_rotation must be 'off', 'hadamard', or 'learned'.")
         self._packed_expert_state_path = str(
             getattr(memory_config, "frozen_weight_packed_state_path", "") or ""
         ).strip()
@@ -552,6 +560,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             or str(getattr(model_config.params, "expert_precision_calibration", "off")).strip().lower() in {"imatrix", "alphaq", "contrast"}
         ):
             raise ValueError("MAGI-2 expert rotation requires precision calibration, a mixed plan, or a rotated artifact.")
+        if self._expert_quantization_rotation == "hadamard" and not self._expert_rotation_group_size:
+            raise ValueError("model.params.expert_quantization_rotation='hadamard' requires expert_rotation_group_size > 0.")
+        if self._expert_quantization_rotation == "learned" and not self._packed_expert_state_path:
+            raise ValueError("model.params.expert_quantization_rotation='learned' requires a rotation-bearing packed expert artifact.")
         self._expert_pruning_plan_path = str(family.get("expert_pruning_plan_path", "")).strip()
         self._expert_consolidation_plan_path = str(family.get("expert_consolidation_plan_path", "")).strip()
         self._expert_shared_basis_rank = family.get("expert_shared_basis_rank", 0)
@@ -792,6 +804,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 transformer, checkpoint_dir=str(checkpoint_dir), plan_path=self._expert_precision_plan_path,
                 base_format=self._frozen_weight_quantization, blocksize=self._nf4_blocksize,
                 rotation_group_size=self._expert_rotation_group_size, pruning_plan=pruning_plan,
+                rotation_mode=self._configured_expert_rotation_mode(),
+                fused_iq1=getattr(self, "_expert_fused_iq1", False),
             )
             self._applied_expert_precision_plan = self._expert_precision_plan_path
         elif pruning_plan is not None:
@@ -813,6 +827,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 install_magi2_nf4_expert_stores(
                     transformer, blocksize=self._nf4_blocksize,
                     quant_format=self._frozen_weight_quantization,
+                    fused_iq1=getattr(self, "_expert_fused_iq1", False),
                 )
         elif packed_experts:
             # Remove the dense routed expert targets before reading checkpoint shards.
@@ -823,6 +838,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 quant_format=self._frozen_weight_quantization,
                 native_nvfp4_layout=self._native_nvfp4_layout,
                 nvfp4_scale_rule=self._nvfp4_scale_rule,
+                fused_iq1=getattr(self, "_expert_fused_iq1", False),
             )
         if pruning_plan is not None:
             self._expert_pruning_digest = pruning_plan.topology_digest()
@@ -860,6 +876,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     quant_format=self._frozen_weight_quantization,
                     native_nvfp4_layout=self._native_nvfp4_layout,
                     nvfp4_scale_rule=self._nvfp4_scale_rule,
+                    fused_iq1=getattr(self, "_expert_fused_iq1", False),
                 )
         elif getattr(self, "_expert_pruning_adapter_source_plan_path", ""):
             from mirai.core.models.magi2_preview.expert_pruning import (
@@ -1201,6 +1218,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             moe_kernel_backend=True,
         )
 
+    def _configured_expert_rotation_mode(self) -> str:
+        configured = getattr(self, "_expert_quantization_rotation", "off")
+        if configured == "learned":
+            return "learned"
+        if configured == "hadamard" or getattr(self, "_expert_rotation_group_size", 0):
+            return "hadamard"
+        return "off"
+
     def _restore_packed_experts(
         self, transformer: nn.Module, *,
         pruning_digest: bytes | None = None, consolidation_digest: bytes | None = None,
@@ -1241,11 +1266,25 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             stream_cache_pinned_fraction=getattr(self, "_packed_stream_cache_pinned_fraction", 0.0),
             require_native_nvfp4_layout=getattr(self, "_native_nvfp4_layout", False),
             nvfp4_scale_rule=getattr(self, "_nvfp4_scale_rule", "standard"),
+            rotation_selection=getattr(self, "_expert_quantization_rotation", "off"),
+            fused_iq1=getattr(self, "_expert_fused_iq1", False),
             expected_pruning_digest=pruning_digest, expected_consolidation_digest=consolidation_digest,
             expected_metadata=expected_metadata,
         )
-        if self._expert_rotation_group_size and any(
-            getattr(store, "rotation_group_size", 0) != self._expert_rotation_group_size
+        expected_mode = self._configured_expert_rotation_mode()
+        configured_rotation = getattr(self, "_expert_quantization_rotation", "off")
+        rotation_group_size = getattr(self, "_expert_rotation_group_size", 0)
+        for store in self._expert_stores.values():
+            store_mode = getattr(store, "rotation_mode", "off")
+            if configured_rotation == "learned":
+                if store_mode != "learned" or not getattr(store, "learned_rotation_fingerprint", ""):
+                    raise ValueError("MAGI-2 packed artifact is missing learned expert rotation lineage.")
+            elif store_mode == "learned":
+                raise ValueError("MAGI-2 packed artifact contains learned rotations without the learned rotation selection.")
+            elif store_mode == "hadamard" and not rotation_group_size:
+                raise ValueError("MAGI-2 packed artifact contains Hadamard rotations without expert_rotation_group_size.")
+        if rotation_group_size and expected_mode == "hadamard" and any(
+            getattr(store, "rotation_group_size", 0) != rotation_group_size
             for store in self._expert_stores.values()
         ):
             raise ValueError("MAGI-2 packed artifact does not match the requested expert rotation.")
@@ -1676,6 +1715,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     self.transformer, plan_path=precision_plan_path, base_format=scheme,
                     blocksize=block_size,
                     rotation_group_size=self._expert_rotation_group_size,
+                    rotation_mode=self._configured_expert_rotation_mode(),
+                fused_iq1=getattr(self, "_expert_fused_iq1", False),
                 )
             elif (
                 self._applied_expert_precision_plan != precision_plan_path
@@ -1692,6 +1733,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 self.transformer, blocksize=block_size, quant_format=scheme,
                 native_nvfp4_layout=getattr(self, "_native_nvfp4_layout", False),
                 nvfp4_scale_rule=getattr(self, "_nvfp4_scale_rule", "standard"),
+                fused_iq1=getattr(self, "_expert_fused_iq1", False),
             )
         self._attach_moe_execution()
 
@@ -2845,7 +2887,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 query_chunk_size=self.options.refiner_query_chunk_size,
                 weight_quantization=self.options.refiner_weight_quantization,
                 cuda_graph=self.options.refiner_cuda_graph,
-                graph_host_limits=self._refiner_graph_host_limits,
+                graph_host_limits=getattr(self, "_refiner_graph_host_limits", (12.0, 0.0)),
             )
         return self._refiner
 
@@ -3397,6 +3439,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             pipeline.transformer, blocksize=pipeline._nf4_blocksize,
             audio_noise_generator=pipeline._audio_noise_generator,
             rotation_group_size=pipeline._expert_rotation_group_size,
+            rotation_mode=pipeline._configured_expert_rotation_mode(),
         )
 
     def expert_precision_candidate_formats(self) -> tuple[str, ...]:

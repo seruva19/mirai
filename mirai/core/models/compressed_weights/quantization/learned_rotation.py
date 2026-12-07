@@ -96,15 +96,17 @@ def validate_learned_rotation_selection(
 
     modules = manifest.get("modules")
     if not isinstance(modules, Mapping):
+        modules = manifest.get("layers")
+    if not isinstance(modules, Mapping):
         raise ValueError("Packed-state manifest has no modules object.")
     present = any(
         isinstance(spec, Mapping) and bool(spec.get("rotations"))
         for spec in modules.values()
     )
     selected = str(selection or "off").strip().lower()
-    if selected not in {"off", LEARNED_EXPERT_ROTATION_NAME}:
+    if selected not in {"off", "hadamard", LEARNED_EXPERT_ROTATION_NAME}:
         raise ValueError(
-            "Expert quantization rotation selection must be 'off' or 'learned'."
+            "Expert quantization rotation selection must be 'off', 'hadamard', or 'learned'."
         )
     if present and selected != LEARNED_EXPERT_ROTATION_NAME:
         raise ValueError(

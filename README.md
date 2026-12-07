@@ -110,7 +110,6 @@ configuration and compatibility rules are documented in
 - **Dataset composition** — Train/validation/test splits and weighted sources.
 - **Caption and temporal augmentation** — Caption variants, tag shuffling/dropout, temporal resampling, and curricula.
 - **T2V, I2V, hybrid, and multi-task conditioning** — Registered strategies for fixed-task training and curriculum-selected homogeneous microbatches.
-- **MAGI-2 first-frame image conditioning** — Uses the released Preview reference-image path.
 - **Conditioned inference** — Unified T2I, TI2V (fixed first-frame latent), and V2V (strength-truncated solver) conditioning contract. [(DiffSynth PR)](https://github.com/modelscope/DiffSynth-Studio/pull/1545)
 - **Progressive video curriculum** — Step-keyed resolution, frame, and deterministic task-ratio stages, plus opt-in tagged pool scheduling (experimental). [(paper)](https://arxiv.org/abs/2412.03603) [(paper)](https://arxiv.org/abs/2511.18870) [(paper)](https://arxiv.org/abs/2502.10248) [(paper)](https://arxiv.org/abs/2609.18430)
 
@@ -176,7 +175,7 @@ configuration and compatibility rules are documented in
 - **Interactive training controls** — Learning-rate finder, file/SQLite live control, and dataset compliance gates.
 - **TapeSAC activation checkpointing** — Eager producer-tape rematerialization with per-shape plans (experimental). [(paper)](https://arxiv.org/abs/2611.04897)
 - **Per-expert relay recomputation** — Routed expert replay for supported packed training paths (experimental). [(paper)](https://arxiv.org/abs/2610.07333)
-- **Heterogeneous expert balancing** — Profile-guided CPU/GPU partitioning for MAGI-2 packed streams (experimental). [(paper)](https://arxiv.org/abs/2611.40668) [(paper)](https://arxiv.org/abs/2606.10493) [(paper)](https://arxiv.org/abs/2611.27604)
+- **Heterogeneous expert balancing** — Profile-guided CPU/GPU partitioning for packed expert streams (experimental). [(paper)](https://arxiv.org/abs/2611.40668) [(paper)](https://arxiv.org/abs/2606.10493) [(paper)](https://arxiv.org/abs/2611.27604)
 
 ### MoE
 
@@ -190,11 +189,11 @@ configuration and compatibility rules are documented in
 - **EAQuant-aligned router calibration** — Calibrates symmetric per-output-channel INT8 router scales against logit MSE plus top-k probability divergence. [(paper)](https://arxiv.org/abs/2506.13329) [(repo)](https://github.com/darren-fzq1/EAQuant)
 - **NF4 frozen-base training** — Blockwise NormalFloat storage reduces frozen weight memory while dequantizing at the execution boundary. [(paper)](https://arxiv.org/abs/2305.14314)
 - **Block-scaled FP8 frozen weights** — 128×128 E4M3 weight tiles and per-token 128-channel E4M3 activations with FP32 accumulation and high-precision input gradients. [(paper)](https://arxiv.org/abs/2412.19437)
-- **GGUF low-bit storage** — IQ4_XS, IQ3_XXS, and experimental IQ2_XS artifacts for compact, lineage-checked frozen-weight storage. [(repo)](https://github.com/ggml-org/llama.cpp)
+- **GGUF low-bit storage** — IQ4_XS, IQ3_XXS, experimental IQ2_XS, and IQ1_M artifacts for compact, lineage-checked frozen-weight storage. [(repo)](https://github.com/ggml-org/llama.cpp)
+- **Fused GGUF IQ1 grouped expert projection** — Experimental default-off fused IQ1_M grouped projection for packed experts.
 - **Microscaling formats** — MXFP4 and NVFP4 reference formats expose block-scaled quantization experiments behind explicit configuration. [(paper)](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
 - **Optional NVFP4 4over6 block scaling** — Selects per-block MSE or MAE scaling for NVFP4 packing and native FP4 activation quantization.
 - **MXFP8-E4M3 round-up microscaling** — 32-value E4M3 blocks with UE8M0 scales and round-to-nearest-even encoding in lineage-checked packed artifacts. [(paper)](https://arxiv.org/abs/2506.08027) [(spec)](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
-- **Packed MAGI-2 grouped SwiGLU** — Experimental packed input gradients, segmented recompute, expert LoRA, native SM120 activation quantization, persistent GEMM warmup, and compute-island capture for supported packs.
 - **Packed expert artifacts** — Versioned serialization of quantized expert tensors, scales, shapes, and lineage for lossless payload restore.
 - **Direct packed restore** — Reconstructs the executable graph from packed weights without materializing the full BF16 base.
 - **Aligned expert shards** — Safetensors expert payloads aligned for bounded direct reads and deterministic shard addressing.
@@ -242,7 +241,6 @@ configuration and compatibility rules are documented in
 - **FlashInfer B12x graph replay** — Fixed-capacity inference replay for one eligible expert layer per shared backend (experimental). [(FlashInfer)](https://docs.flashinfer.ai/api/fused_moe.html)
 - **FlashInfer NVFP4 expert LoRA inference** — Per-expert NVFP4 projection execution on SM100/SM103 (experimental). [(FlashInfer)](https://docs.flashinfer.ai/generated/flashinfer.gemm.mm_nvfp4_lora.html)
 - **FlashInfer grouped FP8 expert inference** — SM120 execution for resident blockwise FP8 or MXFP8 SiLU-gated experts (experimental). [(FlashInfer)](https://docs.flashinfer.ai/generated/flashinfer.grouped_mm.moe_gemm_fp8_nt_groupwise.html)
-- **Native MAGI-2 transformer graph sampling** — Explicit fixed-layout batched preview mode capturing the full transformer with staged packed experts (experimental). [(MAGI-2 guide)](model_support/magi2_preview.md)
 
 #### Memory, Offload & Residency
 
@@ -268,14 +266,14 @@ configuration and compatibility rules are documented in
 - **Bounded stream cache and prefetch** — Host caching and asynchronous prefetch bounded by configured byte and depth limits.
 - **GPUDirect Storage transport** — Capability-gated transport placing aligned packed reads directly into device-accessible buffers.
 - **Microbatch weight quantization cache** — Reuses frozen expert representations within an accumulation step under a device residency reservation (experimental).
-- **Paged packed expert inference** — MAGI-2 Preview inference keeping packed experts in host RAM with a shared CUDA page arena (experimental).
+- **Paged packed expert inference** — Packed-expert inference keeping packed experts in host RAM with a shared CUDA page arena (experimental).
 - **Training paged VRAM pool** — Default-off generation-checked per-step page lifetime guard for training integrations using the unified VRAM pool (experimental).
 - **Temporal expert caching** — Cross-timestep feature reuse and optional pinned-CPU temporal weight prefetch for sequential CFG inference (experimental). [(paper)](https://arxiv.org/abs/2611.36634) [(paper)](https://arxiv.org/abs/2609.33385)
 - **Expert miss recovery** — Calibrated low-rank outputs for pinned INT8 expert misses while bounded request-local CPU work runs (experimental). [(paper)](https://arxiv.org/abs/2608.21240) [(paper)](https://arxiv.org/abs/2609.18063)
 - **Measured HOT/STAGE expert cache** — Splits demand and prefetch expert caches ranked by profiled transfer time per byte (experimental). [(paper)](https://arxiv.org/abs/2609.38090) [(paper)](https://arxiv.org/abs/2611.31869)
 - **Learned expert prefetch** — Checkpointed joint cache scorers prefetching pinned expert weights without altering native routes (experimental). [(paper)](https://arxiv.org/abs/2609.04895)
 - **Window-budgeted expert prefetch** — Adjacent-layer predictor and measured transfer window scheduling pinned CPU expert weights into device cache (experimental). [(paper)](https://arxiv.org/abs/2607.24787)
-- **Packed-stream training prefetch** — Default-off exact backward-oracle, rolling timestep-union, and detached low-rank lookahead host-cache warm-up for packed MAGI-2 experts (experimental). Derived in part from MiniMax-AI/MFlashKV.
+- **Packed-stream training prefetch** — Default-off exact backward-oracle, rolling timestep-union, and detached low-rank lookahead host-cache warm-up for packed experts (experimental). Derived in part from MiniMax-AI/MFlashKV.
 - **Batched io_uring packed reads** — Optional Linux batched read waves with bounded queue depth, fixed registered slots, and QoS labels for packed expert streaming (experimental).
 - **Packed-stream overlap telemetry** — Deferred I/O wait and block compute overlap telemetry reporting exposed wait and ratio-of-sums stall ratio (experimental).
 - **Persistent wave arena and zero-copy O_DIRECT reads** — Reusable aligned read-wave mmap slab and aligned zero-copy O_DIRECT destinations for packed shard streaming (experimental).

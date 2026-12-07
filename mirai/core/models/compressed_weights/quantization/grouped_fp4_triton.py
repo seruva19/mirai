@@ -105,6 +105,26 @@ def _gguf_value(Codes, Grid, Signs, group, flat, valid, BLOCKS: tl.constexpr, GG
     # Byte layout and tables match the reference codecs in gguf_quant.py.
     block = Codes + (group * BLOCKS + flat // 256) * GGUF_BYTES
     index = flat % 256
+    if GGUF_BYTES == 56:
+        sub = index // 8
+        pair = sub // 2
+        low = _gguf_word(block + sub, 0, valid)
+        high = _gguf_word(block + pair, 32, valid)
+        flag = (high >> (4 * (sub % 2))) & 15
+        grid_id = low | ((flag & 7) << 8)
+        delta = tl.where((flag & 8) != 0, -0.125, 0.125)
+        scale_bits = (
+            (_gguf_word(block, 49, valid) >> 4)
+            | ((_gguf_word(block, 51, valid) >> 4) << 4)
+            | ((_gguf_word(block, 53, valid) >> 4) << 8)
+            | ((_gguf_word(block, 55, valid) >> 4) << 12)
+        )
+        master = scale_bits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        scale_word = block + 48 + 2 * (pair // 4)
+        word = _gguf_word(scale_word, 0, valid) | (_gguf_word(scale_word, 1, valid) << 8)
+        local = (word >> (3 * (pair % 4))) & 7
+        scale = master * (2.0 * local.to(tl.float32) + 1.0)
+        return (tl.load(Grid + grid_id * 8 + index % 8, valid, 0) + delta) * scale
     scale_bits = _gguf_word(block, 0, valid) | (_gguf_word(block, 1, valid) << 8)
     d = scale_bits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
     if GGUF_BYTES == 74:
@@ -518,12 +538,17 @@ def grouped_fp4_page_table_projection(
 
 def grouped_gguf_projection(
     x, codes, ends, *, columns, max_group_rows, transposed, format, persistent=False, out=None, tile_ends=None, tune=False, use_tuned=False,
+    allow_cpu_reference=False,
 ):
-    """Apply IQ2_XS, IQ3_XXS or IQ4_XS blocks to sorted expert rows."""
+    """Apply GGUF IQ blocks to sorted expert rows."""
     grids = {"gguf_iq2": "grid_iq2xs", "gguf_iq3": "grid", "gguf_iq4": "kvalues"}
-    if format not in grids:
-        raise ValueError("Grouped GGUF needs IQ2_XS, IQ3_XXS or IQ4_XS payloads.")
-    if not x.is_cuda or x.ndim != 2 or x.dtype not in {torch.float16, torch.bfloat16}:
+    if format != "gguf_iq1" and format not in grids:
+        raise ValueError("Grouped GGUF needs IQ1_M, IQ2_XS, IQ3_XXS or IQ4_XS payloads.")
+    reference = format == "gguf_iq1" and not x.is_cuda and allow_cpu_reference
+    if x.ndim != 2 or (
+        not (reference and x.is_floating_point())
+        and (not x.is_cuda or x.dtype not in {torch.float16, torch.bfloat16})
+    ):
         raise ValueError("Grouped GGUF needs a CUDA FP16 or BF16 activation matrix.")
     groups = ends.numel()
     blocks = gguf_num_superblocks(x.shape[1] * columns)
@@ -544,9 +569,23 @@ def grouped_gguf_projection(
         return result
     if min(groups, columns, x.shape[1]) <= 0 or (not persistent and max_group_rows <= 0):
         raise ValueError("Grouped GGUF projection dimensions must be positive.")
-    table = _table(grids[format], x.device)
-    # IQ4 carries signed magnitudes in the codebook itself.
-    signs = table if format == "gguf_iq4" else _table("ksigns", x.device)
+    if format == "gguf_iq1":
+        from .iq1_m import _grid, dequantize_iq1_m
+
+        if reference:
+            shape = (columns, x.shape[1]) if transposed else (x.shape[1], columns)
+            boundaries = [0, *ends.tolist()]
+            if boundaries != sorted(boundaries) or boundaries[-1] != x.shape[0]:
+                raise ValueError("Grouped GGUF row boundaries must cover the activation matrix.")
+            for payload, start, stop in zip(codes, boundaries[:-1], boundaries[1:], strict=True):
+                if start != stop:
+                    weight = dequantize_iq1_m(payload, shape=shape, dtype=x.dtype, device=x.device)
+                    result[start:stop] = x[start:stop] @ (weight.T if transposed else weight)
+            return result
+        table = signs = _grid(x.device)
+    else:
+        table = _table(grids[format], x.device)
+        signs = table if format == "gguf_iq4" else _table("ksigns", x.device)
     if out is not None:
         validate_output_buffer(out, shape=(x.shape[0], columns), dtype=x.dtype, device=x.device, inputs=(table, signs))
     _launch_packed_projection(

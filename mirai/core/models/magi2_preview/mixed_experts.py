@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from hashlib import sha256
 from functools import partial
 import json
 from math import prod
+from typing import Any
 
 import torch
 from torch import nn
@@ -27,7 +29,74 @@ from .quantized_experts import (
 _PLAN_PROJECTIONS = {"w1": "W_gate", "w2": "W_down", "w3": "W_up"}
 _SUPPORTED_FORMATS = {*MAGI2_PACKED_EXPERT_FORMATS, "bf16"}
 MAGI2_EXPERT_ROTATION_SIZES = (0, 4, 16, 64, 256)
+MAGI2_EXPERT_ROTATION_MODES = ("off", "hadamard", "learned")
 _ROTATION_LINEAGE_KEY = "hadamard_input_group_size"
+
+
+def validate_orthogonal_rotation_matrix(
+    matrix: torch.Tensor, *, group_size: int, atol: float = 1e-3,
+) -> torch.Tensor:
+    if (
+        type(group_size) is not int or group_size <= 0
+        or not isinstance(matrix, torch.Tensor) or matrix.shape != (group_size, group_size)
+        or not matrix.is_floating_point() or not 0 <= atol < float("inf")
+    ):
+        raise ValueError("Expected a square floating-point expert rotation and a finite tolerance.")
+    matrix = matrix.detach()
+    with torch.autocast(device_type=matrix.device.type, enabled=False):
+        precise = matrix.to(torch.float64 if matrix.device.type in {"cpu", "cuda"} else torch.float32)
+        identity = torch.eye(group_size, device=matrix.device, dtype=precise.dtype)
+        error = (precise.T @ precise - identity).abs().amax()
+    if not bool(error <= atol):
+        raise ValueError("Expert rotation must be finite and orthogonal.")
+    return matrix
+
+
+def rotate_projection_with_matrix(
+    weight: torch.Tensor, matrix: torch.Tensor, *, inverse: bool = False,
+) -> torch.Tensor:
+    group_size = matrix.shape[0]
+    if not group_size or weight.shape[-1] % group_size:
+        raise ValueError("Expert rotation group size must divide the input width.")
+    blocks = weight.reshape(*weight.shape[:-1], weight.shape[-1] // group_size, group_size)
+    matrix = matrix.to(device=weight.device, dtype=torch.float32)
+    with torch.autocast(device_type=weight.device.type, enabled=False):
+        rotated = blocks.float() @ (matrix.T if inverse else matrix)
+    return rotated.reshape(weight.shape).to(weight.dtype)
+
+
+def fit_learned_rotations_for_magi2_experts(
+    weights: Mapping[str, torch.Tensor], *, group_size: int, optimization_steps: int = 200,
+    learning_rate: float = 0.01, device: str = "cpu",
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Fit separate rotations for weights with the input axis last."""
+    from mirai.core.models.compressed_weights.quantization.learned_rotation import (
+        LEARNED_EXPERT_ROTATION_SCHEMA_VERSION,
+        expert_weight_fingerprint,
+        learn_groupwise_expert_rotation,
+    )
+
+    if not weights:
+        raise ValueError("Expert rotation fitting requires at least one projection.")
+    matrices, projections = {}, {}
+    for key, weight in weights.items():
+        result = learn_groupwise_expert_rotation(
+            (weight,), group_size=group_size, optimization_steps=optimization_steps,
+            learning_rate=learning_rate, device=device,
+        )
+        matrices[key] = result.rotation
+        projections[key] = {
+            "initial_relative_error": result.initial_relative_error,
+            "optimized_relative_error": result.optimized_relative_error,
+        }
+    return matrices, {
+        "schema_version": LEARNED_EXPERT_ROTATION_SCHEMA_VERSION,
+        "source_weight_fingerprint": expert_weight_fingerprint(weights),
+        "group_size": group_size,
+        "optimization_steps": optimization_steps,
+        "learning_rate": learning_rate,
+        "projections": projections,
+    }
 
 
 def _validate_rotation_size(size, input_features):
@@ -44,7 +113,14 @@ def _rotate_native_projection(weight, *, group_size, inverse=False):
     return rotated.reshape(rows.shape).transpose(-1, -2).contiguous()
 
 
-def _rotation_fingerprint_fields(group_size):
+def _rotation_fingerprint_fields(group_size, *, rotation_mode="off", learned_rotation_fingerprint=""):
+    if rotation_mode == "learned":
+        return {
+            "learned_input_group_size": torch.tensor([group_size], dtype=torch.int32),
+            "learned_rotation_fingerprint": torch.tensor(
+                list(learned_rotation_fingerprint.encode("utf-8")), dtype=torch.uint8,
+            ),
+        }
     if not group_size:
         return {}
     return {_ROTATION_LINEAGE_KEY: torch.tensor([group_size], dtype=torch.int32)}
@@ -76,8 +152,14 @@ def _joint_expert_reference(inputs, weights):
 
 
 def build_magi2_precision_calibration_targets(
-    transformer, *, blocksize, audio_noise_generator=None, rotation_group_size=0,
+    transformer, *, blocksize, audio_noise_generator=None, rotation_group_size=0, rotation_mode="off",
 ):
+    if rotation_mode not in MAGI2_EXPERT_ROTATION_MODES:
+        raise ValueError(f"Unknown MAGI-2 expert rotation mode {rotation_mode!r}.")
+    if rotation_mode == "learned":
+        raise ValueError("MAGI-2 learned expert rotations require a packed artifact, not precision calibration.")
+    if rotation_mode == "hadamard" and not rotation_group_size:
+        raise ValueError("MAGI-2 Hadamard expert rotation requires a group size.")
     from mirai.core.moe.calibration.imatrix import ExpertImportanceCalibrationTarget
     from mirai.core.models.compressed_weights.quantization.sensitivity import projection_pack_workspace_bytes
 
@@ -149,18 +231,27 @@ class Magi2MixedExpertStore(Magi2Nf4ExpertStore):
                 key, 0, len(local_ids), device=device, dtype=dtype, group_ids=torch.tensor(local_ids),
             )
 
-    def __init__(self, *, num_groups: int, blocksize: int, base_format: str, formats, lineage, rotation_group_size=0) -> None:
-        super().__init__(num_groups=num_groups, blocksize=blocksize)
+    def __init__(
+        self, *, num_groups: int, blocksize: int, base_format: str, formats, lineage,
+        rotation_group_size=0, rotation_mode: str = "off", fused_iq1: bool = False,
+        learned_rotations: Mapping[str, torch.Tensor] | None = None,
+        learned_rotation_fingerprint: str = "",
+    ) -> None:
+        super().__init__(
+            num_groups=num_groups, blocksize=blocksize, rotation_group_size=rotation_group_size,
+            rotation_mode=rotation_mode, fused_iq1=fused_iq1, learned_rotations=learned_rotations,
+            learned_rotation_fingerprint=learned_rotation_fingerprint,
+        )
         self.quant_format = base_format
         self.buckets = nn.ModuleDict()
         self._formats = {key: tuple(value) for key, value in formats.items()}
         self.lineage = dict(lineage)
-        self.rotation_group_size = rotation_group_size
         self._locations: dict[str, tuple[tuple[str, int], ...]] = {}
 
     @torch.no_grad()
     def quantize_dense(self, key: str, source: torch.Tensor, *, group_ids=None) -> None:
-        _validate_rotation_size(self.rotation_group_size, source.shape[-2])
+        if self.rotation_mode == "hadamard":
+            _validate_rotation_size(self.rotation_group_size, source.shape[-2])
         assignments = self._formats[key]
         source_ids = range(source.shape[0]) if group_ids is None else group_ids
         if len(source_ids) != len(assignments):
@@ -179,13 +270,14 @@ class Magi2MixedExpertStore(Magi2Nf4ExpertStore):
                 bucket = _Bf16Groups(selected)
             else:
                 bucket = _new_expert_store(
-                    num_groups=len(ids), blocksize=self.blocksize, quant_format=fmt
+                    num_groups=len(ids), blocksize=self.blocksize, quant_format=fmt,
+                    fused_iq1=self.fused_iq1,
                 )
                 def rotate(group):
-                    return _rotate_native_projection(group, group_size=self.rotation_group_size).to(group.dtype)
+                    return self._rotate_expert_weight(key, group)
 
                 bucket.quantize_dense(
-                    key, source, group_ids=original_ids, transform=rotate if self.rotation_group_size else None,
+                    key, source, group_ids=original_ids, transform=rotate if self.rotation_mode != "off" else None,
                 )
             self.buckets[name] = bucket
         self._locations[key] = tuple(locations)
@@ -207,15 +299,13 @@ class Magi2MixedExpertStore(Magi2Nf4ExpertStore):
             sources.append(local_index)
         output = torch.empty((group_stop - group_start, *self._shapes[key][1:]), dtype=dtype, device=device)
         for name, (destinations, sources) in by_bucket.items():
-            rotated = self.rotation_group_size and not isinstance(self.buckets[name], _Bf16Groups)
+            rotated = self.rotation_mode != "off" and not isinstance(self.buckets[name], _Bf16Groups)
             selected = self.buckets[name].materialize_segment(
                 key, 0, len(sources), dtype=torch.float32 if rotated else dtype, device=device,
                 group_ids=torch.tensor(sources),
             )
             if rotated:
-                selected = _rotate_native_projection(
-                    selected, group_size=self.rotation_group_size, inverse=True,
-                ).to(dtype)
+                selected = self._rotate_expert_weight(key, selected, inverse=True).to(dtype)
             output.index_copy_(0, torch.tensor(destinations, device=device), selected)
         return output
 
@@ -238,11 +328,12 @@ class Magi2MixedExpertStore(Magi2Nf4ExpertStore):
             "formats": self._formats,
             "bucket_specs": specs,
             "lineage": self.lineage,
-            _ROTATION_LINEAGE_KEY: self.rotation_group_size,
+            _ROTATION_LINEAGE_KEY: self.rotation_group_size if self.rotation_mode == "hadamard" else 0,
+            **self._rotation_descriptor(),
         }
 
     @classmethod
-    def from_packed_state(cls, *, descriptor, buffers, blocksize, base_format, group_shapes):
+    def from_packed_state(cls, *, descriptor, buffers, blocksize, base_format, group_shapes, fused_iq1=False):
         formats, specs, lineage = (
             descriptor.get("formats"), descriptor.get("bucket_specs"), descriptor.get("lineage"),
         )
@@ -265,14 +356,11 @@ class Magi2MixedExpertStore(Magi2Nf4ExpertStore):
             raise ValueError("Invalid mixed MAGI-2 format assignments.")
         if set(specs) != {f"{key}_{fmt}" for key, values in formats.items() for fmt in set(values)}:
             raise ValueError("Invalid mixed MAGI-2 bucket inventory.")
-        rotation_group_size = descriptor.get(_ROTATION_LINEAGE_KEY, 0)
-        for shape in group_shapes.values():
-            _validate_rotation_size(rotation_group_size, shape[-2])
+        rotation_options, consumed = cls._read_packed_rotation(descriptor, buffers, group_shapes)
         store = cls(
             num_groups=groups, blocksize=blocksize, base_format=base_format, formats=formats,
-            lineage=lineage, rotation_group_size=rotation_group_size,
+            lineage=lineage, fused_iq1=fused_iq1, **rotation_options,
         )
-        consumed = set()
         for key, values in formats.items():
             shape = group_shapes[key]
             dtype = getattr(torch, str(descriptor["expert_dtypes"][key]), None)
@@ -293,7 +381,10 @@ class Magi2MixedExpertStore(Magi2Nf4ExpertStore):
                         raise ValueError("Invalid BF16 bucket in a mixed MAGI-2 artifact.")
                     bucket = _Bf16Groups(fields["weight"])
                 else:
-                    bucket = _new_expert_store(num_groups=len(ids), blocksize=blocksize, quant_format=fmt)
+                    bucket = _new_expert_store(
+                        num_groups=len(ids), blocksize=blocksize, quant_format=fmt,
+                        fused_iq1=store.fused_iq1,
+                    )
                     if tuple(spec["expert_shapes"][key]) != bucket_shape or spec["expert_dtypes"][key] != descriptor["expert_dtypes"][key]:
                         raise ValueError("Mixed MAGI-2 bucket shape or dtype mismatch.")
                     if fmt == "nf4":
@@ -332,6 +423,7 @@ def _validate_nf4_bucket(key, fields, spec, shape, blocksize):
 
 def _prepare_mixed_stores(
     transformer, *, plan_path, base_format, blocksize, rotation_group_size, pruning_indices=None,
+    rotation_mode="off", learned_rotations=None, learned_rotation_fingerprint="", fused_iq1=False,
 ):
     from mirai.core.moe.calibration.precision import TensorPrecisionPlan, load_precision_plan
 
@@ -366,18 +458,25 @@ def _prepare_mixed_stores(
             num_groups=len(indices) if indices is not None else int(layer.local_flatten_num_experts),
             blocksize=blocksize,
             base_format=base_format, formats=assignments[name], lineage=lineage,
-            rotation_group_size=rotation_group_size,
+            rotation_group_size=rotation_group_size, rotation_mode=rotation_mode,
+            learned_rotations=learned_rotations,
+            learned_rotation_fingerprint=learned_rotation_fingerprint, fused_iq1=fused_iq1,
         )
         stores[name] = store
     return plan, layers, stores
 
 
-def quantize_magi2_mixed_experts(transformer, *, plan_path, base_format, blocksize, rotation_group_size=0):
+def quantize_magi2_mixed_experts(
+    transformer, *, plan_path, base_format, blocksize, rotation_group_size=0, rotation_mode="off",
+    learned_rotations=None, learned_rotation_fingerprint="", fused_iq1=False,
+):
     from mirai.core.moe.calibration.router_repair import router_tensor_fingerprint
 
     plan, layers, stores = _prepare_mixed_stores(
         transformer, plan_path=plan_path, base_format=base_format, blocksize=blocksize,
-        rotation_group_size=rotation_group_size,
+        rotation_group_size=rotation_group_size, rotation_mode=rotation_mode,
+        learned_rotations=learned_rotations,
+        learned_rotation_fingerprint=learned_rotation_fingerprint, fused_iq1=fused_iq1,
     )
     source_tensors = {}
     for name, layer in layers.items():
@@ -405,7 +504,8 @@ def quantize_magi2_mixed_experts(transformer, *, plan_path, base_format, blocksi
 
 def stream_quantize_magi2_mixed_experts(
     transformer, *, checkpoint_dir, plan_path, base_format, blocksize, rotation_group_size=0,
-    pruning_plan=None,
+    pruning_plan=None, rotation_mode="off", learned_rotations=None,
+    learned_rotation_fingerprint="", fused_iq1=False,
 ):
     """Pack one source projection at a time and bind only the verified stores."""
     from safetensors import safe_open
@@ -422,6 +522,8 @@ def stream_quantize_magi2_mixed_experts(
     plan, layers, stores = _prepare_mixed_stores(
         transformer, plan_path=plan_path, base_format=base_format, blocksize=blocksize,
         rotation_group_size=rotation_group_size, pruning_indices=pruning_indices,
+        rotation_mode=rotation_mode, learned_rotations=learned_rotations,
+        learned_rotation_fingerprint=learned_rotation_fingerprint, fused_iq1=fused_iq1,
     )
     weight_map = read_safetensors_weight_map(checkpoint_dir)
     inputs = {}

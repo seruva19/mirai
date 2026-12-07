@@ -17,7 +17,6 @@ from mirai.config.loader import load_config
 from mirai.core.models.magi2_preview.grouped_moe import (
     _CONSUMED_POLICY_FIELDS,
     _MemoryBoundedSwiGlu7,
-    _QUANTIZED_CONSUMED_POLICY_FIELDS,
     Magi2GroupedMoEBackend,
     Magi2GroupedMoEPlan,
     Magi2GroupedMoEPolicyError,
@@ -1417,22 +1416,70 @@ _NON_DEFAULT_POLICY_VALUES: dict[str, dict[str, object]] = {
     "moe_batched_gather": {"moe_batched_gather": True},
     "packed_shard_size_mb": {"packed_shard_size_mb": 512},
     "int8_workspace_mb": {"int8_workspace_mb": 64},
+    "moe_packed_backward": {"moe_packed_backward": "triton_w4a16_fused"},
+    "moe_activation_quant": {"moe_activation_quant": "fp8_e4m3"},
+    "moe_packed_autotune_warmup": {"moe_packed_autotune_warmup": True},
+    "moe_capture_packed_compute_island": {"moe_capture_packed_compute_island": True},
+    "expert_device_cache_hot_fraction": {
+        "expert_device_cache_gib": 1.0,
+        "expert_device_cache_policy": "mira_hot_stage",
+        "expert_device_cache_cost_profile_path": "cost_profile.json",
+        "expert_device_cache_hot_fraction": 0.25,
+    },
+    "expert_device_cache_cost_profile_path": {
+        "expert_device_cache_gib": 1.0,
+        "expert_device_cache_policy": "mira_hot_stage",
+        "expert_device_cache_cost_profile_path": "cost_profile.json",
+    },
+    "expert_cpu_offload_policy": {
+        "expert_cpu_offload_policy": "roofline",
+        "expert_cpu_roofline_profile_path": "roofline.json",
+    },
+    "expert_cpu_roofline_profile_path": {
+        "expert_cpu_offload_policy": "roofline",
+        "expert_cpu_roofline_profile_path": "roofline.json",
+    },
+    "expert_cpu_fp8_library_path": {
+        "expert_cpu_offload_policy": "roofline",
+        "expert_cpu_roofline_profile_path": "roofline.json",
+        "expert_cpu_fp8_library_path": "fp8.so",
+    },
+    "flashinfer_graph_max_tokens": {
+        "kernel_backend": "flashinfer",
+        "flashinfer_graph_max_tokens": 64,
+    },
+    "packed_bitplane_streaming": {"packed_bitplane_streaming": True},
+    "moe_dispatch_counting_sort": {
+        "moe_dispatch_preprocess": "device",
+        "moe_dispatch_counting_sort": True,
+    },
+    "sharq_activation_decomp": {"sharq_activation_decomp": True},
+    "sharq_selector": {"sharq_selector": "pair48"},
+    "quant_grid_rotation_mode": {"quant_grid_rotation_mode": "int8_mxfp4_ref"},
+    "moe_fused_gated_mlp": {"moe_fused_gated_mlp": True},
+    "moe_fused_gated_mlp_backend": {
+        "moe_fused_gated_mlp": True,
+        "moe_fused_gated_mlp_backend": "cudnn",
+    },
+    "pact_nvfp4_dataflow": {"pact_nvfp4_dataflow": True},
+    "pact_nvfp4_compiled_backward": {
+        "pact_nvfp4_dataflow": True,
+        "pact_nvfp4_compiled_backward": True,
+    },
+    "pytorch_grouped_mm_dw": {"pytorch_grouped_mm_dw": True},
+    "pytorch_scaled_addmm": {"pytorch_scaled_addmm": True},
 }
 
 
 def test_magi2_policy_rejection_covers_every_unconsumed_field() -> None:
     declared = {field.name for field in dataclasses.fields(MoEOptimizationPolicy)}
-    assert (
-        set(_NON_DEFAULT_POLICY_VALUES) | set(_QUANTIZED_CONSUMED_POLICY_FIELDS)
-        == declared
-    )
+    assert set(_NON_DEFAULT_POLICY_VALUES) | set(_CONSUMED_POLICY_FIELDS) == declared
 
 
 @pytest.mark.parametrize("field_name", sorted(_NON_DEFAULT_POLICY_VALUES))
 def test_magi2_moe_policy_rejects_every_unconsumed_field(field_name: str) -> None:
-    policy = MoEOptimizationPolicy(
-        kernel_backend="grouped", **_NON_DEFAULT_POLICY_VALUES[field_name]
-    )
+    kwargs = {"kernel_backend": "grouped", **_NON_DEFAULT_POLICY_VALUES[field_name]}
+    policy = MoEOptimizationPolicy(**kwargs)
     with pytest.raises(Magi2GroupedMoEPolicyError):
         resolve_magi2_moe_execution(policy)
 
@@ -1615,6 +1662,8 @@ def test_magi2_load_and_forward_path_imports_without_diffusers() -> None:
         [sys.executable, "-c", _NATIVE_ONLY_IMPORT_PROBE],
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
         cwd=str(pathlib.Path(__file__).resolve().parents[1]),
     )
     assert result.returncode == 0, result.stderr
@@ -1979,7 +2028,7 @@ def test_magi2_structured_rewriter_retries_and_caches_exact_image_content(tmp_pa
             self.wfile.write(body)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        worker = Thread(target=server.serve_forever)
+        worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
             monkeypatch.setenv("MIRAI_MAGI2_REWRITER_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
@@ -2003,6 +2052,7 @@ def test_magi2_structured_rewriter_retries_and_caches_exact_image_content(tmp_pa
             assert len(calls) == 3
         finally:
             server.shutdown()
+            worker.join(timeout=5)
             worker.join(timeout=2)
 
 
@@ -3315,6 +3365,8 @@ def test_magi2_refiner_is_absent_until_a_refinement_is_requested() -> None:
         [sys.executable, "-c", _REFINER_DEFAULT_OFF_PROBE],
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
         cwd=str(pathlib.Path(__file__).resolve().parents[1]),
     )
     assert result.returncode == 0, result.stderr
@@ -3348,6 +3400,8 @@ def test_importing_the_vendored_model_does_not_mutate_the_environment() -> None:
         [sys.executable, "-c", _ENV_MUTATION_PROBE],
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
         cwd=str(pathlib.Path(__file__).resolve().parents[1]),
     )
     if result.returncode != 0 and "ModuleNotFoundError" in result.stderr:
@@ -3852,8 +3906,10 @@ def test_magi2_device_group_offsets_match_cpu_reference_bit_for_bit():
             params_dtype=torch.float32,
         )
     )
-    for param in module.parameters():
-        param.requires_grad_(False)
+    with torch.no_grad():
+        for param in module.parameters():
+            param.normal_(std=0.05)
+            param.requires_grad_(False)
     x_ref = torch.randn(2, 6, 32, dtype=torch.float32, requires_grad=True)
     x_dev = x_ref.detach().clone().requires_grad_(True)
 
@@ -3871,6 +3927,7 @@ def test_magi2_device_group_offsets_match_cpu_reference_bit_for_bit():
     y_ref = module(x_ref)
     module._mirai_moe_kernel_backend = dev_backend
     y_dev = module(x_dev)
+    assert torch.isfinite(y_ref).all()
     assert torch.equal(y_ref, y_dev)
 
     grad_out = torch.randn_like(y_ref)

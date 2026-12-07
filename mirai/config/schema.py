@@ -340,8 +340,9 @@ class ModelParams:
     # Offline MoEQuant-style route-affinity evidence collection. "off" is
     # inert; "affinity" arms only the calibration CLI/provider hook.
     expert_quantization_calibration: str = "off"
-    # Offline learned orthogonal rotation of grouped expert INT8 weights.
-    # "learned" is consumed only while exporting a new packed artifact.
+    # Offline learned orthogonal rotation of grouped expert weights. "learned"
+    # is consumed while exporting a new packed artifact; "hadamard" selects the
+    # fixed groupwise transform for families that implement one.
     expert_quantization_rotation: str = "off"
     # Offline EAQuant router-scale calibration. Runtime consumption is armed
     # separately by memory.router_quantization_calibration_path.
@@ -748,6 +749,7 @@ class MemoryConfig:
     expert_precision_plan_path: str = ""
     expert_input_scale_path: str = ""
     expert_structured_sparsity: str = "disabled"
+    expert_fused_iq1: bool = False
     quantization_block_size: int = 64
     weight_residency_strategy: str = "disabled"
     expert_weight_access: str = "auto"
@@ -2038,6 +2040,8 @@ class TrainingConfig:
         memory_table = _expect_table("memory", payload.get("memory", {}))
         if not isinstance(memory_table.get("sharq_activation_decomp", False), bool):
             raise ConfigError("memory.sharq_activation_decomp must be a boolean.")
+        if not isinstance(memory_table.get("expert_fused_iq1", False), bool):
+            raise ConfigError("memory.expert_fused_iq1 must be a boolean.")
         if not isinstance(memory_table.get("packed_bitplane_streaming", False), bool):
             raise ConfigError("memory.packed_bitplane_streaming must be a boolean.")
         if type(memory_table.get("pytorch_grouped_mm_dw", False)) is not bool:
@@ -2067,6 +2071,7 @@ class TrainingConfig:
             "expert_precision_plan_path",
             "expert_input_scale_path",
             "expert_structured_sparsity",
+            "expert_fused_iq1",
             "quantization_block_size",
             "weight_residency_strategy",
             "expert_weight_access",
@@ -3375,11 +3380,12 @@ class TrainingConfig:
             )
         if str(_mp.expert_quantization_rotation).strip().lower() not in {
             "off",
+            "hadamard",
             "learned",
         }:
             raise ConfigError(
                 "model.params.expert_quantization_rotation must be 'off' "
-                "(default) or 'learned'."
+                "(default), 'hadamard', or 'learned'."
             )
         if str(_mp.router_quantization_calibration).strip().lower() not in {
             "off",
@@ -4186,6 +4192,7 @@ class TrainingConfig:
             expert_structured_sparsity=str(
                 memory_table.get("expert_structured_sparsity", "disabled")
             ),
+            expert_fused_iq1=memory_table.get("expert_fused_iq1", False),
             quantization_block_size=int(memory_table.get("quantization_block_size", 64)),
             weight_residency_strategy=str(
                 memory_table.get("weight_residency_strategy", "disabled")

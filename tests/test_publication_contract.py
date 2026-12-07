@@ -47,6 +47,8 @@ def _publication_relative_paths() -> list[str]:
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=ROOT,
         capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=30,
         check=True,
     )
     return [raw_path for raw_path in result.stdout.decode("utf-8").split("\0") if raw_path]
@@ -130,6 +132,8 @@ class PublicationContractTests(unittest.TestCase):
                 cwd=workspace,
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=120,
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -335,6 +339,8 @@ class PublicationContractTests(unittest.TestCase):
             cwd=ROOT,
             capture_output=True,
             text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -408,6 +414,9 @@ class PublicationContractTests(unittest.TestCase):
         model_support = readme.split("## Model support", 1)[1].split("\n## ", 1)[0]
         outside_model_support = readme.replace(model_support, "")
         self.assertNotIn("lingbot", outside_model_support.lower())
+        self.assertNotIn("magi2", outside_model_support.lower())
+        self.assertNotIn("magi-2", outside_model_support.lower())
+        self.assertNotIn("agnes", outside_model_support.lower())
         self.assertNotIn("roadmap", readme.lower())
         moe_section = readme.split("### MoE", 1)[1].split("\n## ", 1)[0]
         feature_blocks = re.split(r"(?m)^- ", moe_section)[1:]

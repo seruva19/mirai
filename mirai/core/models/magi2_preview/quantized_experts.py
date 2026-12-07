@@ -23,8 +23,9 @@ rather than retaining a dense copy.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext
+import re
 from math import prod
-from typing import Callable, Iterator, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 
 import torch
 from torch import nn
@@ -92,7 +93,9 @@ MAGI2_FUSED_GATE_UP = "W_gate_up"
 MAGI2_NF4_GROUP_FIELDS = ("nf4", "nf4_absmax", "nf4_nabsmax", "nf4_offset")
 MAGI2_NF4_CODE_FIELDS = ("nf4_code", "nf4_ncode")
 MAGI2_PACKED_EXPERT_FORMATS = ("nf4", "gguf_iq1", "gguf_iq2", "gguf_iq3", "gguf_iq4", "fp8", "nvfp4", "mxfp4", "int4")
-MAGI2_FUSED_GGUF_FORMATS = ("gguf_iq2", "gguf_iq3", "gguf_iq4")
+MAGI2_FUSED_GGUF_FORMATS = ("gguf_iq1", "gguf_iq2", "gguf_iq3", "gguf_iq4")
+_ROTATION_PROJECTIONS = {"W_gate": "w1", "W_down": "w2", "W_up": "w3"}
+_ROTATION_BUFFER_PREFIX = "learned_rotation_"
 
 
 class Magi2QuantizedExpertError(ValueError):
@@ -208,6 +211,11 @@ class Magi2Nf4ExpertStore(nn.Module):
         blocksize: int = NF4_BLOCKSIZE,
         expert_weight_access: str = "full_dequant",
         expert_dequant_chunk_size: int = 0,
+        fused_iq1: bool = False,
+        rotation_group_size: int = 0,
+        rotation_mode: str = "off",
+        learned_rotations: Mapping[str, torch.Tensor] | None = None,
+        learned_rotation_fingerprint: str = "",
     ) -> None:
         super().__init__()
         self.num_groups = int(num_groups)
@@ -221,9 +229,158 @@ class Magi2Nf4ExpertStore(nn.Module):
         self._dtypes: dict[str, torch.dtype] = {}
         self.expert_weight_access = "full_dequant"
         self.expert_dequant_chunk_size = 0
+        self.fused_iq1 = fused_iq1
+        self.rotation_mode = "off"
+        self.rotation_group_size = 0
+        self.learned_rotation_fingerprint = ""
+        if rotation_mode != "off" or rotation_group_size or learned_rotations or learned_rotation_fingerprint:
+            self._configure_expert_rotation(
+                rotation_mode=rotation_mode, rotation_group_size=rotation_group_size,
+                learned_rotations=learned_rotations, learned_rotation_fingerprint=learned_rotation_fingerprint,
+            )
         self.set_expert_weight_access_policy(
             expert_weight_access=expert_weight_access,
             expert_dequant_chunk_size=expert_dequant_chunk_size,
+        )
+
+    def _configure_expert_rotation(
+        self, *, rotation_mode, rotation_group_size=0, learned_rotations=None, learned_rotation_fingerprint="",
+    ):
+        from .mixed_experts import (
+            MAGI2_EXPERT_ROTATION_MODES, _validate_rotation_size, validate_orthogonal_rotation_matrix,
+        )
+
+        if rotation_mode not in MAGI2_EXPERT_ROTATION_MODES:
+            raise ValueError(f"Unknown MAGI-2 expert rotation mode {rotation_mode!r}.")
+        if rotation_mode == "off" and rotation_group_size and not learned_rotations:
+            rotation_mode = "hadamard"
+        matrices = {}
+        if rotation_mode == "learned":
+            if not learned_rotations:
+                raise ValueError("Learned expert rotation requires matrices.")
+            if not isinstance(learned_rotation_fingerprint, str) or not re.fullmatch(
+                r"sha256:[0-9a-f]{64}", learned_rotation_fingerprint,
+            ):
+                raise ValueError("Invalid learned expert rotation fingerprint.")
+            for key in _ROTATION_PROJECTIONS:
+                if not any(name in learned_rotations for name in self._rotation_aliases(key)):
+                    raise ValueError(f"Missing learned expert rotation for {key!r}.")
+            if not rotation_group_size:
+                first = next(iter(learned_rotations.values()))
+                if not isinstance(first, torch.Tensor) or first.ndim != 2:
+                    raise ValueError("Expected a square floating-point expert rotation.")
+                rotation_group_size = first.shape[0]
+            for key, matrix in learned_rotations.items():
+                if key not in {*_ROTATION_PROJECTIONS, *_ROTATION_PROJECTIONS.values(), "in", "down"}:
+                    raise ValueError(f"Unknown expert rotation projection {key!r}.")
+                matrices[key] = validate_orthogonal_rotation_matrix(
+                    matrix, group_size=rotation_group_size,
+                ).float().clone()
+        else:
+            if learned_rotations or learned_rotation_fingerprint:
+                raise ValueError("Learned expert rotation data requires learned mode.")
+            _validate_rotation_size(rotation_group_size, rotation_group_size)
+            if rotation_mode == "hadamard" and not rotation_group_size:
+                raise ValueError("Hadamard expert rotation requires a group size.")
+        for name in tuple(self._buffers):
+            if name.startswith(_ROTATION_BUFFER_PREFIX):
+                delattr(self, name)
+        for key, matrix in matrices.items():
+            self.register_buffer(f"{_ROTATION_BUFFER_PREFIX}{key}", matrix)
+        self.rotation_mode = rotation_mode
+        self.rotation_group_size = rotation_group_size
+        self.learned_rotation_fingerprint = learned_rotation_fingerprint
+
+    @staticmethod
+    def _rotation_aliases(key):
+        return key, _ROTATION_PROJECTIONS[key], "down" if key == "W_down" else "in"
+
+    def _rotate_expert_weight(self, key, weight, *, inverse=False):
+        if self.rotation_mode == "off":
+            return weight
+        from .mixed_experts import _rotate_native_projection, _validate_rotation_size, rotate_projection_with_matrix
+
+        if self.rotation_mode == "hadamard":
+            _validate_rotation_size(self.rotation_group_size, weight.shape[-2])
+            return _rotate_native_projection(
+                weight, group_size=self.rotation_group_size, inverse=inverse,
+            ).to(weight.dtype)
+        for name in self._rotation_aliases(key):
+            matrix = getattr(self, f"{_ROTATION_BUFFER_PREFIX}{name}", None)
+            if matrix is not None:
+                return rotate_projection_with_matrix(
+                    weight.transpose(-1, -2), matrix, inverse=inverse,
+                ).transpose(-1, -2).contiguous()
+        raise ValueError(f"Missing learned expert rotation for {key!r}.")
+
+    def _rotation_descriptor(self):
+        if self.rotation_mode == "off":
+            return {}
+        descriptor = {"rotation_mode": self.rotation_mode, "rotation_group_size": self.rotation_group_size}
+        if self.rotation_mode != "learned":
+            return descriptor
+        return {
+            **descriptor,
+            "rotations": {
+                name.removeprefix(_ROTATION_BUFFER_PREFIX): name
+                for name in self._buffers if name.startswith(_ROTATION_BUFFER_PREFIX)
+            },
+            "learned_rotation_fingerprint": self.learned_rotation_fingerprint,
+        }
+
+    @staticmethod
+    def _rotation_buffer_names(descriptor, buffers):
+        rotations = descriptor.get("rotations")
+        if rotations is None:
+            return set()
+        if not isinstance(rotations, dict) or not rotations or any(
+            name != f"{_ROTATION_BUFFER_PREFIX}{key}" or name not in buffers
+            for key, name in rotations.items()
+        ):
+            raise ValueError("Invalid learned expert rotation buffer inventory.")
+        return set(rotations.values())
+
+    @classmethod
+    def _read_packed_rotation(cls, descriptor, buffers, shapes):
+        names = cls._rotation_buffer_names(descriptor, buffers)
+        legacy_size = descriptor.get("hadamard_input_group_size", 0)
+        mode = descriptor.get("rotation_mode", "learned" if names else "hadamard" if legacy_size else "off")
+        size = descriptor.get("rotation_group_size", legacy_size)
+        if names and "rotation_group_size" not in descriptor:
+            first = buffers[next(iter(descriptor["rotations"].values()))]
+            size = first.shape[0] if first.ndim == 2 else 0
+        if (
+            mode not in {"off", "hadamard", "learned"} or type(size) is not int
+            or (mode == "learned") != bool(names) or (mode == "off") != (size == 0)
+            or size < 0 or (legacy_size and (mode != "hadamard" or legacy_size != size))
+            or (size and any(shape[-2] % size for shape in shapes.values()))
+            or (not names and "learned_rotation_fingerprint" in descriptor)
+        ):
+            raise ValueError("Invalid packed expert rotation metadata or input widths.")
+        return {
+            "rotation_mode": mode,
+            "rotation_group_size": size,
+            "learned_rotations": {key: buffers[name] for key, name in descriptor.get("rotations", {}).items()},
+            "learned_rotation_fingerprint": descriptor.get("learned_rotation_fingerprint", ""),
+        }, names
+
+    def _restore_expert_rotation(self, descriptor, buffers, shapes):
+        options, names = self._read_packed_rotation(descriptor, buffers, shapes)
+        if self.rotation_mode == "learned" and not names:
+            raise ValueError("Packed expert payload is missing learned rotation metadata.")
+        if options["rotation_mode"] != "off" or self.rotation_mode != "off":
+            self._configure_expert_rotation(**options)
+        return names
+
+    def supports_fused_packed_projection(self) -> bool:
+        return self.rotation_mode == "off" and (
+            self.can_use_fused_gguf() or self.quant_format in {"nvfp4", "mxfp4", "int4"}
+        )
+
+    def can_use_fused_gguf(self) -> bool:
+        return (
+            self.rotation_mode == "off" and self.quant_format in MAGI2_FUSED_GGUF_FORMATS
+            and (self.quant_format != "gguf_iq1" or self.fused_iq1)
         )
 
     # -- policy ------------------------------------------------------------
@@ -302,7 +459,11 @@ class Magi2Nf4ExpertStore(nn.Module):
                 "nested_dtype": str(meta.nested_dtype).removeprefix("torch."),
                 "weight_dtype": str(meta.weight_dtype).removeprefix("torch."),
             },
-            "buffers": sorted(getattr(self, "_packed_range_reader", None) or self._buffers),
+            "buffers": sorted(
+                set(getattr(self, "_packed_range_reader", None) or self._buffers)
+                | set(self._rotation_descriptor().get("rotations", {}).values())
+            ),
+            **self._rotation_descriptor(),
         }
 
     def fused_gate_up_buffers(self) -> dict[str, torch.Tensor]:
@@ -327,6 +488,9 @@ class Magi2Nf4ExpertStore(nn.Module):
             result[f"{MAGI2_FUSED_GATE_UP}_{suffix}"] = gate
         for suffix in (*MAGI2_NF4_GROUP_FIELDS, *MAGI2_NF4_CODE_FIELDS):
             result[f"W_down_{suffix}"] = getattr(self, f"W_down_{suffix}")
+        result.update(
+            (name, value) for name, value in self._buffers.items() if name.startswith(_ROTATION_BUFFER_PREFIX)
+        )
         return result
 
     @property
@@ -420,13 +584,15 @@ class Magi2Nf4ExpertStore(nn.Module):
                 value = buffers[f"{prefix}_{suffix}"]
                 if value.shape != (count,) or not value.is_floating_point():
                     raise Magi2QuantizedExpertError(f"Invalid packed MAGI-2 NF4 codebook '{prefix}_{suffix}'.")
+        rotation_names = self._restore_expert_rotation(descriptor, buffers, restored_shapes)
         self._meta = meta
         self._shapes = restored_shapes
         self._dtypes = restored_dtypes
         for name in set(self._buffers) - expected_buffers:
             delattr(self, name)
         for name, value in buffers.items():
-            self._set_buffer(name, value)
+            if name not in rotation_names:
+                self._set_buffer(name, value)
 
     # -- storage -----------------------------------------------------------
     def _set_buffer(self, name: str, value: torch.Tensor) -> None:
@@ -562,6 +728,7 @@ class Magi2Nf4ExpertStore(nn.Module):
                 group = source[index]
                 if transform is not None:
                     group = transform(group)
+                group = self._rotate_expert_weight(key, group)
                 fields, codes, meta = _nf4_quantize_2d(
                     group, blocksize=self._blocksize
                 )
@@ -634,6 +801,24 @@ class Magi2Nf4ExpertStore(nn.Module):
         autograd context, or cached, so it lives only as long as the matmul that
         consumes it.
         """
+        if self.rotation_mode != "off":
+            options = {"dtype": torch.float32, "device": device, "group_ids": group_ids}
+            if key == MAGI2_FUSED_GATE_UP and self.has_fused_gate_up:
+                gate, up = (
+                    self.materialize_segment(lane, group_start, group_stop, **options)
+                    for lane in ("W_gate", "W_up")
+                )
+                restored = torch.cat((gate, up), dim=-1).to(dtype)
+                return out[1].view_as(restored).copy_(restored) if out is not None else restored
+            with torch.no_grad():
+                weight = self._materialize_nf4_segment(key, group_start, group_stop, **options)
+                restored = self._rotate_expert_weight(key, weight, inverse=True).to(dtype)
+                return out.copy_(restored) if out is not None else restored
+        return self._materialize_nf4_segment(
+            key, group_start, group_stop, dtype=dtype, device=device, group_ids=group_ids, out=out,
+        )
+
+    def _materialize_nf4_segment(self, key, group_start, group_stop, *, dtype, device, group_ids, out=None):
         both = key == MAGI2_FUSED_GATE_UP and self.has_fused_gate_up
         logical_key = "W_gate" if both else key
         self._require_loaded(logical_key)
@@ -766,8 +951,17 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         self, *, num_groups: int, quant_format: str, blocksize: int = NF4_BLOCKSIZE,
         native_nvfp4_layout: bool = False,
         nvfp4_scale_rule: str = "standard",
+        fused_iq1: bool = False,
+        rotation_group_size: int = 0,
+        rotation_mode: str = "off",
+        learned_rotations: Mapping[str, torch.Tensor] | None = None,
+        learned_rotation_fingerprint: str = "",
     ) -> None:
-        super().__init__(num_groups=num_groups, blocksize=blocksize)
+        super().__init__(
+            num_groups=num_groups, blocksize=blocksize, fused_iq1=fused_iq1,
+            rotation_group_size=rotation_group_size, rotation_mode=rotation_mode,
+            learned_rotations=learned_rotations, learned_rotation_fingerprint=learned_rotation_fingerprint,
+        )
         if quant_format not in MAGI2_PACKED_EXPERT_FORMATS[1:]:
             raise Magi2QuantizedExpertError(f"Unsupported MAGI-2 packed format '{quant_format}'.")
         self.quant_format = quant_format
@@ -792,7 +986,11 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         return tuple(f"{key}_{suffix}" for suffix in suffixes)
 
     def resident_graph_weights(self, device):
-        if self.expert_weight_access != "full_dequant" or getattr(self, "_packed_range_reader", None) is not None:
+        if (
+            self.expert_weight_access != "full_dequant" or getattr(self, "_packed_range_reader", None) is not None
+            or self.rotation_mode != "off"
+            or (self.quant_format == "gguf_iq1" and not self.fused_iq1)
+        ):
             return ()
         weights = tuple(getattr(self, name) for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES for name in self._buffer_names(key))
         return weights if all(weight.device == device and weight.is_contiguous() for weight in weights) else ()
@@ -820,6 +1018,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             group = source[index]
             if transform is not None:
                 group = transform(group)
+            group = self._rotate_expert_weight(key, group)
             if self.quant_format == "fp8":
                 values = quantize_blockwise_fp8_weight(group)[:2]
             elif self.quant_format == "int4":
@@ -849,15 +1048,19 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             "num_groups": self.num_groups,
             "expert_shapes": self._shapes,
             "expert_dtypes": {key: str(dtype).removeprefix("torch.") for key, dtype in self._dtypes.items()},
-            "buffers": sorted(self.expected_buffers(keys=keys)),
+            "buffers": sorted(self.expected_buffers(keys=keys) | {
+                name for name in self._buffers if name.startswith(_ROTATION_BUFFER_PREFIX)
+            }),
+            **self._rotation_descriptor(),
         }
 
     def restore_packed_state(self, *, descriptor, buffers, keys=MAGI2_ROUTED_EXPERT_TENSOR_NAMES) -> None:
         shapes, dtypes = descriptor.get("expert_shapes"), descriptor.get("expert_dtypes")
         key_set = set(keys)
+        rotation_names = self._rotation_buffer_names(descriptor, buffers)
         if (
             descriptor.get("num_groups") != self.num_groups
-            or set(buffers) != self.expected_buffers(keys=keys)
+            or set(buffers) - rotation_names != self.expected_buffers(keys=keys)
             or not isinstance(shapes, dict) or set(shapes) != key_set
             or not isinstance(dtypes, dict) or set(dtypes) != key_set
         ):
@@ -894,8 +1097,10 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
                 validate_gguf_blocks(self.quant_format, blocks.flatten(0, 1))
             restored_shapes[key] = shape
             restored_dtypes[key] = dtype
+        self._restore_expert_rotation(descriptor, buffers, restored_shapes)
         for name, value in buffers.items():
-            self._set_buffer(name, value)
+            if name not in rotation_names:
+                self._set_buffer(name, value)
         self._shapes = restored_shapes
         self._dtypes = restored_dtypes
 
@@ -914,7 +1119,15 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
     def materialize_segment(self, key, group_start, group_stop, *, dtype, device, group_ids=None, out=None):
         with ExitStack() as leases:
             fields = self._packed_segment(key, group_start, group_stop, device=device, group_ids=group_ids, leases=leases)
+            return self._materialize_packed_fields(key, fields, dtype=dtype, device=device, out=out)
+
+    @torch.no_grad()
+    def _materialize_packed_fields(self, key, fields, *, dtype, device, out=None):
+        if self.rotation_mode == "off":
             return self._dequantize_segment(key, fields, dtype=dtype, device=device, out=out)
+        weight = self._dequantize_segment(key, fields, dtype=torch.float32, device=device)
+        restored = self._rotate_expert_weight(key, weight, inverse=True).to(dtype)
+        return out.copy_(restored) if out is not None else restored
 
     def _dequantize_segment(self, key, fields, *, dtype, device, out=None):
         shape = self._shapes[key][1:]
@@ -958,6 +1171,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
 
         if not self.has_native_fp4_layout:
             raise Magi2QuantizedExpertError("Native MAGI-2 FP4 GEMM requires contraction-major FP4 weights.")
+        if self.rotation_mode != "off":
+            weight = self.materialize_segment(key, group, group + 1, dtype=x.dtype, device=x.device)
+            return x @ weight[0]
         fields = self._packed_segment(key, group, group + 1, device=x.device)
         return native_fp4_linear(
             x, *(field[0] for field in fields), self._fp4_meta(self._shapes[key][1:]),
@@ -983,8 +1199,11 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         )
 
         _, rows, columns = self.expert_weight_shape(key)
-        if x.device.type == "cpu" and allow_cpu_reference:
-            weights = self._dequantize_segment(key, packed, dtype=x.dtype, device=x.device)
+        if (
+            self.rotation_mode != "off" or (self.quant_format == "gguf_iq1" and not self.fused_iq1)
+            or (not x.is_cuda and allow_cpu_reference and self.quant_format != "gguf_iq1")
+        ):
+            weights = self._materialize_packed_fields(key, packed, dtype=x.dtype, device=x.device)
             boundaries = [0, *ends.tolist()]
             result = torch.cat([
                 x[start:stop] @ (weight.T if transposed else weight)
@@ -999,11 +1218,11 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
                 max_group_rows=max_group_rows, transposed=transposed, persistent=persistent, out=out,
                 tile_ends=tile_ends, use_tuned=use_tuned,
             )
-        if self.quant_format in MAGI2_FUSED_GGUF_FORMATS:
+        if self.can_use_fused_gguf():
             return grouped_gguf_projection(
                 x, packed[0], ends, columns=rows if transposed else columns,
                 max_group_rows=max_group_rows, transposed=transposed, format=self.quant_format, persistent=persistent,
-                out=out, tile_ends=tile_ends, use_tuned=use_tuned,
+                out=out, tile_ends=tile_ends, use_tuned=use_tuned, allow_cpu_reference=allow_cpu_reference,
             )
         if self.quant_format not in {"nvfp4", "mxfp4"}:
             raise Magi2QuantizedExpertError("The packed format has no fused projection.")
@@ -1021,6 +1240,8 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
 
         if not self.has_native_fp4_layout or (activation_quant == "nvfp4" and self.quant_format != "nvfp4"):
             raise Magi2QuantizedExpertError("Native sm_120a activation quantization requires compatible contraction-major FP4 weights.")
+        if self.rotation_mode != "off":
+            raise Magi2QuantizedExpertError("Native FP4 activation quantization requires expert rotation to be off.")
         with ExitStack() as leases:
             fields = self._packed_segment(key, start, stop, device=x.device, group_ids=group_ids, leases=leases)
             payload = GroupedFP4Payload(*fields, self._fp4_meta(self.expert_weight_shape(key)[1:]), self.nvfp4_scale_rule)
@@ -1061,15 +1282,24 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
 
 def _new_expert_store(
     *, num_groups: int, blocksize: int, quant_format: str, native_nvfp4_layout: bool = False,
-    nvfp4_scale_rule: str = "standard",
+    nvfp4_scale_rule: str = "standard", fused_iq1: bool = False,
+    rotation_group_size: int = 0, rotation_mode: str = "off",
+    learned_rotations: Mapping[str, torch.Tensor] | None = None,
+    learned_rotation_fingerprint: str = "",
 ) -> Magi2Nf4ExpertStore:
+    rotation_options = dict(
+        rotation_group_size=rotation_group_size, rotation_mode=rotation_mode,
+        learned_rotations=learned_rotations, learned_rotation_fingerprint=learned_rotation_fingerprint,
+    )
     if quant_format == "nf4":
         if native_nvfp4_layout:
             raise Magi2QuantizedExpertError("The native NVFP4 layout requires NVFP4 expert weights.")
-        return Magi2Nf4ExpertStore(num_groups=num_groups, blocksize=blocksize)
+        return Magi2Nf4ExpertStore(
+            num_groups=num_groups, blocksize=blocksize, fused_iq1=fused_iq1, **rotation_options,
+        )
     return Magi2PackedExpertStore(
         num_groups=num_groups, blocksize=blocksize, quant_format=quant_format, native_nvfp4_layout=native_nvfp4_layout,
-        nvfp4_scale_rule=nvfp4_scale_rule,
+        nvfp4_scale_rule=nvfp4_scale_rule, fused_iq1=fused_iq1, **rotation_options,
     )
 
 
@@ -1095,6 +1325,7 @@ def install_magi2_nf4_expert_stores(
     quant_format: str = "nf4",
     native_nvfp4_layout: bool = False,
     nvfp4_scale_rule: str = "standard",
+    fused_iq1: bool = False,
 ) -> dict[str, Magi2Nf4ExpertStore]:
     """Replace every MoE layer's dense expert parameters with an NF4 store.
 
@@ -1117,7 +1348,7 @@ def install_magi2_nf4_expert_stores(
         store = _new_expert_store(
             num_groups=int(module.local_flatten_num_experts), blocksize=blocksize, quant_format=quant_format,
             native_nvfp4_layout=native_nvfp4_layout,
-            nvfp4_scale_rule=nvfp4_scale_rule,
+            nvfp4_scale_rule=nvfp4_scale_rule, fused_iq1=fused_iq1,
         )
         if isinstance(store, Magi2PackedExpertStore):
             store.expected_shapes = {
@@ -1143,6 +1374,7 @@ def quantize_magi2_experts_in_place(
     quant_format: str = "nf4",
     native_nvfp4_layout: bool = False,
     nvfp4_scale_rule: str = "standard",
+    fused_iq1: bool = False,
 ) -> dict[str, Magi2Nf4ExpertStore]:
     """Quantize already-materialized dense expert parameters, layer by layer.
 
@@ -1162,7 +1394,7 @@ def quantize_magi2_experts_in_place(
         store = _new_expert_store(
             num_groups=int(module.local_flatten_num_experts), blocksize=blocksize, quant_format=quant_format,
             native_nvfp4_layout=native_nvfp4_layout,
-            nvfp4_scale_rule=nvfp4_scale_rule,
+            nvfp4_scale_rule=nvfp4_scale_rule, fused_iq1=fused_iq1,
         )
         for tensor_name in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
             parameter = module._parameters.get(tensor_name)
@@ -1194,6 +1426,7 @@ def stream_quantize_magi2_experts(
     quant_format: str = "nf4",
     native_nvfp4_layout: bool = False,
     nvfp4_scale_rule: str = "standard",
+    fused_iq1: bool = False,
 ) -> dict[str, Magi2Nf4ExpertStore]:
     """Read the released expert shards one tensor at a time and pack them.
 
@@ -1212,7 +1445,7 @@ def stream_quantize_magi2_experts(
     weight_map = read_safetensors_weight_map(str(checkpoint_dir))
     stores = install_magi2_nf4_expert_stores(
         transformer, blocksize=blocksize, quant_format=quant_format, native_nvfp4_layout=native_nvfp4_layout,
-        nvfp4_scale_rule=nvfp4_scale_rule,
+        nvfp4_scale_rule=nvfp4_scale_rule, fused_iq1=fused_iq1,
     )
     pending = []
     for module_name, store in stores.items():

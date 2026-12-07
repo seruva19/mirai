@@ -1472,6 +1472,8 @@ def _hybrid_expert_features(
     x_sorted, offsets, store, *, cpu_max_tokens, forward_backend, dx_backend, activation_backend,
     roofline_profile=None, cpu_fp8=None, offset_table: DeviceGroupOffsetTable | None = None,
 ):
+    if getattr(store, "rotation_mode", "off") != "off" or getattr(store, "rotation_group_size", 0) != 0:
+        cpu_fp8 = None
     if cpu_fp8 is not None and torch.is_grad_enabled():
         raise Magi2GroupedMoEPolicyError("The FP8 CPU native lane is inference-only.")
     boundaries = offset_table.host_boundaries() if offset_table is not None else [0, *_grouped_boundaries(offsets)]
@@ -1702,9 +1704,7 @@ def _fused_packed_grouped_projection(
     x_sorted, offsets, store, key, columns, segments, *, transposed=False, persistent=False, use_tuned=False,
 ):
     physical_store = store.store if isinstance(store, _ActiveExpertGroups) else store
-    if not isinstance(physical_store, Magi2PackedExpertStore) or physical_store.quant_format not in (
-        "nvfp4", "mxfp4", "int4", *MAGI2_FUSED_GGUF_FORMATS,
-    ):
+    if not isinstance(physical_store, Magi2PackedExpertStore) or not physical_store.supports_fused_packed_projection():
         raise Magi2GroupedMoEPolicyError("Fused grouped GEMM requires a supported uniform packed expert format.")
     group_ids = store.group_ids if isinstance(store, _ActiveExpertGroups) else None
     active = [(segment, maximum) for segment, maximum in segments if segment.row_count]
@@ -2271,6 +2271,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         store = self._store(module)
         if self.fused_formats and (
             not isinstance(store, Magi2PackedExpertStore) or store.quant_format not in self.fused_formats
+            or not store.supports_fused_packed_projection()
         ):
             raise Magi2GroupedMoEPolicyError("Fused grouped GEMM requires a uniform packed expert format matching the selected mode.")
         if self.plan.forward_backend == "scaled_mm_fp4":
@@ -2502,9 +2503,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import packed_grouped_swiglu
 
         store = self._store(module)
-        if not isinstance(store, Magi2PackedExpertStore) or store.quant_format not in (
-            "nvfp4", "mxfp4", "int4", *MAGI2_FUSED_GGUF_FORMATS,
-        ):
+        if not isinstance(store, Magi2PackedExpertStore) or not store.supports_fused_packed_projection():
             raise Magi2GroupedMoEPolicyError("The packed MoE policy requires supported uniform packed experts.")
         if not x.shape[0]:
             return x
@@ -2604,7 +2603,10 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 if torch.cuda.is_current_stream_capturing():
                     raise Magi2GroupedMoEPolicyError("Paged MAGI graphs cannot run inside another CUDA capture.")
             store = self._store(module)
-            if not isinstance(store, Magi2PackedExpertStore) or store.quant_format not in self.fused_formats:
+            if (
+                not isinstance(store, Magi2PackedExpertStore) or store.quant_format not in self.fused_formats
+                or not store.supports_fused_packed_projection()
+            ):
                 raise Magi2GroupedMoEPolicyError("Paged MAGI graphs require the selected uniform packed format.")
             if not sorted_rows.numel():
                 return x_heads.new_empty((0, x_heads.shape[-1]))
@@ -2964,7 +2966,9 @@ def resolve_magi2_moe_execution(
     )
     expert_autograd = str(getattr(policy, "moe_expert_autograd", "standard"))
     if not quantized_experts and expert_autograd not in {"standard", "relay_per_expert"}:
-        raise Magi2GroupedMoEPolicyError("Dense MAGI-2 does not support segmented_recompute expert autograd.")
+        raise Magi2GroupedMoEPolicyError(
+            f"Dense MAGI-2 does not support memory.moe_expert_autograd={expert_autograd!r}."
+        )
     if quantized_experts and kernel_backend == "torch":
         raise Magi2GroupedMoEPolicyError(
             "memory.moe_kernel_backend='torch' selects the vendored per-expert "

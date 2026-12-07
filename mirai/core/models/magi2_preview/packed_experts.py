@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -101,6 +102,7 @@ def save_magi2_nf4_packed_state(
     native_nvfp4_layout = False
     nvfp4_scale_rule = "standard"
     rotation_group_size = 0
+    rotation_mode = "off"
     for layer_index, (module_name, module) in enumerate(
         iter_magi2_moe_layers(transformer)
     ):
@@ -116,6 +118,7 @@ def save_magi2_nf4_packed_state(
             native_nvfp4_layout = bool(getattr(store, "native_nvfp4_layout", False))
             nvfp4_scale_rule = getattr(store, "nvfp4_scale_rule", "standard")
             rotation_group_size = store.rotation_group_size if mixed else 0
+            rotation_mode = store.rotation_mode if mixed else "off"
         if (
             quant_format != store.quant_format or mixed != isinstance(store, Magi2MixedExpertStore)
             or native_nvfp4_layout != bool(getattr(store, "native_nvfp4_layout", False))
@@ -123,7 +126,10 @@ def save_magi2_nf4_packed_state(
             or (fuse_gate_up and (mixed or quant_format != "nf4"))
         ):
             raise Magi2PackedExpertStateError("Incompatible gate/up or packed format across expert layers.")
-        if mixed and (store.lineage != mixed_lineage or store.rotation_group_size != rotation_group_size):
+        if mixed and (
+            store.lineage != mixed_lineage or store.rotation_group_size != rotation_group_size
+            or store.rotation_mode != rotation_mode
+        ):
             raise Magi2PackedExpertStateError("Mixed MAGI-2 layers must share one precision plan.")
         descriptor = store.packed_state_descriptor()
         tensors: dict[str, torch.Tensor] = {}
@@ -159,7 +165,7 @@ def save_magi2_nf4_packed_state(
             _NATIVE_NVFP4_SCHEMA_VERSION if native_nvfp4_layout else
             _SHARED_BASIS_SCHEMA_VERSION if quant_format == "shared_basis" else
             _MIXTURE_BASIS_SCHEMA_VERSION if quant_format == "mixture_basis" else
-            _ROTATED_MIXED_SCHEMA_VERSION if rotation_group_size else
+            _ROTATED_MIXED_SCHEMA_VERSION if rotation_mode == "hadamard" else
             _MIXED_SCHEMA_VERSION if mixed else _MULTIFORMAT_SCHEMA_VERSION
             if quant_format != "nf4"
             else (MAGI2_PACKED_EXPERT_SCHEMA_VERSION if any(layer["fused_gate_up"] for layer in layers.values()) else 2)
@@ -354,6 +360,9 @@ def load_magi2_nf4_packed_state(
     stream_cache_pinned_fraction: float = 0.0,
     require_native_nvfp4_layout: bool = False,
     nvfp4_scale_rule: str | None = None,
+    rotation_selection: str = "off",
+    expected_learned_rotation_fingerprints: dict[str, str] | None = None,
+    fused_iq1: bool = False,
 ) -> dict[str, Magi2Nf4ExpertStore]:
     """Restore NF4 stores directly and reject topology or schema mismatches."""
 
@@ -433,14 +442,36 @@ def load_magi2_nf4_packed_state(
         raise Magi2PackedExpertStateError(
             "Packed MAGI-2 expert layer inventory does not match the model."
         )
+    from mirai.core.models.compressed_weights.quantization.learned_rotation import validate_learned_rotation_selection
+
+    try:
+        validate_learned_rotation_selection({"modules": layer_specs}, rotation_selection)
+    except ValueError as exc:
+        raise Magi2PackedExpertStateError(str(exc)) from exc
+    if str(rotation_selection or "off").strip().lower() == "learned":
+        for spec in layer_specs.values():
+            fingerprint = spec.get("learned_rotation_fingerprint", "")
+            if not spec.get("rotations") or not isinstance(fingerprint, str) or not re.fullmatch(
+                r"sha256:[0-9a-f]{64}", fingerprint,
+            ):
+                raise Magi2PackedExpertStateError("Packed MAGI-2 learned rotation fingerprint is missing or invalid.")
+    for module_name, fingerprint in (expected_learned_rotation_fingerprints or {}).items():
+        if layer_specs.get(module_name, {}).get("learned_rotation_fingerprint") != fingerprint:
+            raise Magi2PackedExpertStateError("Packed MAGI-2 learned rotation source lineage does not match.")
     if mixed:
         lineage = next(iter(layer_specs.values())).get("lineage")
         if any(spec.get("lineage") != lineage for spec in layer_specs.values()):
             raise Magi2PackedExpertStateError("Mixed MAGI-2 layers declare different precision plans.")
         rotations = [spec.get("hadamard_input_group_size", 0) for spec in layer_specs.values()]
+        modes = [
+            spec.get("rotation_mode", "learned" if spec.get("rotations") else "hadamard" if size else "off")
+            for spec, size in zip(layer_specs.values(), rotations, strict=True)
+        ]
         if (
             any(type(size) is not int or size != rotations[0] for size in rotations)
-            or bool(rotations[0]) != (version == _ROTATED_MIXED_SCHEMA_VERSION)
+            or any(mode != modes[0] for mode in modes)
+            or (modes[0] == "hadamard") != (version == _ROTATED_MIXED_SCHEMA_VERSION)
+            or bool(rotations[0]) != (modes[0] == "hadamard")
         ):
             raise Magi2PackedExpertStateError("Mixed MAGI-2 artifact has inconsistent rotation metadata.")
     stores = {}
@@ -471,7 +502,7 @@ def load_magi2_nf4_packed_state(
             store = _new_expert_store(
                 num_groups=groups, blocksize=blocksize, quant_format=quant_format,
                 native_nvfp4_layout=native_nvfp4_layout,
-                nvfp4_scale_rule=artifact_rule,
+                nvfp4_scale_rule=artifact_rule, fused_iq1=fused_iq1,
             )
         fused = spec.get("fused_gate_up", False)
         if not isinstance(fused, bool) or (version != MAGI2_PACKED_EXPERT_SCHEMA_VERSION and fused):
@@ -499,6 +530,11 @@ def load_magi2_nf4_packed_state(
             }
             if isinstance(store, (Magi2PackedExpertStore, Magi2SharedBasisExpertStore)):
                 expected_from_keys = store.expected_buffers()
+            if not (mixed or shared_basis or mixture_basis):
+                try:
+                    expected_from_keys |= store._rotation_buffer_names(spec, handle.keys())
+                except ValueError as exc:
+                    raise Magi2PackedExpertStateError(str(exc)) from exc
             if not mixed and not mixture_basis and expected_buffers != expected_from_keys:
                 raise Magi2PackedExpertStateError(
                     f"Packed MAGI-2 layer '{module_name}' has incomplete buffers."
@@ -520,7 +556,7 @@ def load_magi2_nf4_packed_state(
                 try:
                     packed = Magi2MixedExpertStore.from_packed_state(
                         descriptor=spec, buffers=restored_buffers, blocksize=blocksize,
-                        base_format=quant_format, group_shapes=shapes,
+                        base_format=quant_format, group_shapes=shapes, fused_iq1=fused_iq1,
                     )
                 except (KeyError, TypeError, ValueError) as exc:
                     raise Magi2PackedExpertStateError(f"Invalid mixed MAGI-2 layer '{module_name}': {exc}") from exc
