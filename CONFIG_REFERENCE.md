@@ -3726,12 +3726,14 @@ Compress eligible saved activations and reconstruct them during backward
 
 - **Type:** str
 - **Default:** `"low_rank"`
-- **Allowed / range:** `low_rank`, `int8`
+- **Allowed / range:** `low_rank`, `int8`, `int8_block`, `fp8_e4m3_block`
 
-Choose randomized low-rank projection or use INT8 with one FP32 scale per
-256 values. INT8 applies to eligible non-leaf tensors above the size threshold
-and skips parameter views and frozen tensors. Backward uses approximated
-activations.
+Choose randomized low-rank projection or a blockwise quantized activation
+codec. `int8` is the original INT8 block codec alias; `int8_block` uses one
+FP32 scale per block, and `fp8_e4m3_block` stores E4M3 codes with one FP32
+scale per block. Blockwise codecs apply to eligible non-leaf tensors above the
+size threshold and skip parameter views and frozen tensors. Backward uses
+approximated activations.
 
 ### `activation_compression_rank`
 
@@ -3747,7 +3749,18 @@ Maximum saved-activation factorization rank.
 - **Default:** `8`
 - **Allowed / range:** >= 0
 
-Minimum tensor size eligible for low-rank saved-activation compression.
+Minimum tensor size eligible for saved-activation compression.
+
+### `activation_compression_block_size`
+
+- **Type:** int
+- **Default:** `256`
+- **Allowed / range:** `64`, `128`, `256`
+
+Number of flattened activation values sharing one FP32 scale in the
+`int8_block` and `fp8_e4m3_block` codecs. The value is validated for every
+configuration but is consulted only when `activation_compression=true` selects
+a blockwise codec.
 
 ### `masked_loss`
 
@@ -4843,7 +4856,7 @@ Per-group LR multipliers ([`optimizer.py`](mirai/core/training/optim/optimizer.p
 - **Default:** `"all"`
 - **Allowed / range:** `all`, `routing_topk`, `esft_gate`, `esft_token`
 
-Selection policy. `routing_topk` is MoE-Sieve masking for routed-expert LoRA and requires a supported quantized expert format. `esft_gate` and `esft_token` require `type="selected_expert"` and build a per-layer direct-update plan from downstream routing affinity before optimizer construction.
+Selection policy. `routing_topk` is MoE-Sieve masking for routed-expert LoRA and requires a supported quantized expert format. `esft_gate` and `esft_token` build a per-layer expert-update plan from downstream routing affinity before optimizer construction. They require either direct `type="selected_expert"` tuning or a model-family provider that explicitly supports ESFT with `type="lora"` and the configured target preset.
 
 ### `expert_topk_fraction`
 
@@ -4876,6 +4889,40 @@ ESFT Equation 8 threshold `p`. Each layer selects the smallest stable top-score 
 - **Allowed / range:** `>= 1`
 
 Minimum number of deterministic downstream samples used by the pre-optimizer ESFT pass. The final batch may make the observed count slightly larger.
+
+### `perft_e_enabled`
+
+- **Type:** bool
+- **Default:** `False`
+- **Allowed / range:** requires `type="lora"`
+
+Attach the opt-in parallel low-rank expert adapter path where a model-family
+provider implements it. `False` leaves the adapter absent and preserves the
+reference forward exactly.
+
+### `perft_e_experts`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `>= 0`; `>= 1` when `perft_e_enabled=true`
+
+Number of adapter-owned parallel experts.
+
+### `perft_e_top_k`
+
+- **Type:** int
+- **Default:** `1`
+- **Allowed / range:** `>= 1`; `<= perft_e_experts` when enabled
+
+Number of parallel experts selected per token by the adapter-owned router.
+
+### `perft_e_rank`
+
+- **Type:** int
+- **Default:** `16`
+- **Allowed / range:** `>= 1`
+
+Rank of every parallel expert's low-rank projection.
 
 ### `sparse_expert_export`
 
@@ -5101,11 +5148,16 @@ construction:
   RNG state. It does not limit runtime routing: unselected experts still serve
   tokens but remain unchanged by the optimizer.
 
-ESFT requires dense unquantized grouped experts, fixed-cardinality token-choice
-routing, `training.compile = false`, no lightweight expert topology, no optimizer
-CPU offload, and an empty `optimizer.selected_expert_ids`. Mirai does not claim
-the source's language-model speed or quality deltas for video training; the
-implemented resource guarantee is compact optimizer/checkpoint state.
+ESFT requires fixed-cardinality token-choice routing, `training.compile =
+false`, no lightweight expert topology, and an empty
+`optimizer.selected_expert_ids`. Direct selected-expert tuning additionally
+retains its dense unquantized expert and optimizer-placement constraints.
+Provider-supported LoRA ESFT instead follows the provider's adapter-host
+contract; MAGI-2 Preview supports it only with
+`target_preset="attn_router_routed_experts"`. Mirai does not claim the
+source's language-model speed or quality deltas for video training; the
+implemented resource guarantee is compact optimizer/checkpoint state where the
+selected adapter host supports compaction.
 
 ### Routing-stability metrics (`metrics.jsonl` / `step.completed`)
 

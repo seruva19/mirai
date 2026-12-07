@@ -2860,6 +2860,11 @@ class CoreMultiHeadMoE(nn.Module):
         observer = getattr(self, "_mirai_expert_selection_observer", None)
         if observe and observer is not None:
             observer(topk_indices)
+        if observe and getattr(self, "_mirai_esft_capture_active", False):
+            heads = torch.arange(topk_indices.shape[0], device=topk_indices.device)[:, None, None]
+            self.last_top_indices = (topk_indices + heads * self.num_experts).detach()
+            self.last_top_scores = topk_probs.detach()
+            self._mirai_esft_clear_on_close = True
         topk_probs = topk_probs * self.config.route_scale
         return topk_probs, topk_indices
 
@@ -3004,7 +3009,11 @@ class CoreMultiHeadMoE(nn.Module):
         return getattr(self, "_mirai_importance_observer", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return magi2_mh_moe(x, self._moe_key)
+        out = magi2_mh_moe(x, self._moe_key)
+        perft_e = getattr(self, "_mirai_perft_e", None)
+        if perft_e is not None:
+            out = out + perft_e(x)
+        return out
 
 
 def _magi2_mh_moe_meta(x: torch.Tensor, moe_key: int) -> torch.Tensor:

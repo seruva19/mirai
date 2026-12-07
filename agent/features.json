@@ -9244,6 +9244,83 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "blockwise_activation_compression",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/activation_compression.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "Int8ActivationCompression",
+        "Fp8E4M3BlockActivationCompression",
+        "measure_activation_compression_sqnr"
+      ],
+      "config_keys": [
+        "training.activation_compression",
+        "training.activation_compression_codec",
+        "training.activation_compression_block_size",
+        "training.activation_compression_min_mib"
+      ],
+      "disabled_config": {
+        "training.activation_compression": false
+      },
+      "contract_paths": [
+        "tests/test_activation_compression_esft_perft_e.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/training/residency/activation_compression.py",
+      "readme_claim": "Blockwise activation compression",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "perft_e_parallel_expert_lora",
+      "kind": "adapter",
+      "owner": "mirai/core/moe/adaptation/perft_e.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "PerftEAdapter"
+      ],
+      "config_keys": [
+        "adapter.perft_e_enabled",
+        "adapter.perft_e_experts",
+        "adapter.perft_e_top_k",
+        "adapter.perft_e_rank"
+      ],
+      "disabled_config": {
+        "adapter.perft_e_enabled": false,
+        "adapter.perft_e_experts": 0
+      },
+      "contract_paths": [
+        "tests/test_activation_compression_esft_perft_e.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Parallel expert low-rank adaptation",
+      "readme_claims": [],
+      "provenance": "https://aclanthology.org/2026.findings-eacl.232/",
+      "promotion_evidence": ""
     }
   ]
 }

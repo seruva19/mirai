@@ -7,6 +7,7 @@ imports remain lazy so the rest of Mirai is usable without them.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields, replace
 import math
@@ -1796,14 +1797,17 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             not self._expert_stores or getattr(self, "_expert_consolidation_plan_path", "")
         ):
             raise ValueError("MAGI-2 routed expert LoRA requires fully packed, unconsolidated experts.")
-        if str(getattr(adapter_config, "expert_selection", "all")).strip().lower() == "routing_topk" and not expert_targets:
-            raise ValueError("MAGI-2 routing_topk requires adapter.target_preset='attn_router_routed_experts'.")
+        expert_selection = str(getattr(adapter_config, "expert_selection", "all")).strip().lower()
+        if expert_selection not in {"all", "routing_topk", "esft_gate", "esft_token"}:
+            raise ValueError("MAGI-2 expert_selection must be all, routing_topk, esft_gate, or esft_token.")
+        selected_expert_lora = expert_selection in {"routing_topk", "esft_gate", "esft_token"}
+        if selected_expert_lora and not expert_targets:
+            raise ValueError("MAGI-2 expert selection requires adapter.target_preset='attn_router_routed_experts'.")
         sparse_export = bool(getattr(adapter_config, "sparse_expert_export", False))
         if self.requires_pre_optimizer_expert_selection() and (
-            not expert_targets or not sparse_export
-            or str(getattr(adapter_config, "expert_selection", "all")).strip().lower() != "routing_topk"
+            not expert_targets or not sparse_export or not selected_expert_lora
         ):
-            raise ValueError("MAGI-2 expert_compact_lora requires routed expert LoRA, routing_topk, and sparse_expert_export.")
+            raise ValueError("MAGI-2 expert_compact_lora requires routed expert LoRA, expert selection, and sparse_expert_export.")
         if sparse_export and not expert_targets:
             raise ValueError("MAGI-2 sparse expert export requires routed expert LoRA.")
         for parameter in self.transformer.parameters():
@@ -1859,6 +1863,27 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     )
                 module._mirai_expert_lora = adapters
                 matched.append(name)
+        if bool(getattr(adapter_config, "perft_e_enabled", False)):
+            from mirai.core.moe.adaptation.perft_e import PerftEAdapter
+
+            for name, module in iter_magi2_moe_layers(self.transformer):
+                device = torch.device("cpu")
+                dtype = torch.float32
+                for tensor in (*tuple(module.parameters()), *tuple(module.buffers())):
+                    if tensor.device.type != "meta":
+                        device = tensor.device
+                        dtype = tensor.dtype
+                        break
+                module._mirai_perft_e = PerftEAdapter(
+                    hidden_size=int(module.num_heads * module.d_head),
+                    num_experts=int(adapter_config.perft_e_experts),
+                    top_k=int(adapter_config.perft_e_top_k),
+                    rank=int(adapter_config.perft_e_rank),
+                    alpha=alpha,
+                    device=device,
+                    dtype=dtype,
+                )
+                matched.append(f"{name}._mirai_perft_e")
         if not matched:
             raise ValueError(f"MAGI-2 LoRA preset '{preset}' matched no parameters.")
         self._sparse_expert_export = sparse_export
@@ -1895,6 +1920,47 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 compact expert LoRA has no routed expert adapters to bind.")
         for module, ids in pending:
             module.compact_selected_experts(ids)
+
+    def set_selected_expert_plan(
+        self,
+        plan: Mapping[str, Iterable[int]],
+        *,
+        compact: bool | None = None,
+    ) -> None:
+        if not isinstance(plan, Mapping) or not plan:
+            raise ValueError("MAGI-2 selected expert plan must be a non-empty mapping.")
+        layers = {
+            name: module
+            for name, module in iter_magi2_moe_layers(self.transformer)
+            if getattr(module, "_mirai_expert_lora", None) is not None
+        }
+        if not layers or set(plan) != set(layers):
+            missing = sorted(set(layers) - set(plan))
+            extra = sorted(set(plan) - set(layers))
+            raise ValueError(
+                "MAGI-2 selected expert plan must cover every routed expert LoRA layer "
+                f"exactly (missing={missing[:4]}, extra={extra[:4]})."
+            )
+        compact_rows = self.requires_pre_optimizer_expert_selection() if compact is None else bool(compact)
+        normalized: dict[str, tuple[int, ...]] = {}
+        for name, values in sorted(plan.items()):
+            ids = tuple(sorted({int(value) for value in values}))
+            num_experts = int(layers[name].local_flatten_num_experts)
+            if not ids or ids[0] < 0 or ids[-1] >= num_experts:
+                raise ValueError(
+                    f"MAGI-2 selected expert plan for {name!r} is empty or outside "
+                    f"the [0, {num_experts}) expert axis."
+                )
+            normalized[name] = ids
+        for name, ids in normalized.items():
+            for adapter in layers[name]._mirai_expert_lora.values():
+                adapter.set_active_experts(ids)
+                if compact_rows:
+                    adapter.compact_selected_experts(list(ids))
+        self._selected_expert_plan = normalized
+        for _, module in iter_magi2_moe_layers(self.transformer):
+            module.last_top_indices = None
+            module.last_top_scores = None
 
     @contextmanager
     def expert_selection_context(self, accumulator):
@@ -1937,6 +2003,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             if experts is not None:
                 for adapter in experts.values():
                     adapter.set_lora_scale(value)
+            perft_e = getattr(module, "_mirai_perft_e", None)
+            if perft_e is not None:
+                perft_e.set_lora_scale(value)
             for parametrizations in module.parametrizations.values() if parametrize.is_parametrized(module) else ():
                 for item in parametrizations:
                     if isinstance(item, LowRankWeight):
@@ -3114,6 +3183,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             or ("._mirai_expert_lora." in key and key.endswith(
                 (".lora_a", ".lora_b", ".lora_alpha", ".active_expert_mask")
             ))
+            or ("._mirai_perft_e." in key and key.endswith(
+                (".router_weight", ".lora_a", ".lora_b", ".perft_e_top_k", ".perft_e_alpha")
+            ))
         }
         digest = getattr(self, "_expert_pruning_digest", None)
         if digest is not None:
@@ -3251,6 +3323,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             prototype_calibration_dense_source=True,
             diet_calibration_cfg_mode="paired",
             expert_precision_calibration=True,
+            esft_expert_selection=True,
+            perft_e_adapter=True,
             # Raw media is encoded by the family-owned Qwen3.5/Wan2.2 encoder
             # returned from build_native_cache_encoder(); no generic pixel
             # projection is a valid MAGI-2 latent.
@@ -3261,6 +3335,29 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             dataset_caption_formats=("raw",),
             pipeline_type=Magi2PreviewPipeline,
         )
+
+    def supports_esft_expert_selection(self, cfg: Any = None) -> bool:
+        return cfg is None or (
+            str(cfg.adapter.type).strip().lower() == "lora"
+            and str(cfg.adapter.target_preset).strip().lower() == "attn_router_routed_experts"
+        )
+
+    def build_esft_calibration_targets(self, pipeline: Any) -> dict[str, Any]:
+        from mirai.core.moe.calibration.esft import ESFTCalibrationTarget
+
+        targets: dict[str, ESFTCalibrationTarget] = {}
+        for name, module in iter_magi2_moe_layers(pipeline.transformer):
+            if getattr(module, "_mirai_expert_lora", None) is None:
+                continue
+            target = ESFTCalibrationTarget(
+                name=name,
+                router=module,
+                num_experts=int(module.local_flatten_num_experts),
+            ).validate()
+            targets[target.name] = target
+        if not targets:
+            raise ValueError("MAGI-2 ESFT calibration found no routed expert LoRA layers.")
+        return targets
 
     def validate_inference_prompt_rewriter(self, name: str) -> None:
         super().validate_inference_prompt_rewriter(name)

@@ -1,4 +1,4 @@
-"""Opt-in low-rank compression of autograd-saved activation matrices.
+"""Opt-in compression of autograd-saved activation tensors.
 
 The randomized range projection follows the online activation-compression
 family introduced by LoRAct (arXiv:2509.23472). Mirai keeps an uncompressed
@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache, partial
-from math import prod
+from math import log10, prod, sqrt
 from typing import Any
 
 try:
@@ -46,13 +46,22 @@ class _Int8SavedBlocks:
     dtype: Any
 
 
-class Int8ActivationCompression:
-    """Compress non-leaf activations with per-block INT8 codes and FP32 scales."""
+@dataclass(frozen=True)
+class _Fp8E4M3SavedBlocks:
+    codes: Any
+    scales: Any
+    shape: tuple[int, ...]
+    dtype: Any
 
-    def __init__(self, *, min_bytes: int) -> None:
+
+class _BlockActivationCompression:
+    def __init__(self, *, min_bytes: int, block_size: int = 256) -> None:
         if min_bytes < 0:
             raise ValueError("Activation compression minimum bytes must be non-negative.")
+        if block_size not in {64, 128, 256}:
+            raise ValueError("Activation compression block size must be 64, 128, or 256.")
         self.min_bytes = min_bytes
+        self.block_size = int(block_size)
         self.compressed_tensors = 0
         self.original_bytes = 0
         self.stored_bytes = 0
@@ -67,13 +76,28 @@ class Int8ActivationCompression:
         base = tensor._base
         if base is not None and base.is_leaf:
             return tensor
-        block = 256
+        block = self.block_size
         count = tensor.numel()
         padded = count + (-count) % block
         stored_bytes = padded + 4 * (padded // block)
         if stored_bytes >= tensor.nbytes:
             return tensor
         values = torch.nn.functional.pad(tensor.detach().reshape(-1).float(), (0, padded - count)).view(-1, block)
+        packed = self._encode(values, tuple(tensor.shape), tensor.dtype)
+        self.compressed_tensors += 1
+        self.original_bytes += tensor.nbytes
+        self.stored_bytes += stored_bytes
+        return packed
+
+    def context(self):
+        return torch.autograd.graph.saved_tensors_hooks(self._pack, self._unpack)
+
+
+class Int8ActivationCompression(_BlockActivationCompression):
+    """Compress non-leaf activations with per-block INT8 codes and FP32 scales."""
+
+    @staticmethod
+    def _encode(values, shape, dtype):
         finite = torch.where(torch.isfinite(values), values, 0.0)
         scales = (finite.abs().amax(dim=1, keepdim=True) / 126).clamp_min_(torch.finfo(torch.float32).tiny)
         codes = (finite / scales).round_().clamp_(-126, 126).to(torch.int8)
@@ -81,10 +105,7 @@ class Int8ActivationCompression:
         codes.masked_fill_(torch.isnan(values), -128)
         codes.masked_fill_(torch.isneginf(values), -127)
         codes.masked_fill_(torch.isposinf(values), 127)
-        self.compressed_tensors += 1
-        self.original_bytes += tensor.nbytes
-        self.stored_bytes += stored_bytes
-        return _Int8SavedBlocks(codes, scales, tuple(tensor.shape), tensor.dtype)
+        return _Int8SavedBlocks(codes, scales, shape, dtype)
 
     @staticmethod
     def _unpack(value):
@@ -97,8 +118,31 @@ class Int8ActivationCompression:
         decoded.masked_fill_(codes == 127, float("inf"))
         return decoded.flatten()[:prod(value.shape)].view(value.shape).to(value.dtype)
 
-    def context(self):
-        return torch.autograd.graph.saved_tensors_hooks(self._pack, self._unpack)
+
+class Fp8E4M3BlockActivationCompression(_BlockActivationCompression):
+    """Compress non-leaf activations with E4M3 codes and per-block FP32 scales."""
+
+    @staticmethod
+    def _encode(values, shape, dtype):
+        finite = torch.where(torch.isfinite(values), values, 0.0)
+        scales = (finite.abs().amax(dim=1, keepdim=True) / 416.0).clamp_min_(torch.finfo(torch.float32).tiny)
+        scaled = (finite / scales).clamp_(-416.0, 416.0)
+        # Select reserved codes in FP32 before casting to E4M3.
+        scaled = torch.where(torch.isposinf(values), 448.0, scaled)
+        scaled = torch.where(torch.isneginf(values), -448.0, scaled)
+        scaled = torch.where(torch.isnan(values), float("nan"), scaled)
+        codes = scaled.to(torch.float8_e4m3fn)
+        return _Fp8E4M3SavedBlocks(codes, scales, shape, dtype)
+
+    @staticmethod
+    def _unpack(value):
+        if not isinstance(value, _Fp8E4M3SavedBlocks):
+            return value
+        raw = value.codes.float()
+        decoded = raw * value.scales
+        decoded = torch.where(raw == 448.0, float("inf"), decoded)
+        decoded = torch.where(raw == -448.0, -float("inf"), decoded)
+        return decoded.flatten()[:prod(value.shape)].view(value.shape).to(value.dtype)
 
 
 @lru_cache(maxsize=None)
@@ -263,6 +307,16 @@ class LowRankActivationCompression:
         return torch.autograd.graph.saved_tensors_hooks(self._pack, self._unpack)
 
 
+def _activation_compressor(codec: str, *, rank: int, min_bytes: int, seed: int, block_size: int):
+    if codec in {"int8", "int8_block"}:
+        return Int8ActivationCompression(min_bytes=min_bytes, block_size=block_size)
+    if codec == "fp8_e4m3_block":
+        return Fp8E4M3BlockActivationCompression(min_bytes=min_bytes, block_size=block_size)
+    if codec == "low_rank":
+        return LowRankActivationCompression(rank=rank, min_bytes=min_bytes, seed=seed)
+    raise ValueError("Activation compression codec must be low_rank, int8, int8_block, or fp8_e4m3_block.")
+
+
 def activation_compression_context(
     *,
     enabled: bool,
@@ -270,15 +324,89 @@ def activation_compression_context(
     min_bytes: int,
     seed: int = 0,
     codec: str = "low_rank",
+    block_size: int = 256,
 ):
     if not enabled:
         return nullcontext()
-    if codec == "int8":
-        return Int8ActivationCompression(min_bytes=min_bytes).context()
-    if codec != "low_rank":
-        raise ValueError("Activation compression codec must be low_rank or int8.")
-    return LowRankActivationCompression(
-        rank=rank,
-        min_bytes=min_bytes,
-        seed=seed,
+    codec_key = str(codec).strip().lower()
+    return _activation_compressor(
+        codec_key, rank=rank, min_bytes=min_bytes, seed=seed, block_size=block_size,
     ).context()
+
+
+@dataclass(frozen=True)
+class ActivationCompressionSQNR:
+    codec: str
+    block_size: int
+    sqnr_db: float
+    max_abs_err: float
+    rel_l2_err: float
+    original_bytes: int
+    stored_bytes: int
+    compression_ratio: float
+
+
+def measure_activation_compression_sqnr(
+    tensor,
+    *,
+    codecs=("low_rank", "int8_block", "fp8_e4m3_block"),
+    block_size=256,
+    rank=32,
+    seed=0,
+) -> dict[str, ActivationCompressionSQNR]:
+    """Measure reconstruction error and storage for a floating activation tensor."""
+    if not tensor.is_floating_point() or tensor.ndim < 2:
+        raise ValueError("SQNR measurement requires a floating tensor with at least two dimensions.")
+    with torch.enable_grad():
+        probe = tensor.detach().clone().requires_grad_(True) * 1.0
+    ref = tensor.detach().double()
+    ref_nan = torch.isnan(ref)
+    ref_posinf = torch.isposinf(ref)
+    ref_neginf = torch.isneginf(ref)
+    ref_finite = torch.isfinite(ref)
+    ref_finite_vals = ref[ref_finite]
+    signal_power = ref_finite_vals.square().sum().item() if ref_finite_vals.numel() else 0.0
+    original_bytes = tensor.nbytes
+    results = {}
+    for codec in codecs:
+        codec_key = str(codec).strip().lower()
+        compressor = _activation_compressor(
+            codec_key, rank=rank, min_bytes=0, seed=seed, block_size=block_size,
+        )
+        packed = compressor._pack(probe) if probe.numel() else probe
+        rec = compressor._unpack(packed).detach().double()
+        specials_ok = (
+            bool(torch.equal(torch.isnan(rec), ref_nan))
+            and bool(torch.equal(torch.isposinf(rec), ref_posinf))
+            and bool(torch.equal(torch.isneginf(rec), ref_neginf))
+            and bool(torch.isfinite(rec[ref_finite]).all().item())
+        )
+        if not specials_ok:
+            sqnr_db = -float("inf")
+            max_abs_err = float("inf")
+            rel_l2_err = float("inf")
+        else:
+            finite_error = ref_finite_vals - rec[ref_finite]
+            noise_power = finite_error.square().sum().item() if finite_error.numel() else 0.0
+            max_abs_err = finite_error.abs().amax().item() if finite_error.numel() else 0.0
+            if noise_power == 0.0:
+                sqnr_db = float("inf") if signal_power > 0.0 else 0.0
+                rel_l2_err = 0.0
+            elif signal_power == 0.0:
+                sqnr_db = -float("inf")
+                rel_l2_err = float("inf")
+            else:
+                sqnr_db = 10.0 * log10(signal_power / noise_power)
+                rel_l2_err = sqrt(noise_power / signal_power)
+        stored_bytes = compressor.stored_bytes if packed is not probe else original_bytes
+        results[codec_key] = ActivationCompressionSQNR(
+            codec=codec_key,
+            block_size=block_size,
+            sqnr_db=sqnr_db,
+            max_abs_err=max_abs_err,
+            rel_l2_err=rel_l2_err,
+            original_bytes=original_bytes,
+            stored_bytes=stored_bytes,
+            compression_ratio=original_bytes / max(stored_bytes, 1),
+        )
+    return results

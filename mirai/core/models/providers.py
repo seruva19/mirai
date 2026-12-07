@@ -157,6 +157,7 @@ class ModelFamilyProvider:
     router_distillation: bool = False
     domain_expert_specialization: bool = False
     esft_expert_selection: bool = False
+    perft_e_adapter: bool = False
     expert_pruning_calibration: bool = False
     diet_calibration_dense_source: bool = False
     prototype_calibration_dense_source: bool = False
@@ -512,6 +513,12 @@ class ModelFamilyProvider:
     ) -> bool:
         _ = cfg
         return bool(self.esft_expert_selection)
+
+    def supports_perft_e_adapter(
+        self, cfg: "TrainingConfig | None" = None
+    ) -> bool:
+        _ = cfg
+        return bool(self.perft_e_adapter)
 
     def build_esft_calibration_targets(
         self,

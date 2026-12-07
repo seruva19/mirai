@@ -2039,7 +2039,8 @@
         "python -m pytest mirai/core/moe/contracts/dynamic_expert_folding.py mirai/core/moe/contracts/dynamic_expert_folding_gpu.py -q",
         "python -m pytest mirai/core/training/residency/contracts/unified_paged_pool.py mirai/core/training/residency/contracts/unified_paged_pool_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/hetero_cpu_gpu_balance.py mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py -q",
-        "python -m pytest mirai/core/training/optim/contracts/flash_adamw_gpu.py -q"
+        "python -m pytest mirai/core/training/optim/contracts/flash_adamw_gpu.py -q",
+        "python -m pytest tests/test_activation_compression_esft_perft_e.py -q"
       ],
       "invariants": [
         "host and device ownership never overlap unexpectedly",
@@ -2349,7 +2350,8 @@
         "python -m mirai.core.models.agnes_video.contracts.native_train_step",
         "python -m mirai.core.models.agnes_video.contracts.native_inference",
         "python -m mirai.core.models.magi2_preview.contracts.native_train_step",
-        "python -m mirai.core.models.magi2_preview.contracts.native_refine_step"
+        "python -m mirai.core.models.magi2_preview.contracts.native_refine_step",
+        "python -m pytest tests/test_activation_compression_esft_perft_e.py -q"
       ],
       "invariants": [
         "runtime is native-only",

@@ -554,6 +554,7 @@ class Trainer:
                 min_bytes=int(training.activation_compression_min_mib) * 1024**2,
                 seed=int(training.seed),
                 codec=str(training.activation_compression_codec),
+                block_size=int(training.activation_compression_block_size),
             )
         return self._activation_offload_session.context()
 

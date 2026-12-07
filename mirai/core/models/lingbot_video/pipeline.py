@@ -880,6 +880,9 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
             expert_mlp_execution_spec=LINGBOT_EXPERT_MLP_EXECUTION_SPEC,
         )
 
+    def supports_esft_expert_selection(self, cfg: TrainingConfig | None = None) -> bool:
+        return cfg is None or str(cfg.adapter.type).strip().lower() == "selected_expert"
+
     def build_theseus_qad_teacher(self, pipeline: Any, *, max_bytes: int) -> Any:
         from mirai.core.models.lingbot_video.theseus_qad import LingBotTheseusTeacher
 

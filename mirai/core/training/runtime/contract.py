@@ -772,12 +772,16 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "training.activation_cpu_offload_pin_memory=true.",
     )
     _check(
-        config.training.activation_compression_codec in {"low_rank", "int8"},
-        "training.activation_compression_codec must be low_rank or int8.",
+        config.training.activation_compression_codec in {"low_rank", "int8", "int8_block", "fp8_e4m3_block"},
+        "training.activation_compression_codec must be low_rank, int8, int8_block, or fp8_e4m3_block.",
     )
     _check(
-        config.training.activation_compression_codec == "int8" or int(config.training.activation_compression_rank) > 0,
-        "training.activation_compression_rank must be > 0.",
+        config.training.activation_compression_codec != "low_rank" or int(config.training.activation_compression_rank) > 0,
+        "training.activation_compression_rank must be > 0 when activation_compression_codec='low_rank'.",
+    )
+    _check(
+        int(config.training.activation_compression_block_size) in {64, 128, 256},
+        "training.activation_compression_block_size must be 64, 128, or 256.",
     )
     _check(
         int(config.training.activation_compression_min_mib) >= 0,
@@ -1301,17 +1305,23 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         == len(config.optimizer.selected_expert_ids),
         "optimizer.selected_expert_ids must contain unique non-negative ids.",
     )
+    esft_provider = get_model_family_provider(config.model.type) if esft_selection else None
+    lora_esft_selection = bool(
+        esft_selection
+        and str(config.adapter.type).strip().lower() == "lora"
+        and esft_provider is not None
+        and esft_provider.supports_esft_expert_selection(config)
+    )
     _check(
-        not esft_selection or direct_expert,
+        not esft_selection or direct_expert or lora_esft_selection,
         "adapter.expert_selection='esft_gate'/'esft_token' requires "
-        "adapter.type='selected_expert'.",
+        "adapter.type='selected_expert' or a provider-supported LoRA configuration.",
     )
     _check(
         not esft_selection or not bool(config.optimizer.selected_expert_ids),
         "ESFT selection is automatic; optimizer.selected_expert_ids must be empty.",
     )
     if esft_selection:
-        esft_provider = get_model_family_provider(config.model.type)
         _check(
             esft_provider is not None
             and esft_provider.supports_esft_expert_selection(config),
@@ -1352,6 +1362,25 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             "(routed-expert LoRA masking exists only on the quantized expert "
             "module; unquantized bf16 expert LoRA silently ignores the selection), "
             "or drop adapter.expert_selection.",
+        )
+    _check(int(config.adapter.perft_e_experts) >= 0, "adapter.perft_e_experts must be >= 0.")
+    _check(int(config.adapter.perft_e_top_k) >= 1, "adapter.perft_e_top_k must be >= 1.")
+    _check(int(config.adapter.perft_e_rank) >= 1, "adapter.perft_e_rank must be >= 1.")
+    if bool(config.adapter.perft_e_enabled):
+        perft_e_provider = get_model_family_provider(config.model.type)
+        _check(
+            perft_e_provider is not None
+            and perft_e_provider.supports_perft_e_adapter(config),
+            f"model.type='{config.model.type}' does not support adapter.perft_e_enabled=true.",
+        )
+        _check(
+            str(config.adapter.type).strip().lower() == "lora",
+            "adapter.perft_e_enabled=true requires adapter.type='lora'.",
+        )
+        _check(int(config.adapter.perft_e_experts) >= 1, "adapter.perft_e_experts must be >= 1.")
+        _check(
+            1 <= int(config.adapter.perft_e_top_k) <= int(config.adapter.perft_e_experts),
+            "adapter.perft_e_top_k must satisfy 1 <= top_k <= perft_e_experts.",
         )
     _check(int(config.adapter.rank) >= 1, "adapter.rank must be >= 1.")
     _check(float(config.adapter.alpha) > 0.0, "adapter.alpha must be > 0.")

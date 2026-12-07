@@ -168,6 +168,7 @@ configuration and compatibility rules are documented in
 - **Scoped packed weight leases** — Default-off layer-wise validation of generation-checked CUDA arena borrows for packed expert weights (experimental).
 - **Selective activation residency** — Operator-selective checkpointing, bounded pinned CPU offload, layer-aware defer/prefetch, and saved-view replay. [(PyTorch DevLog)](https://docs.pytorch.org/devlogs/distributed/2026-06-23-cpu-offloading/)
 - **Low-rank activation compression** — Opt-in approximate compression of eligible saved activations. [(paper)](https://arxiv.org/abs/2509.23472)
+- **Blockwise activation compression** — Opt-in INT8 or FP8 E4M3 block codecs for eligible saved activations (experimental).
 - **Asynchronous checkpoint serialization** — Single-flight immutable snapshots.
 - **Training lifecycle and observability** — EMA, validation, early stopping, previews, TensorBoard, and Weights & Biases.
 - **Checkpoint persistence and resume** — Adapter-only checkpoints, atomic artifacts, migrations, and replay-tested scenario restoration.
@@ -287,6 +288,7 @@ configuration and compatibility rules are documented in
 
 - **Expert-aware LoRA allocation** — Explicit allocation and export contracts for dense, router, shared-MLP, and rank-3 expert-tensor targets.
 - **Activation-space expert LoRA** — Fuses adapter updates into active expert execution without materializing dense expert deltas (PERFT-E). [(paper)](https://aclanthology.org/2026.findings-eacl.232/) [(repo)](https://github.com/liuyilun2000/PERFT)
+- **Parallel expert low-rank adaptation** — Default-off adapter-owned routed parallel experts for supported native MoE families (experimental). [(paper)](https://aclanthology.org/2026.findings-eacl.232/) [(repo)](https://github.com/liuyilun2000/PERFT)
 - **Routing-aware expert selection** — Calibration selects experts whose adapter coverage best matches observed routing mass. [(paper)](https://arxiv.org/abs/2603.24044)
 - **LoRA-FA adapters** — Fixes the A matrix to reduce trainable state and activation memory while updating B. [(paper)](https://arxiv.org/abs/2308.03303)
 - **LoftQ initialization** — Initializes adapters to compensate low-bit base quantization error before training. [(paper)](https://arxiv.org/abs/2310.08659)

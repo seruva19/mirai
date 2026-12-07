@@ -273,12 +273,18 @@ class ESFTCalibrationCapture:
             for name, target in self.targets.items()
         }
         self._handles: list[Any] = []
+        self._capture_states: list[tuple[Any, bool, Any]] = []
 
     def __enter__(self) -> "ESFTCalibrationCapture":
         if self._handles:
             raise RuntimeError("ESFT capture is already active.")
         try:
             for name, target in self.targets.items():
+                router = target.router
+                had_flag = hasattr(router, "_mirai_esft_capture_active")
+                prev_flag = getattr(router, "_mirai_esft_capture_active", None)
+                setattr(router, "_mirai_esft_capture_active", True)
+                self._capture_states.append((router, had_flag, prev_flag))
 
                 def _hook(
                     module: Any,
@@ -297,7 +303,7 @@ class ESFTCalibrationCapture:
                         active_mask=getattr(module, "last_route_active_mask", None),
                     )
 
-                self._handles.append(target.router.register_forward_hook(_hook))
+                self._handles.append(router.register_forward_hook(_hook))
         except Exception:
             self.close()
             raise
@@ -307,6 +313,16 @@ class ESFTCalibrationCapture:
         for handle in reversed(self._handles):
             handle.remove()
         self._handles = []
+        for router, had_flag, prev_flag in reversed(self._capture_states):
+            if had_flag:
+                setattr(router, "_mirai_esft_capture_active", prev_flag)
+            elif hasattr(router, "_mirai_esft_capture_active"):
+                delattr(router, "_mirai_esft_capture_active")
+            if getattr(router, "_mirai_esft_clear_on_close", False):
+                router.last_top_indices = None
+                router.last_top_scores = None
+                delattr(router, "_mirai_esft_clear_on_close")
+        self._capture_states = []
 
     def __exit__(self, _exc_type: Any, _exc: Any, _traceback: Any) -> None:
         self.close()

@@ -379,10 +379,20 @@ python scripts/train.py --config configs/magi2_preview/train_offload.toml --resu
   - `attn_router_routed_experts`: adds individual expert projections on uniform
     packed experts (`grouped`, `moe_routed_gemm = "disabled"`,
     `expert_cpu_max_tokens = 0`; compatible with `expert_int8_checkpoint`).
-    Pair with `adapter.expert_selection = "routing_topk"`,
+    Pair with `adapter.expert_selection = "routing_topk"` or an ESFT mode,
     `adapter.sparse_expert_export = true`, and
     `family_params.expert_compact_lora = true` to compact selected rows before
-    optimizer construction.
+    optimizer construction. ESFT (`"esft_gate"` or `"esft_token"`) calibrates
+    flattened head-local expert affinity from downstream samples and supports
+    LoRA only for this preset; it remains rejected for presets without routed
+    expert targets.
+  - Experimental PERFT-E-style parallel low-rank experts are default-off
+    (`adapter.perft_e_enabled`) with `adapter.perft_e_experts`,
+    `adapter.perft_e_top_k`, and `adapter.perft_e_rank`. The adapter-owned
+    router contribution is added at each multi-head MoE boundary, trains with
+    the other LoRA parameters, participates in `set_lora_scale`, and is
+    included in adapter checkpoints. It is independent of the target preset
+    and the packed/pruned expert host.
 - **Regional compilation & SAGE:** `training.compile = true` with
   `compile_scope = "regional"` compiles the three mHC regions per layer
   (leaving residency hooks, attention, and expert dispatch outside capture).
@@ -766,7 +776,7 @@ schemas and shared keys live in [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md).
 | `family_params.expert_cpu_max_tokens` | Static token threshold (`0..10`) for hybrid CPU/CUDA packed execution (`0` disables; required for `roofline`). |
 | `family_params.expert_int8_checkpoint*` | `expert_int8_checkpoint`, `_offload`, `_lz4`, `_bitpack` for INT8 segmented-recompute activation compression. |
 | `family_params.expert_working_set_*` | `fraction`, `hold_steps` (`4`), `anneal_steps` (`0`) for head-local packed-stream training subsets. |
-| `family_params.expert_compact_lora` | Compacts selected routed-expert LoRA rows before optimizer build (with `routing_topk` + `sparse_expert_export`). |
+| `family_params.expert_compact_lora` | Compacts selected routed-expert LoRA rows before optimizer build (with `routing_topk` or ESFT + `sparse_expert_export`). |
 | `family_params.expert_rotation_group_size` | `0` (off), `4`, `16`, `64`, or `256` for block Hadamard expert input rotation (v6 artifacts). |
 | `family_params.expert_shared_basis_rank` / `expert_mixture_basis_*` | Shared-basis rank and mixture-basis (`rank`, `count`, `steps`, `down_format`) expert factorization. |
 | `family_params.expert_pruning_plan_path` / `*_adapter_source_plan_path` / `expert_consolidation_plan_path` | Source-bound head-local pruning plan, dense-base adapter portability plan, and hierarchical merge plan. |

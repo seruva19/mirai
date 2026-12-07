@@ -532,6 +532,7 @@ class TrainingSection:
     activation_compression_codec: str = "low_rank"
     activation_compression_rank: int = 32
     activation_compression_min_mib: int = 8
+    activation_compression_block_size: int = 256
 
 
 @dataclass
@@ -600,6 +601,10 @@ class AdapterConfig:
     # reaching this normalized task-affinity mass from this many samples.
     esft_selection_mass: float = 0.2
     esft_calibration_samples: int = 32
+    perft_e_enabled: bool = False
+    perft_e_experts: int = 0
+    perft_e_top_k: int = 1
+    perft_e_rank: int = 16
     # Condenser LoRA guardrail (ExpertCondenser, arXiv 2604.23036): a shared
     # always-on low-rank term (rank ~2-4) per routed-expert tensor key, NEVER
     # masked by expert_selection / expert-subset. Default 0 disables the feature.
@@ -1702,6 +1707,7 @@ class TrainingConfig:
             "activation_compression_codec",
             "activation_compression_rank",
             "activation_compression_min_mib",
+            "activation_compression_block_size",
             "masked_loss",
             "compile",
             "compile_scope",
@@ -1881,6 +1887,10 @@ class TrainingConfig:
             "expert_calibration_steps",
             "esft_selection_mass",
             "esft_calibration_samples",
+            "perft_e_enabled",
+            "perft_e_experts",
+            "perft_e_top_k",
+            "perft_e_rank",
             "sparse_expert_export",
             "sparse_delta_density",
             "sparse_delta_selection",
@@ -3610,6 +3620,9 @@ class TrainingConfig:
             activation_compression_min_mib=int(
                 training_table.get("activation_compression_min_mib", 8)
             ),
+            activation_compression_block_size=int(
+                training_table.get("activation_compression_block_size", 256)
+            ),
             masked_loss=bool(training_table.get("masked_loss", False)),
             compile=bool(training_table.get("compile", False)),
             compile_scope=str(
@@ -3638,6 +3651,10 @@ class TrainingConfig:
                 for name, options in policy_options_raw.items()
             },
         )
+        if training.activation_compression_block_size not in {64, 128, 256}:
+            raise ConfigError(
+                "training.activation_compression_block_size must be 64, 128, or 256."
+            )
         optimizer = OptimizerConfig(
             type=str(optimizer_table.get("type", "adamw")),
             lr=float(optimizer_table.get("lr", 1e-3)),
@@ -3797,6 +3814,10 @@ class TrainingConfig:
             esft_calibration_samples=int(
                 adapter_table.get("esft_calibration_samples", 32)
             ),
+            perft_e_enabled=bool(adapter_table.get("perft_e_enabled", False)),
+            perft_e_experts=int(adapter_table.get("perft_e_experts", 0)),
+            perft_e_top_k=int(adapter_table.get("perft_e_top_k", 1)),
+            perft_e_rank=int(adapter_table.get("perft_e_rank", 16)),
             sparse_expert_export=bool(
                 adapter_table.get("sparse_expert_export", False)
             ),
@@ -3929,6 +3950,19 @@ class TrainingConfig:
             )
         if adapter.esft_calibration_samples < 1:
             raise ConfigError("adapter.esft_calibration_samples must be >= 1.")
+        if adapter.perft_e_experts < 0:
+            raise ConfigError("adapter.perft_e_experts must be >= 0.")
+        if adapter.perft_e_top_k < 1:
+            raise ConfigError("adapter.perft_e_top_k must be >= 1.")
+        if adapter.perft_e_rank < 1:
+            raise ConfigError("adapter.perft_e_rank must be >= 1.")
+        if adapter.perft_e_enabled:
+            if adapter.perft_e_experts < 1:
+                raise ConfigError("adapter.perft_e_experts must be >= 1 when perft_e_enabled=true.")
+            if adapter.perft_e_top_k > adapter.perft_e_experts:
+                raise ConfigError("adapter.perft_e_top_k must be <= adapter.perft_e_experts.")
+            if str(adapter.type).strip().lower() != "lora":
+                raise ConfigError("adapter.perft_e_enabled=true requires adapter.type='lora'.")
         if adapter.timestep_rank_schedule not in {"none", "tlora", "tc_gate"}:
             raise ConfigError(
                 "adapter.timestep_rank_schedule must be 'none', 'tlora' or "
