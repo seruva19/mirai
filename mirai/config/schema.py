@@ -1942,6 +1942,8 @@ class TrainingConfig:
             "train_router",
         }
         _forbid_unknown("adapter", adapter_table, adapter_allowed)
+        if type(adapter_table.get("perft_e_enabled", False)) is not bool:
+            raise ConfigError("adapter.perft_e_enabled must be a boolean.")
         if not isinstance(adapter_table.get("selected_expert_mixed_roles", False), bool):
             raise ConfigError("adapter.selected_expert_mixed_roles must be a boolean.")
         if not isinstance(adapter_table.get("pact_nvfp4_dataflow", False), bool):
@@ -3857,7 +3859,7 @@ class TrainingConfig:
             esft_calibration_samples=int(
                 adapter_table.get("esft_calibration_samples", 32)
             ),
-            perft_e_enabled=bool(adapter_table.get("perft_e_enabled", False)),
+            perft_e_enabled=adapter_table.get("perft_e_enabled", False),
             perft_e_experts=int(adapter_table.get("perft_e_experts", 0)),
             perft_e_top_k=int(adapter_table.get("perft_e_top_k", 1)),
             perft_e_rank=int(adapter_table.get("perft_e_rank", 16)),
@@ -4484,6 +4486,7 @@ class TrainingConfig:
                 )
             layerwise_incompatibilities = {
                 "adapter.type='selected_expert'": str(adapter.type).strip().lower() == "selected_expert",
+                "adapter.perft_e_enabled=true": bool(adapter.perft_e_enabled),
                 "optimizer.in_backward_expert_step=true": bool(optimizer.in_backward_expert_step),
                 "training.gradient_cpu_offload=true": bool(training.gradient_cpu_offload),
                 "training.fp4_training_recipe!='off'": training.fp4_training_recipe != "off",

@@ -652,7 +652,11 @@ class Magi2Nf4ExpertStore(nn.Module):
     def bind_packed_range_reader(self, reader, *, retain=()) -> None:
         self._packed_range_reader = reader
         for name in tuple(self._buffers):
-            if name not in retain and not name.endswith(("_nf4_code", "_nf4_ncode")):
+            if (
+                name not in retain
+                and not name.endswith(("_nf4_code", "_nf4_ncode"))
+                and not name.startswith("learned_rotation_")
+            ):
                 delattr(self, name)
 
     def _select_group_buffer(self, name, start, stop, *, device, dtype, group_ids):

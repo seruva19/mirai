@@ -148,7 +148,10 @@ def accumulate_training_gradients(
                 or str(getattr(config_memory, "weight_residency_strategy", "")).strip().lower() == "gds"
                 or str(getattr(config_memory, "packed_stream_backend", "")).strip().lower() == "gds"
                 or bool(getattr(config_memory, "packed_stream_gds_batch_depth", 0))
+                or bool(getattr(config_memory, "packed_stream_gds_vram_lookahead_slots", 0))
+                or bool(getattr(config_memory, "packed_stream_gds_allow_compat", False))
             ),
+            "adapter.perft_e_enabled=true": bool(getattr(config_adapter, "perft_e_enabled", False)),
         }
         for name, enabled in incompatible.items():
             if enabled:
@@ -170,38 +173,43 @@ def accumulate_training_gradients(
                 "moe_expert_touch_exceeded": guard.exceeded,
             }
 
-        with training_paged_pool.step_scope() if training_paged_pool is not None else nullcontext():
-            try:
-                last_metrics, non_finite_loss, _ = execute_layerwise_microbatches(
-                    adapter=adapter,
-                    grad_accum=grad_accum,
-                    build_batch=build_batch,
-                    params=params,
-                    config=LayerwiseMicrobatchConfig(
-                        window=int(getattr(config_training, "layerwise_microbatch_window", 0)),
-                        boundary_codec=str(getattr(config_training, "layerwise_boundary_codec", "bf16")),
-                        boundary_budget_gib=float(getattr(config_training, "layerwise_boundary_budget_gib", 0.0)),
-                        vram_tail_layers=int(getattr(config_training, "layerwise_vram_tail_layers", 0)),
-                        rng_mode=str(getattr(config_training, "layerwise_rng_mode", "strict_rng_free")),
-                        scoped_weight_borrow=bool(getattr(config_training, "layerwise_scoped_weight_borrow", False)),
-                    ),
-                    on_forward_started=on_forward_started,
-                    on_forward_completed=on_forward_completed,
-                    on_backward_started=on_backward_started,
-                    on_backward_completed=on_backward_completed,
-                    on_microstep_completed=on_microstep_completed,
-                    finish_backward_offloads=finish_backward_offloads,
-                    on_diagnostics_check=check_diagnostics,
-                    to_scalar=to_python_scalar,
-                    to_list_fn=to_list,
-                    to_json_fn=to_jsonable,
-                )
-            except RuntimeError as exc:
-                if callable(oom_error_predicate) and oom_error_predicate(exc):
-                    report_fatal_training_error(exc)
-                    raise SystemExit(oom_guidance_message(original_error=str(exc))) from exc
-                raise
-            return GradientAccumulationResult(last_metrics, 0, non_finite_loss=non_finite_loss)
+        try:
+            with training_paged_pool.step_scope() if training_paged_pool is not None else nullcontext():
+                try:
+                    last_metrics, non_finite_loss, _ = execute_layerwise_microbatches(
+                        adapter=adapter,
+                        grad_accum=grad_accum,
+                        build_batch=build_batch,
+                        params=params,
+                        config=LayerwiseMicrobatchConfig(
+                            window=int(getattr(config_training, "layerwise_microbatch_window", 0)),
+                            boundary_codec=str(getattr(config_training, "layerwise_boundary_codec", "bf16")),
+                            boundary_budget_gib=float(getattr(config_training, "layerwise_boundary_budget_gib", 0.0)),
+                            vram_tail_layers=int(getattr(config_training, "layerwise_vram_tail_layers", 0)),
+                            rng_mode=str(getattr(config_training, "layerwise_rng_mode", "strict_rng_free")),
+                            scoped_weight_borrow=bool(getattr(config_training, "layerwise_scoped_weight_borrow", False)),
+                        ),
+                        on_forward_started=on_forward_started,
+                        on_forward_completed=on_forward_completed,
+                        on_backward_started=on_backward_started,
+                        on_backward_completed=on_backward_completed,
+                        on_microstep_completed=on_microstep_completed,
+                        finish_backward_offloads=finish_backward_offloads,
+                        on_diagnostics_check=check_diagnostics,
+                        to_scalar=to_python_scalar,
+                        to_list_fn=to_list,
+                        to_json_fn=to_jsonable,
+                    )
+                except RuntimeError as exc:
+                    if callable(oom_error_predicate) and oom_error_predicate(exc):
+                        report_fatal_training_error(exc)
+                        raise SystemExit(oom_guidance_message(original_error=str(exc))) from exc
+                    raise
+        except BaseException:
+            for parameter in params:
+                parameter.grad = None
+            raise
+        return GradientAccumulationResult(last_metrics, 0, non_finite_loss=non_finite_loss)
 
     with training_paged_pool.step_scope() if training_paged_pool is not None else nullcontext():
         gradient_offload_ops = 0

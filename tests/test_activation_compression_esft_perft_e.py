@@ -488,6 +488,7 @@ def test_perft_e_schema_and_runtime_contract():
         validate_training_runtime_config(lingbot_cfg)
 
     invalids = (
+        {"perft_e_enabled": "false", "perft_e_experts": 2},
         {"perft_e_experts": -1},
         {"perft_e_top_k": 0},
         {"perft_e_rank": 0},
@@ -498,6 +499,12 @@ def test_perft_e_schema_and_runtime_contract():
     for adapter in invalids:
         with pytest.raises(ConfigError, match="perft_e"):
             TrainingConfig.from_dict({"adapter": adapter})
+
+    with pytest.raises(ConfigError, match="perft_e_enabled"):
+        TrainingConfig.from_dict({
+            "training": {"grad_accum_schedule": "layerwise"},
+            "adapter": {"perft_e_enabled": True, "perft_e_experts": 2},
+        })
 
 
 def test_perft_e_state_rejects_top_k_or_alpha_mismatch():

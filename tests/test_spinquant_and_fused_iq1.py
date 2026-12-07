@@ -364,3 +364,48 @@ def test_stream_quantization_preserves_iq1_gate(tmp_path):
     save_file(_weights(), tmp_path / "model.safetensors")
     stores = stream_quantize_magi2_experts(_moe(), checkpoint_dir=tmp_path, quant_format="gguf_iq1", fused_iq1=True)
     assert stores[""].supports_fused_packed_projection()
+
+
+def test_disk_streaming_retains_learned_rotation_buffers(tmp_path):
+    torch.manual_seed(31)
+    weights = _weights()
+    rotation = torch.eye(4).roll(1, dims=0)
+    rotations = {"W_gate": rotation, "W_up": rotation, "W_down": rotation}
+    store = Magi2PackedExpertStore(
+        num_groups=2,
+        quant_format="fp8",
+        rotation_mode="learned",
+        learned_rotations=rotations,
+        learned_rotation_fingerprint="sha256:" + "a" * 64,
+    )
+    for key, value in weights.items():
+        store.quantize_dense(key, value)
+    expected = store.materialize_segment("W_gate", 0, 2, dtype=torch.float32, device=torch.device("cpu"))
+
+    class _FakeRangeReader:
+        def __init__(self, buffers):
+            self._buffers = buffers
+
+        def __iter__(self):
+            return iter(self._buffers)
+
+        def tensor_nbytes(self, key):
+            tensor = self._buffers[key]
+            return int(tensor.numel()) * int(tensor.element_size())
+
+        def get_slices_to_device(self, name, ids, *, device, dtype=None):
+            tensor = self._buffers[name]
+            idx = torch.tensor(list(ids), dtype=torch.long)
+            out = tensor.index_select(0, idx)
+            return out.to(device=device, dtype=dtype) if dtype is not None else out.to(device=device)
+
+        def borrow_packed_fields(self, names, ids, *, device):
+            from contextlib import nullcontext
+
+            return nullcontext([self.get_slices_to_device(name, ids, device=device) for name in names])
+
+    saved_buffers = {name: tensor.clone() for name, tensor in store.named_buffers()}
+    store.bind_packed_range_reader(_FakeRangeReader(saved_buffers))
+    assert hasattr(store, "learned_rotation_W_gate")
+    actual = store.materialize_segment("W_gate", 0, 2, dtype=torch.float32, device=torch.device("cpu"))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
