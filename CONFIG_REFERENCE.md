@@ -6508,6 +6508,46 @@ export MIRAI_PACKED_IO_URING_LIBRARY="$PWD/libmirai_uring.so"
 
 Storage transport for explicit packed disk mode. `staged` uses the bounded POSIX→host→CUDA path. `gds` requires KvikIO's asynchronous `raw_read_async` cuFile API. Compatibility must be disabled, cuFile must report true GDS, every shard mount must support direct I/O, and every shard must have Mirai's validated 4 KiB layout. The export script pads safetensors header whitespace for `gds`. Artifacts without the aligned layout require re-export. Reads expand to aligned file/device ranges and trim to the exact tensor payload. Telemetry separates logical `gds_requested_bytes` from physical `gds_read_bytes` and reports overread/trim counts. Runtime is read-only. Alignment adds at most one sequential export rewrite per shard.
 
+### `packed_stream_overlap_telemetry`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** experimental opt-in
+
+Enables additional host/device overlap timing and transfer-boundary counters for explicit packed expert streaming. `false` preserves the standard telemetry set. The switch changes observability only; it does not change routing, tensor values, cache admission, or transfer ordering.
+
+### `packed_stream_persistent_wave_arena`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** requires `packed_stream_backend="direct_io"` or `"io_uring"`
+
+Experimental reuse of one bounded aligned host arena across read waves for direct packed transports. `false` preserves the ordinary per-wave scratch allocation path. Artifact layout, payload trimming, and tensor values are unchanged.
+
+### `packed_stream_zero_copy_reads`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** requires `packed_stream_backend="direct_io"` or `"io_uring"`
+
+Experimental direct-transport read mode that submits aligned destination buffers without an intermediate copy when the aligned file window exactly matches the payload. Unaligned or partial windows use the ordinary staged copy path and are counted as fallbacks. Tensor values and payload trimming are unchanged.
+
+### `packed_stream_cache_eviction`
+
+- **Type:** str
+- **Default:** `"lru"`
+- **Allowed / range:** `lru`, `pinned_fraction`, `schedule_opt`; case-insensitive and normalized to lowercase. Values other than `lru` require `packed_stream_cache_gib > 0` and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+
+Admission and eviction policy for the positive-capacity host packed-stream cache. `lru` evicts least-recent entries. `pinned_fraction` reserves a bounded fraction of capacity for pinned entries. `schedule_opt` uses next-use distance when an access schedule is available. The policy does not change tensor values or transfer ordering.
+
+### `packed_stream_cache_pinned_fraction`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** finite value in `[0, 1]`; boolean values are rejected. Positive values require `packed_stream_cache_eviction="pinned_fraction"`, and `pinned_fraction` eviction requires a positive value
+
+Fraction of the packed-stream host cache capacity available to pinned entries. `0.0` disables pinned reservation. The limit is cache-internal accounting, not an additional host-memory reservation.
+
 ### `packed_stream_prefetch_depth`
 
 - **Type:** int
@@ -6554,6 +6594,14 @@ The bundled CUDA provider requires Triton and SM80+, accepts `float16`, `bfloat1
 For `packed_stream_backend="gds"`, create the bitplane artifact with `--alignment-bytes 4096`; the GDS requirements above also apply. The selected provider must support device payloads and implement `sha256_device(bytes_tensor)`, hashing a contiguous one-dimensional CUDA `uint8` tensor on the current PyTorch CUDA stream and returning 32 contiguous digest bytes on the same device without copying payload bytes to host memory. The bundled Triton provider implements this contract for SM80+ with a maximum field size of 1 GiB; its capability check rejects larger requested fields before GDS reads. SHA-256 compression is serial within a field, with at most 128 padded 64-byte blocks per kernel launch, so large fields can require many launches and substantial time. Only the digest and scalar validation results move to the host. An installed `mirai_bitplane_cuda` module takes precedence and must explicitly report device payload support for GDS. Missing capabilities, failed checksums, short reads and unavailable GDS fail the request; there is no CPU payload fallback. The GDS reader reports requested bytes and aligned physical overread separately.
 
 On an exclusively available CUDA GPU, run `MIRAI_ENABLE_CUDA_PROBE=1 python -m pytest mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming_gpu.py -q -rs` for prefix-depth, dtype, expert and tile-tail parity, and SHA-256 vectors, block boundaries, stream ordering and per-launch duration. To verify a SHA-256 bit length above 32 bits, also set `MIRAI_ENABLE_LARGE_CUDA_SHA256_PROBE=1`; this allocates more than 512 MiB and submits many serial launches. On an exclusively available GDS-capable GPU and filesystem, the direct-read acceptance probe is `MIRAI_ENABLE_GDS_PROBE=1 TMPDIR=/path/to/gds-test-directory python -m pytest mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming_gpu.py -q -rs`; the chosen temporary directory must reside on the GDS-capable mount. This requires KvikIO/cuFile and a device-payload provider. The probe checks device SHA-256 vectors, selected ranges, checksums, routed output parity and physical read accounting.
+
+### `moe_device_group_offsets`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** experimental opt-in
+
+Builds MoE group-offset tables on the compute device and uses one asynchronous pinned device-to-host boundary prefetch per layer. `false` preserves host-owned offset assembly. Routing, expert ordering, tensor values, and gradients are unchanged; execution owners reject unsupported backends or devices.
 
 ### `moe_dispatch`
 

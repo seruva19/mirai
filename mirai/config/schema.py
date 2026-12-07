@@ -781,11 +781,17 @@ class MemoryConfig:
     # Optional direct storage-to-CUDA backend. "staged" preserves the normal
     # bounded host path; "gds" is explicit and fails when true GDS is unavailable.
     packed_stream_backend: str = "staged"
+    packed_stream_overlap_telemetry: bool = False
+    packed_stream_persistent_wave_arena: bool = False
+    packed_stream_zero_copy_reads: bool = False
+    packed_stream_cache_eviction: str = "lru"
+    packed_stream_cache_pinned_fraction: float = 0.0
     packed_stream_prefetch_depth: int = 0
     packed_stream_backward_oracle_depth: int = 0
     packed_stream_timestep_warmup_bins: int = 0
     packed_stream_online_lookahead_rank: int = 0
     packed_bitplane_streaming: bool = False
+    moe_device_group_offsets: bool = False
     # MoE kernel and dispatch selection. Config values are the public control
     # surface; execution owners validate backend availability.
     moe_dispatch: str = "vectorized"  # vectorized|legacy|triton|triton_persistent
@@ -828,6 +834,67 @@ class MemoryConfig:
     block_swap_transfer_strategy: str = "per_tensor"
 
     def __post_init__(self) -> None:
+        backend = str(self.packed_stream_backend).strip().lower()
+        for field_name in (
+            "packed_stream_overlap_telemetry",
+            "moe_device_group_offsets",
+            "packed_stream_persistent_wave_arena",
+            "packed_stream_zero_copy_reads",
+        ):
+            if type(getattr(self, field_name)) is not bool:
+                raise ConfigError(f"memory.{field_name} must be a boolean.")
+        direct_stream_backends = {"direct_io", "io_uring"}
+        if self.packed_stream_persistent_wave_arena and backend not in direct_stream_backends:
+            raise ConfigError(
+                "memory.packed_stream_persistent_wave_arena requires "
+                "packed_stream_backend='direct_io' or 'io_uring'."
+            )
+        if self.packed_stream_zero_copy_reads and backend not in direct_stream_backends:
+            raise ConfigError(
+                "memory.packed_stream_zero_copy_reads requires "
+                "packed_stream_backend='direct_io' or 'io_uring'."
+            )
+        eviction = str(self.packed_stream_cache_eviction).strip().lower()
+        if eviction not in {"lru", "pinned_fraction", "schedule_opt"}:
+            raise ConfigError(
+                "memory.packed_stream_cache_eviction must be lru, pinned_fraction, or schedule_opt."
+            )
+        self.packed_stream_cache_eviction = eviction
+        raw_fraction = self.packed_stream_cache_pinned_fraction
+        if type(raw_fraction) not in {int, float}:
+            raise ConfigError("memory.packed_stream_cache_pinned_fraction must be finite and in [0, 1].")
+        fraction = float(raw_fraction)
+        if not math.isfinite(fraction) or not 0.0 <= fraction <= 1.0:
+            raise ConfigError("memory.packed_stream_cache_pinned_fraction must be finite and in [0, 1].")
+        self.packed_stream_cache_pinned_fraction = fraction
+        if fraction > 0.0 and eviction != "pinned_fraction":
+            raise ConfigError(
+                "memory.packed_stream_cache_pinned_fraction requires "
+                "memory.packed_stream_cache_eviction='pinned_fraction'."
+            )
+        if eviction == "pinned_fraction" and fraction <= 0.0:
+            raise ConfigError(
+                "memory.packed_stream_cache_pinned_fraction must be > 0 when "
+                "memory.packed_stream_cache_eviction='pinned_fraction'."
+            )
+        if eviction != "lru":
+            cache_gib_raw = self.packed_stream_cache_gib
+            if type(cache_gib_raw) is bool or type(cache_gib_raw) not in {int, float}:
+                raise ConfigError(
+                    "memory.packed_stream_cache_eviction != 'lru' requires "
+                    "memory.packed_stream_cache_gib > 0."
+                )
+            cache_gib = float(cache_gib_raw)
+            if not math.isfinite(cache_gib) or cache_gib <= 0.0:
+                raise ConfigError(
+                    "memory.packed_stream_cache_eviction != 'lru' requires "
+                    "memory.packed_stream_cache_gib > 0."
+                )
+            if backend not in {"staged", "direct_io", "io_uring"}:
+                raise ConfigError(
+                    "memory.packed_stream_cache_eviction != 'lru' requires a host-backed "
+                    "memory.packed_stream_backend (staged, direct_io, or io_uring)."
+                )
         if type(self.unified_paged_vram_pool) is not bool:
             raise ConfigError("memory.unified_paged_vram_pool must be a boolean.")
         if type(self.unified_paged_vram_direct_fp4) is not bool:
@@ -866,7 +933,6 @@ class MemoryConfig:
             )
         if training_prefetch and float(self.packed_stream_cache_gib) <= 0:
             raise ConfigError("Positive packed-stream training prefetch values require packed_stream_cache_gib > 0.")
-        backend = str(self.packed_stream_backend).strip().lower()
         if training_prefetch and backend not in {"staged", "direct_io", "io_uring"}:
             raise ConfigError(
                 "Packed-stream training prefetch requires a host-backed packed_stream_backend "
@@ -1927,6 +1993,12 @@ class TrainingConfig:
             "packed_state_preload",
             "packed_stream_cache_gib",
             "packed_stream_backend",
+            "packed_stream_overlap_telemetry",
+            "packed_stream_persistent_wave_arena",
+            "packed_stream_zero_copy_reads",
+            "packed_stream_cache_eviction",
+            "packed_stream_cache_pinned_fraction",
+            "moe_device_group_offsets",
             "packed_stream_prefetch_depth",
             "packed_stream_backward_oracle_depth",
             "packed_stream_timestep_warmup_bins",
@@ -4049,6 +4121,12 @@ class TrainingConfig:
             packed_stream_backend=str(
                 memory_table.get("packed_stream_backend", "staged")
             ),
+            packed_stream_overlap_telemetry=memory_table.get("packed_stream_overlap_telemetry", False),
+            moe_device_group_offsets=memory_table.get("moe_device_group_offsets", False),
+            packed_stream_persistent_wave_arena=memory_table.get("packed_stream_persistent_wave_arena", False),
+            packed_stream_zero_copy_reads=memory_table.get("packed_stream_zero_copy_reads", False),
+            packed_stream_cache_eviction=memory_table.get("packed_stream_cache_eviction", "lru"),
+            packed_stream_cache_pinned_fraction=memory_table.get("packed_stream_cache_pinned_fraction", 0.0),
             packed_stream_prefetch_depth=int(memory_table.get("packed_stream_prefetch_depth", 0)),
             packed_stream_backward_oracle_depth=memory_table.get(
                 "packed_stream_backward_oracle_depth", 0

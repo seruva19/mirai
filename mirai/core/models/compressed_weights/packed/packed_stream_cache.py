@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from bisect import bisect_right
 from collections import Counter, OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -13,13 +14,46 @@ PackedStreamCacheKey = tuple[str, str, tuple[int, ...]]
 PackedStreamCacheValue = tuple[Any, ...]
 
 
-class PackedStreamHostCache:
-    """Byte-bounded LRU over immutable host tensors returned by range reads."""
+def _tensors_retained_bytes(tensors: Sequence[Any]) -> int:
+    total = 0
+    seen_storages: set[int] = set()
+    for tensor in tensors:
+        untyped = getattr(tensor, "untyped_storage", None)
+        if callable(untyped):
+            storage = untyped()
+            ptr = int(storage.data_ptr())
+            if ptr != 0:
+                if ptr in seen_storages:
+                    continue
+                seen_storages.add(ptr)
+            total += int(storage.nbytes())
+        else:
+            total += _tensor_nbytes(tensor)
+    return total
 
-    def __init__(self, capacity_bytes: int = 0) -> None:
+
+class PackedStreamHostCache:
+    """Byte-bounded cache over immutable host tensors returned by range reads."""
+
+    def __init__(
+        self, capacity_bytes: int = 0, *, eviction_policy: str = "lru", pinned_fraction: float = 0.0
+    ) -> None:
         capacity = int(capacity_bytes)
         if capacity < 0:
             raise ValueError("Packed stream cache capacity must be >= 0 bytes.")
+        if eviction_policy not in {"lru", "pinned_fraction", "schedule_opt"}:
+            raise ValueError(f"Unknown packed stream cache eviction policy {eviction_policy!r}.")
+        self._pinned_fraction = float(pinned_fraction)
+        if not 0 <= self._pinned_fraction <= 1:
+            raise ValueError("Packed stream cache pinned fraction must be between 0 and 1.")
+        self._eviction_policy = eviction_policy
+        self._pinned_keys: set[PackedStreamCacheKey] = set()
+        self._pinned_bytes = self._pinned_skips = self._opt_skips = 0
+        self._positions: dict[PackedStreamCacheKey, list[int]] = {}
+        self._schedule_size = 0
+        self._explicit_schedule = False
+        self._cursor = -1
+        self._pending_misses: Counter[PackedStreamCacheKey] = Counter()
         self._capacity_bytes = capacity
         self._entries: OrderedDict[
             PackedStreamCacheKey, tuple[PackedStreamCacheValue, int]
@@ -83,6 +117,32 @@ class PackedStreamHostCache:
         finally:
             self.release(token)
 
+    def set_access_schedule(self, keys: Sequence[PackedStreamCacheKey]) -> None:
+        with self._lock:
+            self._positions.clear()
+            for index, key in enumerate(keys):
+                self._positions.setdefault(key, []).append(index)
+            self._schedule_size = len(keys)
+            self._explicit_schedule = True
+            self._cursor = -1
+            self._pending_misses.clear()
+
+    def _next_use_distance(self, key: PackedStreamCacheKey) -> float:
+        positions = self._positions.get(key)
+        if not positions:
+            return float("inf")
+        index = bisect_right(positions, self._cursor)
+        if index < len(positions):
+            return positions[index] - self._cursor
+        return self._schedule_size + positions[0] - self._cursor
+
+    def _advance(self, key: PackedStreamCacheKey) -> None:
+        if not self._explicit_schedule and key not in self._positions:
+            self._positions[key] = [self._schedule_size]
+            self._schedule_size += 1
+        if key in self._positions:
+            self._cursor = (self._cursor + int(self._next_use_distance(key))) % self._schedule_size
+
     def get(
         self, key: PackedStreamCacheKey, *, miss_bytes: int = 0
     ) -> PackedStreamCacheValue | None:
@@ -94,6 +154,10 @@ class PackedStreamHostCache:
                 tensor_key, {"hits": 0, "misses": 0, "hit_bytes": 0, "miss_bytes": 0}
             )
             entry = self._entries.pop(key, None)
+            if self._eviction_policy == "schedule_opt" and self._explicit_schedule:
+                self._advance(key)
+                if entry is None:
+                    self._pending_misses[key] += 1
             if entry is None:
                 self._misses += 1
                 stats["misses"] += 1
@@ -115,12 +179,24 @@ class PackedStreamHostCache:
         if not self.enabled:
             return False
         value = tuple(tensors)
-        nbytes = sum(_tensor_nbytes(tensor) for tensor in value)
-        if nbytes > self._capacity_bytes:
-            with self._lock:
-                self._oversize_rejections += 1
-            return False
+        nbytes = _tensors_retained_bytes(value)
         with self._lock:
+            if self._eviction_policy == "schedule_opt" and self._explicit_schedule:
+                pending = self._pending_misses.get(key, 0)
+                if pending > 0:
+                    if pending == 1:
+                        del self._pending_misses[key]
+                    else:
+                        self._pending_misses[key] = pending - 1
+                elif nbytes <= self._capacity_bytes:
+                    self._advance(key)
+            if nbytes > self._capacity_bytes:
+                self._oversize_rejections += 1
+                return False
+            if self._eviction_policy == "pinned_fraction" or (
+                self._eviction_policy == "schedule_opt" and self._explicit_schedule
+            ):
+                return self._put_with_policy(key, value, nbytes)
             previous = self._entries.pop(key, None)
             if previous is not None:
                 self._resident_bytes -= int(previous[1])
@@ -148,10 +224,72 @@ class PackedStreamHostCache:
             self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
         return True
 
+    def _put_with_policy(
+        self, key: PackedStreamCacheKey, value: PackedStreamCacheValue, nbytes: int
+    ) -> bool:
+        previous = self._entries.get(key)
+        previous_bytes = previous[1] if previous is not None else 0
+        budget = int(self._capacity_bytes * self._pinned_fraction)
+        pinned = key in self._pinned_keys
+        if pinned and self._pinned_bytes - previous_bytes + nbytes > budget:
+            self._pinned_skips += 1
+            return False
+        needed = self._resident_bytes - previous_bytes + nbytes - self._capacity_bytes
+        victims: list[PackedStreamCacheKey] = []
+        if needed > 0:
+            candidates = [
+                candidate for candidate in self._entries
+                if candidate != key and candidate not in self._pinned_keys
+                and not self._reserved_counts.get(candidate)
+            ]
+            optimize = self._eviction_policy == "schedule_opt"
+            if optimize:
+                candidates.sort(key=self._next_use_distance, reverse=True)
+            new_distance = self._next_use_distance(key) if optimize else 0
+            for victim in candidates:
+                if optimize and new_distance >= self._next_use_distance(victim) < float("inf"):
+                    self._opt_skips += 1
+                    return False
+                victims.append(victim)
+                needed -= self._entries[victim][1]
+                if needed <= 0:
+                    break
+            if needed > 0:
+                if optimize:
+                    self._reservation_skips += 1
+                else:
+                    self._pinned_skips += 1
+                return False
+        for victim in victims:
+            evicted_bytes = self._entries.pop(victim)[1]
+            self._resident_bytes -= evicted_bytes
+            self._evictions += 1
+            self._evicted_bytes += evicted_bytes
+        if pinned:
+            self._pinned_bytes += nbytes - previous_bytes
+        elif (
+            previous is None and self._eviction_policy == "pinned_fraction"
+            and self._pinned_bytes + nbytes <= budget
+        ):
+            self._pinned_keys.add(key)
+            self._pinned_bytes += nbytes
+        self._entries[key] = (value, nbytes)
+        self._entries.move_to_end(key)
+        self._resident_bytes += nbytes - previous_bytes
+        self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
+        return True
+
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
             self._resident_bytes = 0
+            self._pinned_keys.clear()
+            self._pinned_bytes = 0
+            self._cursor = -1
+            self._pending_misses.clear()
+            if not self._explicit_schedule:
+                self._positions.clear()
+                self._schedule_size = 0
 
     def layer_snapshot(self) -> dict[str, dict[str, int | float]]:
         with self._lock:
@@ -188,7 +326,7 @@ class PackedStreamHostCache:
     def snapshot(self) -> dict[str, int | float | str]:
         with self._lock:
             worst_key, worst_rate, worst_bytes = self._worst_layer()
-            return {
+            stats: dict[str, int | float | str] = {
                 "cache_capacity_bytes": int(self._capacity_bytes),
                 "cache_resident_bytes": int(self._resident_bytes),
                 "cache_peak_bytes": int(self._peak_bytes),
@@ -206,6 +344,14 @@ class PackedStreamHostCache:
                 "worst_layer_miss_rate": float(worst_rate),
                 "worst_layer_miss_bytes": int(worst_bytes),
             }
+            if self._eviction_policy != "lru":
+                stats.update(
+                    cache_eviction_policy=self._eviction_policy,
+                    cache_pinned_bytes=self._pinned_bytes,
+                    cache_pinned_skips=self._pinned_skips,
+                    cache_opt_skips=self._opt_skips,
+                )
+            return stats
 
 
 def packed_stream_cache_key(

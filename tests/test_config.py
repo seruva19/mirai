@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import importlib.util
+import json
+import math
+import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -8,6 +13,24 @@ from pathlib import Path
 from mirai.config.loader import load_config
 from mirai.config.schema import ConfigError, TrainingConfig
 from mirai.core.training.runtime.contract import validate_training_runtime_config
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_BENCHMARK_MODULE = None
+
+
+def _load_benchmark_module():
+    global _BENCHMARK_MODULE
+    if _BENCHMARK_MODULE is not None:
+        return _BENCHMARK_MODULE
+    benchmark_path = _REPO_ROOT / "scripts" / "tools" / "benchmark.py"
+    spec = importlib.util.spec_from_file_location("mirai_benchmark_tool", benchmark_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load {benchmark_path}.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _BENCHMARK_MODULE = module
+    return module
 
 
 class ConfigTests(unittest.TestCase):
@@ -2015,6 +2038,186 @@ class ConfigTests(unittest.TestCase):
             "requires.*frozen_weight_quantization",
         ):
             validate_training_runtime_config(cfg)
+
+    def test_packed_stream_optional_memory_keys_default_off(self) -> None:
+        defaults = TrainingConfig.from_dict({})
+        self.assertIs(defaults.memory.packed_stream_overlap_telemetry, False)
+        self.assertIs(defaults.memory.moe_device_group_offsets, False)
+        self.assertIs(defaults.memory.packed_stream_persistent_wave_arena, False)
+        self.assertIs(defaults.memory.packed_stream_zero_copy_reads, False)
+        self.assertEqual(defaults.memory.packed_stream_cache_eviction, "lru")
+        self.assertEqual(defaults.memory.packed_stream_cache_pinned_fraction, 0.0)
+
+    def test_packed_stream_optional_memory_keys_parse_valid_configuration(self) -> None:
+        cfg = TrainingConfig.from_dict(
+            {
+                "memory": {
+                    "packed_stream_overlap_telemetry": True,
+                    "moe_device_group_offsets": True,
+                    "packed_stream_backend": "direct_io",
+                    "packed_stream_persistent_wave_arena": True,
+                    "packed_stream_zero_copy_reads": True,
+                    "packed_stream_cache_gib": 2.0,
+                    "packed_stream_cache_eviction": "PINNED_FRACTION",
+                    "packed_stream_cache_pinned_fraction": 0.25,
+                }
+            }
+        )
+        self.assertIs(cfg.memory.packed_stream_overlap_telemetry, True)
+        self.assertIs(cfg.memory.moe_device_group_offsets, True)
+        self.assertIs(cfg.memory.packed_stream_persistent_wave_arena, True)
+        self.assertIs(cfg.memory.packed_stream_zero_copy_reads, True)
+        self.assertEqual(cfg.memory.packed_stream_cache_eviction, "pinned_fraction")
+        self.assertEqual(cfg.memory.packed_stream_cache_pinned_fraction, 0.25)
+
+        schedule_cfg = TrainingConfig.from_dict(
+            {
+                "memory": {
+                    "packed_stream_cache_gib": 1.0,
+                    "packed_stream_cache_eviction": "Schedule_Opt",
+                }
+            }
+        )
+        self.assertEqual(schedule_cfg.memory.packed_stream_cache_eviction, "schedule_opt")
+
+    def test_packed_stream_optional_memory_keys_fail_closed(self) -> None:
+        invalid_cases = (
+            ({"packed_stream_overlap_telemetry": "true"}, "packed_stream_overlap_telemetry"),
+            ({"moe_device_group_offsets": 1}, "moe_device_group_offsets"),
+            ({"packed_stream_persistent_wave_arena": True}, "packed_stream_persistent_wave_arena"),
+            ({"packed_stream_zero_copy_reads": True}, "packed_stream_zero_copy_reads"),
+            ({"packed_stream_cache_eviction": "random"}, "packed_stream_cache_eviction"),
+            (
+                {
+                    "packed_stream_cache_eviction": "pinned_fraction",
+                    "packed_stream_cache_pinned_fraction": 0.5,
+                },
+                "packed_stream_cache_gib",
+            ),
+            (
+                {
+                    "packed_stream_backend": "gds",
+                    "packed_stream_cache_gib": 1.0,
+                    "packed_stream_cache_eviction": "pinned_fraction",
+                    "packed_stream_cache_pinned_fraction": 0.5,
+                },
+                "packed_stream_backend",
+            ),
+            (
+                {
+                    "packed_stream_backend": "gds",
+                    "packed_stream_cache_gib": 1.0,
+                    "packed_stream_cache_eviction": "schedule_opt",
+                },
+                "packed_stream_backend",
+            ),
+            ({"packed_stream_cache_pinned_fraction": 0.5}, "packed_stream_cache_pinned_fraction"),
+            ({"packed_stream_cache_pinned_fraction": 1.1}, "packed_stream_cache_pinned_fraction"),
+            ({"packed_stream_cache_pinned_fraction": -0.1}, "packed_stream_cache_pinned_fraction"),
+            ({"packed_stream_cache_pinned_fraction": True}, "packed_stream_cache_pinned_fraction"),
+        )
+        for memory, pattern in invalid_cases:
+            with self.subTest(memory=memory):
+                with self.assertRaisesRegex(ConfigError, pattern):
+                    TrainingConfig.from_dict({"memory": memory})
+
+        with self.assertRaises(ConfigError) as ctx:
+            TrainingConfig.from_dict({"memory": {"packed_stream_cache_eviction": "pinned_fraction"}})
+        self.assertEqual(
+            str(ctx.exception),
+            "memory.packed_stream_cache_pinned_fraction must be > 0 when "
+            "memory.packed_stream_cache_eviction='pinned_fraction'.",
+        )
+
+    def test_nvme_overlap_simulation_and_trace_replay_metrics(self) -> None:
+        benchmark = _load_benchmark_module()
+        synthetic = benchmark.simulate_nvme_overlap(
+            microbatch_windows=(1, 2, 4, 8),
+            layers=8,
+            io_ms_per_layer=12.0,
+            compute_ms_per_layer_per_mb=10.0,
+        )
+        trace = [{"io_ms": 12.0, "compute_ms": 10.0} for _ in range(8)]
+        replayed = benchmark.replay_nvme_overlap_trace(
+            trace,
+            microbatch_windows=(1, 2, 4, 8),
+        )
+        self.assertEqual(synthetic["mode"], "synthetic")
+        self.assertEqual(replayed["mode"], "trace_replay")
+
+        for report in (synthetic, replayed):
+            results = report["results"]
+            self.assertEqual([row["microbatch_window"] for row in results], [1, 2, 4, 8])
+            previous_ratio = None
+            for row in results:
+                self.assertEqual(len(row["per_block"]), 8)
+                io_sum = math.fsum(block["t_wait_io_ms"] for block in row["per_block"])
+                compute_sum = math.fsum(block["t_block_compute_ms"] for block in row["per_block"])
+                exposed_sum = math.fsum(block["exposed_io_wait_ms"] for block in row["per_block"])
+                self.assertAlmostEqual(row["t_wait_io_ms"], io_sum)
+                self.assertAlmostEqual(row["t_block_compute_ms"], compute_sum)
+                self.assertAlmostEqual(row["exposed_io_wait_ms"], exposed_sum)
+                self.assertAlmostEqual(row["stall_ratio"], exposed_sum / (compute_sum + exposed_sum))
+                self.assertAlmostEqual(row["overlap_efficiency"], 1.0 - (exposed_sum / io_sum))
+                if previous_ratio is not None:
+                    self.assertLess(row["stall_ratio"], previous_ratio)
+                previous_ratio = row["stall_ratio"]
+
+        synthetic_ratios = [row["stall_ratio"] for row in synthetic["results"]]
+        replayed_ratios = [row["stall_ratio"] for row in replayed["results"]]
+        for synthetic_ratio, replayed_ratio in zip(synthetic_ratios, replayed_ratios, strict=True):
+            self.assertAlmostEqual(synthetic_ratio, replayed_ratio)
+
+    def test_nvme_overlap_cli_writes_json_report(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            out_path = Path(directory) / "nvme-overlap.json"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "scripts/tools/benchmark.py",
+                    "--nvme-overlap",
+                    "--microbatch-windows",
+                    "1,2,4,8",
+                    "--out",
+                    str(out_path),
+                ],
+                cwd=_REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(out_path.is_file())
+            disk_payload = json.loads(out_path.read_text(encoding="utf-8"))
+            stdout_payload = json.loads(result.stdout)
+            self.assertEqual(stdout_payload, disk_payload)
+            self.assertEqual(disk_payload["status"], "ok")
+            self.assertEqual(disk_payload["mode"], "synthetic")
+            self.assertEqual(disk_payload["microbatch_windows"], [1, 2, 4, 8])
+            self.assertEqual(
+                [row["microbatch_window"] for row in disk_payload["results"]],
+                [1, 2, 4, 8],
+            )
+
+            subcommand = subprocess.run(
+                [
+                    sys.executable,
+                    "scripts/tools/benchmark.py",
+                    "nvme-overlap",
+                    "--microbatch-windows",
+                    "1,2,4,8",
+                    "--layers",
+                    "2",
+                ],
+                cwd=_REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(subcommand.returncode, 0, subcommand.stderr)
+            subcommand_payload = json.loads(subcommand.stdout)
+            self.assertEqual(subcommand_payload["status"], "ok")
+            self.assertEqual(subcommand_payload["layers"], 2)
 
 
 if __name__ == "__main__":

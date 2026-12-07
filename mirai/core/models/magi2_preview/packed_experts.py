@@ -347,6 +347,11 @@ def load_magi2_nf4_packed_state(
     stream_cache_bytes: int = 0,
     stream_staging_bytes: int | None = None,
     stream_prefetch_depth: int = 0,
+    stream_overlap_telemetry: bool = False,
+    stream_persistent_wave_arena: bool = False,
+    stream_zero_copy_reads: bool = False,
+    stream_cache_eviction: str = "lru",
+    stream_cache_pinned_fraction: float = 0.0,
     require_native_nvfp4_layout: bool = False,
     nvfp4_scale_rule: str | None = None,
 ) -> dict[str, Magi2Nf4ExpertStore]:
@@ -543,6 +548,11 @@ def load_magi2_nf4_packed_state(
             manifest_path, tensor_aliases=tensor_aliases, cache_capacity_bytes=stream_cache_bytes,
             staging_capacity_bytes=stream_staging_bytes,
             prefetch_depth=stream_prefetch_depth, backend=range_read_backend, cache_expert_slices=True,
+            overlap_telemetry=stream_overlap_telemetry,
+            persistent_wave_arena=stream_persistent_wave_arena,
+            zero_copy_reads=stream_zero_copy_reads,
+            cache_eviction=stream_cache_eviction,
+            cache_pinned_fraction=stream_cache_pinned_fraction,
         )
         manifest_sha256 = (hashlib.sha256(manifest_bytes).hexdigest()
                            if len(manifest_bytes) <= _CHECKPOINT_PROFILE_MANIFEST_LIMIT else None)

@@ -785,5 +785,241 @@ class PackedStreamAsyncWarmIdTests(unittest.TestCase):
         self.assertEqual(received, [{"layer:W_gate": (3, 1, 3), "layer:W_up": (2,)}])
 
 
+class PackedStreamOverlapTelemetryTests(unittest.TestCase):
+    def test_deferred_event_flush_and_ratio_of_sums_stall_ratio(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream import PackedStreamOverlapTelemetry
+
+        class _FakeEvent:
+            def __init__(self, ts_ms: float) -> None:
+                self.ts_ms = ts_ms
+                self.syncs = 0
+
+            def query(self) -> bool:
+                return False
+
+            def synchronize(self) -> None:
+                self.syncs += 1
+
+            def elapsed_time(self, other: _FakeEvent) -> float:
+                return other.ts_ms - self.ts_ms
+
+        telemetry = PackedStreamOverlapTelemetry()
+        e0, e1 = _FakeEvent(0.0), _FakeEvent(12.0)
+        e2, e3 = _FakeEvent(12.0), _FakeEvent(32.0)
+        telemetry.record_io_wait("block_0", start_event=e0, end_event=e1, stream="stream_0")
+        telemetry.record_block_compute("block_0", start_event=e2, end_event=e3, stream="stream_0")
+        self.assertEqual(e1.syncs, 0)
+        self.assertEqual(e3.syncs, 0)
+
+        telemetry.record_io_wait("block_1", start_s=0.0, end_s=0.010)
+        telemetry.record_block_compute("block_1", start_s=0.004, end_s=0.020)
+
+        snap = telemetry.snapshot()
+        self.assertEqual(e1.syncs, 0)
+        self.assertEqual(e3.syncs, 1)
+        self.assertAlmostEqual(snap["t_wait_io_ms"], 22.0, places=5)
+        self.assertAlmostEqual(snap["t_block_compute_ms"], 36.0, places=5)
+        self.assertAlmostEqual(snap["exposed_io_wait_ms"], 16.0, places=5)
+        self.assertAlmostEqual(snap["stall_ratio"], 16.0 / (36.0 + 16.0), places=5)
+        self.assertAlmostEqual(snap["blocks"]["block_1"]["exposed_io_wait_ms"], 4.0, places=5)
+
+    def test_disabled_overlap_telemetry_emits_no_overlap_keys(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from safetensors.torch import save_file
+        from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+
+        with TemporaryDirectory() as directory:
+            shard = Path(directory) / "experts.safetensors"
+            save_file({"experts": torch.zeros((4, 8), dtype=torch.float32)}, shard)
+            with StreamingPackedTensorMapping(shard) as reader:
+                _ = reader.get_slice("experts", 0)
+                self.assertNotIn("overlap_stall_ratio", reader.snapshot())
+            with StreamingPackedTensorMapping(shard, overlap_telemetry=True) as reader:
+                with reader.block_compute_scope("b0"):
+                    _ = reader.get_slice("experts", 0)
+                self.assertIn("overlap_stall_ratio", reader.snapshot())
+
+
+class PackedStreamWaveArenaAndZeroCopyTests(unittest.TestCase):
+    def test_aligned_tensor_and_persistent_wave_arena_reuse(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_io import (
+            _PersistentWaveArena,
+            allocate_aligned_uint8_tensor,
+            is_aligned_buffer,
+        )
+
+        tensor = allocate_aligned_uint8_tensor(8192, alignment=4096)
+        self.assertEqual(tensor.numel(), 8192)
+        self.assertEqual(tensor.data_ptr() % 4096, 0)
+        self.assertTrue(is_aligned_buffer(memoryview(tensor.numpy()), 4096))
+
+        arena = _PersistentWaveArena(alignment=4096, max_bytes=1024 * 1024)
+        try:
+            with arena.lock:
+                wave1 = arena.acquire([4096, 8192])
+                for view, addr in wave1:
+                    self.assertEqual(addr % 4096, 0)
+                    view.release()
+            with arena.lock:
+                wave2 = arena.acquire([4096, 4096])
+                for view, addr in wave2:
+                    self.assertEqual(addr % 4096, 0)
+                    view.release()
+            self.assertEqual(arena.allocations, 1)
+            self.assertEqual(arena.reuses, 1)
+        finally:
+            arena.close()
+
+    def test_direct_reader_zero_copy_hit_and_unaligned_fallback(self) -> None:
+        import threading
+        from types import SimpleNamespace
+        from mirai.core.models.compressed_weights.packed.packed_stream_io import (
+            DirectPackedShardReader,
+            _PersistentWaveArena,
+            allocate_aligned_uint8_tensor,
+        )
+
+        payload = bytes(range(256)) * 32
+        reader = DirectPackedShardReader.__new__(DirectPackedShardReader)
+        reader.alignment = SimpleNamespace(alignment_bytes=4096, file_size=len(payload))
+        reader._count_lock = threading.Lock()
+        reader.read_bytes = 0
+        reader._persistent_wave_arena = True
+        reader._zero_copy_reads = True
+        reader._wave_arena = _PersistentWaveArena(4096)
+        reader.zero_copy_ops = 0
+        reader.zero_copy_bytes = 0
+        reader.zero_copy_fallbacks = 0
+
+        def fake_read_aligned(buf: memoryview, offset: int) -> int:
+            chunk = payload[offset:offset + len(buf)]
+            buf[:len(chunk)] = chunk
+            return len(chunk)
+
+        reader._read_aligned = fake_read_aligned
+        try:
+            aligned_dst = allocate_aligned_uint8_tensor(4096, alignment=4096)
+            got = reader.readinto(memoryview(aligned_dst.numpy()), 0)
+            self.assertEqual(got, 4096)
+            self.assertEqual(bytes(aligned_dst.numpy()), payload[:4096])
+            self.assertEqual(reader.zero_copy_ops, 1)
+            self.assertEqual(reader.zero_copy_bytes, 4096)
+            self.assertEqual(reader.zero_copy_fallbacks, 0)
+
+            unaligned_dst = torch.empty(128, dtype=torch.uint8)
+            got2 = reader.readinto(memoryview(unaligned_dst.numpy()), 16)
+            self.assertEqual(got2, 4096)
+            self.assertEqual(bytes(unaligned_dst.numpy()), payload[16:144])
+            self.assertEqual(reader.zero_copy_fallbacks, 1)
+            self.assertGreater(reader.wave_arena_bytes, 0)
+        finally:
+            reader._wave_arena.close()
+
+
+class PackedStreamCacheEvictionTests(unittest.TestCase):
+    def test_cyclic_scan_pinned_fraction_and_schedule_opt_beat_lru(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import (
+            PackedStreamHostCache,
+            packed_stream_cache_key,
+        )
+
+        keys = [packed_stream_cache_key("layer:W", (i,), access="slice") for i in range(10)]
+        tensors = {key: (torch.full((1024,), idx, dtype=torch.uint8),) for idx, key in enumerate(keys)}
+
+        def run_cyclic_passes(cache: PackedStreamHostCache, passes: int = 5) -> float:
+            hits_after_warmup = 0
+            total_after_warmup = 0
+            for p in range(passes):
+                for key in keys:
+                    hit = cache.get(key)
+                    if p > 0:
+                        total_after_warmup += 1
+                        if hit is not None:
+                            hits_after_warmup += 1
+                    if hit is None:
+                        cache.put(key, tensors[key])
+            return hits_after_warmup / max(total_after_warmup, 1)
+
+        lru_rate = run_cyclic_passes(PackedStreamHostCache(4096, eviction_policy="lru"))
+        pinned_rate = run_cyclic_passes(
+            PackedStreamHostCache(4096, eviction_policy="pinned_fraction", pinned_fraction=1.0)
+        )
+        opt_cache = PackedStreamHostCache(4096, eviction_policy="schedule_opt")
+        opt_cache.set_access_schedule(keys)
+        opt_rate = run_cyclic_passes(opt_cache)
+
+        self.assertAlmostEqual(lru_rate, 0.0, places=5)
+        self.assertGreaterEqual(pinned_rate, 0.35)
+        self.assertGreaterEqual(opt_rate, 0.35)
+
+    def test_overlap_telemetry_subtracts_event_overlap_and_merges_host_waits(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream import PackedStreamOverlapTelemetry
+
+        class _FakeEvent:
+            def __init__(self, t_ms: float) -> None:
+                self.t_ms = float(t_ms)
+                self.synced = 0
+
+            def query(self) -> bool:
+                return self.synced > 0
+
+            def synchronize(self) -> None:
+                self.synced += 1
+
+            def elapsed_time(self, other: _FakeEvent) -> float:
+                return other.t_ms - self.t_ms
+
+        telemetry = PackedStreamOverlapTelemetry()
+        w0, w1 = _FakeEvent(0.0), _FakeEvent(10.0)
+        c0, c1 = _FakeEvent(0.0), _FakeEvent(10.0)
+        telemetry.record_io_wait("layer_0", start_event=w0, end_event=w1)
+        telemetry.record_block_compute("layer_0", start_event=c0, end_event=c1)
+        # Overlapping host waits with zero compute must merge rather than double-count.
+        telemetry.record_io_wait("layer_1", start_s=0.0, end_s=0.010)
+        telemetry.record_io_wait("layer_1", start_s=0.0, end_s=0.010)
+
+        snap = telemetry.snapshot()
+        self.assertEqual(w1.synced, 1)
+        self.assertEqual(c1.synced, 1)
+        self.assertEqual(snap["block_order"], ["layer_0", "layer_1"])
+        self.assertAlmostEqual(snap["blocks"]["layer_0"]["exposed_io_wait_ms"], 0.0, places=5)
+        self.assertAlmostEqual(snap["blocks"]["layer_1"]["exposed_io_wait_ms"], 10.0, places=5)
+
+    def test_schedule_opt_bounded_without_schedule_and_interleaved_misses(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import PackedStreamHostCache
+
+        cache = PackedStreamHostCache(2048, eviction_policy="schedule_opt")
+        t = torch.zeros(1024, dtype=torch.uint8)
+        for i in range(500):
+            key = ("shard", f"w_{i}", (i,))
+            self.assertIsNone(cache.get(key))
+            cache.put(key, (t,))
+        self.assertEqual(len(cache._positions), 0)
+
+        k_a = ("s", "a", (0,))
+        k_b = ("s", "b", (1,))
+        k_c = ("s", "c", (2,))
+        opt = PackedStreamHostCache(4096, eviction_policy="schedule_opt")
+        opt.set_access_schedule([k_a, k_b, k_c, k_a])
+        self.assertIsNone(opt.get(k_a))
+        self.assertIsNone(opt.get(k_b))
+        self.assertEqual(opt._cursor, 1)
+        opt.put(k_a, (t,))
+        opt.put(k_b, (t,))
+        # Matching fills must be cursor-neutral.
+        self.assertEqual(opt._cursor, 1)
+
+    def test_cache_charges_retained_backing_storage_bytes(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import PackedStreamHostCache
+        from mirai.core.models.compressed_weights.packed.packed_stream_io import allocate_aligned_uint8_tensor
+
+        aligned_small = allocate_aligned_uint8_tensor(64, alignment=4096)
+        self.assertGreaterEqual(aligned_small.untyped_storage().nbytes(), 4096)
+        cache = PackedStreamHostCache(2048, eviction_policy="lru")
+        self.assertFalse(cache.put(("s", "k", (0,)), (aligned_small,)))
+        self.assertEqual(cache.snapshot()["cache_oversize_rejections"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

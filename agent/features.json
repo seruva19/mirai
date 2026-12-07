@@ -8942,6 +8942,146 @@
       "readme_claims": [],
       "provenance": "MiniMax-AI/MFlashKV split submit/finish and QoS separation",
       "promotion_evidence": ""
+    },
+    {
+      "name": "packed_stream_overlap_telemetry",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "PackedStreamOverlapTelemetry"
+      ],
+      "config_keys": [
+        "memory.packed_stream_overlap_telemetry"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_overlap_telemetry": false
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Packed-stream overlap telemetry",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "packed_stream_zero_copy_arena",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "allocate_aligned_uint8_tensor",
+        "_PersistentWaveArena",
+        "DirectPackedShardReader"
+      ],
+      "config_keys": [
+        "memory.packed_stream_persistent_wave_arena",
+        "memory.packed_stream_zero_copy_reads"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_persistent_wave_arena": false,
+        "memory.packed_stream_zero_copy_reads": false
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Persistent wave arena and zero-copy O_DIRECT reads",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "packed_stream_cache_eviction",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_cache.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "PackedStreamHostCache"
+      ],
+      "config_keys": [
+        "memory.packed_stream_cache_eviction",
+        "memory.packed_stream_cache_pinned_fraction"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_cache_eviction": "lru",
+        "memory.packed_stream_cache_pinned_fraction": 0.0
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Scan-resistant packed-stream cache eviction",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "moe_device_group_offsets",
+      "kind": "moe_policy",
+      "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "DeviceGroupOffsetTable",
+        "build_device_group_offsets"
+      ],
+      "config_keys": [
+        "memory.moe_device_group_offsets"
+      ],
+      "disabled_config": {
+        "memory.moe_device_group_offsets": false
+      },
+      "contract_paths": [
+        "tests/test_magi2_preview_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "readme_claim": "Device-side MoE group offset tables",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
     }
   ]
 }

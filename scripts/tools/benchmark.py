@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 import json
 import math
@@ -10,6 +11,7 @@ from pathlib import Path
 import random
 import sys
 import time
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -65,11 +67,352 @@ def _text_embed_scalar(value: object) -> float:
     return float(value)
 
 
+_IO_TRACE_KEYS = ("io_ms", "t_io", "t_io_ms", "t_wait_io_ms")
+_COMPUTE_TRACE_KEYS = (
+    "compute_ms",
+    "t_compute",
+    "t_compute_ms",
+    "t_block_compute_ms",
+    "compute_ms_per_layer_per_mb",
+)
+
+
+def _finite_nonnegative_float(value: object, name: str) -> float:
+    if type(value) not in {int, float}:
+        raise ValueError(f"{name} must be a finite non-negative number.")
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number.")
+    return result
+
+
+def _positive_int(value: object, name: str) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    return int(value)
+
+
+def _nonnegative_int(value: object, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer.")
+    return int(value)
+
+
+def _normalize_microbatch_windows(microbatch_windows: Sequence[int]) -> tuple[int, ...]:
+    if isinstance(microbatch_windows, (str, bytes)):
+        raise ValueError("microbatch_windows must be a sequence of positive integers.")
+    try:
+        values = list(microbatch_windows)
+    except TypeError as exc:
+        raise ValueError("microbatch_windows must be a sequence of positive integers.") from exc
+    windows: set[int] = set()
+    for value in values:
+        if type(value) is not int or value < 1:
+            raise ValueError("microbatch_windows must contain only positive integers.")
+        windows.add(value)
+    if not windows:
+        raise ValueError("microbatch_windows must contain at least one positive integer.")
+    return tuple(sorted(windows))
+
+
+def _trace_metric(
+    row: Mapping[str, Any],
+    names: Sequence[str],
+    *,
+    index: int,
+    label: str,
+) -> float:
+    for name in names:
+        if name in row:
+            return _finite_nonnegative_float(row[name], f"trace[{index}].{name}")
+    raise ValueError(f"trace[{index}] is missing {label}.")
+
+
+def _normalize_nvme_overlap_trace(
+    trace: Sequence[Mapping[str, Any]],
+) -> list[tuple[float, float]]:
+    if isinstance(trace, (str, bytes)):
+        raise ValueError("trace must be a sequence of layer mappings.")
+    try:
+        rows_in = list(trace)
+    except TypeError as exc:
+        raise ValueError("trace must be a sequence of layer mappings.") from exc
+    rows: list[tuple[float, float]] = []
+    for index, row in enumerate(rows_in):
+        if not isinstance(row, Mapping):
+            raise ValueError(f"trace[{index}] must be a mapping.")
+        rows.append(
+            (
+                _trace_metric(row, _IO_TRACE_KEYS, index=index, label="io_ms"),
+                _trace_metric(row, _COMPUTE_TRACE_KEYS, index=index, label="compute_ms"),
+            )
+        )
+    if not rows:
+        raise ValueError("trace must contain at least one layer.")
+    return rows
+
+
+def _nvme_overlap_results(
+    layer_timings: Sequence[tuple[float, float]],
+    *,
+    microbatch_windows: Sequence[int],
+    prefetch_depth: int,
+) -> list[dict[str, Any]]:
+    windows = _normalize_microbatch_windows(microbatch_windows)
+    depth = _nonnegative_int(prefetch_depth, "prefetch_depth")
+    results: list[dict[str, Any]] = []
+    for window in windows:
+        per_block: list[dict[str, Any]] = []
+        io_free = 0.0
+        compute_free = 0.0
+        layer_starts: list[float] = []
+        for block_id, (io_ms, compute_ms_per_mb) in enumerate(layer_timings):
+            t_wait_io = float(io_ms)
+            t_compute = float(compute_ms_per_mb) * float(window)
+            if block_id == 0 or depth == 0:
+                io_start = compute_free
+                io_end = io_start + t_wait_io
+                exposed = t_wait_io
+                compute_start = io_end
+            else:
+                issue_time = layer_starts[max(0, block_id - depth)]
+                io_start = max(io_free, issue_time)
+                io_end = io_start + t_wait_io
+                exposed = max(0.0, io_end - compute_free)
+                compute_start = max(compute_free, io_end)
+            layer_starts.append(compute_start)
+            compute_free = compute_start + t_compute
+            io_free = io_end
+            block_denominator = t_compute + exposed
+            per_block.append(
+                {
+                    "block_id": block_id,
+                    "t_wait_io_ms": t_wait_io,
+                    "t_block_compute_ms": t_compute,
+                    "exposed_io_wait_ms": exposed,
+                    "stall_ratio": exposed / block_denominator if block_denominator else 0.0,
+                }
+            )
+        total_io = math.fsum(block["t_wait_io_ms"] for block in per_block)
+        total_compute = math.fsum(block["t_block_compute_ms"] for block in per_block)
+        total_exposed = math.fsum(block["exposed_io_wait_ms"] for block in per_block)
+        stall_denominator = total_compute + total_exposed
+        results.append(
+            {
+                "microbatch_window": window,
+                "t_wait_io_ms": total_io,
+                "t_block_compute_ms": total_compute,
+                "exposed_io_wait_ms": total_exposed,
+                "stall_ratio": total_exposed / stall_denominator if stall_denominator else 0.0,
+                "overlap_efficiency": 1.0 - (total_exposed / total_io) if total_io > 0.0 else 1.0,
+                "per_block": per_block,
+            }
+        )
+    return results
+
+
+def _nvme_overlap_report(
+    *,
+    mode: str,
+    layer_timings: Sequence[tuple[float, float]],
+    microbatch_windows: Sequence[int],
+    prefetch_depth: int,
+) -> dict[str, Any]:
+    windows = _normalize_microbatch_windows(microbatch_windows)
+    depth = _nonnegative_int(prefetch_depth, "prefetch_depth")
+    results = _nvme_overlap_results(
+        layer_timings,
+        microbatch_windows=windows,
+        prefetch_depth=depth,
+    )
+    return {
+        "status": "ok",
+        "mode": mode,
+        "microbatch_windows": list(windows),
+        "prefetch_depth": depth,
+        "layers": len(layer_timings),
+        "results": results,
+    }
+
+
+def simulate_nvme_overlap(
+    *,
+    microbatch_windows: Sequence[int] = (1, 2, 4, 8),
+    layers: int = 8,
+    io_ms_per_layer: float = 12.0,
+    compute_ms_per_layer_per_mb: float = 10.0,
+    prefetch_depth: int = 1,
+) -> dict[str, Any]:
+    layer_count = _positive_int(layers, "layers")
+    io_ms = _finite_nonnegative_float(io_ms_per_layer, "io_ms_per_layer")
+    compute_ms = _finite_nonnegative_float(
+        compute_ms_per_layer_per_mb,
+        "compute_ms_per_layer_per_mb",
+    )
+    report = _nvme_overlap_report(
+        mode="synthetic",
+        layer_timings=[(io_ms, compute_ms)] * layer_count,
+        microbatch_windows=microbatch_windows,
+        prefetch_depth=prefetch_depth,
+    )
+    report["io_ms_per_layer"] = io_ms
+    report["compute_ms_per_layer_per_mb"] = compute_ms
+    return report
+
+
+def replay_nvme_overlap_trace(
+    trace: Sequence[Mapping[str, Any]],
+    *,
+    microbatch_windows: Sequence[int] = (1, 2, 4, 8),
+    prefetch_depth: int = 1,
+) -> dict[str, Any]:
+    return _nvme_overlap_report(
+        mode="trace_replay",
+        layer_timings=_normalize_nvme_overlap_trace(trace),
+        microbatch_windows=microbatch_windows,
+        prefetch_depth=prefetch_depth,
+    )
+
+
+def _parse_microbatch_windows_text(value: object) -> tuple[int, ...]:
+    parts = [part.strip() for part in str(value).split(",")]
+    if not parts or any(not part for part in parts):
+        raise ValueError("microbatch windows must be a comma-separated list of positive integers.")
+    try:
+        values = tuple(int(part) for part in parts)
+    except ValueError as exc:
+        raise ValueError("microbatch windows must be a comma-separated list of positive integers.") from exc
+    return _normalize_microbatch_windows(values)
+
+
+def _trace_rows_from_payload(payload: object) -> object:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, Mapping):
+        for key in ("trace", "layers", "blocks"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+            if key == "blocks" and isinstance(value, Mapping):
+                block_order = payload.get("block_order")
+                if isinstance(block_order, list) and block_order:
+                    missing = [name for name in block_order if name not in value]
+                    if missing:
+                        raise ValueError(
+                            f"trace JSON 'block_order' references unknown blocks: {missing}"
+                        )
+                    return [value[name] for name in block_order]
+                raise ValueError(
+                    "trace JSON has an unordered 'blocks' mapping without 'block_order'; "
+                    "pass an ordered list of layers or include 'block_order'."
+                )
+        if any(key in payload for key in _IO_TRACE_KEYS) and any(
+            key in payload for key in _COMPUTE_TRACE_KEYS
+        ):
+            return [payload]
+    raise ValueError("trace JSON must be a layer list or contain a trace, layers, or blocks list.")
+
+
+def _nvme_option(args: argparse.Namespace, name: str) -> object:
+    subcommand_value = getattr(args, f"nvme_{name}", None)
+    if subcommand_value is not None:
+        return subcommand_value
+    return getattr(args, name)
+
+
+def _cmd_nvme_overlap(args: argparse.Namespace) -> dict[str, Any]:
+    windows = _parse_microbatch_windows_text(_nvme_option(args, "microbatch_windows"))
+    prefetch_depth = _nonnegative_int(_nvme_option(args, "prefetch_depth"), "prefetch_depth")
+    trace_path = str(_nvme_option(args, "trace") or "").strip()
+    if trace_path:
+        payload = json.loads(Path(trace_path).read_text(encoding="utf-8"))
+        return replay_nvme_overlap_trace(
+            _trace_rows_from_payload(payload),
+            microbatch_windows=windows,
+            prefetch_depth=prefetch_depth,
+        )
+    return simulate_nvme_overlap(
+        microbatch_windows=windows,
+        layers=_positive_int(_nvme_option(args, "layers"), "layers"),
+        io_ms_per_layer=_finite_nonnegative_float(_nvme_option(args, "io_ms"), "io_ms"),
+        compute_ms_per_layer_per_mb=_finite_nonnegative_float(
+            _nvme_option(args, "compute_ms"),
+            "compute_ms",
+        ),
+        prefetch_depth=prefetch_depth,
+    )
+
+
+def _emit_nvme_overlap_report(report: dict[str, Any], out: object) -> None:
+    rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    out_text = str(out or "").strip()
+    if out_text:
+        out_path = Path(out_text).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+    print(rendered, end="")
+
+
+def _add_nvme_overlap_options(
+    parser: argparse.ArgumentParser,
+    *,
+    dest_prefix: str,
+    with_defaults: bool,
+) -> None:
+    parser.add_argument(
+        "--microbatch-windows",
+        dest=f"{dest_prefix}microbatch_windows",
+        default="1,2,4,8" if with_defaults else None,
+        metavar="M[,M...]",
+        help="Comma-separated positive microbatch windows.",
+    )
+    parser.add_argument(
+        "--layers",
+        dest=f"{dest_prefix}layers",
+        type=int,
+        default=8 if with_defaults else None,
+        help="Synthetic layer count.",
+    )
+    parser.add_argument(
+        "--io-ms",
+        dest=f"{dest_prefix}io_ms",
+        type=float,
+        default=12.0 if with_defaults else None,
+        help="Synthetic I/O time per layer in milliseconds.",
+    )
+    parser.add_argument(
+        "--compute-ms",
+        dest=f"{dest_prefix}compute_ms",
+        type=float,
+        default=10.0 if with_defaults else None,
+        help="Synthetic compute milliseconds per layer per microbatch.",
+    )
+    parser.add_argument(
+        "--prefetch-depth",
+        dest=f"{dest_prefix}prefetch_depth",
+        type=int,
+        default=1 if with_defaults else None,
+        help="I/O prefetch depth; zero disables overlap.",
+    )
+    parser.add_argument(
+        "--trace",
+        dest=f"{dest_prefix}trace",
+        default="" if with_defaults else None,
+        help="Optional JSON layer trace for replay instead of the synthetic model.",
+    )
+
+
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
-    p.add_argument("--config", required=True, help="Path to TOML config.")
+    p.add_argument("--config", default="", help="Path to TOML config.")
     p.add_argument("--out", default="", help="Optional path for JSON report.")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p.add_argument(
+        "--nvme-overlap",
+        action="store_true",
+        help="Run the NVMe I/O versus compute overlap micro-benchmark without a config.",
+    )
+    _add_nvme_overlap_options(p, dest_prefix="", with_defaults=True)
+    sub = p.add_subparsers(dest="cmd")
 
     run = sub.add_parser("run", help="Run benchmark harness (cache + train + preview).")
     run.add_argument("--steps", type=int, default=30, help="Short train benchmark steps.")
@@ -97,7 +440,25 @@ def _parse_args() -> argparse.Namespace:
     )
     profile.add_argument("--steps", type=int, default=10, help="Short run steps per preset.")
     profile.add_argument("--rank", type=int, default=32, help="Adapter rank metadata override.")
-    return p.parse_args()
+
+    nvme = sub.add_parser(
+        "nvme-overlap",
+        help="Simulate or replay NVMe I/O versus compute overlap.",
+    )
+    nvme.add_argument("--config", dest="nvme_config", default=None, help="Optional TOML config path.")
+    nvme.add_argument("--out", dest="nvme_out", default=None, help="Optional path for JSON report.")
+    _add_nvme_overlap_options(nvme, dest_prefix="nvme_", with_defaults=False)
+
+    args = p.parse_args()
+    nvme_mode = bool(args.nvme_overlap) or args.cmd == "nvme-overlap"
+    if args.nvme_overlap and args.cmd not in (None, "nvme-overlap"):
+        p.error("--nvme-overlap cannot be combined with another benchmark subcommand")
+    if args.cmd is None and not args.nvme_overlap:
+        p.error("a subcommand is required unless --nvme-overlap is passed")
+    if not nvme_mode and not str(args.config).strip():
+        p.error("--config is required for this benchmark command")
+    return args
+
 
 def _p95(values: list[float]) -> float:
     if not values:
@@ -464,6 +825,14 @@ def _cmd_loss_tolerance(args: argparse.Namespace, cfg) -> dict:
 
 def main() -> int:
     args = _parse_args()
+    if args.cmd == "nvme-overlap" or args.nvme_overlap:
+        try:
+            report = _cmd_nvme_overlap(args)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"nvme-overlap: {exc}") from exc
+        _emit_nvme_overlap_report(report, _nvme_option(args, "out"))
+        return 0
+
     register_builtin_components()
     cfg, runtime_policy_notes = load_runtime_config(
         args.config,

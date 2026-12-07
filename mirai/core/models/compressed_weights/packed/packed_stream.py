@@ -7,7 +7,9 @@ import time
 import os
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -17,10 +19,11 @@ from .packed_stream_layout import torch_dtype
 from .packed_stream_prefetch import PackedCudaSlotTransfer, PackedCudaTransfer, PackedStreamPrefetchHost
 from .packed_stream_prefetch import PackedStreamPrefetchRing
 from .packed_stream_prefetch import packed_prefetch_identity
-from .packed_stream_cache import PackedStreamHostCache
+from .packed_stream_cache import PackedStreamCacheKey, PackedStreamHostCache
 from .packed_stream_cache import packed_stream_cache_key
 from .packed_stream_io import contiguous_runs as _contiguous_runs
 from .packed_stream_io import DirectPackedShardReader, IoUringPackedShardReader, PackedShardReader
+from .packed_stream_io import allocate_aligned_uint8_tensor
 from .packed_stream_io import pin_budget_bytes as _pin_budget_bytes
 from .packed_stream_io import restore_order as _restore_order
 from .packed_stream_io import stack_tensors as _stack_tensors
@@ -38,6 +41,205 @@ _CUDA_STAGING_SLOTS = 4
 _CUDA_PREFETCH_DENSE_SLOTS = 3
 
 
+@dataclass
+class _OverlapBlock:
+    wait_ms: float = 0.0
+    compute_ms: float = 0.0
+    untimed_wait_ms: float = 0.0
+    waits: list[tuple[float, float]] = field(default_factory=list)
+    computes: list[tuple[float, float]] = field(default_factory=list)
+
+    def exposed_wait(self) -> float:
+        edges = [(point, delta, 0) for start, end in self.waits
+                 for point, delta in ((start, 1), (end, -1))]
+        edges.extend((point, 0, delta) for start, end in self.computes
+                     for point, delta in ((start, 1), (end, -1)))
+        waiting = computing = 0
+        previous = exposed = overlap = 0.0
+        for point, wait_delta, compute_delta in sorted(edges):
+            if waiting:
+                if computing:
+                    overlap += point - previous
+                else:
+                    exposed += point - previous
+            previous = point
+            waiting += wait_delta
+            computing += compute_delta
+        return self.untimed_wait_ms + exposed * 1000.0
+
+
+class PackedStreamOverlapTelemetry:
+    """Accumulate I/O and compute timings without synchronizing inside a scope."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._blocks: dict[str, _OverlapBlock] = {}
+        self._pending: list[tuple[str, bool, Any, Any, Any, float | None, float | None]] = []
+        self._cuda_anchors: dict[Any, Any] = {}
+        self._io_active = ContextVar("packed_io_scope_active", default=False)
+        self._active_compute_block: ContextVar[str | None] = ContextVar(
+            "packed_compute_block_active", default=None
+        )
+
+    def _record(
+        self, block_id: str | int, compute: bool, *, elapsed_ms: float | None = None,
+        start_event: Any = None, end_event: Any = None, start_s: float | None = None,
+        end_s: float | None = None, stream: Any = None,
+    ) -> None:
+        with self._lock:
+            interval = (start_s, end_s) if start_s is not None and end_s is not None else None
+            if interval is not None and interval[1] < interval[0]:
+                raise ValueError("Packed stream timing interval ends before it starts.")
+            if elapsed_ms is None and start_event is not None and end_event is not None:
+                self._blocks.setdefault(str(block_id), _OverlapBlock())
+                self._pending.append((str(block_id), compute, start_event, end_event, stream, start_s, end_s))
+                return
+            if elapsed_ms is None:
+                if interval is None:
+                    raise ValueError("Packed stream timing requires a duration, interval, or event pair.")
+                elapsed_ms = (interval[1] - interval[0]) * 1000.0
+            block = self._blocks.setdefault(str(block_id), _OverlapBlock())
+            if compute:
+                block.compute_ms += elapsed_ms
+                if interval is not None:
+                    block.computes.append(interval)
+            else:
+                block.wait_ms += elapsed_ms
+                if interval is None:
+                    block.untimed_wait_ms += elapsed_ms
+                else:
+                    block.waits.append(interval)
+
+    def record_io_wait(
+        self, block_id: str | int, *, elapsed_ms: float | None = None,
+        start_event: Any = None, end_event: Any = None, start_s: float | None = None,
+        end_s: float | None = None, stream: Any = None,
+    ) -> None:
+        self._record(block_id, False, elapsed_ms=elapsed_ms, start_event=start_event,
+                     end_event=end_event, start_s=start_s, end_s=end_s, stream=stream)
+
+    def record_block_compute(
+        self, block_id: str | int, *, elapsed_ms: float | None = None,
+        start_event: Any = None, end_event: Any = None, start_s: float | None = None,
+        end_s: float | None = None, stream: Any = None,
+    ) -> None:
+        self._record(block_id, True, elapsed_ms=elapsed_ms, start_event=start_event,
+                     end_event=end_event, start_s=start_s, end_s=end_s, stream=stream)
+
+    @contextmanager
+    def _scope(self, block_id: str | int, compute: bool, stream: Any) -> Iterator[None]:
+        io_token = self._io_active.set(True) if not compute else None
+        compute_token = self._active_compute_block.set(str(block_id)) if compute else None
+        try:
+            if stream is None:
+                started = time.perf_counter()
+                try:
+                    yield
+                finally:
+                    self._record(block_id, compute, start_s=started, end_s=time.perf_counter())
+            else:
+                device_key = getattr(stream, "device", None)
+                with self._lock:
+                    if device_key not in self._cuda_anchors:
+                        anchor = torch.cuda.Event(enable_timing=True)
+                        anchor.record(stream)
+                        self._cuda_anchors[device_key] = anchor
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record(stream)
+                try:
+                    yield
+                finally:
+                    with self._lock:
+                        end.record(stream)
+                        self._record(block_id, compute, start_event=start, end_event=end, stream=stream)
+        finally:
+            if compute_token is not None:
+                self._active_compute_block.reset(compute_token)
+            if io_token is not None:
+                self._io_active.reset(io_token)
+
+    def io_wait_scope(self, block_id: str | int, *, stream: Any = None) -> AbstractContextManager[None]:
+        return self._scope(block_id, False, stream)
+
+    def block_compute_scope(self, block_id: str | int, *, stream: Any = None) -> AbstractContextManager[None]:
+        return self._scope(block_id, True, stream)
+
+    def flush(self) -> None:
+        with self._lock:
+            if not self._pending:
+                return
+            # Coalesce synchronization per proven CUDA stream; synchronize every
+            # event pair whose stream is unknown.
+            stream_last: dict[Any, Any] = {}
+            unknown_stream_events: list[Any] = []
+            for _, _, start, end, stream, _, _ in self._pending:
+                if stream is None:
+                    unknown_stream_events.append(end)
+                else:
+                    stream_last[stream] = end
+            for event in (*stream_last.values(), *unknown_stream_events):
+                if not hasattr(event, "query") or not event.query():
+                    event.synchronize()
+            origins: dict[Any, Any] = dict(self._cuda_anchors)
+            for _, _, start, _, stream, start_s, end_s in self._pending:
+                if start_s is None or end_s is None:
+                    device_key = getattr(stream, "device", None)
+                    origins.setdefault(device_key, start)
+            timings: list[tuple[str, bool, float, float | None, float | None]] = []
+            for block, compute, start, end, stream, start_s, end_s in self._pending:
+                duration = float(start.elapsed_time(end))
+                resolved_start = start_s
+                resolved_end = end_s
+                if resolved_start is None or resolved_end is None:
+                    origin = origins.get(getattr(stream, "device", None))
+                    if origin is not None:
+                        try:
+                            s_ms = 0.0 if origin is start else float(origin.elapsed_time(start))
+                            e_ms = float(origin.elapsed_time(end))
+                            if e_ms >= s_ms:
+                                resolved_start = s_ms / 1000.0
+                                resolved_end = e_ms / 1000.0
+                        except (AttributeError, RuntimeError, TypeError):
+                            resolved_start = None
+                            resolved_end = None
+                timings.append((block, compute, duration, resolved_start, resolved_end))
+            for block, compute, duration, start_s, end_s in timings:
+                self._record(block, compute, elapsed_ms=duration, start_s=start_s, end_s=end_s)
+            self._pending.clear()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._pending.clear()
+            self._blocks.clear()
+            self._cuda_anchors.clear()
+
+    def snapshot(self) -> dict[str, Any]:
+        def summarize(wait: float, compute: float, exposed: float) -> dict[str, float]:
+            return {
+                "t_wait_io_ms": wait,
+                "t_block_compute_ms": compute,
+                "exposed_io_wait_ms": exposed,
+                "stall_ratio": exposed / (compute + exposed) if compute + exposed > 0 else 0.0,
+            }
+
+        with self._lock:
+            self.flush()
+            blocks = {
+                key: summarize(block.wait_ms, block.compute_ms, block.exposed_wait())
+                for key, block in self._blocks.items()
+            }
+            return {
+                **summarize(
+                    sum((row["t_wait_io_ms"] for row in blocks.values()), 0.0),
+                    sum((row["t_block_compute_ms"] for row in blocks.values()), 0.0),
+                    sum((row["exposed_io_wait_ms"] for row in blocks.values()), 0.0),
+                ),
+                "block_order": list(blocks.keys()),
+                "blocks": blocks,
+            }
+
+
 class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     """Stream expert-aligned safetensors ranges without resident payloads."""
 
@@ -52,6 +254,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         prefetch_depth: int = 0,
         tensor_aliases: Mapping[str, tuple[str, str]] | None = None,
         cache_expert_slices: bool = False,
+        overlap_telemetry: bool = False,
+        persistent_wave_arena: bool = False,
+        zero_copy_reads: bool = False,
+        cache_eviction: str = "lru",
+        cache_pinned_fraction: float = 0.0,
     ):
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for packed tensor streaming.")
@@ -62,6 +269,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         )
         self._metadata_read_bytes = sum(metadata_counts)
         self._backend = _normalize_backend(backend)
+        self._overlap_telemetry = PackedStreamOverlapTelemetry() if overlap_telemetry else None
+        self._report_read_optimizations = persistent_wave_arena or zero_copy_reads
+        self._zero_copy_reads = zero_copy_reads and self._backend in {"direct_io", "io_uring"}
+        self._cache = PackedStreamHostCache(
+            cache_capacity_bytes, eviction_policy=cache_eviction, pinned_fraction=cache_pinned_fraction,
+        )
         if staging_capacity_bytes is not None and (staging_capacity_bytes < 0 or self._backend == "gds"):
             raise ValueError("Packed staging capacity requires a nonnegative host-backed buffer budget.")
         self._staging_capacity_bytes = staging_capacity_bytes
@@ -82,9 +295,16 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         try:
             for name, shard_path in shard_paths.items():
                 if self._backend == "io_uring":
-                    reader = IoUringPackedShardReader(shard_path, shared=fixed_reader)
+                    reader = IoUringPackedShardReader(
+                        shard_path, shared=fixed_reader, persistent_wave_arena=persistent_wave_arena,
+                        zero_copy_reads=zero_copy_reads,
+                    )
                     if reader.mode != "legacy" and fixed_reader is None:
                         fixed_reader = reader
+                elif self._backend == "direct_io":
+                    reader = DirectPackedShardReader(
+                        shard_path, persistent_wave_arena=persistent_wave_arena, zero_copy_reads=zero_copy_reads,
+                    )
                 else:
                     reader = shard_reader(shard_path)
                 self._shards[name] = reader
@@ -120,7 +340,6 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._stream_lock = threading.Lock()
         self._streams: dict[str, Any] = {}
         self._warm_id_streams: dict[str, Any] = {}
-        self._cache = PackedStreamHostCache(cache_capacity_bytes)
         self._cache_expert_slices = bool(cache_expert_slices)
         self._warm_lock = threading.Lock()
         self._warm_executor: ThreadPoolExecutor | None = None
@@ -252,7 +471,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 self._executor.submit(self._read_slice_run_to_device, str(key), start, count, target)
                 for start, count in runs
             ]
+            started = time.perf_counter() if self._overlap_telemetry is not None else None
             transfers = [future.result() for future in futures]
+            if started is not None:
+                self._record_io_wait(key, started)
             stream = self._cuda_stream(target)
             with torch.cuda.stream(stream):
                 for transfer in transfers:
@@ -279,7 +501,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     self._executor.submit(self._read_slice_run, str(key), start, count)
                     for start, count in runs
                 ]
+                started = time.perf_counter() if self._overlap_telemetry is not None else None
                 host_tensors = tuple(future.result() for future in futures)
+                if started is not None:
+                    self._record_io_wait(key, started)
                 self._cache.put(cache_key, host_tensors)
         if target.type != "cuda":
             stacked = _stack_tensors(host_tensors)
@@ -659,6 +884,35 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             with self._warm_lock:
                 self._warm_failed += 1
 
+    @property
+    def overlap_telemetry(self) -> PackedStreamOverlapTelemetry | None:
+        return self._overlap_telemetry
+
+    def overlap_telemetry_snapshot(self) -> dict[str, Any]:
+        telemetry = self._overlap_telemetry
+        return telemetry.snapshot() if telemetry is not None else {}
+
+    def flush_overlap_telemetry(self) -> None:
+        if self._overlap_telemetry is not None:
+            self._overlap_telemetry.flush()
+
+    def io_wait_scope(self, block_id: str | int, *, stream: Any = None) -> AbstractContextManager[None]:
+        telemetry = self._overlap_telemetry
+        return telemetry.io_wait_scope(block_id, stream=stream) if telemetry is not None else nullcontext()
+
+    def block_compute_scope(self, block_id: str | int, *, stream: Any = None) -> AbstractContextManager[None]:
+        telemetry = self._overlap_telemetry
+        return telemetry.block_compute_scope(block_id, stream=stream) if telemetry is not None else nullcontext()
+
+    def _record_io_wait(self, key: str, started: float) -> None:
+        telemetry = self._overlap_telemetry
+        if telemetry is not None and not telemetry._io_active.get():
+            block_id = telemetry._active_compute_block.get() or key
+            telemetry.record_io_wait(block_id, start_s=started, end_s=time.perf_counter())
+
+    def set_cache_access_schedule(self, keys: Sequence[PackedStreamCacheKey]) -> None:
+        self._cache.set_access_schedule(keys)
+
     def snapshot(self) -> dict[str, int | float | str]:
         with self._stats_lock:
             snapshot: dict[str, int | float | str] = {
@@ -711,6 +965,25 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     _CUDA_STAGING_SLOTS * _MAX_RANGE_BYTES if self._prefetch_packed_arena is not None else 0
                 )
         snapshot.update(self._cache.snapshot())
+        if self._report_read_optimizations:
+            readers = self._shards.values()
+            arenas = {arena for reader in readers if (arena := getattr(reader, "_wave_arena", None)) is not None}
+            snapshot.update(
+                wave_arena_bytes=sum(arena.arena_bytes for arena in arenas),
+                wave_arena_reuses=sum(arena.reuses for arena in arenas),
+                zero_copy_read_ops=sum(getattr(reader, "zero_copy_ops", 0) for reader in readers),
+                zero_copy_read_bytes=sum(getattr(reader, "zero_copy_bytes", 0) for reader in readers),
+                zero_copy_fallbacks=sum(getattr(reader, "zero_copy_fallbacks", 0) for reader in readers),
+            )
+        if self._overlap_telemetry is not None:
+            overlap = self._overlap_telemetry.snapshot()
+            snapshot.update(
+                overlap_t_wait_io_ms=overlap["t_wait_io_ms"],
+                overlap_t_block_compute_ms=overlap["t_block_compute_ms"],
+                overlap_exposed_io_wait_ms=overlap["exposed_io_wait_ms"],
+                overlap_stall_ratio=overlap["stall_ratio"],
+                overlap_blocks_recorded=len(overlap["blocks"]),
+            )
         if self._gds is not None:
             gds_snapshot = self._gds.snapshot()
             gds_metadata = int(gds_snapshot.get("gds_metadata_read_bytes", 0))
@@ -802,7 +1075,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         shape: tuple[int, ...],
         nbytes: int,
     ) -> Any:
-        buffer = torch.empty(int(nbytes), dtype=torch.uint8)
+        buffer = self._read_buffer(region, nbytes, offset=int(offset))
         started = time.perf_counter()
         physical_bytes = self._shards[region.shard].readinto(memoryview(buffer.numpy()), int(offset))
         elapsed = time.perf_counter() - started
@@ -845,15 +1118,18 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if start < 0 or count <= 0 or start + count > extent:
                 raise IndexError((start, count))
             nbytes = count * slice_nbytes
-            buffer = torch.empty(int(nbytes), dtype=torch.uint8)
+            req_offset = region.offset + start * slice_nbytes
+            buffer = self._read_buffer(region, nbytes, offset=req_offset)
             buffers.append((buffer, count, nbytes))
-            requests.append((memoryview(buffer.numpy()), region.offset + start * slice_nbytes))
+            requests.append((memoryview(buffer.numpy()), req_offset))
             payload_bytes += nbytes
         if not requests:
             return ()
         started = time.perf_counter()
         physical = self._shards[region.shard].readinto_batch(requests, priority=priority)
         elapsed = time.perf_counter() - started
+        if self._overlap_telemetry is not None:
+            self._record_io_wait(key, started)
         with self._stats_lock:
             self._read_ops += len(requests)
             self._read_bytes += payload_bytes
@@ -865,6 +1141,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             buffer.view(dtype).reshape(count, *region.shape[1:])
             for buffer, count, _nbytes in buffers
         )
+
+    def _read_buffer(self, region: PackedTensorRegion, nbytes: int, *, offset: int = 0) -> torch.Tensor:
+        if self._zero_copy_reads:
+            reader = self._shards[region.shard]
+            if reader.supports_zero_copy_window(offset, nbytes):
+                return allocate_aligned_uint8_tensor(nbytes, reader.alignment.alignment_bytes)
+        return torch.empty(int(nbytes), dtype=torch.uint8)
 
     def _read_slice_run_to_device(
         self,

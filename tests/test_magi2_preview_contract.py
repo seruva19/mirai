@@ -3826,3 +3826,55 @@ def test_refiner_staged_graph_rejects_host_budget_before_allocating(monkeypatch)
         graph._initialize_staged()
     assert not hasattr(graph, "_planner")
     assert not hasattr(graph, "_pool")
+
+
+def test_magi2_device_group_offsets_match_cpu_reference_bit_for_bit():
+    from mirai.core.models.magi2_preview.grouped_moe import (
+        DeviceGroupOffsetTable,
+        Magi2GroupedMoEBackend,
+        Magi2GroupedMoEPlan,
+        build_device_group_offsets,
+    )
+    from mirai.vendors.magi2_preview.model.magi2_preview import (
+        CoreMultiHeadMoE,
+        CoreMultiHeadMoEConfig,
+    )
+
+    torch.manual_seed(17)
+    module = CoreMultiHeadMoE(
+        CoreMultiHeadMoEConfig(
+            hidden_size=32,
+            num_heads=2,
+            num_experts=4,
+            top_k=2,
+            expert_intermediate_size=16,
+            num_layers=1,
+            params_dtype=torch.float32,
+        )
+    )
+    for param in module.parameters():
+        param.requires_grad_(False)
+    x_ref = torch.randn(2, 6, 32, dtype=torch.float32, requires_grad=True)
+    x_dev = x_ref.detach().clone().requires_grad_(True)
+
+    table = build_device_group_offsets(torch.tensor([0, 0, 2, 2, 2, 3]), num_groups=4, tile_size=2)
+    assert isinstance(table, DeviceGroupOffsetTable)
+    assert table.offsets.tolist() == [2, 2, 5, 6]
+    assert table.tile_to_expert.tolist() == [0, 2, 2, 3]
+    assert table.host_boundaries() == [0, 2, 2, 5, 6]
+
+    plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+    ref_backend = Magi2GroupedMoEBackend(plan, device_group_offsets=False)
+    dev_backend = Magi2GroupedMoEBackend(plan, device_group_offsets=True)
+
+    module._mirai_moe_kernel_backend = ref_backend
+    y_ref = module(x_ref)
+    module._mirai_moe_kernel_backend = dev_backend
+    y_dev = module(x_dev)
+    assert torch.equal(y_ref, y_dev)
+
+    grad_out = torch.randn_like(y_ref)
+    y_ref.backward(grad_out)
+    y_dev.backward(grad_out)
+    assert torch.equal(x_ref.grad, x_dev.grad)
+

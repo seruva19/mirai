@@ -36,7 +36,7 @@ from __future__ import annotations
 import atexit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field as dataclass_field, fields
 from threading import Lock
 from typing import Any, Callable, ContextManager
 
@@ -210,18 +210,118 @@ def select_grouped_backends(
     return resolved[0], resolved[1]
 
 
+@dataclass
+class DeviceGroupOffsetTable:
+    offsets: torch.Tensor
+    _tile_to_expert: torch.Tensor | None = None
+    _counts: torch.Tensor | None = dataclass_field(default=None, repr=False)
+    _tile_size: int = dataclass_field(default=64, repr=False)
+    host_sync_count: int = dataclass_field(default=0, init=False)
+    _host_offsets: torch.Tensor | None = dataclass_field(default=None, init=False, repr=False)
+    _host_event: torch.cuda.Event | None = dataclass_field(default=None, init=False, repr=False)
+    _boundaries: list[int] | None = dataclass_field(default=None, init=False, repr=False)
+    _shared_copy: tuple[DeviceGroupOffsetTable, int] | None = dataclass_field(default=None, init=False, repr=False)
+
+    @property
+    def tile_to_expert(self) -> torch.Tensor:
+        if self._tile_to_expert is None:
+            counts = (
+                self._counts
+                if self._counts is not None
+                else self.offsets.diff(prepend=self.offsets.new_zeros(1)).to(torch.int64)
+            )
+            self._tile_to_expert = _group_tiles(counts, self._tile_size)
+        return self._tile_to_expert
+
+    @classmethod
+    def from_offsets(cls, offsets: torch.Tensor, tile_size: int = 64) -> DeviceGroupOffsetTable:
+        if tile_size <= 0:
+            raise ValueError("Expert tile size must be positive.")
+        return cls(offsets, None, _tile_size=tile_size)
+
+    def start_host_boundary_copy(self) -> None:
+        if (
+            self._shared_copy is not None or not self.offsets.is_cuda
+            or self._host_offsets is not None or self._boundaries is not None
+        ):
+            return
+        with torch.cuda.device(self.offsets.device):
+            host = torch.empty(self.offsets.shape, dtype=torch.int64, device="cpu", pin_memory=True)
+            host.copy_(self.offsets.to(torch.int64), non_blocking=True)
+            event = torch.cuda.Event()
+            event.record()
+        self._host_offsets = host
+        self._host_event = event
+
+    def host_boundaries(self) -> list[int]:
+        if self._shared_copy is not None and self._boundaries is None:
+            batch, start = self._shared_copy
+            ends = batch.host_boundaries()
+            self._boundaries = [0, *ends[start + 1:start + 1 + self.offsets.numel()]]
+        if self._boundaries is None:
+            self.start_host_boundary_copy()
+            if self._host_event is not None:
+                self._host_event.synchronize()
+                self.host_sync_count += 1
+                self._host_event = None
+            source = self.offsets if self._host_offsets is None else self._host_offsets
+            self._boundaries = [0, *source.to(torch.int64).tolist()]
+        return self._boundaries
+
+
+def _group_tiles(counts: torch.Tensor, tile_size: int) -> torch.Tensor:
+    if tile_size <= 0:
+        raise ValueError("Expert tile size must be positive.")
+    tile_counts = (counts + tile_size - 1) // tile_size
+    groups = torch.arange(counts.numel(), device=counts.device, dtype=torch.int32)
+    return torch.repeat_interleave(groups, tile_counts)
+
+
+def build_device_group_offsets(
+    group_indices: torch.Tensor, num_groups: int, *, tile_size: int = 64
+) -> DeviceGroupOffsetTable:
+    if tile_size <= 0:
+        raise ValueError("Expert tile size must be positive.")
+    counts = torch.bincount(group_indices.reshape(-1), minlength=int(num_groups))
+    return DeviceGroupOffsetTable(counts.cumsum(0, dtype=torch.int32), None, _counts=counts, _tile_size=tile_size)
+
+
+def _copy_chunk_boundaries(tables: list[DeviceGroupOffsetTable]) -> None:
+    if not tables or not tables[0].offsets.is_cuda:
+        return
+    offsets = torch.cat([table.offsets for table in tables])
+    batch = DeviceGroupOffsetTable(offsets, offsets[:0])
+    start = 0
+    for table in tables:
+        table._shared_copy = (batch, start)
+        start += table.offsets.numel()
+    batch.start_host_boundary_copy()
+
+
 def _grouped_boundaries(offsets: torch.Tensor) -> list[int]:
     return [int(value) for value in offsets.detach().to("cpu", torch.int64).tolist()]
 
 
 def _packed_group_segments(
-    offsets: torch.Tensor, *, max_groups: int, routed: bool = False
+    offsets: torch.Tensor, *, max_groups: int, routed: bool = False,
+    boundaries: list[int] | None = None,
 ) -> tuple[tuple[GroupedMMSegment, int], ...]:
     """Copy one row end and, for routed GEMM, one maximum per segment."""
     count = offsets.numel()
     if count == 0:
         return ()
     span = min(count, max(1, int(max_groups)))
+    if boundaries is not None:
+        return tuple(
+            (
+                segment,
+                max(
+                    boundaries[group + 1] - boundaries[group]
+                    for group in range(segment.group_start, segment.group_stop)
+                ) if routed else 0,
+            )
+            for segment in grouped_mm_segments(boundaries[1:], max_groups=span)
+        )
     stops = list(range(span, count, span)) + [count]
     ends = torch.cat((offsets[span - 1 : count - 1 : span], offsets[-1:]))
     if routed:
@@ -247,6 +347,7 @@ def _grouped_linear(
     weight: torch.Tensor,
     offsets: torch.Tensor,
     backend: str,
+    boundaries: list[int] | None = None,
 ) -> torch.Tensor:
     """``y[i] = x_sorted[i] @ weight[group(i)]`` over the sorted token layout."""
     if backend == "torch_grouped":
@@ -259,7 +360,8 @@ def _grouped_linear(
         return run_grouped_mm(op, x_sorted.contiguous(), weight, offsets)
     result = x_sorted.new_empty((int(x_sorted.shape[0]), int(weight.shape[-1])))
     start = 0
-    for group, stop in enumerate(_grouped_boundaries(offsets)):
+    stops = boundaries[1:] if boundaries is not None else _grouped_boundaries(offsets)
+    for group, stop in enumerate(stops):
         if stop > start:
             result[start:stop] = x_sorted[start:stop] @ weight[group]
         start = stop
@@ -271,6 +373,7 @@ def _grouped_linear_dx(
     weight: torch.Tensor,
     offsets: torch.Tensor,
     backend: str,
+    boundaries: list[int] | None = None,
 ) -> torch.Tensor:
     """Input gradient ``dX[i] = dY[i] @ weight[group(i)]^T``.
 
@@ -286,6 +389,8 @@ def _grouped_linear_dx(
                 "which this torch build does not provide."
             )
         return run_grouped_mm(op, grad_output.contiguous(), weight_t, offsets)
+    if backend == "bmm" and boundaries is not None:
+        return _grouped_linear(grad_output, weight_t, offsets, backend, boundaries)
     return run_grouped_dx(grad_output, weight_t, offsets, backend=backend)
 
 
@@ -300,6 +405,7 @@ class _GroupedExpertLinear(torch.autograd.Function):
         offsets: torch.Tensor,
         forward_backend: str,
         dx_backend: str,
+        offset_table: DeviceGroupOffsetTable | None = None,
     ) -> torch.Tensor:
         if weight.requires_grad:
             raise RuntimeError(
@@ -309,15 +415,19 @@ class _GroupedExpertLinear(torch.autograd.Function):
             )
         ctx.save_for_backward(weight, offsets)
         ctx.dx_backend = dx_backend
-        return _grouped_linear(x_sorted, weight, offsets, forward_backend)
+        ctx.offset_table = offset_table
+        boundaries = offset_table.host_boundaries() if offset_table is not None and forward_backend != "torch_grouped" else None
+        return _grouped_linear(x_sorted, weight, offsets, forward_backend, boundaries)
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor):  # type: ignore[override]
         weight, offsets = ctx.saved_tensors
         grad_x = None
         if ctx.needs_input_grad[0]:
-            grad_x = _grouped_linear_dx(grad_output, weight, offsets, ctx.dx_backend)
-        return grad_x, None, None, None, None
+            table = ctx.offset_table
+            boundaries = table.host_boundaries() if table is not None and ctx.dx_backend == "bmm" else None
+            grad_x = _grouped_linear_dx(grad_output, weight, offsets, ctx.dx_backend, boundaries)
+        return (grad_x, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
 _SWIGLU7_ROW_CHUNK = 4096
@@ -555,10 +665,12 @@ class Magi2GroupedMoEBackend:
         token_chunk_size: int = 0,
         activation_backend: str = "torch",
         expert_autograd: str = "standard",
+        device_group_offsets: bool = False,
     ) -> None:
         if int(token_chunk_size) < 0:
             raise ValueError("MAGI-2 MoE token chunk size must be >= 0.")
         self.plan = plan
+        self.device_group_offsets = device_group_offsets
         self.token_chunk_size = int(token_chunk_size)
         self.activation_backend = str(activation_backend)
         self.expert_autograd = str(expert_autograd)
@@ -642,16 +754,24 @@ class Magi2GroupedMoEBackend:
         offsets: torch.Tensor,
         forward_backend: str,
         dx_backend: str,
+        *, offset_table: DeviceGroupOffsetTable | None = None,
     ) -> torch.Tensor:
         """One grouped expert matmul against the frozen packed tensor ``key``."""
-        return _GroupedExpertLinear.apply(
-            x_sorted, getattr(module, key), offsets, forward_backend, dx_backend
-        )
+        args = (x_sorted, getattr(module, key), offsets, forward_backend, dx_backend)
+        return _GroupedExpertLinear.apply(*args) if offset_table is None else _GroupedExpertLinear.apply(*args, offset_table)
 
-    def _project_gate_up(self, module, x_sorted, offsets, forward_backend, dx_backend):
+    def _project_gate_up(
+        self, module, x_sorted, offsets, forward_backend, dx_backend,
+        *, offset_table: DeviceGroupOffsetTable | None = None,
+    ):
+        if offset_table is None:
+            return (
+                self.project(module, "W_gate", x_sorted, offsets, forward_backend, dx_backend),
+                self.project(module, "W_up", x_sorted, offsets, forward_backend, dx_backend),
+            )
         return (
-            self.project(module, "W_gate", x_sorted, offsets, forward_backend, dx_backend),
-            self.project(module, "W_up", x_sorted, offsets, forward_backend, dx_backend),
+            self.project(module, "W_gate", x_sorted, offsets, forward_backend, dx_backend, offset_table=offset_table),
+            self.project(module, "W_up", x_sorted, offsets, forward_backend, dx_backend, offset_table=offset_table),
         )
 
     def routed_project(
@@ -727,6 +847,15 @@ class Magi2GroupedMoEBackend:
             dx_backend=dx_backend,
         )
 
+    def _boundary_table(
+        self, offsets: torch.Tensor, table: DeviceGroupOffsetTable | None,
+    ) -> DeviceGroupOffsetTable | None:
+        if self.device_group_offsets:
+            if table is None:
+                table = DeviceGroupOffsetTable.from_offsets(offsets)
+            table.start_host_boundary_copy()
+        return table
+
     def branch_features(
         self,
         module: Any,
@@ -735,14 +864,17 @@ class Magi2GroupedMoEBackend:
         offsets: torch.Tensor,
         forward_backend: str,
         dx_backend: str,
+        *, offset_table: DeviceGroupOffsetTable | None = None,
     ) -> torch.Tensor:
         """Pre-combine expert output of every row of a sorted routed layout."""
+        offset_table = self._boundary_table(offsets, offset_table)
         tokens = int(x_heads.shape[0])
         num_heads = int(x_heads.shape[1])
         d_head = int(x_heads.shape[2])
         x_rows = x_heads.reshape(tokens * num_heads, d_head)
         x_sorted = x_rows.index_select(0, sorted_rows)
-        gate, up = self._project_gate_up(module, x_sorted, offsets, forward_backend, dx_backend)
+        options = {"offset_table": offset_table} if offset_table is not None else {}
+        gate, up = self._project_gate_up(module, x_sorted, offsets, forward_backend, dx_backend, **options)
         hidden = _ConfiguredSwiGlu7.apply(
             gate,
             up,
@@ -756,6 +888,7 @@ class Magi2GroupedMoEBackend:
             offsets,
             forward_backend,
             dx_backend,
+            **options,
         )
 
     def execute(
@@ -769,18 +902,51 @@ class Magi2GroupedMoEBackend:
         chunk_size = self.token_chunk_size
         if chunk_size <= 0 or tokens <= chunk_size:
             return self._execute_routed_chunk(module, x_heads, topk_probs, topk_indices)
+        tables = {}
+        if self.device_group_offsets and self.expert_autograd != "relay_per_expert":
+            tables = self._chunk_offset_tables(module, topk_indices, chunk_size)
         outputs: list[torch.Tensor] = []
         for start in range(0, tokens, chunk_size):
             stop = min(start + chunk_size, tokens)
+            options = {"chunk_tables": tables[start]} if tables else {}
             outputs.append(
                 self._execute_routed_chunk(
                     module,
                     x_heads[start:stop],
                     topk_probs[:, start:stop],
                     topk_indices[:, start:stop],
+                    **options,
                 )
             )
         return torch.cat(outputs, dim=0)
+
+    def _chunk_offset_tables(
+        self, module: Any, topk_indices: torch.Tensor, chunk_size: int,
+    ) -> dict[int, tuple[DeviceGroupOffsetTable, DeviceGroupOffsetTable | None]]:
+        heads, tokens, _ = topk_indices.shape
+        experts = int(module.num_experts)
+        head_axis = torch.arange(heads, device=topk_indices.device).view(heads, 1, 1)
+        grouped = {}
+        tables = []
+        aliases = getattr(module, "_mirai_expert_alias_indices", None) is not None
+        for start in range(0, tokens, chunk_size):
+            indices = topk_indices[:, start:start + chunk_size]
+            flat, groups = self._physical_expert_layout(
+                module, (indices + head_axis * experts).reshape(-1), heads * experts,
+            )
+            table = build_device_group_offsets(flat, groups)
+            tables.append(table)
+            compact = None
+            if aliases:
+                token_axis = torch.arange(indices.shape[1], device=indices.device).view(1, -1, 1)
+                rows = (token_axis * heads + head_axis).expand_as(indices).reshape(-1)
+                row_count = indices.shape[1] * heads
+                compact_ids = torch.unique(flat * row_count + rows).div(row_count, rounding_mode="floor")
+                compact = build_device_group_offsets(compact_ids, groups)
+                tables.append(compact)
+            grouped[start] = (table, compact)
+        _copy_chunk_boundaries(tables)
+        return grouped
 
     def _execute_routed_chunk(
         self,
@@ -788,6 +954,7 @@ class Magi2GroupedMoEBackend:
         x_heads: torch.Tensor,
         topk_probs: torch.Tensor,
         topk_indices: torch.Tensor,
+        *, chunk_tables: tuple[DeviceGroupOffsetTable, DeviceGroupOffsetTable | None] | None = None,
     ) -> torch.Tensor:
         """Execute already-computed routes for one contiguous token range."""
 
@@ -813,7 +980,10 @@ class Magi2GroupedMoEBackend:
         order = flat_experts.argsort(stable=True)
         sorted_rows = rows[order]
         sorted_probs = topk_probs.reshape(-1)[order]
-        offsets = self._grouped_offsets(flat_experts, groups)
+        offset_table, compact_table = chunk_tables if chunk_tables is not None else (None, None)
+        if offset_table is None and self.device_group_offsets and getattr(module, "_mirai_expert_alias_indices", None) is None:
+            offset_table = build_device_group_offsets(flat_experts, groups)
+        offsets = offset_table.offsets if offset_table is not None else self._grouped_offsets(flat_experts, groups)
 
         if self.plan.routed_gemm != "disabled" and hasattr(module, "W_gate"):
             from mirai.core.moe.runtime.routed_gemm import (
@@ -894,9 +1064,11 @@ class Magi2GroupedMoEBackend:
                     "memory.moe_routed_gemm='triton' " + verdict.reason + "."
                 )
 
-        expert_output = self._grouped_branch_features(
-            module, x_heads, sorted_rows, flat_experts, order, offsets, forward_backend, dx_backend,
-        )
+        args = (module, x_heads, sorted_rows, flat_experts, order, offsets, forward_backend, dx_backend)
+        if offset_table is None:
+            expert_output = self._grouped_branch_features(*args)
+        else:
+            expert_output = self._grouped_branch_features(*args, offset_table=compact_table or offset_table)
         if torch.are_deterministic_algorithms_enabled() or getattr(self, "cpu_roofline_profile", None) is not None:
             # Each slot has one grouped row. Accumulate in canonical slot
             # order without having multiple routes write to the same row.
@@ -948,19 +1120,29 @@ class Magi2GroupedMoEBackend:
 
     def _grouped_branch_features(
         self, module, x_heads, sorted_rows, experts, order, offsets, forward_backend, dx_backend,
+        *, offset_table: DeviceGroupOffsetTable | None = None,
     ):
         if getattr(module, "_mirai_expert_alias_indices", None) is None:
-            return self.branch_features(module, x_heads, sorted_rows, offsets, forward_backend, dx_backend)
+            if offset_table is None:
+                return self.branch_features(module, x_heads, sorted_rows, offsets, forward_backend, dx_backend)
+            return self.branch_features(
+                module, x_heads, sorted_rows, offsets, forward_backend, dx_backend, offset_table=offset_table,
+            )
         # Stable grouping keeps token order inside each physical expert.
         row_count = max(1, x_heads.shape[0] * x_heads.shape[1])
         keys = experts[order] * row_count + sorted_rows
         unique, inverse = torch.unique_consecutive(keys, return_inverse=True)
         compact_rows = unique.remainder(row_count)
         compact_experts = torch.div(unique, row_count, rounding_mode="floor")
-        compact_offsets = torch.bincount(compact_experts, minlength=offsets.numel()).cumsum(0).to(torch.int32)
-        return self.branch_features(
-            module, x_heads, compact_rows, compact_offsets, forward_backend, dx_backend,
-        ).index_select(0, inverse)
+        if offset_table is None:
+            compact_offsets = torch.bincount(compact_experts, minlength=offsets.numel()).cumsum(0).to(torch.int32)
+            features = self.branch_features(module, x_heads, compact_rows, compact_offsets, forward_backend, dx_backend)
+        else:
+            features = self.branch_features(
+                module, x_heads, compact_rows, offset_table.offsets, forward_backend, dx_backend,
+                offset_table=offset_table,
+            )
+        return features.index_select(0, inverse)
 
 
 @dataclass
@@ -1096,10 +1278,11 @@ def run_segmented_grouped_linear(
                 prefetch(next_segment.group_start, next_segment.group_stop)
             local_offsets = (offsets[start:stop] - segment.row_start).contiguous()
             rows = x_sorted[segment.row_start : segment.row_stop]
+            local_boundaries = _segment_boundaries(boundaries, segment)
             outputs.append(
-                _grouped_linear_dx(rows, weight, local_offsets, backend)
+                _grouped_linear_dx(rows, weight, local_offsets, backend, local_boundaries)
                 if transposed
-                else _grouped_linear(rows, weight, local_offsets, backend)
+                else _grouped_linear(rows, weight, local_offsets, backend, local_boundaries)
             )
         del weight, lease
     if not outputs:
@@ -1107,6 +1290,12 @@ def run_segmented_grouped_linear(
     if len(outputs) == 1:
         return outputs[0]
     return torch.cat(outputs, dim=0)
+
+
+def _segment_boundaries(ends: list[int] | None, segment: GroupedMMSegment) -> list[int] | None:
+    if ends is None:
+        return None
+    return [0, *(end - segment.row_start for end in ends[segment.group_start:segment.group_stop])]
 
 
 def run_segmented_grouped_expert_mlp(
@@ -1150,23 +1339,24 @@ def run_segmented_grouped_expert_mlp(
         start, stop = segment.group_start, segment.group_stop
         local_offsets = (offsets[start:stop] - segment.row_start).contiguous()
         rows = x_sorted[segment.row_start : segment.row_stop]
+        local_boundaries = _segment_boundaries(boundaries, segment)
 
         if fused_gate_up:
             with weight_lease(MAGI2_FUSED_GATE_UP, start, stop) as weight:
                 if prefetch is not None:
                     prefetch("W_down", start, stop)
-                gate, up = _grouped_linear(rows, weight, local_offsets, backend).chunk(2, dim=-1)
+                gate, up = _grouped_linear(rows, weight, local_offsets, backend, local_boundaries).chunk(2, dim=-1)
             del weight
         else:
             with weight_lease("W_gate", start, stop) as weight:
                 if prefetch is not None:
                     prefetch("W_up", start, stop)
-                gate = _grouped_linear(rows, weight, local_offsets, backend)
+                gate = _grouped_linear(rows, weight, local_offsets, backend, local_boundaries)
             del weight
             with weight_lease("W_up", start, stop) as weight:
                 if prefetch is not None:
                     prefetch("W_down", start, stop)
-                up = _grouped_linear(rows, weight, local_offsets, backend)
+                up = _grouped_linear(rows, weight, local_offsets, backend, local_boundaries)
             del weight
 
         hidden = _swiglu7_forward(
@@ -1184,7 +1374,7 @@ def run_segmented_grouped_expert_mlp(
                     MAGI2_FUSED_GATE_UP if fused_gate_up else "W_gate",
                     next_segment.group_start, next_segment.group_stop,
                 )
-            outputs.append(_grouped_linear(hidden.to(weight.dtype), weight, local_offsets, backend))
+            outputs.append(_grouped_linear(hidden.to(weight.dtype), weight, local_offsets, backend, local_boundaries))
         del hidden, weight
     if not outputs:
         return x_sorted.new_empty((0, int(output_columns)))
@@ -1276,11 +1466,11 @@ def _cold_expert_executor() -> ThreadPoolExecutor:
 
 def _hybrid_expert_features(
     x_sorted, offsets, store, *, cpu_max_tokens, forward_backend, dx_backend, activation_backend,
-    roofline_profile=None, cpu_fp8=None,
+    roofline_profile=None, cpu_fp8=None, offset_table: DeviceGroupOffsetTable | None = None,
 ):
     if cpu_fp8 is not None and torch.is_grad_enabled():
         raise Magi2GroupedMoEPolicyError("The FP8 CPU native lane is inference-only.")
-    boundaries = [0, *_grouped_boundaries(offsets)]
+    boundaries = offset_table.host_boundaries() if offset_table is not None else [0, *_grouped_boundaries(offsets)]
     cold, hot = [], []
     cpu_groups = None
     if roofline_profile is not None:
@@ -1295,9 +1485,10 @@ def _hybrid_expert_features(
             selected = cold if use_cpu else hot
             selected.append((group, start, stop))
     if not cold:
-        active_store, active_offsets = _packed_expert_layout(store, offsets)
+        active_store, active_offsets = _packed_expert_layout(store, offsets, offset_table)
         return _SegmentedQuantizedExpertMlp.apply(
             x_sorted, active_offsets, active_store, forward_backend, dx_backend, activation_backend,
+            _projection_boundaries(offset_table, active_store),
         )
     def subset(groups):
         group_ids = torch.tensor([group for group, _, _ in groups], dtype=torch.long)
@@ -1346,9 +1537,14 @@ def _hybrid_expert_features(
         output = torch.empty_like(x_sorted)
         if hot:
             positions, local_offsets, active_store = subset(hot)
+            hot_boundaries = None
+            if offset_table is not None:
+                hot_boundaries = [0]
+                for _, start, stop in hot:
+                    hot_boundaries.append(hot_boundaries[-1] + stop - start)
             hot_output = _SegmentedQuantizedExpertMlp.apply(
                 x_sorted.index_select(0, positions), local_offsets.to(offsets.device), active_store,
-                forward_backend, dx_backend, activation_backend,
+                forward_backend, dx_backend, activation_backend, hot_boundaries,
             )
             output.index_copy_(0, positions, hot_output)
         cold_output = pending.result()
@@ -1365,10 +1561,18 @@ def _hybrid_expert_features(
 
 
 def _packed_expert_layout(
-    store: Magi2Nf4ExpertStore, offsets: torch.Tensor
+    store: Magi2Nf4ExpertStore, offsets: torch.Tensor,
+    offset_table: DeviceGroupOffsetTable | None = None,
 ) -> tuple[Magi2Nf4ExpertStore | _ActiveExpertGroups, torch.Tensor]:
     if store.expert_weight_access != "active_group_dequant":
         return store, offsets
+    if offset_table is not None:
+        boundaries = offset_table.host_boundaries()
+        group_ids = torch.tensor(
+            [group for group in range(len(boundaries) - 1) if boundaries[group] < boundaries[group + 1]],
+            dtype=torch.long,
+        )
+        return _ActiveExpertGroups(store, group_ids), offsets.index_select(0, group_ids.to(offsets.device))
     counts = offsets.diff(prepend=offsets.new_zeros(1))
     group_ids = counts.nonzero(as_tuple=True)[0]
     return _ActiveExpertGroups(store, group_ids), offsets.index_select(0, group_ids)
@@ -1395,18 +1599,26 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         key: str,
         forward_backend: str,
         dx_backend: str,
+        offset_table: DeviceGroupOffsetTable | None = None,
+        local_rows: int | None = None,
     ) -> torch.Tensor:
         _groups, rows, cols = store.expert_weight_shape(key)
         span = _expert_group_span(store, x_sorted)
         persistent = forward_backend == "triton_persistent_packed"
         fused_packed = persistent or forward_backend == "triton_grouped_packed"
+        boundaries = None
         if persistent and offsets.numel() <= span:
             metadata = ((GroupedMMSegment(0, offsets.numel(), 0, x_sorted.shape[0]), 0),)
         else:
-            metadata = _packed_group_segments(offsets, max_groups=span, routed=fused_packed and not persistent)
+            boundaries = [0, local_rows] if local_rows is not None else _projection_boundaries(offset_table, store)
+            metadata = _packed_group_segments(
+                offsets, max_groups=span, routed=fused_packed and not persistent, boundaries=boundaries,
+            )
         segments = tuple(segment for segment, _ in metadata)
         if forward_backend == "scaled_mm_fp4":
-            output = _native_fp4_grouped_projection(x_sorted, offsets, store, key, cols)
+            output = _native_fp4_grouped_projection(
+                x_sorted, offsets, store, key, cols, offset_table=offset_table, local_rows=local_rows,
+            )
         elif fused_packed:
             output = _fused_packed_grouped_projection(x_sorted, offsets, store, key, cols, metadata, persistent=persistent)
         else:
@@ -1414,6 +1626,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 x_sorted,
                 offsets,
                 segments=segments,
+                boundaries=boundaries[1:] if boundaries is not None else None,
                 materialize=lambda start, stop: store.materialize_segment(
                     key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device
                 ),
@@ -1434,6 +1647,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         ctx.key = str(key)
         ctx.dx_backend = dx_backend
         ctx.segments = segments
+        ctx.ends = boundaries[1:] if boundaries is not None else None
         ctx.fused_packed_metadata = metadata if fused_packed else None
         ctx.persistent_packed = persistent
         ctx.segment_span = int(span)
@@ -1452,11 +1666,12 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                     grad_output, offsets, store, key, ctx.weight_rows, ctx.fused_packed_metadata,
                     transposed=True, persistent=ctx.persistent_packed,
                 )
-                return grad_x, None, None, None, None, None
+                return (grad_x, None, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
             grad_x = run_segmented_grouped_linear(
                 grad_output,
                 offsets,
                 segments=ctx.segments,
+                boundaries=ctx.ends,
                 materialize=lambda start, stop: store.materialize_segment(
                     key, start, stop, dtype=grad_output.dtype, device=grad_output.device
                 ),
@@ -1473,7 +1688,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 columns=ctx.weight_rows,
                 transposed=True,
             )
-        return grad_x, None, None, None, None, None
+        return (grad_x, None, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
 def _fused_packed_grouped_projection(x_sorted, offsets, store, key, columns, segments, *, transposed=False, persistent=False):
@@ -1499,12 +1714,28 @@ def _fused_packed_grouped_projection(x_sorted, offsets, store, key, columns, seg
     return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
 
-def _native_fp4_grouped_projection(x_sorted, offsets, store, key, columns):
+def _projection_boundaries(
+    offset_table: DeviceGroupOffsetTable | None, store: Magi2Nf4ExpertStore | _ActiveExpertGroups,
+) -> list[int] | None:
+    if offset_table is None:
+        return None
+    boundaries = offset_table.host_boundaries()
+    if isinstance(store, _ActiveExpertGroups):
+        return [0, *(boundaries[group + 1] for group in store.group_ids.tolist())]
+    return boundaries
+
+
+def _native_fp4_grouped_projection(
+    x_sorted, offsets, store, key, columns, *,
+    offset_table: DeviceGroupOffsetTable | None = None, local_rows: int | None = None,
+):
     physical_store = store.store if isinstance(store, _ActiveExpertGroups) else store
     if not isinstance(physical_store, Magi2PackedExpertStore) or not physical_store.has_native_fp4_layout:
         raise Magi2GroupedMoEPolicyError("Native MAGI-2 FP4 GEMM requires uniform contraction-major FP4 weights.")
     group_ids = store.group_ids.tolist() if isinstance(store, _ActiveExpertGroups) else range(offsets.numel())
-    boundaries = [0, *_grouped_boundaries(offsets)]
+    boundaries = [0, local_rows] if local_rows is not None else _projection_boundaries(offset_table, store)
+    if boundaries is None:
+        boundaries = [0, *_grouped_boundaries(offsets)]
     outputs = [
         physical_store.native_fp4_projection(key, group, x_sorted[start:stop])
         for group, start, stop in zip(group_ids, boundaries[:-1], boundaries[1:], strict=True)
@@ -1545,13 +1776,17 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
         forward_backend: str,
         dx_backend: str,
         activation_backend: str,
+        boundaries: list[int] | None = None,
     ) -> torch.Tensor:
         span = _expert_group_span(store, x_sorted)
-        segments = tuple(segment for segment, _ in _packed_group_segments(offsets, max_groups=span))
+        segments = tuple(
+            segment for segment, _ in _packed_group_segments(offsets, max_groups=span, boundaries=boundaries)
+        )
         output = run_segmented_grouped_expert_mlp(
             x_sorted,
             offsets,
             segments=segments,
+            boundaries=boundaries[1:] if boundaries is not None else None,
             materialize=lambda key, start, stop: store.materialize_segment(
                 key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device
             ),
@@ -1572,6 +1807,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
         ctx.dx_backend = dx_backend
         ctx.activation_backend = str(activation_backend)
         ctx.segments = segments
+        ctx.ends = boundaries[1:] if boundaries is not None else None
         return output
 
     @staticmethod
@@ -1592,21 +1828,24 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
 
             start, stop = segment.group_start, segment.group_stop
 
+            local_boundaries = _segment_boundaries(ctx.ends, segment)
             with ExitStack() as gate_lease, ExitStack() as up_lease:
                 if store.has_fused_gate_up:
                     w_gate_up = gate_lease.enter_context(_expert_weight_lease(store, MAGI2_FUSED_GATE_UP, start, stop, rows))
                     if prefetch is not None:
                         prefetch("W_down", start, stop)
-                    gate, up = _grouped_linear(rows, w_gate_up, local_offsets, ctx.forward_backend).chunk(2, dim=-1)
+                    gate, up = _grouped_linear(
+                        rows, w_gate_up, local_offsets, ctx.forward_backend, local_boundaries,
+                    ).chunk(2, dim=-1)
                 else:
                     w_gate = gate_lease.enter_context(_expert_weight_lease(store, "W_gate", start, stop, rows))
                     if prefetch is not None:
                         prefetch("W_up", start, stop)
-                    gate = _grouped_linear(rows, w_gate, local_offsets, ctx.forward_backend)
+                    gate = _grouped_linear(rows, w_gate, local_offsets, ctx.forward_backend, local_boundaries)
                     w_up = up_lease.enter_context(_expert_weight_lease(store, "W_up", start, stop, rows))
                     if prefetch is not None:
                         prefetch("W_down", start, stop)
-                    up = _grouped_linear(rows, w_up, local_offsets, ctx.forward_backend)
+                    up = _grouped_linear(rows, w_up, local_offsets, ctx.forward_backend, local_boundaries)
                 with _expert_weight_lease(store, "W_down", start, stop, rows) as w_down:
                     if prefetch is not None and index + 1 < len(segments):
                         next_segment = segments[index + 1]
@@ -1614,19 +1853,31 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                             MAGI2_FUSED_GATE_UP if store.has_fused_gate_up else "W_gate",
                             next_segment.group_start, next_segment.group_stop,
                         )
-                    grad_hidden = _grouped_linear_dx(grad_rows, w_down, local_offsets, ctx.dx_backend)
+                    grad_hidden = _grouped_linear_dx(
+                        grad_rows, w_down, local_offsets, ctx.dx_backend, boundaries=local_boundaries
+                    )
                 del w_down
                 grad_gate, grad_up = _swiglu7_backward(gate, up, grad_hidden, backend=ctx.activation_backend)
                 if store.has_fused_gate_up:
                     grad_x = _grouped_linear_dx(
-                        torch.cat((grad_gate, grad_up), dim=-1), w_gate_up, local_offsets, ctx.dx_backend
+                        torch.cat((grad_gate, grad_up), dim=-1),
+                        w_gate_up,
+                        local_offsets,
+                        ctx.dx_backend,
+                        boundaries=local_boundaries,
                     )
                     del w_gate_up
                 else:
-                    grad_x = _grouped_linear_dx(grad_gate, w_gate, local_offsets, ctx.dx_backend)
+                    grad_x = _grouped_linear_dx(
+                        grad_gate, w_gate, local_offsets, ctx.dx_backend, boundaries=local_boundaries
+                    )
                     del w_gate
                     gate_lease.close()
-                    grad_x.add_(_grouped_linear_dx(grad_up, w_up, local_offsets, ctx.dx_backend))
+                    grad_x.add_(
+                        _grouped_linear_dx(
+                            grad_up, w_up, local_offsets, ctx.dx_backend, boundaries=local_boundaries
+                        )
+                    )
                     del w_up
             grad_segments.append(grad_x)
             del gate, up, grad_hidden, grad_gate, grad_up
@@ -1636,7 +1887,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
             grad_input = grad_segments[0]
         else:
             grad_input = torch.cat(grad_segments, dim=0)
-        return grad_input, None, None, None, None, None
+        return (grad_input, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
 def _segment_routed_projection(
@@ -1679,8 +1930,11 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
         sorted_rows: torch.Tensor,
         store: Magi2Nf4ExpertStore | _ActiveExpertGroups,
         activation_backend: str,
+        boundaries: list[int] | None = None,
     ) -> torch.Tensor:
-        segments = _packed_group_segments(offsets, max_groups=_expert_group_span(store, x_rows), routed=True)
+        segments = _packed_group_segments(
+            offsets, max_groups=_expert_group_span(store, x_rows), routed=True, boundaries=boundaries,
+        )
         outputs: list[torch.Tensor] = []
         prefetch = _expert_projection_prefetch(store, x_rows)
         segments = tuple((segment, rows) for segment, rows in segments if segment.row_count)
@@ -1811,7 +2065,7 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
                     del w_up
             grad_input.index_add_(0, local_rows.to(torch.int64), grad_grouped)
             del gate, up, grad_hidden, grad_gate, grad_up, grad_grouped
-        return grad_input, None, None, None, None
+        return (grad_input, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
 class _Magi2RelayExecutor:
@@ -1880,11 +2134,13 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         persistent_packed: bool = False,
         packed_graph_cache_size: int = 0,
         paged_graph_provider: Any | None = None,
+        device_group_offsets: bool = False,
     ) -> None:
         super().__init__(
             plan,
             token_chunk_size=token_chunk_size,
             activation_backend=activation_backend,
+            device_group_offsets=device_group_offsets,
         )
         self.expert_autograd = str(expert_autograd)
         if self.expert_autograd not in {"standard", "segmented_recompute", "relay_per_expert"}:
@@ -2014,21 +2270,28 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         offsets: torch.Tensor,
         forward_backend: str,
         dx_backend: str,
+        *, offset_table: DeviceGroupOffsetTable | None = None,
     ) -> torch.Tensor:
-        store, offsets = _packed_expert_layout(self._store(module), offsets)
+        store, offsets = _packed_expert_layout(self._store(module), offsets, offset_table)
         if self.fused_formats:
             forward_backend = self.fused_backend
-        return _QuantizedGroupedExpertLinear.apply(
-            x_sorted, offsets, store, key, forward_backend, dx_backend
+        args = (x_sorted, offsets, store, key, forward_backend, dx_backend)
+        return (
+            _QuantizedGroupedExpertLinear.apply(*args) if offset_table is None
+            else _QuantizedGroupedExpertLinear.apply(*args, offset_table)
         )
 
-    def _project_gate_up(self, module, x_sorted, offsets, forward_backend, dx_backend):
-        store, offsets = _packed_expert_layout(self._store(module), offsets)
+    def _project_gate_up(
+        self, module, x_sorted, offsets, forward_backend, dx_backend,
+        *, offset_table: DeviceGroupOffsetTable | None = None,
+    ):
+        store, offsets = _packed_expert_layout(self._store(module), offsets, offset_table)
         if self.fused_formats:
             forward_backend = self.fused_backend
         keys = (MAGI2_FUSED_GATE_UP,) if store.has_fused_gate_up else ("W_gate", "W_up")
+        extra = () if offset_table is None else (offset_table,)
         projections = tuple(
-            _QuantizedGroupedExpertLinear.apply(x_sorted, offsets, store, key, forward_backend, dx_backend)
+            _QuantizedGroupedExpertLinear.apply(x_sorted, offsets, store, key, forward_backend, dx_backend, *extra)
             for key in keys
         )
         return projections[0].chunk(2, dim=-1) if store.has_fused_gate_up else projections
@@ -2039,6 +2302,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         x_heads: torch.Tensor,
         topk_probs: torch.Tensor,
         topk_indices: torch.Tensor,
+        *, offset_table: DeviceGroupOffsetTable | None = None,
     ) -> torch.Tensor:
         from mirai.core.moe.runtime.routed_gemm_triton import (
             routed_weighted_projection,
@@ -2057,11 +2321,21 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         ).expand_as(topk_indices).reshape(-1)
         order = flat_experts.argsort(stable=True)
         sorted_rows = assignment_to_row.index_select(0, order)
-        offsets = torch.bincount(flat_experts, minlength=groups).cumsum(0).to(torch.int32)
+        if offset_table is None and self.device_group_offsets:
+            offset_table = build_device_group_offsets(flat_experts, groups)
+        offsets = (
+            offset_table.offsets if offset_table is not None
+            else torch.bincount(flat_experts, minlength=groups).cumsum(0).to(torch.int32)
+        )
+        if offset_table is not None:
+            offset_table.start_host_boundary_copy()
         x_rows = x_heads.reshape(tokens * num_heads, d_head)
-        store, offsets = _packed_expert_layout(self._store(module), offsets)
+        store, offsets = _packed_expert_layout(self._store(module), offsets, offset_table)
         output = x_rows.new_zeros((tokens * num_heads, d_head))
-        segments = _packed_group_segments(offsets, max_groups=_expert_group_span(store, x_rows), routed=True)
+        segments = _packed_group_segments(
+            offsets, max_groups=_expert_group_span(store, x_rows), routed=True,
+            boundaries=_projection_boundaries(offset_table, store),
+        )
         prefetch = _expert_projection_prefetch(store, x_rows)
         segments = tuple((segment, rows) for segment, rows in segments if segment.row_count)
         for index, (segment, max_group_rows) in enumerate(segments):
@@ -2125,6 +2399,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         x_heads: torch.Tensor,
         topk_probs: torch.Tensor,
         topk_indices: torch.Tensor,
+        *, chunk_tables: tuple[DeviceGroupOffsetTable, DeviceGroupOffsetTable | None] | None = None,
     ) -> torch.Tensor:
         if self.expert_autograd == "relay_per_expert":
             return self._relay_routed_chunk(module, x_heads, topk_probs, topk_indices)
@@ -2139,17 +2414,17 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 and probe_backend("persistent", device=x_heads.device).available
             )
             if supported:
+                options = {"offset_table": chunk_tables[0]} if chunk_tables is not None else {}
                 return self._routed_inference(
-                    module, x_heads, topk_probs, topk_indices
+                    module, x_heads, topk_probs, topk_indices, **options,
                 )
             if self.plan.routed_gemm == "triton":
                 raise Magi2GroupedMoEPolicyError(
                     "memory.moe_routed_gemm='triton' with packed experts requires "
                     "BF16 CUDA activations and the routed Triton backend."
                 )
-        return super()._execute_routed_chunk(
-            module, x_heads, topk_probs, topk_indices
-        )
+        options = {"chunk_tables": chunk_tables} if chunk_tables is not None else {}
+        return super()._execute_routed_chunk(module, x_heads, topk_probs, topk_indices, **options)
 
     def _relay_routed_chunk(self, module, x_heads, topk_probs, topk_indices):
         from mirai.core.models.magi2_preview.expert_lora import Magi2ExpertLoRA
@@ -2195,7 +2470,9 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         offsets: torch.Tensor,
         forward_backend: str,
         dx_backend: str,
+        *, offset_table: DeviceGroupOffsetTable | None = None,
     ) -> torch.Tensor:
+        offset_table = self._boundary_table(offsets, offset_table)
         adapters = getattr(module, "_mirai_expert_lora", None)
         if self._paged_graph_provider is not None:
             if adapters is not None or getattr(module, "_mirai_expert_alias_indices", None) is not None:
@@ -2215,7 +2492,10 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         if adapters is not None:
             if self.fused_formats:
                 forward_backend = self.fused_backend
-            return self._expert_lora_features(module, x_heads, sorted_rows, offsets, forward_backend, dx_backend, adapters)
+            return self._expert_lora_features(
+                module, x_heads, sorted_rows, offsets, forward_backend, dx_backend, adapters,
+                offset_table=offset_table,
+            )
         if (
             self._packed_graph_cache is not None and x_heads.is_cuda and sorted_rows.numel()
             and not torch.is_grad_enabled() and not torch.cuda.is_current_stream_capturing()
@@ -2238,7 +2518,9 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
 
                 return self._packed_graph_cache.run(x_sorted, offsets, weights, execute)
         if self.fused_formats or forward_backend == "scaled_mm_fp4":
-            return super().branch_features(module, x_heads, sorted_rows, offsets, forward_backend, dx_backend)
+            return super().branch_features(
+                module, x_heads, sorted_rows, offsets, forward_backend, dx_backend, offset_table=offset_table,
+            )
         if self.plan.routed_gemm != "disabled":
             supported = (
                 x_heads.device.type == "cuda"
@@ -2249,7 +2531,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 tokens = int(x_heads.shape[0])
                 num_heads = int(x_heads.shape[1])
                 d_head = int(x_heads.shape[2])
-                store, offsets = _packed_expert_layout(self._store(module), offsets)
+                store, offsets = _packed_expert_layout(self._store(module), offsets, offset_table)
                 return self._segmented_expert_apply(
                     _SegmentedRoutedQuantizedExpertMlp,
                     x_heads.reshape(tokens * num_heads, d_head),
@@ -2257,6 +2539,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                     sorted_rows,
                     store,
                     self.activation_backend,
+                    _projection_boundaries(offset_table, store),
                 )
             if self.plan.routed_gemm == "triton":
                 raise Magi2GroupedMoEPolicyError(
@@ -2271,6 +2554,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 offsets,
                 forward_backend,
                 dx_backend,
+                offset_table=offset_table,
             )
         tokens = int(x_heads.shape[0])
         num_heads = int(x_heads.shape[1])
@@ -2309,8 +2593,10 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 forward_backend=forward_backend, dx_backend=dx_backend, activation_backend=self.activation_backend,
                 roofline_profile=self.cpu_roofline_profile,
                 cpu_fp8=self.cpu_fp8,
+                offset_table=offset_table,
             )
-        store, offsets = _packed_expert_layout(self._store(module), offsets)
+        store, offsets = _packed_expert_layout(self._store(module), offsets, offset_table)
+        boundaries = _projection_boundaries(offset_table, store)
         if torch.is_grad_enabled():
             return self._segmented_expert_apply(
                 _SegmentedQuantizedExpertMlp,
@@ -2320,10 +2606,12 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 forward_backend,
                 dx_backend,
                 self.activation_backend,
+                boundaries,
             )
         return run_segmented_grouped_expert_mlp(
             x_sorted,
             offsets,
+            boundaries=boundaries[1:] if boundaries is not None else None,
             materialize=lambda key, start, stop: store.materialize_segment(
                 key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device
             ),
@@ -2347,7 +2635,10 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 return operation.apply(*args)
         return operation.apply(*args)
 
-    def _expert_lora_features(self, module, x_heads, sorted_rows, offsets, forward_backend, dx_backend, adapters):
+    def _expert_lora_features(
+        self, module, x_heads, sorted_rows, offsets, forward_backend, dx_backend, adapters,
+        *, offset_table: DeviceGroupOffsetTable | None = None,
+    ):
         from contextlib import nullcontext
         from torch.utils.checkpoint import checkpoint
 
@@ -2358,7 +2649,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         store = self._store(module)
         selected = {key: set(adapter.active_expert_ids()) for key, adapter in adapters.items()}
         rows = x_heads.flatten(0, 1).index_select(0, sorted_rows)
-        boundaries = [0, *_grouped_boundaries(offsets)]
+        boundaries = offset_table.host_boundaries() if offset_table is not None else [0, *_grouped_boundaries(offsets)]
         outputs = []
         for group, (start, stop) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
             if start == stop:
@@ -2370,6 +2661,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 def project(key, x):
                     result = _QuantizedGroupedExpertLinear.apply(
                         x, bounds, active_store, key, forward_backend, dx_backend,
+                        None, x.shape[0] if offset_table is not None else None,
                     )
                     if expert in selected[key]:
                         result = result + adapters[key](x, expert_idx=expert)

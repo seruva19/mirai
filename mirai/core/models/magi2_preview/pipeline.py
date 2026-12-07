@@ -326,6 +326,24 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._packed_stream_online_lookahead_rank = int(
             getattr(memory_config, "packed_stream_online_lookahead_rank", 0)
         )
+        self._packed_stream_overlap_telemetry = bool(
+            getattr(memory_config, "packed_stream_overlap_telemetry", False)
+        )
+        self._packed_stream_persistent_wave_arena = bool(
+            getattr(memory_config, "packed_stream_persistent_wave_arena", False)
+        )
+        self._packed_stream_zero_copy_reads = bool(
+            getattr(memory_config, "packed_stream_zero_copy_reads", False)
+        )
+        self._packed_stream_cache_eviction = str(
+            getattr(memory_config, "packed_stream_cache_eviction", "lru") or "lru"
+        ).strip().lower()
+        self._packed_stream_cache_pinned_fraction = float(
+            getattr(memory_config, "packed_stream_cache_pinned_fraction", 0.0)
+        )
+        self._moe_device_group_offsets = bool(
+            getattr(memory_config, "moe_device_group_offsets", False)
+        )
         self._training_prefetch_runtime = None
         self._stream_expert_artifact = getattr(memory_config, "weight_residency_strategy", "disabled") == "stream_disk"
         self._retain_mapped_expert_buffers = (
@@ -1203,6 +1221,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             stream_cache_bytes=getattr(self, "_packed_stream_cache_bytes", 0),
             stream_staging_bytes=getattr(self, "_packed_stream_staging_bytes", None),
             stream_prefetch_depth=getattr(self, "_packed_stream_prefetch_depth", 0),
+            stream_overlap_telemetry=getattr(self, "_packed_stream_overlap_telemetry", False),
+            stream_persistent_wave_arena=getattr(self, "_packed_stream_persistent_wave_arena", False),
+            stream_zero_copy_reads=getattr(self, "_packed_stream_zero_copy_reads", False),
+            stream_cache_eviction=getattr(self, "_packed_stream_cache_eviction", "lru"),
+            stream_cache_pinned_fraction=getattr(self, "_packed_stream_cache_pinned_fraction", 0.0),
             require_native_nvfp4_layout=getattr(self, "_native_nvfp4_layout", False),
             nvfp4_scale_rule=getattr(self, "_nvfp4_scale_rule", "standard"),
             expected_pruning_digest=pruning_digest, expected_consolidation_digest=consolidation_digest,
@@ -1213,6 +1236,63 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             for store in self._expert_stores.values()
         ):
             raise ValueError("MAGI-2 packed artifact does not match the requested expert rotation.")
+        self._configure_overlap_telemetry_hooks(transformer)
+
+    def _clear_overlap_telemetry_hooks(self) -> None:
+        handles = getattr(self, "_overlap_telemetry_hooks", ())
+        for handle in handles:
+            handle.remove()
+        self._overlap_telemetry_hooks = ()
+        active_scopes = getattr(self, "_active_overlap_scopes", None)
+        if active_scopes:
+            while active_scopes:
+                scope = active_scopes.pop()
+                try:
+                    scope.__exit__(None, None, None)
+                except Exception:
+                    pass
+
+    def _configure_overlap_telemetry_hooks(self, transformer: Any) -> None:
+        self._clear_overlap_telemetry_hooks()
+        if not getattr(self, "_packed_stream_overlap_telemetry", False):
+            return
+        telemetry = None
+        for store in self._expert_stores.values():
+            view = getattr(store, "_packed_range_reader", None)
+            reader = getattr(view, "reader", None)
+            candidate = getattr(reader, "overlap_telemetry", None)
+            if candidate is not None:
+                telemetry = candidate
+                break
+        block = getattr(transformer, "block", None)
+        layers = getattr(block, "layers", None)
+        if telemetry is None or layers is None:
+            return
+        active_scopes: list[Any] = []
+        self._active_overlap_scopes = active_scopes
+        handles = []
+        for idx, layer in enumerate(layers):
+            block_id = f"block.layers.{idx}"
+
+            def _pre_hook(_mod: Any, inputs: tuple[Any, ...], _bid: str = block_id) -> None:
+                first = inputs[0] if inputs else None
+                stream = (
+                    torch.cuda.current_stream(first.device)
+                    if torch.is_tensor(first) and first.is_cuda
+                    else None
+                )
+                scope = telemetry.block_compute_scope(_bid, stream=stream)
+                scope.__enter__()
+                active_scopes.append(scope)
+
+            def _post_hook(_mod: Any, _inputs: tuple[Any, ...], _output: Any) -> None:
+                if active_scopes:
+                    scope = active_scopes.pop()
+                    scope.__exit__(None, None, None)
+
+            handles.append(layer.register_forward_pre_hook(_pre_hook))
+            handles.append(layer.register_forward_hook(_post_hook))
+        self._overlap_telemetry_hooks = tuple(handles)
 
     def save_packed_frozen_weight_state(
         self,
@@ -1428,6 +1508,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 persistent_packed=getattr(self, "_persistent_packed_experts", False),
                 packed_graph_cache_size=getattr(self, "_packed_graph_cache_size", 0),
                 paged_graph_provider=getattr(self, "_paged_expert_binding", None),
+                device_group_offsets=getattr(self, "_moe_device_group_offsets", False),
             )
         else:
             backend = Magi2GroupedMoEBackend(
@@ -1437,6 +1518,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 activation_backend=str(
                     getattr(policy, "moe_activation_backend", "torch")
                 ),
+                device_group_offsets=getattr(self, "_moe_device_group_offsets", False),
             )
         cache = getattr(self, "_expert_feature_cache", None)
         if cache is not None and getattr(cache, "enabled", False):
@@ -2299,6 +2381,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         try:
             prediction = self.transformer(*packed)
         finally:
+            active_scopes = getattr(self, "_active_overlap_scopes", None)
+            if active_scopes:
+                while active_scopes:
+                    scope = active_scopes.pop()
+                    try:
+                        scope.__exit__(None, None, None)
+                    except Exception:
+                        pass
             if prefetch_active:
                 runtime.finish_step(timestep_bin)
         video, audio_prediction = self.data_proxy.process_output(prediction)
