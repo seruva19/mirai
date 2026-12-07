@@ -2325,6 +2325,38 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
         return Magi2SageRuntime(self, config=config, split_factor=split_factor, epsilon=epsilon)
 
+    def build_layerwise_microbatch_adapter(self, trainer: Any) -> Any:
+        from mirai.core.models.compressed_weights.packed.packed_stream_gds import KvikioGdsReader
+        from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
+        from mirai.core.training.objectives.base import TrainingObjective
+        from mirai.core.training.training_policy import TrainingPolicy
+
+        if getattr(self, "_paged_expert_binding", None) is not None:
+            raise ValueError("Layer-wise MAGI-2 does not support paged expert residency.")
+        for store in self._expert_stores.values():
+            view = getattr(store, "_packed_range_reader", None)
+            reader = getattr(view, "reader", view)
+            if (
+                isinstance(reader, KvikioGdsReader)
+                or getattr(reader, "stream_backend", None) == "gds"
+                or getattr(reader, "_gds", None) is not None
+            ):
+                raise ValueError("Layer-wise MAGI-2 does not support GDS expert streaming.")
+        if getattr(self, "_sampler_graph_mode", "off") != "off":
+            raise ValueError("Layer-wise MAGI-2 does not support sampler graph mode.")
+        objective = getattr(trainer, "objective", None)
+        if isinstance(objective, TrainingObjective) and type(objective).predict is not TrainingObjective.predict:
+            raise ValueError("Layer-wise MAGI-2 requires a single prediction from the prepared microbatch.")
+        policies = getattr(getattr(trainer, "training_policies", None), "_policies", ())
+        for policy in policies:
+            if (
+                policy.claims_prediction()
+                or type(policy).before_forward is not TrainingPolicy.before_forward
+                or type(policy).prepared_loss is not TrainingPolicy.prepared_loss
+            ):
+                raise ValueError(f"Layer-wise MAGI-2 does not support training policy {policy.name!r}.")
+        return Magi2LayerwiseAdapter(self, trainer)
+
     def forward(self, noisy_latents: Any, timesteps: Any, text_embeds: Any, **kwargs: Any) -> Any:
         if getattr(self, "_sampler_graph_mode", "off") != "off":
             raise ValueError("MAGI sampler graph requires the native batched preview sampler.")

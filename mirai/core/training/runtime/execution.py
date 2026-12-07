@@ -109,6 +109,94 @@ def accumulate_training_gradients(
     fp4_seed: int | None = None,
     gradient_buffer: GradientBuffer | None = None,
 ) -> GradientAccumulationResult:
+    config = getattr(trainer, "config", None)
+    config_training = getattr(config, "training", None)
+    grad_accum_schedule = str(getattr(config_training, "grad_accum_schedule", "sequential")).strip().lower()
+    if grad_accum_schedule not in {"sequential", "layerwise"}:
+        raise ValueError(f"Unsupported training.grad_accum_schedule {grad_accum_schedule!r}.")
+    if grad_accum_schedule == "layerwise":
+        from mirai.core.training.runtime.layerwise_microbatch import (
+            LayerwiseMicrobatchConfig,
+            execute_layerwise_microbatches,
+        )
+
+        config_memory = getattr(config, "memory", None)
+        config_adapter = getattr(config, "adapter", None)
+        incompatible = {
+            "gradient_buffer": gradient_buffer is not None,
+            "in_backward_experts": in_backward_experts is not None,
+            "microbatch_weight_cache_bytes": microbatch_weight_cache_bytes != 0,
+            "gradient_cpu_offload": gradient_cpu_offload or gradient_cpu_offload_bitpack,
+            "fp4_training_recipe": getattr(config_training, "fp4_training_recipe", "off") != "off",
+            "backward_compaction_mode": getattr(config_training, "backward_compaction_mode", "off") != "off",
+            "prior_ratio": float(getattr(config_training, "prior_ratio", 0.0)) > 0.0,
+            "activation_compression": bool(getattr(config_training, "activation_compression", False)),
+            "activation_cpu_offload": bool(getattr(config_training, "activation_cpu_offload", False)),
+            "tape_sac": (
+                str(getattr(config_memory, "activation_checkpointing_policy", "standard")).strip().lower() == "tape_sac"
+                or getattr(trainer, "_tape_sac_controller", None) is not None
+            ),
+            "retain_graph": bool(getattr(config_training, "retain_graph", False)),
+            "adapter.type=selected_expert": str(getattr(config_adapter, "type", "")).strip().lower() == "selected_expert",
+            "unified_paged_vram_pool": bool(getattr(config_memory, "unified_paged_vram_pool", False)),
+            "packed_stream_gds": (
+                bool(getattr(config_memory, "packed_stream_gds", False))
+                or str(getattr(config_memory, "weight_residency_strategy", "")).strip().lower() == "gds"
+                or str(getattr(config_memory, "packed_stream_backend", "")).strip().lower() == "gds"
+                or bool(getattr(config_memory, "packed_stream_gds_batch_depth", 0))
+            ),
+        }
+        for name, enabled in incompatible.items():
+            if enabled:
+                raise ValueError(f"training.grad_accum_schedule='layerwise' is incompatible with {name}.")
+        pipeline = getattr(trainer, "pipeline", None)
+        build_adapter = getattr(pipeline, "build_layerwise_microbatch_adapter", None)
+        adapter = build_adapter(trainer) if callable(build_adapter) else None
+        if adapter is None:
+            raise ValueError("The active model family does not support training.grad_accum_schedule='layerwise'.")
+
+        def check_diagnostics(diagnostics: Any) -> dict[str, Any]:
+            guard = enforce_expert_touch_guard(
+                diagnostics, mode=expert_touch_guard_mode, max_fraction=expert_touch_max_fraction
+            )
+            if guard.observed_fraction is None:
+                return {}
+            return {
+                "moe_expert_touch_fraction": guard.observed_fraction,
+                "moe_expert_touch_exceeded": guard.exceeded,
+            }
+
+        try:
+            last_metrics, non_finite_loss, _ = execute_layerwise_microbatches(
+                adapter=adapter,
+                grad_accum=grad_accum,
+                build_batch=build_batch,
+                params=params,
+                config=LayerwiseMicrobatchConfig(
+                    window=int(getattr(config_training, "layerwise_microbatch_window", 0)),
+                    boundary_codec=str(getattr(config_training, "layerwise_boundary_codec", "bf16")),
+                    boundary_budget_gib=float(getattr(config_training, "layerwise_boundary_budget_gib", 0.0)),
+                    vram_tail_layers=int(getattr(config_training, "layerwise_vram_tail_layers", 0)),
+                    rng_mode=str(getattr(config_training, "layerwise_rng_mode", "strict_rng_free")),
+                ),
+                on_forward_started=on_forward_started,
+                on_forward_completed=on_forward_completed,
+                on_backward_started=on_backward_started,
+                on_backward_completed=on_backward_completed,
+                on_microstep_completed=on_microstep_completed,
+                finish_backward_offloads=finish_backward_offloads,
+                on_diagnostics_check=check_diagnostics,
+                to_scalar=to_python_scalar,
+                to_list_fn=to_list,
+                to_json_fn=to_jsonable,
+            )
+        except RuntimeError as exc:
+            if callable(oom_error_predicate) and oom_error_predicate(exc):
+                report_fatal_training_error(exc)
+                raise SystemExit(oom_guidance_message(original_error=str(exc))) from exc
+            raise
+        return GradientAccumulationResult(last_metrics, 0, non_finite_loss=non_finite_loss)
+
     gradient_offload_ops = 0
     if gradient_buffer is not None and (int(grad_accum) != 1 or gradient_cpu_offload or in_backward_experts is not None or fp4_seed is not None):
         raise ValueError("Prepared gradient buffers require one unscaled, device-resident backward.")

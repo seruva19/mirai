@@ -2512,7 +2512,9 @@
       "optimized": true,
       "reference_path": "mirai/core/models/flashinfer_dit_ops.py",
       "readme_claim": "FlashInfer NVFP4 attention",
-      "readme_claims": ["FlashInfer QK RMSNorm/RoPE"],
+      "readme_claims": [
+        "FlashInfer QK RMSNorm/RoPE"
+      ],
       "provenance": "https://docs.flashinfer.ai/api/diffusion_ops.html",
       "promotion_evidence": ""
     },
@@ -3392,7 +3394,9 @@
       "optimized": true,
       "reference_path": "mirai/core/training/residency/unified_paged_pool.py",
       "readme_claim": "Bounded paged residency reference",
-      "readme_claims": ["Paged packed expert inference"],
+      "readme_claims": [
+        "Paged packed expert inference"
+      ],
       "provenance": "https://arxiv.org/abs/2609.12978; https://arxiv.org/abs/2610.40305; https://arxiv.org/abs/2606.21868",
       "promotion_evidence": ""
     },
@@ -9079,6 +9083,53 @@
       "optimized": true,
       "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
       "readme_claim": "Device-side MoE group offset tables",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "layerwise_microbatch_accumulation",
+      "kind": "generic",
+      "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "LayerwiseMicrobatchAdapter",
+        "LayerwiseMicrobatchConfig",
+        "LayerwiseBoundaryStore",
+        "RoutingRecord",
+        "execute_layerwise_microbatches"
+      ],
+      "config_keys": [
+        "training.grad_accum_schedule",
+        "training.layerwise_microbatch_window",
+        "training.layerwise_boundary_codec",
+        "training.layerwise_boundary_budget_gib",
+        "training.layerwise_vram_tail_layers",
+        "training.layerwise_rng_mode"
+      ],
+      "disabled_config": {
+        "training.grad_accum_schedule": "sequential",
+        "training.layerwise_microbatch_window": 0,
+        "training.layerwise_boundary_codec": "bf16",
+        "training.layerwise_boundary_budget_gib": 0.0,
+        "training.layerwise_vram_tail_layers": 0,
+        "training.layerwise_rng_mode": "strict_rng_free"
+      },
+      "contract_paths": [
+        "tests/test_layerwise_microbatch_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Layer-wise microbatch accumulation",
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""

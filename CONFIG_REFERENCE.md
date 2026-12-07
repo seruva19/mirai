@@ -3266,6 +3266,48 @@ checkpoint-bound configuration determine the budget after resume.
 
 Grad-accum steps ([`runtime/execution.py`](mirai/core/training/runtime/execution.py)).
 
+### `grad_accum_schedule`
+
+- **Type / default:** str / `"sequential"`
+- **Allowed:** `sequential`, `layerwise`
+
+Selects how microbatch gradients are accumulated. `sequential` preserves the standard forward/backward order. `layerwise` is an experimental, default-off schedule supported only by providers that implement the layer-wise adapter contract: it records layer-boundary activations for a window of microbatches during a no-gradient forward pass, recomputes layers in reverse order with the recorded routing decisions, then replays any trainable prologue. The schedule requires deterministic provider replay and fails closed for unsupported model families or incompatible execution modes. It currently rejects `adapter.type="selected_expert"`, `optimizer.in_backward_expert_step=true`, `training.gradient_cpu_offload=true`, `training.prior_ratio>0` and regularization batches, `training.activation_compression=true`, `training.activation_cpu_offload=true`, `memory.activation_checkpointing_policy="tape_sac"`, non-`off` FP4 training recipes, non-`off` backward compaction, `memory.microbatch_weight_cache=true`, `memory.unified_paged_vram_pool=true`, and GDS packed streaming. It is implemented by [`runtime/layerwise_microbatch.py`](mirai/core/training/runtime/layerwise_microbatch.py); no quality, latency, or memory advantage is claimed.
+
+### `layerwise_microbatch_window`
+
+- **Type / default:** int / `0`
+- **Allowed / range:** integer `>= 0`; when layer-wise accumulation is enabled and the value is positive, `1 <= window <= gradient_accumulation`
+
+Number of microbatches held in one layer-wise boundary window. `0` uses the full `training.gradient_accumulation` count as one window. Smaller positive values bound the number of stored boundary sets at the cost of additional windows. The key is inert when `training.grad_accum_schedule="sequential"`.
+
+### `layerwise_boundary_codec`
+
+- **Type / default:** str / `"bf16"`
+- **Allowed:** `bf16`, `int8_block256`
+
+Storage codec for host-resident layer-boundary activations. `bf16` stores the exact BF16 boundary values. `int8_block256` applies blockwise INT8 quantization with 256 values per block and FP32 scales; this is a lossy recompute boundary and must be evaluated for the intended workload. The key is inert when layer-wise accumulation is disabled.
+
+### `layerwise_boundary_budget_gib`
+
+- **Type / default:** float / `0.0`
+- **Allowed / range:** finite value `>= 0`
+
+Host-memory budget in GiB for one layer-wise boundary window. `0` derives a conservative budget from the cgroup memory limit when available, otherwise from the built-in host-memory ceiling. Phase P estimates the window requirement before capture and fails closed when the estimate exceeds the budget. The key is inert when layer-wise accumulation is disabled.
+
+### `layerwise_vram_tail_layers`
+
+- **Type / default:** int / `0`
+- **Allowed / range:** integer `>= 0`
+
+Number of trailing transformer layers whose boundary activations remain on the compute device instead of counting against host-boundary storage. Values larger than the layer count are clamped by the runtime to the layer count. The key is inert when layer-wise accumulation is disabled.
+
+### `layerwise_rng_mode`
+
+- **Type / default:** str / `"strict_rng_free"`
+- **Allowed:** `strict_rng_free`, `per_microbatch_fork`
+
+RNG contract for layer-wise execution. `strict_rng_free` requires every captured layer forward to leave the CPU/CUDA RNG state unchanged and raises if stochastic work is detected. `per_microbatch_fork` records the RNG state before each microbatch layer forward and restores it during recompute, then restores the caller state after that microbatch replay. Providers must still replay identical routing decisions. The key is inert when layer-wise accumulation is disabled.
+
 ### `max_steps`
 
 - **Type:** int

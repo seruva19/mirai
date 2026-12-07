@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from mirai.core.training.residency.tensor_residency import ImmutableModuleResidency, PinnedHostStagingPool
 from mirai.core.training.residency.h2d_ring_residency import FlatRingResidencyPool
@@ -91,6 +92,7 @@ class BlockSwapManager:
         self.gpu_blocks = len(self._plan.resident_blocks)
         self.events: list[BlockSwapEvent] = []
         self._prefetch_q: deque[int] = deque()
+        self._held_layers: set[int] = set()
         self._units: dict[int, ImmutableModuleResidency] = {}
         self._device: Any | None = None
         self._transfer_stream: Any | None = None
@@ -262,6 +264,8 @@ class BlockSwapManager:
                     block_index: int = index,
                 ) -> None:
                     self._backward_active = True
+                    if block_index in self._held_layers:
+                        return
                     # Head swap blocks are needed first in the NEXT forward; keep
                     # them resident across the bwd->fwd (step) turn instead of
                     # evicting and immediately re-fetching.
@@ -281,7 +285,7 @@ class BlockSwapManager:
                 )
                 if self.uses_routed_experts:
                     self._routed_entry_hooks.append(module.register_forward_pre_hook(
-                        lambda _module, _args, idx=index: self._wait_for_block(idx)
+                        lambda _module, _args, idx=index: self._wait_for_block(idx) if idx not in self._held_layers else None
                     ))
 
     def reset_step(self) -> None:
@@ -311,6 +315,7 @@ class BlockSwapManager:
         residency plan remain intact so a later ``bind`` can restore the stage.
         """
 
+        self._held_layers.clear()
         device = self._device
         if (
             torch is not None
@@ -393,9 +398,33 @@ class BlockSwapManager:
             if event is not None:
                 self._prefetch_events[nxt] = event
 
+    def hold_layer_residency(self, block_idx: int) -> AbstractContextManager[None]:
+        return self._hold_layer_residency(int(block_idx))
+
+    @contextmanager
+    def _hold_layer_residency(self, idx: int) -> Iterator[None]:
+        if idx in self._held_layers:
+            yield
+            return
+        self.before_block(idx)
+        self._held_layers.add(idx)
+        try:
+            if self.uses_routed_experts and not self._is_resident(idx):
+                self._wait_for_block(idx)
+            yield
+        finally:
+            self._held_layers.discard(idx)
+            self.after_block(idx)
+
+    def prefetch_block(self, block_idx: int) -> None:
+        if self.mode == "async":
+            self._prefetch_one(int(block_idx))
+
     def before_block(self, block_idx: int) -> None:
-        self._check_memory_headroom(f"block {int(block_idx)} swap-in")
         idx = int(block_idx)
+        if idx in self._held_layers:
+            return
+        self._check_memory_headroom(f"block {idx} swap-in")
         if idx < 0 or idx >= self.total_blocks:
             raise IndexError(idx)
         if self._is_resident(idx):
@@ -440,7 +469,7 @@ class BlockSwapManager:
 
     def after_block(self, block_idx: int) -> None:
         idx = int(block_idx)
-        if self._is_resident(idx) or (self.uses_routed_experts and idx not in self._units):
+        if idx in self._held_layers or self._is_resident(idx) or (self.uses_routed_experts and idx not in self._units):
             return
         self.events.append(BlockSwapEvent(kind="swap_out", block_idx=idx))
         # Tail swap blocks are needed FIRST in backward; keep them resident

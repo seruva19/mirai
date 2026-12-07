@@ -1,0 +1,745 @@
+"""CPU contracts for layer-wise microbatch gradient accumulation."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
+import math
+from types import SimpleNamespace
+from typing import Any, Iterator
+from unittest import mock
+
+import pytest
+import torch
+from torch import nn
+
+from mirai.config.schema import TrainingConfig
+from mirai.core.training.runtime.execution import accumulate_training_gradients
+from mirai.core.training.runtime.layerwise_microbatch import (
+    LayerwiseBoundaryStore,
+    LayerwiseMicrobatchConfig,
+    RoutingRecord,
+    execute_layerwise_microbatches,
+)
+
+
+@dataclass
+class SyntheticCondition:
+    cond: torch.Tensor
+
+
+@dataclass
+class SyntheticLossResult:
+    loss: torch.Tensor
+    loss_pre_accum: torch.Tensor
+    diagnostics: dict[str, Any]
+
+
+class SyntheticBlock(nn.Module):
+    def __init__(self, dim: int, rank: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(dim, dim), requires_grad=False)
+        self.lora_a = nn.Parameter(torch.empty(rank, dim))
+        self.lora_b = nn.Parameter(torch.empty(dim, rank))
+
+
+class SyntheticLayerwiseModel(nn.Module):
+    def __init__(self, *, num_layers: int = 4, dim: int = 16, rank: int = 2, stochastic: bool = False) -> None:
+        super().__init__()
+        self.dim = dim
+        self.stochastic = stochastic
+        self.prologue_weight = nn.Parameter(torch.empty(dim, dim))
+        self.cond_scale = nn.Parameter(torch.empty(dim))
+        self.blocks = nn.ModuleList(SyntheticBlock(dim, rank) for _ in range(num_layers))
+        self.head_weight = nn.Parameter(torch.empty(dim, dim))
+        self.reset_deterministic_parameters()
+
+    def reset_deterministic_parameters(self) -> None:
+        with torch.no_grad():
+            for index, parameter in enumerate(self.parameters()):
+                if parameter.ndim == 0:
+                    continue
+                parameter.normal_(mean=0.0, std=0.02, generator=torch.Generator().manual_seed(1000 + index))
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        return [parameter for parameter in self.parameters() if parameter.requires_grad]
+
+    def prologue(self, batch: dict[str, Any]) -> tuple[torch.Tensor, SyntheticCondition]:
+        hidden = batch["x"].float() @ self.prologue_weight.float().T
+        cond = batch["cond"].float() * self.cond_scale.float()
+        return hidden, SyntheticCondition(cond=cond)
+
+    def forward_block(self, layer_idx: int, hidden: torch.Tensor, condition: SyntheticCondition) -> torch.Tensor:
+        block = self.blocks[layer_idx]
+        base = hidden @ block.weight.float().T
+        lora = (hidden @ block.lora_a.float().T) @ block.lora_b.float().T
+        noise = torch.randn_like(hidden) * 0.01 if self.stochastic else 0.0
+        return hidden + 0.125 * torch.tanh(base + lora + condition.cond + noise)
+
+    def epilogue_loss(
+        self,
+        hidden: torch.Tensor,
+        condition: SyntheticCondition,
+        batch: dict[str, Any],
+        *,
+        grad_accum: int,
+    ) -> SyntheticLossResult:
+        prediction = hidden @ self.head_weight.float().T + condition.cond
+        pre_accum = (prediction - batch["target"].float()).square().mean()
+        return SyntheticLossResult(
+            loss=pre_accum / int(grad_accum),
+            loss_pre_accum=pre_accum.detach(),
+            diagnostics={},
+        )
+
+    def sequential_forward_loss(self, batch: dict[str, Any], *, grad_accum: int) -> torch.Tensor:
+        hidden, condition = self.prologue(batch)
+        for layer_idx in range(len(self.blocks)):
+            hidden = self.forward_block(layer_idx, hidden, condition)
+        return self.epilogue_loss(hidden, condition, batch, grad_accum=grad_accum).loss
+
+
+class SyntheticLayerwiseAdapter:
+    def __init__(self, model: SyntheticLayerwiseModel, *, mutate_input: bool = False, fail_replay: bool = False) -> None:
+        self.model = model
+        self.mutate_input = mutate_input
+        self.fail_replay = fail_replay
+        self.entries: list[int] = []
+        self.exits: list[int] = []
+        self.release_count = 0
+        self.prologue_device = torch.device("cpu")
+
+    def num_layers(self) -> int:
+        return len(self.model.blocks)
+
+    def has_trainable_prologue(self) -> bool:
+        return True
+
+    def prologue(self, batch: dict[str, Any], *, requires_grad: bool) -> tuple[torch.Tensor, SyntheticCondition]:
+        _ = requires_grad
+        return self.model.prologue(batch)
+
+    def forward_layer(
+        self,
+        layer_idx: int,
+        hidden: torch.Tensor,
+        cond_state: SyntheticCondition,
+        *,
+        record_routing: bool = False,
+        replay_routing: RoutingRecord | None = None,
+    ) -> tuple[torch.Tensor, RoutingRecord | None]:
+        if self.fail_replay and not record_routing and replay_routing is not None and layer_idx == self.num_layers() - 1:
+            raise RuntimeError("synthetic replay failure")
+        if self.mutate_input and record_routing:
+            hidden.add_(0.01)
+        output = self.model.forward_block(layer_idx, hidden, cond_state)
+        if not record_routing:
+            return output, None
+        return output, RoutingRecord(layer_idx=layer_idx, microbatch_idx=0)
+
+    def epilogue_and_loss(
+        self,
+        hidden_last: torch.Tensor,
+        cond_state: SyntheticCondition,
+        batch: dict[str, Any],
+        *,
+        grad_accum: int,
+    ) -> SyntheticLossResult:
+        return self.model.epilogue_loss(hidden_last, cond_state, batch, grad_accum=grad_accum)
+
+    def grad_cond_tensors(self, condition: SyntheticCondition) -> list[torch.Tensor]:
+        return [condition.cond]
+
+    @contextmanager
+    def enter_layer_residency(self, layer_idx: int, active_experts: frozenset[int] | None = None) -> Iterator[None]:
+        _ = active_experts
+        self.entries.append(int(layer_idx))
+        try:
+            yield
+        finally:
+            self.exits.append(int(layer_idx))
+
+    def prefetch_layer(self, layer_idx: int, active_experts: frozenset[int] | None = None) -> None:
+        _ = layer_idx, active_experts
+
+    def release_step_leases(self) -> None:
+        self.release_count += 1
+
+
+def make_batches(count: int, *, dim: int = 16, nonfinite_index: int | None = None) -> list[dict[str, torch.Tensor]]:
+    batches = []
+    for index in range(count):
+        generator = torch.Generator().manual_seed(200 + index)
+        batches.append(
+            {
+                "x": torch.randn(5, dim, generator=generator),
+                "cond": torch.randn(dim, generator=generator),
+                "target": torch.randn(5, dim, generator=generator),
+                "nonfinite": torch.tensor(float(index == nonfinite_index)),
+            }
+        )
+    return batches
+
+
+def zero_grads(model: nn.Module) -> None:
+    for parameter in model.parameters():
+        parameter.grad = None
+
+
+def run_layerwise(
+    model: SyntheticLayerwiseModel,
+    batches: list[dict[str, torch.Tensor]],
+    *,
+    window: int,
+    codec: str = "bf16",
+    tail_layers: int = 0,
+    rng_mode: str = "strict_rng_free",
+    adapter: SyntheticLayerwiseAdapter | None = None,
+    budget_gib: float = 0.0,
+):
+    adapter = adapter or SyntheticLayerwiseAdapter(model)
+    params = model.trainable_parameters()
+    result = execute_layerwise_microbatches(
+        adapter=adapter,
+        grad_accum=len(batches),
+        build_batch=lambda index: batches[index],
+        params=params,
+        config=LayerwiseMicrobatchConfig(
+            window=window,
+            boundary_codec=codec,
+            boundary_budget_gib=budget_gib,
+            vram_tail_layers=tail_layers,
+            rng_mode=rng_mode,
+        ),
+    )
+    return adapter, result
+
+
+def run_sequential(model: SyntheticLayerwiseModel, batches: list[dict[str, torch.Tensor]]) -> None:
+    for batch in batches:
+        model.sequential_forward_loss(batch, grad_accum=len(batches)).backward()
+
+
+def assert_parameter_gradients_equal(reference: nn.Module, candidate: nn.Module) -> None:
+    reference_grads = {
+        name: parameter.grad for name, parameter in reference.named_parameters() if parameter.requires_grad
+    }
+    candidate_grads = {
+        name: parameter.grad for name, parameter in candidate.named_parameters() if parameter.requires_grad
+    }
+    assert reference_grads.keys() == candidate_grads.keys()
+    mismatched = [
+        name
+        for name, reference in reference_grads.items()
+        if reference is None or candidate_grads[name] is None or not torch.equal(reference, candidate_grads[name])
+    ]
+    assert not mismatched, mismatched
+
+
+def make_model_pair(**kwargs: Any) -> tuple[SyntheticLayerwiseModel, SyntheticLayerwiseModel]:
+    torch.manual_seed(73)
+    reference = SyntheticLayerwiseModel(**kwargs)
+    candidate = deepcopy(reference)
+    return reference, candidate
+
+
+def optimizer_step(model: nn.Module, optimizer: torch.optim.AdamW, accumulate) -> None:
+    optimizer.zero_grad(set_to_none=True)
+    accumulate()
+    optimizer.step()
+
+
+@pytest.mark.parametrize("window", [1, 2, 4])
+def test_synthetic_layerwise_matches_sequential_gradients_and_optimizer_roundtrip(window: int) -> None:
+    reference, candidate = make_model_pair()
+    batches = make_batches(4)
+
+    zero_grads(reference)
+    zero_grads(candidate)
+    run_sequential(reference, batches)
+    adapter, (metrics_result, non_finite, metrics) = run_layerwise(candidate, batches, window=window)
+    assert not non_finite
+    assert metrics.windows == math.ceil(4 / window)
+    assert metrics.layer_residency_entries == 2 * 4 * math.ceil(4 / window)
+    assert adapter.entries == adapter.exits
+    assert len(adapter.entries) == metrics.layer_residency_entries
+    assert metrics_result["diagnostics"]["layerwise_layer_residency_entries"] == metrics.layer_residency_entries
+    assert_parameter_gradients_equal(reference, candidate)
+
+    reference_optimizer = torch.optim.AdamW(reference.trainable_parameters(), lr=0.01)
+    candidate_optimizer = torch.optim.AdamW(candidate.trainable_parameters(), lr=0.01)
+    zero_grads(reference)
+    zero_grads(candidate)
+    for _step in range(2):
+        optimizer_step(reference, reference_optimizer, lambda: run_sequential(reference, batches))
+        optimizer_step(
+            candidate,
+            candidate_optimizer,
+            lambda: run_layerwise(candidate, batches, window=window),
+        )
+    for (reference_name, reference_value), (candidate_name, candidate_value) in zip(
+        reference.state_dict().items(), candidate.state_dict().items()
+    ):
+        assert reference_name == candidate_name
+        assert torch.equal(reference_value, candidate_value), reference_name
+
+    reference_state = deepcopy(reference.state_dict())
+    reference_optimizer_state = deepcopy(reference_optimizer.state_dict())
+    candidate_state = deepcopy(candidate.state_dict())
+    candidate_optimizer_state = deepcopy(candidate_optimizer.state_dict())
+    restored_reference, restored_candidate = make_model_pair()
+    restored_reference.load_state_dict(reference_state)
+    restored_candidate.load_state_dict(candidate_state)
+    restored_reference_optimizer = torch.optim.AdamW(restored_reference.trainable_parameters(), lr=0.01)
+    restored_candidate_optimizer = torch.optim.AdamW(restored_candidate.trainable_parameters(), lr=0.01)
+    restored_reference_optimizer.load_state_dict(reference_optimizer_state)
+    restored_candidate_optimizer.load_state_dict(candidate_optimizer_state)
+    optimizer_step(restored_reference, restored_reference_optimizer, lambda: run_sequential(restored_reference, batches))
+    optimizer_step(
+        restored_candidate,
+        restored_candidate_optimizer,
+        lambda: run_layerwise(restored_candidate, batches, window=window),
+    )
+    for name, reference_value in restored_reference.state_dict().items():
+        assert torch.equal(reference_value, restored_candidate.state_dict()[name]), name
+
+
+def test_int8_boundary_codec_accuracy_and_host_byte_reduction() -> None:
+    torch.manual_seed(91)
+    sample = (torch.randn(5, 16) * 0.25).bfloat16()
+    store = LayerwiseBoundaryStore(num_layers=1, window=1, codec="int8_block256", budget_gib=1.0)
+    store.save(0, 0, sample)
+    restored = store.pop(0, 0)
+    quantization_error = (restored.float() - sample.float()).abs()
+    assert quantization_error.max() <= 0.004
+    assert restored.dtype == sample.dtype
+    assert restored.shape == sample.shape
+
+    bf16_model, int8_model = make_model_pair()
+    batches = make_batches(4)
+    _, (_, _, bf16_metrics) = run_layerwise(bf16_model, batches, window=4, codec="bf16")
+    _, (_, _, int8_metrics) = run_layerwise(int8_model, batches, window=4, codec="int8_block256")
+    assert 0 < int8_metrics.peak_boundary_host_bytes < bf16_metrics.peak_boundary_host_bytes
+
+
+def test_vram_tail_layers_reduce_host_boundary_bytes_proportionally() -> None:
+    base_model, tail_model = make_model_pair()
+    batches = make_batches(4)
+    _, (_, _, base_metrics) = run_layerwise(base_model, batches, window=4, tail_layers=0)
+    _, (_, _, tail_metrics) = run_layerwise(tail_model, batches, window=4, tail_layers=1)
+    assert tail_metrics.peak_boundary_host_bytes * 4 == base_metrics.peak_boundary_host_bytes * 3
+
+
+def test_in_place_input_mutation_fails_closed_and_releases_leases() -> None:
+    model = SyntheticLayerwiseModel()
+    parameter = model.head_weight
+    parameter.grad = torch.ones_like(parameter)
+    adapter = SyntheticLayerwiseAdapter(model, mutate_input=True)
+    with pytest.raises(RuntimeError, match="mutated its input activation in-place"):
+        run_layerwise(model, make_batches(2), window=2, adapter=adapter)
+    assert adapter.release_count == 1
+    assert parameter.grad is None
+
+
+def test_strict_rng_free_rejects_stochastic_layers_and_fork_is_deterministic() -> None:
+    strict_model = SyntheticLayerwiseModel(stochastic=True)
+    with pytest.raises(RuntimeError, match="advanced RNG state"):
+        run_layerwise(strict_model, make_batches(2), window=2)
+
+    first, second = make_model_pair(stochastic=True)
+    batches = make_batches(2)
+    torch.manual_seed(1234)
+    _, (first_metrics, _, _) = run_layerwise(first, batches, window=2, rng_mode="per_microbatch_fork")
+    first_grads = {name: parameter.grad.clone() for name, parameter in first.named_parameters() if parameter.grad is not None}
+    torch.manual_seed(1234)
+    _, (second_metrics, _, _) = run_layerwise(second, batches, window=2, rng_mode="per_microbatch_fork")
+    assert first_metrics["loss"] == second_metrics["loss"]
+    for name, first_grad in first_grads.items():
+        assert torch.equal(first_grad, dict(second.named_parameters())[name].grad), name
+
+
+def test_boundary_budget_fails_closed_for_explicit_and_cgroup_caps() -> None:
+    batches = make_batches(2)
+    with pytest.raises(ValueError, match="boundary store requires"):
+        run_layerwise(SyntheticLayerwiseModel(), batches, window=2, budget_gib=1e-12)
+    with mock.patch(
+        "mirai.core.training.runtime.layerwise_microbatch.detect_cgroup_memory_max_bytes",
+        return_value=1024,
+    ):
+        with pytest.raises(ValueError, match="boundary store requires"):
+            run_layerwise(SyntheticLayerwiseModel(), batches, window=2, budget_gib=0.0)
+
+
+def test_phase_b_failure_and_non_finite_loss_clear_state_and_zero_gradients() -> None:
+    batches = make_batches(2)
+    for adapter, expected in (
+        (SyntheticLayerwiseAdapter(SyntheticLayerwiseModel(), fail_replay=True), "synthetic replay failure"),
+        (SyntheticLayerwiseAdapter(SyntheticLayerwiseModel()), None),
+    ):
+        model = adapter.model
+        clear_count = 0
+        real_clear = LayerwiseBoundaryStore.clear
+
+        def counted_clear(self, _real_clear=real_clear):
+            nonlocal clear_count
+            clear_count += 1
+            return _real_clear(self)
+
+        with mock.patch.object(LayerwiseBoundaryStore, "clear", counted_clear):
+            if expected is None:
+                model.epilogue_loss = lambda *args, **kwargs: SyntheticLossResult(
+                    loss=torch.tensor(float("nan")),
+                    loss_pre_accum=torch.tensor(float("nan")),
+                    diagnostics={},
+                )
+                _, non_finite, _ = execute_layerwise_microbatches(
+                    adapter=adapter,
+                    grad_accum=2,
+                    build_batch=lambda index: batches[index],
+                    params=model.trainable_parameters(),
+                    config=LayerwiseMicrobatchConfig(window=2),
+                )
+                assert non_finite
+            else:
+                with pytest.raises(RuntimeError, match=expected):
+                    run_layerwise(model, batches, window=2, adapter=adapter)
+        assert clear_count >= 1
+        assert adapter.release_count == 1
+        assert all(parameter.grad is None for parameter in model.trainable_parameters())
+
+
+def make_execution_trainer(config: Any, pipeline: Any) -> SimpleNamespace:
+    return SimpleNamespace(config=config, pipeline=pipeline)
+
+
+def minimal_layerwise_config() -> Any:
+    return TrainingConfig.from_dict(
+        {"training": {"grad_accum_schedule": "layerwise", "gradient_accumulation": 2}}
+    )
+
+
+def run_accumulate_fail_closed(trainer: Any, **kwargs: Any) -> None:
+    parameter = torch.nn.Parameter(torch.ones(2))
+    accumulate_training_gradients(
+        trainer=trainer,
+        grad_accum=2,
+        build_batch=lambda index: {"x": torch.ones(2)},
+        params=[parameter],
+        gradient_cpu_offload=False,
+        **kwargs,
+    )
+
+
+def test_unsupported_families_fail_closed_in_training_execution() -> None:
+    from mirai.core.models.agnes_video.pipeline import AgnesVideoPipeline
+    from mirai.core.models.lingbot_video.pipeline import LingBotVideoPipeline
+
+    for pipeline in (
+        object(),
+        object.__new__(LingBotVideoPipeline),
+        object.__new__(AgnesVideoPipeline),
+    ):
+        trainer = make_execution_trainer(minimal_layerwise_config(), pipeline)
+        with pytest.raises(ValueError, match="does not support"):
+            run_accumulate_fail_closed(trainer)
+
+
+def test_layerwise_execution_incompatible_combinations_fail_closed() -> None:
+    cfg = minimal_layerwise_config()
+    for kwargs, pattern in (
+        ({"gradient_buffer": object()}, "gradient_buffer"),
+        ({"in_backward_experts": object()}, "in_backward_experts"),
+        ({"microbatch_weight_cache_bytes": 1}, "microbatch_weight_cache_bytes"),
+    ):
+        trainer = make_execution_trainer(cfg, object())
+        with pytest.raises(ValueError, match=pattern):
+            run_accumulate_fail_closed(trainer, **kwargs)
+
+    memory = SimpleNamespace(unified_paged_vram_pool=False, weight_residency_strategy="disabled")
+    adapter = SimpleNamespace(type="lora")
+    base_training = SimpleNamespace(
+        grad_accum_schedule="layerwise",
+        fp4_training_recipe="off",
+        backward_compaction_mode="off",
+        layerwise_microbatch_window=0,
+        layerwise_boundary_codec="bf16",
+        layerwise_boundary_budget_gib=0.0,
+        layerwise_vram_tail_layers=0,
+        layerwise_rng_mode="strict_rng_free",
+        retain_graph=False,
+    )
+    for memory_patch, training_patch, adapter_type, pattern in (
+        ({"unified_paged_vram_pool": True}, {}, "lora", "unified_paged_vram_pool"),
+        ({"packed_stream_backend": "gds"}, {}, "lora", "packed_stream_gds"),
+        ({"activation_checkpointing_policy": "tape_sac"}, {}, "lora", "tape_sac"),
+        ({}, {"retain_graph": True}, "lora", "retain_graph"),
+        ({}, {"prior_ratio": 0.5}, "lora", "prior_ratio"),
+        ({}, {"activation_compression": True}, "lora", "activation_compression"),
+        ({}, {"activation_cpu_offload": True}, "lora", "activation_cpu_offload"),
+        ({}, {}, "selected_expert", "selected_expert"),
+    ):
+        training = deepcopy(base_training)
+        for key, value in training_patch.items():
+            setattr(training, key, value)
+        memory_case = deepcopy(memory)
+        for key, value in memory_patch.items():
+            setattr(memory_case, key, value)
+        config = SimpleNamespace(training=training, memory=memory_case, adapter=SimpleNamespace(type=adapter_type))
+        trainer = make_execution_trainer(config, object())
+        with pytest.raises(ValueError, match=pattern):
+            run_accumulate_fail_closed(trainer)
+
+
+def test_layerwise_uneven_window_g3_m2_parity() -> None:
+    torch.manual_seed(77)
+    batches = [
+        {
+            "x": torch.randn(2, 16, dtype=torch.bfloat16),
+            "cond": torch.randn(2, 16, dtype=torch.bfloat16),
+            "target": torch.randn(2, 16, dtype=torch.bfloat16),
+        }
+        for _ in range(3)
+    ]
+    seq_model = SyntheticLayerwiseModel()
+    lw_model = deepcopy(seq_model)
+    for b in batches:
+        seq_model.sequential_forward_loss(b, grad_accum=3).backward()
+
+    _, non_finite, metrics = execute_layerwise_microbatches(
+        adapter=SyntheticLayerwiseAdapter(lw_model),
+        grad_accum=3,
+        build_batch=batches.__getitem__,
+        params=lw_model.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(window=2),
+    )
+    assert not non_finite
+    assert metrics.windows == 2
+    for (name, p_seq), (_, p_lw) in zip(seq_model.named_parameters(), lw_model.named_parameters(), strict=True):
+        if not p_seq.requires_grad:
+            assert p_lw.grad is None, name
+            continue
+        assert p_seq.grad is not None and p_lw.grad is not None, name
+        assert torch.equal(p_seq.grad, p_lw.grad), name
+
+
+def test_layerwise_regularization_batch_fails_closed() -> None:
+    model = SyntheticLayerwiseModel()
+    batches = [
+        {
+            "x": torch.randn(2, 16, dtype=torch.bfloat16),
+            "cond": torch.randn(2, 16, dtype=torch.bfloat16),
+            "target": torch.randn(2, 16, dtype=torch.bfloat16),
+            "source_type": "regularization",
+        }
+    ]
+    with pytest.raises(ValueError, match="regularization"):
+        execute_layerwise_microbatches(
+            adapter=SyntheticLayerwiseAdapter(model),
+            grad_accum=1,
+            build_batch=batches.__getitem__,
+            params=model.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(window=1),
+        )
+
+
+def test_layerwise_disconnected_hidden_preserves_none_grad_under_adamw() -> None:
+    torch.manual_seed(91)
+    batches = [
+        {
+            "x": torch.randn(2, 16, dtype=torch.bfloat16),
+            "cond": torch.randn(2, 16, dtype=torch.bfloat16),
+            "target": torch.randn(2, 16, dtype=torch.bfloat16),
+        }
+        for _ in range(2)
+    ]
+
+    class CondOnlyModel(SyntheticLayerwiseModel):
+        def epilogue_loss(self, hidden: torch.Tensor, condition: SyntheticCondition, batch: dict[str, Any], *, grad_accum: int):
+            _ = (hidden, batch)
+            raw = condition.cond.float().pow(2).mean()
+            return SyntheticLossResult(loss=raw / grad_accum, loss_pre_accum=raw.detach(), diagnostics={})
+
+    seq_model = CondOnlyModel()
+    lw_model = deepcopy(seq_model)
+    seq_opt = torch.optim.AdamW(seq_model.parameters(), lr=1e-2, weight_decay=0.1)
+    lw_opt = torch.optim.AdamW(lw_model.parameters(), lr=1e-2, weight_decay=0.1)
+
+    for b in batches:
+        seq_model.sequential_forward_loss(b, grad_accum=2).backward()
+    seq_opt.step()
+
+    _, non_finite, _ = execute_layerwise_microbatches(
+        adapter=SyntheticLayerwiseAdapter(lw_model),
+        grad_accum=2,
+        build_batch=batches.__getitem__,
+        params=lw_model.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(window=2),
+    )
+    assert not non_finite
+    for name, param in lw_model.named_parameters():
+        if name.startswith("blocks.") or name in {"prologue_weight", "head_weight"}:
+            assert param.grad is None, f"Unexpected non-None grad on disconnected param {name}"
+    lw_opt.step()
+    for (name, p_seq), (_, p_lw) in zip(seq_model.named_parameters(), lw_model.named_parameters(), strict=True):
+        assert torch.equal(p_seq.detach(), p_lw.detach()), name
+
+
+def test_layerwise_aliased_cond_selector_does_not_double_grad() -> None:
+    torch.manual_seed(101)
+    batches = [
+        {
+            "x": torch.randn(2, 16, dtype=torch.bfloat16),
+            "cond": torch.randn(2, 16, dtype=torch.bfloat16),
+            "target": torch.randn(2, 16, dtype=torch.bfloat16),
+        }
+        for _ in range(2)
+    ]
+
+    class AliasedCondAdapter(SyntheticLayerwiseAdapter):
+        def grad_cond_tensors(self, cond_state: Any) -> list[torch.Tensor]:
+            return [cond_state.cond, cond_state.cond]
+
+    seq_model = SyntheticLayerwiseModel()
+    lw_model = deepcopy(seq_model)
+    for b in batches:
+        seq_model.sequential_forward_loss(b, grad_accum=2).backward()
+
+    _, non_finite, _ = execute_layerwise_microbatches(
+        adapter=AliasedCondAdapter(lw_model),
+        grad_accum=2,
+        build_batch=batches.__getitem__,
+        params=lw_model.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(window=2),
+    )
+    assert not non_finite
+    for (name, p_seq), (_, p_lw) in zip(seq_model.named_parameters(), lw_model.named_parameters(), strict=True):
+        if not p_seq.requires_grad:
+            assert p_lw.grad is None, name
+            continue
+        assert p_seq.grad is not None and p_lw.grad is not None, name
+        assert torch.equal(p_seq.grad, p_lw.grad), name
+
+
+def test_layerwise_aborted_window_flushes_offloads_and_allows_retry() -> None:
+    from mirai.core.training.residency.block_swap import BlockSwapManager
+
+    torch.manual_seed(111)
+    batches = [
+        {
+            "x": torch.randn(2, 16, dtype=torch.bfloat16),
+            "cond": torch.randn(2, 16, dtype=torch.bfloat16),
+            "target": torch.randn(2, 16, dtype=torch.bfloat16),
+        }
+        for _ in range(2)
+    ]
+    model = SyntheticLayerwiseModel()
+    manager = BlockSwapManager(total_blocks=len(model.blocks), blocks_to_swap=len(model.blocks), mode="async")
+    manager.bind(list(enumerate(model.blocks)), device=torch.device("cpu"))
+
+    class SwappedAdapter(SyntheticLayerwiseAdapter):
+        def __init__(self, m: SyntheticLayerwiseModel, fail_once: bool) -> None:
+            super().__init__(m)
+            self.fail_once = fail_once
+
+        def enter_layer_residency(self, layer_idx: int, active_experts: frozenset[int] | None = None):
+            _ = active_experts
+            return manager.hold_layer_residency(layer_idx)
+
+        def prefetch_layer(self, layer_idx: int, active_experts: frozenset[int] | None = None) -> None:
+            _ = active_experts
+            manager.prefetch_block(layer_idx)
+
+        def forward_layer(self, layer_idx: int, hidden: torch.Tensor, cond_state: Any, *, record_routing: bool = False, replay_routing=None):
+            if not record_routing and self.fail_once and layer_idx == 1:
+                self.fail_once = False
+                raise RuntimeError("injected phase B failure")
+            return super().forward_layer(
+                layer_idx, hidden, cond_state, record_routing=record_routing, replay_routing=replay_routing
+            )
+
+        def release_step_leases(self) -> None:
+            super().release_step_leases()
+            manager.finish_backward()
+
+    flush_calls = 0
+
+    def finish_offloads() -> None:
+        nonlocal flush_calls
+        flush_calls += 1
+        manager.finish_backward()
+
+    adapter = SwappedAdapter(model, fail_once=True)
+    with pytest.raises(RuntimeError, match="injected phase B failure"):
+        execute_layerwise_microbatches(
+            adapter=adapter,
+            grad_accum=2,
+            build_batch=batches.__getitem__,
+            params=model.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(window=2),
+            finish_backward_offloads=finish_offloads,
+        )
+    assert flush_calls == 1
+    assert not manager._prefetch_q
+    assert not manager._backward_active
+    assert all(p.grad is None for p in model.parameters())
+
+    _, non_finite, _ = execute_layerwise_microbatches(
+        adapter=adapter,
+        grad_accum=2,
+        build_batch=batches.__getitem__,
+        params=model.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(window=2),
+        finish_backward_offloads=finish_offloads,
+    )
+    assert not non_finite
+    assert flush_calls == 2
+    assert any(p.grad is not None for p in model.parameters())
+    manager.release_device()
+
+
+def test_magi2_core_moe_route_replay_parity() -> None:
+    from mirai.vendors.magi2_preview.model.magi2_preview import CoreMultiHeadMoE, CoreMultiHeadMoEConfig
+
+    for score_func in ("sigmoid", "softmax"):
+        for route_norm in (False, True):
+            torch.manual_seed(131)
+            cfg = CoreMultiHeadMoEConfig(
+                hidden_size=16,
+                num_heads=2,
+                num_experts=6,
+                top_k=2,
+                expert_intermediate_size=16,
+                num_layers=1,
+                params_dtype=torch.float32,
+                score_func=score_func,
+                route_norm=route_norm,
+                route_scale=1.75,
+            )
+            moe = CoreMultiHeadMoE(cfg)
+            moe.train(True)
+            with torch.no_grad():
+                moe.gate.normal_(0.0, 0.25)
+                moe.router.expert_bias.normal_(0.0, 0.15)
+            moe.gate.requires_grad_(True)
+            moe._mirai_router_candidates = torch.tensor([[5, 1, 3, 0], [4, 2, 0, 5]], dtype=torch.long)
+
+            x_ref = torch.randn(5, 2, 8, requires_grad=True)
+            probs_ref, idx_ref = moe._route(x_ref)
+            (probs_ref * torch.linspace(0.5, 1.5, probs_ref.numel()).view_as(probs_ref)).sum().backward()
+            x_grad_ref = x_ref.grad.detach().clone()
+            gate_grad_ref = moe.gate.grad.detach().clone()
+
+            moe.gate.grad = None
+            x_rep = x_ref.detach().clone().requires_grad_(True)
+            moe._mirai_routing_replay_override = idx_ref.detach().clone()
+            try:
+                probs_rep, idx_rep = moe._route(x_rep)
+            finally:
+                moe._mirai_routing_replay_override = None
+            (probs_rep * torch.linspace(0.5, 1.5, probs_rep.numel()).view_as(probs_rep)).sum().backward()
+
+            assert torch.equal(idx_rep, idx_ref)
+            assert torch.equal(probs_rep, probs_ref)
+            assert torch.equal(x_rep.grad, x_grad_ref)
+            assert torch.equal(moe.gate.grad, gate_grad_ref)

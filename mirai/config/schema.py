@@ -454,6 +454,12 @@ class TrainingSection:
     seed: int = 42
     batch_size: int = 2
     gradient_accumulation: int = 1
+    grad_accum_schedule: str = "sequential"
+    layerwise_microbatch_window: int = 0
+    layerwise_boundary_codec: str = "bf16"
+    layerwise_boundary_budget_gib: float = 0.0
+    layerwise_vram_tail_layers: int = 0
+    layerwise_rng_mode: str = "strict_rng_free"
     fp4_training_recipe: str = "off"
     fp4_lrmoe_triton_epilogue: bool = False
     backward_compaction_mode: str = "off"
@@ -1605,6 +1611,12 @@ class TrainingConfig:
             "seed",
             "batch_size",
             "gradient_accumulation",
+            "grad_accum_schedule",
+            "layerwise_microbatch_window",
+            "layerwise_boundary_codec",
+            "layerwise_boundary_budget_gib",
+            "layerwise_vram_tail_layers",
+            "layerwise_rng_mode",
             "fp4_training_recipe",
             "fp4_lrmoe_triton_epilogue",
             "backward_compaction_mode",
@@ -1719,6 +1731,56 @@ class TrainingConfig:
         ):
             raise ConfigError(
                 "training.compile_token_buckets must be a list of integers."
+            )
+
+        grad_accum_schedule_raw = training_table.get("grad_accum_schedule", "sequential")
+        if not isinstance(grad_accum_schedule_raw, str):
+            raise ConfigError("training.grad_accum_schedule must be a string.")
+        grad_accum_schedule = grad_accum_schedule_raw.strip().lower()
+        if grad_accum_schedule not in {"sequential", "layerwise"}:
+            raise ConfigError(
+                "training.grad_accum_schedule must be 'sequential' or 'layerwise'."
+            )
+        layerwise_window_raw = training_table.get("layerwise_microbatch_window", 0)
+        if type(layerwise_window_raw) is not int or layerwise_window_raw < 0:
+            raise ConfigError(
+                "training.layerwise_microbatch_window must be a non-negative integer."
+            )
+        layerwise_boundary_codec_raw = training_table.get("layerwise_boundary_codec", "bf16")
+        if not isinstance(layerwise_boundary_codec_raw, str):
+            raise ConfigError("training.layerwise_boundary_codec must be a string.")
+        layerwise_boundary_codec = layerwise_boundary_codec_raw.strip().lower()
+        if layerwise_boundary_codec not in {"bf16", "int8_block256"}:
+            raise ConfigError(
+                "training.layerwise_boundary_codec must be 'bf16' or 'int8_block256'."
+            )
+        layerwise_budget_raw = training_table.get("layerwise_boundary_budget_gib", 0.0)
+        if type(layerwise_budget_raw) not in {int, float}:
+            raise ConfigError(
+                "training.layerwise_boundary_budget_gib must be finite and non-negative."
+            )
+        try:
+            layerwise_boundary_budget_gib = float(layerwise_budget_raw)
+        except OverflowError as exc:
+            raise ConfigError(
+                "training.layerwise_boundary_budget_gib must be finite and non-negative."
+            ) from exc
+        if not math.isfinite(layerwise_boundary_budget_gib) or layerwise_boundary_budget_gib < 0.0:
+            raise ConfigError(
+                "training.layerwise_boundary_budget_gib must be finite and non-negative."
+            )
+        layerwise_vram_tail_raw = training_table.get("layerwise_vram_tail_layers", 0)
+        if type(layerwise_vram_tail_raw) is not int or layerwise_vram_tail_raw < 0:
+            raise ConfigError(
+                "training.layerwise_vram_tail_layers must be a non-negative integer."
+            )
+        layerwise_rng_mode_raw = training_table.get("layerwise_rng_mode", "strict_rng_free")
+        if not isinstance(layerwise_rng_mode_raw, str):
+            raise ConfigError("training.layerwise_rng_mode must be a string.")
+        layerwise_rng_mode = layerwise_rng_mode_raw.strip().lower()
+        if layerwise_rng_mode not in {"strict_rng_free", "per_microbatch_fork"}:
+            raise ConfigError(
+                "training.layerwise_rng_mode must be 'strict_rng_free' or 'per_microbatch_fork'."
             )
 
         optimizer_table = _expect_table("optimizer", payload.get("optimizer", {}))
@@ -3373,6 +3435,12 @@ class TrainingConfig:
             seed=int(training_table.get("seed", 42)),
             batch_size=int(training_table.get("batch_size", 2)),
             gradient_accumulation=int(training_table.get("gradient_accumulation", 1)),
+            grad_accum_schedule=grad_accum_schedule,
+            layerwise_microbatch_window=int(layerwise_window_raw),
+            layerwise_boundary_codec=layerwise_boundary_codec,
+            layerwise_boundary_budget_gib=layerwise_boundary_budget_gib,
+            layerwise_vram_tail_layers=int(layerwise_vram_tail_raw),
+            layerwise_rng_mode=layerwise_rng_mode,
             fp4_training_recipe=str(training_table.get("fp4_training_recipe", "off")).strip().lower(),
             fp4_lrmoe_triton_epilogue=bool(
                 training_table.get("fp4_lrmoe_triton_epilogue", False)
@@ -4279,6 +4347,40 @@ class TrainingConfig:
             raise ConfigError("memory.moe_expert_autograd must be one of: " + ", ".join(MOE_EXPERT_AUTOGRAD_MODES) + ".")
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
+        if training.grad_accum_schedule == "layerwise":
+            if training.layerwise_microbatch_window > 0 and not (
+                1 <= training.layerwise_microbatch_window <= training.gradient_accumulation
+            ):
+                raise ConfigError(
+                    "training.layerwise_microbatch_window must satisfy 1 <= window <= "
+                    "training.gradient_accumulation when training.grad_accum_schedule='layerwise'."
+                )
+            layerwise_incompatibilities = {
+                "adapter.type='selected_expert'": str(adapter.type).strip().lower() == "selected_expert",
+                "optimizer.in_backward_expert_step=true": bool(optimizer.in_backward_expert_step),
+                "training.gradient_cpu_offload=true": bool(training.gradient_cpu_offload),
+                "training.fp4_training_recipe!='off'": training.fp4_training_recipe != "off",
+                "training.backward_compaction_mode!='off'": training.backward_compaction_mode != "off",
+                "training.prior_ratio>0": float(training.prior_ratio) > 0.0,
+                "training.activation_compression=true": bool(training.activation_compression),
+                "training.activation_cpu_offload=true": bool(training.activation_cpu_offload),
+                "memory.activation_checkpointing_policy='tape_sac'": (
+                    str(memory_cfg.activation_checkpointing_policy).strip().lower() == "tape_sac"
+                ),
+                "memory.microbatch_weight_cache=true": bool(memory_cfg.microbatch_weight_cache),
+                "memory.unified_paged_vram_pool=true": bool(memory_cfg.unified_paged_vram_pool),
+                "GDS packed streaming": (
+                    str(memory_cfg.packed_stream_backend).strip().lower() == "gds"
+                    or str(memory_cfg.weight_residency_strategy).strip().lower() == "gds"
+                    or bool(getattr(memory_cfg, "packed_stream_gds", False))
+                ),
+            }
+            for incompatibility, enabled in layerwise_incompatibilities.items():
+                if enabled:
+                    raise ConfigError(
+                        "training.grad_accum_schedule='layerwise' is incompatible with "
+                        + incompatibility + "."
+                    )
         if training.fp4_training_recipe not in {"off", "mxfp4_grad", "nvfp4_grad", "mxfp4_hybrid", "nvfp4_hybrid"}:
             raise ConfigError("training.fp4_training_recipe must be off, mxfp4_grad, nvfp4_grad, mxfp4_hybrid, or nvfp4_hybrid.")
         if training.fp4_lrmoe_triton_epilogue and (

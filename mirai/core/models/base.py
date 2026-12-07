@@ -397,6 +397,11 @@ class BasePipeline(ABC):
         """Return per-forward auxiliary training losses such as router balance."""
         return {}
 
+    def build_layerwise_microbatch_adapter(self, trainer: Any) -> Any | None:
+        """Return a LayerwiseMicrobatchAdapter if this family supports layer-wise accumulation."""
+        _ = trainer
+        return None
+
     def get_training_diagnostics(self) -> dict[str, Any]:
         """Return per-forward model diagnostics such as router utilization."""
         return {}

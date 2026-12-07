@@ -164,6 +164,7 @@ configuration and compatibility rules are documented in
 - **Sequential text-encoder staging** — Encodes prompts before placing the denoiser, with optional INT8/NF4 encoder weights to avoid concurrent VRAM residency. [(LLM.int8)](https://arxiv.org/abs/2208.07339) [(QLoRA)](https://arxiv.org/abs/2305.14314)
 - **Regional graph compilation** — Opt-in `torch.compile` over repeated transformer blocks with token-shape bucket validation and dry-run diagnostics. [(repo)](https://github.com/pytorch/pytorch)
 - **Training-step safety** — Gradient accumulation, clipping, checkpointing, and non-finite-step handling.
+- **Layer-wise microbatch accumulation** — Default-off provider-gated accumulation schedule replaying transformer layers from bounded microbatch windows with explicit host-boundary budgets (experimental).
 - **Selective activation residency** — Operator-selective checkpointing, bounded pinned CPU offload, layer-aware defer/prefetch, and saved-view replay. [(PyTorch DevLog)](https://docs.pytorch.org/devlogs/distributed/2026-06-23-cpu-offloading/)
 - **Low-rank activation compression** — Opt-in approximate compression of eligible saved activations. [(paper)](https://arxiv.org/abs/2509.23472)
 - **Asynchronous checkpoint serialization** — Single-flight immutable snapshots.

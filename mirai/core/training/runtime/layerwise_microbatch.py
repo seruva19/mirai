@@ -1,0 +1,648 @@
+"""Layer-wise microbatch gradient accumulation runtime."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
+from copy import copy
+from dataclasses import dataclass, fields, is_dataclass
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+import torch
+
+ALLOWED_GRAD_ACCUM_SCHEDULES = frozenset({"sequential", "layerwise"})
+ALLOWED_LAYERWISE_BOUNDARY_CODECS = frozenset({"bf16", "int8_block256"})
+ALLOWED_LAYERWISE_RNG_MODES = frozenset({"strict_rng_free", "per_microbatch_fork"})
+
+_DEFAULT_CGROUP_MEMORY_MAX_BYTES = 76 * (1024 ** 3)
+_DEFAULT_AUTO_BUDGET_FRACTION = 0.5
+_INT8_BLOCK_SIZE = 256
+
+
+@dataclass(frozen=True)
+class LayerwiseMicrobatchConfig:
+    """Validated runtime settings for layer-wise microbatch execution."""
+
+    window: int = 0
+    boundary_codec: str = "bf16"
+    boundary_budget_gib: float = 0.0
+    vram_tail_layers: int = 0
+    rng_mode: str = "strict_rng_free"
+
+    def resolve_window(self, grad_accum: int) -> int:
+        g = int(grad_accum)
+        if g < 1:
+            raise ValueError("grad_accum must be >= 1.")
+        m = g if int(self.window) == 0 else int(self.window)
+        if m < 1 or m > g:
+            raise ValueError(
+                f"training.layerwise_microbatch_window ({m}) must satisfy 1 <= M <= gradient_accumulation ({g})."
+            )
+        return m
+
+
+@dataclass(frozen=True)
+class RoutingRecord:
+    """Deterministic routing decisions captured in Phase F for Phase B replay."""
+
+    layer_idx: int
+    microbatch_idx: int
+    expert_indices: tuple[torch.Tensor, ...] = ()
+    union_experts: frozenset[int] = frozenset()
+    aux: Any = None
+
+
+@runtime_checkable
+class LayerwiseMicrobatchAdapter(Protocol):
+    """Generic model-family seam for layer-wise microbatching."""
+
+    def num_layers(self) -> int: ...
+
+    def has_trainable_prologue(self) -> bool: ...
+
+    def prologue(self, batch: dict[str, Any], *, requires_grad: bool) -> tuple[torch.Tensor, Any]: ...
+
+    def forward_layer(
+        self,
+        layer_idx: int,
+        hidden: torch.Tensor,
+        cond_state: Any,
+        *,
+        record_routing: bool = False,
+        replay_routing: RoutingRecord | None = None,
+    ) -> tuple[torch.Tensor, RoutingRecord | None]: ...
+
+    def epilogue_and_loss(
+        self,
+        hidden_last: torch.Tensor,
+        cond_state: Any,
+        batch: dict[str, Any],
+        *,
+        grad_accum: int,
+    ) -> Any: ...
+
+    def enter_layer_residency(
+        self, layer_idx: int, active_experts: frozenset[int] | None = None
+    ) -> AbstractContextManager[None]: ...
+
+    def prefetch_layer(
+        self, layer_idx: int, active_experts: frozenset[int] | None = None
+    ) -> None: ...
+
+    def release_step_leases(self) -> None: ...
+
+
+def detect_cgroup_memory_max_bytes() -> int:
+    """Read Linux cgroup v2 memory.max when finite, defaulting to 76 GiB."""
+    cgroup_path = Path("/sys/fs/cgroup/memory.max")
+    try:
+        raw = cgroup_path.read_text(encoding="utf-8").strip()
+        if raw.isdigit():
+            parsed = int(raw)
+            if parsed > 0:
+                return parsed
+    except OSError:
+        pass
+    return _DEFAULT_CGROUP_MEMORY_MAX_BYTES
+
+
+def _quantize_int8_block(tensor: torch.Tensor, block_size: int = _INT8_BLOCK_SIZE) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...], torch.dtype]:
+    orig_shape = tuple(tensor.shape)
+    orig_dtype = tensor.dtype
+    flat = tensor.detach().float().reshape(-1)
+    numel = flat.numel()
+    pad = (-numel) % block_size
+    if pad:
+        flat = torch.nn.functional.pad(flat, (0, pad))
+    blocks = flat.view(-1, block_size)
+    max_abs = blocks.abs().amax(dim=1, keepdim=True)
+    scales = (max_abs / 127.0).clamp_min(1e-8)
+    quantized = torch.round(blocks / scales).clamp(-127.0, 127.0).to(torch.int8)
+    return quantized, scales.squeeze(1).to(torch.float32), orig_shape, orig_dtype
+
+
+def _dequantize_int8_block(
+    quantized: torch.Tensor,
+    scales: torch.Tensor,
+    orig_shape: tuple[int, ...],
+    orig_dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    q = quantized.to(device=device, dtype=torch.float32, non_blocking=True)
+    s = scales.to(device=device, dtype=torch.float32, non_blocking=True).unsqueeze(1)
+    numel = 1
+    for dim in orig_shape:
+        numel *= dim
+    out = (q * s).reshape(-1)[:numel].reshape(orig_shape)
+    return out.to(dtype=orig_dtype)
+
+
+@dataclass
+class _StoredBoundary:
+    tensor: torch.Tensor
+    scales: torch.Tensor | None
+    orig_shape: tuple[int, ...]
+    orig_dtype: torch.dtype
+    device: torch.device
+    codec: str
+    event: Any = None
+    in_vram: bool = False
+
+
+class LayerwiseBoundaryStore:
+    """Host/VRAM boundary activation store with cgroup-aware budget checks."""
+
+    def __init__(
+        self,
+        *,
+        num_layers: int,
+        window: int,
+        codec: str = "bf16",
+        vram_tail_layers: int = 0,
+        budget_gib: float = 0.0,
+    ) -> None:
+        if codec not in ALLOWED_LAYERWISE_BOUNDARY_CODECS:
+            raise ValueError(f"Unsupported layerwise boundary codec {codec!r}.")
+        self.num_layers = int(num_layers)
+        self.window = int(window)
+        self.codec = codec
+        self.vram_tail_layers = max(0, min(int(vram_tail_layers), self.num_layers))
+        self.tail_start = self.num_layers - self.vram_tail_layers
+        self.budget_bytes = (
+            int(float(budget_gib) * (1024 ** 3))
+            if float(budget_gib) > 0.0
+            else int(detect_cgroup_memory_max_bytes() * _DEFAULT_AUTO_BUDGET_FRACTION)
+        )
+        self._slots: dict[tuple[int, int], _StoredBoundary] = {}
+        self.peak_host_bytes: int = 0
+        self.current_host_bytes: int = 0
+
+    def estimate_host_bytes_per_boundary(self, sample: torch.Tensor) -> int:
+        numel = sample.numel()
+        if self.codec == "int8_block256":
+            num_blocks = (numel + _INT8_BLOCK_SIZE - 1) // _INT8_BLOCK_SIZE
+            return num_blocks * _INT8_BLOCK_SIZE + num_blocks * 4
+        if sample.dtype in (torch.bfloat16, torch.float16):
+            return numel * 2
+        return numel * sample.element_size()
+
+    def check_budget(self, sample: torch.Tensor) -> int:
+        host_layers = max(0, self.num_layers - self.vram_tail_layers)
+        estimated = self.window * host_layers * self.estimate_host_bytes_per_boundary(sample)
+        if estimated > self.budget_bytes:
+            est_gib = estimated / (1024 ** 3)
+            cap_gib = self.budget_bytes / (1024 ** 3)
+            raise ValueError(
+                f"Layer-wise boundary store requires ~{est_gib:.3f} GiB host RAM "
+                f"(M={self.window}, host_layers={host_layers}, codec={self.codec}), "
+                f"exceeding budget {cap_gib:.3f} GiB. Reduce training.layerwise_microbatch_window, "
+                "enable training.layerwise_boundary_codec='int8_block256', or raise "
+                "training.layerwise_boundary_budget_gib."
+            )
+        return estimated
+
+    def save(self, layer_idx: int, micro_idx: int, tensor: torch.Tensor) -> None:
+        key = (int(layer_idx), int(micro_idx))
+        in_vram = int(layer_idx) >= self.tail_start
+        src = tensor.detach()
+        orig_shape = tuple(src.shape)
+        orig_dtype = src.dtype
+        device = src.device
+        if not in_vram and self.current_host_bytes + self.estimate_host_bytes_per_boundary(src) > self.budget_bytes:
+            raise ValueError("Layer-wise boundary store exceeded its host RAM budget.")
+        event = None
+        if self.codec == "int8_block256":
+            q, s, _, _ = _quantize_int8_block(src)
+            if in_vram or device.type != "cuda":
+                stored_t, stored_s = q.clone(), s.clone()
+            else:
+                stored_t = torch.empty(q.shape, dtype=q.dtype, device="cpu", pin_memory=True)
+                stored_s = torch.empty(s.shape, dtype=s.dtype, device="cpu", pin_memory=True)
+                stored_t.copy_(q, non_blocking=True)
+                stored_s.copy_(s, non_blocking=True)
+                event = torch.cuda.Event()
+                event.record(torch.cuda.current_stream(device))
+            host_bytes = 0 if in_vram else (stored_t.numel() * stored_t.element_size() + stored_s.numel() * stored_s.element_size())
+            self._slots[key] = _StoredBoundary(
+                tensor=stored_t, scales=stored_s, orig_shape=orig_shape,
+                orig_dtype=orig_dtype, device=device, codec=self.codec,
+                event=event, in_vram=in_vram,
+            )
+        else:
+            if in_vram or device.type != "cuda":
+                stored_t = src.clone()
+            else:
+                stored_t = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
+                stored_t.copy_(src, non_blocking=True)
+                event = torch.cuda.Event()
+                event.record(torch.cuda.current_stream(device))
+            host_bytes = 0 if in_vram else (stored_t.numel() * stored_t.element_size())
+            self._slots[key] = _StoredBoundary(
+                tensor=stored_t, scales=None, orig_shape=orig_shape,
+                orig_dtype=orig_dtype, device=device, codec=self.codec,
+                event=event, in_vram=in_vram,
+            )
+        self.current_host_bytes += host_bytes
+        if self.current_host_bytes > self.peak_host_bytes:
+            self.peak_host_bytes = self.current_host_bytes
+
+    def pop(self, layer_idx: int, micro_idx: int) -> torch.Tensor:
+        key = (int(layer_idx), int(micro_idx))
+        entry = self._slots.pop(key)
+        if not entry.in_vram:
+            hb = entry.tensor.numel() * entry.tensor.element_size()
+            if entry.scales is not None:
+                hb += entry.scales.numel() * entry.scales.element_size()
+            self.current_host_bytes = max(0, self.current_host_bytes - hb)
+        if entry.event is not None:
+            entry.event.synchronize()
+        if entry.codec == "int8_block256":
+            assert entry.scales is not None
+            return _dequantize_int8_block(
+                entry.tensor, entry.scales, entry.orig_shape, entry.orig_dtype, entry.device
+            )
+        if entry.in_vram or entry.device.type != "cuda":
+            return entry.tensor
+        return entry.tensor.to(device=entry.device, non_blocking=True)
+
+    def clear(self) -> None:
+        for entry in self._slots.values():
+            if entry.event is not None:
+                entry.event.synchronize()
+        self._slots.clear()
+        self.current_host_bytes = 0
+
+
+def _capture_rng_state(device: torch.device) -> tuple[torch.Tensor, torch.Tensor | None]:
+    cpu_state = torch.get_rng_state().clone()
+    cuda_state = None
+    if device.type == "cuda" and torch.cuda.is_available():
+        cuda_state = torch.cuda.get_rng_state(device).clone()
+    return cpu_state, cuda_state
+
+
+def _restore_rng_state(state: tuple[torch.Tensor, torch.Tensor | None], device: torch.device) -> None:
+    cpu_state, cuda_state = state
+    torch.set_rng_state(cpu_state)
+    if cuda_state is not None and device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.set_rng_state(cuda_state, device)
+
+
+def _rng_states_equal(
+    a: tuple[torch.Tensor, torch.Tensor | None],
+    b: tuple[torch.Tensor, torch.Tensor | None],
+) -> bool:
+    if not torch.equal(a[0], b[0]):
+        return False
+    if (a[1] is None) != (b[1] is None):
+        return False
+    if a[1] is not None and b[1] is not None and not torch.equal(a[1], b[1]):
+        return False
+    return True
+
+
+@dataclass
+class LayerwiseExecutionMetrics:
+    windows: int = 0
+    layer_residency_entries: int = 0
+    peak_boundary_host_bytes: int = 0
+    prologue_replays: int = 0
+
+
+def _zero_param_grads(params: Sequence[Any]) -> None:
+    for param in params:
+        if hasattr(param, "grad"):
+            param.grad = None
+
+
+def _map_condition(value: Any, visit: Callable[[torch.Tensor], torch.Tensor]) -> Any:
+    if isinstance(value, torch.Tensor):
+        return visit(value)
+    if isinstance(value, tuple):
+        items = tuple(_map_condition(item, visit) for item in value)
+        return type(value)(*items) if hasattr(value, "_fields") else items
+    if isinstance(value, list):
+        return [_map_condition(item, visit) for item in value]
+    if isinstance(value, dict):
+        return {key: _map_condition(item, visit) for key, item in value.items()}
+    if is_dataclass(value) and not isinstance(value, type):
+        result = copy(value)
+        for field in fields(value):
+            item = _map_condition(getattr(value, field.name), visit)
+            object.__setattr__(result, field.name, item)
+        return result
+    return value
+
+
+def _condition_tensors(adapter: LayerwiseMicrobatchAdapter, condition: Any) -> list[torch.Tensor]:
+    select = getattr(adapter, "grad_cond_tensors", None)
+    if callable(select):
+        unique: dict[int, torch.Tensor] = {}
+        for tensor in select(condition):
+            unique.setdefault(id(tensor), tensor)
+        return list(unique.values())
+    tensors: dict[int, torch.Tensor] = {}
+
+    def collect(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.is_floating_point():
+            tensors[id(tensor)] = tensor
+        return tensor
+
+    _map_condition(condition, collect)
+    return list(tensors.values())
+
+
+def _prepare_condition(adapter: LayerwiseMicrobatchAdapter, condition: Any) -> tuple[Any, list[torch.Tensor]]:
+    selected = _condition_tensors(adapter, condition)
+    leaves = {id(tensor): tensor.detach().clone().requires_grad_(True) for tensor in selected}
+    return _map_condition(condition, lambda tensor: leaves.get(id(tensor), tensor)), [
+        leaves[id(tensor)] for tensor in selected
+    ]
+
+
+def execute_layerwise_microbatches(
+    *,
+    adapter: LayerwiseMicrobatchAdapter,
+    grad_accum: int,
+    build_batch: Callable[[int], dict[str, Any]],
+    params: Sequence[Any],
+    config: LayerwiseMicrobatchConfig,
+    on_forward_started: Callable[[int, int], None] | None = None,
+    on_forward_completed: Callable[[Any], None] | None = None,
+    on_backward_started: Callable[[Any], None] | None = None,
+    on_backward_completed: Callable[[Any], None] | None = None,
+    on_microstep_completed: Callable[[int], None] | None = None,
+    finish_backward_offloads: Callable[[], None] | None = None,
+    retain_graph: bool = False,
+    on_diagnostics_check: Callable[[Any], dict[str, Any] | None] | None = None,
+    to_scalar: Callable[[Any], Any] | None = None,
+    to_list_fn: Callable[[Any], Any] | None = None,
+    to_json_fn: Callable[[Any], Any] | None = None,
+) -> tuple[dict[str, Any], bool, LayerwiseExecutionMetrics]:
+    """Execute Phases P, F, E, B, and P' across windows of size M within G microbatches."""
+    scalar_fn = to_scalar or (lambda v: float(v.item()) if torch.is_tensor(v) else float(v))
+    json_fn = to_json_fn or (lambda v: v)
+
+    def list_fn(value: Any) -> Any:
+        if value is None:
+            return None
+        if to_list_fn is not None:
+            return to_list_fn(value)
+        return value.detach().cpu().tolist() if torch.is_tensor(value) else value
+
+    metrics = LayerwiseExecutionMetrics()
+    last_metrics: dict[str, Any] = {}
+    succeeded = False
+    store: LayerwiseBoundaryStore | None = None
+
+    try:
+        if retain_graph:
+            raise ValueError("Layer-wise accumulation does not support retain_graph=True.")
+        g = int(grad_accum)
+        m_max = config.resolve_window(g)
+        num_layers = int(adapter.num_layers())
+        if num_layers < 1:
+            raise ValueError("LayerwiseMicrobatchAdapter must expose at least one transformer layer.")
+        if config.rng_mode not in ALLOWED_LAYERWISE_RNG_MODES:
+            raise ValueError(f"Unsupported layerwise RNG mode {config.rng_mode!r}.")
+        trainable_prologue = adapter.has_trainable_prologue()
+        params_device = next((p.device for p in params if isinstance(p, torch.Tensor)), torch.device("cpu"))
+        prologue_device = torch.device(getattr(adapter, "prologue_device", params_device))
+        for window_start in range(0, g, m_max):
+            window_end = min(g, window_start + m_max)
+            window_size = window_end - window_start
+            metrics.windows += 1
+
+            # Phase P: prepare window batches, prologue, and host boundary budget check.
+            batches: list[dict[str, Any]] = []
+            hidden_states: list[torch.Tensor] = []
+            cond_states: list[Any] = []
+            prologue_rng: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+            for local_m in range(window_size):
+                global_m = window_start + local_m
+                batch = build_batch(global_m)
+                if str(batch.get("source_type", "")).strip().lower() == "regularization":
+                    raise ValueError(
+                        "training.grad_accum_schedule='layerwise' does not support prior-preservation regularization batches."
+                    )
+                if callable(on_forward_started):
+                    on_forward_started(global_m + 1, g)
+                if trainable_prologue:
+                    prologue_rng.append(_capture_rng_state(prologue_device))
+                with torch.no_grad():
+                    h0, cond = adapter.prologue(batch, requires_grad=False)
+                batches.append(batch)
+                hidden_states.append(h0.detach())
+                cond_states.append(cond)
+
+            store = LayerwiseBoundaryStore(
+                num_layers=num_layers,
+                window=window_size,
+                codec=config.boundary_codec,
+                vram_tail_layers=config.vram_tail_layers,
+                budget_gib=config.boundary_budget_gib,
+            )
+            store.check_budget(max(hidden_states, key=store.estimate_host_bytes_per_boundary))
+
+            # Phase F: no_grad layer-by-layer forward, 1 residency per layer for all M microbatches.
+            routing_table: list[list[RoutingRecord | None]] = [
+                [None] * window_size for _ in range(num_layers)
+            ]
+            rng_table: list[list[tuple[torch.Tensor, torch.Tensor | None] | None]] = [
+                [None] * window_size for _ in range(num_layers)
+            ]
+
+            with torch.no_grad():
+                for layer_idx in range(num_layers):
+                    metrics.layer_residency_entries += 1
+                    with adapter.enter_layer_residency(layer_idx, None):
+                        for local_m in range(window_size):
+                            h_in = hidden_states[local_m]
+                            device = h_in.device
+                            version_before = getattr(h_in, "_version", None)
+                            rng_before = _capture_rng_state(device)
+                            if config.rng_mode == "per_microbatch_fork":
+                                rng_table[layer_idx][local_m] = rng_before
+                            store.save(layer_idx, local_m, h_in)
+                            h_out, routing_rec = adapter.forward_layer(
+                                layer_idx,
+                                h_in,
+                                cond_states[local_m],
+                                record_routing=True,
+                                replay_routing=None,
+                            )
+                            version_after = getattr(h_in, "_version", None)
+                            if version_before is not None and version_after != version_before:
+                                raise RuntimeError(
+                                    f"Layer {layer_idx} mutated its input activation in-place during "
+                                    "layer-wise Phase F; in-place input mutation breaks boundary recompute."
+                                )
+                            if config.rng_mode == "strict_rng_free":
+                                rng_after = _capture_rng_state(device)
+                                if not _rng_states_equal(rng_before, rng_after):
+                                    raise RuntimeError(
+                                        f"Layer {layer_idx} advanced RNG state under "
+                                        "training.layerwise_rng_mode='strict_rng_free'. Use "
+                                        "training.layerwise_rng_mode='per_microbatch_fork' for stochastic layers."
+                                    )
+                            routing_table[layer_idx][local_m] = routing_rec
+                            hidden_states[local_m] = h_out.detach()
+
+            metrics.peak_boundary_host_bytes = max(
+                metrics.peak_boundary_host_bytes, store.peak_host_bytes
+            )
+
+            cond_leaves: list[list[torch.Tensor]] = []
+            if trainable_prologue:
+                for local_m, cond in enumerate(cond_states):
+                    cond_states[local_m], leaves = _prepare_condition(adapter, cond)
+                    cond_leaves.append(leaves)
+
+            # Phase E: epilogue + loss (scaled by 1/G) and immediate epilogue backward.
+            grad_hidden: list[torch.Tensor | None] = []
+            loss_values: list[float] = []
+            for local_m in range(window_size):
+                h_last = hidden_states[local_m].detach().requires_grad_(True)
+                with torch.enable_grad():
+                    loss_res = adapter.epilogue_and_loss(
+                        h_last, cond_states[local_m], batches[local_m], grad_accum=g
+                    )
+                diagnostics = getattr(loss_res, "diagnostics", None)
+                diagnostic_additions = on_diagnostics_check(diagnostics) if on_diagnostics_check else None
+                loss = loss_res.loss
+                loss_pre_accum = scalar_fn(loss_res.loss_pre_accum)
+                if callable(on_forward_completed):
+                    on_forward_completed(loss_pre_accum)
+                if not torch.is_tensor(loss):
+                    loss = torch.tensor(float(loss), dtype=torch.float32)
+                if not torch.isfinite(loss).all():
+                    last_metrics = {
+                        "loss": scalar_fn(loss),
+                        "loss_pre_accum": loss_pre_accum,
+                        "non_finite_loss": True,
+                    }
+                    return last_metrics, True, metrics
+                loss_value = scalar_fn(loss)
+                loss_values.append(loss_value)
+                if callable(on_backward_started):
+                    on_backward_started(loss_value)
+                loss.backward()
+                grad_hidden.append(None if h_last.grad is None else h_last.grad.detach())
+                last_metrics = {
+                    "loss": loss_value,
+                    "loss_pre_accum": loss_pre_accum,
+                    "per_sample_loss": list_fn(getattr(loss_res, "per_sample_loss", None)),
+                    "loss_weights": list_fn(getattr(loss_res, "loss_weights", None)),
+                    "weighted_loss": list_fn(getattr(loss_res, "weighted_loss", None)),
+                    "timesteps": list_fn(getattr(loss_res, "timesteps", None)),
+                    "auxiliary_losses": json_fn(getattr(loss_res, "auxiliary_losses", None) or {}),
+                    "diagnostics": json_fn({**(diagnostics or {}), **(diagnostic_additions or {})}),
+                }
+
+            hidden_states.clear()
+
+            # Phase B: recompute and backpropagate each layer in reverse order.
+            union_per_layer: list[frozenset[int]] = []
+            for layer_idx in range(num_layers):
+                merged: set[int] = set()
+                for rec in routing_table[layer_idx]:
+                    if rec is not None and rec.union_experts:
+                        merged.update(rec.union_experts)
+                union_per_layer.append(frozenset(merged))
+
+            for layer_idx in range(num_layers - 1, -1, -1):
+                if layer_idx > 0:
+                    adapter.prefetch_layer(layer_idx - 1, union_per_layer[layer_idx - 1])
+                metrics.layer_residency_entries += 1
+                with adapter.enter_layer_residency(layer_idx, union_per_layer[layer_idx]):
+                    for local_m in range(window_size):
+                        boundary = store.pop(layer_idx, local_m)
+                        grad_out = grad_hidden[local_m]
+                        if grad_out is None:
+                            continue
+                        h_in = boundary.detach().requires_grad_(True)
+                        saved_rng = rng_table[layer_idx][local_m]
+                        rng_after_restore = None
+                        if saved_rng is not None:
+                            rng_after_restore = _capture_rng_state(h_in.device)
+                            _restore_rng_state(saved_rng, h_in.device)
+                        try:
+                            with torch.enable_grad():
+                                h_out, _ = adapter.forward_layer(
+                                    layer_idx,
+                                    h_in,
+                                    cond_states[local_m],
+                                    record_routing=False,
+                                    replay_routing=routing_table[layer_idx][local_m],
+                                )
+                                torch.autograd.backward(h_out, grad_out)
+                        finally:
+                            if rng_after_restore is not None:
+                                _restore_rng_state(rng_after_restore, h_in.device)
+                        grad_hidden[local_m] = None if h_in.grad is None else h_in.grad.detach()
+
+            # Phase P': replay trainable prologue/cond graph and backpropagate grad_hidden[m].
+            if trainable_prologue:
+                for local_m, saved_rng in enumerate(prologue_rng):
+                    caller_rng = _capture_rng_state(prologue_device)
+                    try:
+                        _restore_rng_state(saved_rng, prologue_device)
+                        with torch.enable_grad():
+                            h0_live, cond_live = adapter.prologue(batches[local_m], requires_grad=True)
+                            live = _condition_tensors(adapter, cond_live)
+                            if len(live) != len(cond_leaves[local_m]):
+                                raise RuntimeError("Layer-wise prologue changed its conditioning tensors during replay.")
+                            pairs = (
+                                [(h0_live, grad_hidden[local_m])]
+                                if h0_live.requires_grad and grad_hidden[local_m] is not None
+                                else []
+                            )
+                            pairs.extend(
+                                (tensor, leaf.grad)
+                                for tensor, leaf in zip(live, cond_leaves[local_m])
+                                if tensor.requires_grad and leaf.grad is not None
+                            )
+                            if pairs:
+                                outputs, gradients = zip(*pairs)
+                                torch.autograd.backward(outputs, gradients)
+                            metrics.prologue_replays += 1
+                    finally:
+                        _restore_rng_state(caller_rng, prologue_device)
+
+            if callable(finish_backward_offloads):
+                finish_backward_offloads()
+            for local_m, loss_val in enumerate(loss_values):
+                if callable(on_backward_completed):
+                    on_backward_completed(loss_val)
+                if callable(on_microstep_completed):
+                    on_microstep_completed(window_start + local_m)
+
+            store.clear()
+            store = None
+
+        diagnostics = dict(last_metrics.get("diagnostics") or {})
+        diagnostics["layerwise_microbatch_windows"] = metrics.windows
+        diagnostics["layerwise_layer_residency_entries"] = metrics.layer_residency_entries
+        diagnostics["layerwise_peak_boundary_host_bytes"] = metrics.peak_boundary_host_bytes
+        diagnostics["layerwise_prologue_replays"] = metrics.prologue_replays
+        last_metrics["diagnostics"] = diagnostics
+        succeeded = True
+        return last_metrics, False, metrics
+    finally:
+        try:
+            if store is not None:
+                store.clear()
+        finally:
+            try:
+                if not succeeded and callable(finish_backward_offloads):
+                    finish_backward_offloads()
+            finally:
+                try:
+                    adapter.release_step_leases()
+                except BaseException:
+                    succeeded = False
+                    raise
+                finally:
+                    if not succeeded:
+                        _zero_param_grads(params)

@@ -19,6 +19,8 @@ from __future__ import annotations
 import logging
 import math
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from functools import partial
@@ -70,6 +72,22 @@ from mirai.vendors.magi2_preview.infra.parallelism.context_parallel.ulysses_sche
 
 
 logger = logging.getLogger(__name__)
+
+_LAYERWISE_TRAINING_MATH = ContextVar("magi2_layerwise_training_math", default=False)
+
+
+@contextmanager
+def layerwise_training_math():
+    """Keep training kernels selected during graph-free boundary capture."""
+    token = _LAYERWISE_TRAINING_MATH.set(True)
+    try:
+        yield
+    finally:
+        _LAYERWISE_TRAINING_MATH.reset(token)
+
+
+def _use_training_math() -> bool:
+    return torch.is_grad_enabled() or _LAYERWISE_TRAINING_MATH.get()
 
 # ============================================================
 # enum
@@ -592,7 +610,7 @@ class MultiModalityRMSNorm(nn.Module):
         target_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         out_dtype = target_dtype if target_dtype is not None else x.dtype
-        if self.backend == "triton" and x.is_cuda and not torch.is_grad_enabled():
+        if self.backend == "triton" and x.is_cuda and not _use_training_math():
             return _grouped_multi_head_rms_norm_triton(
                 x=x,
                 weight=self._weight_for_compute(),
@@ -641,7 +659,7 @@ class MultiModalityRMSNorm(nn.Module):
             self.backend == "triton"
             and self.num_patterns > 1
             and x.is_cuda
-            and not torch.is_grad_enabled()
+            and not _use_training_math()
         ):
             return _multi_head_rms_norm_triton(
                 x=x,
@@ -1567,7 +1585,7 @@ MHCTensorTuple = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 def _use_triton_backend(x: torch.Tensor, backend: str) -> bool:
-    return backend == "triton" and x.is_cuda and not torch.is_grad_enabled()
+    return backend == "triton" and x.is_cuda and not _use_training_math()
 
 
 @triton.jit
@@ -2162,7 +2180,7 @@ def _fa3_varlen_func_with_sink_inference(
     sink_layout: str,
     deterministic: bool = False,
 ) -> torch.Tensor:
-    if torch.is_grad_enabled():
+    if _use_training_math():
         if fa3_varlen_func_with_sink is None:
             raise RuntimeError(
                 "MAGI-2 FA3 training requires the sink-aware MagiAttention extension."
@@ -2439,7 +2457,7 @@ def flash_attn_with_sink(
             sink=attn_sinks,
         )
     if (
-        torch.is_grad_enabled()
+        _use_training_math()
         or not _HAS_MAGI2_FAST_ATTENTION
         or q.device.type != "cuda"
         # This bundled FA3 entry point targets Hopper (SM90a).
@@ -2803,21 +2821,42 @@ class CoreMultiHeadMoE(nn.Module):
             expert_bias = expert_bias.gather(1, candidates)
             candidates = candidates[:, None, :].expand(-1, router_logits.size(1), -1)
             router_logits = router_logits.gather(2, candidates)
-        fused_router = getattr(self, "_mirai_inference_router", None)
-        if fused_router is not None and router_logits.is_cuda and not self.training and not torch.is_grad_enabled():
-            topk_probs, topk_indices = fused_router(
-                router_logits, expert_bias, top_k=self.topk, normalize=self.config.route_norm,
-            )
+        replay_override = getattr(self, "_mirai_routing_replay_override", None)
+        if replay_override is not None:
+            topk_indices = replay_override.to(device=router_logits.device, dtype=torch.long)
+            if self.config.score_func == "softmax":
+                scores = torch.nn.functional.softmax(router_logits, dim=-1)
+            elif self.config.score_func == "sigmoid":
+                scores = torch.nn.functional.sigmoid(router_logits)
+            else:
+                raise ValueError(f"Unknown score_func: {self.config.score_func}")
+            score_indices = topk_indices
+            if candidates is not None:
+                candidate_ids = self._mirai_router_candidates.to(router_logits.device)
+                positions = topk_indices.new_full((num_heads, self.num_experts), -1)
+                columns = torch.arange(candidate_ids.size(1), device=router_logits.device).expand_as(candidate_ids)
+                positions.scatter_(1, candidate_ids, columns)
+                score_indices = positions.gather(1, topk_indices.flatten(1)).reshape_as(topk_indices)
+            # The bias in flash_mh_moe/route.py only affects the top-k selection.
+            topk_probs = scores.gather(-1, score_indices)
+            if self.config.route_norm:
+                topk_probs = torch.nn.functional.normalize(topk_probs, p=1, dim=-1, eps=1e-12)
         else:
-            topk_probs, topk_indices = _mh_moe_compute_topk(
-                router_logits=router_logits,
-                top_k=self.topk,
-                score_func=self.config.score_func,
-                expert_bias=expert_bias,
-                route_norm=self.config.route_norm,
-            )
-        if candidates is not None:
-            topk_indices = candidates.gather(2, topk_indices)
+            fused_router = getattr(self, "_mirai_inference_router", None)
+            if fused_router is not None and router_logits.is_cuda and not self.training and not torch.is_grad_enabled():
+                topk_probs, topk_indices = fused_router(
+                    router_logits, expert_bias, top_k=self.topk, normalize=self.config.route_norm,
+                )
+            else:
+                topk_probs, topk_indices = _mh_moe_compute_topk(
+                    router_logits=router_logits,
+                    top_k=self.topk,
+                    score_func=self.config.score_func,
+                    expert_bias=expert_bias,
+                    route_norm=self.config.route_norm,
+                )
+            if candidates is not None:
+                topk_indices = candidates.gather(2, topk_indices)
         observer = getattr(self, "_mirai_expert_selection_observer", None)
         if observe and observer is not None:
             observer(topk_indices)
@@ -2944,7 +2983,7 @@ class CoreMultiHeadMoE(nn.Module):
     def _native_expert_forward(self, x_heads, topk_probs, topk_indices):
         if (
             getattr(self, "_mirai_experts_pruned", False) or getattr(self, "_mirai_expert_aliases", None) is not None
-            or torch.is_grad_enabled() or x_heads.device.type != "cuda"
+            or _use_training_math() or x_heads.device.type != "cuda"
         ):
             return self._torch_forward(x_heads, topk_probs, topk_indices)
         return self._flash_forward(x_heads, topk_probs, topk_indices)

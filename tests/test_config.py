@@ -2219,6 +2219,92 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(subcommand_payload["status"], "ok")
             self.assertEqual(subcommand_payload["layers"], 2)
 
+    def test_layerwise_microbatch_config_defaults_and_normalization(self) -> None:
+        defaults = TrainingConfig.from_dict({})
+        self.assertEqual(defaults.training.grad_accum_schedule, "sequential")
+        self.assertEqual(defaults.training.layerwise_microbatch_window, 0)
+        self.assertEqual(defaults.training.layerwise_boundary_codec, "bf16")
+        self.assertEqual(defaults.training.layerwise_boundary_budget_gib, 0.0)
+        self.assertEqual(defaults.training.layerwise_vram_tail_layers, 0)
+        self.assertEqual(defaults.training.layerwise_rng_mode, "strict_rng_free")
+
+        cfg = TrainingConfig.from_dict(
+            {
+                "training": {
+                    "gradient_accumulation": 4,
+                    "grad_accum_schedule": " LayerWise ",
+                    "layerwise_microbatch_window": 2,
+                    "layerwise_boundary_codec": " INT8_BLOCK256 ",
+                    "layerwise_boundary_budget_gib": 1,
+                    "layerwise_vram_tail_layers": 1,
+                    "layerwise_rng_mode": " PER_MICROBATCH_FORK ",
+                }
+            }
+        )
+        self.assertEqual(cfg.training.grad_accum_schedule, "layerwise")
+        self.assertEqual(cfg.training.layerwise_microbatch_window, 2)
+        self.assertEqual(cfg.training.layerwise_boundary_codec, "int8_block256")
+        self.assertEqual(cfg.training.layerwise_boundary_budget_gib, 1.0)
+        self.assertEqual(cfg.training.layerwise_vram_tail_layers, 1)
+        self.assertEqual(cfg.training.layerwise_rng_mode, "per_microbatch_fork")
+
+    def test_layerwise_microbatch_config_rejects_invalid_values(self) -> None:
+        invalid_cases = (
+            ({"grad_accum_schedule": "parallel"}, "grad_accum_schedule"),
+            ({"grad_accum_schedule": 1}, "grad_accum_schedule"),
+            ({"layerwise_microbatch_window": -1}, "layerwise_microbatch_window"),
+            ({"layerwise_microbatch_window": True}, "layerwise_microbatch_window"),
+            ({"layerwise_microbatch_window": 1.0}, "layerwise_microbatch_window"),
+            ({"layerwise_boundary_codec": "fp8"}, "layerwise_boundary_codec"),
+            ({"layerwise_boundary_codec": 8}, "layerwise_boundary_codec"),
+            ({"layerwise_boundary_budget_gib": -0.1}, "layerwise_boundary_budget_gib"),
+            ({"layerwise_boundary_budget_gib": math.inf}, "layerwise_boundary_budget_gib"),
+            ({"layerwise_boundary_budget_gib": math.nan}, "layerwise_boundary_budget_gib"),
+            ({"layerwise_boundary_budget_gib": True}, "layerwise_boundary_budget_gib"),
+            ({"layerwise_vram_tail_layers": -1}, "layerwise_vram_tail_layers"),
+            ({"layerwise_vram_tail_layers": False}, "layerwise_vram_tail_layers"),
+            ({"layerwise_vram_tail_layers": 1.0}, "layerwise_vram_tail_layers"),
+            ({"layerwise_rng_mode": "capture"}, "layerwise_rng_mode"),
+            ({"layerwise_rng_mode": None}, "layerwise_rng_mode"),
+        )
+        for training, pattern in invalid_cases:
+            with self.subTest(training=training):
+                with self.assertRaisesRegex(ConfigError, pattern):
+                    TrainingConfig.from_dict({"training": training})
+
+    def test_layerwise_microbatch_window_requires_accumulation_when_enabled(self) -> None:
+        base = {"grad_accum_schedule": "layerwise", "gradient_accumulation": 2}
+        TrainingConfig.from_dict({"training": {**base, "layerwise_microbatch_window": 0}})
+        TrainingConfig.from_dict({"training": {**base, "layerwise_microbatch_window": 2}})
+        with self.assertRaisesRegex(ConfigError, "layerwise_microbatch_window"):
+            TrainingConfig.from_dict({"training": {**base, "layerwise_microbatch_window": 3}})
+
+    def test_layerwise_microbatch_cross_key_validation_fails_closed(self) -> None:
+        layerwise = {
+            "grad_accum_schedule": "layerwise",
+            "gradient_accumulation": 2,
+        }
+        cases = (
+            ({"adapter": {"type": "selected_expert"}}, "adapter.type"),
+            ({"optimizer": {"in_backward_expert_step": True}}, "in_backward_expert_step"),
+            ({"training": {"gradient_cpu_offload": True}}, "gradient_cpu_offload"),
+            ({"training": {"fp4_training_recipe": "mxfp4_grad"}}, "fp4_training_recipe"),
+            ({"training": {"backward_compaction_mode": "lrmoe"}}, "backward_compaction_mode"),
+            ({"memory": {"microbatch_weight_cache": True}}, "microbatch_weight_cache"),
+            ({"memory": {"unified_paged_vram_pool": True, "unified_paged_vram_pool_gib": 1.0}}, "unified_paged_vram_pool"),
+            ({"memory": {"packed_stream_backend": "gds"}}, "GDS"),
+        )
+        for patch, pattern in cases:
+            with self.subTest(patch=patch):
+                payload = {"training": dict(layerwise)}
+                for section, values in patch.items():
+                    if section == "training":
+                        payload["training"].update(values)
+                    else:
+                        payload[section] = values
+                with self.assertRaisesRegex(ConfigError, pattern):
+                    TrainingConfig.from_dict(payload)
+
 
 if __name__ == "__main__":
     unittest.main()
