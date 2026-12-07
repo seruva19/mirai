@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from copy import copy
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
@@ -29,6 +29,7 @@ class LayerwiseMicrobatchConfig:
     boundary_budget_gib: float = 0.0
     vram_tail_layers: int = 0
     rng_mode: str = "strict_rng_free"
+    scoped_weight_borrow: bool = False
 
     def resolve_window(self, grad_accum: int) -> int:
         g = int(grad_accum)
@@ -308,6 +309,9 @@ class LayerwiseExecutionMetrics:
     layer_residency_entries: int = 0
     peak_boundary_host_bytes: int = 0
     prologue_replays: int = 0
+    scoped_weight_borrows: int = 0
+    scoped_weight_generation_checks: int = 0
+    scoped_weight_peak_leases: int = 0
 
 
 def _zero_param_grads(params: Sequence[Any]) -> None:
@@ -551,36 +555,52 @@ def execute_layerwise_microbatches(
                         merged.update(rec.union_experts)
                 union_per_layer.append(frozenset(merged))
 
+            if config.scoped_weight_borrow:
+                from mirai.core.models.compressed_weights.packed.fixed_cuda_arena import scoped_weight_borrow_scope
+
             for layer_idx in range(num_layers - 1, -1, -1):
-                if layer_idx > 0:
+                if config.scoped_weight_borrow:
+                    adapter.prefetch_layer(layer_idx, union_per_layer[layer_idx])
+                elif layer_idx > 0:
                     adapter.prefetch_layer(layer_idx - 1, union_per_layer[layer_idx - 1])
                 metrics.layer_residency_entries += 1
-                with adapter.enter_layer_residency(layer_idx, union_per_layer[layer_idx]):
-                    for local_m in range(window_size):
-                        boundary = store.pop(layer_idx, local_m)
-                        grad_out = grad_hidden[local_m]
-                        if grad_out is None:
-                            continue
-                        h_in = boundary.detach().requires_grad_(True)
-                        saved_rng = rng_table[layer_idx][local_m]
-                        rng_after_restore = None
-                        if saved_rng is not None:
-                            rng_after_restore = _capture_rng_state(h_in.device)
-                            _restore_rng_state(saved_rng, h_in.device)
-                        try:
-                            with torch.enable_grad():
-                                h_out, _ = adapter.forward_layer(
-                                    layer_idx,
-                                    h_in,
-                                    cond_states[local_m],
-                                    record_routing=False,
-                                    replay_routing=routing_table[layer_idx][local_m],
-                                )
-                                torch.autograd.backward(h_out, grad_out)
-                        finally:
-                            if rng_after_restore is not None:
-                                _restore_rng_state(rng_after_restore, h_in.device)
-                        grad_hidden[local_m] = None if h_in.grad is None else h_in.grad.detach()
+                scope = scoped_weight_borrow_scope() if config.scoped_weight_borrow else nullcontext()
+                with scope as borrow_scope:
+                    try:
+                        with adapter.enter_layer_residency(layer_idx, union_per_layer[layer_idx]):
+                            for local_m in range(window_size):
+                                boundary = store.pop(layer_idx, local_m)
+                                grad_out = grad_hidden[local_m]
+                                if grad_out is None:
+                                    continue
+                                h_in = boundary.detach().requires_grad_(True)
+                                saved_rng = rng_table[layer_idx][local_m]
+                                rng_after_restore = None
+                                if saved_rng is not None:
+                                    rng_after_restore = _capture_rng_state(h_in.device)
+                                    _restore_rng_state(saved_rng, h_in.device)
+                                try:
+                                    with torch.enable_grad():
+                                        h_out, _ = adapter.forward_layer(
+                                            layer_idx,
+                                            h_in,
+                                            cond_states[local_m],
+                                            record_routing=False,
+                                            replay_routing=routing_table[layer_idx][local_m],
+                                        )
+                                        torch.autograd.backward(h_out, grad_out)
+                                finally:
+                                    if rng_after_restore is not None:
+                                        _restore_rng_state(rng_after_restore, h_in.device)
+                                grad_hidden[local_m] = None if h_in.grad is None else h_in.grad.detach()
+                    finally:
+                        if borrow_scope is not None:
+                            borrow_scope.assert_no_leaks(f"layerwise.phase_b.layer_{layer_idx}")
+                            metrics.scoped_weight_borrows += borrow_scope.total_borrows
+                            metrics.scoped_weight_generation_checks += borrow_scope.generation_checks
+                            metrics.scoped_weight_peak_leases = max(
+                                metrics.scoped_weight_peak_leases, borrow_scope.peak_active_leases
+                            )
 
             # Phase P': replay trainable prologue/cond graph and backpropagate grad_hidden[m].
             if trainable_prologue:
@@ -626,6 +646,10 @@ def execute_layerwise_microbatches(
         diagnostics["layerwise_layer_residency_entries"] = metrics.layer_residency_entries
         diagnostics["layerwise_peak_boundary_host_bytes"] = metrics.peak_boundary_host_bytes
         diagnostics["layerwise_prologue_replays"] = metrics.prologue_replays
+        if config.scoped_weight_borrow:
+            diagnostics["scoped_weight_borrows"] = metrics.scoped_weight_borrows
+            diagnostics["scoped_weight_generation_checks"] = metrics.scoped_weight_generation_checks
+            diagnostics["scoped_weight_peak_leases"] = metrics.scoped_weight_peak_leases
         last_metrics["diagnostics"] = diagnostics
         succeeded = True
         return last_metrics, False, metrics

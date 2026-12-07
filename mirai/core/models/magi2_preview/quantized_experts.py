@@ -29,6 +29,11 @@ from typing import Callable, Iterator, Sequence
 import torch
 from torch import nn
 
+from mirai.core.models.compressed_weights.packed.fixed_cuda_arena import (
+    current_scoped_weight_borrow_scope,
+    guard_scoped_saved_tensors,
+    is_scoped_weight_borrow_active,
+)
 from mirai.core.models.compressed_weights.quantization.blockwise_fp8 import (
     BlockwiseFP8Meta,
     dequantize_blockwise_fp8_weight,
@@ -93,6 +98,37 @@ MAGI2_FUSED_GGUF_FORMATS = ("gguf_iq2", "gguf_iq3", "gguf_iq4")
 class Magi2QuantizedExpertError(ValueError):
     """Raised when quantized MAGI-2 expert storage cannot be built or served."""
 
+
+@contextmanager
+def _borrow_materialized_segment(store, reader, shape, key, start, stop, *, dtype, device, group_ids):
+    options = {"dtype": dtype, "device": device, "group_ids": group_ids}
+    borrow = getattr(reader, "borrow_cuda_weight_lease", None)
+    if borrow is None:
+        if torch.is_grad_enabled():
+            yield store.materialize_segment(key, start, stop, **options)
+        else:
+            with reader.borrow_cuda_weight(shape, dtype=dtype, device=device) as out:
+                yield store.materialize_segment(key, start, stop, out=out, **options)
+        return
+
+    with borrow(shape, dtype=dtype, device=device) as (out, lease):
+        if lease is None:
+            yield store.materialize_segment(
+                key, start, stop, out=None if torch.is_grad_enabled() else out, **options
+            )
+            return
+        scope = current_scoped_weight_borrow_scope()
+        lease.assert_valid("borrow_segment.enter")
+        if scope is not None:
+            scope.record_generation_check()
+        materialized = store.materialize_segment(key, start, stop, out=out, **options)
+        with guard_scoped_saved_tensors(lease, out) if torch.is_grad_enabled() else nullcontext():
+            yield materialized
+        lease.assert_valid("borrow_segment.exit")
+        if scope is not None:
+            scope.record_generation_check()
+
+
 class PackedExpertRangeView:
     def __init__(self, reader, prefix, *, manifest_sha256=None, manifest_size=None):
         self.reader = reader
@@ -121,6 +157,20 @@ class PackedExpertRangeView:
     def borrow_cuda_weight(self, shape, *, dtype, device):
         borrow = getattr(self.reader, "borrow_cuda_weight", None)
         return nullcontext() if borrow is None else borrow(shape, dtype=dtype, device=device)
+
+    @contextmanager
+    def borrow_cuda_weight_lease(self, shape, *, dtype, device):
+        borrow = getattr(self.reader, "borrow_cuda_weight_lease", None)
+        if borrow is None:
+            with self.borrow_cuda_weight(shape, dtype=dtype, device=device) as tensor:
+                yield tensor, None
+        else:
+            with borrow(shape, dtype=dtype, device=device) as borrowed:
+                yield borrowed
+
+    def active_cuda_arena_leases(self) -> int:
+        active = getattr(self.reader, "active_cuda_arena_leases", None)
+        return 0 if active is None else active()
 
     @property
     def cuda_weight_slot_bytes(self) -> int:
@@ -548,7 +598,8 @@ class Magi2Nf4ExpertStore(nn.Module):
     def borrow_segment(self, key, start, stop, *, dtype, device, group_ids=None):
         reader = getattr(self, "_packed_range_reader", None)
         if (
-            self.quant_format == "nf4" and reader is not None and not torch.is_grad_enabled()
+            self.quant_format == "nf4" and reader is not None
+            and (not torch.is_grad_enabled() or is_scoped_weight_borrow_active())
             and torch.device(device).type == "cuda" and self._meta is not None
             and dtype == self._meta.weight_dtype
         ):
@@ -558,8 +609,10 @@ class Magi2Nf4ExpertStore(nn.Module):
             count = (stop - start) * (2 if fused else 1)
             if nf4_stack_dequant_supported(elements=rows * lane_columns, meta=self._meta):
                 shape = (2, count, rows, lane_columns) if fused else (count, rows, lane_columns)
-                with reader.borrow_cuda_weight(shape, dtype=dtype, device=device) as out:
-                    yield self.materialize_segment(key, start, stop, dtype=dtype, device=device, group_ids=group_ids, out=out)
+                with _borrow_materialized_segment(
+                    self, reader, shape, key, start, stop, dtype=dtype, device=device, group_ids=group_ids
+                ) as materialized:
+                    yield materialized
                 return
         yield self.materialize_segment(key, start, stop, dtype=dtype, device=device, group_ids=group_ids)
 
@@ -850,10 +903,10 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
     def borrow_segment(self, key, start, stop, *, dtype, device, group_ids=None):
         reader = getattr(self, "_packed_range_reader", None)
         options = {"dtype": dtype, "device": device, "group_ids": group_ids}
-        if reader is not None and not torch.is_grad_enabled():
+        if reader is not None and (not torch.is_grad_enabled() or is_scoped_weight_borrow_active()):
             _, rows, cols = self.expert_weight_shape(key)
-            with reader.borrow_cuda_weight((stop - start, rows, cols), dtype=dtype, device=device) as out:
-                yield self.materialize_segment(key, start, stop, out=out, **options)
+            with _borrow_materialized_segment(self, reader, (stop - start, rows, cols), key, start, stop, **options) as materialized:
+                yield materialized
             return
         yield self.materialize_segment(key, start, stop, **options)
 

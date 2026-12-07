@@ -544,13 +544,18 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     @contextmanager
     def borrow_cuda_weight(self, shape, *, dtype, device):
+        with self.borrow_cuda_weight_lease(shape, dtype=dtype, device=device) as (tensor, _):
+            yield tensor
+
+    @contextmanager
+    def borrow_cuda_weight_lease(self, shape, *, dtype, device):
         target = torch.device(device)
         if not self._raw_staging or target.type != "cuda":
-            yield None
+            yield None, None
             return
         size = torch.Size(shape).numel() * torch.empty((), device="meta", dtype=dtype).element_size()
         if size > _MAX_RANGE_BYTES:
-            yield None
+            yield None, None
             return
         # A demand consumer may wait for a prefetch worker that uses staging.
         lock = self._prefetch_dense_lock if self.prefetch_enabled else self._staging_lock
@@ -562,8 +567,42 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 self._cuda_prefetch_dense_arena(target, stream)
                 if self.prefetch_enabled else self._cuda_staging_arena(target, stream)
             )
+            with self._borrow_cuda_slot(arena, stream, context="borrow_cuda_weight") as (slot, lease):
+                yield slot[:size].view(dtype).view(shape), lease
+
+    @staticmethod
+    @contextmanager
+    def _borrow_cuda_slot(arena, stream, *, context):
+        from .fixed_cuda_arena import current_scoped_weight_borrow_scope
+
+        checked = getattr(arena, "lease_checked", None)
+        checked_context = checked(stream) if callable(checked) else None
+        if not isinstance(checked_context, AbstractContextManager):
             with arena.lease(stream) as slot:
-                yield slot[:size].view(dtype).view(shape)
+                yield slot, None
+            return
+
+        scope = current_scoped_weight_borrow_scope()
+        with checked_context as lease:
+            if scope is not None:
+                scope.enter_lease(lease)
+            try:
+                lease.assert_valid(f"{context}.enter")
+                if scope is not None:
+                    scope.record_generation_check()
+                yield lease.storage, lease
+                lease.assert_valid(f"{context}.exit")
+                if scope is not None:
+                    scope.record_generation_check()
+            finally:
+                if scope is not None:
+                    scope.exit_lease(lease)
+
+    def active_cuda_arena_leases(self) -> int:
+        return sum(
+            getattr(arena, "active_leases", 0)
+            for arena in (self._staging_arena, self._prefetch_dense_arena, self._prefetch_packed_arena)
+        )
 
     @property
     def cuda_weight_slot_bytes(self) -> int:
@@ -601,7 +640,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     with self._staging_lock:
                         stream = torch.cuda.current_stream(target)
                         arena = self._cuda_staging_arena(target, stream)
-                        slot = leases.enter_context(arena.lease(stream))
+                        slot, _ = leases.enter_context(
+                            self._borrow_cuda_slot(arena, stream, context="borrow_packed_fields")
+                        )
                 region, offset, nbytes = layout[key]
                 return self._fill_packed_slot(key, region, requested, slot[offset:], target, nbytes)
 

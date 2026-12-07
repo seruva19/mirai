@@ -3271,7 +3271,7 @@ Grad-accum steps ([`runtime/execution.py`](mirai/core/training/runtime/execution
 - **Type / default:** str / `"sequential"`
 - **Allowed:** `sequential`, `layerwise`
 
-Selects how microbatch gradients are accumulated. `sequential` preserves the standard forward/backward order. `layerwise` is an experimental, default-off schedule supported only by providers that implement the layer-wise adapter contract: it records layer-boundary activations for a window of microbatches during a no-gradient forward pass, recomputes layers in reverse order with the recorded routing decisions, then replays any trainable prologue. The schedule requires deterministic provider replay and fails closed for unsupported model families or incompatible execution modes. It currently rejects `adapter.type="selected_expert"`, `optimizer.in_backward_expert_step=true`, `training.gradient_cpu_offload=true`, `training.prior_ratio>0` and regularization batches, `training.activation_compression=true`, `training.activation_cpu_offload=true`, `memory.activation_checkpointing_policy="tape_sac"`, non-`off` FP4 training recipes, non-`off` backward compaction, `memory.microbatch_weight_cache=true`, `memory.unified_paged_vram_pool=true`, and GDS packed streaming. It is implemented by [`runtime/layerwise_microbatch.py`](mirai/core/training/runtime/layerwise_microbatch.py); no quality, latency, or memory advantage is claimed.
+Selects how microbatch gradients are accumulated. `sequential` preserves the standard forward/backward order. `layerwise` is an experimental, default-off schedule supported only by providers that implement the layer-wise adapter contract: it records layer-boundary activations for a window of microbatches during a no-gradient forward pass, recomputes layers in reverse order with the recorded routing decisions, then replays any trainable prologue. The schedule requires deterministic provider replay and fails closed for unsupported model families or incompatible execution modes. It currently rejects `adapter.type="selected_expert"`, `optimizer.in_backward_expert_step=true`, `training.gradient_cpu_offload=true`, `training.prior_ratio>0` and regularization batches, `training.activation_compression=true`, `training.activation_cpu_offload=true`, `memory.activation_checkpointing_policy="tape_sac"`, non-`off` FP4 training recipes, non-`off` backward compaction, `memory.microbatch_weight_cache=true`, inference-only `memory.unified_paged_vram_pool=true` without `memory.unified_paged_vram_pool_training=true`, and GDS packed streaming. It is implemented by [`runtime/layerwise_microbatch.py`](mirai/core/training/runtime/layerwise_microbatch.py); no quality, latency, or memory advantage is claimed.
 
 ### `layerwise_microbatch_window`
 
@@ -3307,6 +3307,13 @@ Number of trailing transformer layers whose boundary activations remain on the c
 - **Allowed:** `strict_rng_free`, `per_microbatch_fork`
 
 RNG contract for layer-wise execution. `strict_rng_free` requires every captured layer forward to leave the CPU/CUDA RNG state unchanged and raises if stochastic work is detected. `per_microbatch_fork` records the RNG state before each microbatch layer forward and restores it during recompute, then restores the caller state after that microbatch replay. Providers must still replay identical routing decisions. The key is inert when layer-wise accumulation is disabled.
+
+### `layerwise_scoped_weight_borrow`
+
+- **Type / default:** bool / `False`
+- **Allowed / range:** `False` with `grad_accum_schedule="sequential"`; `True` only with `grad_accum_schedule="layerwise"`
+
+Experimental scoped lease validation for packed expert weights during layer-wise recompute. Supported packed-weight readers borrow CUDA arena slots through generation-checked leases. Lease entry and exit are scoped to each recomputed layer, autograd use of a saved tensor whose slot was released or superseded fails closed, and layer exit fails if a lease remains active. The setting does not change routing decisions, loss, or trainable gradients. It is inert when layer-wise accumulation is disabled and requires the provider's packed-weight reader to implement the lease-aware borrow contract. No quality, latency, or memory advantage is claimed.
 
 ### `max_steps`
 
@@ -6146,19 +6153,22 @@ Optional shared VRAM-residency ceiling across the routed-expert device cache, al
 
 - **Type:** bool
 - **Default:** `False`
-- **Allowed / range:** `False`; `True` only for compatible MAGI-2 Preview inference with a positive `unified_paged_vram_pool_gib`
+- **Allowed / range:** `False`; `True` only with a positive `unified_paged_vram_pool_gib` for compatible MAGI-2 Preview inference, or for training when `unified_paged_vram_pool_training=true`
 
-Experimental inference-only MAGI-2 Preview mode. Packed routed experts remain
-in host RAM while the rest of the transformer is placed on CUDA. One shared
+Experimental MAGI-2 Preview inference mode. For inference, packed routed
+experts remain in host RAM while the rest of the transformer is placed on CUDA. One shared
 arena stages each layer's fields, page table, and gather workspace for persistent
-packed CUDA Graph execution. Requires a uniform fully loaded INT4, NVFP4,
+packed CUDA Graph execution. Inference use requires a uniform fully loaded INT4, NVFP4,
 MXFP4, IQ2_XS, IQ3_XXS or IQ4_XS artifact or on-load packed weights, the matching
 `expert_fused_*` family setting, `expert_persistent_packed=true`, and
 `expert_weight_access="full_dequant"` (`auto` resolves to that mode). Packed
 projection dtypes must be FP16 or BF16. Expert LoRA, expert aliases, graph-cache
 entries, base block swapping, disk streaming, expert device and feature caches,
-RhymeFlow and compilation are unsupported. Other model families and training
-reject this setting. A separately loaded refiner may still use
+RhymeFlow and compilation are unsupported. Other model families reject this
+setting for inference. Training rejects it unless
+`unified_paged_vram_pool_training=true`; that training mode is governed by the
+separate key below and does not itself enable the inference graph behavior
+above. A separately loaded refiner may still use
 `inference.refiner_blocks_to_swap` after the base transformer and arena have
 been released. Except for explicitly pooled graph buffers described below, the
 arena excludes graph allocations, activations, temporary pinned host copies,
@@ -6173,6 +6183,23 @@ CFG layouts while the sampler, scheduler, CFG cache and CFG blend remain outside
 the graph. Nested CUDA capture is unsupported. Compare output
 parity, latency, peak VRAM and host RAM with resident packed inference on a
 representative generation before using this experimental mode.
+
+### `unified_paged_vram_pool_training`
+
+- **Type:** bool
+- **Default:** `False`
+- **Allowed / range:** `True` only with `unified_paged_vram_pool=true`, a positive `unified_paged_vram_pool_gib`, and `unified_paged_vram_direct_fp4=false`
+
+Experimental training-mode lifetime contract for the shared paged pool. The
+trainer constructs a generation-checked `TrainingPagedPoolManager`, exposes it
+to pipeline integrations that explicitly bind it, and executes every gradient
+accumulation step inside one non-nested step scope. Ready unpinned entries are
+dropped at step exit; active reader or writer leases, pending transfers, and
+retired pages fail closed. Handles superseded by eviction, slot reuse, or
+workspace resize raise `PageGenerationMismatchError`. Both sequential and
+layer-wise accumulation may use this mode subject to their other constraints.
+The key does not itself enable inference graph capture or direct FP4 paging,
+and no quality, latency, or memory advantage is claimed.
 
 ### `unified_paged_vram_direct_fp4`
 
@@ -6191,11 +6218,12 @@ the arena budget. The setting fails when the direct FP4 backend is unavailable.
 - **Default:** `0.0`
 - **Allowed / range:** finite and >=0; >0 with `unified_paged_vram_pool=true`
 
-Maximum bytes for the shared MAGI-2 paged arena, expressed in GiB. If
+Maximum bytes for the shared paged arena, expressed in GiB. If
 `device_residency_budget_gib` is positive, it also bounds the arena reservation.
 The required fixed-size pages must fit both limits before device placement.
 
-With the paged arena enabled, MAGI-2 `family_params.paged_graph_input_workspace_pages`
+For inference use with the paged arena enabled, MAGI-2
+`family_params.paged_graph_input_workspace_pages`
 can reserve additional 64 KiB pages inside these limits. The default `0` keeps
 routed input rows, group ends and packed MLP intermediates in separate tensors.
 A positive integer places fixed graph rows, group ends, gate, up, hidden,

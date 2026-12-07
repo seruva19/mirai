@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections import defaultdict, deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy
@@ -50,6 +51,9 @@ class Magi2LayerwiseAdapter:
     def __init__(self, pipeline: Any, trainer: Any) -> None:
         self.pipeline = pipeline
         self.trainer = trainer
+        self._scoped_weight_borrow = bool(
+            getattr(getattr(trainer.config, "training", None), "layerwise_scoped_weight_borrow", False)
+        )
         self._prologue_states: dict[int, deque[_Magi2PrologueState]] = defaultdict(deque)
         self._layer_devices: dict[int, torch.device] = {}
         self._packed_prefetches: dict[int, list[tuple[Any, Any]]] = defaultdict(list)
@@ -335,6 +339,15 @@ class Magi2LayerwiseAdapter:
                 self._release_packed_prefetches(layer_idx)
             finally:
                 self._release_overlap_scopes()
+        if self._scoped_weight_borrow:
+            self._assert_no_arena_leaks(f"layerwise.layer_{layer_idx}")
+
+    def _assert_no_arena_leaks(self, context: str) -> None:
+        for name, store in getattr(self.pipeline, "_expert_stores", {}).items():
+            reader = getattr(store, "_packed_range_reader", None)
+            active_leases = getattr(reader, "active_cuda_arena_leases", None)
+            if active_leases is not None and (count := active_leases()):
+                raise RuntimeError(f"{context}: {name} has {count} outstanding CUDA arena leases.")
 
     def prefetch_layer(
         self, layer_idx: int, active_experts: frozenset[int] | None = None
@@ -406,3 +419,5 @@ class Magi2LayerwiseAdapter:
                 cleanup.callback(self.pipeline.flush_runtime_offloads)
             for layer_idx in tuple(self._packed_prefetches):
                 cleanup.callback(self._release_packed_prefetches, layer_idx)
+        if self._scoped_weight_borrow and sys.exc_info()[0] is None:
+            self._assert_no_arena_leaks("layerwise.release_step_leases")

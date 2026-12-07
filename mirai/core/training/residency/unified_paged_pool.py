@@ -8,13 +8,19 @@ allocator; only the backing tensor and its leased pages are accounted here.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from heapq import heappop, heappush
+from itertools import chain
 from typing import Any, Hashable, Protocol, Sequence
 from uuid import uuid4
 
 from .device_residency import DeviceResidencyPlanner
+
+
+class PageGenerationMismatchError(ValueError):
+    """A page handle refers to a superseded generation."""
 
 
 class PageKind(str, Enum):
@@ -26,6 +32,14 @@ class CompletionFence(Protocol):
     """An event whose query is nonblocking and proves all prior uses completed."""
 
     def query(self) -> bool: ...
+
+
+class _CompletedFence:
+    def query(self) -> bool:
+        return True
+
+    def synchronize(self) -> None:
+        pass
 
 
 @dataclass(frozen=True)
@@ -113,6 +127,7 @@ class UnifiedPagedPool:
         page_bytes: int,
         device: Any = "cpu",
         weight_floor_pages: int = 0,
+        training_mode: bool = False,
     ) -> None:
         if (type(capacity_bytes) is not int or type(page_bytes) is not int
                 or page_bytes <= 0 or capacity_bytes <= 0 or capacity_bytes % page_bytes):
@@ -149,14 +164,30 @@ class UnifiedPagedPool:
         self._retired_transfers: list[tuple[CompletionFence, Any]] = []
         self._retired_pages: list[tuple[tuple[int, ...], tuple[CompletionFence, ...]]] = []
         self._closed = False
+        self.training_mode = bool(training_mode)
+        self._step_active = False
 
     def _entry(self, handle: PageHandle) -> _Entry:
         if self._closed or handle.pool_id != self._id:
             raise ValueError("Page handle does not belong to an open pool.")
         entry = self._entries.get(handle.key)
         if entry is None or entry.handle != handle:
+            if 0 <= handle.slot < len(self._generations):
+                expected = self._generations[handle.slot]
+                if handle.generation != expected or (entry is not None and entry.handle.generation != handle.generation):
+                    raise PageGenerationMismatchError(
+                        f"Page handle generation mismatch for key {handle.key!r} slot {handle.slot}: "
+                        f"expected generation {expected}, got {handle.generation}. The handle is stale."
+                    )
             raise ValueError("Page handle is stale or invalid.")
         return entry
+
+    @property
+    def allocated_pages(self) -> int:
+        return len(self._generations) - len(self._free)
+
+    def verify_handle_generation(self, handle: PageHandle) -> None:
+        self._entry(handle)
 
     def current_handle(self, key: Hashable) -> PageHandle | None:
         if self._closed:
@@ -577,6 +608,45 @@ class UnifiedPagedPool:
         entry.readers += 1
         return PageReadLease(self, handle)
 
+    @contextmanager
+    def borrow_weight_lease(self, handle: PageHandle, *, stream: Any = None, release_fence: Any = None):
+        self.verify_handle_generation(handle)
+        target_stream = stream
+        if self.device.type == "cuda":
+            import torch
+
+            if target_stream is None:
+                target_stream = torch.cuda.current_stream(self.device)
+        lease = self.acquire_ordered(handle, stream=stream) if stream is not None else self.acquire(handle)
+        body_exc = None
+        try:
+            yield lease
+        except BaseException as exc:
+            body_exc = exc
+            raise
+        finally:
+            self.verify_handle_generation(handle)
+            try:
+                fence = release_fence() if callable(release_fence) else release_fence
+                if fence is None and self.device.type == "cuda":
+                    fence = torch.cuda.Event()
+                    fence.record(target_stream)
+                lease.release(fence)
+            except BaseException:
+                try:
+                    fallback = None
+                    if self.device.type == "cuda":
+                        target_stream.synchronize()
+                        fallback = _CompletedFence()
+                    lease.release(fallback)
+                except BaseException:
+                    # Keep the pin and prohibit new readers if completion is unknown.
+                    self._entry(handle).state = "failed"
+                    if body_exc is None:
+                        raise
+                if body_exc is None:
+                    raise
+
     def acquire_workspace(self, handle: PageHandle) -> PageWriteLease:
         entry = self._entry(handle)
         if (handle.kind is not PageKind.WORKSPACE or entry.state != "ready"
@@ -592,6 +662,8 @@ class UnifiedPagedPool:
         if fence is None:
             if self.device.type != "cpu":
                 raise RuntimeError("CUDA page readers require a completion fence.")
+            entry.readers -= 1
+        elif isinstance(fence, _CompletedFence):
             entry.readers -= 1
         else:
             if not callable(getattr(fence, "query", None)):
@@ -696,10 +768,71 @@ class UnifiedPagedPool:
                         target_index += 1
                         target_offset = 0
 
+    def _drain_completion_fences(self) -> None:
+        fences = chain(
+            (fence for _, fence in self._read_fences),
+            (fence for _, fence in self._write_fences),
+            (fence for fence, _ in self._retired_transfers),
+            (fence for _, fences in self._retired_pages for fence in fences),
+            (fence for entry in self._entries.values() for fence in entry.reuse_fences),
+            (entry.fence for entry in self._entries.values() if entry.fence is not None),
+        )
+        for fence in fences:
+            synchronize = getattr(fence, "synchronize", None)
+            if callable(synchronize) and not fence.query():
+                synchronize()
+
+    @contextmanager
+    def step_scope(self, *, release_entries: bool = True):
+        if self._step_active:
+            raise RuntimeError("UnifiedPagedPool training steps cannot be nested.")
+        if not self._closed:
+            self.reap()
+        if self._closed or self._has_step_state(self.snapshot()):
+            raise RuntimeError("A training step requires an open, empty UnifiedPagedPool.")
+        self._step_active = True
+        failed = False
+        try:
+            yield self
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self._step_active = False
+            try:
+                if release_entries:
+                    self._drain_completion_fences()
+                self.reap()
+                if release_entries:
+                    for entry in tuple(self._entries.values()):
+                        if entry.state == "ready" and not (entry.readers or entry.writer or entry.reuse_fences):
+                            self._remove(entry)
+            except Exception:
+                if not failed:
+                    raise
+            snap = self.snapshot()
+            if not failed and self._has_step_state(snap):
+                raise RuntimeError(
+                    "UnifiedPagedPool training step exited with leaked state: "
+                    f"allocated_pages={self.allocated_pages}, reader_leases={snap['reader_leases']}, "
+                    f"writer_leases={snap['writer_leases']}, pending_transfers={snap['pending_transfers']}."
+                )
+
+    @staticmethod
+    def _has_step_state(snap: dict[str, int]) -> bool:
+        return any(snap[key] for key in (
+            "allocated_pages", "reader_leases", "writer_leases", "pending_transfers",
+            "retired_transfers", "retired_pages",
+        ))
+
     def snapshot(self) -> dict[str, int]:
         return {
             "capacity_bytes": self.capacity_bytes,
-            "allocated_bytes": (len(self._generations) - len(self._free)) * self.page_bytes,
+            "allocated_bytes": self.allocated_pages * self.page_bytes,
+            "allocated_pages": self.allocated_pages,
+            "free_pages": len(self._free),
+            "total_pages": len(self._generations),
+            "training_mode": int(self.training_mode),
             "free_bytes": len(self._free) * self.page_bytes,
             "weight_bytes": sum(len(e.handle.pages) * self.page_bytes for e in self._entries.values()
                                 if e.handle.kind is PageKind.WEIGHT),
@@ -725,4 +858,41 @@ class UnifiedPagedPool:
         self._closed = True
 
 
-__all__ = ["CompletionFence", "PageHandle", "PageKind", "PageReadLease", "PageWriteLease", "UnifiedPagedPool"]
+class TrainingPagedPoolManager:
+    """Own the page budget and step lifetime of a training pool."""
+
+    def __init__(
+        self,
+        capacity_bytes: int,
+        page_bytes: int = 2 * 1024 * 1024,
+        device: Any = "cpu",
+        planner: DeviceResidencyPlanner | None = None,
+        owner: str = "training_unified_paged_pool",
+    ) -> None:
+        if type(page_bytes) is not int or page_bytes <= 0 or capacity_bytes < page_bytes:
+            raise ValueError("Training pool capacity must fit at least one positive-sized page.")
+        aligned_capacity = capacity_bytes // page_bytes * page_bytes
+        self._planner = DeviceResidencyPlanner(aligned_capacity) if planner is None else planner
+        self.pool = UnifiedPagedPool(
+            planner=self._planner, owner=owner, capacity_bytes=aligned_capacity,
+            page_bytes=page_bytes, device=device, weight_floor_pages=0, training_mode=True,
+        )
+
+    @property
+    def allocated_pages(self) -> int:
+        return self.pool.allocated_pages
+
+    def step_scope(self):
+        return self.pool.step_scope()
+
+    def snapshot(self) -> dict[str, int]:
+        return self.pool.snapshot()
+
+    def close(self) -> None:
+        self.pool.close()
+
+
+__all__ = [
+    "CompletionFence", "PageGenerationMismatchError", "PageHandle", "PageKind", "PageReadLease",
+    "PageWriteLease", "TrainingPagedPoolManager", "UnifiedPagedPool",
+]

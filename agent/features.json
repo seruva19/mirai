@@ -9133,6 +9133,78 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "scoped_weight_lease_validation",
+      "kind": "runtime_guard",
+      "owner": "mirai/core/models/compressed_weights/packed/fixed_cuda_arena.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "documentation"
+      ],
+      "symbols": [
+        "ArenaGenerationMismatchError",
+        "ArenaSlotLease",
+        "ScopedWeightBorrowScope",
+        "scoped_weight_borrow_scope",
+        "guard_scoped_saved_tensors"
+      ],
+      "config_keys": [
+        "training.layerwise_scoped_weight_borrow"
+      ],
+      "disabled_config": {
+        "training.layerwise_scoped_weight_borrow": false
+      },
+      "contract_paths": [
+        "tests/test_scoped_weight_lease_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Scoped packed weight leases",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "training_unified_paged_pool",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/unified_paged_pool.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "PageGenerationMismatchError",
+        "TrainingPagedPoolManager",
+        "borrow_weight_lease",
+        "step_scope"
+      ],
+      "config_keys": [
+        "memory.unified_paged_vram_pool_training"
+      ],
+      "disabled_config": {
+        "memory.unified_paged_vram_pool_training": false
+      },
+      "contract_paths": [
+        "tests/test_scoped_weight_lease_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Training paged VRAM pool",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
     }
   ]
 }

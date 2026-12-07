@@ -57,8 +57,16 @@ except ModuleNotFoundError:  # pragma: no cover
 
 class Trainer:
     def __init__(self, config: TrainingConfig):
-        if config.memory.unified_paged_vram_pool:
+        self._training_paged_pool = None
+        pool_training = getattr(config.memory, "unified_paged_vram_pool_training", False)
+        if type(pool_training) is not bool:
+            raise ValueError("memory.unified_paged_vram_pool_training must be a boolean.")
+        if config.memory.unified_paged_vram_pool and not pool_training:
             raise ValueError("memory.unified_paged_vram_pool is inference-only and cannot be used by Trainer.")
+        if pool_training and not config.memory.unified_paged_vram_pool:
+            raise ValueError("memory.unified_paged_vram_pool_training requires memory.unified_paged_vram_pool=true.")
+        if getattr(config.memory, "unified_paged_vram_direct_fp4", False):
+            raise ValueError("memory.unified_paged_vram_direct_fp4 is inference-only and cannot be used by Trainer.")
         self.config = config
         configure_memory_safety(config.memory)
         assert_system_memory_headroom(context="model construction")
@@ -181,6 +189,46 @@ class Trainer:
         if all_errors:
             joined = "\n".join(f"- {e}" for e in all_errors)
             raise ValueError(f"Config validation failed:\n{joined}")
+
+        if pool_training:
+            self._initialize_training_paged_pool()
+
+    def _initialize_training_paged_pool(self) -> None:
+        from mirai.core.training.residency.unified_paged_pool import TrainingPagedPoolManager
+
+        pipeline = self.pipeline
+        device = torch.device(getattr(pipeline, "device", None) or "cpu")
+        parameters = getattr(pipeline, "parameters", None)
+        if device.type != "cuda" and callable(parameters):
+            device = next((p.device for p in parameters() if p.is_cuda), torch.device("cpu"))
+        if device.type != "cuda":
+            device = torch.device("cpu")
+        capacity = int(self.config.memory.unified_paged_vram_pool_gib * 1024**3)
+        if device.type == "cpu":
+            capacity = min(capacity, 16 * 1024**2)
+        page_bytes = 2 * 1024**2 if capacity >= 2 * 1024**2 else 4096
+        capacity = capacity // page_bytes * page_bytes
+        get_planner = getattr(pipeline, "get_device_residency_planner", None)
+        planner = get_planner() if callable(get_planner) else None
+        if planner is not None and not planner.enabled:
+            planner = None
+
+        manager = TrainingPagedPoolManager(capacity, page_bytes=page_bytes, device=device, planner=planner)
+        try:
+            pipeline._training_paged_pool = manager
+            bind = getattr(pipeline, "bind_training_paged_pool", None)
+            if callable(bind):
+                bind(manager)
+        except BaseException:
+            manager.close()
+            raise
+        self._training_paged_pool = manager
+
+    def close(self) -> None:
+        if self._training_paged_pool is not None:
+            self._training_paged_pool.close()
+            self.pipeline._training_paged_pool = None
+            self._training_paged_pool = None
 
     @staticmethod
     def _resolve_weight_residency_strategy(config: TrainingConfig) -> str:

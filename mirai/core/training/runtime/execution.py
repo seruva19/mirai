@@ -109,6 +109,7 @@ def accumulate_training_gradients(
     fp4_seed: int | None = None,
     gradient_buffer: GradientBuffer | None = None,
 ) -> GradientAccumulationResult:
+    training_paged_pool = getattr(trainer, "_training_paged_pool", None)
     config = getattr(trainer, "config", None)
     config_training = getattr(config, "training", None)
     grad_accum_schedule = str(getattr(config_training, "grad_accum_schedule", "sequential")).strip().lower()
@@ -138,7 +139,10 @@ def accumulate_training_gradients(
             ),
             "retain_graph": bool(getattr(config_training, "retain_graph", False)),
             "adapter.type=selected_expert": str(getattr(config_adapter, "type", "")).strip().lower() == "selected_expert",
-            "unified_paged_vram_pool": bool(getattr(config_memory, "unified_paged_vram_pool", False)),
+            "unified_paged_vram_pool": (
+                bool(getattr(config_memory, "unified_paged_vram_pool", False))
+                and not bool(getattr(config_memory, "unified_paged_vram_pool_training", False))
+            ),
             "packed_stream_gds": (
                 bool(getattr(config_memory, "packed_stream_gds", False))
                 or str(getattr(config_memory, "weight_residency_strategy", "")).strip().lower() == "gds"
@@ -166,236 +170,239 @@ def accumulate_training_gradients(
                 "moe_expert_touch_exceeded": guard.exceeded,
             }
 
-        try:
-            last_metrics, non_finite_loss, _ = execute_layerwise_microbatches(
-                adapter=adapter,
-                grad_accum=grad_accum,
-                build_batch=build_batch,
-                params=params,
-                config=LayerwiseMicrobatchConfig(
-                    window=int(getattr(config_training, "layerwise_microbatch_window", 0)),
-                    boundary_codec=str(getattr(config_training, "layerwise_boundary_codec", "bf16")),
-                    boundary_budget_gib=float(getattr(config_training, "layerwise_boundary_budget_gib", 0.0)),
-                    vram_tail_layers=int(getattr(config_training, "layerwise_vram_tail_layers", 0)),
-                    rng_mode=str(getattr(config_training, "layerwise_rng_mode", "strict_rng_free")),
-                ),
-                on_forward_started=on_forward_started,
-                on_forward_completed=on_forward_completed,
-                on_backward_started=on_backward_started,
-                on_backward_completed=on_backward_completed,
-                on_microstep_completed=on_microstep_completed,
-                finish_backward_offloads=finish_backward_offloads,
-                on_diagnostics_check=check_diagnostics,
-                to_scalar=to_python_scalar,
-                to_list_fn=to_list,
-                to_json_fn=to_jsonable,
+        with training_paged_pool.step_scope() if training_paged_pool is not None else nullcontext():
+            try:
+                last_metrics, non_finite_loss, _ = execute_layerwise_microbatches(
+                    adapter=adapter,
+                    grad_accum=grad_accum,
+                    build_batch=build_batch,
+                    params=params,
+                    config=LayerwiseMicrobatchConfig(
+                        window=int(getattr(config_training, "layerwise_microbatch_window", 0)),
+                        boundary_codec=str(getattr(config_training, "layerwise_boundary_codec", "bf16")),
+                        boundary_budget_gib=float(getattr(config_training, "layerwise_boundary_budget_gib", 0.0)),
+                        vram_tail_layers=int(getattr(config_training, "layerwise_vram_tail_layers", 0)),
+                        rng_mode=str(getattr(config_training, "layerwise_rng_mode", "strict_rng_free")),
+                        scoped_weight_borrow=bool(getattr(config_training, "layerwise_scoped_weight_borrow", False)),
+                    ),
+                    on_forward_started=on_forward_started,
+                    on_forward_completed=on_forward_completed,
+                    on_backward_started=on_backward_started,
+                    on_backward_completed=on_backward_completed,
+                    on_microstep_completed=on_microstep_completed,
+                    finish_backward_offloads=finish_backward_offloads,
+                    on_diagnostics_check=check_diagnostics,
+                    to_scalar=to_python_scalar,
+                    to_list_fn=to_list,
+                    to_json_fn=to_jsonable,
+                )
+            except RuntimeError as exc:
+                if callable(oom_error_predicate) and oom_error_predicate(exc):
+                    report_fatal_training_error(exc)
+                    raise SystemExit(oom_guidance_message(original_error=str(exc))) from exc
+                raise
+            return GradientAccumulationResult(last_metrics, 0, non_finite_loss=non_finite_loss)
+
+    with training_paged_pool.step_scope() if training_paged_pool is not None else nullcontext():
+        gradient_offload_ops = 0
+        if gradient_buffer is not None and (int(grad_accum) != 1 or gradient_cpu_offload or in_backward_experts is not None or fp4_seed is not None):
+            raise ValueError("Prepared gradient buffers require one unscaled, device-resident backward.")
+        last_metrics: dict[str, Any] = {}
+        if gradient_cpu_offload_bitpack and not gradient_cpu_offload:
+            raise ValueError("gradient_cpu_offload_bitpack requires gradient_cpu_offload.")
+        gradient_transfers = PendingGradientOffload(bitpack=gradient_cpu_offload_bitpack) if gradient_cpu_offload else None
+        config_training = getattr(getattr(trainer, "config", None), "training", None)
+        fp4_mode = str(getattr(config_training, "fp4_training_recipe", "off"))
+        fp4_accumulators = None
+        fp4_producer_targets = None
+        fp4_overflow = False
+        hybrid_fp4 = fp4_mode in {"mxfp4_hybrid", "nvfp4_hybrid"}
+        if fp4_mode != "off":
+            if fp4_mode not in {"mxfp4_grad", "nvfp4_grad", "mxfp4_hybrid", "nvfp4_hybrid"}:
+                raise ValueError("unsupported FP4 training reference")
+            if gradient_cpu_offload or in_backward_experts is not None:
+                raise ValueError("FP4 gradient reference requires deferred, device-resident gradients")
+            if any(parameter.grad is not None for parameter in params):
+                raise ValueError("FP4 gradient reference requires empty gradients at step start")
+            if fp4_seed is None:
+                raise ValueError("FP4 training reference requires an explicit optimizer-step seed")
+        if fp4_mode in {"mxfp4_grad", "nvfp4_grad"}:
+            from mirai.core.training.objectives.fp4_training_recipe import (
+                FP32GradientAccumulator,
+                FP32GradientProducerRegistry,
+                FP32GradientProducerTarget,
+                RandomStreams,
+                active_fp32_gradient_producer_registry,
             )
-        except RuntimeError as exc:
-            if callable(oom_error_predicate) and oom_error_predicate(exc):
+
+            streams = RandomStreams(fp4_seed)
+            fp4_accumulators = [FP32GradientAccumulator(fp4_mode.removesuffix("_grad"), streams,
+                                                        f"parameter.{index}",
+                                                        triton_epilogue=bool(
+                                                            getattr(config_training, "fp4_lrmoe_triton_epilogue", False)
+                                                        ))
+                                for index, _ in enumerate(params)]
+            if in_backward_experts is None and gradient_buffer is None:
+                fp4_producer_targets = tuple(
+                    FP32GradientProducerTarget(parameter, accumulator)
+                    for parameter, accumulator in zip(params, fp4_accumulators)
+                    if isinstance(parameter, torch.nn.Parameter) and parameter.is_leaf
+                    and parameter.is_floating_point()
+                ) or None
+        weight_cache = None
+        if microbatch_weight_cache_bytes:
+            from mirai.core.models.compressed_weights.execution.microbatch_weight_cache import (
+                MicrobatchWeightCache,
+            )
+
+            planner = trainer.pipeline.get_device_residency_planner()
+            weight_cache = MicrobatchWeightCache(microbatch_weight_cache_bytes, planner)
+            weight_cache.bind_pipeline(trainer.pipeline)
+        try:
+            for micro_batch_index in range(int(grad_accum)):
+                batch = build_batch(micro_batch_index)
+                if hybrid_fp4:
+                    trainer.pipeline.set_hybrid_fp4_microbatch_seed(fp4_seed, micro_batch_index)
+                if callable(on_forward_started):
+                    on_forward_started(int(micro_batch_index) + 1, int(grad_accum))
+                compaction = None
+                config_training = getattr(getattr(trainer, "config", None), "training", None)
+                if getattr(config_training, "backward_compaction_mode", "off") == "lrmoe":
+                    from mirai.core.training.objectives.backward_compaction import current_backward_compaction
+
+                    compaction = current_backward_compaction()
+                    if compaction is None:
+                        raise RuntimeError("lrmoe requires the training-step context")
+                    previous_projections = compaction.projections
+                producer_context = nullcontext()
+                producer_registry = None
+                if fp4_producer_targets is not None:
+                    producer_registry = FP32GradientProducerRegistry(fp4_producer_targets)
+                    producer_context = active_fp32_gradient_producer_registry(producer_registry)
+                with producer_context:
+                    loss_result = _compute_loss_result(trainer, batch)
+                if compaction is not None and compaction.projections == previous_projections:
+                    raise RuntimeError("lrmoe requires a supported routed expert projection")
+                touch_guard = enforce_expert_touch_guard(
+                    loss_result.diagnostics,
+                    mode=expert_touch_guard_mode,
+                    max_fraction=expert_touch_max_fraction,
+                )
+                loss = loss_result.loss
+                loss_pre_accum = to_python_scalar(loss_result.loss_pre_accum)
+                if callable(on_forward_completed):
+                    on_forward_completed(loss_pre_accum)
+                if not torch.is_tensor(loss):
+                    loss = torch.tensor(float(loss), dtype=torch.float32)
+                if not torch.isfinite(loss).all():
+                    return GradientAccumulationResult(
+                        last_metrics={
+                            "loss": to_python_scalar(loss),
+                            "loss_pre_accum": loss_pre_accum,
+                            "non_finite_loss": True,
+                        },
+                        gradient_offload_ops=int(gradient_offload_ops),
+                        non_finite_loss=True,
+                    )
+                loss_value = to_python_scalar(loss)
+                if callable(on_backward_started):
+                    on_backward_started(loss_value)
+                try:
+                    if gradient_buffer is not None:
+                        gradient_buffer.prepare_backward()
+                    if in_backward_experts is None:
+                        loss.backward()
+                    else:
+                        in_backward_experts.backward(loss)
+                    if gradient_buffer is not None:
+                        gradient_buffer.finish_backward()
+                except BaseException:
+                    if gradient_buffer is not None:
+                        gradient_buffer.discard()
+                    raise
+                if callable(finish_backward_offloads):
+                    finish_backward_offloads()
+                if callable(on_backward_completed):
+                    on_backward_completed(loss_value)
+                if fp4_accumulators is not None:
+                    if producer_registry is not None:
+                        producer_registry.ensure_no_dense_contributions()
+                    for parameter, accumulator in zip(params, fp4_accumulators):
+                        # Producer contributions never materialize parameter.grad, so
+                        # their overflow state is only visible on the accumulator.
+                        fp4_overflow = fp4_overflow or accumulator.overflow
+                        gradient = parameter.grad
+                        if gradient is None:
+                            continue
+                        if gradient.is_sparse:
+                            raise ValueError("FP4 gradient reference does not support sparse gradients")
+                        accumulator.add(gradient)
+                        parameter.grad = None
+                        fp4_overflow = fp4_overflow or accumulator.overflow
+                if gradient_transfers is not None:
+                    gradient_transfers.finish()
+                    gradient_offload_ops += offload_gradients_to_cpu(params, pending=gradient_transfers)
+                if callable(on_microstep_completed):
+                    on_microstep_completed(int(micro_batch_index))
+                last_metrics = {
+                    "loss": loss_value,
+                    "loss_pre_accum": loss_pre_accum,
+                    "per_sample_loss": to_list(loss_result.per_sample_loss),
+                    "loss_weights": to_list(loss_result.loss_weights),
+                    "weighted_loss": to_list(loss_result.weighted_loss),
+                    "timesteps": to_list(loss_result.timesteps),
+                    "auxiliary_losses": to_jsonable(loss_result.auxiliary_losses or {}),
+                    "diagnostics": to_jsonable(loss_result.diagnostics or {}),
+                }
+                if touch_guard.observed_fraction is not None:
+                    last_metrics["diagnostics"]["moe_expert_touch_fraction"] = (
+                        touch_guard.observed_fraction
+                    )
+                    last_metrics["diagnostics"]["moe_expert_touch_exceeded"] = (
+                        touch_guard.exceeded
+                    )
+                if fp4_overflow:
+                    break
+        except BaseException as exc:
+            if gradient_buffer is not None:
+                gradient_buffer.discard()
+            if fp4_accumulators is not None:
+                for parameter, accumulator in zip(params, fp4_accumulators):
+                    parameter.grad = None
+                    accumulator.discard()
+            if isinstance(exc, RuntimeError) and callable(oom_error_predicate) and oom_error_predicate(exc):
                 report_fatal_training_error(exc)
                 raise SystemExit(oom_guidance_message(original_error=str(exc))) from exc
             raise
-        return GradientAccumulationResult(last_metrics, 0, non_finite_loss=non_finite_loss)
-
-    gradient_offload_ops = 0
-    if gradient_buffer is not None and (int(grad_accum) != 1 or gradient_cpu_offload or in_backward_experts is not None or fp4_seed is not None):
-        raise ValueError("Prepared gradient buffers require one unscaled, device-resident backward.")
-    last_metrics: dict[str, Any] = {}
-    if gradient_cpu_offload_bitpack and not gradient_cpu_offload:
-        raise ValueError("gradient_cpu_offload_bitpack requires gradient_cpu_offload.")
-    gradient_transfers = PendingGradientOffload(bitpack=gradient_cpu_offload_bitpack) if gradient_cpu_offload else None
-    config_training = getattr(getattr(trainer, "config", None), "training", None)
-    fp4_mode = str(getattr(config_training, "fp4_training_recipe", "off"))
-    fp4_accumulators = None
-    fp4_producer_targets = None
-    fp4_overflow = False
-    hybrid_fp4 = fp4_mode in {"mxfp4_hybrid", "nvfp4_hybrid"}
-    if fp4_mode != "off":
-        if fp4_mode not in {"mxfp4_grad", "nvfp4_grad", "mxfp4_hybrid", "nvfp4_hybrid"}:
-            raise ValueError("unsupported FP4 training reference")
-        if gradient_cpu_offload or in_backward_experts is not None:
-            raise ValueError("FP4 gradient reference requires deferred, device-resident gradients")
-        if any(parameter.grad is not None for parameter in params):
-            raise ValueError("FP4 gradient reference requires empty gradients at step start")
-        if fp4_seed is None:
-            raise ValueError("FP4 training reference requires an explicit optimizer-step seed")
-    if fp4_mode in {"mxfp4_grad", "nvfp4_grad"}:
-        from mirai.core.training.objectives.fp4_training_recipe import (
-            FP32GradientAccumulator,
-            FP32GradientProducerRegistry,
-            FP32GradientProducerTarget,
-            RandomStreams,
-            active_fp32_gradient_producer_registry,
-        )
-
-        streams = RandomStreams(fp4_seed)
-        fp4_accumulators = [FP32GradientAccumulator(fp4_mode.removesuffix("_grad"), streams,
-                                                    f"parameter.{index}",
-                                                    triton_epilogue=bool(
-                                                        getattr(config_training, "fp4_lrmoe_triton_epilogue", False)
-                                                    ))
-                            for index, _ in enumerate(params)]
-        if in_backward_experts is None and gradient_buffer is None:
-            fp4_producer_targets = tuple(
-                FP32GradientProducerTarget(parameter, accumulator)
-                for parameter, accumulator in zip(params, fp4_accumulators)
-                if isinstance(parameter, torch.nn.Parameter) and parameter.is_leaf
-                and parameter.is_floating_point()
-            ) or None
-    weight_cache = None
-    if microbatch_weight_cache_bytes:
-        from mirai.core.models.compressed_weights.execution.microbatch_weight_cache import (
-            MicrobatchWeightCache,
-        )
-
-        planner = trainer.pipeline.get_device_residency_planner()
-        weight_cache = MicrobatchWeightCache(microbatch_weight_cache_bytes, planner)
-        weight_cache.bind_pipeline(trainer.pipeline)
-    try:
-        for micro_batch_index in range(int(grad_accum)):
-            batch = build_batch(micro_batch_index)
-            if hybrid_fp4:
-                trainer.pipeline.set_hybrid_fp4_microbatch_seed(fp4_seed, micro_batch_index)
-            if callable(on_forward_started):
-                on_forward_started(int(micro_batch_index) + 1, int(grad_accum))
-            compaction = None
-            config_training = getattr(getattr(trainer, "config", None), "training", None)
-            if getattr(config_training, "backward_compaction_mode", "off") == "lrmoe":
-                from mirai.core.training.objectives.backward_compaction import current_backward_compaction
-
-                compaction = current_backward_compaction()
-                if compaction is None:
-                    raise RuntimeError("lrmoe requires the training-step context")
-                previous_projections = compaction.projections
-            producer_context = nullcontext()
-            producer_registry = None
-            if fp4_producer_targets is not None:
-                producer_registry = FP32GradientProducerRegistry(fp4_producer_targets)
-                producer_context = active_fp32_gradient_producer_registry(producer_registry)
-            with producer_context:
-                loss_result = _compute_loss_result(trainer, batch)
-            if compaction is not None and compaction.projections == previous_projections:
-                raise RuntimeError("lrmoe requires a supported routed expert projection")
-            touch_guard = enforce_expert_touch_guard(
-                loss_result.diagnostics,
-                mode=expert_touch_guard_mode,
-                max_fraction=expert_touch_max_fraction,
-            )
-            loss = loss_result.loss
-            loss_pre_accum = to_python_scalar(loss_result.loss_pre_accum)
-            if callable(on_forward_completed):
-                on_forward_completed(loss_pre_accum)
-            if not torch.is_tensor(loss):
-                loss = torch.tensor(float(loss), dtype=torch.float32)
-            if not torch.isfinite(loss).all():
-                return GradientAccumulationResult(
-                    last_metrics={
-                        "loss": to_python_scalar(loss),
-                        "loss_pre_accum": loss_pre_accum,
-                        "non_finite_loss": True,
-                    },
-                    gradient_offload_ops=int(gradient_offload_ops),
-                    non_finite_loss=True,
-                )
-            loss_value = to_python_scalar(loss)
-            if callable(on_backward_started):
-                on_backward_started(loss_value)
-            try:
-                if gradient_buffer is not None:
-                    gradient_buffer.prepare_backward()
-                if in_backward_experts is None:
-                    loss.backward()
-                else:
-                    in_backward_experts.backward(loss)
-                if gradient_buffer is not None:
-                    gradient_buffer.finish_backward()
-            except BaseException:
-                if gradient_buffer is not None:
-                    gradient_buffer.discard()
-                raise
-            if callable(finish_backward_offloads):
-                finish_backward_offloads()
-            if callable(on_backward_completed):
-                on_backward_completed(loss_value)
-            if fp4_accumulators is not None:
-                if producer_registry is not None:
-                    producer_registry.ensure_no_dense_contributions()
-                for parameter, accumulator in zip(params, fp4_accumulators):
-                    # Producer contributions never materialize parameter.grad, so
-                    # their overflow state is only visible on the accumulator.
-                    fp4_overflow = fp4_overflow or accumulator.overflow
-                    gradient = parameter.grad
-                    if gradient is None:
-                        continue
-                    if gradient.is_sparse:
-                        raise ValueError("FP4 gradient reference does not support sparse gradients")
-                    accumulator.add(gradient)
-                    parameter.grad = None
-                    fp4_overflow = fp4_overflow or accumulator.overflow
-            if gradient_transfers is not None:
-                gradient_transfers.finish()
-                gradient_offload_ops += offload_gradients_to_cpu(params, pending=gradient_transfers)
-            if callable(on_microstep_completed):
-                on_microstep_completed(int(micro_batch_index))
-            last_metrics = {
-                "loss": loss_value,
-                "loss_pre_accum": loss_pre_accum,
-                "per_sample_loss": to_list(loss_result.per_sample_loss),
-                "loss_weights": to_list(loss_result.loss_weights),
-                "weighted_loss": to_list(loss_result.weighted_loss),
-                "timesteps": to_list(loss_result.timesteps),
-                "auxiliary_losses": to_jsonable(loss_result.auxiliary_losses or {}),
-                "diagnostics": to_jsonable(loss_result.diagnostics or {}),
-            }
-            if touch_guard.observed_fraction is not None:
-                last_metrics["diagnostics"]["moe_expert_touch_fraction"] = (
-                    touch_guard.observed_fraction
-                )
-                last_metrics["diagnostics"]["moe_expert_touch_exceeded"] = (
-                    touch_guard.exceeded
-                )
-            if fp4_overflow:
-                break
-    except BaseException as exc:
-        if gradient_buffer is not None:
-            gradient_buffer.discard()
-        if fp4_accumulators is not None:
-            for parameter, accumulator in zip(params, fp4_accumulators):
-                parameter.grad = None
-                accumulator.discard()
-        if isinstance(exc, RuntimeError) and callable(oom_error_predicate) and oom_error_predicate(exc):
-            report_fatal_training_error(exc)
-            raise SystemExit(oom_guidance_message(original_error=str(exc))) from exc
-        raise
-    finally:
-        try:
-            if hybrid_fp4:
-                trainer.pipeline.set_hybrid_fp4_microbatch_seed(None)
         finally:
             try:
-                if gradient_transfers is not None:
-                    gradient_transfers.finish()
+                if hybrid_fp4:
+                    trainer.pipeline.set_hybrid_fp4_microbatch_seed(None)
             finally:
-                if weight_cache is not None:
-                    weight_cache.close()
-    if fp4_accumulators is not None:
-        if not fp4_overflow:
-            try:
+                try:
+                    if gradient_transfers is not None:
+                        gradient_transfers.finish()
+                finally:
+                    if weight_cache is not None:
+                        weight_cache.close()
+        if fp4_accumulators is not None:
+            if not fp4_overflow:
+                try:
+                    for parameter, accumulator in zip(params, fp4_accumulators):
+                        if accumulator.count:
+                            accumulator.commit(parameter)
+                except FloatingPointError:
+                    fp4_overflow = True
+            if fp4_overflow:
                 for parameter, accumulator in zip(params, fp4_accumulators):
-                    if accumulator.count:
-                        accumulator.commit(parameter)
-            except FloatingPointError:
-                fp4_overflow = True
-        if fp4_overflow:
-            for parameter, accumulator in zip(params, fp4_accumulators):
-                parameter.grad = None
-                accumulator.discard()
-    return GradientAccumulationResult(
-        last_metrics=last_metrics,
-        gradient_offload_ops=int(gradient_offload_ops),
-        non_finite_loss=False,
-        non_finite_gradient=fp4_overflow,
-    )
+                    parameter.grad = None
+                    accumulator.discard()
+        return GradientAccumulationResult(
+            last_metrics=last_metrics,
+            gradient_offload_ops=int(gradient_offload_ops),
+            non_finite_loss=False,
+            non_finite_gradient=fp4_overflow,
+        )
 
 
 def apply_optimizer_update(

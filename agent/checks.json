@@ -2159,7 +2159,8 @@
         "scripts/tools/lr_find.py",
         "scripts/tools/evaluate_backward_compaction.py",
         "scripts/agent/probe_native_expert_compaction.py",
-        "tests/test_layerwise_microbatch_contract.py"
+        "tests/test_layerwise_microbatch_contract.py",
+        "tests/test_scoped_weight_lease_contract.py"
       ],
       "commands": [
         "python -m pytest mirai/core/training/runtime/contracts/compilation.py -q",
@@ -2181,7 +2182,7 @@
         "python -m pytest tests/test_resume_equivalence.py -q",
         "python -m pytest tests/test_logging_callbacks_contract.py -q",
         "python -m pytest tests/test_cache_registration_lineage.py -q",
-        "python -m pytest tests/test_layerwise_microbatch_contract.py -q"
+        "python -m pytest tests/test_layerwise_microbatch_contract.py tests/test_scoped_weight_lease_contract.py -q"
       ],
       "invariants": [
         "cache-to-train-to-resume completes",

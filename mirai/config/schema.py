@@ -460,6 +460,7 @@ class TrainingSection:
     layerwise_boundary_budget_gib: float = 0.0
     layerwise_vram_tail_layers: int = 0
     layerwise_rng_mode: str = "strict_rng_free"
+    layerwise_scoped_weight_borrow: bool = False
     fp4_training_recipe: str = "off"
     fp4_lrmoe_triton_epilogue: bool = False
     backward_compaction_mode: str = "off"
@@ -758,6 +759,7 @@ class MemoryConfig:
     expert_transfer_profile_path: str = ""
     device_residency_budget_gib: float = 0.0
     unified_paged_vram_pool: bool = False
+    unified_paged_vram_pool_training: bool = False
     unified_paged_vram_direct_fp4: bool = False
     unified_paged_vram_pool_gib: float = 0.0
     quantize_experts_on_load: bool = False
@@ -905,6 +907,15 @@ class MemoryConfig:
             raise ConfigError("memory.unified_paged_vram_pool must be a boolean.")
         if type(self.unified_paged_vram_direct_fp4) is not bool:
             raise ConfigError("memory.unified_paged_vram_direct_fp4 must be a boolean.")
+        if type(self.unified_paged_vram_pool_training) is not bool:
+            raise ConfigError("memory.unified_paged_vram_pool_training must be a boolean.")
+        if self.unified_paged_vram_pool_training and not self.unified_paged_vram_pool:
+            raise ConfigError("memory.unified_paged_vram_pool_training requires memory.unified_paged_vram_pool=true.")
+        if self.unified_paged_vram_pool_training and self.unified_paged_vram_direct_fp4:
+            raise ConfigError(
+                "memory.unified_paged_vram_direct_fp4 is inference-only and cannot be combined "
+                "with memory.unified_paged_vram_pool_training."
+            )
         if self.unified_paged_vram_direct_fp4 and not self.unified_paged_vram_pool:
             raise ConfigError("memory.unified_paged_vram_direct_fp4 requires unified_paged_vram_pool.")
         if (type(self.unified_paged_vram_pool_gib) not in {int, float}
@@ -1617,6 +1628,7 @@ class TrainingConfig:
             "layerwise_boundary_budget_gib",
             "layerwise_vram_tail_layers",
             "layerwise_rng_mode",
+            "layerwise_scoped_weight_borrow",
             "fp4_training_recipe",
             "fp4_lrmoe_triton_epilogue",
             "backward_compaction_mode",
@@ -1774,6 +1786,11 @@ class TrainingConfig:
             raise ConfigError(
                 "training.layerwise_vram_tail_layers must be a non-negative integer."
             )
+        layerwise_scoped_weight_borrow = training_table.get("layerwise_scoped_weight_borrow", False)
+        if type(layerwise_scoped_weight_borrow) is not bool:
+            raise ConfigError("training.layerwise_scoped_weight_borrow must be a boolean.")
+        if layerwise_scoped_weight_borrow and grad_accum_schedule != "layerwise":
+            raise ConfigError("training.layerwise_scoped_weight_borrow requires training.grad_accum_schedule='layerwise'.")
         layerwise_rng_mode_raw = training_table.get("layerwise_rng_mode", "strict_rng_free")
         if not isinstance(layerwise_rng_mode_raw, str):
             raise ConfigError("training.layerwise_rng_mode must be a string.")
@@ -2040,6 +2057,7 @@ class TrainingConfig:
             "expert_transfer_profile_path",
             "device_residency_budget_gib",
             "unified_paged_vram_pool",
+            "unified_paged_vram_pool_training",
             "unified_paged_vram_direct_fp4",
             "unified_paged_vram_pool_gib",
             "quantize_experts_on_load",
@@ -3441,6 +3459,7 @@ class TrainingConfig:
             layerwise_boundary_budget_gib=layerwise_boundary_budget_gib,
             layerwise_vram_tail_layers=int(layerwise_vram_tail_raw),
             layerwise_rng_mode=layerwise_rng_mode,
+            layerwise_scoped_weight_borrow=layerwise_scoped_weight_borrow,
             fp4_training_recipe=str(training_table.get("fp4_training_recipe", "off")).strip().lower(),
             fp4_lrmoe_triton_epilogue=bool(
                 training_table.get("fp4_lrmoe_triton_epilogue", False)
@@ -4150,6 +4169,7 @@ class TrainingConfig:
                 memory_table.get("device_residency_budget_gib", 0.0)
             ),
             unified_paged_vram_pool=memory_table.get("unified_paged_vram_pool", False),
+            unified_paged_vram_pool_training=memory_table.get("unified_paged_vram_pool_training", False),
             unified_paged_vram_direct_fp4=memory_table.get("unified_paged_vram_direct_fp4", False),
             unified_paged_vram_pool_gib=memory_table.get("unified_paged_vram_pool_gib", 0.0),
             quantize_experts_on_load=bool(
@@ -4368,7 +4388,9 @@ class TrainingConfig:
                     str(memory_cfg.activation_checkpointing_policy).strip().lower() == "tape_sac"
                 ),
                 "memory.microbatch_weight_cache=true": bool(memory_cfg.microbatch_weight_cache),
-                "memory.unified_paged_vram_pool=true": bool(memory_cfg.unified_paged_vram_pool),
+                "memory.unified_paged_vram_pool=true": (
+                    bool(memory_cfg.unified_paged_vram_pool) and not bool(memory_cfg.unified_paged_vram_pool_training)
+                ),
                 "GDS packed streaming": (
                     str(memory_cfg.packed_stream_backend).strip().lower() == "gds"
                     or str(memory_cfg.weight_residency_strategy).strip().lower() == "gds"

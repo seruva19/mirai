@@ -96,10 +96,18 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     except ConfigError as exc:
         errors.append(str(exc))
 
+    pool_training = getattr(config.memory, "unified_paged_vram_pool_training", False)
+    _check(type(pool_training) is bool,
+           "memory.unified_paged_vram_pool_training must be a boolean.")
     _check(
-        type(config.memory.unified_paged_vram_pool) is bool and not config.memory.unified_paged_vram_pool,
+        type(config.memory.unified_paged_vram_pool) is bool
+        and (not config.memory.unified_paged_vram_pool or pool_training is True),
         "memory.unified_paged_vram_pool is inference-only and cannot be used for training.",
     )
+    _check(pool_training is not True or config.memory.unified_paged_vram_pool is True,
+           "memory.unified_paged_vram_pool_training requires memory.unified_paged_vram_pool=true.")
+    _check(not getattr(config.memory, "unified_paged_vram_direct_fp4", False),
+           "memory.unified_paged_vram_direct_fp4 is inference-only and cannot be used for training.")
 
     lazy_backward = getattr(config.training, "lazy_sparse_attention_backward", False)
     _check(type(lazy_backward) is bool,

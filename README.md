@@ -165,6 +165,7 @@ configuration and compatibility rules are documented in
 - **Regional graph compilation** — Opt-in `torch.compile` over repeated transformer blocks with token-shape bucket validation and dry-run diagnostics. [(repo)](https://github.com/pytorch/pytorch)
 - **Training-step safety** — Gradient accumulation, clipping, checkpointing, and non-finite-step handling.
 - **Layer-wise microbatch accumulation** — Default-off provider-gated accumulation schedule replaying transformer layers from bounded microbatch windows with explicit host-boundary budgets (experimental).
+- **Scoped packed weight leases** — Default-off layer-wise validation of generation-checked CUDA arena borrows for packed expert weights (experimental).
 - **Selective activation residency** — Operator-selective checkpointing, bounded pinned CPU offload, layer-aware defer/prefetch, and saved-view replay. [(PyTorch DevLog)](https://docs.pytorch.org/devlogs/distributed/2026-06-23-cpu-offloading/)
 - **Low-rank activation compression** — Opt-in approximate compression of eligible saved activations. [(paper)](https://arxiv.org/abs/2509.23472)
 - **Asynchronous checkpoint serialization** — Single-flight immutable snapshots.
@@ -266,6 +267,7 @@ configuration and compatibility rules are documented in
 - **GPUDirect Storage transport** — Capability-gated transport placing aligned packed reads directly into device-accessible buffers.
 - **Microbatch weight quantization cache** — Reuses frozen expert representations within an accumulation step under a device residency reservation (experimental).
 - **Paged packed expert inference** — MAGI-2 Preview inference keeping packed experts in host RAM with a shared CUDA page arena (experimental).
+- **Training paged VRAM pool** — Default-off generation-checked per-step page lifetime guard for training integrations using the unified VRAM pool (experimental).
 - **Temporal expert caching** — Cross-timestep feature reuse and optional pinned-CPU temporal weight prefetch for sequential CFG inference (experimental). [(paper)](https://arxiv.org/abs/2611.36634) [(paper)](https://arxiv.org/abs/2609.33385)
 - **Expert miss recovery** — Calibrated low-rank outputs for pinned INT8 expert misses while bounded request-local CPU work runs (experimental). [(paper)](https://arxiv.org/abs/2608.21240) [(paper)](https://arxiv.org/abs/2609.18063)
 - **Measured HOT/STAGE expert cache** — Splits demand and prefetch expert caches ranked by profiled transfer time per byte (experimental). [(paper)](https://arxiv.org/abs/2609.38090) [(paper)](https://arxiv.org/abs/2611.31869)
