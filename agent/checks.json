@@ -1783,6 +1783,31 @@
         "residency",
         "static"
       ]
+    },
+    {
+      "path": "mirai/core/models/vidu_s3/",
+      "checks": [
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_vidu_s3_family.py",
+      "checks": [
+        "agent_validation",
+        "inference",
+        "model_family",
+        "static"
+      ]
+    },
+    {
+      "path": "tests/test_inference_conditioning.py",
+      "checks": [
+        "agent_validation",
+        "inference",
+        "static"
+      ]
     }
   ],
   "checks": [
@@ -1852,7 +1877,9 @@
         "scripts/agent/run_agent_evaluation.py",
         "mirai/core/features.py",
         "conftest.py",
-        "tests/test_*.py"
+        "tests/test_*.py",
+        "tests/test_vidu_s3_family.py",
+        "tests/test_inference_conditioning.py"
       ],
       "commands": [
         "python scripts/agent/architecture.py",
@@ -2263,7 +2290,10 @@
         "scripts/agent/probe_bsa_execution_planner.py",
         "scripts/agent/probe_sparse_cache.py",
         "scripts/infer.py",
-        "inference/"
+        "inference/",
+        "mirai/core/models/vidu_s3/",
+        "tests/test_vidu_s3_family.py",
+        "tests/test_inference_conditioning.py"
       ],
       "commands": [
         "python -m pytest mirai/core/models/contracts/flashinfer_dit_ops.py -q -k 'not sm120'",
@@ -2284,7 +2314,9 @@
         "python -m mirai.core.models.magi2_preview.contracts.refiner_cuda_graph_cpu",
         "python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention.py -q",
         "python -m pytest mirai/core/inference/contracts/lingbot_vsqa.py -q",
-        "python -m pytest mirai/core/inference/contracts/sparse_cache_coupling.py -q"
+        "python -m pytest mirai/core/inference/contracts/sparse_cache_coupling.py -q",
+        "python -m pytest tests/test_vidu_s3_family.py -q",
+        "python -m pytest tests/test_inference_conditioning.py -q"
       ],
       "invariants": [
         "single and batched CFG preserve conditioning order",
@@ -2343,7 +2375,8 @@
         "mirai/core/models/agnes_video/",
         "mirai/vendors/agnes_video/",
         "mirai/vendors/magi2_preview/",
-        "inference/lingbot_video/"
+        "inference/lingbot_video/",
+        "mirai/core/models/vidu_s3/"
       ],
       "commands": [
         "python -m pytest tests/test_packed_moe_runtime.py -q",
@@ -2381,7 +2414,8 @@
         "python -m mirai.core.models.magi2_preview.contracts.native_train_step",
         "python -m mirai.core.models.magi2_preview.contracts.native_refine_step",
         "python -m pytest tests/test_activation_compression_esft_perft_e.py -q",
-        "python -m pytest tests/test_tape_sac_moe_act_and_loss_spike.py -q"
+        "python -m pytest tests/test_tape_sac_moe_act_and_loss_spike.py -q",
+        "python -m pytest tests/test_vidu_s3_family.py -q"
       ],
       "invariants": [
         "runtime is native-only",

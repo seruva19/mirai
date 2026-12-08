@@ -8,7 +8,10 @@ import warnings
 
 from mirai.config.schema import ConfigError, TrainingConfig, validate_lrmoe_settings
 from mirai.core.models.attention_backends import ALLOWED_ATTENTION_BACKENDS
-from mirai.core.models.providers import get_model_family_provider
+from mirai.core.models.providers import (
+    get_model_family_provider,
+    load_configured_model_provider_module,
+)
 from mirai.core.moe.runtime.touch_guard import EXPERT_TOUCH_GUARD_MODES
 from mirai.core.moe.runtime.kernels import megablocks_runtime_available
 from mirai.core.moe.runtime.kernels import normalize_moe_kernel_backend
@@ -78,6 +81,12 @@ def normalize_checkpointing_mode(value: bool | str) -> str:
 
 
 def validate_training_runtime_config(config: TrainingConfig) -> None:
+    load_configured_model_provider_module(config)
+    provider = get_model_family_provider(str(config.model.type))
+    if provider is not None and not provider.is_trainable_model():
+        raise ValueError(
+            f"Model family '{provider.model_type}' is inference-only and does not support training."
+        )
     CompilationPolicy.from_training_config(config.training, config.memory)
     errors: list[str] = []
 

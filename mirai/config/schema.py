@@ -402,6 +402,7 @@ class InferenceConfig:
     esea_schedule_path: str = ""
     allot_plan_path: str = ""
     input_audio: str = ""
+    reference_images: list[str] = field(default_factory=list)
     denoising_strength: float = 1.0
     prompt_rewriter: str = "none"
     cfg_mode: str = "sequential"
@@ -427,6 +428,7 @@ class InferenceConfig:
     sparse_cache_residual_decay: float = 1.0
     keep_text_encoder_resident: bool = False
     stage_text_encoder_before_denoiser: bool = False
+    stage_vae_after_denoiser: bool = False
     text_encoder_weight_quantization: str = "none"
     keep_vae_resident: bool = False
     vae_tiling: bool = False
@@ -462,6 +464,19 @@ class InferenceConfig:
     refiner_block_swap_mode: str = "sync"
 
     def __post_init__(self) -> None:
+        reference_images = self.reference_images
+        if isinstance(reference_images, tuple):
+            reference_images = list(reference_images)
+        if not isinstance(reference_images, list):
+            raise ConfigError("inference.reference_images must be a list of path strings.")
+        normalized_reference_images: list[str] = []
+        for item in reference_images:
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigError(
+                    "inference.reference_images entries must be non-empty path strings."
+                )
+            normalized_reference_images.append(item.strip())
+        object.__setattr__(self, "reference_images", normalized_reference_images)
         for name in ("moe_inference_topk", "moe_inference_norm_topk"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
@@ -1141,6 +1156,7 @@ class TrainingConfig:
                 "esea_schedule_path",
                 "allot_plan_path",
                 "input_audio",
+                "reference_images",
                 "denoising_strength",
                 "prompt_rewriter",
                 "cfg_mode",
@@ -1166,6 +1182,7 @@ class TrainingConfig:
                 "sparse_cache_residual_decay",
                 "keep_text_encoder_resident",
                 "stage_text_encoder_before_denoiser",
+                "stage_vae_after_denoiser",
                 "text_encoder_weight_quantization",
                 "keep_vae_resident",
                 "vae_tiling",
@@ -1414,6 +1431,15 @@ class TrainingConfig:
         }:
             raise ConfigError(
                 "inference.input_audio is supported only for audio_to_video, "
+                "image_to_video, or video_to_video."
+            )
+        if inference_table.get("reference_images") and inference_task not in {
+            "text_to_video",
+            "image_to_video",
+            "video_to_video",
+        }:
+            raise ConfigError(
+                "inference.reference_images is supported only for text_to_video, "
                 "image_to_video, or video_to_video."
             )
         denoising_strength = float(
@@ -5010,6 +5036,7 @@ class TrainingConfig:
                 esea_schedule_path=esea_schedule_path,
                 allot_plan_path=allot_plan_path,
                 input_audio=inference_input_audio,
+                reference_images=inference_table.get("reference_images", []),
                 denoising_strength=denoising_strength,
                 prompt_rewriter=prompt_rewriter,
                 cfg_mode=cfg_mode,
@@ -5038,6 +5065,9 @@ class TrainingConfig:
                 ),
                 stage_text_encoder_before_denoiser=bool(
                     inference_table.get("stage_text_encoder_before_denoiser", False)
+                ),
+                stage_vae_after_denoiser=bool(
+                    inference_table.get("stage_vae_after_denoiser", False)
                 ),
                 text_encoder_weight_quantization=(
                     inference_text_encoder_quantization

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from mirai.config.runtime_policy import (
     has_available_sparse_moe_backend,
     is_supported_sparse_moe_model_type,
     runtime_policy_summary,
+    shared_inference_model_constructor,
     validate_cli_model_contract,
     validate_native_backend_availability,
     validate_runtime_compatibility,
@@ -17,7 +21,11 @@ from mirai.config.schema import (
     TrainingConfig,
     TrainingSection,
 )
-from mirai.core.models.providers import ModelFamilyProvider, register_model_family_provider
+from mirai.core.models.providers import (
+    ModelFamilyProvider,
+    ModelFamilyProviderRegistry,
+    register_model_family_provider,
+)
 
 
 class RuntimePolicyTests(unittest.TestCase):
@@ -45,6 +53,21 @@ class RuntimePolicyTests(unittest.TestCase):
             strategy=StrategyConfig(type="text_to_video", params={}),
             training=TrainingSection(seed=1, batch_size=1),
         )
+
+    @staticmethod
+    def _inference_only_model_type() -> str:
+        key = "inference-only-runtime-policy-test"
+        if not ModelFamilyProviderRegistry.has(key):
+            register_model_family_provider(
+                key,
+                ModelFamilyProvider(
+                    model_type=key,
+                    native=True,
+                    sparse_moe=True,
+                    supports_training=False,
+                ),
+            )
+        return key
 
     def test_sparse_moe_models_are_supported(self) -> None:
         self.assertTrue(is_supported_sparse_moe_model_type("lingbot-video"))
@@ -109,6 +132,105 @@ class RuntimePolicyTests(unittest.TestCase):
                 self._cfg("plain-native-test"),
                 entrypoint="unit",
             )
+
+    def test_inference_only_provider_uses_an_inference_operation_allowlist(self) -> None:
+        cfg = self._cfg(self._inference_only_model_type())
+        for entrypoint in ("infer", "inference", "eval-generate", "EVAL_GENERATE", " inference "):
+            with self.subTest(entrypoint=entrypoint):
+                validate_runtime_compatibility(cfg, entrypoint=entrypoint)
+
+        for entrypoint in (
+            "train",
+            "train-lora",
+            "train_lora",
+            "trainer",
+            "training",
+            "dry-run",
+            "dryrun",
+            "dry-run-check",
+            "cache",
+            "calibrate",
+            "calibrate-router",
+            "eval",
+            "",
+            "unknown",
+        ):
+            with self.subTest(entrypoint=entrypoint):
+                with self.assertRaisesRegex(ValueError, "inference-only"):
+                    validate_runtime_compatibility(cfg, entrypoint=entrypoint)
+
+    def test_inference_only_training_contract_fails_before_runtime_setup(self) -> None:
+        import mirai.core.training.runtime.contract as contract_module
+
+        cfg = self._cfg(self._inference_only_model_type())
+        with mock.patch.object(
+            contract_module.CompilationPolicy,
+            "from_training_config",
+        ) as runtime_setup:
+            with self.assertRaisesRegex(ValueError, "does not support training"):
+                contract_module.validate_training_runtime_config(cfg)
+        runtime_setup.assert_not_called()
+
+    def test_inference_only_training_session_fails_before_dataset_caching(self) -> None:
+        from mirai.core.training.lifecycle.training_session import create_training_session
+
+        cfg = self._cfg(self._inference_only_model_type())
+        with mock.patch(
+            "mirai.core.training.lifecycle.training_session.ensure_cache_artifacts_for_training"
+        ) as ensure_cache:
+            with self.assertRaisesRegex(ValueError, "does not support training"):
+                create_training_session(
+                    config=cfg,
+                    config_path="config.toml",
+                    runtime_policy_notes=[],
+                    output_dir="unused",
+                )
+        ensure_cache.assert_not_called()
+
+    def test_scoped_inference_constructor_does_not_open_training_entrypoints(self) -> None:
+        cfg = self._cfg(self._inference_only_model_type())
+        with self.assertRaisesRegex(ValueError, "inference-only"):
+            validate_runtime_compatibility(cfg, entrypoint="trainer")
+        with shared_inference_model_constructor(entrypoint="infer"):
+            validate_runtime_compatibility(cfg, entrypoint="trainer")
+        with self.assertRaisesRegex(ValueError, "inference-only"):
+            validate_runtime_compatibility(cfg, entrypoint="trainer")
+
+    def test_inference_session_scopes_shared_constructor_for_inference_only_family(self) -> None:
+        import mirai.core.inference.session as session_module
+
+        class _Pipeline:
+            def eval(self) -> None:
+                return None
+
+            def set_lora_scale(self, scale: float) -> None:
+                _ = scale
+
+            def has_native_inference(self) -> bool:
+                return True
+
+            def set_text_encoder_weight_quantization(self, mode: str) -> None:
+                _ = mode
+
+        class _Trainer:
+            def __init__(self, cfg: TrainingConfig) -> None:
+                validate_runtime_compatibility(cfg, entrypoint="trainer")
+                self.pipeline = _Pipeline()
+
+        key = self._inference_only_model_type()
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.toml"
+            config_path.write_text(
+                f'[model]\ntype = "{key}"\npath = "./models/inference-only"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(session_module, "Trainer", _Trainer):
+                session = session_module.InferenceSession.from_config(
+                    str(config_path),
+                    place_on_device=False,
+                )
+            session.close()
+        self.assertEqual(session.cfg.model.type, key)
 
     def test_backend_availability_rejects_unknown_models(self) -> None:
         with self.assertRaisesRegex(ValueError, "not a registered sparse-MoE"):

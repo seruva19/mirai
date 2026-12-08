@@ -1,0 +1,788 @@
+"""Native single-GPU Vidu-S3 Editing-Pro + Refiner pipeline and model family provider."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from mirai.core.inference.conditioning import (
+    VIDEO_TO_VIDEO,
+    InferenceConditioningRequest,
+    PreparedInferenceConditioning,
+)
+from mirai.core.models.base import MemoryFeatureCapabilities, SyntheticBatchSpec
+from mirai.core.models.native_video import NativeVideoPipeline, VideoLatentLayout
+from mirai.core.models.providers import (
+    FamilyGenerationDefaults,
+    ModelFamilyProvider,
+    register_model_family_provider,
+)
+from mirai.core.training.residency.block_swap import BlockSwapManager
+from mirai.core.training.residency.device_placement import WeightResidencyExecutionMode
+from mirai.core.training.residency.tensor_residency import (
+    move_tensors_outside_modules,
+    move_trainable_tensors,
+)
+
+from .assets import ViduS3Assets
+from .backbone import ViduS3BackboneConfig, ViduS3MoEBackbone
+from .checkpoints import load_vidu_s3_backbone, load_vidu_s3_refiner
+from .refiner import ViduS3EditingRefiner
+from .vae import VIDU_S3_FPS, VIDU_S3_SPATIAL_STRIDE, VIDU_S3_TEMPORAL_STRIDE
+
+VIDU_S3_ALLOWED_FAMILY_PARAMS = frozenset(
+    {
+        "backbone_path",
+        "refiner_path",
+        "text_encoder_path",
+        "video_vae_path",
+        "lightvae_path",
+        "gemm_backend",
+        "refiner_gemm_backend",
+        "fps",
+        "sink_frames",
+        "cache_frames",
+        "text_encoder_weight_quantization",
+    }
+)
+
+
+@dataclass
+class ViduS3RefinerContext:
+    """Explicit state preserved across base transformer release into refiner execution."""
+
+    low_res_latents: torch.Tensor
+    expected_frames: int
+    height: int
+    width: int
+    seed: int
+
+
+class ViduS3Pipeline(NativeVideoPipeline):
+    """Native single-GPU pipeline for Vidu-S3 Editing-Pro (125B/16B MoE) + Refiner (6B)."""
+
+    model_type = "vidu-s3"
+    owns_native_conditioned_sampling = True
+    supports_staged_media_conditioning = True
+
+    def __init__(
+        self,
+        model_path: str = "",
+        dtype: torch.dtype = torch.bfloat16,
+        *,
+        variant: str = "vidu-s3-editing-pro",
+        attention_backend: str = "auto",
+        strict_native_assets: bool = True,
+        family_params: Mapping[str, Any] | None = None,
+        transformer: ViduS3MoEBackbone | None = None,
+        refiner: ViduS3EditingRefiner | None = None,
+        assets: ViduS3Assets | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__()
+        self.model_path = str(model_path or "")
+        self.dtype = dtype
+        self.variant = str(variant or "vidu-s3-editing-pro")
+        self.attention_backend = str(attention_backend or "auto")
+        self.strict_native_assets = bool(strict_native_assets)
+        self.options: dict[str, Any] = dict(family_params or {})
+        self.options.setdefault("model_path", str(model_path or ""))
+        self.options.setdefault("fps", VIDU_S3_FPS)
+
+        self.transformer: ViduS3MoEBackbone | None = transformer
+        self._refiner: ViduS3EditingRefiner | None = refiner
+        self.assets: ViduS3Assets = assets or ViduS3Assets(
+            self.options,
+            weight_dtype=dtype,
+            text_quantization=str(self.options.get("text_encoder_weight_quantization", "none")),
+        )
+
+        self._residency_strategy: str = "disabled"
+        self._blocks_to_swap: int = 0
+        self._block_swap_mode: str = "async"
+        self._block_swap_backward: bool = False
+        self._block_offload_dir: str | None = None
+        self._block_residency_planner: str = "uniform"
+        self._block_swap_prefetch_depth: int = 1
+        self._block_residency_priority: str = "index"
+        self._block_swap_transfer_strategy: str = "per_tensor"
+        self._block_swap_manager: BlockSwapManager | None = None
+        self._block_swap_hooks: list[Any] = []
+        self._last_device: torch.device | None = None
+        self._last_expected_frames: int | None = None
+        self._last_output_size: tuple[int, int] | None = None
+        self._refiner_context: ViduS3RefinerContext | None = None
+
+    @classmethod
+    def from_training_config(cls, config: Any) -> "ViduS3Pipeline":
+        model_cfg = config.model
+        params = getattr(model_cfg, "params", None)
+        family_params = dict(getattr(params, "family_params", None) or {})
+        inference_cfg = getattr(config, "inference", None)
+        if inference_cfg is not None and "text_encoder_weight_quantization" not in family_params:
+            te_quant = getattr(inference_cfg, "text_encoder_weight_quantization", None)
+            if te_quant:
+                family_params["text_encoder_weight_quantization"] = str(te_quant)
+        dtype_name = str(getattr(model_cfg, "dtype", "bf16") or "bf16").strip().lower()
+        dtype_map = {
+            "bf16": torch.bfloat16,
+            "bfloat16": torch.bfloat16,
+            "fp16": torch.float16,
+            "float16": torch.float16,
+            "fp32": torch.float32,
+            "float32": torch.float32,
+        }
+        return cls(
+            model_path=str(getattr(model_cfg, "path", "") or ""),
+            dtype=dtype_map.get(dtype_name, torch.bfloat16),
+            variant=str(getattr(params, "variant", "vidu-s3-editing-pro") or "vidu-s3-editing-pro"),
+            attention_backend=str(getattr(model_cfg, "attention_backend", "auto") or "auto"),
+            strict_native_assets=bool(getattr(params, "strict_native_assets", True)),
+            family_params=family_params,
+        )
+
+    def _resolve_component_path(self, key: str, default_rel: str) -> Path:
+        raw = self.options.get(key)
+        if raw:
+            return Path(str(raw)).expanduser()
+        return Path(str(self.model_path)).expanduser() / default_rel
+
+    def load_model(self) -> None:
+        if self.transformer is not None:
+            return
+        backbone_dir = self._resolve_component_path("backbone_path", "editing-pro/backbone/quantized")
+        stream_dir = (
+            self._block_offload_dir
+            if self._residency_strategy == "stream_disk" and self._block_offload_dir
+            else None
+        )
+        self.transformer = load_vidu_s3_backbone(
+            backbone_dir,
+            gemm_backend=self.options.get("gemm_backend"),
+            attention_backend=self.attention_backend,
+            sink_frames=self.options.get("sink_frames"),
+            cache_frames=self.options.get("cache_frames"),
+            stream_disk_dir=stream_dir,
+            device="cpu",
+            dtype=self.dtype,
+        )
+
+    def get_training_model(self) -> Any | None:
+        return self.transformer
+
+    def validate_config(self, config: Any | None = None) -> list[str]:
+        errors: list[str] = []
+        if (
+            self.transformer is None
+            and not str(self.model_path or "").strip()
+            and not self.options.get("backbone_path")
+        ):
+            errors.append("Vidu-S3 requires a local model_path or family_params.backbone_path.")
+        sink = self.options.get("sink_frames")
+        cache = self.options.get("cache_frames")
+        if sink is not None and cache is not None and int(sink) > int(cache):
+            errors.append(
+                f"Vidu-S3 requires sink_frames ({sink}) <= cache_frames ({cache})."
+            )
+        return errors
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        if self.transformer is None:
+            self.load_model()
+        assert self.transformer is not None
+        return self.transformer(*args, **kwargs)
+
+    def apply_noise(
+        self,
+        latents: torch.Tensor,
+        noise: torch.Tensor,
+        timesteps: torch.Tensor,
+    ) -> torch.Tensor:
+        t = timesteps.to(device=latents.device, dtype=torch.float32).view(-1, *([1] * (latents.ndim - 1)))
+        return ((1.0 - t) * latents.float() + t * noise.float()).to(latents.dtype)
+
+    def compute_target(
+        self,
+        latents: torch.Tensor,
+        noise: torch.Tensor,
+        timesteps: torch.Tensor,
+    ) -> torch.Tensor:
+        del timesteps
+        return (noise.float() - latents.float()).to(latents.dtype)
+
+    def get_trainable_parameters(self) -> list[torch.nn.Parameter]:
+        return []
+
+    def state_dict(self) -> dict[str, Any]:
+        return {} if self.transformer is None else self.transformer.state_dict()
+
+    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True) -> Any:
+        if self.transformer is None:
+            self.load_model()
+        assert self.transformer is not None
+        return self.transformer.load_state_dict(state_dict, strict=strict)
+
+    def has_native_inference(self) -> bool:
+        return True
+
+    def get_video_latent_layout(self) -> VideoLatentLayout:
+        cfg = self.transformer.config if self.transformer is not None else ViduS3BackboneConfig()
+        return VideoLatentLayout(
+            latent_channels=int(cfg.latent_channels),
+            temporal_downsample=VIDU_S3_TEMPORAL_STRIDE,
+            spatial_downsample=VIDU_S3_SPATIAL_STRIDE,
+            frame_count_modulus=VIDU_S3_TEMPORAL_STRIDE,
+            frame_count_remainder=1,
+            request_spatial_multiple=VIDU_S3_SPATIAL_STRIDE * int(cfg.patch_size[1]),
+            native_output_fps=float(self.options.get("fps", VIDU_S3_FPS)),
+        )
+
+    def get_synthetic_batch_spec(self) -> SyntheticBatchSpec:
+        cfg = self.transformer.config if self.transformer is not None else ViduS3BackboneConfig()
+        return SyntheticBatchSpec(
+            latent_channels=int(cfg.latent_channels),
+            text_embed_width=int(cfg.caption_dim),
+        )
+
+    def get_sparse_moe_capabilities(self):
+        from mirai.core.moe.routing.contracts import SparseMoECapabilities
+
+        cfg = self.transformer.config if self.transformer is not None else ViduS3BackboneConfig()
+        return SparseMoECapabilities(
+            is_sparse_moe=True,
+            architecture="multimodal_dit",
+            routing="token_choice",
+            routing_granularity="token",
+            num_routed_experts=int(cfg.num_experts),
+            num_activated_experts=int(cfg.top_k),
+        )
+
+    def get_memory_feature_capabilities(self) -> MemoryFeatureCapabilities:
+        return MemoryFeatureCapabilities(
+            block_swap=True,
+            weight_residency_strategy=True,
+            runtime_offload_flush=True,
+        )
+
+    def get_block_swap_units(self) -> list[tuple[int, Any]]:
+        if self.transformer is None:
+            return []
+        return list(enumerate(self.transformer.vidu_blocks))
+
+    def _clear_block_swap_hooks(self) -> None:
+        for handle in self._block_swap_hooks:
+            handle.remove()
+        self._block_swap_hooks.clear()
+        if self._block_swap_manager is not None:
+            release_fn = getattr(self._block_swap_manager, "release_device", None)
+            if callable(release_fn):
+                release_fn()
+            self._block_swap_manager = None
+
+    def set_weight_residency_strategy(
+        self,
+        *,
+        strategy: str,
+        blocks_to_swap: int,
+        mode: str = "async",
+        block_swap_backward: bool = False,
+        offload_dir: str | None = None,
+        block_residency_planner: str = "uniform",
+        block_swap_prefetch_depth: int = 1,
+        block_residency_priority: str = "index",
+        block_swap_transfer_strategy: str = "per_tensor",
+        execution_mode: Any = WeightResidencyExecutionMode.INFERENCE,
+    ) -> None:
+        resolved = str(strategy).strip().lower()
+        if resolved not in {"disabled", "block_swap", "stream_disk"}:
+            raise ValueError(
+                f"Vidu-S3 weight residency supports 'disabled', 'block_swap', or 'stream_disk'; got {strategy!r}."
+            )
+        if int(blocks_to_swap) < 0:
+            raise ValueError("Vidu-S3 blocks_to_swap must be nonnegative.")
+        if resolved == "stream_disk" and not offload_dir:
+            raise ValueError("Vidu-S3 stream_disk requires an explicit offload_dir.")
+        self._residency_strategy = resolved
+        self._blocks_to_swap = int(blocks_to_swap)
+        self._block_swap_mode = str(mode or "async")
+        self._block_swap_backward = bool(block_swap_backward)
+        self._block_offload_dir = None if offload_dir is None else str(offload_dir)
+        self._block_residency_planner = str(block_residency_planner or "uniform")
+        self._block_swap_prefetch_depth = int(block_swap_prefetch_depth)
+        self._block_residency_priority = str(block_residency_priority or "index")
+        self._block_swap_transfer_strategy = str(block_swap_transfer_strategy or "per_tensor")
+
+    def place_offloaded_modules(self, *, device: Any, strategy: str) -> None:
+        if self.transformer is None:
+            self.load_model()
+        if self.transformer is None:
+            return
+        target_device = torch.device(device)
+        self._last_device = target_device
+        self._clear_block_swap_hooks()
+        resolved = str(strategy or self._residency_strategy).strip().lower()
+        units = self.get_block_swap_units()
+        if resolved == "disabled" or self._blocks_to_swap <= 0 or not units:
+            self.transformer.to(device=target_device)
+            return
+
+        swapped_modules = [unit for _, unit in units]
+        move_trainable_tensors(self.transformer, device=target_device)
+        move_tensors_outside_modules(
+            self.transformer, excluded_modules=swapped_modules, device=target_device
+        )
+        disk_dir = self._block_offload_dir if resolved == "stream_disk" else None
+        manager = BlockSwapManager(
+            total_blocks=len(units),
+            blocks_to_swap=min(self._blocks_to_swap, len(units)),
+            mode=self._block_swap_mode,
+            block_swap_backward=True,
+            block_residency_planner=self._block_residency_planner,
+            block_swap_prefetch_depth=self._block_swap_prefetch_depth,
+            block_residency_priority=self._block_residency_priority,
+            block_swap_transfer_strategy=self._block_swap_transfer_strategy,
+            disk_offload_dir=disk_dir,
+        )
+        manager.bind(units, device=target_device)
+        for idx, block in units:
+            self._block_swap_hooks.append(
+                block.register_forward_pre_hook(
+                    lambda _mod, _inputs, block_idx=idx, mgr=manager: mgr.before_block(block_idx)
+                )
+            )
+            self._block_swap_hooks.append(
+                block.register_forward_hook(
+                    lambda _mod, _inputs, _out, block_idx=idx, mgr=manager: mgr.after_block(block_idx)
+                )
+            )
+        self._block_swap_manager = manager
+
+    def flush_runtime_offloads(self) -> None:
+        if self._block_swap_manager is not None:
+            self._block_swap_manager.finish_backward()
+
+    def finish_backward_offloads(self) -> None:
+        self.flush_runtime_offloads()
+
+    def get_block_swap_state(self) -> dict[str, Any]:
+        return {
+            "strategy": self._residency_strategy,
+            "blocks_to_swap": self._blocks_to_swap,
+            "active": self._block_swap_manager is not None,
+            "disk_offload_dir": self._block_offload_dir,
+        }
+
+    def release_base_transformer(self) -> None:
+        """Move base transformer off GPU while preserving any stashed ViduS3RefinerContext."""
+        self.flush_runtime_offloads()
+        self._clear_block_swap_hooks()
+        if self.transformer is not None:
+            self.transformer.to(device="cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def restore_base_transformer(self, device: Any | None = None) -> None:
+        """Restore base transformer placement after refinement or staged conditioning."""
+        if self.transformer is None:
+            return
+        target = torch.device(device) if device is not None else self._last_device
+        if target is None:
+            return
+        self.place_offloaded_modules(device=target, strategy=self._residency_strategy)
+
+    def load_text_encoder(self, *, device: str = "cpu") -> None:
+        self.assets.load_text_encoder(device=device)
+
+    def encode_prompt(self, prompt: str, *, device: str = "cpu") -> torch.Tensor:
+        return self.assets.encode_prompt(prompt, device=device)
+
+    def offload_text_encoder(self) -> None:
+        self.assets.offload_text_encoder()
+
+    def load_vae(self, *, device: str = "cpu") -> None:
+        self.assets.load_lightvae_decoder(device=device)
+
+    def offload_vae(self) -> None:
+        self.assets.offload_vae()
+
+    def take_refiner_context(self) -> ViduS3RefinerContext | None:
+        ctx = self._refiner_context
+        self._refiner_context = None
+        return ctx
+
+    def discard_refiner_context(self) -> None:
+        self._refiner_context = None
+
+    def _normalize_media_tensor(
+        self,
+        media: Any,
+        *,
+        is_video: bool,
+        height: int,
+        width: int,
+        frame_count: int,
+    ) -> torch.Tensor:
+        if isinstance(media, torch.Tensor):
+            tensor = media.float()
+            if is_video:
+                if tensor.ndim == 4:
+                    # Accept [T, 3, H, W] or [3, T, H, W]
+                    if tensor.shape[1] == 3:
+                        tensor = tensor.permute(1, 0, 2, 3).unsqueeze(0)
+                    elif tensor.shape[0] == 3:
+                        tensor = tensor.unsqueeze(0)
+                if tensor.ndim != 5:
+                    raise ValueError(f"Expected 5D source video tensor, got {tuple(tensor.shape)}.")
+            else:
+                if tensor.ndim == 3:
+                    tensor = tensor.unsqueeze(0)
+                if tensor.ndim == 4:
+                    tensor = tensor.unsqueeze(2)
+                if tensor.ndim != 5:
+                    raise ValueError(f"Expected 4D/5D reference image tensor, got {tuple(tensor.shape)}.")
+            if float(tensor.min()) >= 0.0 and float(tensor.max()) <= 1.0:
+                tensor = tensor * 2.0 - 1.0
+            return tensor
+
+        # Load media from filesystem path when a string or Path is provided.
+        path = Path(str(media)).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"Vidu-S3 media asset does not exist: {path}")
+        if is_video:
+            import av
+            import numpy as np
+
+            frames: list[torch.Tensor] = []
+            with av.open(str(path)) as container:
+                for frame in container.decode(video=0):
+                    arr = frame.to_ndarray(format="rgb24")
+                    frames.append(torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1))
+                    if len(frames) >= frame_count:
+                        break
+            if not frames:
+                raise ValueError(f"Input video at {path} yielded zero frames.")
+            stacked = torch.stack(frames, dim=1).unsqueeze(0).float() / 127.5 - 1.0
+            return torch.nn.functional.interpolate(
+                stacked, size=(stacked.shape[2], height, width), mode="trilinear", align_corners=False
+            )
+        from PIL import Image
+        import numpy as np
+
+        with Image.open(path) as img:
+            rgb = img.convert("RGB").resize((width, height))
+            arr = np.asarray(rgb, dtype=np.float32) / 127.5 - 1.0
+        return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).unsqueeze(2)
+
+    def prepare_inference_conditioning(
+        self,
+        request: InferenceConditioningRequest,
+        *,
+        device: str = "cpu",
+        generator: torch.Generator | None = None,
+    ) -> PreparedInferenceConditioning:
+        if request.task != VIDEO_TO_VIDEO:
+            raise ValueError(
+                f"Vidu-S3 Editing-Pro supports only task='{VIDEO_TO_VIDEO}'; got {request.task!r}."
+            )
+        if float(request.denoising_strength) != 1.0:
+            raise ValueError(
+                f"Vidu-S3 Editing-Pro requires denoising_strength=1.0; got {request.denoising_strength}."
+            )
+        refs = tuple(getattr(request, "reference_images", ()) or ())
+        if len(refs) > 2:
+            raise ValueError(f"Vidu-S3 Editing-Pro accepts at most 2 reference_images; got {len(refs)}.")
+
+        encoder = self.assets.load_video_encoder(device=device)
+        source_video = self._normalize_media_tensor(
+            request.input_video,
+            is_video=True,
+            height=int(request.height),
+            width=int(request.width),
+            frame_count=int(request.frame_count),
+        )
+        source_latent, expected_frames = encoder.encode_video(source_video, pad_to_min_frames=True)
+        ref_latents: list[torch.Tensor] = []
+        for ref_item in refs:
+            ref_tensor = self._normalize_media_tensor(
+                ref_item,
+                is_video=False,
+                height=int(request.height),
+                width=int(request.width),
+                frame_count=1,
+            )
+            ref_latents.append(encoder.encode_reference_image(ref_tensor).cpu())
+
+        self._last_expected_frames = int(expected_frames)
+        self._last_output_size = (int(request.height), int(request.width))
+        return PreparedInferenceConditioning(
+            task=request.task,
+            source_latent=source_latent.cpu(),
+            denoising_strength=1.0,
+            forward_media={
+                "reference_latents": tuple(ref_latents),
+                "expected_frames": int(expected_frames),
+                "height": int(request.height),
+                "width": int(request.width),
+            },
+        )
+
+    @torch.no_grad()
+    def sample_native_conditioned_media(
+        self,
+        *,
+        request: InferenceConditioningRequest,
+        prepared: PreparedInferenceConditioning,
+        noise: torch.Tensor | None = None,
+        context: torch.Tensor,
+        context_null: torch.Tensor | None = None,
+        denoise_steps: int = 2,
+        guidance_scale: float = 1.0,
+        generator: torch.Generator | None = None,
+        solver_name: str = "euler",
+        cfg_mode: str = "sequential",
+        seed: int = 0,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        if float(request.denoising_strength) != 1.0:
+            raise ValueError(
+                f"Vidu-S3 Editing-Pro requires denoising_strength=1.0; got {request.denoising_strength}."
+            )
+        if float(guidance_scale) != 1.0:
+            raise ValueError(
+                f"Vidu-S3 Editing-Pro is distilled for cfg_scale=1.0; got {guidance_scale}."
+            )
+        if str(solver_name or "euler").strip().lower() != "euler":
+            raise ValueError(
+                f"Vidu-S3 Editing-Pro requires solver_name='euler'; got {solver_name!r}."
+            )
+        if int(denoise_steps) != 2:
+            raise ValueError(
+                f"Vidu-S3 Editing-Pro uses a fixed 2-step causal Euler grid (1.0 -> 0.75 -> 0.0); got denoise_steps={denoise_steps}."
+            )
+        if self.transformer is None:
+            self.load_model()
+        assert self.transformer is not None
+        if prepared.source_latent is None:
+            raise ValueError("Vidu-S3 Editing-Pro requires prepared source_latent from input_video.")
+
+        device = self._last_device or next(self.transformer.parameters()).device
+        source_latents = prepared.source_latent.to(device=device, dtype=self.dtype)
+        ref_latents: Sequence[torch.Tensor] = tuple(
+            ref.to(device=device, dtype=self.dtype)
+            for ref in prepared.forward_media.get("reference_latents", ())
+        )
+        caption_embeds = context.to(device=device, dtype=self.dtype)
+
+        latents = self.transformer.generate_editing_chunks(
+            source_latents,
+            ref_latents,
+            caption_embeds,
+            generator=generator,
+            timesteps=(1.0, 0.75, 0.0),
+        )
+        self.flush_runtime_offloads()
+
+        expected_frames = int(prepared.forward_media.get("expected_frames", request.frame_count))
+        height = int(prepared.forward_media.get("height", request.height))
+        width = int(prepared.forward_media.get("width", request.width))
+        self._last_expected_frames = expected_frames
+        self._last_output_size = (height, width)
+        self._refiner_context = ViduS3RefinerContext(
+            low_res_latents=latents.detach().cpu(),
+            expected_frames=expected_frames,
+            height=height,
+            width=width,
+            seed=int(seed),
+        )
+        return latents
+
+    def validate_refinement_request(
+        self,
+        request: dict[str, Any],
+        *,
+        frames: int,
+        height: int,
+        width: int,
+    ) -> dict[str, Any]:
+        resolved = dict(request or {})
+        steps = resolved.get("steps")
+        if steps is not None and int(steps) != 1:
+            raise ValueError(f"Vidu-S3 Editing Refiner supports only 1 step; got steps={steps}.")
+        cfg_val = resolved.get("cfg_scale")
+        if cfg_val is not None and float(cfg_val) != 1.0:
+            raise ValueError(f"Vidu-S3 Editing Refiner requires cfg_scale=1.0; got {cfg_val}.")
+        t_refine = float(resolved.get("t_thresh", 0.5) if resolved.get("t_thresh") is not None else 0.5)
+        if not 0.0 < t_refine <= 1.0:
+            raise ValueError(f"Vidu-S3 refiner t_thresh must be in (0, 1]; got {t_refine}.")
+        target_height = int(resolved.get("height") or (int(height) * 2))
+        target_width = int(resolved.get("width") or (int(width) * 2))
+        return {
+            "steps": 1,
+            "cfg_scale": 1.0,
+            "t_thresh": t_refine,
+            "height": target_height,
+            "width": target_width,
+            "frames": int(frames),
+        }
+
+    def _load_refiner(self, device: str | torch.device) -> ViduS3EditingRefiner:
+        if self._refiner is None:
+            refiner_dir = self._resolve_component_path("refiner_path", "refiner/editing/quantized")
+            self._refiner = load_vidu_s3_refiner(
+                refiner_dir,
+                gemm_backend=self.options.get("refiner_gemm_backend"),
+                attention_backend=self.attention_backend,
+                device=device,
+                dtype=self.dtype,
+            )
+        else:
+            self._refiner.to(device=device)
+        return self._refiner
+
+    @torch.no_grad()
+    def refine_inference_latent(
+        self,
+        *,
+        base_latent: Any,
+        request: dict[str, Any],
+        prompt: str = "",
+        negative_prompt: str = "",
+        seed: int = 0,
+        device: str = "cpu",
+        dtype: Any | None = None,
+        conditioning: Any | None = None,
+    ) -> torch.Tensor:
+        """Execute base -> refine -> base lifecycle, restoring base placement even on failure."""
+        target_device = torch.device(device)
+        previous_device = self._last_device or target_device
+        ctx = self.take_refiner_context()
+        lr_latents = ctx.low_res_latents if ctx is not None else base_latent
+        resolved_seed = int(seed)
+        t_refine = float(request.get("t_thresh", 0.5))
+
+        try:
+            self.release_base_transformer()
+            refiner = self._load_refiner(target_device)
+            refined = refiner.refine_latents(
+                lr_latents.to(device=target_device),
+                seed=resolved_seed,
+                t_refine=t_refine,
+            )
+            if ctx is not None:
+                self._last_expected_frames = ctx.expected_frames
+                self._last_output_size = (
+                    int(request.get("height") or (ctx.height * 2)),
+                    int(request.get("width") or (ctx.width * 2)),
+                )
+            return refined
+        finally:
+            if self._refiner is not None:
+                self._refiner.to(device="cpu")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            self.restore_base_transformer(previous_device)
+
+    @torch.no_grad()
+    def decode_latents_native(self, latents: list[Any]) -> torch.Tensor:
+        if not latents:
+            raise ValueError("decode_latents_native requires at least one latent tensor.")
+        latent = latents[0]
+        if latent.ndim == 4:
+            latent = latent.unsqueeze(0)
+        decoder = self.assets.load_lightvae_decoder(device=latent.device)
+        target_h = self._last_output_size[0] if self._last_output_size is not None else None
+        target_w = self._last_output_size[1] if self._last_output_size is not None else None
+        video = decoder.decode(
+            latent,
+            expected_frames=self._last_expected_frames,
+            target_height=target_h,
+            target_width=target_w,
+        )
+        # Return [T, 3, H, W] in [0, 1] on CPU per NativeVideoPipeline contract.
+        return video[0].permute(1, 0, 2, 3).contiguous().cpu()
+
+
+class ViduS3ModelFamilyProvider(ModelFamilyProvider):
+    """Inference-only sparse-MoE family provider for GensPI/Vidu-S3 Editing-Pro + Refiner."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            model_type="vidu-s3",
+            native=True,
+            sparse_moe=True,
+            strict_native_assets_by_default=True,
+            native_cache_encoding=False,
+            config_defaults_name="vidu_s3",
+            pipeline_type=ViduS3Pipeline,
+            batched_cfg_inference=False,
+            inference_tasks=(VIDEO_TO_VIDEO,),
+            supports_training=False,
+            max_reference_images=2,
+        )
+
+    def generation_defaults(self) -> FamilyGenerationDefaults:
+        return FamilyGenerationDefaults(
+            negative_prompt="",
+            steps=2,
+            cfg_scale=1.0,
+            scheduler="euler",
+            width=832,
+            height=480,
+            frames=9,
+        )
+
+    def validate_family_params(self, params: Mapping[str, Any]) -> list[str]:
+        errors: list[str] = []
+        unknown = set(params) - VIDU_S3_ALLOWED_FAMILY_PARAMS
+        if unknown:
+            errors.append(f"Unknown Vidu-S3 family parameters: {', '.join(sorted(unknown))}.")
+        if "gemm_backend" in params and str(params["gemm_backend"]).lower() not in {"w4a8", "bf16"}:
+            errors.append("Vidu-S3 family_params.gemm_backend must be 'w4a8' or 'bf16'.")
+        if "refiner_gemm_backend" in params and str(params["refiner_gemm_backend"]).lower() not in {"int8", "bf16"}:
+            errors.append("Vidu-S3 family_params.refiner_gemm_backend must be 'int8' or 'bf16'.")
+        if "text_encoder_weight_quantization" in params:
+            q = str(params["text_encoder_weight_quantization"]).lower()
+            if q not in {"none", "nf4", "int8"}:
+                errors.append("Vidu-S3 text_encoder_weight_quantization must be 'none', 'nf4', or 'int8'.")
+        for key in ("sink_frames", "cache_frames"):
+            if key in params and (isinstance(params[key], bool) or int(params[key]) < 0):
+                errors.append(f"Vidu-S3 family_params.{key} must be a nonnegative integer.")
+        if (
+            "sink_frames" in params
+            and "cache_frames" in params
+            and not isinstance(params["sink_frames"], bool)
+            and not isinstance(params["cache_frames"], bool)
+            and int(params["sink_frames"]) > int(params["cache_frames"])
+        ):
+            errors.append("Vidu-S3 family_params.sink_frames must be <= family_params.cache_frames.")
+        if "fps" in params and (isinstance(params["fps"], bool) or float(params["fps"]) <= 0):
+            errors.append("Vidu-S3 family_params.fps must be positive.")
+        return errors
+
+    def validate_runtime_compatibility(self, cfg: Any) -> list[str]:
+        errors = list(super().validate_runtime_compatibility(cfg))
+        inference = getattr(cfg, "inference", None)
+        if inference is not None:
+            task = str(getattr(inference, "task", VIDEO_TO_VIDEO) or VIDEO_TO_VIDEO).strip().lower()
+            if task not in {VIDEO_TO_VIDEO, "v2v"}:
+                errors.append(
+                    f"Vidu-S3 Editing-Pro supports only inference.task='video_to_video'; got {task!r}."
+                )
+            strength = float(getattr(inference, "denoising_strength", 1.0))
+            if strength != 1.0:
+                errors.append(
+                    f"Vidu-S3 Editing-Pro requires inference.denoising_strength=1.0; got {strength}."
+                )
+            refs = getattr(inference, "reference_images", ()) or ()
+            if len(refs) > self.max_reference_images:
+                errors.append(
+                    f"Vidu-S3 Editing-Pro accepts at most {self.max_reference_images} reference_images; got {len(refs)}."
+                )
+        return errors
+
+
+register_model_family_provider("vidu-s3", ViduS3ModelFamilyProvider())

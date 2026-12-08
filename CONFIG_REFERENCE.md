@@ -2234,6 +2234,13 @@ factor raised to the number of denoising steps since its anchor.
 
 Optional audio source path used by `audio_to_video`, or as an additional source modality for `image_to_video` and `video_to_video`. The CLI `--input-audio` override takes precedence. Other tasks reject a configured audio source before model execution.
 
+### `reference_images`
+
+- **Type:** list[str]
+- **Default:** `[]`
+
+Ordered reference image paths for reference-conditioned generation. The empty default disables the input. Entries must be non-empty path strings and array order is preserved. `text_to_video`, `image_to_video`, and `video_to_video` carry the entries in the generic conditioning request; other tasks reject them before model execution. The selected provider's reference-image capability bounds how many entries may be supplied. Repeating the CLI `--reference-image` flag replaces this list while preserving CLI order.
+
 ### `denoising_strength`
 
 - **Type:** float
@@ -2421,6 +2428,13 @@ the denoiser once for the complete sampling loop. This bounds peak accelerator
 residency when the components cannot co-reside. It requires a native pipeline, is incompatible with
 `keep_text_encoder_resident=true` and `--compile-mode`, and does not alter the
 encoded conditioning ([`session.py`](mirai/core/inference/session.py)).
+
+### `stage_vae_after_denoiser`
+
+- **Type:** bool
+- **Default:** `False`
+
+Releases the native denoiser from the compute device after the sampling loop and before loading the VAE for media decode. The denoiser remains off the device after the decode completes and is placed again before the next denoise, bounding accelerator residency when the denoiser and VAE cannot co-reside. This requires a native pipeline, is incompatible with `--compile-mode`, and does not alter the latent or decoded media ([`session.py`](mirai/core/inference/session.py)).
 
 ### `text_encoder_weight_quantization`
 

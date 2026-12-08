@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from mirai.config.schema import TrainingConfig
@@ -11,6 +14,33 @@ from mirai.core.models.providers import (
     is_registered_sparse_moe_model_type,
     load_configured_model_provider_module,
 )
+
+
+_INFERENCE_ONLY_ENTRYPOINTS = frozenset({"infer", "inference", "eval-generate"})
+_SHARED_CONSTRUCTOR_ENTRYPOINT: ContextVar[str] = ContextVar(
+    "mirai_shared_constructor_entrypoint",
+    default="",
+)
+
+
+def _normalize_entrypoint(entrypoint: str) -> str:
+    return str(entrypoint).strip().lower().replace("_", "-")
+
+
+@contextmanager
+def shared_inference_model_constructor(*, entrypoint: str) -> Iterator[None]:
+    """Scope shared model construction to a declarative inference entrypoint."""
+    normalized = _normalize_entrypoint(entrypoint)
+    if normalized not in _INFERENCE_ONLY_ENTRYPOINTS:
+        allowed = ", ".join(sorted(_INFERENCE_ONLY_ENTRYPOINTS))
+        raise ValueError(
+            f"Shared inference model construction requires one of: {allowed}."
+        )
+    token = _SHARED_CONSTRUCTOR_ENTRYPOINT.set(normalized)
+    try:
+        yield
+    finally:
+        _SHARED_CONSTRUCTOR_ENTRYPOINT.reset(token)
 
 
 def is_supported_native_model_type(model_type: str) -> bool:
@@ -110,6 +140,23 @@ def validate_runtime_compatibility(
             f"[{entrypoint}] model.type='{cfg.model.type}' is not a registered "
             "sparse-MoE native path."
         )
+    normalized_entrypoint = _normalize_entrypoint(entrypoint)
+    if not provider.is_trainable_model():
+        scoped_constructor_entrypoint = _SHARED_CONSTRUCTOR_ENTRYPOINT.get()
+        scoped_inference_constructor = (
+            normalized_entrypoint == "trainer"
+            and scoped_constructor_entrypoint in _INFERENCE_ONLY_ENTRYPOINTS
+        )
+        if (
+            normalized_entrypoint not in _INFERENCE_ONLY_ENTRYPOINTS
+            and not scoped_inference_constructor
+        ):
+            allowed = ", ".join(sorted(_INFERENCE_ONLY_ENTRYPOINTS))
+            raise ValueError(
+                f"[{entrypoint}] model.type='{cfg.model.type}' is inference-only "
+                "and does not support training operations; unrecognized operations "
+                f"also fail closed. Allowed entrypoints: {allowed}."
+            )
     _validate_inference_decoupled_topk_policy(cfg, entrypoint=entrypoint, provider=provider)
     errors = list(provider.validate_runtime_compatibility(cfg))
     if errors:

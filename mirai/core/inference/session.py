@@ -26,9 +26,12 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
-from mirai.config.runtime_policy import runtime_policy_summary
+from mirai.config.runtime_policy import (
+    runtime_policy_summary,
+    shared_inference_model_constructor,
+)
 from mirai.core.builtins import register_builtin_components
 from mirai.core.inference.prompt_rewriter import (
     PromptRewriteRequest,
@@ -338,6 +341,7 @@ class InferenceSession:
         self._paged_arena_bytes = 0
         self._paged_residency_bytes = 0
         self._stage_text_encoder_before_denoiser = False
+        self._stage_vae_after_denoiser = False
         # Armed by from_config only when inference.expert_feature_cache is on;
         # None means no cache object exists anywhere in the run.
         self._expert_feature_cache: Any = None
@@ -446,7 +450,8 @@ class InferenceSession:
                 device_residency_budget_gib=0.0,
             ),
         ) if paged else cfg
-        trainer = Trainer(trainer_cfg)
+        with shared_inference_model_constructor(entrypoint="infer"):
+            trainer = Trainer(trainer_cfg)
 
         configure_vae_tiling = getattr(trainer.pipeline, "configure_vae_tiling", None)
         if bool(cfg.inference.vae_tiling):
@@ -532,6 +537,18 @@ class InferenceSession:
             raise ValueError(
                 "inference.stage_text_encoder_before_denoiser=true is currently "
                 "incompatible with --compile-mode."
+            )
+        stage_vae_after_denoiser = bool(
+            cfg.inference.stage_vae_after_denoiser
+        )
+        if stage_vae_after_denoiser and inference_mode != "native":
+            raise ValueError(
+                "inference.stage_vae_after_denoiser=true requires a native pipeline."
+            )
+        if stage_vae_after_denoiser and str(compile_mode or "").strip():
+            raise ValueError(
+                "inference.stage_vae_after_denoiser=true is incompatible "
+                "with --compile-mode."
             )
         # Weight residency is a property of the run, not of the trainer that
         # built the pipeline: the trainer resolves it from the training keys,
@@ -633,6 +650,7 @@ class InferenceSession:
             session._paged_residency_bytes = paged_residency_bytes if paged else 0
             session._paged_direct_fp4 = bool(paged and paged_direct_fp4)
             session._stage_text_encoder_before_denoiser = stage_text_encoder
+            session._stage_vae_after_denoiser = stage_vae_after_denoiser
             session._base_placement_dirty = bool(stage_text_encoder and place_on_device)
             trainer.pipeline.set_text_encoder_weight_quantization(
                 str(cfg.inference.text_encoder_weight_quantization)
@@ -810,8 +828,8 @@ class InferenceSession:
     @contextmanager
     def _stage_media_conditioning(self, timings: dict | None):
         start = _sync_perf_counter() if timings is not None else 0.0
-        self.pipeline.release_base_transformer()
         self._base_placement_dirty = True
+        self.pipeline.release_base_transformer()
         yield
         self._ensure_base_placement()
         if self._residency_strategy not in {"", "disabled"}:
@@ -844,6 +862,7 @@ class InferenceSession:
         input_image: Any | None = None,
         input_video: Any | None = None,
         input_audio: Any | None = None,
+        reference_images: Sequence[Any] | None = None,
         denoising_strength: float | None = None,
     ) -> dict:
         """Run one denoise + decode and return the ``scripts/infer.py`` payload.
@@ -966,6 +985,28 @@ class InferenceSession:
             raise ValueError(
                 f"Model family '{provider.model_type}' does not support inference "
                 f"task '{task_key}'; supported: {supported}."
+            )
+        raw_reference_images = (
+            getattr(self.cfg.inference, "reference_images", ())
+            if reference_images is None
+            else reference_images
+        )
+        if not isinstance(raw_reference_images, Sequence) or isinstance(
+            raw_reference_images, (str, bytes, bytearray)
+        ):
+            raise ValueError("reference_images must be an ordered sequence of entries.")
+        resolved_reference_images = tuple(raw_reference_images)
+        for item in resolved_reference_images:
+            if item is None or (
+                isinstance(item, (str, bytes)) and not item.strip()
+            ):
+                raise ValueError("reference_images entries must be non-empty.")
+        max_reference_images = int(getattr(provider, "max_reference_images", 0))
+        if len(resolved_reference_images) > max_reference_images:
+            raise ValueError(
+                f"Model family '{provider.model_type}' accepts at most "
+                f"{max_reference_images} reference images; got "
+                f"{len(resolved_reference_images)}."
             )
         cfg_mode_key = str(
             cfg_mode if cfg_mode is not None else self.cfg.inference.cfg_mode
@@ -1126,7 +1167,7 @@ class InferenceSession:
 
         # Refine pre-flight (fail fast BEFORE the expensive base denoise). Only
         # runs when --refine is set; the default path is untouched.
-        if refine:
+        if refine is not None:
             refine = self._validate_refine_request(
                 refine,
                 frames=effective_frames,
@@ -1202,6 +1243,7 @@ class InferenceSession:
                         if input_audio is not None
                         else self.cfg.inference.input_audio or None
                     ),
+                    reference_images=resolved_reference_images,
                     denoising_strength=strength,
                     frame_count=effective_frames,
                     height=int(height),
@@ -1272,7 +1314,7 @@ class InferenceSession:
                     )
             torch.save(serialize_inference_latent(pred), out_path.with_suffix(".pt"))
         refined = False
-        if refine and ran_denoise_loop:
+        if refine is not None and ran_denoise_loop:
             device = self._compute_device
             dtype = self._compute_dtype if device.type == "cuda" else None
             _refine_t0 = _sync_perf_counter() if timings is not None else 0.0
@@ -1297,6 +1339,13 @@ class InferenceSession:
         if ran_denoise_loop:
             # VAE decode and task-native media write.
             _decode_t0 = _sync_perf_counter() if timings is not None else 0.0
+            if (
+                getattr(self, "_stage_vae_after_denoiser", False)
+                and use_native
+                and not decode_latent_path
+            ):
+                self._base_placement_dirty = True
+                self.pipeline.release_base_transformer()
             try:
                 media_path = decode_pipeline_media(
                     pipeline=self.pipeline,

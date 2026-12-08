@@ -42,7 +42,11 @@ from mirai.core.training.residency.device_placement import (
 from mirai.core.training.data.loader import load_prepared_training_data
 from mirai.core.training.data.preprocessing import ensure_cache_artifacts_for_training
 from mirai.core.training.trainer import Trainer
-from mirai.core.models.providers import NativeCacheEncoderConfig
+from mirai.core.models.providers import (
+    NativeCacheEncoderConfig,
+    get_model_family_provider,
+    load_configured_model_provider_module,
+)
 
 
 def _native_cache_config_for_training(config: Any) -> NativeCacheEncoderConfig:
@@ -121,6 +125,12 @@ def create_training_session(
     resume_path: str = "",
     preserve_native_parameter_dtypes: bool = False,
 ) -> TrainingSession:
+    load_configured_model_provider_module(config)
+    provider = get_model_family_provider(str(config.model.type))
+    if provider is not None and not provider.is_trainable_model():
+        raise ValueError(
+            f"Model family '{provider.model_type}' is inference-only and does not support training."
+        )
     try:
         ensure_cache_artifacts_for_training(config)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:

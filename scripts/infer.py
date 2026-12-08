@@ -84,6 +84,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--input-video", default="", help="Source video for V2V.")
     p.add_argument("--input-audio", default="", help="Condition audio for A2V, I2V, or V2V.")
     p.add_argument(
+        "--reference-image",
+        action="append",
+        default=None,
+        help="Ordered reference image path for families that support "
+        "reference-conditioned generation; repeat to supply multiple references.",
+    )
+    p.add_argument(
         "--denoising-strength",
         type=float,
         default=None,
@@ -475,6 +482,11 @@ def main() -> int:
             input_image=str(args.input_image) or None,
             input_video=str(args.input_video) or None,
             input_audio=str(args.input_audio) or None,
+            reference_images=(
+                tuple(args.reference_image)
+                if args.reference_image is not None
+                else None
+            ),
             denoising_strength=args.denoising_strength,
         )
         if collect_timings and timings_box is not None:

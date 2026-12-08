@@ -473,13 +473,14 @@ class PublicationContractTests(unittest.TestCase):
                 *(config_root / "lingbot_video").glob("*.toml"),
                 *(config_root / "magi2_preview").glob("*.toml"),
                 *(config_root / "agnes_video").glob("*.toml"),
+                *(config_root / "vidu_s3").glob("*.toml"),
             ]
         )
         self.assertEqual(public_configs, expected)
         self.assertGreaterEqual(len(public_configs), 2)
         for path in public_configs:
             config = load_config(path)
-            self.assertIn(config.model.type, {"lingbot-video", "magi2-preview", "agnes-video"})
+            self.assertIn(config.model.type, {"lingbot-video", "magi2-preview", "agnes-video", "vidu-s3"})
             if (
                 config.model.type == "lingbot-video"
                 and config.memory.frozen_weight_quantization == "none"

@@ -462,6 +462,14 @@ class Trainer:
         training: bool = True,
         gradient_accumulation: int | None = None,
     ) -> TrainingLossResult:
+        from mirai.core.models.providers import get_model_family_provider
+
+        provider = get_model_family_provider(str(self.config.model.type))
+        if provider is not None and not provider.is_trainable_model():
+            raise ValueError(
+                f"Model family '{self.config.model.type}' is inference-only and does not "
+                "support training, dry-run, or loss computation."
+            )
         self._validate_input_batch(batch)
         self.training_policies.before_forward(
             self.pipeline,

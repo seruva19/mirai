@@ -9599,6 +9599,41 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "vidu_s3",
+      "kind": "model_family",
+      "owner": "mirai/core/models/vidu_s3/pipeline.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "gradients",
+        "persistence",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "ViduS3Pipeline",
+        "ViduS3ModelFamilyProvider"
+      ],
+      "config_keys": [
+        "model.type",
+        "model.params.family_params",
+        "inference.reference_images"
+      ],
+      "disabled_config": {},
+      "contract_paths": [
+        "tests/test_vidu_s3_family.py"
+      ],
+      "default_off": false,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/models/vidu_s3/backbone.py",
+      "readme_claim": "Vidu-S3 Editing-Pro native inference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2612.05429",
+      "promotion_evidence": ""
     }
   ]
 }

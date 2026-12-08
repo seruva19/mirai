@@ -134,6 +134,8 @@ class ModelFamilyProvider:
     native_cache_encoding: bool = False
     asset_free_cache_encoding: bool = False
     runtime_backend_available: bool = True
+    supports_training: bool = True
+    max_reference_images: int = 0
     dora_supported: bool = False
     dataset_routing_policy: bool = False
     diversity_routing_policy: bool = False
@@ -205,6 +207,12 @@ class ModelFamilyProvider:
 
     def is_sparse_moe_model(self) -> bool:
         return bool(self.sparse_moe)
+
+    def is_trainable_model(self) -> bool:
+        return bool(self.supports_training)
+
+    def supports_reference_images(self) -> bool:
+        return int(self.max_reference_images) > 0
 
     def is_release_supported(self) -> bool:
         return bool(self.release_supported)

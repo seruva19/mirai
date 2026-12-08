@@ -159,17 +159,32 @@ class ImmutableModuleResidency:
         path = self._disk_path
         assert path is not None
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-        payload = {
-            f"tensor_{index:06d}": slot.cpu_tensor.contiguous().clone()
-            for index, slot in enumerate(self._slots)
-        }
-        try:
-            save_file(payload, str(temporary))
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
-        mapped = load_file(str(path), device="cpu")
+        reuse_existing = False
+        if path.is_file():
+            try:
+                existing = load_file(str(path), device="cpu")
+                if len(existing) == len(self._slots) and all(
+                    f"tensor_{index:06d}" in existing
+                    and tuple(existing[f"tensor_{index:06d}"].shape) == tuple(slot.cpu_tensor.shape)
+                    and existing[f"tensor_{index:06d}"].dtype == slot.cpu_tensor.dtype
+                    for index, slot in enumerate(self._slots)
+                ):
+                    mapped = existing
+                    reuse_existing = True
+            except Exception:
+                reuse_existing = False
+        if not reuse_existing:
+            temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+            payload = {
+                f"tensor_{index:06d}": slot.cpu_tensor.contiguous().clone()
+                for index, slot in enumerate(self._slots)
+            }
+            try:
+                save_file(payload, str(temporary))
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            mapped = load_file(str(path), device="cpu")
         for index, slot in enumerate(self._slots):
             tensor = mapped[f"tensor_{index:06d}"]
             slot.cpu_tensor = tensor

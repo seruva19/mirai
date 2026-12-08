@@ -1,0 +1,31 @@
+[model]
+type = "vidu-s3"
+dtype = "bf16"
+attention_backend = "auto"
+
+[model.params]
+variant = "vidu-s3-editing-pro"
+strict_native_assets = true
+
+[model.params.family_params]
+gemm_backend = "w4a8"
+refiner_gemm_backend = "int8"
+fps = 24.0
+sink_frames = 1
+cache_frames = 7
+
+[inference]
+task = "video_to_video"
+denoising_strength = 1.0
+stage_text_encoder_before_denoiser = true
+stage_vae_after_denoiser = true
+
+[training]
+blocks_to_swap = 29
+block_swap_mode = "async"
+
+[memory]
+weight_residency_strategy = "block_swap"
+block_swap_prefetch_depth = 1
+minimum_system_memory_gib = 8.0
+max_pinned_host_gib = 16.0

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "product": "native sparse-MoE video adapter trainer",
-  "supported_families": ["lingbot_video", "magi2_preview", "agnes_video"],
+  "supported_families": ["lingbot_video", "magi2_preview", "agnes_video", "vidu_s3"],
   "domains": [
     {
       "name": "feature_extensions",
@@ -55,6 +55,12 @@
         "root": "mirai/core/models/agnes_video",
         "authority": "mirai/core/models/agnes_video/pipeline.py",
         "search_terms": ["AgnesVideoPipeline", "AgnesVideoModelFamilyProvider", "AgnesRhymeFlowEvaluator", "sample_agnes_rhymeflow"]
+      },
+      {
+        "name": "vidu_s3",
+        "root": "mirai/core/models/vidu_s3",
+        "authority": "mirai/core/models/vidu_s3/pipeline.py",
+        "search_terms": ["ViduS3Pipeline", "ViduS3ModelFamilyProvider", "ViduS3MoEBackbone", "ViduS3EditingRefiner"]
       },
       {
         "name": "model_adapters",
@@ -282,13 +288,16 @@
         "mirai.core.models.magi2_preview",
         "mirai.vendors.magi2_preview",
         "mirai.core.models.agnes_video",
-        "mirai.vendors.agnes_video"
+        "mirai.vendors.agnes_video",
+        "mirai.core.models.vidu_s3",
+        "mirai.vendors.vidu_s3"
       ],
       "exclude_globs": [
         "mirai/core/builtins.py",
         "mirai/core/models/lingbot_video/**",
         "mirai/core/models/magi2_preview/**",
         "mirai/core/models/agnes_video/**",
+        "mirai/core/models/vidu_s3/**",
         "**/contracts/**"
       ]
     },

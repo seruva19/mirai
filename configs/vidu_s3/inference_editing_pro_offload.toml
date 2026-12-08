@@ -1,0 +1,44 @@
+# Single-GPU Vidu-S3 Editing-Pro (125B/16B W4A8) + Refiner (6B INT8) RAM block-swap inference profile.
+# Target host: 128+ GiB RAM, 24-32 GiB VRAM (SM80+).
+# Requires local offline weights under ./models/vidu-s3 (see model_support/vidu_s3.md).
+
+[model]
+type = "vidu-s3"
+path = "./models/vidu-s3"
+dtype = "bf16"
+attention_backend = "auto"
+
+[model.params]
+variant = "vidu-s3-editing-pro"
+strict_native_assets = true
+latent_channels = 48
+num_experts = 256
+experts_per_token = 8
+
+[model.params.family_params]
+backbone_path = "./models/vidu-s3/editing-pro/backbone/quantized"
+refiner_path = "./models/vidu-s3/refiner/editing/quantized"
+text_encoder_path = "./models/vidu-s3/text_encoder"
+video_vae_path = "./models/vidu-s3/vae/Wan2.2_VAE.pth"
+lightvae_path = "./models/vidu-s3/lightvae/decoder.safetensors"
+gemm_backend = "w4a8"
+refiner_gemm_backend = "int8"
+fps = 24.0
+sink_frames = 1
+cache_frames = 7
+
+[inference]
+task = "video_to_video"
+denoising_strength = 1.0
+stage_text_encoder_before_denoiser = true
+stage_vae_after_denoiser = true
+
+[training]
+blocks_to_swap = 29
+block_swap_mode = "async"
+
+[memory]
+weight_residency_strategy = "block_swap"
+block_swap_prefetch_depth = 1
+minimum_system_memory_gib = 8.0
+max_pinned_host_gib = 16.0

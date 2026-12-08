@@ -54,6 +54,7 @@ class InferenceConditioningRequest:
     input_image: Any | None = None
     input_video: Any | None = None
     input_audio: Any | None = None
+    reference_images: tuple[Any, ...] = ()
     denoising_strength: float = 1.0
     frame_count: int = 17
     height: int = 480
@@ -62,6 +63,24 @@ class InferenceConditioningRequest:
     def validate(self) -> "InferenceConditioningRequest":
         task = normalize_inference_task(self.task)
         object.__setattr__(self, "task", task)
+        raw_reference_images = self.reference_images
+        if isinstance(raw_reference_images, (str, bytes)) or not isinstance(
+            raw_reference_images, (list, tuple)
+        ):
+            raise ValueError("reference_images must be a list or tuple of ordered entries.")
+        reference_images = tuple(raw_reference_images)
+        for item in reference_images:
+            if item is None or (
+                isinstance(item, (str, bytes)) and not item.strip()
+            ):
+                raise ValueError("reference_images entries must be non-empty.")
+        object.__setattr__(self, "reference_images", reference_images)
+        if reference_images and task not in {
+            TEXT_TO_VIDEO,
+            IMAGE_TO_VIDEO,
+            VIDEO_TO_VIDEO,
+        }:
+            raise ValueError(f"reference_images are not supported for {task}.")
         strength = float(self.denoising_strength)
         if not 0.0 <= strength <= 1.0:
             raise ValueError("denoising_strength must be between 0 and 1.")
