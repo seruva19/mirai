@@ -84,6 +84,7 @@ class ModelExtensionCapabilities:
     validation_inference: bool = False
     hybrid_fp4_selected_experts: bool = False
     selected_expert_mixed_roles: bool = False
+    inference_decoupled_topk: bool = False
 
 
 @dataclass(frozen=True)

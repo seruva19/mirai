@@ -35,9 +35,17 @@ def _compute_topk_probs_and_indices_torch_impl(
     route_norm: bool = True,
     norm_eps: float = 1e-12,
     use_score_matrix_for_topk_probs: bool = False,
+    *,
+    norm_topk: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     H, S, E = router_logits.shape
     K = top_k
+    if norm_topk is not None and norm_topk != top_k:
+        if not 1 <= top_k <= norm_topk <= E:
+            raise ValueError("Decoupled routing requires 1 <= top_k <= norm_topk <= num_experts.")
+        if not route_norm:
+            raise ValueError("Decoupled routing requires route_norm=True.")
+        K = norm_topk
 
     # ── Gating scores ──
 
@@ -101,9 +109,14 @@ def _compute_topk_probs_and_indices_torch_impl(
         # topk_scores: [H, S, E] -> masked_fill(~score_mask, 0.0) -> [H, S, E]
         # -> topk(k, dim=-1) -> topk_probs: [H, S, K]
         scores_for_choice = topk_scores.masked_fill(~score_mask.bool(), 0.0)
-        _, topk_indices = torch.topk(scores_for_choice, k=K, dim=-1, sorted=False)
+        _, topk_indices = torch.topk(scores_for_choice, k=K, dim=-1, sorted=K != top_k)
     else:
         _, topk_indices = torch.topk(topk_scores, K, dim=-1)  # [H, S, K]
+
+    if K != top_k:
+        norm_probs = router_scores.gather(-1, topk_indices)
+        denom = norm_probs.sum(dim=-1, keepdim=True).clamp_min(norm_eps)
+        return norm_probs[..., :top_k] / denom, topk_indices[..., :top_k]
 
     if use_score_matrix_for_topk_probs:
         # NOTE: this version is the original one that computes global_score_matrix first
@@ -163,6 +176,8 @@ def compute_topk_probs_and_indices(
     topk_virtual_group: int = 0,
     route_norm: bool = True,
     norm_eps: float = 1e-12,
+    *,
+    norm_topk: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute the top-k probabilities and indices from router logits.
 
@@ -179,6 +194,7 @@ def compute_topk_probs_and_indices(
             the number of top virtual groups to select before selecting top-k experts.
         route_norm: Whether to normalize the top-k probabilities to sum to 1. Defaults to ``True``.
         norm_eps: the epsilon used for route_norm. Defaults to ``1e-12``.
+        norm_topk: Optional number of selected scores to include in the normalization denominator.
 
 
     Returns:
@@ -196,6 +212,7 @@ def compute_topk_probs_and_indices(
         topk_virtual_group=topk_virtual_group,
         route_norm=route_norm,
         norm_eps=norm_eps,
+        norm_topk=norm_topk,
     )
 
 

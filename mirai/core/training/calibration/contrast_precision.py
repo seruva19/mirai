@@ -14,6 +14,9 @@ from mirai.core.models.providers import get_model_family_provider
 from mirai.core.moe.calibration.contrast_precision import (
     PROJECTIONS,
     RoutedExpertSamples,
+    apply_min_calibration_coverage_fallback,
+    highest_precision_candidate_format,
+    audit_rare_expert_ptq_degradation,
     block_pareto_frontier,
     contrast_calibrated_weights,
     coupled_model_search,
@@ -46,9 +49,10 @@ class ContrastPrecisionReport:
     source_snapshot_bytes: int
     modules: dict[str, dict[str, Any]]
     sensitivity: str = "reconstruction"
+    rare_expert_ptq_audit: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "status": "ok", "output": self.output_path,
             "calibration_mode": "contrast", "calibration_steps": self.calibration_steps,
             "candidate_formats": list(self.candidate_formats),
@@ -59,6 +63,9 @@ class ContrastPrecisionReport:
             "sensitivity": self.sensitivity,
             "modules": self.modules,
         }
+        if self.rare_expert_ptq_audit is not None:
+            payload["rare_expert_ptq_audit"] = self.rare_expert_ptq_audit
+        return payload
 
 
 def run_contrast_precision_calibration_session(
@@ -213,9 +220,20 @@ def run_contrast_precision_calibration_session(
                 teacher_outputs.append(prediction.detach().to(device="cpu", dtype=torch.float32).clone())
         for observer in samples.values():
             observer.recording = False
+        min_calibration_tokens = int(
+            getattr(config.memory, "expert_ptq_min_calibration_tokens", 0)
+        )
+        rare_audit_enabled = bool(
+            getattr(config.memory, "expert_ptq_rare_audit", False)
+        ) or min_calibration_tokens > 0
+        unobserved_fallback_format = (
+            highest_precision_candidate_format(formats)
+            if min_calibration_tokens > 0
+            else None
+        )
         missing = {name: [i for i, count in enumerate(observer.counts) if not count] for name, observer in samples.items()}
         missing = {name: ids for name, ids in missing.items() if ids}
-        if missing:
+        if missing and unobserved_fallback_format is None:
             raise ValueError(f"Contrast calibration lacks routed samples for {missing}; increase steps or improve dataset coverage.")
         teacher_bytes = sum(int(value.numel()) * int(value.element_size()) for value in teacher_outputs)
         available = workspace_limit - sample_limit - snapshot_bytes - candidate_limit - teacher_bytes
@@ -304,9 +322,37 @@ def run_contrast_precision_calibration_session(
                 target, samples[name], formats=formats,
                 execution_spec=getattr(provider, "expert_mlp_execution_spec", None),
                 max_workspace_bytes=available,
+                unobserved_fallback_format=unobserved_fallback_format,
             )
             for name, target in targets.items()
         }
+        fallback_promotions: dict[str, list[dict[str, Any]]] = {}
+        if min_calibration_tokens > 0:
+            for name in targets:
+                counts = {
+                    expert_id: int(samples[name].counts[expert_id])
+                    for expert_id in range(samples[name].num_experts)
+                }
+                fallback = apply_min_calibration_coverage_fallback(
+                    {name: counts},
+                    min_calibration_tokens=min_calibration_tokens,
+                    candidate_formats=formats,
+                    module_name=name,
+                )
+                highest = str(fallback["highest_precision_format"])
+                fallback_promotions[name] = list(fallback["fallback_promoted_experts"])
+                for row in fallback_promotions[name]:
+                    expert_id = int(row["expert_id"])
+                    restricted = tuple(
+                        candidate for candidate in measured[name][expert_id]
+                        if all(quant_format == highest for quant_format in candidate.formats)
+                    )
+                    if not restricted:
+                        raise ValueError(
+                            "Minimum-calibration fallback requires the highest-precision "
+                            "candidate tuple for every projection."
+                        )
+                    measured[name][expert_id] = restricted
         keys = [(name, expert_id) for name, rows in measured.items() for expert_id in rows]
         if sensitivity_mode == "task_gradient":
             gradient_values = {name: observer.sensitivity() for name, observer in gradient_observers.items()}
@@ -415,6 +461,37 @@ def run_contrast_precision_calibration_session(
                 "frequency_sensitivity_agreement": frequency_sensitivity_agreement(samples[name].counts, module_sensitivity),
                 "pareto_candidates": len(frontiers[list(targets).index(name)]),
             }
+            if rare_audit_enabled:
+                selected_rows = {
+                    expert.expert_id: expert
+                    for block in selected if block.module_name == name
+                    for expert in block.experts
+                }
+                if selected_rows:
+                    token_counts = {
+                        expert_id: int(samples[name].counts[expert_id])
+                        for expert_id in range(samples[name].num_experts)
+                    }
+                    audit = audit_rare_expert_ptq_degradation(
+                        {
+                            expert_id: selected_rows[expert_id].distortion
+                            for expert_id in selected_rows
+                        },
+                        token_counts,
+                        gate_weighted_quant_error={
+                            expert_id: selected_rows[expert_id].distortion * weights[(name, expert_id)]
+                            for expert_id in selected_rows
+                        },
+                        selected_formats={
+                            expert_id: selected_rows[expert_id].formats
+                            for expert_id in selected_rows
+                        },
+                        rare_token_threshold=(
+                            float(min_calibration_tokens) if min_calibration_tokens > 0 else None
+                        ),
+                    )
+                    audit["fallback_promoted_experts"] = fallback_promotions.get(name, [])
+                    modules[name]["rare_expert_ptq_audit"] = audit
             if sensitivity_mode == "task_gradient":
                 modules[name]["gradient_route_counts"] = gradient_observers[name].counts.tolist()
                 modules[name]["gradient_sensitivity"] = module_sensitivity
@@ -452,7 +529,21 @@ def run_contrast_precision_calibration_session(
     if router_tensor_fingerprint(_source_tensors(targets, include_router=True)) != source_fingerprint:
         raise RuntimeError("Contrast calibration changed its source-weight fingerprint.")
     plan.save(output)
+    audit_summary = None
+    if rare_audit_enabled:
+        module_audits = {
+            name: row["rare_expert_ptq_audit"]
+            for name, row in modules.items()
+            if "rare_expert_ptq_audit" in row
+        }
+        audit_summary = {
+            "modules": module_audits,
+            "fallback_promoted_experts": [
+                row for rows in fallback_promotions.values() for row in rows
+            ],
+        }
     return ContrastPrecisionReport(
         str(output), steps, formats, plan.estimated_bytes, plan.weighted_error,
         output_mse, exponent, snapshot_bytes, modules, sensitivity_mode,
+        audit_summary,
     )

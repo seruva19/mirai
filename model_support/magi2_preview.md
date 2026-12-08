@@ -753,6 +753,7 @@ python scripts/infer.py --config configs/magi2_preview/inference_offload.toml \
 - **MAGI-2 first-frame image conditioning** — Uses the released Preview reference-image path (`inference.task = "image_to_video"`).
 - **Packed MAGI-2 grouped SwiGLU** — Experimental packed input gradients, segmented recompute, expert LoRA, native SM120 activation quantization, persistent GEMM warmup, and compute-island capture for supported packs.
 - **Native MAGI-2 transformer graph sampling** — Explicit fixed-layout batched preview mode capturing the full transformer with staged packed experts (experimental).
+- **Inference-decoupled MAGI-2 top-k** — Experimental inference-only execution/normalization top-k split with per-layer and timestep schedules, bounded expert-union telemetry, and fixed-graph rejection.
 
 ## Model-specific configuration
 

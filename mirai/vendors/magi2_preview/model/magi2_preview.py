@@ -2802,6 +2802,21 @@ class CoreMultiHeadMoE(nn.Module):
                 self.W_down.zero_()
 
     def _route(self, x_heads: torch.Tensor, *, observe: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        top_k = self.topk
+        topk_override = getattr(self, "_mirai_inference_decoupled_topk", None)
+        if callable(topk_override):
+            topk_override = topk_override(self)
+        router_kwargs = {}
+        if topk_override is not None:
+            if self.training or torch.is_grad_enabled():
+                raise ValueError("Decoupled routing requires eval mode and disabled gradients.")
+            if self.config.score_func not in {"sigmoid", "softmax"} or not self.config.route_norm:
+                raise ValueError("Decoupled routing requires sigmoid or softmax scores and route_norm=True.")
+            top_k, norm_topk = topk_override
+            if not (1 <= top_k <= self.topk and top_k <= norm_topk <= self.num_experts):
+                raise ValueError("Decoupled routing requires 1 <= k1 <= training top_k and k1 <= k2 <= num_experts.")
+            router_kwargs["norm_topk"] = norm_topk
+
         num_heads = x_heads.size(1)
         int8_router = getattr(self, "_mirai_int8_router_executor", None)
         if self._mirai_router_lora_executor is not None:
@@ -2822,7 +2837,7 @@ class CoreMultiHeadMoE(nn.Module):
             candidates = candidates[:, None, :].expand(-1, router_logits.size(1), -1)
             router_logits = router_logits.gather(2, candidates)
         replay_override = getattr(self, "_mirai_routing_replay_override", None)
-        if replay_override is not None:
+        if replay_override is not None and topk_override is None:
             topk_indices = replay_override.to(device=router_logits.device, dtype=torch.long)
             if self.config.score_func == "softmax":
                 scores = torch.nn.functional.softmax(router_logits, dim=-1)
@@ -2845,18 +2860,24 @@ class CoreMultiHeadMoE(nn.Module):
             fused_router = getattr(self, "_mirai_inference_router", None)
             if fused_router is not None and router_logits.is_cuda and not self.training and not torch.is_grad_enabled():
                 topk_probs, topk_indices = fused_router(
-                    router_logits, expert_bias, top_k=self.topk, normalize=self.config.route_norm,
+                    router_logits, expert_bias, top_k=top_k, normalize=self.config.route_norm,
+                    **router_kwargs,
                 )
             else:
                 topk_probs, topk_indices = _mh_moe_compute_topk(
                     router_logits=router_logits,
-                    top_k=self.topk,
+                    top_k=top_k,
                     score_func=self.config.score_func,
                     expert_bias=expert_bias,
                     route_norm=self.config.route_norm,
+                    **router_kwargs,
                 )
             if candidates is not None:
                 topk_indices = candidates.gather(2, topk_indices)
+        if observe and topk_override is not None:
+            topk_observer = getattr(self, "_mirai_inference_topk_observer", None)
+            if topk_observer is not None:
+                topk_observer(topk_indices, *topk_override, self.topk)
         observer = getattr(self, "_mirai_expert_selection_observer", None)
         if observe and observer is not None:
             observer(topk_indices)
@@ -2895,6 +2916,7 @@ class CoreMultiHeadMoE(nn.Module):
         topk_probs: torch.Tensor,
         topk_indices: torch.Tensor,
     ) -> torch.Tensor:
+        top_k = topk_indices.shape[-1]
         observer = getattr(self, "_mirai_importance_observer", None)
         pruning_observer = self.get_expert_output_observer()
         aliases = getattr(self, "_mirai_expert_aliases", None)
@@ -2921,7 +2943,7 @@ class CoreMultiHeadMoE(nn.Module):
                 expert_output = down_input @ self.W_down[physical_expert]
                 route_weights = topk_probs[head, token_indices, slots]
                 if pruning_observer is not None:
-                    positions = (head * x_heads.shape[0] + token_indices) * self.topk + slots
+                    positions = (head * x_heads.shape[0] + token_indices) * top_k + slots
                     pruning_observer.capture_routes(expert_output, positions)
                 weights = route_weights.to(expert_output.dtype)
                 head_output.index_add_(0, token_indices, expert_output * weights[:, None])
@@ -2950,6 +2972,7 @@ class CoreMultiHeadMoE(nn.Module):
                 for observe in callbacks.values():
                     observe(x_heads)
             topk_probs, topk_indices = self._route(x_heads)
+            top_k = topk_indices.shape[-1]
             # Mirai edit: a configured expert-execution backend is the selected
             # path in every mode. The fused Triton kernel is the default only
             # when no backend is attached, and it needs CUDA and no autograd
@@ -2962,7 +2985,7 @@ class CoreMultiHeadMoE(nn.Module):
                 try:
                     pruning_observer.bind_routes(flat_ids, topk_probs.flatten(0, 1))
                     pruning_observer.begin_routes(
-                        num_tokens=flat_ids.shape[0], top_k=self.topk, device=x.device,
+                        num_tokens=flat_ids.shape[0], top_k=top_k, device=x.device,
                     )
                     out = self._torch_forward(x_heads, topk_probs, topk_indices)
                     pruning_observer.end_routes()

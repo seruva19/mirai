@@ -410,10 +410,26 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     )
     tape_policy = str(config.memory.activation_checkpointing_policy).strip().lower()
     tape_budget = float(config.memory.tape_sac_budget_gib)
+    tape_recompute_moe_act = getattr(config.memory, "tape_sac_recompute_moe_act", False)
     _check(tape_policy in {"none", "tape_sac"},
            "memory.activation_checkpointing_policy must be none or tape_sac.")
+    _check(type(tape_recompute_moe_act) is bool,
+           "memory.tape_sac_recompute_moe_act must be a boolean.")
+    _check(tape_recompute_moe_act is not True or tape_policy == "tape_sac",
+           "memory.tape_sac_recompute_moe_act requires memory.activation_checkpointing_policy='tape_sac'.")
     _check(math.isfinite(tape_budget) and 0 <= tape_budget <= ((1 << 63) - 1) / 1024**3,
            "memory.tape_sac_budget_gib must be finite, nonnegative, and within the supported byte range.")
+    loss_spike_mode = str(getattr(config.training, "loss_spike_detection", "off")).strip().lower()
+    _check(loss_spike_mode in {"off", "warn_snapshot", "rerun_once"},
+           "training.loss_spike_detection must be one of: off, warn_snapshot, rerun_once.")
+    for field_name in ("loss_spike_zscore_threshold", "loss_spike_grad_norm_multiplier"):
+        value = getattr(config.training, field_name, 0.0)
+        _check(type(value) in {int, float} and math.isfinite(float(value)) and float(value) > 0.0,
+               f"training.{field_name} must be a finite positive float.")
+    for field_name in ("loss_spike_warmup_steps", "loss_spike_timestep_buckets"):
+        value = getattr(config.training, field_name, 0)
+        _check(type(value) is int and value >= 1,
+               f"training.{field_name} must be an integer >= 1.")
     if tape_policy == "tape_sac":
         _check(tape_budget > 0, "TapeSAC requires memory.tape_sac_budget_gib > 0.")
         _check(normalize_checkpointing_mode(config.training.gradient_checkpointing) == "off",

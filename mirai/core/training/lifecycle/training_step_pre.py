@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import math
+import pickle
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from mirai.core.training.data.batches import (
@@ -16,6 +19,8 @@ from mirai.core.training.data.batches import (
 from mirai.core.training.residency.device_placement import move_batch_to_device
 from mirai.core.training.observability.dispatch import emit_event
 from mirai.core.training.optim.gradients import (
+    clear_offloaded_gradients,
+    compute_grad_norm_with_offload,
     has_non_finite_gradients,
     restore_gradients_from_cpu,
 )
@@ -188,14 +193,76 @@ def _run_pre_postprocessed_training_step(
 
         root = RandomStreams(int(config.training.seed) % (2**64))
         fp4_seed = root.reserve_seed(f"step.{run_state.global_step}.skip.{run_state.skipped_steps}")
-    with scope:
-        accumulation_result = accumulate_training_gradients(
+
+    loss_spike_mode = str(getattr(config.training, "loss_spike_detection", "off")).strip().lower()
+    loss_spike_detector = None
+    loss_spike_rollback_state = None
+    loss_spike_microbatch_cache: list[dict[str, Any]] = []
+    loss_spike_rng_digests: dict[str, str] = {}
+    if loss_spike_mode != "off":
+        from mirai.core.training.runtime.loss_spike import (
+            LossSpikeConfig,
+            TimestepLossSpikeDetector,
+            capture_step_rollback_state,
+        )
+
+        loss_spike_detector = getattr(trainer, "loss_spike_detector", None)
+        if loss_spike_detector is None:
+            loss_spike_detector = TimestepLossSpikeDetector(
+                LossSpikeConfig(
+                    mode=loss_spike_mode,
+                    zscore_threshold=float(config.training.loss_spike_zscore_threshold),
+                    grad_norm_multiplier=float(config.training.loss_spike_grad_norm_multiplier),
+                    warmup_steps=int(config.training.loss_spike_warmup_steps),
+                    timestep_buckets=int(config.training.loss_spike_timestep_buckets),
+                    snapshot_dir=str(Path(config.logging.output_dir) / "spike_snapshots"),
+                ),
+                auto_record=False,
+            )
+            trainer.loss_spike_detector = loss_spike_detector
+        loss_spike_rng_digests = _loss_spike_rng_digests(session)
+        if loss_spike_mode == "rerun_once":
+            rng_devices = tuple(
+                param.device for param in session.params
+                if hasattr(param, "device") and param.device.type == "cuda"
+            )
+            loss_spike_rollback_state = capture_step_rollback_state(
+                params=session.params,
+                rng_devices=rng_devices,
+                extra_state_hooks=_loss_spike_extra_state_hooks(session),
+            )
+            unavailable_reason = _loss_spike_rerun_unavailable_reason(
+                session,
+                in_backward_experts=in_backward_experts,
+            )
+            if unavailable_reason is not None:
+                loss_spike_rollback_state.mark_unrestorable(unavailable_reason)
+
+    base_batch_factory = _build_training_batch_factory(
+        session=session,
+        sampling_context=sampling_context,
+    )
+    build_training_batch = base_batch_factory
+    if (
+        loss_spike_mode == "rerun_once"
+        and loss_spike_rollback_state is not None
+        and loss_spike_rollback_state.can_restore
+    ):
+        def build_training_batch(micro_batch_index):
+            batch = base_batch_factory(micro_batch_index)
+            try:
+                loss_spike_microbatch_cache.append(deepcopy(batch))
+            except Exception as exc:
+                loss_spike_rollback_state.mark_unrestorable(
+                    f"Could not cache microbatch {int(micro_batch_index)} for rollback: {exc}"
+                )
+            return batch
+
+    def _run_gradient_accumulation(batch_factory):
+        return accumulate_training_gradients(
             trainer=trainer,
             grad_accum=session.grad_accum,
-            build_batch=_build_training_batch_factory(
-                session=session,
-                sampling_context=sampling_context,
-            ),
+            build_batch=batch_factory,
             params=session.params,
             gradient_cpu_offload=bool(config.training.gradient_cpu_offload),
             microbatch_weight_cache_bytes=(
@@ -250,6 +317,8 @@ def _run_pre_postprocessed_training_step(
                if optimizer_gradient_buffer(optimizer) is not None else {}),
             **({"fp4_seed": fp4_seed} if fp4_seed is not None else {}),
         )
+    with scope:
+        accumulation_result = _run_gradient_accumulation(build_training_batch)
     run_state.gradient_offload_ops += accumulation_result.gradient_offload_ops
     run_state.last_metrics = accumulation_result.last_metrics
 
@@ -269,6 +338,123 @@ def _run_pre_postprocessed_training_step(
         or (in_backward_experts is not None and in_backward_experts.non_finite)
         or has_non_finite_gradients(session.params)
     )
+    loss_spike_decision = None
+    loss_spike_observation: tuple[float, float] | None = None
+
+    if loss_spike_detector is not None and not non_finite_gradients:
+        metrics = accumulation_result.last_metrics
+        loss_observation = float(metrics.get("loss_step_mean", metrics.get("loss", 0.0)))
+        timestep_observation = metrics.get("timesteps_all", metrics.get("timesteps"))
+        weight_observation = metrics.get("loss_weights_all", metrics.get("loss_weights"))
+        observed_grad_norm = compute_grad_norm_with_offload(
+            session.params,
+            gradient_buffer=optimizer_gradient_buffer(optimizer),
+        )
+        loss_spike_decision = loss_spike_detector.evaluate(
+            int(run_state.global_step),
+            loss=loss_observation,
+            grad_norm=float(observed_grad_norm),
+            timesteps=timestep_observation,
+            loss_weight=weight_observation,
+        )
+        loss_spike_observation = (loss_observation, float(observed_grad_norm))
+        if loss_spike_decision.is_spike:
+            digests = loss_spike_rng_digests or _loss_spike_rng_digests(session)
+            snapshot_path = loss_spike_detector.write_diagnostic_snapshot(
+                decision=loss_spike_decision,
+                step=int(run_state.global_step),
+                loss=loss_observation,
+                grad_norm=float(observed_grad_norm),
+                timesteps=timestep_observation,
+                loss_weight=weight_observation,
+                batch_metadata={
+                    "batch_size": int(config.training.batch_size),
+                    "grad_accum": int(session.grad_accum),
+                    "microbatch_sizes": metrics.get("microbatch_sizes", []),
+                },
+                rng_digests=digests,
+            )
+            metrics["loss_spike_detected"] = True
+            metrics["loss_spike_reason"] = loss_spike_decision.reason
+            metrics["loss_spike_zscore"] = loss_spike_decision.zscore
+            metrics["loss_spike_grad_ratio"] = loss_spike_decision.grad_ratio
+            metrics["loss_spike_bucket"] = int(loss_spike_decision.bucket)
+            if snapshot_path is not None:
+                metrics["loss_spike_snapshot"] = str(snapshot_path)
+            emit_event(
+                session.event_bus,
+                session.callbacks,
+                event_type="step.loss_spike_detected",
+                step=run_state.global_step,
+                payload={
+                    "reason": loss_spike_decision.reason,
+                    "bucket": int(loss_spike_decision.bucket),
+                    "zscore": loss_spike_decision.zscore,
+                    "grad_ratio": loss_spike_decision.grad_ratio,
+                    "snapshot": None if snapshot_path is None else str(snapshot_path),
+                },
+            )
+            if loss_spike_mode == "rerun_once":
+                cache_complete = len(loss_spike_microbatch_cache) == int(session.grad_accum)
+                unavailable_reason = None
+                if loss_spike_rollback_state is None or not loss_spike_rollback_state.can_restore:
+                    unavailable_reason = (
+                        "rollback capture unavailable"
+                        if loss_spike_rollback_state is None
+                        else (loss_spike_rollback_state.unrestorable_reason or "rollback capture unavailable")
+                    )
+                elif not cache_complete:
+                    unavailable_reason = "microbatch cache is incomplete"
+                if unavailable_reason is None:
+                    from mirai.core.training.runtime.loss_spike import restore_step_rollback_state
+
+                    if restore_step_rollback_state(loss_spike_rollback_state):
+                        optimizer.zero_grad(set_to_none=True)
+                        replay_result = _run_gradient_accumulation(
+                            lambda micro_batch_index: loss_spike_microbatch_cache[int(micro_batch_index)]
+                        )
+                        run_state.gradient_offload_ops += replay_result.gradient_offload_ops
+                        accumulation_result = replay_result
+                        run_state.last_metrics = replay_result.last_metrics
+                        non_finite_source = "loss" if replay_result.non_finite_loss else "gradients"
+                        if bool(config.training.gradient_cpu_offload) and not consumes_offloaded_gradients:
+                            restore_gradients_from_cpu(session.params)
+                        non_finite_gradients = bool(
+                            replay_result.non_finite_loss
+                            or getattr(replay_result, "non_finite_gradient", False)
+                            or (in_backward_experts is not None and in_backward_experts.non_finite)
+                            or has_non_finite_gradients(session.params)
+                        )
+                        replay_metrics = replay_result.last_metrics
+                        replay_metrics["loss_spike_detected"] = True
+                        replay_metrics["loss_spike_reason"] = loss_spike_decision.reason
+                        replay_metrics["loss_spike_zscore"] = loss_spike_decision.zscore
+                        replay_metrics["loss_spike_grad_ratio"] = loss_spike_decision.grad_ratio
+                        replay_metrics["loss_spike_bucket"] = int(loss_spike_decision.bucket)
+                        replay_metrics["loss_spike_rerun"] = 1
+                        if snapshot_path is not None:
+                            replay_metrics["loss_spike_snapshot"] = str(snapshot_path)
+                        emit_event(
+                            session.event_bus,
+                            session.callbacks,
+                            event_type="step.loss_spike_rerun",
+                            step=run_state.global_step,
+                            payload={
+                                "rerun_count": 1,
+                                "bucket": int(loss_spike_decision.bucket),
+                                "reason": loss_spike_decision.reason,
+                            },
+                        )
+                else:
+                    metrics["loss_spike_rerun_unavailable"] = str(unavailable_reason)
+                    emit_event(
+                        session.event_bus,
+                        session.callbacks,
+                        event_type="step.spike_rerun_unavailable",
+                        step=run_state.global_step,
+                        payload={"reason": str(unavailable_reason)},
+                    )
+
     if not non_finite_gradients:
         emit_event(
             session.event_bus,
@@ -322,6 +508,18 @@ def _run_pre_postprocessed_training_step(
             ),
         )
 
+    if (
+        optimizer_update_result.advanced
+        and loss_spike_detector is not None
+        and loss_spike_decision is not None
+        and not loss_spike_decision.is_spike
+        and loss_spike_observation is not None
+    ):
+        loss_spike_detector.record_accepted(
+            decision=loss_spike_decision,
+            loss=loss_spike_observation[0],
+            grad_norm=loss_spike_observation[1],
+        )
     run_state.optimizer_offload_ops += optimizer_update_result.optimizer_offload_ops
     run_state.consecutive_skipped_steps = optimizer_update_result.consecutive_skipped_steps
     run_state.skipped_steps = optimizer_update_result.skipped_steps
@@ -348,6 +546,114 @@ def _run_pre_postprocessed_training_step(
             None if not applied_control_holder else applied_control_holder[-1]
         ),
     )
+
+
+def _loss_spike_object_digest(value: Any) -> str:
+    try:
+        payload = pickle.dumps(deepcopy(value), protocol=4)
+    except Exception:
+        payload = repr(value).encode("utf-8", errors="replace")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _loss_spike_rng_digests(session: Any) -> dict[str, str]:
+    import torch
+
+    digests = {"torch_cpu": _loss_spike_object_digest(torch.get_rng_state())}
+    cuda_indices = sorted({
+        int(param.device.index if param.device.index is not None else torch.cuda.current_device())
+        for param in getattr(session, "params", ())
+        if hasattr(param, "device") and param.device.type == "cuda" and torch.cuda.is_available()
+    })
+    for index in cuda_indices:
+        digests[f"torch_cuda_{index}"] = _loss_spike_object_digest(torch.cuda.get_rng_state(index))
+    trainer = getattr(session, "trainer", None)
+    sampling_state = getattr(trainer, "_sampling_state_dict", None)
+    if callable(sampling_state):
+        try:
+            state = sampling_state()
+        except Exception:
+            state = {}
+        if isinstance(state, dict):
+            for name, value in sorted(state.items()):
+                digests[f"sampling.{name}"] = _loss_spike_object_digest(value)
+    session_rng = getattr(session, "rng", None)
+    if hasattr(session_rng, "getstate"):
+        try:
+            digests["session.rng"] = _loss_spike_object_digest(session_rng.getstate())
+        except Exception:
+            pass
+    return digests
+
+
+def _loss_spike_extra_state_hooks(session: Any) -> dict[str, Any]:
+    hooks: dict[str, Any] = {}
+    trainer = session.trainer
+    pipeline = trainer.pipeline
+    sampling_state = getattr(trainer, "_sampling_state_dict", None)
+    load_sampling_state = getattr(trainer, "_load_sampling_state_dict", None)
+    if callable(sampling_state) and callable(load_sampling_state):
+        hooks["trainer_sampling"] = (
+            lambda: deepcopy(sampling_state()),
+            lambda state: load_sampling_state(deepcopy(state)),
+        )
+    capture_pipeline = getattr(pipeline, "capture_loss_spike_rollback_state", None)
+    restore_pipeline = getattr(pipeline, "restore_loss_spike_rollback_state", None)
+    if callable(capture_pipeline) or callable(restore_pipeline):
+        hooks["pipeline"] = (capture_pipeline, restore_pipeline)
+    training_policies = getattr(trainer, "training_policies", None)
+    if training_policies is not None and getattr(training_policies, "active_names", None):
+        hooks["training_policies"] = (
+            lambda: deepcopy(training_policies.state_dict()),
+            lambda state: training_policies.load_state_dict(deepcopy(state)),
+        )
+    hooks["offloaded_gradients"] = (
+        lambda: None,
+        lambda _state: clear_offloaded_gradients(session.params),
+    )
+    gradient_buffer = optimizer_gradient_buffer(session.optimizer)
+    if gradient_buffer is not None:
+        hooks["gradient_buffer"] = (
+            lambda: None,
+            lambda _state: gradient_buffer.discard(),
+        )
+    return hooks
+
+
+def _loss_spike_rerun_unavailable_reason(session: Any, *, in_backward_experts: Any | None) -> str | None:
+    config = session.config
+    trainer = session.trainer
+    pipeline = trainer.pipeline
+    if in_backward_experts is not None:
+        return "in-backward expert updates cannot be rewound"
+    if str(getattr(config.training, "grad_accum_schedule", "sequential")).strip().lower() != "sequential":
+        return "non-sequential gradient accumulation cannot be provably replayed"
+    if str(getattr(config.training, "fp4_training_recipe", "off")) != "off":
+        return "FP4 gradient accumulation state cannot be provably rewound"
+    if str(getattr(config.training, "backward_compaction_mode", "off")) != "off":
+        return "backward compaction projections cannot be provably rewound"
+    strategy = str(
+        getattr(trainer, "weight_residency_strategy", getattr(config.memory, "weight_residency_strategy", "disabled"))
+    ).strip().lower()
+    blocks_to_swap = max(
+        int(getattr(config.training, "blocks_to_swap", 0) or 0),
+        int(getattr(config.memory, "blocks_to_swap", 0) or 0),
+    )
+    if strategy not in {"", "disabled", "none", "off"} or blocks_to_swap > 0:
+        return "streaming or block-swapped weight residency cannot be provably rewound"
+    if bool(getattr(config.memory, "microbatch_weight_cache", False)):
+        return "microbatch weight-cache state cannot be provably rewound"
+    if getattr(session, "live_control", None) is not None:
+        return "live-control side effects cannot be provably rewound"
+    balance_weight = float(getattr(config.training, "moe_phi_balance_weight", 0.0) or 0.0)
+    has_pipeline_hooks = callable(getattr(pipeline, "capture_loss_spike_rollback_state", None)) and callable(
+        getattr(pipeline, "restore_loss_spike_rollback_state", None)
+    )
+    if getattr(pipeline, "_audio_noise_generator", None) is not None and not has_pipeline_hooks:
+        return "pipeline private RNG state requires rollback hooks"
+    if balance_weight != 0.0 and not has_pipeline_hooks:
+        return "balance-loss state requires pipeline rollback hooks"
+    return None
 
 
 def _sync_live_control(

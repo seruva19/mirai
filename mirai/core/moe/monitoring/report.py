@@ -7,6 +7,8 @@ import math
 from statistics import fmean
 from typing import Iterable, Mapping
 
+from mirai.core.moe.monitoring.health import TimestepBucketMetricAccumulator
+
 
 ROUTER_HEALTH_METRICS = (
     "moe_routing_entropy",
@@ -24,6 +26,18 @@ ROUTER_HEALTH_METRICS = (
     "moe_max_deadlock_duration_depth_q3",
     "moe_max_deadlock_duration_depth_q4",
     "moe_router_underflow_fraction",
+    "moe_expert_output_norm_max_over_median",
+    "moe_expert_output_norm_min_over_median",
+    "moe_expert_output_norm_coverage",
+    "moe_combine_weight_l2_norm",
+    "moe_combine_weight_sum",
+    "moe_max_tokens_per_expert",
+    "moe_gate_max1_over_max2",
+    "moe_fp32_routing_flip_rate",
+    "moe_fp32_routing_tie_fraction",
+    "moe_max_vio_microbatch",
+    "moe_max_vio_global",
+    "moe_activation_outlier_tail_fraction",
 )
 
 
@@ -63,7 +77,25 @@ def build_router_health_report(
             "mean": summary.mean,
             "max": summary.maximum,
         }
-    return {
+    bucketed = TimestepBucketMetricAccumulator()
+    bucket_observations = 0
+    for row in rows:
+        bucket_value = row.get("timestep", row.get("sigma"))
+        if bucket_value is None:
+            continue
+        try:
+            timestep = float(bucket_value)
+        except (TypeError, ValueError):
+            continue
+        values = {
+            metric: row[metric]
+            for metric in ROUTER_HEALTH_METRICS
+            if metric in row and math.isfinite(float(row[metric]))
+        }
+        if values:
+            bucketed.observe(timestep, values)
+            bucket_observations += 1
+    result = {
         "schema_version": 1,
         "record_count": len(rows),
         "status": "complete" if summaries else "incomplete",
@@ -72,6 +104,9 @@ def build_router_health_report(
             metric for metric in ROUTER_HEALTH_METRICS if metric not in summaries
         ],
     }
+    if bucket_observations:
+        result["timestep_buckets"] = bucketed.summary()
+    return result
 
 
 __all__ = ["ROUTER_HEALTH_METRICS", "build_router_health_report"]

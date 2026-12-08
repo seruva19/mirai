@@ -112,6 +112,8 @@ def _validate_model(model: native.Transformer) -> tuple[tuple[int, native.CoreMu
         "_apply_forward_topology",
     }
     for module in model.modules():
+        if getattr(module, "_mirai_inference_decoupled_topk", None) is not None:
+            raise ValueError("Magi2PreparedTransformerGraph does not support inference decoupled top-k.")
         if (type(module) not in allowed or overridden.intersection(vars(module))
                 or module._forward_hooks or module._forward_pre_hooks or module._backward_hooks
                 or module._backward_pre_hooks

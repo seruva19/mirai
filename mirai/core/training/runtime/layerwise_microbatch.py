@@ -397,6 +397,10 @@ def execute_layerwise_microbatches(
 
     metrics = LayerwiseExecutionMetrics()
     last_metrics: dict[str, Any] = {}
+    all_step_losses: list[float] = []
+    all_step_timesteps: list[float] = []
+    all_step_loss_weights: list[float] = []
+    all_step_microbatch_sizes: list[int] = []
     succeeded = False
     store: LayerwiseBoundaryStore | None = None
 
@@ -533,16 +537,24 @@ def execute_layerwise_microbatches(
                     on_backward_started(loss_value)
                 loss.backward()
                 grad_hidden.append(None if h_last.grad is None else h_last.grad.detach())
+                loss_weights_list = list_fn(getattr(loss_res, "loss_weights", None))
+                timesteps_list = list_fn(getattr(loss_res, "timesteps", None))
                 last_metrics = {
                     "loss": loss_value,
                     "loss_pre_accum": loss_pre_accum,
                     "per_sample_loss": list_fn(getattr(loss_res, "per_sample_loss", None)),
-                    "loss_weights": list_fn(getattr(loss_res, "loss_weights", None)),
+                    "loss_weights": loss_weights_list,
                     "weighted_loss": list_fn(getattr(loss_res, "weighted_loss", None)),
-                    "timesteps": list_fn(getattr(loss_res, "timesteps", None)),
+                    "timesteps": timesteps_list,
                     "auxiliary_losses": json_fn(getattr(loss_res, "auxiliary_losses", None) or {}),
                     "diagnostics": json_fn({**(diagnostics or {}), **(diagnostic_additions or {})}),
                 }
+                all_step_losses.append(float(loss_value))
+                timesteps_seq = list(timesteps_list or ())
+                loss_weights_seq = list(loss_weights_list or ())
+                all_step_timesteps.extend(timesteps_seq)
+                all_step_loss_weights.extend(loss_weights_seq)
+                all_step_microbatch_sizes.append(max(1, len(timesteps_seq)))
 
             hidden_states.clear()
 
@@ -651,6 +663,19 @@ def execute_layerwise_microbatches(
             diagnostics["scoped_weight_generation_checks"] = metrics.scoped_weight_generation_checks
             diagnostics["scoped_weight_peak_leases"] = metrics.scoped_weight_peak_leases
         last_metrics["diagnostics"] = diagnostics
+        if all_step_losses:
+            total_weight = float(sum(all_step_microbatch_sizes))
+            last_metrics["loss_values"] = list(all_step_losses)
+            last_metrics["loss_step_mean"] = float(
+                sum(
+                    loss * size
+                    for loss, size in zip(all_step_losses, all_step_microbatch_sizes, strict=True)
+                )
+                / max(1.0, total_weight)
+            )
+            last_metrics["timesteps_all"] = list(all_step_timesteps)
+            last_metrics["loss_weights_all"] = list(all_step_loss_weights)
+            last_metrics["microbatch_sizes"] = list(all_step_microbatch_sizes)
         succeeded = True
         return last_metrics, False, metrics
     finally:

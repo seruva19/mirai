@@ -163,6 +163,7 @@ configuration and compatibility rules are documented in
 - **Sequential text-encoder staging** — Encodes prompts before placing the denoiser, with optional INT8/NF4 encoder weights to avoid concurrent VRAM residency. [(LLM.int8)](https://arxiv.org/abs/2208.07339) [(QLoRA)](https://arxiv.org/abs/2305.14314)
 - **Regional graph compilation** — Opt-in `torch.compile` over repeated transformer blocks with token-shape bucket validation and dry-run diagnostics. [(repo)](https://github.com/pytorch/pytorch)
 - **Training-step safety** — Gradient accumulation, clipping, checkpointing, and non-finite-step handling.
+- **Timestep-aware loss-spike guard** — Per-timestep-bucket loss and gradient-norm EMA diagnostics with JSON snapshots and opt-in pre-optimizer single-step rollback rerun (experimental).
 - **Layer-wise microbatch accumulation** — Default-off provider-gated accumulation schedule replaying transformer layers from bounded microbatch windows with explicit host-boundary budgets (experimental).
 - **Scoped packed weight leases** — Default-off layer-wise validation of generation-checked CUDA arena borrows for packed expert weights (experimental).
 - **Selective activation residency** — Operator-selective checkpointing, bounded pinned CPU offload, layer-aware defer/prefetch, and saved-view replay. [(PyTorch DevLog)](https://docs.pytorch.org/devlogs/distributed/2026-06-23-cpu-offloading/)
@@ -174,6 +175,7 @@ configuration and compatibility rules are documented in
 - **Operational runtime controls** — Synthetic-step dry-run diagnostics, structured metrics/events, resource telemetry, and GPU leases.
 - **Interactive training controls** — Learning-rate finder, file/SQLite live control, and dataset compliance gates.
 - **TapeSAC activation checkpointing** — Eager producer-tape rematerialization with per-shape plans (experimental). [(paper)](https://arxiv.org/abs/2611.04897)
+- **TapeSAC MoE activation recompute** — Opt-in extension of the TapeSAC replay-safe operator allowlist to pure normalization and gated-MLP activation primitives (experimental).
 - **Per-expert relay recomputation** — Routed expert replay for supported packed training paths (experimental). [(paper)](https://arxiv.org/abs/2610.07333)
 - **Heterogeneous expert balancing** — Profile-guided CPU/GPU partitioning for packed expert streams (experimental). [(paper)](https://arxiv.org/abs/2611.40668) [(paper)](https://arxiv.org/abs/2606.10493) [(paper)](https://arxiv.org/abs/2611.27604)
 
@@ -202,6 +204,7 @@ configuration and compatibility rules are documented in
 - **Packed INT8 expert operation** — Bounded execution contract combining gate/up rotation, INT8-backed GEMM, scale epilogues, and active-expert LoRA for `w1`/`w3`/`w2`.
 - **Frozen-router INT8 storage** — Symmetric per-output-channel INT8 storage for immutable router matrices reconstructed at execution.
 - **Calibration-free spectral expert precision** — Heavy-tailed weight-spectra planner measuring real packed formats under the global byte ceiling (experimental). [(paper)](https://arxiv.org/abs/2606.04980) [(repo)](https://github.com/Superone77/AlphaQ)
+- **Rare-expert PTQ audit** — Reports unobserved and under-calibrated expert degradation and can promote low-coverage experts to higher precision (experimental).
 - **Joint contrast expert precision** — Offline calibration scoring joint projection distortion and routing frequency against full predictions (experimental). [(paper)](https://arxiv.org/abs/2610.20353) [(paper)](https://arxiv.org/abs/2608.30564)
 - **Routing-consistent expert input scale** — Sub-4-bit per-channel input correction applied after router selection (experimental). [(paper)](https://arxiv.org/abs/2610.30779)
 - **Rotated W4A8 expert execution** — Four-bit frozen expert storage in a fixed Hadamard basis with quantized-activation `w4a8_int8` execution (experimental). [(repo)](https://github.com/Comfy-Org/comfy-kitchen/tree/be003b7c23c5b01328657955b8bc5d3f073d868e)
@@ -347,6 +350,7 @@ configuration and compatibility rules are documented in
 - **Pairwise expert-combination balancing** — Weights router-probability correlations by observed co-selection to penalize pair collapse. [(paper)](https://arxiv.org/abs/2503.16057)
 - **Compute-budgeted dynamic top-k** — Varies route cardinality with token uncertainty under explicit minimum and mean-compute bounds.
 - **Spatiotemporal routing consistency** — Regularizes router distributions across sampled adjacent video-patch tokens excluding conditioning tokens. [(paper)](https://arxiv.org/abs/2505.00792)
+- **Experimental routing canaries** — Opt-in silent-failure telemetry for expert-output norms, combine-weight scale, fp32 routing flips, MaxVio, and activation tails.
 - **Routing health telemetry** — Emits structured diagnostics for entropy, collapse, drift, depth-banded deadlock, underflow, and utilization. [(paper)](https://arxiv.org/abs/2605.19378)
 - **Mechanism-driven preemptive monitoring** — Tracks full-softmax entropy, pairwise router similarity, centered conditioning, and QK spectral entropy. [(paper)](https://arxiv.org/abs/2606.28116)
 - **Fisher-Rao specialization telemetry** — Reports Fisher-Rao distance between empirical marginal routing and uniform routing plus boundary distance. [(paper)](https://arxiv.org/abs/2604.14500)

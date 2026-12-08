@@ -33,6 +33,37 @@ def _provider_for_config(cfg: TrainingConfig):
     return get_model_family_provider(str(cfg.model.type))
 
 
+
+def _inference_decoupled_topk_enabled(cfg: TrainingConfig) -> bool:
+    inference = cfg.inference
+    return bool(
+        int(getattr(inference, "moe_inference_topk", 0))
+        or int(getattr(inference, "moe_inference_norm_topk", 0))
+        or str(getattr(inference, "moe_inference_topk_schedule", "") or "").strip()
+    )
+
+
+def _validate_inference_decoupled_topk_policy(cfg: TrainingConfig, *, entrypoint: str, provider: Any) -> None:
+    if not _inference_decoupled_topk_enabled(cfg):
+        return
+    normalized_entrypoint = str(entrypoint).strip().lower().replace("_", "-")
+    training_entrypoint = (
+        normalized_entrypoint in {"train", "trainer", "training", "dry-run", "dryrun"}
+        or normalized_entrypoint.startswith("train-")
+        or normalized_entrypoint.startswith("dry-run-")
+    )
+    if training_entrypoint:
+        raise ValueError(
+            f"[{entrypoint}] inference.moe_inference_topk, "
+            "inference.moe_inference_norm_topk, and inference.moe_inference_topk_schedule "
+            "are inference-only and cannot be used by training entrypoints."
+        )
+    if not bool(getattr(provider, "inference_decoupled_topk", False)):
+        raise ValueError(
+            f"[{entrypoint}] model.type='{cfg.model.type}' does not support "
+            "inference decoupled MoE top-k."
+        )
+
 def validate_cli_model_contract(
     cfg: TrainingConfig,
     *,
@@ -79,6 +110,7 @@ def validate_runtime_compatibility(
             f"[{entrypoint}] model.type='{cfg.model.type}' is not a registered "
             "sparse-MoE native path."
         )
+    _validate_inference_decoupled_topk_policy(cfg, entrypoint=entrypoint, provider=provider)
     errors = list(provider.validate_runtime_compatibility(cfg))
     if errors:
         joined = "\n".join(f"- {message}" for message in errors)

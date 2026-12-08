@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from mirai.core.training.data.batches import evaluate_val_loss, named_grad_norms
@@ -93,6 +94,25 @@ def process_completed_training_step(
                     lr=float(optimizer.param_groups[0]["lr"]),
                 ),
             }
+        if bool(getattr(config.model.params, "moe_routing_canaries", False)):
+            # Provider-neutral opt-in seam. Families that capture enough
+            # detached forward-pass router state expose the collector; core does
+            # not inspect model-family classes or mutate the training graph.
+            collector = getattr(
+                trainer.pipeline, "collect_moe_routing_canaries", None
+            )
+            if callable(collector):
+                canaries = collector()
+                if isinstance(canaries, dict):
+                    finite_canaries = {}
+                    for key, value in canaries.items():
+                        try:
+                            numeric = float(value)
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(numeric):
+                            finite_canaries[str(key)] = numeric
+                    grad_breakdown = {**(grad_breakdown or {}), **finite_canaries}
     step_metrics = build_step_metrics(
         config=config,
         last_metrics=run_state.last_metrics,

@@ -90,6 +90,19 @@ def build_step_metrics(
             "moe_max_deadlock_duration_depth_q3",
             "moe_max_deadlock_duration_depth_q4",
             "moe_router_logit_drift",
+            # Opt-in silent-failure routing/expert-health canaries.
+            "moe_expert_output_norm_max_over_median",
+            "moe_expert_output_norm_min_over_median",
+            "moe_expert_output_norm_coverage",
+            "moe_combine_weight_l2_norm",
+            "moe_combine_weight_sum",
+            "moe_max_tokens_per_expert",
+            "moe_gate_max1_over_max2",
+            "moe_fp32_routing_flip_rate",
+            "moe_fp32_routing_tie_fraction",
+            "moe_max_vio_microbatch",
+            "moe_max_vio_global",
+            "moe_activation_outlier_tail_fraction",
             "moe_expert_touch_fraction",
             # Opt-in LongCat Eq. 9 gradients on batch-collapsed router
             # probabilities. These require an extra graph traversal and are

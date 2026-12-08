@@ -288,7 +288,15 @@ from mirai.core.moe.runtime.token_chunking import MoETokenChunkPolicy
 from mirai.core.training.policies.dispersive_loss import DispersiveLossController
 from mirai.core.moe.adaptation import phi_balance as phi_balance_state
 from mirai.core.moe.routing.subset import RouterSubsetPolicy
-from mirai.core.moe.monitoring.health import DeadlockTracker
+from mirai.core.moe.monitoring.health import (
+    CompositeRoutedOutputObserver,
+    DeadlockTracker,
+    ExpertOutputNormCanary,
+    combine_weight_scale_metrics,
+    fp32_routing_flip_rate,
+    load_max_violation,
+    max_tokens_per_expert,
+)
 from mirai.core.moe.monitoring.agreement import SelectionMarginProbe
 from mirai.core.moe.monitoring.drift import RouterLogitReferenceTracker
 from mirai.core.moe.monitoring.drift import load_router_drift_checkpoint_state
@@ -1527,6 +1535,11 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             if self._moe_balance_scope == "global_batch"
             else None
         )
+        self._routing_canary_load_accumulator: GlobalBatchLoadAccumulator | None = (
+            GlobalBatchLoadAccumulator()
+            if bool(getattr(model_config.params, "moe_routing_canaries", False))
+            else None
+        )
         # Opt-in fp32 master copy of trainable router params (built lazily once
         # trainability is resolved). None disables the master-copy path.
         self._router_fp32_master_enabled = bool(
@@ -1784,13 +1797,22 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         self._routing_health_enabled = bool(
             getattr(model_config.params, "moe_routing_health", False)
         )
+        self._routing_canaries_enabled = bool(
+            getattr(model_config.params, "moe_routing_canaries", False)
+        )
+        self._selection_margin_enabled = bool(
+            getattr(model_config.params, "moe_selection_margin", False)
+        )
+        self._routing_canary_output_observers: dict[Any, ExpertOutputNormCanary] = {}
         self._deadlock_tracker: DeadlockTracker | None = (
             DeadlockTracker() if self._routing_health_enabled else None
         )
         self._preemptive_attention_monitor: PreemptiveAttentionMonitor | None = None
         self._selection_margin_probe: SelectionMarginProbe | None = (
-            SelectionMarginProbe()
-            if bool(getattr(model_config.params, "moe_selection_margin", False))
+            SelectionMarginProbe(
+                track_gate_sharpness=self._routing_canaries_enabled
+            )
+            if self._selection_margin_enabled or self._routing_canaries_enabled
             else None
         )
         self._moe_phi_balance_weight, self._phi_balance_controller = _build_phi_balance_runtime(
@@ -2022,6 +2044,18 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         _install_expert_output_observer(
             self.transformer, self._expert_output_orthogonality_capture
         )
+        if self._routing_canaries_enabled:
+            for module in self.transformer.modules():
+                if not isinstance(module, LingBotVideoSparseMoeBlock):
+                    continue
+                canary = ExpertOutputNormCanary(num_experts=int(module.num_experts))
+                existing = module.get_expert_output_observer()
+                module.set_expert_output_observer(
+                    CompositeRoutedOutputObserver(existing, canary)
+                    if existing is not None
+                    else canary
+                )
+                self._routing_canary_output_observers[module] = canary
 
     @classmethod
     def from_training_config(cls, config: TrainingConfig) -> LingBotVideoPipeline:
@@ -3127,6 +3161,13 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         monopolies: list[float] = []
         kls: list[float] = []
         uniques: list[float] = []
+        canary_l2s: list[float] = []
+        canary_sums: list[float] = []
+        canary_peaks: list[int] = []
+        canary_micro_vios: list[float] = []
+        canary_global_vios: list[float] = []
+        canary_flip_rates: list[float] = []
+        canary_flip_ties: list[float] = []
         capture = self._routing_step0_snapshot is None
         snapshot: dict[str, Any] = {} if capture else self._routing_step0_snapshot
         for name, module in self.transformer.named_modules():
@@ -3139,6 +3180,33 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             counts = torch.bincount(
                 indices.detach().reshape(-1), minlength=num_experts
             ).float()
+            if self._routing_canaries_enabled:
+                canary_peaks.append(max_tokens_per_expert(indices, num_experts))
+                canary_micro_vios.append(load_max_violation(counts))
+                combine_weights = getattr(module, "last_top_scores", None)
+                if combine_weights is not None:
+                    combine = combine_weight_scale_metrics(combine_weights)
+                    canary_l2s.append(combine["moe_combine_weight_l2_norm"])
+                    canary_sums.append(combine["moe_combine_weight_sum"])
+                logits = getattr(module, "training_logits", None)
+                fp32_ref_logits = getattr(module, "training_logits_fp32_reference", None)
+                if logits is not None and fp32_ref_logits is not None:
+                    flip = fp32_routing_flip_rate(
+                        logits,
+                        fp32_ref_logits,
+                        top_k=int(indices.shape[1]),
+                        bias=getattr(module, "e_score_correction_bias", None),
+                    )
+                    canary_flip_rates.append(flip["moe_fp32_routing_flip_rate"])
+                    canary_flip_ties.append(flip["tie_fraction"])
+                accumulator = self._routing_canary_load_accumulator
+                if accumulator is not None and accumulator.has(name):
+                    try:
+                        canary_global_vios.append(
+                            accumulator.max_violations(name)["moe_max_vio_global"]
+                        )
+                    except KeyError:
+                        pass
             total = counts.sum().clamp_min(1.0)
             dist = counts / total
             probs = dist.clamp_min(1e-12)
@@ -3178,7 +3246,46 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         if kls:
             metrics["moe_routing_kl_vs_step0"] = float(sum(kls) / len(kls))
         if self._selection_margin_probe is not None:
-            metrics.update(self._selection_margin_probe.summary())
+            metrics.update(
+                self._selection_margin_probe.summary(
+                    include_selection_margin=self._selection_margin_enabled,
+                    include_gate_sharpness=self._routing_canaries_enabled,
+                )
+            )
+        if self._routing_canaries_enabled:
+            observer_rows = [
+                observer.summary()
+                for observer in self._routing_canary_output_observers.values()
+            ]
+            observer_keys = sorted(
+                {key for row in observer_rows for key in row}
+            )
+            for key in observer_keys:
+                values = [float(row[key]) for row in observer_rows if key in row]
+                if values:
+                    metrics[key] = float(sum(values) / len(values))
+            if canary_l2s:
+                metrics["moe_combine_weight_l2_norm"] = float(
+                    sum(canary_l2s) / len(canary_l2s)
+                )
+            if canary_sums:
+                metrics["moe_combine_weight_sum"] = float(
+                    sum(canary_sums) / len(canary_sums)
+                )
+            if canary_peaks:
+                metrics["moe_max_tokens_per_expert"] = float(max(canary_peaks))
+            if canary_micro_vios:
+                metrics["moe_max_vio_microbatch"] = float(max(canary_micro_vios))
+            if canary_global_vios:
+                metrics["moe_max_vio_global"] = float(max(canary_global_vios))
+            if canary_flip_rates:
+                metrics["moe_fp32_routing_flip_rate"] = float(
+                    sum(canary_flip_rates) / len(canary_flip_rates)
+                )
+            if canary_flip_ties:
+                metrics["moe_fp32_routing_tie_fraction"] = float(
+                    sum(canary_flip_ties) / len(canary_flip_ties)
+                )
         return metrics
 
     def _routing_health_metrics(
@@ -5903,6 +6010,28 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
     def get_training_diagnostics(self) -> dict[str, Any]:
         return dict(self._last_diagnostics)
 
+    def collect_moe_routing_canaries(self) -> dict[str, float]:
+        """Return already-computed detached routing-canary scalars for this step."""
+        keys = (
+            "moe_expert_output_norm_max_over_median",
+            "moe_expert_output_norm_min_over_median",
+            "moe_expert_output_norm_coverage",
+            "moe_combine_weight_l2_norm",
+            "moe_combine_weight_sum",
+            "moe_max_tokens_per_expert",
+            "moe_gate_max1_over_max2",
+            "moe_fp32_routing_flip_rate",
+            "moe_fp32_routing_tie_fraction",
+            "moe_max_vio_microbatch",
+            "moe_max_vio_global",
+            "moe_activation_outlier_tail_fraction",
+        )
+        return {
+            key: float(self._last_diagnostics[key])
+            for key in keys
+            if key in self._last_diagnostics
+        }
+
     def take_balance_gradient_probe(self) -> BalanceGradientProbe | None:
         probe = self._last_balance_gradient_probe
         self._last_balance_gradient_probe = None
@@ -6347,6 +6476,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         # next global-batch load window fresh.
         if self._global_batch_load_accumulator is not None:
             self._global_batch_load_accumulator.reset()
+        if self._routing_canary_load_accumulator is not None:
+            self._routing_canary_load_accumulator.reset()
         if self._trainable_parameter_offload:
             move_trainable_tensors(
                 self.transformer,
@@ -6362,6 +6493,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             master.clear_working_grads()
         if self._global_batch_load_accumulator is not None:
             self._global_batch_load_accumulator.reset()
+        if self._routing_canary_load_accumulator is not None:
+            self._routing_canary_load_accumulator.reset()
         if self._trainable_parameter_offload:
             move_trainable_tensors(
                 self.transformer,
@@ -6387,17 +6520,26 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
     def _global_batch_accumulate_and_inject(self) -> None:
         """Fold this micro-batch's counts into the window and refresh injections."""
         accumulator = self._global_batch_load_accumulator
-        if accumulator is None or not self.transformer.training:
-            return
-        for name, module in self.transformer.named_modules():
-            if not isinstance(module, LingBotVideoRouter):
-                continue
-            indices = getattr(module, "training_top_indices", None)
-            if indices is not None:
-                accumulator.accumulate(
-                    name, dispatch_counts(indices, int(module.num_experts))
-                )
-            module._mirai_global_batch_load_fraction = accumulator.fraction(name)
+        if accumulator is not None and self.transformer.training:
+            for name, module in self.transformer.named_modules():
+                if not isinstance(module, LingBotVideoRouter):
+                    continue
+                indices = getattr(module, "training_top_indices", None)
+                if indices is not None:
+                    accumulator.accumulate(
+                        name, dispatch_counts(indices, int(module.num_experts))
+                    )
+                module._mirai_global_batch_load_fraction = accumulator.fraction(name)
+        canary_accumulator = self._routing_canary_load_accumulator
+        if canary_accumulator is not None and self.transformer.training:
+            for name, module in self.transformer.named_modules():
+                if not isinstance(module, LingBotVideoRouter):
+                    continue
+                indices = getattr(module, "training_top_indices", None)
+                if indices is not None:
+                    canary_accumulator.accumulate(
+                        name, dispatch_counts(indices, int(module.num_experts))
+                    )
 
     def _ensure_router_fp32_master(self) -> None:
         """Lazily build the fp32 router master once trainability is resolved.

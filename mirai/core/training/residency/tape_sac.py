@@ -33,6 +33,19 @@ _PURE_OPS = frozenset({
     "aten.squeeze.dim", "aten.detach.default", "aten.alias.default",
     "aten.rand_like.default", "aten.randn_like.default",
 })
+_MOE_ACT_PURE_OPS = frozenset(
+    f"aten.{packet}.{overload}"
+    for packet, overload in (
+        ("native_layer_norm", "default"), ("layer_norm", "default"),
+        ("rms_norm", "default"), ("rsqrt", "default"),
+        ("mean", "default"), ("mean", "dim"),
+        ("var_mean", "correction"), ("var_mean", "dim"),
+        ("sum", "default"), ("sum", "dim_IntList"), ("sqrt", "default"),
+        ("clamp", "default"), ("clamp", "Tensor"),
+        ("clamp_min", "default"), ("clamp_max", "default"),
+    )
+    if getattr(getattr(torch.ops.aten, packet, None), overload, None) is not None
+)
 _RANDOM_OPS = frozenset({"aten.rand_like.default", "aten.randn_like.default"})
 _MAX_NODES = 50000
 _MAX_SLOTS = 4096
@@ -201,6 +214,7 @@ class _Tape(TorchDispatchMode):
                  plan: TapeSACPlan | None, bucket: str = ""):
         super().__init__()
         self.controller = controller
+        self._pure_ops = _PURE_OPS | _MOE_ACT_PURE_OPS if controller.recompute_moe_act else _PURE_OPS
         self.plan = plan
         self.bucket = bucket
         self.nodes: list[_Node] = []
@@ -273,7 +287,7 @@ class _Tape(TorchDispatchMode):
         mutable = bool(func._schema.is_mutable)
         if mutable:
             self._mutated.update(_storage(t)[0] for t in _leaves((args, kwargs)))
-        safe = (name in _PURE_OPS and not mutable and not unsafe[0]
+        safe = (name in self._pure_ops and not mutable and not unsafe[0]
                 and torch.is_grad_enabled() and all(self.nodes[e.node].safe for e in deps))
         tensors = list(_leaves((args, kwargs)))
         cuda_devices = {t.device.index if t.device.index is not None else torch.cuda.current_device()
@@ -565,10 +579,11 @@ class _Tape(TorchDispatchMode):
 class TapeSACController:
     """One profiled plan per tensor shape, dtype and device bucket."""
 
-    def __init__(self, budget_bytes: int):
+    def __init__(self, budget_bytes: int, recompute_moe_act: bool = False):
         if type(budget_bytes) is not int or not 0 < budget_bytes <= _MAX_BUDGET_BYTES:
             raise ValueError("TapeSAC requires a positive, bounded byte budget.")
         self.budget_bytes = budget_bytes
+        self.recompute_moe_act = recompute_moe_act
         self.plans: dict[str, TapeSACPlan] = {}
 
     @contextmanager
@@ -591,13 +606,30 @@ class TapeSACController:
             tape.finish()
 
     def state_dict(self) -> dict[str, Any]:
-        return {"version": 1, "budget_bytes": self.budget_bytes,
-                "plans": {k: v.state_dict() for k, v in sorted(self.plans.items())}}
+        payload: dict[str, Any] = {
+            "version": 1,
+            "budget_bytes": self.budget_bytes,
+            "plans": {k: v.state_dict() for k, v in sorted(self.plans.items())},
+        }
+        if self.recompute_moe_act:
+            payload["recompute_moe_act"] = True
+        return payload
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        if (not isinstance(state, dict) or set(state) != {"version", "budget_bytes", "plans"}
-                or state["version"] != 1 or state["budget_bytes"] != self.budget_bytes
-                or not isinstance(state["plans"], dict)):
+        if not isinstance(state, dict):
+            raise ValueError("TapeSAC checkpoint policy or budget mismatch.")
+        allowed_keys = {"version", "budget_bytes", "plans", "recompute_moe_act"}
+        required_keys = {"version", "budget_bytes", "plans"}
+        if (
+            not required_keys.issubset(state)
+            or not set(state).issubset(allowed_keys)
+            or state["version"] != 1
+            or state["budget_bytes"] != self.budget_bytes
+            or not isinstance(state["plans"], dict)
+        ):
+            raise ValueError("TapeSAC checkpoint policy or budget mismatch.")
+        checkpoint_recompute_moe_act = state.get("recompute_moe_act", False)
+        if type(checkpoint_recompute_moe_act) is not bool or checkpoint_recompute_moe_act != self.recompute_moe_act:
             raise ValueError("TapeSAC checkpoint policy or budget mismatch.")
         plans = {}
         for bucket, value in state["plans"].items():
@@ -610,8 +642,8 @@ class TapeSACController:
         self.plans = plans
 
 
-def make_tape_sac_controller(budget_gib: float) -> TapeSACController:
+def make_tape_sac_controller(budget_gib: float, recompute_moe_act: bool = False) -> TapeSACController:
     budget = float(budget_gib)
     if not math.isfinite(budget) or not 0 < budget <= _MAX_BUDGET_BYTES / 1024**3:
         raise ValueError("memory.tape_sac_budget_gib must be finite, positive, and within the supported byte range.")
-    return TapeSACController(int(budget * 1024**3))
+    return TapeSACController(int(budget * 1024**3), recompute_moe_act=recompute_moe_act)

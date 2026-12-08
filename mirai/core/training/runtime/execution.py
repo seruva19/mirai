@@ -266,6 +266,10 @@ def accumulate_training_gradients(
             planner = trainer.pipeline.get_device_residency_planner()
             weight_cache = MicrobatchWeightCache(microbatch_weight_cache_bytes, planner)
             weight_cache.bind_pipeline(trainer.pipeline)
+        step_loss_values: list[float] = []
+        step_timesteps: list[float] = []
+        step_loss_weights: list[float] = []
+        step_microbatch_sizes: list[int] = []
         try:
             for micro_batch_index in range(int(grad_accum)):
                 batch = build_batch(micro_batch_index)
@@ -352,13 +356,15 @@ def accumulate_training_gradients(
                     gradient_offload_ops += offload_gradients_to_cpu(params, pending=gradient_transfers)
                 if callable(on_microstep_completed):
                     on_microstep_completed(int(micro_batch_index))
+                loss_weights_list = to_list(loss_result.loss_weights)
+                timesteps_list = to_list(loss_result.timesteps)
                 last_metrics = {
                     "loss": loss_value,
                     "loss_pre_accum": loss_pre_accum,
                     "per_sample_loss": to_list(loss_result.per_sample_loss),
-                    "loss_weights": to_list(loss_result.loss_weights),
+                    "loss_weights": loss_weights_list,
                     "weighted_loss": to_list(loss_result.weighted_loss),
-                    "timesteps": to_list(loss_result.timesteps),
+                    "timesteps": timesteps_list,
                     "auxiliary_losses": to_jsonable(loss_result.auxiliary_losses or {}),
                     "diagnostics": to_jsonable(loss_result.diagnostics or {}),
                 }
@@ -369,6 +375,12 @@ def accumulate_training_gradients(
                     last_metrics["diagnostics"]["moe_expert_touch_exceeded"] = (
                         touch_guard.exceeded
                     )
+                step_loss_values.append(float(loss_value))
+                timesteps_seq = list(timesteps_list or ())
+                loss_weights_seq = list(loss_weights_list or ())
+                step_timesteps.extend(timesteps_seq)
+                step_loss_weights.extend(loss_weights_seq)
+                step_microbatch_sizes.append(max(1, len(timesteps_seq)))
                 if fp4_overflow:
                     break
         except BaseException as exc:
@@ -405,6 +417,16 @@ def accumulate_training_gradients(
                 for parameter, accumulator in zip(params, fp4_accumulators):
                     parameter.grad = None
                     accumulator.discard()
+        if step_loss_values:
+            total_weight = float(sum(step_microbatch_sizes))
+            last_metrics["loss_values"] = list(step_loss_values)
+            last_metrics["loss_step_mean"] = float(
+                sum(loss * size for loss, size in zip(step_loss_values, step_microbatch_sizes, strict=True))
+                / max(1.0, total_weight)
+            )
+            last_metrics["timesteps_all"] = list(step_timesteps)
+            last_metrics["loss_weights_all"] = list(step_loss_weights)
+            last_metrics["microbatch_sizes"] = list(step_microbatch_sizes)
         return GradientAccumulationResult(
             last_metrics=last_metrics,
             gradient_offload_ops=int(gradient_offload_ops),
@@ -464,8 +486,11 @@ def apply_optimizer_update(
         training_policies.before_optimizer_step(optimizer)
     optimizer_applied = False
     try:
-        grad_norm = clip_grad_norm_with_offload(params, max_norm=float(max_grad_norm),
-                                                gradient_buffer=optimizer_gradient_buffer(optimizer))
+        grad_norm = clip_grad_norm_with_offload(
+            params,
+            max_norm=float(max_grad_norm),
+            gradient_buffer=optimizer_gradient_buffer(optimizer),
+        )
         pipeline.prepare_optimizer_step()
         try:
             optimizer.step()

@@ -33,19 +33,30 @@ def _effective_gradient(param):
     return getattr(param, "grad", None)
 
 
-def clip_grad_norm_with_offload(params, *, max_norm: float, gradient_buffer: GradientBuffer | None = None) -> float:
+def compute_grad_norm_with_offload(
+    params,
+    *,
+    gradient_buffer: GradientBuffer | None = None,
+) -> float:
+    """Compute the global L2 gradient norm without mutating gradients."""
     params_list = list(params)
     if gradient_buffer is not None:
-        if max_norm != math.inf:
-            raise ValueError("Prepared gradient buffers do not support gradient clipping.")
         norms = []
         for param in params_list:
             if gradient_buffer.owns(param):
                 norm = gradient_buffer.raw_norm(param)
             else:
                 grad = _effective_gradient(param)
-                norm_dtype = torch.float64 if grad is not None and grad.dtype == torch.float64 else torch.float32
-                norm = None if grad is None else torch.linalg.vector_norm(grad.detach(), ord=2, dtype=norm_dtype)
+                norm_dtype = (
+                    torch.float64
+                    if grad is not None and grad.dtype == torch.float64
+                    else torch.float32
+                )
+                norm = (
+                    None
+                    if grad is None
+                    else torch.linalg.vector_norm(grad.detach(), ord=2, dtype=norm_dtype)
+                )
             if norm is not None:
                 norms.append(norm.to(device="cpu"))
         return float(torch.stack(norms).norm(2).item()) if norms else 0.0
@@ -58,11 +69,28 @@ def clip_grad_norm_with_offload(params, *, max_norm: float, gradient_buffer: Gra
         return 0.0
     norms = [grad.detach().float().norm(2) for grad in offloaded]
     total_norm = torch.stack([norm.to(device="cpu") for norm in norms]).norm(2)
-    clip_coefficient = float(max_norm) / (float(total_norm.item()) + 1e-6)
+    return float(total_norm.item())
+
+
+def clip_grad_norm_with_offload(params, *, max_norm: float, gradient_buffer: GradientBuffer | None = None) -> float:
+    params_list = list(params)
+    if gradient_buffer is not None:
+        if max_norm != math.inf:
+            raise ValueError("Prepared gradient buffers do not support gradient clipping.")
+        return compute_grad_norm_with_offload(params_list, gradient_buffer=gradient_buffer)
+    offloaded = [
+        _effective_gradient(param)
+        for param in params_list
+        if _effective_gradient(param) is not None
+    ]
+    if not offloaded:
+        return 0.0
+    total_norm_value = compute_grad_norm_with_offload(params_list)
+    clip_coefficient = float(max_norm) / (total_norm_value + 1e-6)
     if clip_coefficient < 1.0:
         for grad in offloaded:
             grad.mul_(clip_coefficient)
-    return float(total_norm.item())
+    return total_norm_value
 
 
 def _accumulate_cpu_gradient(param, cpu_grad):

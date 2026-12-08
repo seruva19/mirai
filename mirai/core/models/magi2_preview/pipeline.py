@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields, replace
 import math
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 from typing import Any
 
 import torch
@@ -312,6 +313,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         memory_config: Any | None = None,
         *,
         seed: int | None = None,
+        inference_config: Any | None = None,
     ) -> None:
         super().__init__()
         from mirai.core.models.compressed_weights.packed.packed_stream_gds import validate_gds_options
@@ -399,6 +401,26 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         # Armed only by inference.expert_feature_cache; None keeps the MoE seam
         # exactly as the memory policy resolved it.
         self._expert_feature_cache: Any = None
+        self._inference_decoupled_topk_schedule: Any | None = None
+        self._inference_decoupled_topk_telemetry: dict[str, Any] = {}
+        self._inference_decoupled_topk_timestep_bucket: float | None = None
+        if inference_config is not None and (
+            int(getattr(inference_config, "moe_inference_topk", 0))
+            or int(getattr(inference_config, "moe_inference_norm_topk", 0))
+            or str(getattr(inference_config, "moe_inference_topk_schedule", "") or "").strip()
+        ):
+            from mirai.core.models.magi2_preview.inference_topk import (
+                parse_moe_inference_topk_schedule,
+            )
+
+            try:
+                self._inference_decoupled_topk_schedule = parse_moe_inference_topk_schedule(
+                    str(getattr(inference_config, "moe_inference_topk_schedule", "") or ""),
+                    moe_inference_topk=int(getattr(inference_config, "moe_inference_topk", 0)),
+                    moe_inference_norm_topk=int(getattr(inference_config, "moe_inference_norm_topk", 0)),
+                )
+            except ValueError as exc:
+                raise ValueError(f"Invalid MAGI-2 inference decoupled top-k configuration: {exc}") from exc
         family = dict(getattr(model_config.params, "family_params", {}) or {})
         self._paged_graph_input_workspace_pages = family.get("paged_graph_input_workspace_pages", 0)
         if type(self._paged_graph_input_workspace_pages) is not int or self._paged_graph_input_workspace_pages < 0:
@@ -407,6 +429,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         graph_pinned_gib = family.get("sampler_graph_pinned_gib", 0.0)
         if self._sampler_graph_mode not in ("off", "required"):
             raise ValueError("MAGI-2 sampler_graph must be 'off' or 'required'.")
+        if self._sampler_graph_mode != "off" and self._inference_decoupled_topk_schedule is not None:
+            raise ValueError("MAGI-2 inference decoupled top-k is incompatible with Magi2PreparedTransformerGraph.")
         if (type(graph_pinned_gib) not in (int, float) or not math.isfinite(graph_pinned_gib)
                 or graph_pinned_gib < 0
                 or (self._sampler_graph_mode == "required") != (graph_pinned_gib > 0)):
@@ -663,6 +687,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             vae_decode_tile_overlap=int(family.get("vae_decode_tile_overlap", 4)),
         )
         self.runtime_config, self.transformer, self.data_proxy = self._build_model()
+        self._configure_inference_decoupled_topk()
         # Routing telemetry is opt-in: with the gate off no observer, tracker, or
         # tap exists and the monitoring module is never imported.
         self._routing_collapse: Any | None = None
@@ -712,6 +737,27 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         )
         return generator
 
+    def capture_loss_spike_rollback_state(self) -> dict[str, Any]:
+        """Capture family-owned RNG state required for provable pre-optimizer replay."""
+        generator = getattr(self, "_audio_noise_generator", None)
+        return {
+            "audio_noise_rng_state": (
+                None if generator is None else generator.get_state().clone()
+            ),
+        }
+
+    def restore_loss_spike_rollback_state(self, state: dict[str, Any]) -> None:
+        """Restore family-owned RNG state before replaying a spiked step."""
+        if not isinstance(state, dict):
+            raise ValueError("Invalid MAGI-2 loss-spike rollback state.")
+        audio_state = state.get("audio_noise_rng_state")
+        generator = getattr(self, "_audio_noise_generator", None)
+        if audio_state is not None:
+            if generator is None:
+                raise RuntimeError("MAGI-2 audio noise generator missing during rollback.")
+            generator.set_state(audio_state.clone())
+        self.discard_optimizer_step()
+
     def refiner_noise_generator(
         self, *, seed: int, device: torch.device
     ) -> torch.Generator:
@@ -732,7 +778,12 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     @classmethod
     def from_training_config(cls, config: Any) -> "Magi2PreviewPipeline":
-        return cls(config.model, config.memory, seed=int(config.training.seed))
+        return cls(
+            config.model,
+            config.memory,
+            seed=int(config.training.seed),
+            inference_config=config.inference,
+        )
 
     def _build_model(self) -> tuple[Any, nn.Module, Any]:
         try:
@@ -1215,11 +1266,122 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    def _configure_inference_decoupled_topk(self) -> None:
+        schedule = getattr(self, "_inference_decoupled_topk_schedule", None)
+        if schedule is None or not schedule.enabled:
+            return
+        if getattr(self, "_sampler_graph_mode", "off") != "off":
+            raise ValueError("MAGI-2 inference decoupled top-k is incompatible with Magi2PreparedTransformerGraph.")
+        from mirai.core.models.magi2_preview.inference_topk import (
+            Magi2InferenceTopKLayerTelemetry,
+        )
+
+        layers = tuple(iter_magi2_moe_layers(self.transformer))
+        if not layers:
+            raise ValueError("MAGI-2 inference decoupled top-k found no routed MoE layers.")
+        telemetry: dict[str, Any] = {}
+        for ordinal, (name, module) in enumerate(layers):
+            match = re.search(r"(?:^|\.)block\.layers\.(\d+)(?:\.|$)", name)
+            layer_index = int(match.group(1)) if match else ordinal
+            layer_telemetry = Magi2InferenceTopKLayerTelemetry(
+                layer_index=layer_index,
+                module_name=name,
+                total_experts=int(module.flatten_num_experts),
+                num_heads=int(module.num_heads),
+                head_experts=int(module.num_experts),
+            )
+
+            def topk_override(
+                owner: Any,
+                *,
+                _layer_index: int = layer_index,
+                _schedule: Any = schedule,
+            ) -> tuple[int, int] | None:
+                _ = owner
+                return _schedule.resolve_inference_decoupled_topk(
+                    _layer_index,
+                    getattr(self, "_inference_decoupled_topk_timestep_bucket", None),
+                )
+
+            def topk_observer(
+                topk_indices: torch.Tensor,
+                k1: int,
+                k2: int,
+                k_train: int,
+                *,
+                _telemetry: Any = layer_telemetry,
+            ) -> None:
+                _telemetry.observe(topk_indices, k1, k2, k_train)
+
+            module._mirai_inference_decoupled_topk = topk_override
+            module._mirai_inference_topk_observer = topk_observer
+            telemetry[name] = layer_telemetry
+        self._inference_decoupled_topk_telemetry = telemetry
+
+    def resolve_inference_decoupled_topk(
+        self,
+        layer_index: int,
+        timestep_bucket: int | float | None = None,
+    ) -> tuple[int, int] | None:
+        schedule = getattr(self, "_inference_decoupled_topk_schedule", None)
+        if schedule is None:
+            return None
+        return schedule.resolve_inference_decoupled_topk(layer_index, timestep_bucket)
+
+    @contextmanager
+    def _inference_decoupled_topk_timestep(self, timesteps: Any):
+        if getattr(self, "_inference_decoupled_topk_schedule", None) is None:
+            yield
+            return
+        values = torch.as_tensor(timesteps).detach().float()
+        bucket = float(values.mean().cpu()) if values.numel() else 0.0
+        previous = getattr(self, "_inference_decoupled_topk_timestep_bucket", None)
+        self._inference_decoupled_topk_timestep_bucket = bucket
+        try:
+            yield
+        finally:
+            self._inference_decoupled_topk_timestep_bucket = previous
+
+    def get_inference_decoupled_topk_report(self) -> dict[str, Any]:
+        telemetry = getattr(self, "_inference_decoupled_topk_telemetry", {}) or {}
+        if getattr(self, "_inference_decoupled_topk_schedule", None) is None:
+            return {"enabled": False}
+        layers = {
+            name: layer.report()
+            for name, layer in telemetry.items()
+        }
+        unique = sum(int(item["unique_experts"]) for item in layers.values())
+        total = sum(int(item["total_experts"]) for item in layers.values())
+        readers: dict[str, dict[str, Any]] = {}
+        stream_read_bytes = 0
+        for name, store in getattr(self, "_expert_stores", {}).items():
+            reader = getattr(store, "_packed_range_reader", None)
+            snapshot = reader.snapshot() if reader is not None and callable(getattr(reader, "snapshot", None)) else None
+            if not snapshot:
+                continue
+            readers[name] = dict(snapshot)
+            stream_read_bytes += int(snapshot.get("read_bytes", 0))
+        return {
+            "enabled": True,
+            "layers": layers,
+            "overall": {
+                "unique_experts": unique,
+                "total_experts": total,
+                "unique_experts_union_fraction": (unique / total) if total else 0.0,
+            },
+            "stream_disk": {
+                "read_bytes": stream_read_bytes,
+                "readers": readers,
+            },
+            "stream_disk_read_bytes": stream_read_bytes,
+        }
+
     def get_model_extension_capabilities(self) -> ModelExtensionCapabilities:
         return ModelExtensionCapabilities(
             adapter_target_presets=True,
             adapter_runtime_controls=True,
             adapter_type_controls=True,
+            inference_decoupled_topk=True,
         )
 
     def get_memory_feature_capabilities(self) -> MemoryFeatureCapabilities:
@@ -2589,7 +2751,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if prefetch_active:
             runtime.begin_step(timestep_bin)
         try:
-            prediction = self.transformer(*packed)
+            with self._inference_decoupled_topk_timestep(timestep):
+                prediction = self.transformer(*packed)
         finally:
             active_scopes = getattr(self, "_active_overlap_scopes", None)
             if active_scopes:
@@ -2679,6 +2842,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     or getattr(self, "_expert_feature_cache", None) is not None
                     or getattr(self, "_refine_settings", None) is not None):
                 raise ValueError("MAGI-2 block-sparse preview requires its clip-scoped run, batched CFG, and caches, graph and refiner off.")
+        if graph_required and getattr(self, "_inference_decoupled_topk_schedule", None) is not None:
+            raise ValueError("MAGI-2 inference decoupled top-k is incompatible with Magi2PreparedTransformerGraph.")
         if graph_required and (
             requested_cfg_mode != MAGI2_NATIVE_CFG_MODE
             or int(denoise_steps) < 1
@@ -2752,7 +2917,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
         def resident_forward(model_input):
             packed = self.data_proxy.process_input(model_input)
-            output = self.transformer(*packed)
+            with self._inference_decoupled_topk_timestep(model_input.t):
+                output = self.transformer(*packed)
             return self.data_proxy.process_output(output)
 
         if requested_cfg_mode == "paired":
@@ -2876,25 +3042,27 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                         model_input.ref_audio_feat_len, model_input.ref_video_feat_len))):
                 raise ValueError("MAGI-2 block-sparse preview requires two text-only CFG samples without reference media.")
             outputs = []
-            for sample, branch, proxy in ((0, "cond", first_proxy), (1, "uncond", second_proxy)):
-                run.begin_branch(index, branch)
-                try:
-                    packed = proxy.process_input(self._preview_branch_input(model_input, sample))
-                    output = proxy.process_output(self.transformer(*packed))
-                finally:
-                    run.end_branch()
-                if len(output) != 2 or any(value.ndim < 1 or value.shape[0] != 1 for value in output):
-                    raise ValueError("MAGI-2 block-sparse preview requires one video and audio output per CFG branch.")
-                outputs.append(output)
+            with self._inference_decoupled_topk_timestep(model_input.t):
+                for sample, branch, proxy in ((0, "cond", first_proxy), (1, "uncond", second_proxy)):
+                    run.begin_branch(index, branch)
+                    try:
+                        packed = proxy.process_input(self._preview_branch_input(model_input, sample))
+                        output = proxy.process_output(self.transformer(*packed))
+                    finally:
+                        run.end_branch()
+                    if len(output) != 2 or any(value.ndim < 1 or value.shape[0] != 1 for value in output):
+                        raise ValueError("MAGI-2 block-sparse preview requires one video and audio output per CFG branch.")
+                    outputs.append(output)
             return tuple(torch.cat((outputs[0][i], outputs[1][i]), dim=0) for i in range(2)), False
 
         return predict
 
     def _paired_preview_forward(self, model_input, first_proxy, second_proxy):
-        first, second = self.transformer.forward_pair(
-            first_proxy.process_input(Magi2PreviewPipeline._preview_branch_input(model_input, 0)),
-            second_proxy.process_input(Magi2PreviewPipeline._preview_branch_input(model_input, 1)),
-        )
+        with self._inference_decoupled_topk_timestep(model_input.t):
+            first, second = self.transformer.forward_pair(
+                first_proxy.process_input(Magi2PreviewPipeline._preview_branch_input(model_input, 0)),
+                second_proxy.process_input(Magi2PreviewPipeline._preview_branch_input(model_input, 1)),
+            )
         first_video, first_audio = first_proxy.process_output(first)
         second_video, second_audio = second_proxy.process_output(second)
         return torch.cat((first_video, second_video)), torch.cat((first_audio, second_audio))
@@ -3385,6 +3553,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             strict_native_assets_by_default=True,
             batched_cfg_inference=True,
             paired_cfg_inference=True,
+            inference_decoupled_topk=True,
             expert_pruning_calibration=True,
             diet_calibration_dense_source=True,
             prototype_calibration_dense_source=True,

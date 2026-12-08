@@ -145,7 +145,31 @@ class Trainer:
         if str(config.memory.activation_checkpointing_policy).strip().lower() == "tape_sac":
             from mirai.core.training.residency.selective_checkpoint import make_tape_sac_policy
 
-            self._tape_sac_controller = make_tape_sac_policy(config.memory.tape_sac_budget_gib)
+            self._tape_sac_controller = make_tape_sac_policy(
+                config.memory.tape_sac_budget_gib,
+                recompute_moe_act=bool(config.memory.tape_sac_recompute_moe_act),
+            )
+        self.loss_spike_detector = None
+        loss_spike_mode = str(getattr(config.training, "loss_spike_detection", "off")).strip().lower()
+        if loss_spike_mode != "off":
+            from pathlib import Path
+
+            from mirai.core.training.runtime.loss_spike import (
+                LossSpikeConfig,
+                TimestepLossSpikeDetector,
+            )
+
+            self.loss_spike_detector = TimestepLossSpikeDetector(
+                LossSpikeConfig(
+                    mode=loss_spike_mode,
+                    zscore_threshold=float(config.training.loss_spike_zscore_threshold),
+                    grad_norm_multiplier=float(config.training.loss_spike_grad_norm_multiplier),
+                    warmup_steps=int(config.training.loss_spike_warmup_steps),
+                    timestep_buckets=int(config.training.loss_spike_timestep_buckets),
+                    snapshot_dir=str(Path(config.logging.output_dir) / "spike_snapshots"),
+                ),
+                auto_record=False,
+            )
         self._place_objective_trainables()
         self._activation_offload_session = prepare_activation_offload(
             pipeline=self.pipeline,
@@ -536,6 +560,8 @@ class Trainer:
             state["training_policies"] = self.training_policies.state_dict()
         if self._tape_sac_controller is not None:
             state["tape_sac"] = self._tape_sac_controller.state_dict()
+        if self.loss_spike_detector is not None:
+            state["loss_spike_detector"] = self.loss_spike_detector.state_dict()
         objective_state = self.objective.state_dict()
         if objective_state:
             state["objective"] = objective_state
@@ -569,13 +595,31 @@ class Trainer:
         if self._tape_sac_controller is not None:
             if not isinstance(tape_state, dict):
                 raise ValueError("Checkpoint trainer_state has no TapeSAC policy state.")
-            staged_tape = type(self._tape_sac_controller)(self._tape_sac_controller.budget_bytes)
+            staged_tape = type(self._tape_sac_controller)(
+                self._tape_sac_controller.budget_bytes,
+                recompute_moe_act=self._tape_sac_controller.recompute_moe_act,
+            )
             staged_tape.load_state_dict(tape_state)
         elif tape_state is not None:
             raise ValueError("Checkpoint requires the TapeSAC activation policy.")
+        spike_state = state.get("loss_spike_detector")
+        staged_spike = None
+        if self.loss_spike_detector is not None:
+            if not isinstance(spike_state, dict):
+                raise ValueError("Checkpoint trainer_state has no loss_spike_detector state.")
+            staged_spike = type(self.loss_spike_detector)(
+                self.loss_spike_detector.config,
+                timestep_bounds=self.loss_spike_detector._bounds,
+                auto_record=self.loss_spike_detector._auto_record,
+            )
+            staged_spike.load_state_dict(spike_state)
+        elif spike_state is not None:
+            raise ValueError("Checkpoint requires training.loss_spike_detection to be enabled.")
         self.pipeline.load_state_dict(state.get("pipeline", {}))
         if staged_tape is not None:
             self._tape_sac_controller = staged_tape
+        if staged_spike is not None:
+            self.loss_spike_detector = staged_spike
         timestep_sampler_state = state.get("timestep_sampler")
         if isinstance(timestep_sampler_state, dict):
             self.timestep_sampler.load_state_dict(timestep_sampler_state)

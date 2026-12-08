@@ -1908,7 +1908,8 @@
         "python -m pytest mirai/core/moe/contracts/relay_recompute.py -q",
         "python -m pytest mirai/core/moe/contracts/fused_gated_moe.py -q",
         "python -m pytest mirai/core/moe/contracts/cudnn_gated_moe.py -q",
-        "python -m pytest tests/test_compressed_weights_quantization.py::CompressedWeightQuantizationTests::test_prepare_supports_provider_declared_two_projection_gelu_experts tests/test_compressed_weights_quantization.py::CompressedWeightQuantizationTests::test_provider_and_module_execution_specs_must_match tests/test_compressed_weights_quantization.py::CompressedWeightQuantizationTests::test_megablocks_linear_rematerializes_frozen_weight_in_backward -q"
+        "python -m pytest tests/test_compressed_weights_quantization.py::CompressedWeightQuantizationTests::test_prepare_supports_provider_declared_two_projection_gelu_experts tests/test_compressed_weights_quantization.py::CompressedWeightQuantizationTests::test_provider_and_module_execution_specs_must_match tests/test_compressed_weights_quantization.py::CompressedWeightQuantizationTests::test_megablocks_linear_rematerializes_frozen_weight_in_backward -q",
+        "python -m pytest tests/test_moe_canaries_and_ptq_audit.py -q"
       ],
       "invariants": [
         "routing is finite and deterministic under fixed seeds",
@@ -1998,7 +1999,8 @@
         "python -m pytest mirai/core/models/adapters/contracts/pact_nvfp4_gpu.py -q -s",
         "python -m pytest tests/test_microbatch_weight_cache.py -q",
         "python -m pytest mirai/core/training/calibration/contracts/expert_input_scale.py -q",
-        "python -m pytest tests/test_compressed_weights_quantization.py tests/test_spinquant_and_fused_iq1.py tests/test_nf4_compressed_weights_quantization.py tests/test_moe_expert_optimizations.py tests/test_magi2_nf4_experts.py tests/test_magi2_preview_contract.py tests/test_sparse_moe_contract.py mirai/core/moe/contracts/routed_gemm.py mirai/core/moe/contracts/routed_gemm_autotune.py mirai/core/moe/contracts/routed_gemm_compile.py mirai/core/persistence/contracts/routed_gemm_autotune.py mirai/core/moe/contracts/artifact_transforms.py mirai/core/moe/contracts/hierarchical_consolidation.py mirai/core/moe/contracts/parity.py mirai/core/training/calibration/contracts/expert_precision.py mirai/core/training/calibration/contracts/contrast_precision.py mirai/core/training/calibration/contracts/expert_whitening.py mirai/core/training/calibration/contracts/router_quantization.py mirai/core/training/calibration/contracts/flexmoe.py mirai/core/moe/contracts/diet.py mirai/core/moe/contracts/diet_runtime.py mirai/core/training/calibration/contracts/diet_capture.py tests/test_diet_cli.py tests/test_w4a8_quantization.py tests/test_w4a8_runtime.py tests/test_w4a8_policy.py -q"
+        "python -m pytest tests/test_compressed_weights_quantization.py tests/test_spinquant_and_fused_iq1.py tests/test_nf4_compressed_weights_quantization.py tests/test_moe_expert_optimizations.py tests/test_magi2_nf4_experts.py tests/test_magi2_preview_contract.py tests/test_sparse_moe_contract.py mirai/core/moe/contracts/routed_gemm.py mirai/core/moe/contracts/routed_gemm_autotune.py mirai/core/moe/contracts/routed_gemm_compile.py mirai/core/persistence/contracts/routed_gemm_autotune.py mirai/core/moe/contracts/artifact_transforms.py mirai/core/moe/contracts/hierarchical_consolidation.py mirai/core/moe/contracts/parity.py mirai/core/training/calibration/contracts/expert_precision.py mirai/core/training/calibration/contracts/contrast_precision.py mirai/core/training/calibration/contracts/expert_whitening.py mirai/core/training/calibration/contracts/router_quantization.py mirai/core/training/calibration/contracts/flexmoe.py mirai/core/moe/contracts/diet.py mirai/core/moe/contracts/diet_runtime.py mirai/core/training/calibration/contracts/diet_capture.py tests/test_diet_cli.py tests/test_w4a8_quantization.py tests/test_w4a8_runtime.py tests/test_w4a8_policy.py -q",
+        "python -m pytest tests/test_moe_canaries_and_ptq_audit.py -q"
       ],
       "invariants": [
         "packed artifacts round-trip with lineage",
@@ -2064,7 +2066,8 @@
         "python -m pytest mirai/core/training/residency/contracts/unified_paged_pool.py mirai/core/training/residency/contracts/unified_paged_pool_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/hetero_cpu_gpu_balance.py mirai/core/moe/contracts/hetero_cpu_gpu_balance_gpu.py -q",
         "python -m pytest mirai/core/training/optim/contracts/flash_adamw_gpu.py -q",
-        "python -m pytest tests/test_activation_compression_esft_perft_e.py -q"
+        "python -m pytest tests/test_activation_compression_esft_perft_e.py -q",
+        "python -m pytest tests/test_tape_sac_moe_act_and_loss_spike.py -q"
       ],
       "invariants": [
         "host and device ownership never overlap unexpectedly",
@@ -2185,7 +2188,8 @@
         "scripts/tools/evaluate_backward_compaction.py",
         "scripts/agent/probe_native_expert_compaction.py",
         "tests/test_layerwise_microbatch_contract.py",
-        "tests/test_scoped_weight_lease_contract.py"
+        "tests/test_scoped_weight_lease_contract.py",
+        "tests/test_tape_sac_moe_act_and_loss_spike.py"
       ],
       "commands": [
         "python -m pytest mirai/core/training/runtime/contracts/compilation.py -q",
@@ -2207,7 +2211,7 @@
         "python -m pytest tests/test_resume_equivalence.py -q",
         "python -m pytest tests/test_logging_callbacks_contract.py -q",
         "python -m pytest tests/test_cache_registration_lineage.py -q",
-        "python -m pytest tests/test_layerwise_microbatch_contract.py tests/test_scoped_weight_lease_contract.py -q"
+        "python -m pytest tests/test_layerwise_microbatch_contract.py tests/test_scoped_weight_lease_contract.py tests/test_tape_sac_moe_act_and_loss_spike.py -q"
       ],
       "invariants": [
         "cache-to-train-to-resume completes",
@@ -2263,6 +2267,7 @@
       ],
       "commands": [
         "python -m pytest mirai/core/models/contracts/flashinfer_dit_ops.py -q -k 'not sm120'",
+        "python -m pytest tests/test_magi2_inference_decoupled_topk.py -q",
         "python -m pytest mirai/core/inference/contracts/conditioning.py tests/test_inference_session.py tests/test_lingbot_native_inference.py tests/test_cfg_batching.py tests/test_preview_solvers.py tests/test_sampler_parity.py tests/test_expert_feature_cache.py -q",
         "python -m pytest mirai/core/inference/contracts/rhymeflow_scheduler.py mirai/core/models/lingbot_video/contracts/rhymeflow.py mirai/core/models/agnes_video/contracts/rhymeflow.py mirai/core/models/magi2_preview/contracts/rhymeflow.py -q",
         "python -m pytest tests/test_joint_media_inference.py tests/test_joint_media_preview.py -q",
@@ -2375,7 +2380,8 @@
         "python -m mirai.core.models.agnes_video.contracts.native_inference",
         "python -m mirai.core.models.magi2_preview.contracts.native_train_step",
         "python -m mirai.core.models.magi2_preview.contracts.native_refine_step",
-        "python -m pytest tests/test_activation_compression_esft_perft_e.py -q"
+        "python -m pytest tests/test_activation_compression_esft_perft_e.py -q",
+        "python -m pytest tests/test_tape_sac_moe_act_and_loss_spike.py -q"
       ],
       "invariants": [
         "runtime is native-only",

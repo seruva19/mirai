@@ -299,6 +299,9 @@ class ModelParams:
     # underflow fraction. Telemetry only -- never touches the loss/gradient path.
     # See mirai/core/moe/routing_health.py.
     moe_routing_health: bool = False
+    # Additional silent-failure routing/expert-health canaries. Telemetry only,
+    # strictly opt-in, and never part of routing or gradient computation.
+    moe_routing_canaries: bool = False
     moe_selection_margin: bool = False
     # Offline paired evidence: identical batch/noise/timestep, first with
     # training-time routing behavior and then with inference-time behavior.
@@ -363,6 +366,10 @@ class ModelParams:
     # Provider-owned extension namespace. Core preserves its typed TOML value
     # tree and delegates semantic validation to the active provider.
     family_params: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if type(self.moe_routing_canaries) is not bool:
+            raise ConfigError("model.params.moe_routing_canaries must be a boolean.")
 
 
 @dataclass
@@ -439,6 +446,11 @@ class InferenceConfig:
     expert_miss_surrogate_path: str = ""
     expert_folding_mode: str = "off"
     expert_folding_bundle_path: str = ""
+    # Inference-only decoupled routed-expert top-k. 0 keeps the checkpoint's
+    # training top-k; when enabled k1 executes and k2 normalizes.
+    moe_inference_topk: int = 0
+    moe_inference_norm_topk: int = 0
+    moe_inference_topk_schedule: str = ""
     # Bound routed-expert activation workspace without changing routing.
     moe_token_chunk_size: int = 0
     # Inference-entrypoint frozen-weight block residency. 0 keeps the denoiser
@@ -448,6 +460,29 @@ class InferenceConfig:
     # Optional refiner-only override. 0 inherits the denoiser residency request.
     refiner_blocks_to_swap: int = 0
     refiner_block_swap_mode: str = "sync"
+
+    def __post_init__(self) -> None:
+        for name in ("moe_inference_topk", "moe_inference_norm_topk"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ConfigError(f"inference.{name} must be a non-negative integer.")
+        if not isinstance(self.moe_inference_topk_schedule, str):
+            raise ConfigError("inference.moe_inference_topk_schedule must be a string.")
+        if (
+            self.moe_inference_norm_topk
+            and self.moe_inference_topk
+            and self.moe_inference_norm_topk < self.moe_inference_topk
+        ):
+            raise ConfigError("inference.moe_inference_norm_topk must be >= inference.moe_inference_topk.")
+        if (
+            self.moe_inference_norm_topk
+            and not self.moe_inference_topk
+            and not self.moe_inference_topk_schedule.strip()
+        ):
+            raise ConfigError(
+                "inference.moe_inference_norm_topk requires inference.moe_inference_topk "
+                "or inference.moe_inference_topk_schedule."
+            )
 
 
 @dataclass
@@ -482,6 +517,11 @@ class TrainingSection:
     warmup_steps: int = 0
     non_finite_grad_policy: str = "abort"
     max_consecutive_skipped_steps: int = 5
+    loss_spike_detection: str = "off"
+    loss_spike_zscore_threshold: float = 6.0
+    loss_spike_grad_norm_multiplier: float = 5.0
+    loss_spike_warmup_steps: int = 20
+    loss_spike_timestep_buckets: int = 8
     moe_expert_touch_guard: str = "off"
     moe_expert_touch_max_fraction: float = 1.0
     max_grad_norm: float = 1.0
@@ -534,6 +574,28 @@ class TrainingSection:
     activation_compression_rank: int = 32
     activation_compression_min_mib: int = 8
     activation_compression_block_size: int = 256
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.loss_spike_detection, str):
+            raise ConfigError("training.loss_spike_detection must be a string.")
+        mode = self.loss_spike_detection.strip().lower()
+        if mode not in {"off", "warn_snapshot", "rerun_once"}:
+            raise ConfigError(
+                "training.loss_spike_detection must be one of: off, warn_snapshot, rerun_once."
+            )
+        object.__setattr__(self, "loss_spike_detection", mode)
+        for field_name in ("loss_spike_zscore_threshold", "loss_spike_grad_norm_multiplier"):
+            raw_value = getattr(self, field_name)
+            if type(raw_value) not in {int, float}:
+                raise ConfigError(f"training.{field_name} must be a finite positive float.")
+            value = float(raw_value)
+            if not math.isfinite(value) or value <= 0.0:
+                raise ConfigError(f"training.{field_name} must be a finite positive float.")
+            object.__setattr__(self, field_name, value)
+        for field_name in ("loss_spike_warmup_steps", "loss_spike_timestep_buckets"):
+            value = getattr(self, field_name)
+            if type(value) is not int or value < 1:
+                raise ConfigError(f"training.{field_name} must be an integer >= 1.")
 
 
 @dataclass
@@ -740,6 +802,7 @@ class MemoryConfig:
     hardware_policy: str = "disabled"
     activation_checkpointing_policy: str = "none"
     tape_sac_budget_gib: float = 0.0
+    tape_sac_recompute_moe_act: bool = False
     frozen_weight_quantization: str = "none"
     nvfp4_scale_rule: str = "standard"
     frozen_weight_quantization_strategy: str = "disabled"
@@ -747,6 +810,9 @@ class MemoryConfig:
     refiner_frozen_weight_quantization: str = ""
     frozen_weight_packed_state_path: str = ""
     expert_precision_plan_path: str = ""
+    # Opt-in rare-expert PTQ calibration audit and minimum-coverage fallback.
+    expert_ptq_rare_audit: bool = False
+    expert_ptq_min_calibration_tokens: int = 0
     expert_input_scale_path: str = ""
     expert_structured_sparsity: str = "disabled"
     expert_fused_iq1: bool = False
@@ -856,6 +922,8 @@ class MemoryConfig:
     block_swap_transfer_strategy: str = "per_tensor"
 
     def __post_init__(self) -> None:
+        if type(self.tape_sac_recompute_moe_act) is not bool:
+            raise ConfigError("memory.tape_sac_recompute_moe_act must be a boolean.")
         value = self.moe_packed_backward
         if not isinstance(value, str) or value.strip().lower() not in {"reference", "triton_w4a16_fused"}:
             raise ConfigError("memory.moe_packed_backward has an unsupported value.")
@@ -869,6 +937,10 @@ class MemoryConfig:
         if type(self.moe_capture_packed_compute_island) is not bool:
             raise ConfigError("memory.moe_capture_packed_compute_island must be a bool.")
         backend = str(self.packed_stream_backend).strip().lower()
+        if type(self.expert_ptq_rare_audit) is not bool:
+            raise ConfigError("memory.expert_ptq_rare_audit must be a boolean.")
+        if type(self.expert_ptq_min_calibration_tokens) is not int or self.expert_ptq_min_calibration_tokens < 0:
+            raise ConfigError("memory.expert_ptq_min_calibration_tokens must be a non-negative integer.")
         for field_name in (
             "packed_stream_overlap_telemetry",
             "moe_device_group_offsets",
@@ -1111,6 +1183,9 @@ class TrainingConfig:
                 "expert_miss_surrogate_path",
                 "expert_folding_mode",
                 "expert_folding_bundle_path",
+                "moe_inference_topk",
+                "moe_inference_norm_topk",
+                "moe_inference_topk_schedule",
                 "moe_token_chunk_size",
                 "blocks_to_swap",
                 "block_swap_mode",
@@ -1163,10 +1238,25 @@ class TrainingConfig:
                 "inference.vae_tile_stride must be > 0 and no greater than "
                 "inference.vae_tile_size."
             )
-        inference_moe_token_chunk_size = int(
-            inference_table.get("moe_token_chunk_size", 0)
-        )
-        if inference_moe_token_chunk_size < 0:
+        for inference_topk_key in ("moe_inference_topk", "moe_inference_norm_topk"):
+            inference_topk_value = inference_table.get(inference_topk_key, 0)
+            if type(inference_topk_value) is not int or inference_topk_value < 0:
+                raise ConfigError(f"inference.{inference_topk_key} must be a non-negative integer.")
+        inference_moe_topk = inference_table.get("moe_inference_topk", 0)
+        inference_moe_norm_topk = inference_table.get("moe_inference_norm_topk", 0)
+        inference_moe_topk_schedule = inference_table.get("moe_inference_topk_schedule", "")
+        if not isinstance(inference_moe_topk_schedule, str):
+            raise ConfigError("inference.moe_inference_topk_schedule must be a string.")
+        inference_moe_topk_schedule = inference_moe_topk_schedule.strip()
+        if inference_moe_norm_topk and inference_moe_topk and inference_moe_norm_topk < inference_moe_topk:
+            raise ConfigError("inference.moe_inference_norm_topk must be >= inference.moe_inference_topk.")
+        if inference_moe_norm_topk and not inference_moe_topk and not inference_moe_topk_schedule:
+            raise ConfigError(
+                "inference.moe_inference_norm_topk requires inference.moe_inference_topk "
+                "or inference.moe_inference_topk_schedule."
+            )
+        inference_moe_token_chunk_size = inference_table.get("moe_token_chunk_size", 0)
+        if type(inference_moe_token_chunk_size) is not int or inference_moe_token_chunk_size < 0:
             raise ConfigError("inference.moe_token_chunk_size must be >= 0.")
         expert_folding_mode = str(inference_table.get("expert_folding_mode", "off")).strip().lower()
         if expert_folding_mode not in {"off", "video_warmup_pruning", "scalar_folding"}:
@@ -1528,6 +1618,8 @@ class TrainingConfig:
                 )
         model_params_table = _expect_table("model.params", model_table.get("params", {}))
         vsqa_cube = model_params_table.get("vsqa_cube", [1, 4, 4])
+        if type(model_params_table.get("moe_routing_canaries", False)) is not bool:
+            raise ConfigError("model.params.moe_routing_canaries must be a boolean.")
         if (type(model_params_table.get("vsqa_training", False)) is not bool
                 or not isinstance(vsqa_cube, (list, tuple)) or len(vsqa_cube) != 3
                 or any(type(value) is not int or value < 1 for value in vsqa_cube)
@@ -1622,6 +1714,7 @@ class TrainingConfig:
             "expert_subset_anneal_steps",
             "expert_subset_router_kl_weight",
             "moe_routing_health",
+            "moe_routing_canaries",
             "moe_selection_margin",
             "moe_routing_agreement_evidence",
             "expert_pruning",
@@ -1698,6 +1791,11 @@ class TrainingConfig:
             "warmup_steps",
             "non_finite_grad_policy",
             "max_consecutive_skipped_steps",
+            "loss_spike_detection",
+            "loss_spike_zscore_threshold",
+            "loss_spike_grad_norm_multiplier",
+            "loss_spike_warmup_steps",
+            "loss_spike_timestep_buckets",
             "moe_expert_touch_guard",
             "moe_expert_touch_max_fraction",
             "max_grad_norm",
@@ -1841,6 +1939,35 @@ class TrainingConfig:
             raise ConfigError("training.layerwise_scoped_weight_borrow must be a boolean.")
         if layerwise_scoped_weight_borrow and grad_accum_schedule != "layerwise":
             raise ConfigError("training.layerwise_scoped_weight_borrow requires training.grad_accum_schedule='layerwise'.")
+        loss_spike_mode_raw = training_table.get("loss_spike_detection", "off")
+        if not isinstance(loss_spike_mode_raw, str):
+            raise ConfigError("training.loss_spike_detection must be a string.")
+        loss_spike_detection = loss_spike_mode_raw.strip().lower()
+        if loss_spike_detection not in {"off", "warn_snapshot", "rerun_once"}:
+            raise ConfigError(
+                "training.loss_spike_detection must be one of: off, warn_snapshot, rerun_once."
+            )
+        loss_spike_numeric: dict[str, float] = {}
+        for key, default in (
+            ("loss_spike_zscore_threshold", 6.0),
+            ("loss_spike_grad_norm_multiplier", 5.0),
+        ):
+            raw_value = training_table.get(key, default)
+            if type(raw_value) not in {int, float}:
+                raise ConfigError(f"training.{key} must be a finite positive float.")
+            value = float(raw_value)
+            if not math.isfinite(value) or value <= 0.0:
+                raise ConfigError(f"training.{key} must be a finite positive float.")
+            loss_spike_numeric[key] = value
+        loss_spike_ints: dict[str, int] = {}
+        for key, default in (
+            ("loss_spike_warmup_steps", 20),
+            ("loss_spike_timestep_buckets", 8),
+        ):
+            raw_value = training_table.get(key, default)
+            if type(raw_value) is not int or raw_value < 1:
+                raise ConfigError(f"training.{key} must be an integer >= 1.")
+            loss_spike_ints[key] = raw_value
         layerwise_rng_mode_raw = training_table.get("layerwise_rng_mode", "strict_rng_free")
         if not isinstance(layerwise_rng_mode_raw, str):
             raise ConfigError("training.layerwise_rng_mode must be a string.")
@@ -2084,6 +2211,16 @@ class TrainingConfig:
                 raise ConfigError(f"memory.{field_name} must be an integer.")
         if type(memory_table.get("packed_stream_gds_allow_compat", False)) is not bool:
             raise ConfigError("memory.packed_stream_gds_allow_compat must be a boolean.")
+        if type(memory_table.get("expert_ptq_rare_audit", False)) is not bool:
+            raise ConfigError("memory.expert_ptq_rare_audit must be a boolean.")
+        if (
+            type(memory_table.get("expert_ptq_min_calibration_tokens", 0)) is not int
+            or memory_table.get("expert_ptq_min_calibration_tokens", 0) < 0
+        ):
+            raise ConfigError("memory.expert_ptq_min_calibration_tokens must be a non-negative integer.")
+        tape_sac_recompute_moe_act = memory_table.get("tape_sac_recompute_moe_act", False)
+        if type(tape_sac_recompute_moe_act) is not bool:
+            raise ConfigError("memory.tape_sac_recompute_moe_act must be a boolean.")
         cudagraph_partition_memory_budget = memory_table.get(
             "cudagraph_partition_memory_budget", 0
         )
@@ -2099,12 +2236,15 @@ class TrainingConfig:
             "hardware_policy",
             "activation_checkpointing_policy",
             "tape_sac_budget_gib",
+            "tape_sac_recompute_moe_act",
             "frozen_weight_quantization",
             "nvfp4_scale_rule",
             "frozen_weight_quantization_strategy",
             "refiner_frozen_weight_quantization",
             "frozen_weight_packed_state_path",
             "expert_precision_plan_path",
+            "expert_ptq_rare_audit",
+            "expert_ptq_min_calibration_tokens",
             "expert_input_scale_path",
             "expert_structured_sparsity",
             "expert_fused_iq1",
@@ -2509,6 +2649,7 @@ class TrainingConfig:
                 moe_routing_health=bool(
                     model_params_table.get("moe_routing_health", False)
                 ),
+                moe_routing_canaries=model_params_table.get("moe_routing_canaries", False),
                 moe_selection_margin=bool(
                     model_params_table.get("moe_selection_margin", False)
                 ),
@@ -3573,6 +3714,11 @@ class TrainingConfig:
             max_consecutive_skipped_steps=int(
                 training_table.get("max_consecutive_skipped_steps", 5)
             ),
+            loss_spike_detection=loss_spike_detection,
+            loss_spike_zscore_threshold=loss_spike_numeric["loss_spike_zscore_threshold"],
+            loss_spike_grad_norm_multiplier=loss_spike_numeric["loss_spike_grad_norm_multiplier"],
+            loss_spike_warmup_steps=loss_spike_ints["loss_spike_warmup_steps"],
+            loss_spike_timestep_buckets=loss_spike_ints["loss_spike_timestep_buckets"],
             moe_expert_touch_guard=str(
                 training_table.get("moe_expert_touch_guard", "off")
             ),
@@ -4221,12 +4367,17 @@ class TrainingConfig:
             hardware_policy=str(memory_table.get("hardware_policy", "disabled")),
             activation_checkpointing_policy=str(memory_table.get("activation_checkpointing_policy", "none")).strip().lower(),
             tape_sac_budget_gib=float(memory_table.get("tape_sac_budget_gib", 0.0)),
+            tape_sac_recompute_moe_act=tape_sac_recompute_moe_act,
             frozen_weight_quantization=_fwq_raw,
             nvfp4_scale_rule=_nvfp4_scale_rule,
             frozen_weight_quantization_strategy=_fwq_strategy,
             refiner_frozen_weight_quantization=_refiner_fwq_raw,
             frozen_weight_packed_state_path=frozen_weight_packed_state_path,
             expert_precision_plan_path=expert_precision_plan_path,
+            expert_ptq_rare_audit=memory_table.get("expert_ptq_rare_audit", False),
+            expert_ptq_min_calibration_tokens=memory_table.get(
+                "expert_ptq_min_calibration_tokens", 0
+            ),
             expert_input_scale_path=expert_input_scale_path,
             expert_structured_sparsity=str(
                 memory_table.get("expert_structured_sparsity", "disabled")
@@ -4399,6 +4550,11 @@ class TrainingConfig:
                 memory_table.get("block_swap_transfer_strategy", "per_tensor")
             ),
         )
+        if memory_cfg.tape_sac_recompute_moe_act and memory_cfg.activation_checkpointing_policy != "tape_sac":
+            raise ConfigError(
+                "memory.tape_sac_recompute_moe_act requires "
+                "memory.activation_checkpointing_policy='tape_sac'."
+            )
         memory_cfg.expert_cpu_offload_policy = memory_cfg.expert_cpu_offload_policy.strip().lower()
         if memory_cfg.expert_cpu_offload_policy not in {"static_tokens", "roofline"}:
             raise ConfigError("memory.expert_cpu_offload_policy must be static_tokens or roofline.")
@@ -4910,6 +5066,9 @@ class TrainingConfig:
                 expert_miss_surrogate_path=recovery_path,
                 expert_folding_mode=expert_folding_mode,
                 expert_folding_bundle_path=folding_bundle,
+                moe_inference_topk=inference_moe_topk,
+                moe_inference_norm_topk=inference_moe_norm_topk,
+                moe_inference_topk_schedule=inference_moe_topk_schedule,
                 moe_token_chunk_size=inference_moe_token_chunk_size,
                 blocks_to_swap=inference_blocks_to_swap,
                 block_swap_mode=inference_block_swap_mode,

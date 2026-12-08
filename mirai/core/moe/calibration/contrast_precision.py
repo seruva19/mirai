@@ -12,6 +12,7 @@ from itertools import product
 import math
 from typing import Callable, Mapping, Sequence
 
+from mirai.core.moe.calibration.precision import _FORMAT_BITS
 from mirai.core.moe.calibration.precision import TensorPrecisionAssignment
 from mirai.core.moe.calibration.precision import TensorPrecisionPlan
 
@@ -186,6 +187,7 @@ def target_projection_workspace_bytes(target: object, numel: int, quant_format: 
 def measure_joint_candidates(
     target: object, samples: RoutedExpertSamples, *, formats: Sequence[str],
     execution_spec: object, max_workspace_bytes: int,
+    unobserved_fallback_format: str | None = None,
 ) -> dict[int, tuple[JointPrecisionCandidate, ...]]:
     """Measure every candidate triple against the nonlinear CPU expert output."""
     from mirai.core.models.compressed_weights.quantization.sensitivity import (
@@ -195,6 +197,13 @@ def measure_joint_candidates(
     candidate_formats = tuple(dict.fromkeys(str(value).strip().lower() for value in formats))
     if not candidate_formats or max_workspace_bytes <= 0:
         raise ValueError("Joint measurement requires candidate formats and a workspace bound.")
+    fallback_fmt = (
+        None
+        if unobserved_fallback_format is None
+        else str(unobserved_fallback_format).strip().lower()
+    )
+    if fallback_fmt is not None and fallback_fmt not in candidate_formats:
+        raise ValueError(f"Unobserved fallback format '{fallback_fmt}' is not in candidate formats.")
     callback = getattr(target, "joint_expert_reference", None)
     if callback is None:
         if execution_spec is None:
@@ -202,8 +211,34 @@ def measure_joint_candidates(
         callback = lambda inputs, weights: reference_expert_output(inputs, weights, execution_spec)
     result: dict[int, tuple[JointPrecisionCandidate, ...]] = {}
     for expert_id in range(samples.num_experts):
-        inputs = samples.inputs(expert_id)
         source = {key: torch.as_tensor(target.weights[key]).detach()[expert_id] for key in PROJECTIONS}
+        if int(samples.counts[expert_id]) == 0 and fallback_fmt is not None:
+            fallback_sizes: dict[str, int] = {}
+            with torch.no_grad():
+                for projection in PROJECTIONS:
+                    packing_source = (
+                        source[projection].to(device="cpu")
+                        if target.reconstruct_projection is None
+                        else source[projection]
+                    )
+                    _restored, stored = reconstruct_projection_format(
+                        packing_source,
+                        quant_format=fallback_fmt,
+                        projection=projection,
+                        reconstruct_projection=target.reconstruct_projection,
+                    )
+                    fallback_sizes[projection] = int(stored)
+            result[expert_id] = (
+                JointPrecisionCandidate(
+                    target.name,
+                    expert_id,
+                    (fallback_fmt, fallback_fmt, fallback_fmt),
+                    tuple(fallback_sizes[key] for key in PROJECTIONS),
+                    0.0,
+                ).validate(),
+            )
+            continue
+        inputs = samples.inputs(expert_id)
         workspace = sum(int(value.numel()) * 4 * (len(candidate_formats) + 1) for value in source.values())
         workspace += int(inputs.numel()) * 4
         workspace += max(
@@ -493,6 +528,216 @@ def exhaustive_model_search_reference(
     if best is None:
         raise ValueError("No feasible model allocation exists.")
     return best[3], best[0]
+
+
+def _numeric_expert_map(values, *, name):
+    if isinstance(values, Mapping):
+        rows = {int(key): float(value) for key, value in values.items()}
+    else:
+        rows = {index: float(value) for index, value in enumerate(values)}
+    if any(key < 0 for key in rows) or any(
+        not math.isfinite(value) or value < 0.0 for value in rows.values()
+    ):
+        raise ValueError(f"{name} must contain finite non-negative values keyed by expert.")
+    return rows
+
+
+def _integer_expert_map(values, *, name):
+    raw = values.values() if isinstance(values, Mapping) else values
+    if any(int(value) != float(value) for value in raw):
+        raise ValueError(f"{name} must contain integer counts.")
+    if isinstance(values, Mapping):
+        rows = {int(key): int(value) for key, value in values.items()}
+    else:
+        rows = {index: int(value) for index, value in enumerate(values)}
+    if any(key < 0 for key in rows) or any(value < 0 for value in rows.values()):
+        raise ValueError(f"{name} must contain non-negative counts keyed by expert.")
+    return rows
+
+
+def audit_rare_expert_ptq_degradation(
+    quant_error,
+    token_count,
+    *,
+    gate_weighted_quant_error=None,
+    clip_count=None,
+    selected_formats=None,
+    rare_token_threshold=None,
+    max_entries=256,
+):
+    """Audit whether selected-format quantization error concentrates on rare experts.
+
+    ``token_count == 0`` is explicitly ``"unobserved"`` evidence, never zero
+    error. Unobserved rows are excluded from correlations and error ratios.
+    Without an explicit rare threshold, the median positive token count is the
+    deterministic rare/common boundary.
+    """
+    errors = _numeric_expert_map(quant_error, name="quant_error")
+    tokens = _integer_expert_map(token_count, name="token_count")
+    if not tokens:
+        raise ValueError("Rare-expert PTQ audit requires at least one expert count.")
+    expert_ids = sorted(set(tokens) | set(errors))
+    weighted = (
+        _numeric_expert_map(gate_weighted_quant_error, name="gate_weighted_quant_error")
+        if gate_weighted_quant_error is not None else {}
+    )
+    clips = _integer_expert_map(clip_count, name="clip_count") if clip_count is not None else {}
+    formats = {}
+    if selected_formats is not None:
+        if isinstance(selected_formats, Mapping):
+            formats = {int(key): value for key, value in selected_formats.items()}
+        else:
+            formats = {index: value for index, value in enumerate(selected_formats)}
+    positive = sorted(count for count in tokens.values() if count > 0)
+    if rare_token_threshold is None:
+        threshold = float(positive[len(positive) // 2]) if positive else 0.0
+    else:
+        threshold = float(rare_token_threshold)
+        if not math.isfinite(threshold) or threshold < 0.0:
+            raise ValueError("rare_token_threshold must be finite and non-negative.")
+
+    entries = []
+    observed_errors = []
+    observed_counts = []
+    rare_errors = []
+    common_errors = []
+    observed = unobserved = rare_count = 0
+    for expert_id in expert_ids:
+        count = int(tokens.get(expert_id, 0))
+        error = errors.get(expert_id)
+        if count > 0:
+            if error is None:
+                raise ValueError(f"Observed expert {expert_id} has no selected-plan quantization error.")
+            observed += 1
+            observed_errors.append(float(error))
+            observed_counts.append(count)
+            is_rare = count < threshold
+            if is_rare:
+                rare_count += 1
+                rare_errors.append(float(error))
+                status = "rare"
+            else:
+                common_errors.append(float(error))
+                status = "observed"
+        else:
+            is_rare = False
+            status = "unobserved"
+            unobserved += 1
+        entries.append({
+            "expert_id": expert_id,
+            "status": status,
+            "token_count": count,
+            "clip_count": clips.get(expert_id),
+            "quant_error": float(error) if count > 0 and error is not None else None,
+            "gate_weighted_quant_error": float(weighted[expert_id]) if count > 0 and expert_id in weighted else None,
+            "selected_format": formats.get(expert_id),
+            "rare": bool(is_rare),
+        })
+    tau = None
+    comparable_pairs = 0
+    if len(observed_errors) >= 2:
+        agreement = frequency_sensitivity_agreement(observed_counts, observed_errors)
+        tau = agreement["kendall_tau_b"]
+        comparable_pairs = int(agreement["comparable_pairs"])
+    rare_mean = sum(rare_errors) / len(rare_errors) if rare_errors else None
+    common_mean = sum(common_errors) / len(common_errors) if common_errors else None
+    ratio = None
+    if rare_mean is not None and common_mean is not None and common_mean > 0.0:
+        ratio = rare_mean / common_mean
+    bound = max(0, int(max_entries))
+    bounded = entries[:bound]
+    return {
+        "observed_experts": observed,
+        "unobserved_experts": unobserved,
+        "rare_expert_count": rare_count,
+        "rare_token_threshold": threshold,
+        "rare_to_common_error_ratio": ratio,
+        "spearman_or_kendall_tau": tau,
+        "kendall_comparable_pairs": comparable_pairs,
+        "fallback_promoted_experts": [],
+        "experts": bounded,
+        "expert_entries_truncated": len(entries) - len(bounded),
+    }
+
+
+def _flatten_module_token_counts(token_counts, *, module_name="module"):
+    if not isinstance(token_counts, Mapping):
+        return {(str(module_name), index): int(value) for index, value in enumerate(token_counts)}
+    flattened = {}
+    nested = bool(token_counts) and all(isinstance(value, Mapping) for value in token_counts.values())
+    if nested:
+        for module, rows in token_counts.items():
+            for expert_id, count in rows.items():
+                flattened[(str(module), int(expert_id))] = int(count)
+    else:
+        for key, count in token_counts.items():
+            if isinstance(key, tuple) and len(key) == 2:
+                flattened[(str(key[0]), int(key[1]))] = int(count)
+            else:
+                flattened[(str(module_name), int(key))] = int(count)
+    if any(count < 0 for count in flattened.values()):
+        raise ValueError("Calibration token counts must be non-negative.")
+    return flattened
+
+
+def highest_precision_candidate_format(candidate_formats, *, stored_bytes=None):
+    """Select highest precision by bits, then stored bytes, then input order."""
+    formats = tuple(str(value).strip().lower() for value in candidate_formats)
+    if not formats or any(value not in _FORMAT_BITS for value in formats):
+        raise ValueError("candidate_formats must contain supported precision formats.")
+    byte_costs = dict(stored_bytes or {})
+    def rank(item):
+        index, quant_format = item
+        return (float(_FORMAT_BITS[quant_format]), int(byte_costs.get(quant_format, 0)), -index)
+    return max(enumerate(formats), key=rank)[1]
+
+
+def apply_min_calibration_coverage_fallback(
+    token_counts,
+    *,
+    min_calibration_tokens,
+    candidate_formats,
+    minimum_expert_formats=None,
+    stored_bytes=None,
+    module_name="module",
+):
+    """Promote experts below the observed-token floor to highest precision.
+
+    The strict ``<`` comparison includes zero-coverage experts. Returned floors
+    are keyed ``(module_name, expert_id)`` for tensor-precision allocation, and
+    every changed expert is recorded deterministically.
+    """
+    threshold = int(min_calibration_tokens)
+    if threshold < 0:
+        raise ValueError("min_calibration_tokens must be non-negative.")
+    counts = _flatten_module_token_counts(token_counts, module_name=module_name)
+    floors = {
+        (str(module), int(expert)): str(quant_format).strip().lower()
+        for (module, expert), quant_format in (minimum_expert_formats or {}).items()
+    }
+    highest = highest_precision_candidate_format(candidate_formats, stored_bytes=stored_bytes)
+    promoted = []
+    if threshold > 0:
+        for key in sorted(counts, key=lambda item: (item[0], item[1])):
+            count = counts[key]
+            if count >= threshold:
+                continue
+            previous = floors.get(key)
+            if previous == highest:
+                continue
+            floors[key] = highest
+            promoted.append({
+                "module_name": key[0],
+                "expert_id": key[1],
+                "token_count": int(count),
+                "previous_format": previous,
+                "fallback_format": highest,
+            })
+    return {
+        "minimum_expert_formats": floors,
+        "fallback_promoted_experts": promoted,
+        "highest_precision_format": highest,
+    }
 
 
 def precision_plan_from_blocks(

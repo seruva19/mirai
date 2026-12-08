@@ -693,27 +693,80 @@ class SelectionMarginProbe:
     accumulator, and no device tensor outlives the observing call.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, track_gate_sharpness: bool = True) -> None:
+        self._track_gate_sharpness = bool(track_gate_sharpness)
         self._margin_p05s: list[float] = []
+        self._gate_sharpness: list[float] = []
+
+    @staticmethod
+    def _gate_sharpness_ratios(scores: torch.Tensor) -> torch.Tensor | None:
+        """Finite max1/max2 positive-gate ratios for each token row.
+
+        Rows with fewer than two positive gates have no measurable second
+        peak; rows with no positive gate contribute the neutral ratio 1.0.
+        Otherwise the missing/near-zero positive denominator is represented at
+        the finite fp32 cap rather than infinity.
+        """
+        matrix = scores.detach().float()
+        if matrix.ndim != 2:
+            matrix = matrix.reshape(-1, matrix.shape[-1])
+        if int(matrix.shape[-1]) < 2 or int(matrix.shape[0]) == 0:
+            return None
+        positive = torch.where(matrix > 0.0, matrix, torch.zeros_like(matrix))
+        top2 = torch.topk(positive, k=2, dim=1).values
+        first = top2[:, 0]
+        second = top2[:, 1]
+        finite_max = torch.finfo(torch.float32).max
+        denominator = torch.where(
+            second > 0.0,
+            second,
+            (first / finite_max).clamp_min(torch.finfo(torch.float32).tiny),
+        )
+        ratios = torch.minimum(first / denominator, torch.full_like(first, finite_max))
+        undefined = first <= 0.0
+        return torch.where(undefined, torch.ones_like(ratios), ratios)
 
     def observe(self, scores: torch.Tensor, *, top_k: int) -> None:
         """Observe one layer without retaining device tensors."""
-        margins = selection_margin(scores.detach(), top_k=top_k).float()
-        self._margin_p05s.append(
-            float(torch.quantile(margins, 0.05).detach().cpu().item())
+        detached = scores.detach()
+        sharpness = (
+            self._gate_sharpness_ratios(detached)
+            if self._track_gate_sharpness
+            else None
         )
+        if sharpness is not None and bool(torch.isfinite(sharpness).all().item()):
+            self._gate_sharpness.append(
+                float(sharpness.mean().detach().cpu().item())
+            )
+        if int(detached.shape[-1]) > int(top_k):
+            margins = selection_margin(detached, top_k=top_k).float()
+            self._margin_p05s.append(
+                float(torch.quantile(margins, 0.05).detach().cpu().item())
+            )
 
-    def summary(self) -> dict[str, float]:
+    def summary(
+        self,
+        *,
+        include_selection_margin: bool = True,
+        include_gate_sharpness: bool = True,
+    ) -> dict[str, float]:
         """Return step scalars and clear step-local accumulators."""
-        if not self._margin_p05s:
-            return {}
-        result = {
-            "moe_selection_margin_p05": float(
-                sum(self._margin_p05s) / len(self._margin_p05s)
-            ),
-            "moe_selection_margin_min": float(min(self._margin_p05s)),
-        }
+        result: dict[str, float] = {}
+        if include_selection_margin and self._margin_p05s:
+            result.update(
+                {
+                    "moe_selection_margin_p05": float(
+                        sum(self._margin_p05s) / len(self._margin_p05s)
+                    ),
+                    "moe_selection_margin_min": float(min(self._margin_p05s)),
+                }
+            )
+        if include_gate_sharpness and self._gate_sharpness:
+            result["moe_gate_max1_over_max2"] = float(
+                sum(self._gate_sharpness) / len(self._gate_sharpness)
+            )
         self._margin_p05s.clear()
+        self._gate_sharpness.clear()
         return result
 
 

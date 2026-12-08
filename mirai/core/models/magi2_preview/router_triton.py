@@ -19,15 +19,23 @@ def attach_inference_router(transformer: torch.nn.Module) -> None:
             module._mirai_inference_router = sigmoid_topk
 
 
-def sigmoid_topk(logits, bias, *, top_k: int, normalize: bool):
+def sigmoid_topk(logits, bias, *, top_k: int, normalize: bool, norm_topk: int | None = None):
     heads, tokens, experts = logits.shape
+    if norm_topk is None:
+        norm_topk = top_k
+    if norm_topk != top_k:
+        if not 1 <= top_k <= norm_topk <= experts:
+            raise ValueError("Decoupled routing requires 1 <= top_k <= norm_topk <= num_experts.")
+        if not normalize:
+            raise ValueError("Decoupled routing requires normalize=True.")
+
     probabilities = logits.new_empty((heads, tokens, top_k))
     indices = torch.empty(probabilities.shape, dtype=torch.int64, device=logits.device)
     if tokens:
         _router_kernel()[(heads * tokens,)](
             logits.contiguous(), bias.float().contiguous(), probabilities, indices,
-            tokens, experts, top_k, normalize, triton.next_power_of_2(experts),
-            triton.next_power_of_2(top_k), num_warps=4,
+            tokens, experts, top_k, norm_topk, normalize, triton.next_power_of_2(experts),
+            triton.next_power_of_2(norm_topk), num_warps=4,
         )
     return probabilities, indices
 
@@ -39,7 +47,7 @@ def _router_kernel():
     @triton.jit
     def select(
         logits, bias, probabilities, indices, tokens,
-        experts: tl.constexpr, top_k: tl.constexpr, normalize: tl.constexpr,
+        experts: tl.constexpr, top_k: tl.constexpr, norm_topk: tl.constexpr, normalize: tl.constexpr,
         block_experts: tl.constexpr, block_routes: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -55,7 +63,7 @@ def _router_kernel():
         ranks = tl.arange(0, block_routes)
         chosen_scores = tl.full((block_routes,), 0, tl.float32)
         chosen_indices = tl.full((block_routes,), 0, tl.int32)
-        for rank in tl.static_range(top_k):
+        for rank in tl.static_range(norm_topk):
             ranked = tl.where(available, selection, -float("inf"))
             best = tl.max(ranked, axis=0)
             chosen = tl.min(tl.where(available & (ranked == best), lanes, block_experts), axis=0)

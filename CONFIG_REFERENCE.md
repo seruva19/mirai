@@ -1458,6 +1458,15 @@ Minimum candidate format for the router-norm-protected expert prefix. It must be
 
 Routing-health diagnostics pack ([`routing_health.py`](mirai/core/moe/monitoring/health.py), [`router_drift.py`](mirai/core/moe/monitoring/drift.py), [`preemptive.py`](mirai/core/moe/monitoring/preemptive.py); applied by the active model provider). Also arms [`collapse.py`](mirai/core/moe/monitoring/collapse.py); for MAGI-2 Preview this gate is the only routing signal the family has and is what makes it report `emits_router_metrics = true`. Opt-in, detached telemetry only — never touches the loss/gradient path, defaults byte-identical. Adds expert-response homogenization, deadlock duration, raw-logit reference drift, router gradient/update ratios, numerical-underflow alarms, mechanism-driven full-softmax router and Q/K update-spectrum indicators, and the exact per-layer Fisher-Rao distance from the current token population's marginal routing distribution to uniform routing (`moe_fisher_specialization_*`). The normalized Fisher value divides by `2·acos(1/sqrt(num_experts))`. Mirai does not emit the FHS>1 alarm from arXiv:2604.14500 because the paper's printed FHS equation and proof define different statistics. Default-off because the response estimator, effective-weight summaries, and factor snapshots add per-step work.
 
+### `moe_routing_canaries`
+
+- **Type:** bool
+- **Default:** `False`
+- **Allowed / range:** —
+
+Experimental silent-failure routing and expert-health canaries ([`health.py`](mirai/core/moe/monitoring/health.py); applied by the active model provider). Strictly opt-in detached telemetry: it does not alter routing IDs, expert outputs, gradients, optimizer state, or RNG state, and providers do not perform telemetry synchronization while the gate is disabled. Depending on the router state exposed by the provider, the pack reports executed-expert output-norm ratios and coverage, realized combine-weight scale, dropless peak expert slots, positive-gate sharpness, sampled active-vs-fp32 top-k flips with explicit tie fraction, microbatch/global MaxVio, and read-only activation-outlier tail fraction. Scalar keys are registered in router-health reports; fixed timestep/sigma buckets may be summarized in compact report metadata rather than unbounded per-step keys. `False` creates no canary probe state and leaves default output byte-identical.
+
+
 ### `moe_selection_margin`
 
 - **Type:** bool
@@ -2957,6 +2966,30 @@ per-layer layout lineage, full scalar/error matrices, sample counts and retained
 IDs. It is validated against the loaded runtime and the held-out evidence before
 any expert route is changed.
 
+### `moe_inference_topk`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** integer `>= 0`; booleans are rejected
+
+Experimental inference-only routed-expert top-k `k1`. `0` disables the feature and preserves the checkpoint's training top-k. A positive value executes at most `k1` head-local experts per token on providers that declare the inference decoupled top-k capability (currently MAGI-2 Preview). It is rejected by training entrypoints, training-mode or grad-enabled forwards, normalized-route-disabled models, unknown router score functions, and fixed MAGI transformer graphs.
+
+### `moe_inference_norm_topk`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** integer `>= 0`; booleans are rejected
+
+Experimental inference-only normalization top-k `k2`. `0` defaults to `moe_inference_topk`. When both are positive, `k2` must be at least `k1`; `k2` may not be set alone unless `moe_inference_topk_schedule` supplies rules. Routing selects `k2` head-local experts for the normalization denominator and executes the top `k1`; selection-only expert bias is excluded from probabilities, and the shared expert path is unchanged. Runtime validation additionally requires `1 <= k1 <= training_topk` and `k1 <= k2 <= experts_per_head` for every affected layer.
+
+### `moe_inference_topk_schedule`
+
+- **Type:** str
+- **Default:** `""`
+- **Allowed / range:** empty, inline JSON object, or path to a JSON object
+
+Experimental inference-only per-layer and per-timestep schedule. The JSON object may contain `global`, `layers`, `timesteps` (or `timestep_buckets`), and `layer_timesteps`. `global` is one object `{"k1": int, "k2": int}`. Rule tables map an integer or inclusive `start-end` range to the same rule object; layer keys are transformer block indexes and timestep keys use the scalar timestep/sigma value supplied by the sampler. `layer_timesteps` nests timestep rule tables inside layer keys. Every rule requires integer `k1 >= 1` and integer `k2 >= k1`; booleans, malformed JSON, unknown sections, overlapping ranges, and missing rules are rejected. Layer/timestep rules take precedence over layer rules, then timestep rules, then the global rule.
+
 ### `moe_token_chunk_size`
 
 - **Type:** int
@@ -3434,6 +3467,46 @@ Non-finite-grad handling ([`optim/gradients.py`](mirai/core/training/optim/gradi
 - **Allowed / range:** >=0
 
 Abort after N consecutive skipped steps ([`runtime/execution.py`](mirai/core/training/runtime/execution.py)).
+
+### `loss_spike_detection`
+
+- **Type:** str
+- **Default:** `"off"`
+- **Allowed / range:** `off`, `warn_snapshot`, `rerun_once`
+
+Experimental diffusion timestep/sigma-aware loss-spike detector and pre-optimizer recovery guard ([`runtime/loss_spike.py`](mirai/core/training/runtime/loss_spike.py), [`lifecycle/training_step_pre.py`](mirai/core/training/lifecycle/training_step_pre.py)). `off` creates no detector state and leaves default step behavior and RNG byte-identical. `warn_snapshot` evaluates finite step loss against a per-timestep-bucket EMA and global gradient-norm EMA before `optimizer.step()`, writes a compact JSON diagnostic snapshot under `<logging.output_dir>/spike_snapshots` on spikes without poisoning the EMA baseline, and continues training. `rerun_once` additionally captures pre-accumulation rollback state (Torch RNG, trainable gradients, cached microbatches for the `grad_accum` window, and reversible hooks) and replays the accumulated window once before applying `optimizer.step()` at most once; incompatible stateful or streaming paths fail closed into `warn_snapshot` with a `step.spike_rerun_unavailable` event.
+
+### `loss_spike_zscore_threshold`
+
+- **Type:** float
+- **Default:** `6.0`
+- **Allowed / range:** finite float `> 0`; booleans are rejected
+
+Positive per-timestep-bucket loss z-score threshold above which `training.loss_spike_detection` flags a step as a loss spike after warmup ([`runtime/loss_spike.py`](mirai/core/training/runtime/loss_spike.py)).
+
+### `loss_spike_grad_norm_multiplier`
+
+- **Type:** float
+- **Default:** `5.0`
+- **Allowed / range:** finite float `> 0`; booleans are rejected
+
+Positive multiplier over the accepted global gradient-norm EMA above which `training.loss_spike_detection` flags a gradient-norm spike after warmup ([`runtime/loss_spike.py`](mirai/core/training/runtime/loss_spike.py)).
+
+### `loss_spike_warmup_steps`
+
+- **Type:** int
+- **Default:** `20`
+- **Allowed / range:** integer `>= 1`; booleans are rejected
+
+Minimum accepted observations per timestep bucket (for loss z-score) and globally (for gradient norm) before `training.loss_spike_detection` triggers finite spike alarms ([`runtime/loss_spike.py`](mirai/core/training/runtime/loss_spike.py)).
+
+### `loss_spike_timestep_buckets`
+
+- **Type:** int
+- **Default:** `8`
+- **Allowed / range:** integer `>= 1`; booleans are rejected
+
+Number of fixed normalized diffusion timestep/sigma buckets tracked by `training.loss_spike_detection` so high-noise and low-noise steps maintain separate loss EMA baselines ([`runtime/loss_spike.py`](mirai/core/training/runtime/loss_spike.py)).
 
 ### `moe_expert_touch_guard`
 
@@ -5187,6 +5260,21 @@ LongCat Equation 9 telemetry uses the task loss before auxiliary objectives are 
 - `moe_balance_grad_ratio_alarm` — `1` when the ratio reaches `moe_balance_grad_ratio_threshold`.
 - `moe_phi_balance_grad_ratio*` — the same per-objective breakdown when phi-balancing is active.
 
+### Routing canaries (`model.params.moe_routing_canaries = true`; default off)
+
+Additional detached silent-failure telemetry. Keys are absent when the gate or provider support is absent.
+
+- `moe_expert_output_norm_max_over_median` / `moe_expert_output_norm_min_over_median` — layer-mean extrema of executed expert output-norm means divided by their observed-expert median. Zero medians use a finite smallest-normal denominator; empty coverage reports finite neutral zeros.
+- `moe_expert_output_norm_coverage` — fraction of experts with at least one observed execution.
+- `moe_combine_weight_l2_norm` / `moe_combine_weight_sum` — token-wise mean `sqrt(sum(w^2))` and `sum(w)` over realized combine weights.
+- `moe_max_tokens_per_expert` — maximum dropless assigned slots in any expert, counted in int64.
+- `moe_gate_max1_over_max2` — mean ratio of the largest to second-largest positive gate weight. Rows with no positive gate use the neutral finite ratio `1.0`; zero or near-zero positive denominators are capped at finite fp32 range rather than producing infinity.
+- `moe_fp32_routing_flip_rate` — fraction of deterministic sampled, non-tied tokens whose top-k expert set changes between active-precision and fp32 logits on the same input and optional bias.
+- `moe_fp32_routing_tie_fraction` — fraction of sampled tokens tied at the top-k boundary in either precision; tied tokens are excluded from the flip denominator.
+- `moe_max_vio_microbatch` / `moe_max_vio_global` — `max(count)/mean(count)-1` for the current microbatch and gradient-accumulation window, using int64/fp32/fp64 count accumulation only.
+- `moe_activation_outlier_tail_fraction` — read-only fraction of finite activation elements with magnitude above the configured diagnostic threshold. The tensor is never mutated.
+
+
 ### Routing-health pack (`model.params.moe_routing_health = true`; default off)
 
 Detached per-step alarms from visual-DiT routing diagnosis and router-adaptation guardrails. Absent unless the opt-in gate is set. Owners: [`mirai/core/moe/monitoring/health.py`](mirai/core/moe/monitoring/health.py) and [`mirai/core/moe/monitoring/drift.py`](mirai/core/moe/monitoring/drift.py).
@@ -5735,6 +5823,14 @@ checkpoints fail. GPU peak and gradient behavior can be checked with the
 Enabling or disabling TapeSAC when resuming an existing training checkpoint is
 a policy mismatch and is rejected before loading model state.
 
+### `tape_sac_recompute_moe_act`
+
+- **Type:** bool
+- **Default:** `False`
+- **Allowed / range:** boolean; requires `memory.activation_checkpointing_policy = "tape_sac"`
+
+Experimental opt-in extension of the TapeSAC replay-safe operator allowlist to include verified pure normalization and gated-MLP activation primitives (`native_layer_norm`, `layer_norm`, `rms_norm`, `rsqrt`, `mean`, `var_mean`, `sum`, `sqrt`, `clamp`) without async host offloading ([`residency/tape_sac.py`](mirai/core/training/residency/tape_sac.py)). `False` preserves the default TapeSAC allowlist and checkpoint payload unchanged. Changing this setting across checkpoint resume fails closed.
+
 MoE / quantization memory features. Each is capability-gated per family in
 [`runtime/trainer.py`](mirai/core/training/runtime/trainer.py) and rejected (not silently ignored) for families that do not
 implement it.
@@ -5838,6 +5934,23 @@ Prebuilt packed compressed-weight state path; requires the matching `frozen_weig
 - **Allowed / range:** schema-v1 or schema-v2 JSON; requires frozen expert quantization
 
 Optional mixed-precision expert plan. Schema v1 preserves one format per physical expert across w1/w2/w3. Schema v2 assigns each `(module, expert, projection)` independently from measured imatrix-weighted reconstruction error and exact packed byte cost; it verifies complete topology and the exact floating source-weight fingerprint before quantization. Heterogeneous projections retain native packed buffers, BF16 candidates use frozen buffers, and backward re-materializes frozen weights instead of retaining a dense copy in autograd ([`precision.py`](mirai/core/models/compressed_weights/execution/mixed_precision.py), [`mixed_precision.py`](mirai/core/models/compressed_weights/execution/mixed_precision.py)).
+
+### `expert_ptq_rare_audit`
+
+- **Type:** bool
+- **Default:** `False`
+- **Allowed / range:** —
+
+Experimental report-only rare-expert PTQ degradation audit for `imatrix`, `alphaq`, and `contrast` expert-precision calibration. The audit correlates the selected plan's realized per-expert quantization error with routed calibration token counts, uses optional independent clip/sample counts when supplied, and explicitly marks zero-coverage experts as `unobserved` rather than treating missing evidence as zero error. Reports include observed/unobserved/rare counts, rare-to-common error ratio when defined, tie-aware Kendall agreement, deterministic bounded per-expert entries, and any fallback promotions. `False` preserves the existing report schema exactly unless `expert_ptq_min_calibration_tokens` is positive.
+
+### `expert_ptq_min_calibration_tokens`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** integer `>= 0`; booleans are rejected
+
+Minimum routed-calibration coverage fallback for expert PTQ planning. `0` is report-only: no assignment is forced by coverage. A positive value promotes every expert with strictly fewer observed calibration tokens (including zero-coverage experts) to the deterministic highest-precision candidate format before allocation. Candidate ordering uses bit width, then measured stored bytes when available, then the explicit candidate order. Promotions are recorded in the audit report and an infeasible byte budget fails explicitly rather than silently weakening the floor.
+
 
 ### `expert_input_scale_path`
 

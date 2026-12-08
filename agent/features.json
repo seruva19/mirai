@@ -9400,6 +9400,205 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "magi2_inference_decoupled_topk",
+      "kind": "routing_topology",
+      "owner": "mirai/core/models/magi2_preview/inference_topk.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "held_out_evidence",
+        "documentation"
+      ],
+      "symbols": [
+        "Magi2InferenceTopKSchedule",
+        "Magi2InferenceTopKLayerTelemetry",
+        "parse_moe_inference_topk_schedule"
+      ],
+      "config_keys": [
+        "inference.moe_inference_topk",
+        "inference.moe_inference_norm_topk",
+        "inference.moe_inference_topk_schedule"
+      ],
+      "disabled_config": {
+        "inference.moe_inference_topk": 0,
+        "inference.moe_inference_norm_topk": 0,
+        "inference.moe_inference_topk_schedule": ""
+      },
+      "contract_paths": [
+        "tests/test_magi2_inference_decoupled_topk.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Inference-decoupled MAGI-2 top-k",
+      "readme_claims": [],
+      "provenance": "https://github.com/SandAI-org/MAGI-2-preview",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "moe_routing_canaries",
+      "kind": "monitoring",
+      "owner": "mirai/core/moe/monitoring/health.py",
+      "check": "moe_routing",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "TimestepBucketMetricAccumulator",
+        "activation_outlier_tail_fraction",
+        "combine_weight_scale_metrics",
+        "expert_output_norm_ratios",
+        "fp32_routing_flip_rate",
+        "load_max_violation",
+        "max_tokens_per_expert"
+      ],
+      "config_keys": [
+        "model.params.moe_routing_canaries"
+      ],
+      "disabled_config": {
+        "model.params.moe_routing_canaries": false
+      },
+      "contract_paths": [
+        "tests/test_moe_canaries_and_ptq_audit.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Experimental routing canaries",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "rare_expert_ptq_degradation_audit",
+      "kind": "artifact_transform",
+      "owner": "mirai/core/moe/calibration/contrast_precision.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "audit_rare_expert_ptq_degradation",
+        "apply_min_calibration_coverage_fallback",
+        "highest_precision_candidate_format"
+      ],
+      "config_keys": [
+        "memory.expert_ptq_rare_audit",
+        "memory.expert_ptq_min_calibration_tokens"
+      ],
+      "disabled_config": {
+        "memory.expert_ptq_rare_audit": false,
+        "memory.expert_ptq_min_calibration_tokens": 0
+      },
+      "contract_paths": [
+        "tests/test_moe_canaries_and_ptq_audit.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Rare-expert PTQ audit",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "tape_sac_recompute_moe_act",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/tape_sac.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "_MOE_ACT_PURE_OPS",
+        "TapeSACController",
+        "make_tape_sac_controller"
+      ],
+      "config_keys": [
+        "memory.tape_sac_recompute_moe_act"
+      ],
+      "disabled_config": {
+        "memory.tape_sac_recompute_moe_act": false
+      },
+      "contract_paths": [
+        "tests/test_tape_sac_moe_act_and_loss_spike.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/residency/selective_checkpoint.py",
+      "readme_claim": "TapeSAC MoE activation recompute",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "timestep_loss_spike_guard",
+      "kind": "runtime_guard",
+      "owner": "mirai/core/training/runtime/loss_spike.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "LossSpikeConfig",
+        "LossSpikeDecision",
+        "TimestepLossSpikeDetector",
+        "StepRollbackState",
+        "capture_step_rollback_state",
+        "restore_step_rollback_state"
+      ],
+      "config_keys": [
+        "training.loss_spike_detection",
+        "training.loss_spike_zscore_threshold",
+        "training.loss_spike_grad_norm_multiplier",
+        "training.loss_spike_warmup_steps",
+        "training.loss_spike_timestep_buckets"
+      ],
+      "disabled_config": {
+        "training.loss_spike_detection": "off",
+        "training.loss_spike_zscore_threshold": 6.0,
+        "training.loss_spike_grad_norm_multiplier": 5.0,
+        "training.loss_spike_warmup_steps": 20,
+        "training.loss_spike_timestep_buckets": 8
+      },
+      "contract_paths": [
+        "tests/test_tape_sac_moe_act_and_loss_spike.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Timestep-aware loss-spike guard",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
     }
   ]
 }

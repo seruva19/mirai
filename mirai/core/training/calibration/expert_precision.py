@@ -23,6 +23,10 @@ from mirai.core.moe.calibration.precision import allocate_tensor_precision
 from mirai.core.moe.calibration.precision import RouterNormExpertEvidence
 from mirai.core.moe.calibration.precision import router_norm_precision_floors
 from mirai.core.moe.calibration.router_repair import router_tensor_fingerprint
+from mirai.core.moe.calibration.contrast_precision import (
+    apply_min_calibration_coverage_fallback,
+    audit_rare_expert_ptq_degradation,
+)
 from mirai.core.training.lifecycle.training_step_pre import (
     _build_training_batch_factory,
 )
@@ -51,9 +55,10 @@ class ExpertPrecisionCalibrationRunReport:
     modules: dict[str, dict[str, Any]]
     calibration_mode: str = "imatrix"
     spectral_gamma: float = 0.0
+    rare_expert_ptq_audit: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "status": "ok",
             "output": self.output_path,
             "calibration_steps": self.calibration_steps,
@@ -66,6 +71,9 @@ class ExpertPrecisionCalibrationRunReport:
             "calibration_mode": self.calibration_mode,
             "spectral_gamma": self.spectral_gamma,
         }
+        if self.rare_expert_ptq_audit is not None:
+            payload["rare_expert_ptq_audit"] = self.rare_expert_ptq_audit
+        return payload
 
 
 def _normalize_targets(
@@ -388,6 +396,7 @@ def run_expert_precision_calibration_session(
             protected_fraction=protected_fraction,
             minimum_format=protected_format,
         )
+    router_norm_floor_keys = set(floors)
     source_fingerprint = router_tensor_fingerprint(
         _source_tensors(targets, include_router=bool(floors))
     )
@@ -399,6 +408,7 @@ def run_expert_precision_calibration_session(
     )
 
     rows: list[TensorPrecisionEvidence] = []
+    calibration_token_counts: dict[str, dict[int, int]] = {}
     if gate == "imatrix":
         trainer = session.trainer
         rng = getattr(session, "rng", None)
@@ -448,6 +458,12 @@ def run_expert_precision_calibration_session(
                         target.host.clear_importance_calibration_observer()
                 for target in group:
                     evidence = accumulators.pop(target.name).evidence(copy=False)
+                    calibration_token_counts[target.name] = {
+                        expert_id: int(count)
+                        for expert_id, count in enumerate(
+                            torch.as_tensor(evidence.observation_counts["w1"]).tolist()
+                        )
+                    }
                     rows.extend(_measurement_evidence(
                         {target.name: target}, {target.name: evidence}, formats=formats,
                     ))
@@ -469,6 +485,27 @@ def run_expert_precision_calibration_session(
             formats=formats,
             gamma=float(spectral_gamma),
         )
+        calibration_token_counts = {
+            name: {expert_id: 0 for expert_id in range(target.num_experts)}
+            for name, target in targets.items()
+        }
+    min_calibration_tokens = int(
+        getattr(config.memory, "expert_ptq_min_calibration_tokens", 0)
+    )
+    rare_audit_enabled = bool(
+        getattr(config.memory, "expert_ptq_rare_audit", False)
+    ) or min_calibration_tokens > 0
+    fallback_promotions: dict[str, list[dict[str, Any]]] = {}
+    if min_calibration_tokens > 0:
+        fallback = apply_min_calibration_coverage_fallback(
+            calibration_token_counts,
+            min_calibration_tokens=min_calibration_tokens,
+            candidate_formats=formats,
+            minimum_expert_formats=floors,
+        )
+        floors = dict(fallback["minimum_expert_formats"])
+        for row in fallback["fallback_promoted_experts"]:
+            fallback_promotions.setdefault(str(row["module_name"]), []).append(row)
     manifest = session.manifest
     plan = allocate_tensor_precision(
         rows,
@@ -491,7 +528,7 @@ def run_expert_precision_calibration_session(
             "router_norm_protected_experts": sorted(
                 expert_id
                 for (module_name, expert_id), _format in floors.items()
-                if module_name == name
+                if module_name == name and (module_name, expert_id) in router_norm_floor_keys
             ),
             "alpha_hill": (
                 {
@@ -507,6 +544,57 @@ def run_expert_precision_calibration_session(
         }
         for name, target in targets.items()
     }
+    if rare_audit_enabled:
+        evidence_by_key = {
+            (row.module_name, row.expert_id, row.projection): row for row in rows
+        }
+        assignment_by_key = {
+            (item.module_name, item.expert_id, item.projection): item
+            for item in plan.assignments
+        }
+        for name, target in targets.items():
+            unweighted: dict[int, float] = {}
+            weighted: dict[int, float] = {}
+            selected_formats: dict[int, tuple[str, ...]] = {}
+            for expert_id in range(target.num_experts):
+                raw_total = 0.0
+                weighted_total = 0.0
+                formats_by_projection: list[str] = []
+                for projection in ("w1", "w2", "w3"):
+                    evidence = evidence_by_key[(name, expert_id, projection)]
+                    assignment = assignment_by_key[(name, expert_id, projection)]
+                    raw_total += float(evidence.format_error[assignment.quant_format])
+                    weighted_total += float(assignment.weighted_error)
+                    formats_by_projection.append(assignment.quant_format)
+                unweighted[expert_id] = raw_total
+                weighted[expert_id] = weighted_total
+                selected_formats[expert_id] = tuple(formats_by_projection)
+            counts = calibration_token_counts.get(
+                name, {expert_id: 0 for expert_id in range(target.num_experts)}
+            )
+            audit = audit_rare_expert_ptq_degradation(
+                unweighted,
+                counts,
+                gate_weighted_quant_error=weighted,
+                selected_formats=selected_formats,
+                rare_token_threshold=(
+                    float(min_calibration_tokens) if min_calibration_tokens > 0 else None
+                ),
+            )
+            audit["fallback_promoted_experts"] = fallback_promotions.get(name, [])
+            modules[name]["rare_expert_ptq_audit"] = audit
+    audit_summary = None
+    if rare_audit_enabled:
+        audit_summary = {
+            "modules": {
+                name: row["rare_expert_ptq_audit"]
+                for name, row in modules.items()
+                if "rare_expert_ptq_audit" in row
+            },
+            "fallback_promoted_experts": [
+                row for rows in fallback_promotions.values() for row in rows
+            ],
+        }
     return ExpertPrecisionCalibrationRunReport(
         output_path=str(output),
         calibration_steps=steps if gate == "imatrix" else 0,
@@ -518,6 +606,7 @@ def run_expert_precision_calibration_session(
         modules=modules,
         calibration_mode=gate,
         spectral_gamma=resolved_gamma,
+        rare_expert_ptq_audit=audit_summary,
     )
 
 

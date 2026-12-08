@@ -51,6 +51,8 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
 
+from mirai.core.moe.monitoring.health import load_max_violation
+
 
 MOE_BALANCE_SCOPES = ("microbatch", "global_batch")
 
@@ -90,16 +92,42 @@ class GlobalBatchLoadAccumulator:
 
     def __init__(self) -> None:
         self._counts: dict[str, Any] = {}
+        self._microbatch_counts: dict[str, Any] = {}
 
     def reset(self) -> None:
         """Clear the window (call at each optimizer-step boundary)."""
         self._counts = {}
+        self._microbatch_counts = {}
 
     def accumulate(self, key: str, counts: Any) -> None:
         """Add one micro-batch's per-expert counts to the window for ``key``."""
         value = counts.detach().float()
+        if value.dtype not in (torch.float32, torch.float64):
+            value = value.to(torch.float32)
         previous = self._counts.get(key)
         self._counts[key] = value.clone() if previous is None else previous + value
+        self._microbatch_counts[key] = value.clone()
+
+    def counts(self, key: str, *, microbatch: bool = False) -> Any:
+        """Detached copy of accumulated or latest-microbatch counts for ``key``."""
+        source = self._microbatch_counts if microbatch else self._counts
+        value = source.get(key)
+        return None if value is None else value.clone()
+
+    def max_violations(self, key: str) -> dict[str, float]:
+        """Micro-batch and accumulation-window MaxVio values for ``key``."""
+        microbatch = self._microbatch_counts.get(key)
+        accumulated = self._counts.get(key)
+        if microbatch is None or accumulated is None:
+            raise KeyError(f"Global-batch accumulator has no counts for {key!r}.")
+        return {
+            "moe_max_vio_microbatch": load_max_violation(microbatch),
+            "moe_max_vio_global": load_max_violation(accumulated),
+        }
+
+    def max_violation_metrics(self, key: str) -> dict[str, float]:
+        """Alias with the explicit metric-oriented name used by telemetry wiring."""
+        return self.max_violations(key)
 
     def has(self, key: str) -> bool:
         return key in self._counts
