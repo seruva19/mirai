@@ -2482,11 +2482,16 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         adapters = getattr(module, "_mirai_expert_lora", None)
         adapters = {} if adapters is None else dict(adapters.items())
         state = RelayAdapterState.capture(adapters.values(), allowed_types=(Magi2ExpertLoRA,))
-        snapshot, packed = snapshot_packed_buffers(store, buffer_prefixes=("W_gate_", "W_up_", "W_down_"), attributes=(
-            "num_groups", "_blocksize", "_meta", "_shapes", "_dtypes", "expert_weight_access",
-            "expert_dequant_chunk_size", "quant_format", "native_nvfp4_layout", "nvfp4_scale_rule",
-            "expected_shapes",
-        ))
+        snapshot, packed = snapshot_packed_buffers(
+            store,
+            buffer_prefixes=("W_gate_", "W_up_", "W_down_", "learned_rotation_"),
+            attributes=(
+                "num_groups", "_blocksize", "_meta", "_shapes", "_dtypes", "expert_weight_access",
+                "expert_dequant_chunk_size", "quant_format", "native_nvfp4_layout", "nvfp4_scale_rule",
+                "expected_shapes", "fused_iq1", "rotation_mode", "rotation_group_size",
+                "learned_rotation_fingerprint",
+            ),
+        )
         forward_backend, dx_backend = self._resolve(x_heads.device, module)
         executor = _Magi2RelayExecutor(
             snapshot, adapters, state, forward_backend, dx_backend, self.activation_backend,
