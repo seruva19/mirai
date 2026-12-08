@@ -904,6 +904,9 @@ class PackedStreamWaveArenaAndZeroCopyTests(unittest.TestCase):
 
         reader._read_aligned = fake_read_aligned
         try:
+            self.assertTrue(reader.supports_zero_copy_window(0, 4096))
+            self.assertFalse(reader.supports_zero_copy_window(128, 4096))
+            self.assertFalse(reader.supports_zero_copy_window(0, 1024))
             aligned_dst = allocate_aligned_uint8_tensor(4096, alignment=4096)
             got = reader.readinto(memoryview(aligned_dst.numpy()), 0)
             self.assertEqual(got, 4096)

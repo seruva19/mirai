@@ -624,6 +624,10 @@ class MultiModalityRMSNorm(nn.Module):
                 weight_bias=self.weight_bias,
                 out_dtype=out_dtype,
             )
+        if _use_training_math() or torch.is_grad_enabled():
+            impl = getattr(self._forward_multi_experts_torch_impl, "__wrapped__", None)
+            if impl is not None:
+                return impl(self, x, modality_dispatcher, target_dtype)
         return self._forward_multi_experts_torch_impl(
             x, modality_dispatcher, target_dtype
         )
@@ -670,6 +674,10 @@ class MultiModalityRMSNorm(nn.Module):
                 weight_bias=self.weight_bias,
                 out_dtype=out_dtype,
             )
+        if _use_training_math() or torch.is_grad_enabled():
+            impl = getattr(self._forward_single_expert_torch_impl, "__wrapped__", None)
+            if impl is not None:
+                return impl(self, x, target_dtype)
         return self._forward_single_expert_torch_impl(x, target_dtype)
 
     @torch.compile(dynamic=True, fullgraph=False)
@@ -2677,7 +2685,12 @@ class MLP(nn.Module):
     ) -> torch.Tensor:
         x = self.pre_norm(x, modality_dispatcher=modality_dispatcher)
         x = self.up_gate_proj(x, modality_dispatcher=modality_dispatcher)
-        x = self.activation_func(x)
+        act_fn = (
+            getattr(self.activation_func, "__wrapped__", self.activation_func)
+            if (_use_training_math() or torch.is_grad_enabled())
+            else self.activation_func
+        )
+        x = act_fn(x)
         x = self.down_proj(x, modality_dispatcher=modality_dispatcher)
         return x
 
@@ -3165,7 +3178,12 @@ class MultiHeadMoELayer(nn.Module):
             norm_output, modality_dispatcher=modality_dispatcher
         )
         x = torch.concat([x1, x2], dim=-1)
-        x = self.activation_func(x)
+        act_fn = (
+            getattr(self.activation_func, "__wrapped__", self.activation_func)
+            if (_use_training_math() or torch.is_grad_enabled())
+            else self.activation_func
+        )
+        x = act_fn(x)
         x1, x2 = x.split(
             [
                 self.config.shared_expert_intermediate_sizes,

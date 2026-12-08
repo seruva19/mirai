@@ -544,3 +544,44 @@ def test_magi2_esft_capture_ignores_unrelated_hooks_and_clears_on_exception():
     assert getattr(module, "last_top_indices", None) is None
     assert getattr(module, "last_top_scores", None) is None
     assert not getattr(module, "_mirai_esft_capture_active", False)
+
+
+def test_magi2_rms_norm_and_fp8_activation_compression_under_non_reentrant_checkpoint() -> None:
+    from torch.utils.checkpoint import checkpoint
+    from mirai.core.training.residency.activation_compression import (
+        activation_compression_context,
+    )
+    from mirai.vendors.magi2_preview.model.magi2_preview import (
+        MultiModalityRMSNorm,
+        swiglu7,
+    )
+
+    norm = MultiModalityRMSNorm(dim=16, num_patterns=2, num_modality=1, backend="torch")
+    proj = torch.nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
+    down = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+
+    def block(hidden: torch.Tensor) -> torch.Tensor:
+        normed = norm.forward_single_expert(hidden, target_dtype=torch.bfloat16).flatten(-2)
+        act_fn = getattr(swiglu7, "__wrapped__", swiglu7)
+        return down(act_fn(proj(normed)))
+
+    # Exercise >8 distinct shapes and dtypes across non-reentrant checkpointing
+    # and blockwise FP8 saved-tensor compression without triggering dynamo
+    # recompile-limit fallback mismatches between forward and recompute.
+    for idx in range(10):
+        dtype = torch.bfloat16 if idx % 2 == 0 else torch.float32
+        x = torch.randn(4 + idx, 2, 16, dtype=dtype, requires_grad=True)
+        norm.zero_grad(set_to_none=True)
+        proj.zero_grad(set_to_none=True)
+        down.zero_grad(set_to_none=True)
+        with activation_compression_context(
+            enabled=True,
+            rank=8,
+            min_bytes=0,
+            codec="fp8_e4m3_block",
+            block_size=64,
+        ):
+            out = checkpoint(block, x, use_reentrant=False)
+        out.float().pow(2).mean().backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        assert proj.weight.grad is not None and torch.isfinite(proj.weight.grad).all()

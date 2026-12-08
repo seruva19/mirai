@@ -3058,7 +3058,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         return predict
 
     def _paired_preview_forward(self, model_input, first_proxy, second_proxy):
-        with self._inference_decoupled_topk_timestep(model_input.t):
+        timestep_ctx_fn = getattr(self, "_inference_decoupled_topk_timestep", None)
+        timestep_ctx = timestep_ctx_fn(model_input.t) if callable(timestep_ctx_fn) else nullcontext()
+        with timestep_ctx:
             first, second = self.transformer.forward_pair(
                 first_proxy.process_input(Magi2PreviewPipeline._preview_branch_input(model_input, 0)),
                 second_proxy.process_input(Magi2PreviewPipeline._preview_branch_input(model_input, 1)),

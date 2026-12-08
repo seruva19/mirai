@@ -218,7 +218,14 @@ class DirectPackedShardReader:
     def supports_zero_copy_window(self, offset: int, nbytes: int) -> bool:
         if not getattr(self, "_zero_copy_reads", False) or int(nbytes) <= 0:
             return False
-        window = self.alignment.aligned_window(int(offset), int(nbytes))
+        from .packed_storage_alignment import plan_aligned_read
+
+        window = plan_aligned_read(
+            offset=int(offset),
+            nbytes=int(nbytes),
+            file_size=self.alignment.file_size,
+            alignment_bytes=self.alignment.alignment_bytes,
+        )
         return window.payload_offset == 0 and window.read_bytes == int(nbytes)
 
     def _record_zero_copy(self, nbytes: int) -> None:
