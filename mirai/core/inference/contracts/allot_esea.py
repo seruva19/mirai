@@ -52,6 +52,9 @@ def make_case(device, mode):
                 moe_intermediate_size=20, score_func="softmax", norm_topk_prob=True,
                 n_group=1, topk_group=1, routed_scaling_factor=1.0, n_shared_experts=0,
             )
+            with torch.no_grad():
+                for param in self.ffn.parameters():
+                    param.normal_(std=0.05)
 
     class Transformer(torch.nn.Module):
         def __init__(self):
