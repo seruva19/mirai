@@ -178,29 +178,41 @@ health telemetry alone is not promotion evidence
 
 ### Model family admission gate
 
-Mirai is primarily a single-GPU adapter trainer; inference support follows
-trainable families rather than driving admission on its own. A candidate model
-family may enter the supported surface only when all five criteria hold:
+Mirai is primarily a single-GPU adapter trainer for native dynamic sparse-MoE
+video diffusion models. A candidate model family may enter the supported
+surface through the **trainable track** (all five criteria below) or, narrowly,
+through the **inference-only sparse-MoE track**:
 
 1. **Dynamic sparse-MoE video denoiser:** the main video denoiser FFN contains a
    learned, data-dependent router verified against the model graph or checkpoint
    trace. No minimum expert count or active-parameter ratio is imposed; dense
    denoisers, timestep-split checkpoint schedules without a learned router, and
    models whose MoE blocks live only in text encoders or planners do not qualify.
-2. **Trainable open checkpoint:** an undistilled base or teacher denoiser
-   checkpoint is publicly available under terms permitting fine-tuning and native
-   local execution, with a reproducible reference for numerical parity.
-   Inference-only families are not admitted; distilled few-step checkpoints are
-   allowed only as optional inference variants within an already admitted
-   trainable family.
-3. **Supported offline adapter objective:** adapters can be trained on offline
-   recorded media with a diffusion or rectified-flow objective (including
-   chunk-level Diffusion Forcing) without requiring a live simulator, RL loop, or
-   multi-copy distillation (such as DMD or Self-Forcing) on a single GPU.
-4. **Verified single-GPU training cycle (SM80+):** the full cycle
+2. **Trainable open checkpoint (or explicit inference-only sparse-MoE track):**
+   on the trainable track, a checkpoint that preserves the continuous
+   `t ∈ [0, 1]` denoising trajectory (an undistilled base/teacher, a
+   guidance-distilled / CFG-distilled model, an SFT/alignment post-trained
+   model, or a frozen quantized checkpoint of one) is publicly available under
+   terms permitting fine-tuning and native local execution, with a reproducible
+   reference for numerical parity; step-distilled few-step checkpoints are
+   optional inference variants within that family. A step-distilled few-step
+   dynamic sparse-MoE video denoiser lacking a public continuous-trajectory
+   base checkpoint may enter only as an explicitly labeled **inference-only**
+   family when upstream execution targets multi-GPU setups without a single-GPU
+   packed/streamed MoE path, license and territorial terms are documented in
+   `model_support/<family>.md`, and training entry points fail closed unless a
+   verified training objective is separately admitted.
+3. **Supported offline adapter objective (trainable track):** adapters can be
+   trained on offline recorded media with a diffusion or rectified-flow
+   objective (including chunk-level Diffusion Forcing) without requiring a live
+   simulator, RL loop, or multi-copy distillation (such as DMD or Self-Forcing)
+   on a single GPU.
+4. **Verified single-GPU cycle (SM80+):** on the trainable track, the full cycle
    (`train -> save -> load in a clean process -> verify`) passes on a single
-   declared CUDA SM80+ GPU with measured peak VRAM, host RAM, and step latency
-   (no multi-GPU requirement and no real-time SLA).
+   declared CUDA SM80+ GPU with measured peak VRAM, host RAM, and step latency;
+   on the inference-only track, the native single-GPU inference cycle matches
+   the upstream reference numerically with measured peak VRAM, host RAM, and
+   latency (no multi-GPU requirement and no real-time SLA).
 5. **Generative backbone boundary:** Mirai integrates only the generative
    denoiser, VAE, and conditioning encoders. External application stacks (game
    engines, coding or planning agents, dialogue state machines) remain outside
@@ -210,7 +222,9 @@ family may enter the supported surface only when all five criteria hold:
 For a model family, vendor only runtime-used attributed native modules, implement
 `NativeVideoPipeline`, register one `ModelFamilyProvider`, declare capabilities,
 keep prompt/latent/VAE semantics family-owned, add `configs/<family>/`, and prove
-one native train step. Core orchestration must not acquire a family-name branch.
+one native train step (or, on the inference-only track, one native single-GPU
+inference parity check with fail-closed training guards). Core orchestration
+must not acquire a family-name branch.
 
 For an optional feature, create one typed owner, add a default-preserving config
 gate, validate incompatible combinations, integrate through a stable contract,
