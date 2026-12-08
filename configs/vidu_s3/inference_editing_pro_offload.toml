@@ -30,12 +30,10 @@ cache_frames = 7
 [inference]
 task = "video_to_video"
 denoising_strength = 1.0
-stage_text_encoder_before_denoiser = true
-stage_vae_after_denoiser = true
-
-[training]
 blocks_to_swap = 29
 block_swap_mode = "async"
+stage_text_encoder_before_denoiser = true
+stage_vae_after_denoiser = true
 
 [memory]
 weight_residency_strategy = "block_swap"
