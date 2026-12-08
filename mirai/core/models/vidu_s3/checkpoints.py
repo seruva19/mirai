@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import re
@@ -124,14 +125,16 @@ def backbone_config_from_checkpoint_dict(
     dense_ffn = int(payload.get("ffn_hidden_size", payload.get("dense_ffn_dim", 24576)))
     cond_ffn_raw = payload.get("condition_ffn_hidden_size")
     cond_ffn = None if cond_ffn_raw is None else int(cond_ffn_raw)
-    raw_patch = payload.get("patch_size", (1, 2, 2))
+    raw_patch = payload.get("patch_size", (1, 1, 1))
     patch_size = (int(raw_patch[0]), int(raw_patch[1]), int(raw_patch[2]))
     raw_euler = payload.get("euler_timesteps", (1.0, 0.75, 0.0))
     euler_timesteps = tuple(float(t) for t in raw_euler)
     router_hidden = payload.get("router_hidden")
+    caption_length_raw = payload.get("caption_length")
+    caption_length = None if caption_length_raw is None else int(caption_length_raw)
     resolved_sink = int(payload.get("sink_frames", 1)) if sink_frames is None else int(sink_frames)
     resolved_cache = int(payload.get("cache_frames", 7)) if cache_frames is None else int(cache_frames)
-    return ViduS3BackboneConfig(
+    kwargs: dict[str, Any] = dict(
         hidden_size=hidden_size,
         num_heads=num_heads,
         head_dim=head_dim,
@@ -152,6 +155,9 @@ def backbone_config_from_checkpoint_dict(
         attention_backend=str(attention_backend),
         router_hidden=None if router_hidden is None else int(router_hidden),
     )
+    if caption_length is not None and "caption_length" in ViduS3BackboneConfig.__dataclass_fields__:
+        kwargs["caption_length"] = caption_length
+    return ViduS3BackboneConfig(**kwargs)
 
 
 def refiner_config_from_checkpoint_dict(
@@ -165,9 +171,9 @@ def refiner_config_from_checkpoint_dict(
     hidden_size = int(payload.get("hidden_size", 4096))
     num_heads = int(payload.get("num_attention_heads", payload.get("num_heads", 32)))
     head_dim = int(payload.get("head_dim", hidden_size // max(num_heads, 1)))
-    raw_patch = payload.get("patch_size", (1, 2, 2))
+    raw_patch = payload.get("patch_size", (1, 1, 1))
     patch_size = (int(raw_patch[0]), int(raw_patch[1]), int(raw_patch[2]))
-    return ViduS3RefinerConfig(
+    kwargs: dict[str, Any] = dict(
         hidden_size=hidden_size,
         num_heads=num_heads,
         head_dim=head_dim,
@@ -181,6 +187,9 @@ def refiner_config_from_checkpoint_dict(
         int8_group_size=int(payload.get("int8_group_size", 64)),
         attention_backend=str(attention_backend),
     )
+    if "mlp_fc1_int8_group_size" in ViduS3RefinerConfig.__dataclass_fields__:
+        kwargs["mlp_fc1_int8_group_size"] = int(payload.get("mlp_fc1_int8_group_size", 128))
+    return ViduS3RefinerConfig(**kwargs)
 
 
 def resolve_published_source_key(model_key: str) -> tuple[str, int | None]:
@@ -278,6 +287,9 @@ def _validate_and_assign_state(
             if rank is not None:
                 if source.ndim == len(target.shape) + 1 and rank < source.shape[0]:
                     source = source[rank]
+                elif pub_key.endswith(".inv_smooth") and tuple(source.shape) == tuple(target.shape):
+                    # Published column-split W4A8 projections share unsharded inv_smooth across TP ranks.
+                    source = source.clone()
                 else:
                     raise ViduS3CheckpointError(
                         f"Published TP tensor '{pub_key}' shape {tuple(source.shape)} "
@@ -377,6 +389,7 @@ def materialize_block_to_disk_shard(block: torch.nn.Module, shard_path: Path) ->
             owner._parameters[name] = torch.nn.Parameter(tensor, requires_grad=False)
         else:
             owner._buffers[name] = tensor
+    gc.collect()
     return shard_path
 
 
@@ -417,6 +430,30 @@ def load_vidu_s3_backbone(
 
     offload_root = Path(stream_disk_dir).expanduser() if stream_disk_dir is not None else None
     for block_idx, block in enumerate(model.vidu_blocks):
+        shard_path = offload_root / f"block_{block_idx:04d}.safetensors" if offload_root is not None else None
+        if shard_path is not None and shard_path.is_file():
+            entries = _iter_residency_tensors(block)
+            try:
+                mapped = load_file(str(shard_path), device="cpu")
+            except Exception:
+                mapped = None
+            if (
+                mapped is not None
+                and len(mapped) == len(entries)
+                and all(
+                    f"tensor_{idx:06d}" in mapped
+                    and tuple(mapped[f"tensor_{idx:06d}"].shape) == tuple(ref.shape)
+                    and mapped[f"tensor_{idx:06d}"].dtype == ref.dtype
+                    for idx, (_, _, _, ref) in enumerate(entries)
+                )
+            ):
+                for idx, (owner, name, is_param, _) in enumerate(entries):
+                    tensor = mapped[f"tensor_{idx:06d}"]
+                    if is_param:
+                        owner._parameters[name] = torch.nn.Parameter(tensor, requires_grad=False)
+                    else:
+                        owner._buffers[name] = tensor
+                continue
         prefix = f"{block_prefix_base}{block_idx}."
         block_keys = [f"{prefix}{rel}" for rel in block.state_dict().keys()]
         block_tensors = _load_keys_from_spec(spec, block_keys)
@@ -424,8 +461,8 @@ def load_vidu_s3_backbone(
             block, block_tensors, prefix=prefix, allow_tp_deshard=allow_deshard
         )
         del block_tensors
-        if offload_root is not None:
-            materialize_block_to_disk_shard(block, offload_root / f"block_{block_idx:04d}.safetensors")
+        if shard_path is not None:
+            materialize_block_to_disk_shard(block, shard_path)
 
     if offload_root is None and torch.device(device).type != "cpu":
         model.to(device=device)

@@ -12,9 +12,9 @@ from torch.nn import functional as F
 
 from mirai.core.models.attention_backends import dispatch_attention
 
-from .backbone import _AdaLN, _FinalLayer, _PatchEmbedding, _TimestepEmbedding, _modulate
+from .backbone import _AdaLN, _FinalLayer, _PatchEmbedding, _TimestepEmbedding, _rms_norm
 from .ops import GroupInt8Linear
-from .rotary import _grid_rope, apply_rotary_emb_3d
+from .rotary import apply_rotary_emb_3d, build_video_rope_phases
 
 
 @dataclass
@@ -27,8 +27,9 @@ class ViduS3RefinerConfig:
     latent_channels: int = 48
     gemm_backend: str = "int8"
     int8_group_size: int = 64
+    mlp_fc1_int8_group_size: int = 128
     attention_backend: str = "auto"
-    patch_size: tuple[int, int, int] = (1, 2, 2)
+    patch_size: tuple[int, int, int] = (1, 1, 1)
     upscaler_channels: int = 256
     upscaler_blocks: int = 4
 
@@ -41,7 +42,16 @@ class ViduS3RefinerConfig:
             raise ValueError("Expected an even head_dim and hidden_size = num_heads * head_dim")
         if self.gemm_backend not in {"int8", "bf16"}:
             raise ValueError("Expected an int8 or bf16 GEMM backend")
-        if min(self.num_layers, self.ffn_dim, self.int8_group_size, self.latent_channels) < 1:
+        if (
+            min(
+                self.num_layers,
+                self.ffn_dim,
+                self.int8_group_size,
+                self.mlp_fc1_int8_group_size,
+                self.latent_channels,
+            )
+            < 1
+        ):
             raise ValueError("Refiner dimensions, layer count and group size must be positive")
 
         if len(self.patch_size) != 3 or min(self.patch_size) < 1:
@@ -60,24 +70,28 @@ class _UpscalerResidualBlock(nn.Module):
         self.conv2 = nn.Conv3d(channels, channels, 3, padding=1, **options)
 
     def forward(self, x):
-        residual = self.conv1(F.silu(self.norm1(x)))
-        return x + self.conv2(F.silu(self.norm2(residual)))
+        h = F.silu(self.norm1(self.conv1(x)))
+        return F.silu(x + self.norm2(self.conv2(h)))
+
+
+def _flatten_frames(x):
+    return x.transpose(1, 2).flatten(0, 1)
+
+
+def _unflatten_frames(x, batch, frames):
+    return x.unflatten(0, (batch, frames)).transpose(1, 2)
 
 
 class _SpatialUpsampler(nn.Module):
     def __init__(self, channels, *, device):
         super().__init__()
-        self.conv = nn.Conv3d(
-            channels,
-            4 * channels,
-            (1, 3, 3),
-            padding=(0, 1, 1),
-            device=device,
-            dtype=torch.float32,
+        self.conv = nn.Conv2d(
+            channels, 4 * channels, 3, padding=1, device=device, dtype=torch.float32
         )
 
     def forward(self, x):
-        return F.pixel_shuffle(self.conv(x).transpose(1, 2), 2).transpose(1, 2)
+        upscaled = F.pixel_shuffle(self.conv(_flatten_frames(x)), 2)
+        return _unflatten_frames(upscaled, x.shape[0], x.shape[2])
 
 
 class LatentUpscaler(nn.Module):
@@ -122,16 +136,25 @@ class LatentUpscaler(nn.Module):
             x = self.upsampler(x)
             for block in self.post_upsample_res_blocks:
                 x = block(x)
-            output = self.final_conv(x)
+            skip = F.interpolate(
+                _flatten_frames(latent.float()),
+                size=x.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+            output = self.final_conv(x) + _unflatten_frames(skip, latent.shape[0], latent.shape[2])
         return output.to(latent.dtype)
 
 
-def _refiner_linear(config, in_features, out_features, *, device, dtype):
+def _refiner_linear(config, in_features, out_features, *, device, dtype, group_size=None):
     if config.gemm_backend == "int8":
         return GroupInt8Linear(
-            in_features, out_features, group_size=config.int8_group_size, device=device
+            in_features,
+            out_features,
+            group_size=config.int8_group_size if group_size is None else group_size,
+            device=device,
         )
-    return nn.Linear(in_features, out_features, device=device, dtype=dtype)
+    return nn.Linear(in_features, out_features, bias=False, device=device, dtype=dtype)
 
 
 class _RefinerAttention(nn.Module):
@@ -146,7 +169,7 @@ class _RefinerAttention(nn.Module):
 
     def forward(self, x, rope):
         cfg = self.config
-        q, k, v = self.x_qkv(x).unflatten(-1, (3, cfg.num_heads, cfg.head_dim)).unbind(dim=-3)
+        q, k, v = self.x_qkv(x).unflatten(-1, (cfg.num_heads, 3, cfg.head_dim)).unbind(dim=-2)
         q = apply_rotary_emb_3d(self.q_layernorm(q), rope)
         k = apply_rotary_emb_3d(self.k_layernorm(k), rope)
         attended = dispatch_attention(
@@ -159,32 +182,41 @@ class _RefinerMLP(nn.Module):
     def __init__(self, config, *, device, dtype):
         super().__init__()
         hidden, width = config.hidden_size, config.ffn_dim
-        self.linear_fc1 = _refiner_linear(config, hidden, width, device=device, dtype=dtype)
+        self.linear_fc1 = _refiner_linear(
+            config,
+            hidden,
+            2 * width,
+            device=device,
+            dtype=dtype,
+            group_size=config.mlp_fc1_int8_group_size,
+        )
         self.linear_fc2 = _refiner_linear(config, width, hidden, device=device, dtype=dtype)
 
     def forward(self, x):
-        return self.linear_fc2(F.gelu(self.linear_fc1(x)))
+        gate, up = self.linear_fc1(x).chunk(2, dim=-1)
+        return self.linear_fc2((F.silu(gate.float()) * up.float()).to(x.dtype))
 
 
 class RefinerBlock(nn.Module):
     def __init__(self, config, *, device=None, dtype=None):
         super().__init__()
         hidden = config.hidden_size
-        self.x_adamod = _AdaLN(hidden, 6 * hidden, device=device, dtype=dtype)
+        self.x_adamod = _AdaLN(hidden, device=device, dtype=dtype)
         self.self_attention = _RefinerAttention(config, device=device, dtype=dtype)
         self.x_mlp = _RefinerMLP(config, device=device, dtype=dtype)
 
-    def forward(self, x, condition, rope):
-        shift, scale, gate, mlp_shift, mlp_scale, mlp_gate = (
-            self.x_adamod(condition).unsqueeze(1).chunk(6, dim=-1)
-        )
-        x = x + gate * self.self_attention(_modulate(x, shift, scale), rope)
-        return x + mlp_gate * self.x_mlp(_modulate(x, mlp_shift, mlp_scale))
+    def forward(self, x, condition, rope, *, selector=None):
+        modulation = self.x_adamod(condition, selector=selector)
+        if selector is None:
+            modulation = tuple(part.unsqueeze(1) for part in modulation)
+        attn_scale, attn_gate, mlp_scale, mlp_gate = modulation
+        x = x + _rms_norm(self.self_attention(_rms_norm(x) * attn_scale, rope)) * attn_gate
+        return x + _rms_norm(self.x_mlp(_rms_norm(x) * mlp_scale)) * mlp_gate
 
 
 def deterministic_refiner_noise(shape, *, seed: int, index: int, device, dtype):
     digest = hashlib.sha256(f"astra-windowed-refiner-v1:{seed}:{index}".encode()).digest()
-    noise_seed = int.from_bytes(digest[:8], byteorder="big")
+    noise_seed = int.from_bytes(digest[:8], byteorder="little") % (2**63)
     device = torch.device(device)
     generator = torch.Generator(device=device).manual_seed(noise_seed)
     return torch.randn(shape, generator=generator, device=device, dtype=dtype)
@@ -231,36 +263,42 @@ class ViduS3EditingRefiner(nn.Module):
         return self.patch_embed(latent)
 
     def forward(self, noisy_latent, lr_window, timestep, *, reference_latent=None):
+        """Predict velocity for the noisy HR suffix of an editing window."""
+        prefix_frames = 0 if reference_latent is None else reference_latent.shape[2]
+        state = (
+            noisy_latent
+            if reference_latent is None
+            else torch.cat((reference_latent, noisy_latent), dim=2)
+        )
+        velocity = self._window_velocity(state, timestep, prefix_frames)
+        return velocity[:, :, prefix_frames:]
+
+    def _window_velocity(self, state, timestep, prefix_frames):
         cfg = self.config
-        device = noisy_latent.device
-        low, low_grid = self._embed(lr_window)
-        high, high_grid = self._embed(noisy_latent)
-        tokens = [low]
-        ropes = [_grid_rope(low_grid, cfg.head_dim, device, time_offset=1 - low_grid[0])]
-        if reference_latent is not None:
-            reference, reference_grid = self._embed(reference_latent)
-            tokens.append(reference)
-            ropes.append(_grid_rope(reference_grid, cfg.head_dim, device, time_offset=-1))
-        tokens.append(high)
-        ropes.append(_grid_rope(high_grid, cfg.head_dim, device))
-        rope = tuple(torch.cat(axes) for axes in zip(*ropes))
-        time = torch.as_tensor(timestep, device=device, dtype=torch.float32)
-        if time.ndim > 1 or time.numel() not in {1, high.shape[0]}:
-            raise ValueError("Expected one timestep per batch item or a scalar")
-        condition = self.timestep_embed(time.reshape(-1).expand(high.shape[0]))
-        x = torch.cat(tokens, dim=1)
-        for block in self.vidu_blocks:
-            x = block(x, condition, rope)
-        t, h, w = high_grid
+        x, grid = self._embed(state)
+        t, h, w = grid
         pt, ph, pw = cfg.patch_size
-        values = self.final_layer(x[:, -high.shape[1] :], condition).reshape(
-            high.shape[0], t, h, w, cfg.latent_channels, pt, ph, pw
+        rope = build_video_rope_phases((grid,), 0, cfg.head_dim, x.device, mode="exp")
+        time = torch.as_tensor(timestep, device=x.device, dtype=torch.float32)
+        batch = x.shape[0]
+        if time.ndim > 1 or time.numel() not in {1, batch}:
+            raise ValueError("Expected one timestep per batch item or a scalar")
+        time = time.reshape(-1).expand(batch)
+        condition = self.timestep_embed(
+            torch.stack((torch.zeros_like(time), time), dim=1).flatten()
+        ).unflatten(0, (batch, 2))
+        selector = (torch.arange(t, device=x.device) * pt >= prefix_frames).long()
+        selector = selector.repeat_interleave(h * w)
+        for block in self.vidu_blocks:
+            x = block(x, condition, rope, selector=selector)
+        values = self.final_layer(x, condition, selector=selector).reshape(
+            batch, t, h, w, cfg.latent_channels, pt, ph, pw
         )
         output = values.permute(0, 4, 1, 5, 2, 6, 3, 7).reshape(
-            high.shape[0], cfg.latent_channels, t * pt, h * ph, w * pw
+            batch, cfg.latent_channels, t * pt, h * ph, w * pw
         )
-        frames, height, width = noisy_latent.shape[-3:]
-        return output[:, :, :frames, :height, :width].to(noisy_latent.dtype)
+        frames, height, width = state.shape[-3:]
+        return output[:, :, :frames, :height, :width].to(state.dtype)
 
     @torch.no_grad()
     def refine_latents(self, low_res_latents: torch.Tensor, *, seed: int, t_refine: float = 0.5):
@@ -270,18 +308,19 @@ class ViduS3EditingRefiner(nn.Module):
             raise ValueError("Refinement timestep must be in [0, 1]")
         outputs = []
         previous_hr = None
-        for index, current_lr in enumerate(low_res_latents.split(1, dim=2)):
+        for index in range(low_res_latents.shape[2]):
             lr_window = low_res_latents[:, :, max(0, index - 1) : index + 1]
-            upscaled = self.upscaler(current_lr)
+            state = self.upscaler(lr_window)
+            current = state[:, :, -1:]
             noise = deterministic_refiner_noise(
-                upscaled.shape,
+                current.shape,
                 seed=seed,
                 index=index,
-                device=upscaled.device,
+                device=current.device,
                 dtype=torch.float32,
             )
-            noisy = ((1 - t_refine) * upscaled.float() + t_refine * noise).to(upscaled.dtype)
+            noisy = ((1 - t_refine) * current.float() + t_refine * noise).to(current.dtype)
             velocity = self(noisy, lr_window, t_refine, reference_latent=previous_hr)
-            previous_hr = (noisy.float() - t_refine * velocity.float()).to(upscaled.dtype)
+            previous_hr = (noisy.float() - t_refine * velocity.float()).to(current.dtype)
             outputs.append(previous_hr)
         return torch.cat(outputs, dim=2)

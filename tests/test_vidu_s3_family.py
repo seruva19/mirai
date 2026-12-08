@@ -173,9 +173,9 @@ def test_w4a8_int8_and_tp4_desharding_contracts(tmp_path: Path) -> None:
 
     state = {k: v.clone() for k, v in load_file(str(ckpt_dir / "model.safetensors")).items()}
     qkv_key = "vidu_blocks.0.self_attention.x_qkv.weight"
-    # Shard as [rank=4, QKV=3, local_dim, in] -> [4, 3*local_dim, in]
+    # Shard as per-head interleaved [rank=4, local_heads * 3 * head_dim, in]
     qkv_full = state[qkv_key]
-    qkv_sharded = qkv_full.view(3, 4, -1, qkv_full.shape[-1]).transpose(0, 1).reshape(4, -1, qkv_full.shape[-1]).contiguous()
+    qkv_sharded = qkv_full.view(4, -1, qkv_full.shape[-1]).contiguous()
     torch.testing.assert_close(deshard_tp4_qkv(qkv_sharded), qkv_full, rtol=0, atol=0)
     state[qkv_key] = qkv_sharded
     sharded_dir = tmp_path / "bf16_sharded_ckpt_tp4"

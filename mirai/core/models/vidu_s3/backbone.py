@@ -17,12 +17,13 @@ from .ops import (
     TP4EmulatedGroupedW4A8MLP,
     TP4EmulatedRouter,
     TP4EmulatedW4A8Linear,
+    _FP32ScaleModule,
     _route_assignments,
+    pad_w4_shard_width,
 )
-from .rotary import _grid_rope, apply_rotary_emb_3d
+from .rotary import apply_rotary_emb_3d, build_temporal_rope_phases, build_video_rope_phases
 
 KV = tuple[torch.Tensor, torch.Tensor]
-_SOURCE_TIME_OFFSET = 1024
 _ADALN_TIMESTEPS = (0.0, 0.75, 1.0)
 
 
@@ -38,7 +39,7 @@ class ViduS3BackboneConfig:
     expert_hidden_dim: int = 1920
     caption_dim: int = 3584
     latent_channels: int = 48
-    patch_size: tuple[int, int, int] = (1, 2, 2)
+    patch_size: tuple[int, int, int] = (1, 1, 1)
     tp_size: int = 4
     gemm_backend: str = "w4a8"
     sink_frames: int = 1
@@ -47,6 +48,7 @@ class ViduS3BackboneConfig:
     attention_backend: str = "auto"
     router_hidden: int | None = None
     condition_ffn_hidden_size: int | None = None
+    caption_length: int | None = None
 
     def __post_init__(self):
         if self.condition_ffn_hidden_size is None:
@@ -65,6 +67,12 @@ class ViduS3BackboneConfig:
             raise ValueError("Expected a bf16 or w4a8 GEMM backend")
         if self.tp_size < 1 or self.gemm_backend == "w4a8" and self.num_heads % self.tp_size:
             raise ValueError("Quantized attention requires evenly distributed heads across ranks")
+        if self.router_hidden is None:
+            self.router_hidden = self.hidden_size // self.tp_size
+        if self.caption_length is None:
+            self.caption_length = self.hidden_size
+        if min(self.router_hidden, self.caption_length) < 1:
+            raise ValueError("Router width and caption length must be positive")
         if self.num_layers < 1 or len(self.patch_size) != 3 or min(self.patch_size) < 1:
             raise ValueError("Expected positive layer count and a positive T/H/W patch size")
         if not 0 <= self.sink_frames <= self.cache_frames:
@@ -86,6 +94,8 @@ class ViduS3KVCache:
         self._last_frame_ids = [-1] * num_layers
         self._evictions = [0] * num_layers
         self._prefilled = False
+        self._source_frame: int | None = None
+        self._source_kv: list[KV] = []
 
     @property
     def eviction_count(self) -> int:
@@ -94,6 +104,10 @@ class ViduS3KVCache:
     @property
     def committed_frame_ids(self) -> list[int]:
         return self._frame_ids[0].copy()
+
+    @property
+    def history_frame_indices(self) -> list[int]:
+        return self.committed_frame_ids
 
     def commit_frame(self, layer_idx: int, k: torch.Tensor, v: torch.Tensor, *, frame_index=None):
         previous = self._last_frame_ids[layer_idx]
@@ -111,17 +125,19 @@ class ViduS3KVCache:
             self._evictions[layer_idx] += 1
 
 
-class CaptionEmbedding(nn.Module):
-    def __init__(self, caption_dim, hidden_size, *, device=None, dtype=None):
+class CaptionEmbedding(_FP32ScaleModule):
+    _fp32_buffers = ("y_embedding",)
+
+    def __init__(self, caption_dim, hidden_size, *, caption_length=None, device=None, dtype=None):
         super().__init__()
         self.y_proj = nn.Linear(caption_dim, hidden_size, device=device, dtype=dtype)
         self.register_buffer(
             "y_embedding",
             torch.zeros(
-                hidden_size,
+                hidden_size if caption_length is None else caption_length,
                 caption_dim,
                 device=device,
-                dtype=dtype,
+                dtype=torch.float32,
             ),
         )
 
@@ -142,25 +158,15 @@ class CaptionEmbedding(nn.Module):
 class _TimestepEmbedding(nn.Module):
     def __init__(self, hidden_size, *, device, dtype):
         super().__init__()
-        self.linear1 = nn.Linear(hidden_size, hidden_size, device=device, dtype=dtype)
+        self.linear1 = nn.Linear(256, hidden_size, device=device, dtype=dtype)
         self.linear2 = nn.Linear(hidden_size, hidden_size, device=device, dtype=dtype)
-        self.hidden_size = hidden_size
         self.register_buffer("adaln_table", None, persistent=False)
 
     def forward(self, timestep):
-        half = self.hidden_size // 2
-        frequencies = torch.exp(
-            -math.log(10000.0)
-            * torch.arange(
-                half,
-                device=timestep.device,
-                dtype=torch.float32,
-            )
-            / max(half, 1)
-        )
-        phase = timestep.float()[:, None] * 1000 * frequencies
+        index = torch.arange(128, device=timestep.device, dtype=torch.float32)
+        frequencies = torch.exp(-math.log(10000.0) * index / 128)
+        phase = (timestep.float() * 1000.0)[:, None] * frequencies
         sinusoid = torch.cat((phase.cos(), phase.sin()), dim=-1)
-        sinusoid = F.pad(sinusoid, (0, self.hidden_size % 2))
         return self.linear2(F.silu(self.linear1(sinusoid.to(self.linear1.weight.dtype))))
 
     @torch.no_grad()
@@ -190,26 +196,32 @@ class _TimestepEmbedding(nn.Module):
 
 
 class _AdaLN(nn.Module):
-    def __init__(self, in_features, out_features, *, device, dtype):
+    def __init__(self, hidden, *, device, dtype):
         super().__init__()
-        self.modulate_proj = nn.Linear(in_features, out_features, device=device, dtype=dtype)
+        self.modulate_proj = nn.Linear(hidden, 4 * hidden, device=device, dtype=dtype)
         self.register_buffer("table", None, persistent=False)
 
-    def forward(self, condition, table_index=None):
+    def forward(self, condition, table_index=None, *, selector=None):
         if table_index is not None and self.table is not None:
-            return self.table[table_index].expand(condition.shape[0], -1)
-        return self.modulate_proj(F.silu(condition))
+            modulation = self.table[table_index].expand(condition.shape[0], -1)
+        else:
+            modulation = self.modulate_proj(F.silu(condition))
+        if selector is not None:
+            modulation = _select_condition(modulation, selector)
+        attn_scale, attn_gate, mlp_scale, mlp_gate = modulation.chunk(4, dim=-1)
+        return 1 + attn_scale, attn_gate.tanh(), 1 + mlp_scale, mlp_gate.tanh()
 
     @torch.no_grad()
     def precompute(self, conditions):
-        self.table = torch.cat([self(point[None]) for point in conditions])
+        self.table = torch.cat([self.modulate_proj(F.silu(point[None])) for point in conditions])
 
 
 class _DenseMLP(nn.Module):
-    def __init__(self, config, width, *, device, dtype, tp_size=1):
+    def __init__(self, config, width, *, device, dtype, tp_size=None):
         super().__init__()
         hidden = config.hidden_size
-        if config.gemm_backend == "w4a8" and tp_size > 1:
+        if config.gemm_backend == "w4a8" and tp_size is not None:
+            width = tp_size * pad_w4_shard_width(width, tp_size)
             self.linear_fc1 = TP4EmulatedW4A8Linear(hidden, width, tp_size=tp_size, device=device)
             self.linear_fc2 = TP4EmulatedW4A8Linear(
                 width, hidden, tp_mode="row", tp_size=tp_size, device=device
@@ -219,7 +231,7 @@ class _DenseMLP(nn.Module):
             def linear(in_features, out_features):
                 if config.gemm_backend == "w4a8":
                     return SignMagW4A8Linear(in_features, out_features, device=device)
-                return nn.Linear(in_features, out_features, device=device, dtype=dtype)
+                return nn.Linear(in_features, out_features, bias=False, device=device, dtype=dtype)
 
             self.linear_fc1 = linear(hidden, width)
             self.linear_fc2 = linear(width, hidden)
@@ -263,8 +275,17 @@ class _FloatExperts(nn.Module):
         )
 
 
-def _modulate(x, shift, scale):
-    return F.layer_norm(x, (x.shape[-1],)) * (1 + scale) + shift
+def _rms_norm(x):
+    fp32 = x.float()
+    return (fp32 * torch.rsqrt(fp32.square().mean(dim=-1, keepdim=True) + 1e-6)).to(x.dtype)
+
+
+def _select_condition(modulation, selector):
+    if selector is None:
+        return modulation.unsqueeze(1)
+    if selector.ndim == 1:
+        return modulation.index_select(1, selector)
+    return modulation.gather(1, selector.unsqueeze(-1).expand(-1, -1, modulation.shape[-1]))
 
 
 class _VideoSelfAttention(nn.Module):
@@ -282,11 +303,11 @@ class _VideoSelfAttention(nn.Module):
             if update_caption:
                 self.c_proj = SignMagW4A8Linear(hidden, hidden, device=device)
         else:
-            self.x_qkv = nn.Linear(hidden, 3 * hidden, device=device, dtype=dtype)
-            self.c_qkv = nn.Linear(hidden, 3 * hidden, device=device, dtype=dtype)
-            self.x_proj = nn.Linear(hidden, hidden, device=device, dtype=dtype)
+            self.x_qkv = nn.Linear(hidden, 3 * hidden, bias=False, device=device, dtype=dtype)
+            self.c_qkv = nn.Linear(hidden, 3 * hidden, bias=False, device=device, dtype=dtype)
+            self.x_proj = nn.Linear(hidden, hidden, bias=False, device=device, dtype=dtype)
             if update_caption:
-                self.c_proj = nn.Linear(hidden, hidden, device=device, dtype=dtype)
+                self.c_proj = nn.Linear(hidden, hidden, bias=False, device=device, dtype=dtype)
         self.q_layernorm = nn.RMSNorm(config.head_dim, eps=1e-6, device=device, dtype=dtype)
         self.k_layernorm = nn.RMSNorm(config.head_dim, eps=1e-6, device=device, dtype=dtype)
         self.c_q_layernorm = nn.RMSNorm(config.head_dim, eps=1e-6, device=device, dtype=dtype)
@@ -299,7 +320,7 @@ class _MoEMLP(nn.Module):
         hidden = config.hidden_size
         self.router = TP4EmulatedRouter(
             hidden,
-            config.router_hidden or max(1, hidden // config.tp_size),
+            config.router_hidden,
             config.num_experts,
             config.top_k,
             config.tp_size,
@@ -327,48 +348,41 @@ class _ViduBlock(nn.Module):
         self.self_attention = _VideoSelfAttention(
             config, update_caption=update_caption, device=device, dtype=dtype
         )
-        self.x_adamod = _AdaLN(hidden, 6 * hidden, device=device, dtype=dtype)
-        self.c_adamod = _AdaLN(hidden, 6 * hidden, device=device, dtype=dtype)
+        self.x_adamod = _AdaLN(hidden, device=device, dtype=dtype)
+        self.c_adamod = _AdaLN(hidden, device=device, dtype=dtype)
         if update_caption:
             self.c_mlp = _DenseMLP(
                 config,
                 config.condition_ffn_hidden_size,
                 device=device,
                 dtype=dtype,
-                tp_size=config.tp_size if quantized else 1,
+                tp_size=config.tp_size if quantized else None,
             )
         if layer_idx == 0:
             self.x_mlp = _DenseMLP(config, config.dense_ffn_dim, device=device, dtype=dtype)
         else:
             self.x_mlp = _MoEMLP(config, device=device, dtype=dtype)
 
-    def _project(self, x, condition, *, caption, rope=None, table_index=None):
+    def _project(self, x, condition, *, caption=False, table_index=None):
         attn = self.self_attention
         adaln, projection = (self.c_adamod, attn.c_qkv) if caption else (self.x_adamod, attn.x_qkv)
-        modulation = adaln(condition, table_index).unsqueeze(1).chunk(6, dim=-1)
-        qkv = projection(_modulate(x, *modulation[:2]))
+        modulation = tuple(part.unsqueeze(1) for part in adaln(condition, table_index))
+        qkv = projection(_rms_norm(x) * modulation[0])
         heads, width = self.config.num_heads, self.config.head_dim
-        if self.config.gemm_backend == "w4a8":
-            ranks = self.config.tp_size
-            shards = qkv.unflatten(-1, (ranks, 3, heads // ranks, width))
-            q, k, v = (part.flatten(-3, -2) for part in shards.unbind(dim=-3))
-        else:
-            q, k, v = qkv.unflatten(-1, (3, heads, width)).unbind(dim=-3)
+        q, k, v = qkv.unflatten(-1, (heads, 3, width)).unbind(dim=-2)
         q_norm, k_norm = (
             (attn.c_q_layernorm, attn.c_k_layernorm)
             if caption
             else (attn.q_layernorm, attn.k_layernorm)
         )
-        q, k = q_norm(q), k_norm(k)
-        if rope is not None:
-            q, k = apply_rotary_emb_3d(q, rope), apply_rotary_emb_3d(k, rope)
-        return q, k, v, modulation
+        return q_norm(q), k_norm(k), v, modulation
 
-    def _finish(self, x, attention, modulation, *, caption):
+    def _finish(self, x, attention, modulation, *, caption=False):
         attn = self.self_attention
         proj, mlp = (attn.c_proj, self.c_mlp) if caption else (attn.x_proj, self.x_mlp)
-        x = x + modulation[2] * proj(attention.flatten(-2))
-        return x + modulation[5] * mlp(_modulate(x, *modulation[3:5]))
+        _, attn_gate, mlp_scale, mlp_gate = modulation
+        x = x + _rms_norm(proj(attention.flatten(-2))) * attn_gate
+        return x + _rms_norm(mlp(_rms_norm(x) * mlp_scale)) * mlp_gate
 
     def _attention(self, q, context, *, self_attention=False):
         if len(context) == 1:
@@ -384,32 +398,41 @@ class _ViduBlock(nn.Module):
             self_attention=self_attention,
         )
 
-    def _prefill(self, refs, caption, condition, rope, *, update_context, table_index=None):
+    def _prefill(self, refs, caption, condition, rope, segment, *, update_context, table_index):
         cq, ck, cv, cm = self._project(caption, condition, caption=True, table_index=table_index)
-        reference_kv = None
-        context = [(ck, cv)]
-        if refs is not None:
-            rq, rk, rv, rm = self._project(
-                refs, condition, caption=False, rope=rope, table_index=table_index
-            )
+        caption_kv = (ck, cv)
+        if refs is None:
+            reference_kv = (ck[:, :0], cv[:, :0])
+        else:
+            rq, rk, rv, rm = self._project(refs, condition, table_index=table_index)
+            rq = apply_rotary_emb_3d(apply_rotary_emb_3d(rq, rope), segment, low_precision=True)
+            rk = apply_rotary_emb_3d(apply_rotary_emb_3d(rk, rope), segment, low_precision=True)
             reference_kv = (rk, rv)
-            context.insert(0, reference_kv)
+            if update_context:
+                refs = self._finish(refs, self._attention(rq, [reference_kv, caption_kv]), rm)
         if update_context:
-            if refs is not None:
-                refs = self._finish(refs, self._attention(rq, context), rm, caption=False)
-            caption = self._finish(caption, self._attention(cq, context), cm, caption=True)
-        return refs, caption, reference_kv, (ck, cv)
+            caption = self._finish(
+                caption, self._attention(cq, [caption_kv], self_attention=True), cm, caption=True
+            )
+        return refs, caption, reference_kv, caption_kv
 
     def forward(
         self,
         x,
         condition,
         rope,
-        context=None,
         *,
         caption=None,
         update_context=False,
         table_index=None,
+        history=(),
+        static_context=(),
+        source=None,
+        source_segment=None,
+        source_kv=None,
+        clean_condition=None,
+        clean_table_index=None,
+        cache_rotated=False,
     ):
         if caption is not None:
             return self._prefill(
@@ -417,33 +440,52 @@ class _ViduBlock(nn.Module):
                 caption,
                 condition,
                 rope,
+                source_segment,
                 update_context=update_context,
                 table_index=table_index,
             )
-        q, k, v, modulation = self._project(
-            x, condition, caption=False, rope=rope, table_index=table_index
+        if source is not None:
+            sq, sk, sv, sm = self._project(source, clean_condition, table_index=clean_table_index)
+            sq = apply_rotary_emb_3d(
+                apply_rotary_emb_3d(sq, rope), source_segment, low_precision=True
+            )
+            sk = apply_rotary_emb_3d(
+                apply_rotary_emb_3d(sk, rope), source_segment, low_precision=True
+            )
+            source_kv = (sk, sv)
+            source = self._finish(source, self._attention(sq, [source_kv], self_attention=True), sm)
+        q, normalized_k, v, modulation = self._project(x, condition, table_index=table_index)
+        q = apply_rotary_emb_3d(q, rope)
+        k = apply_rotary_emb_3d(normalized_k, rope)
+        context = [*history, (k, v)]
+        if source_kv is not None:
+            context.append(source_kv)
+        context.extend(static_context)
+        attention = self._attention(q, context, self_attention=len(context) == 1)
+        return (
+            self._finish(x, attention, modulation),
+            (k if cache_rotated else normalized_k, v),
+            source,
+            source_kv,
         )
-        current = (k, v)
-        attention = self._attention(q, [*context, current], self_attention=not context)
-        return self._finish(x, attention, modulation, caption=False), current
 
 
 class _FinalLayer(nn.Module):
     def __init__(self, hidden, patch_width, *, device, dtype):
         super().__init__()
         self.adaln_modulation = nn.Sequential(
-            nn.SiLU(), nn.Linear(hidden, 2 * hidden, device=device, dtype=dtype)
+            nn.SiLU(), nn.Linear(hidden, hidden, device=device, dtype=dtype)
         )
         self.linear = nn.Linear(hidden, patch_width, device=device, dtype=dtype)
         self.register_buffer("table", None, persistent=False)
 
-    def forward(self, x, condition, table_index=None):
+    def forward(self, x, condition, table_index=None, *, selector=None):
         if table_index is not None and self.table is not None:
             modulation = self.table[table_index].expand(condition.shape[0], -1)
         else:
             modulation = self.adaln_modulation(condition)
-        shift, scale = modulation.unsqueeze(1).chunk(2, dim=-1)
-        return self.linear(_modulate(x, shift, scale))
+        scale = 1 + _select_condition(modulation, selector)
+        return self.linear(_rms_norm(x) * scale)
 
     @torch.no_grad()
     def precompute(self, conditions):
@@ -452,20 +494,25 @@ class _FinalLayer(nn.Module):
 
 class _PatchEmbedding(nn.Sequential):
     def __init__(self, config, *, device, dtype):
-        super().__init__(
-            nn.Conv3d(
+        options = {"device": device, "dtype": dtype}
+        if tuple(config.patch_size) == (1, 1, 1):
+            projection = nn.Linear(config.latent_channels, config.hidden_size, **options)
+        else:
+            projection = nn.Conv3d(
                 config.latent_channels,
                 config.hidden_size,
                 config.patch_size,
                 stride=config.patch_size,
-                device=device,
-                dtype=dtype,
-            ),
-            nn.RMSNorm(config.hidden_size, eps=1e-6, device=device, dtype=dtype),
-        )
+                **options,
+            )
+        super().__init__(projection, nn.RMSNorm(config.hidden_size, eps=1e-6, **options))
 
     def forward(self, latent):
-        patches = self[0](latent.to(self[0].weight.dtype))
+        latent = latent.to(self[0].weight.dtype)
+        if isinstance(self[0], nn.Linear):
+            tokens = latent.permute(0, 2, 3, 4, 1).flatten(1, 3)
+            return self[1](self[0](tokens)), latent.shape[-3:]
+        patches = self[0](latent)
         return self[1](patches.flatten(2).transpose(1, 2)), patches.shape[-3:]
 
 
@@ -478,7 +525,11 @@ class ViduS3MoEBackbone(nn.Module):
         cfg = self.config
         self.patch_embed = _PatchEmbedding(cfg, device=device, dtype=dtype)
         self.c_embed = CaptionEmbedding(
-            cfg.caption_dim, cfg.hidden_size, device=device, dtype=dtype
+            cfg.caption_dim,
+            cfg.hidden_size,
+            caption_length=cfg.caption_length,
+            device=device,
+            dtype=dtype,
         )
         self.timestep_embed = _TimestepEmbedding(cfg.hidden_size, device=device, dtype=dtype)
         self.vidu_blocks = nn.ModuleList(
@@ -536,30 +587,21 @@ class ViduS3MoEBackbone(nn.Module):
             .to(dtype)
         )
 
-    def _video_tokens(self, target, source, frame_index):
+    def _video_tokens(self, target, source, start):
         target_tokens, grid = self._embed(target)
-        rope = _grid_rope(grid, self.config.head_dim, target.device, time_offset=frame_index)
+        rope = build_video_rope_phases((grid,), start, self.config.head_dim, target.device)
         if source is None:
-            return target_tokens, grid, rope, 0
+            return target_tokens, grid, rope, None, None
         if source.shape != target.shape:
             raise ValueError("Source and target must have identical shapes")
         source_tokens, _ = self._embed(source)
-        source_rope = _grid_rope(
-            grid,
-            self.config.head_dim,
-            source.device,
-            time_offset=frame_index + _SOURCE_TIME_OFFSET,
+        segment = build_temporal_rope_phases(
+            1, 1, self.config.head_dim, source.device, dtype=source_tokens.dtype
         )
-        joint_rope = tuple(torch.cat((src, dst)) for src, dst in zip(source_rope, rope))
-        return (
-            torch.cat((source_tokens, target_tokens), dim=1),
-            grid,
-            joint_rope,
-            source_tokens.shape[1],
-        )
+        return target_tokens, grid, rope, source_tokens, segment
 
-    def forward(self, hidden_states, timestep, caption_embeds, *, source_latents=None):
-        x, grid, rope, target_start = self._video_tokens(hidden_states, source_latents, 0)
+    def forward(self, hidden_states, timestep, caption_embeds, source_latents=None):
+        x, grid, rope, source, segment = self._video_tokens(hidden_states, source_latents, 0)
         condition = self._condition(timestep, x.shape[0])
         caption = self.c_embed(caption_embeds)
         clean = self._condition(0.0, x.shape[0])
@@ -571,8 +613,16 @@ class ViduS3MoEBackbone(nn.Module):
                 caption=caption,
                 update_context=i + 1 < self.config.num_layers,
             )
-            x, _ = block(x, condition, rope, [caption_kv])
-        return self._unpatch(x[:, target_start:], grid, condition, hidden_states.dtype)
+            x, _, source, _ = block(
+                x,
+                condition,
+                rope,
+                static_context=(caption_kv,),
+                source=source,
+                source_segment=segment,
+                clean_condition=clean,
+            )
+        return self._unpatch(x, grid, condition, hidden_states.dtype)
 
     @torch.no_grad()
     def precompute_adaln(self):
@@ -589,7 +639,6 @@ class ViduS3MoEBackbone(nn.Module):
         self,
         ref_latents: Sequence[torch.Tensor],
         caption_embeds: torch.Tensor,
-        *,
         cache: ViduS3KVCache | None = None,
     ) -> ViduS3KVCache:
         cfg = self.config
@@ -603,17 +652,16 @@ class ViduS3MoEBackbone(nn.Module):
             raise ValueError("Prefill requires a fresh cache with one slot per layer")
         caption = self.c_embed(caption_embeds)
         condition = self._condition(0.0, caption.shape[0], lookup=True)
-        tokens, cos, sin = [], [], []
-        next_ref_time = 0
+        tokens, grids = [], []
         for ref in ref_latents:
             embedded, grid = self._embed(ref)
-            next_ref_time -= grid[0]
-            c, s = _grid_rope(grid, cfg.head_dim, ref.device, time_offset=next_ref_time)
             tokens.append(embedded)
-            cos.append(c)
-            sin.append(s)
+            grids.append(grid)
         refs = torch.cat(tokens, dim=1) if tokens else None
-        rope = (torch.cat(cos), torch.cat(sin)) if tokens else None
+        rope = build_video_rope_phases(grids, 0, cfg.head_dim, caption.device, pinned=True)
+        segment = build_temporal_rope_phases(
+            2, 1, cfg.head_dim, caption.device, dtype=caption.dtype
+        )
         references, captions = [], []
         for i, block in enumerate(self.vidu_blocks):
             refs, caption, reference_kv, caption_kv = block(
@@ -621,12 +669,11 @@ class ViduS3MoEBackbone(nn.Module):
                 condition,
                 rope,
                 caption=caption,
+                source_segment=segment,
                 update_context=i + 1 < cfg.num_layers,
                 table_index=self.timestep_embed.table_index(0.0),
             )
-            references.append(
-                None if reference_kv is None else tuple(x.contiguous() for x in reference_kv)
-            )
+            references.append(tuple(x.contiguous() for x in reference_kv))
             captions.append(tuple(x.contiguous() for x in caption_kv))
         cache.reference_kv[:] = references
         cache.caption_kv[:] = captions
@@ -645,24 +692,55 @@ class ViduS3MoEBackbone(nn.Module):
             )
         if frame_index <= max(cache._last_frame_ids):
             raise ValueError("Chunk index must follow the committed cache history")
-        if commit_kv and not bool(torch.as_tensor(timestep).eq(0).all()):
-            raise ValueError("Only clean t=0 frames can be committed")
-        x, grid, rope, target_start = self._video_tokens(target_latent, source_latent, frame_index)
+        past_frames = len(cache.history[0])
+        x, grid, rope, source, segment = self._video_tokens(
+            target_latent, source_latent, past_frames
+        )
         condition = self._condition(timestep, x.shape[0], lookup=True)
         table_index = self.timestep_embed.table_index(timestep)
-        pending = []
+        clean = self._condition(0.0, x.shape[0], lookup=True) if source is not None else None
+        clean_index = self.timestep_embed.table_index(0.0)
+        reuse_source = source is None and cache._source_frame == frame_index
+        rolling_start = min(cache.sink_frames, past_frames)
+        window = build_video_rope_phases(
+            ((past_frames - rolling_start, *grid[1:]),),
+            cache.sink_frames,
+            self.config.head_dim,
+            x.device,
+        )
+        pending, source_kvs = [], []
         for i, block in enumerate(self.vidu_blocks):
-            context = [kv for kv in (cache.reference_kv[i], cache.caption_kv[i]) if kv is not None]
-            x, current = block(
-                x, condition, rope, context + cache.history[i], table_index=table_index
+            history = cache.history[i][:rolling_start]
+            rolling = cache.history[i][rolling_start:]
+            if rolling:
+                keys, values = (torch.cat(parts, dim=1) for parts in zip(*rolling))
+                history.append((apply_rotary_emb_3d(keys, window), values))
+            static = [kv for kv in (cache.reference_kv[i], cache.caption_kv[i]) if kv is not None]
+            x, current, source, source_kv = block(
+                x,
+                condition,
+                rope,
+                history=history,
+                static_context=static,
+                table_index=table_index,
+                source=source,
+                source_segment=segment,
+                source_kv=cache._source_kv[i] if reuse_source else None,
+                clean_condition=clean,
+                clean_table_index=clean_index,
+                cache_rotated=frame_index < cache.sink_frames,
             )
+            if source_latent is not None:
+                source_kvs.append(source_kv)
             if commit_kv:
                 pending.append(current)
-        output = self._unpatch(
-            x[:, target_start:], grid, condition, target_latent.dtype, table_index
-        )
+        output = self._unpatch(x, grid, condition, target_latent.dtype, table_index)
         for i, (k, v) in enumerate(pending):
             cache.commit_frame(i, k, v, frame_index=frame_index)
+        if commit_kv:
+            cache._source_frame, cache._source_kv = None, []
+        elif source_latent is not None:
+            cache._source_frame, cache._source_kv = frame_index, source_kvs
         return output
 
     @torch.no_grad()
@@ -692,8 +770,15 @@ class ViduS3MoEBackbone(nn.Module):
                 source.shape, generator=generator, device=source.device, dtype=source.dtype
             )
             for now, later in zip(times, times[1:]):
-                velocity = self.forward_chunk(target, source, now, cache=cache, frame_index=index)
+                velocity = self.forward_chunk(
+                    target,
+                    source,
+                    now,
+                    cache=cache,
+                    frame_index=index,
+                    commit_kv=later == 0.0,
+                )
                 target = (target.float() + (later - now) * velocity.float()).to(target.dtype)
-            self.forward_chunk(target, source, 0.0, cache=cache, frame_index=index, commit_kv=True)
+                source = None
             frames.append(target)
         return torch.cat(frames, dim=2)

@@ -703,7 +703,7 @@ class ViduS3Pipeline(NativeVideoPipeline):
             target_width=target_w,
         )
         # Return [T, 3, H, W] in [0, 1] on CPU per NativeVideoPipeline contract.
-        return video[0].permute(1, 0, 2, 3).contiguous().cpu()
+        return ((video[0] + 1.0) * 0.5).clamp(0.0, 1.0).permute(1, 0, 2, 3).contiguous().cpu()
 
 
 class ViduS3ModelFamilyProvider(ModelFamilyProvider):

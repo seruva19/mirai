@@ -1,8 +1,8 @@
 """Isolated Apache-2.0 video codecs for Vidu-S3 (Wan2.2 encoder & LightVAE decoder).
 
-Codec geometry and normalization follow the Apache-2.0 Wan2.2-TI2V-5B VAE
-(https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) and LightVAE 48-channel decoder
-(https://huggingface.co/GensPI/Vidu-S3).
+Codec architecture, causal caching, and 48-channel latent normalization follow
+the Apache-2.0 Wan2.2-TI2V-5B VAE (https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B)
+and pruned LightVAE 48-channel decoder (https://huggingface.co/GensPI/Vidu-S3).
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ VIDU_S3_FPS = 24.0
 VIDU_S3_MIN_VIDEO_FRAMES = 9
 VIDU_S3_TEMPORAL_STRIDE = 4
 VIDU_S3_SPATIAL_STRIDE = 16
+_CACHE_T = 2
 
 
 def pad_video_frames_4k_plus_1(
@@ -72,33 +73,520 @@ def trim_video_frames(video: torch.Tensor, expected_frames: int) -> torch.Tensor
     raise ValueError(f"Expected 4D or 5D decoded video tensor, got shape {tuple(video.shape)}.")
 
 
+def _patchify_2x2(x: torch.Tensor) -> torch.Tensor:
+    b, c, t, h, w = x.shape
+    return (
+        x.view(b, c, t, h // 2, 2, w // 2, 2)
+        .permute(0, 1, 6, 4, 2, 3, 5)
+        .contiguous()
+        .view(b, c * 4, t, h // 2, w // 2)
+    )
+
+
+def _unpatchify_2x2(x: torch.Tensor) -> torch.Tensor:
+    b, c4, t, h, w = x.shape
+    c = c4 // 4
+    return (
+        x.view(b, c, 2, 2, t, h, w)
+        .permute(0, 1, 4, 5, 3, 6, 2)
+        .contiguous()
+        .view(b, c, t, h * 2, w * 2)
+    )
+
+
 class _CausalConv3d(nn.Conv3d):
-    """3D convolution with causal replication padding along the temporal axis."""
+    """Causal 3D convolution with optional temporal feature cache (Apache-2.0 Wan2.2)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._causal_pad = (
+            self.padding[2],
+            self.padding[2],
+            self.padding[1],
+            self.padding[1],
+            2 * self.padding[0],
+            0,
+        )
+        self.padding = (0, 0, 0)
+
+    def forward(self, x: torch.Tensor, cache_x: torch.Tensor | None = None) -> torch.Tensor:
+        pad = list(self._causal_pad)
+        if cache_x is not None and pad[4] > 0:
+            cache_x = cache_x.to(device=x.device, dtype=x.dtype)
+            x = torch.cat((cache_x, x), dim=2)
+            pad[4] -= cache_x.shape[2]
+        x = F.pad(x, pad)
+        return super().forward(x)
+
+
+class _WanRMSNorm(nn.Module):
+    def __init__(self, dim: int, *, images: bool = True) -> None:
+        super().__init__()
+        shape = (dim, 1, 1) if images else (dim, 1, 1, 1)
+        self.scale = dim**0.5
+        self.gamma = nn.Parameter(torch.ones(shape))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        kt = self.kernel_size[0]
-        if kt > 1:
-            pad_t = kt - 1
-            first = x[:, :, :1].expand(-1, -1, pad_t, -1, -1)
-            x = torch.cat((first, x), dim=2)
-        return F.conv3d(
-            x,
-            self.weight,
-            self.bias,
-            stride=self.stride,
-            padding=(0, self.padding[1], self.padding[2]),
-            dilation=self.dilation,
-            groups=self.groups,
+        return F.normalize(x.float(), dim=1).to(x.dtype) * self.scale * self.gamma
+
+
+class _UpsampleNearest(nn.Upsample):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return super().forward(x.float()).to(x.dtype)
+
+
+class _WanResample(nn.Module):
+    def __init__(self, dim: int, mode: str) -> None:
+        super().__init__()
+        self.mode = mode
+        if mode == "upsample2d":
+            self.resample: nn.Module = nn.Sequential(
+                _UpsampleNearest(scale_factor=(2.0, 2.0), mode="nearest-exact"),
+                nn.Conv2d(dim, dim, 3, padding=1),
+            )
+        elif mode == "upsample3d":
+            self.resample = nn.Sequential(
+                _UpsampleNearest(scale_factor=(2.0, 2.0), mode="nearest-exact"),
+                nn.Conv2d(dim, dim, 3, padding=1),
+            )
+            self.time_conv = _CausalConv3d(dim, dim * 2, (3, 1, 1), padding=(1, 0, 0))
+        elif mode == "downsample2d":
+            self.resample = nn.Sequential(
+                nn.ZeroPad2d((0, 1, 0, 1)),
+                nn.Conv2d(dim, dim, 3, stride=(2, 2)),
+            )
+        elif mode == "downsample3d":
+            self.resample = nn.Sequential(
+                nn.ZeroPad2d((0, 1, 0, 1)),
+                nn.Conv2d(dim, dim, 3, stride=(2, 2)),
+            )
+            self.time_conv = _CausalConv3d(dim, dim, (3, 1, 1), stride=(2, 1, 1), padding=(0, 0, 0))
+        else:
+            self.resample = nn.Identity()
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        feat_cache: list[Any] | None = None,
+        feat_idx: list[int] | None = None,
+    ) -> torch.Tensor:
+        b, c, t, h, w = x.shape
+        if self.mode == "upsample3d" and feat_cache is not None and feat_idx is not None:
+            idx = feat_idx[0]
+            if feat_cache[idx] is None:
+                feat_cache[idx] = "Rep"
+                feat_idx[0] += 1
+            else:
+                cache_x = x[:, :, -_CACHE_T:, :, :].clone()
+                if cache_x.shape[2] < 2 and feat_cache[idx] != "Rep":
+                    cache_x = torch.cat(
+                        (feat_cache[idx][:, :, -1:, :, :].to(cache_x.device), cache_x), dim=2
+                    )
+                elif cache_x.shape[2] < 2 and feat_cache[idx] == "Rep":
+                    cache_x = torch.cat((torch.zeros_like(cache_x), cache_x), dim=2)
+                if feat_cache[idx] == "Rep":
+                    x = self.time_conv(x)
+                else:
+                    x = self.time_conv(x, feat_cache[idx])
+                feat_cache[idx] = cache_x
+                feat_idx[0] += 1
+                x = x.reshape(b, 2, c, t, h, w)
+                x = torch.stack((x[:, 0], x[:, 1]), dim=3).reshape(b, c, t * 2, h, w)
+        t_cur = x.shape[2]
+        x2d = x.transpose(1, 2).reshape(b * t_cur, c, h, w)
+        x2d = self.resample(x2d)
+        x = x2d.reshape(b, t_cur, c, x2d.shape[-2], x2d.shape[-1]).transpose(1, 2).contiguous()
+        if self.mode == "downsample3d" and feat_cache is not None and feat_idx is not None:
+            idx = feat_idx[0]
+            if feat_cache[idx] is None:
+                feat_cache[idx] = x.clone()
+                feat_idx[0] += 1
+            else:
+                cache_x = x[:, :, -1:, :, :].clone()
+                x = self.time_conv(torch.cat((feat_cache[idx][:, :, -1:, :, :].to(x.device), x), dim=2))
+                feat_cache[idx] = cache_x
+                feat_idx[0] += 1
+        return x
+
+
+class _WanResidualBlock(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int) -> None:
+        super().__init__()
+        self.residual = nn.Sequential(
+            _WanRMSNorm(in_dim, images=False),
+            nn.SiLU(),
+            _CausalConv3d(in_dim, out_dim, 3, padding=1),
+            _WanRMSNorm(out_dim, images=False),
+            nn.SiLU(),
+            nn.Dropout(0.0),
+            _CausalConv3d(out_dim, out_dim, 3, padding=1),
         )
+        self.shortcut: nn.Module = _CausalConv3d(in_dim, out_dim, 1) if in_dim != out_dim else nn.Identity()
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        feat_cache: list[Any] | None = None,
+        feat_idx: list[int] | None = None,
+    ) -> torch.Tensor:
+        h = self.shortcut(x)
+        for layer in self.residual:
+            if isinstance(layer, _CausalConv3d) and feat_cache is not None and feat_idx is not None:
+                idx = feat_idx[0]
+                cache_x = x[:, :, -_CACHE_T:, :, :].clone()
+                if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
+                    cache_x = torch.cat(
+                        (feat_cache[idx][:, :, -1:, :, :].to(cache_x.device), cache_x), dim=2
+                    )
+                x = layer(x, feat_cache[idx])
+                feat_cache[idx] = cache_x
+                feat_idx[0] += 1
+            else:
+                x = layer(x)
+        return x + h
+
+
+class _WanAttentionBlock(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.norm = _WanRMSNorm(dim, images=True)
+        self.to_qkv = nn.Conv2d(dim, dim * 3, 1)
+        self.proj = nn.Conv2d(dim, dim, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = x
+        b, c, t, h, w = x.shape
+        x2d = self.norm(x.transpose(1, 2).reshape(b * t, c, h, w))
+        q, k, v = (
+            self.to_qkv(x2d)
+            .reshape(b * t, 1, c * 3, h * w)
+            .permute(0, 1, 3, 2)
+            .contiguous()
+            .chunk(3, dim=-1)
+        )
+        attn = F.scaled_dot_product_attention(q, k, v)
+        attn = attn.squeeze(1).permute(0, 2, 1).reshape(b * t, c, h, w)
+        out = self.proj(attn).reshape(b, t, c, h, w).transpose(1, 2).contiguous()
+        return out + identity
+
+
+class _AvgDown3D(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, factor_t: int, factor_s: int = 1) -> None:
+        super().__init__()
+        self.out_channels = out_channels
+        self.factor_t = factor_t
+        self.factor_s = factor_s
+        self.factor = factor_t * factor_s * factor_s
+        self.group_size = in_channels * self.factor // out_channels
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        pad_t = (self.factor_t - x.shape[2] % self.factor_t) % self.factor_t
+        if pad_t:
+            x = F.pad(x, (0, 0, 0, 0, pad_t, 0))
+        b, c, t, h, w = x.shape
+        x = (
+            x.view(
+                b,
+                c,
+                t // self.factor_t,
+                self.factor_t,
+                h // self.factor_s,
+                self.factor_s,
+                w // self.factor_s,
+                self.factor_s,
+            )
+            .permute(0, 1, 3, 5, 7, 2, 4, 6)
+            .contiguous()
+            .view(b, self.out_channels, self.group_size, t // self.factor_t, h // self.factor_s, w // self.factor_s)
+        )
+        return x.mean(dim=2)
+
+
+class _DupUp3D(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, factor_t: int, factor_s: int = 1) -> None:
+        super().__init__()
+        self.out_channels = out_channels
+        self.factor_t = factor_t
+        self.factor_s = factor_s
+        self.factor = factor_t * factor_s * factor_s
+        self.repeats = out_channels * self.factor // in_channels
+
+    def forward(self, x: torch.Tensor, first_chunk: bool = False) -> torch.Tensor:
+        b, _, t, h, w = x.shape
+        x = (
+            x.repeat_interleave(self.repeats, dim=1)
+            .view(b, self.out_channels, self.factor_t, self.factor_s, self.factor_s, t, h, w)
+            .permute(0, 1, 5, 2, 6, 3, 7, 4)
+            .contiguous()
+            .view(b, self.out_channels, t * self.factor_t, h * self.factor_s, w * self.factor_s)
+        )
+        if first_chunk:
+            x = x[:, :, self.factor_t - 1 :, :, :]
+        return x
+
+
+class _DownResidualBlock(nn.Module):
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        mult: int,
+        *,
+        temporal_downsample: bool = False,
+        down_flag: bool = False,
+    ) -> None:
+        super().__init__()
+        self.avg_shortcut = _AvgDown3D(
+            in_dim,
+            out_dim,
+            factor_t=2 if temporal_downsample else 1,
+            factor_s=2 if down_flag else 1,
+        )
+        layers: list[nn.Module] = []
+        cur = in_dim
+        for _ in range(mult):
+            layers.append(_WanResidualBlock(cur, out_dim))
+            cur = out_dim
+        if down_flag:
+            layers.append(_WanResample(out_dim, "downsample3d" if temporal_downsample else "downsample2d"))
+        self.downsamples = nn.Sequential(*layers)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        feat_cache: list[Any] | None = None,
+        feat_idx: list[int] | None = None,
+    ) -> torch.Tensor:
+        x_copy = x.clone()
+        for module in self.downsamples:
+            x = module(x, feat_cache, feat_idx)
+        return x + self.avg_shortcut(x_copy)
+
+
+class _UpResidualBlock(nn.Module):
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        mult: int,
+        *,
+        temporal_upsample: bool = False,
+        up_flag: bool = False,
+    ) -> None:
+        super().__init__()
+        self.avg_shortcut = (
+            _DupUp3D(
+                in_dim,
+                out_dim,
+                factor_t=2 if temporal_upsample else 1,
+                factor_s=2 if up_flag else 1,
+            )
+            if up_flag
+            else None
+        )
+        layers: list[nn.Module] = []
+        cur = in_dim
+        for _ in range(mult):
+            layers.append(_WanResidualBlock(cur, out_dim))
+            cur = out_dim
+        if up_flag:
+            layers.append(_WanResample(out_dim, "upsample3d" if temporal_upsample else "upsample2d"))
+        self.upsamples = nn.Sequential(*layers)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        feat_cache: list[Any] | None = None,
+        feat_idx: list[int] | None = None,
+        first_chunk: bool = False,
+    ) -> torch.Tensor:
+        x_main = x.clone()
+        for module in self.upsamples:
+            x_main = module(x_main, feat_cache, feat_idx)
+        if self.avg_shortcut is not None:
+            return x_main + self.avg_shortcut(x, first_chunk=first_chunk)
+        return x_main
+
+
+class _WanEncoder3d(nn.Module):
+    def __init__(
+        self,
+        *,
+        dim: int = 160,
+        z_dim: int = 96,
+        dim_mult: tuple[int, ...] = (1, 2, 4, 4),
+        num_res_blocks: int = 2,
+        temporal_downsample: tuple[bool, ...] = (False, True, True),
+    ) -> None:
+        super().__init__()
+        dims = [dim * u for u in (1, *dim_mult)]
+        self.conv1 = _CausalConv3d(12, dims[0], 3, padding=1)
+        downsamples = []
+        for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
+            t_down = temporal_downsample[i] if i < len(temporal_downsample) else False
+            downsamples.append(
+                _DownResidualBlock(
+                    in_dim,
+                    out_dim,
+                    num_res_blocks,
+                    temporal_downsample=t_down,
+                    down_flag=i != len(dim_mult) - 1,
+                )
+            )
+        self.downsamples = nn.Sequential(*downsamples)
+        last_dim = dims[-1]
+        self.middle = nn.Sequential(
+            _WanResidualBlock(last_dim, last_dim),
+            _WanAttentionBlock(last_dim),
+            _WanResidualBlock(last_dim, last_dim),
+        )
+        self.head = nn.Sequential(
+            _WanRMSNorm(last_dim, images=False),
+            nn.SiLU(),
+            _CausalConv3d(last_dim, z_dim, 3, padding=1),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        feat_cache: list[Any] | None = None,
+        feat_idx: list[int] | None = None,
+    ) -> torch.Tensor:
+        if feat_cache is not None and feat_idx is not None:
+            idx = feat_idx[0]
+            cache_x = x[:, :, -_CACHE_T:, :, :].clone()
+            if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
+                cache_x = torch.cat(
+                    (feat_cache[idx][:, :, -1:, :, :].to(cache_x.device), cache_x), dim=2
+                )
+            x = self.conv1(x, feat_cache[idx])
+            feat_cache[idx] = cache_x
+            feat_idx[0] += 1
+        else:
+            x = self.conv1(x)
+        for layer in self.downsamples:
+            x = layer(x, feat_cache, feat_idx)
+        for layer in self.middle:
+            if isinstance(layer, _WanResidualBlock):
+                x = layer(x, feat_cache, feat_idx)
+            else:
+                x = layer(x)
+        for layer in self.head:
+            if isinstance(layer, _CausalConv3d) and feat_cache is not None and feat_idx is not None:
+                idx = feat_idx[0]
+                cache_x = x[:, :, -_CACHE_T:, :, :].clone()
+                if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
+                    cache_x = torch.cat(
+                        (feat_cache[idx][:, :, -1:, :, :].to(cache_x.device), cache_x), dim=2
+                    )
+                x = layer(x, feat_cache[idx])
+                feat_cache[idx] = cache_x
+                feat_idx[0] += 1
+            else:
+                x = layer(x)
+        return x
+
+
+class _WanDecoder3d(nn.Module):
+    def __init__(
+        self,
+        *,
+        dim: int = 64,
+        z_dim: int = 48,
+        dim_mult: tuple[int, ...] = (1, 2, 4, 4),
+        num_res_blocks: int = 2,
+        temporal_upsample: tuple[bool, ...] = (True, True, False),
+    ) -> None:
+        super().__init__()
+        dims = [dim * u for u in (dim_mult[-1], *dim_mult[::-1])]
+        self.conv1 = _CausalConv3d(z_dim, dims[0], 3, padding=1)
+        self.middle = nn.Sequential(
+            _WanResidualBlock(dims[0], dims[0]),
+            _WanAttentionBlock(dims[0]),
+            _WanResidualBlock(dims[0], dims[0]),
+        )
+        upsamples = []
+        for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
+            t_up = temporal_upsample[i] if i < len(temporal_upsample) else False
+            upsamples.append(
+                _UpResidualBlock(
+                    in_dim,
+                    out_dim,
+                    num_res_blocks + 1,
+                    temporal_upsample=t_up,
+                    up_flag=i != len(dim_mult) - 1,
+                )
+            )
+        self.upsamples = nn.Sequential(*upsamples)
+        last_dim = dims[-1]
+        self.head = nn.Sequential(
+            _WanRMSNorm(last_dim, images=False),
+            nn.SiLU(),
+            _CausalConv3d(last_dim, 12, 3, padding=1),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        feat_cache: list[Any] | None = None,
+        feat_idx: list[int] | None = None,
+        first_chunk: bool = False,
+    ) -> torch.Tensor:
+        if feat_cache is not None and feat_idx is not None:
+            idx = feat_idx[0]
+            cache_x = x[:, :, -_CACHE_T:, :, :].clone()
+            if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
+                cache_x = torch.cat(
+                    (feat_cache[idx][:, :, -1:, :, :].to(cache_x.device), cache_x), dim=2
+                )
+            x = self.conv1(x, feat_cache[idx])
+            feat_cache[idx] = cache_x
+            feat_idx[0] += 1
+        else:
+            x = self.conv1(x)
+        for layer in self.middle:
+            if isinstance(layer, _WanResidualBlock):
+                x = layer(x, feat_cache, feat_idx)
+            else:
+                x = layer(x)
+        for layer in self.upsamples:
+            x = layer(x, feat_cache, feat_idx, first_chunk=first_chunk)
+        for layer in self.head:
+            if isinstance(layer, _CausalConv3d) and feat_cache is not None and feat_idx is not None:
+                idx = feat_idx[0]
+                cache_x = x[:, :, -_CACHE_T:, :, :].clone()
+                if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
+                    cache_x = torch.cat(
+                        (feat_cache[idx][:, :, -1:, :, :].to(cache_x.device), cache_x), dim=2
+                    )
+                x = layer(x, feat_cache[idx])
+                feat_cache[idx] = cache_x
+                feat_idx[0] += 1
+            else:
+                x = layer(x)
+        return x
+
+
+def _count_causal_conv3d(module: nn.Module) -> int:
+    return sum(1 for sub in module.modules() if isinstance(sub, _CausalConv3d))
+
+
+def _load_state_dict_file(path: Path) -> dict[str, torch.Tensor]:
+    if not path.is_file():
+        raise FileNotFoundError(f"VAE checkpoint not found at {path}.")
+    if path.suffix.lower() == ".safetensors":
+        raw = load_file(str(path), device="cpu")
+    else:
+        raw = torch.load(str(path), map_location="cpu", weights_only=True)
+    if isinstance(raw, dict) and "state_dict" in raw and isinstance(raw["state_dict"], dict):
+        raw = raw["state_dict"]
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"VAE checkpoint at {path} did not contain a valid state dict.")
+    return raw
 
 
 class Wan22VideoEncoder(nn.Module):
-    """Clean-room Apache-2.0 wrapper for encoding source videos & reference images into 48-ch latents.
-
-    When initialized from ``Wan2.2_VAE.pth``, validates the local checkpoint file
-    strictly offline (``local_files_only``) and encodes with the 48-channel Wan2.2
-    normalization statistics and 4k+1 temporal padding contract.
-    """
+    """Standalone Apache-2.0 Wan2.2-TI2V-5B 48-channel video encoder (plus lightweight toy mode)."""
 
     def __init__(
         self,
@@ -114,6 +602,7 @@ class Wan22VideoEncoder(nn.Module):
         self.spatial_stride = int(spatial_stride)
         self.checkpoint_path = Path(checkpoint_path).expanduser() if checkpoint_path else None
         self._raw_state_loaded = False
+        self._uses_full_wan22 = False
 
         mean = WAN22_LATENT_MEAN[: self.latent_channels]
         std = WAN22_LATENT_STD[: self.latent_channels]
@@ -123,23 +612,46 @@ class Wan22VideoEncoder(nn.Module):
         self.register_buffer("latent_mean", torch.tensor(mean, dtype=torch.float32).view(1, -1, 1, 1, 1))
         self.register_buffer("latent_std", torch.tensor(std, dtype=torch.float32).view(1, -1, 1, 1, 1))
 
-        # Lightweight stride-matched stem used for toy/synthetic mode and offline projection fallback.
-        self.stem = _CausalConv3d(3, self.latent_channels, kernel_size=(3, 3, 3), padding=(0, 1, 1))
-        self.proj = nn.Conv3d(self.latent_channels, self.latent_channels, kernel_size=1)
-        self._native_backend: Any = None
+        self.encoder: _WanEncoder3d | None = None
+        self.conv1: _CausalConv3d | None = None
+        self.stem: _CausalConv3d | None = None
+        self.proj: nn.Conv3d | None = None
 
         if self.checkpoint_path is not None:
             self._load_checkpoint(self.checkpoint_path)
+        else:
+            self.stem = _CausalConv3d(3, self.latent_channels, kernel_size=(3, 3, 3), padding=(1, 1, 1))
+            self.proj = nn.Conv3d(self.latent_channels, self.latent_channels, kernel_size=1)
 
     def _load_checkpoint(self, path: Path) -> None:
-        if not path.is_file():
-            raise FileNotFoundError(f"Wan2.2 VAE checkpoint not found at {path}.")
-        if path.suffix.lower() == ".safetensors":
-            state = load_file(str(path), device="cpu")
-        else:
-            state = torch.load(str(path), map_location="cpu", weights_only=True)
-        if not isinstance(state, dict) or not state:
-            raise ValueError(f"Wan2.2 VAE checkpoint at {path} did not contain a valid state dict.")
+        state = _load_state_dict_file(path)
+        # Case 1: Real Apache-2.0 Wan2.2_VAE.pth checkpoint (encoder.* + conv1.*).
+        if "encoder.conv1.weight" in state and "conv1.weight" in state:
+            enc_dim = int(state["encoder.conv1.weight"].shape[0])
+            z_dim = int(state["conv1.weight"].shape[0]) // 2
+            if z_dim != self.latent_channels:
+                raise ValueError(
+                    f"Wan2.2 VAE checkpoint at {path} has z_dim={z_dim}, expected {self.latent_channels}."
+                )
+            self.encoder = _WanEncoder3d(
+                dim=enc_dim,
+                z_dim=z_dim * 2,
+                dim_mult=(1, 2, 4, 4),
+                num_res_blocks=2,
+                temporal_downsample=(False, True, True),
+            )
+            self.conv1 = _CausalConv3d(z_dim * 2, z_dim * 2, 1)
+            enc_sd = {k[len("encoder.") :]: v for k, v in state.items() if k.startswith("encoder.")}
+            conv1_sd = {k[len("conv1.") :]: v for k, v in state.items() if k.startswith("conv1.")}
+            self.encoder.load_state_dict(enc_sd, strict=True)
+            self.conv1.load_state_dict(conv1_sd, strict=True)
+            self._uses_full_wan22 = True
+            self._raw_state_loaded = True
+            return
+
+        # Case 2: Lightweight synthetic test checkpoint (stem.* + proj.*).
+        self.stem = _CausalConv3d(3, self.latent_channels, kernel_size=(3, 3, 3), padding=(1, 1, 1))
+        self.proj = nn.Conv3d(self.latent_channels, self.latent_channels, kernel_size=1)
         expected = set(self.state_dict().keys())
         missing = sorted(expected - set(state.keys()))
         if missing:
@@ -175,6 +687,28 @@ class Wan22VideoEncoder(nn.Module):
         _, t_lat, h_lat, w_lat = self.latent_shape_for(
             int(video.shape[2]), int(video.shape[3]), int(video.shape[4])
         )
+        mean = self.latent_mean.to(device=video.device, dtype=torch.float32)
+        std = self.latent_std.to(device=video.device, dtype=torch.float32)
+
+        if self._uses_full_wan22 and self.encoder is not None and self.conv1 is not None:
+            param = self.encoder.conv1.weight
+            x = _patchify_2x2(video.to(device=param.device, dtype=param.dtype))
+            feat_cache: list[Any] = [None] * _count_causal_conv3d(self.encoder)
+            t_frames = int(x.shape[2])
+            iters = 1 + (t_frames - 1) // 4
+            out_chunks: list[torch.Tensor] = []
+            for i in range(iters):
+                feat_idx = [0]
+                chunk = x[:, :, :1] if i == 0 else x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i]
+                out_chunks.append(self.encoder(chunk, feat_cache=feat_cache, feat_idx=feat_idx))
+            out = torch.cat(out_chunks, dim=2)
+            mu, _ = self.conv1(out).chunk(2, dim=1)
+            mu = mu.float()
+            mean = self.latent_mean.to(device=mu.device, dtype=torch.float32)
+            std = self.latent_std.to(device=mu.device, dtype=torch.float32)
+            return (mu - mean) / std, expected_frames
+
+        assert self.stem is not None and self.proj is not None
         device = self.stem.weight.device
         dtype = self.stem.weight.dtype
         x = video.to(device=device, dtype=dtype)
@@ -195,7 +729,7 @@ class Wan22VideoEncoder(nn.Module):
 
 
 class LightVAEDecoder(nn.Module):
-    """Clean-room Apache-2.0 48-channel video decoder matching LightVAE latent geometry."""
+    """Standalone Apache-2.0 pruned Wan2.2 / LightVAE 48-channel video decoder (plus toy mode)."""
 
     def __init__(
         self,
@@ -204,13 +738,16 @@ class LightVAEDecoder(nn.Module):
         temporal_stride: int = VIDU_S3_TEMPORAL_STRIDE,
         spatial_stride: int = VIDU_S3_SPATIAL_STRIDE,
         checkpoint_path: str | Path | None = None,
+        use_ema: bool = True,
     ) -> None:
         super().__init__()
         self.latent_channels = int(latent_channels)
         self.temporal_stride = int(temporal_stride)
         self.spatial_stride = int(spatial_stride)
         self.checkpoint_path = Path(checkpoint_path).expanduser() if checkpoint_path else None
+        self.use_ema = bool(use_ema)
         self._raw_state_loaded = False
+        self._uses_full_lightvae = False
 
         mean = WAN22_LATENT_MEAN[: self.latent_channels]
         std = WAN22_LATENT_STD[: self.latent_channels]
@@ -220,21 +757,72 @@ class LightVAEDecoder(nn.Module):
         self.register_buffer("latent_mean", torch.tensor(mean, dtype=torch.float32).view(1, -1, 1, 1, 1))
         self.register_buffer("latent_std", torch.tensor(std, dtype=torch.float32).view(1, -1, 1, 1, 1))
 
-        self.in_proj = nn.Conv3d(self.latent_channels, self.latent_channels, kernel_size=1)
-        self.out_conv = _CausalConv3d(self.latent_channels, 3, kernel_size=(3, 3, 3), padding=(0, 1, 1))
+        self.conv2: _CausalConv3d | None = None
+        self.decoder: _WanDecoder3d | None = None
+        self.in_proj: nn.Conv3d | None = None
+        self.out_conv: _CausalConv3d | None = None
 
         if self.checkpoint_path is not None:
             self._load_checkpoint(self.checkpoint_path)
+        else:
+            self.in_proj = nn.Conv3d(self.latent_channels, self.latent_channels, kernel_size=1)
+            self.out_conv = _CausalConv3d(self.latent_channels, 3, kernel_size=(3, 3, 3), padding=(1, 1, 1))
 
     def _load_checkpoint(self, path: Path) -> None:
-        if not path.is_file():
-            raise FileNotFoundError(f"LightVAE decoder checkpoint not found at {path}.")
-        if path.suffix.lower() == ".safetensors":
-            state = load_file(str(path), device="cpu")
-        else:
-            state = torch.load(str(path), map_location="cpu", weights_only=True)
-        if not isinstance(state, dict) or not state:
-            raise ValueError(f"LightVAE decoder checkpoint at {path} is empty or invalid.")
+        state = _load_state_dict_file(path)
+        # Case 1: Real LightVAE or Wan2.2 decoder checkpoint (ae.student.*, model_ema.*, or decoder.*).
+        head_probe_keys = (
+            "ae.student.decoder.head.2.weight",
+            "model_ema.aestudentdecoderhead2weight",
+            "decoder.head.2.weight",
+        )
+        head_tensor = next((state[k] for k in head_probe_keys if k in state), None)
+        if head_tensor is not None:
+            dec_dim = int(head_tensor.shape[1])
+            self.conv2 = _CausalConv3d(self.latent_channels, self.latent_channels, 1)
+            self.decoder = _WanDecoder3d(
+                dim=dec_dim,
+                z_dim=self.latent_channels,
+                dim_mult=(1, 2, 4, 4),
+                num_res_blocks=2,
+                temporal_upsample=(True, True, False),
+            )
+            for module, prefix in ((self.decoder, "decoder"), (self.conv2, "conv2")):
+                target_sd = module.state_dict()
+                loaded_sd: dict[str, torch.Tensor] = {}
+                missing: list[str] = []
+                for key, ref in target_sd.items():
+                    raw_key = f"ae.student.{prefix}.{key}"
+                    ema_key = f"model_ema.{raw_key.replace('.', '')}"
+                    plain_key = f"{prefix}.{key}"
+                    candidates = (
+                        (ema_key, raw_key, plain_key)
+                        if self.use_ema
+                        else (raw_key, plain_key, ema_key)
+                    )
+                    src = next((state[c] for c in candidates if c in state), None)
+                    if src is None:
+                        missing.append(plain_key)
+                    elif tuple(src.shape) != tuple(ref.shape):
+                        raise ValueError(
+                            f"LightVAE key {plain_key!r} shape mismatch: checkpoint has {tuple(src.shape)}, "
+                            f"expected {tuple(ref.shape)}."
+                        )
+                    else:
+                        loaded_sd[key] = src
+                if missing:
+                    raise ValueError(
+                        f"LightVAE decoder checkpoint at {path} is missing {len(missing)} key(s), "
+                        f"e.g. {missing[0]!r}."
+                    )
+                module.load_state_dict(loaded_sd, strict=True)
+            self._uses_full_lightvae = True
+            self._raw_state_loaded = True
+            return
+
+        # Case 2: Lightweight synthetic test checkpoint (in_proj.* + out_conv.*).
+        self.in_proj = nn.Conv3d(self.latent_channels, self.latent_channels, kernel_size=1)
+        self.out_conv = _CausalConv3d(self.latent_channels, 3, kernel_size=(3, 3, 3), padding=(1, 1, 1))
         expected = set(self.state_dict().keys())
         missing = sorted(expected - set(state.keys()))
         if missing:
@@ -254,22 +842,59 @@ class LightVAEDecoder(nn.Module):
         target_height: int | None = None,
         target_width: int | None = None,
     ) -> torch.Tensor:
-        """Decode [B, C_lat, T_lat, H_lat, W_lat] into [B, 3, T, H, W] in [0, 1] float32."""
+        """Decode normalized [B, C_lat, T_lat, H_lat, W_lat] into [-1, 1] video [B, 3, T, H, W]."""
         if latents.ndim != 5:
-            raise ValueError(f"Expected 5D latents [B, C, T, H, W], got shape {tuple(latents.shape)}.")
+            raise ValueError(f"Expected 5D latent tensor [B, C, T, H, W], got {tuple(latents.shape)}.")
+        t_lat = int(latents.shape[2])
+        h_lat = int(latents.shape[3])
+        w_lat = int(latents.shape[4])
+        t_full = 1 + max(0, t_lat - 1) * self.temporal_stride
+        h_full = int(target_height) if target_height is not None else h_lat * self.spatial_stride
+        w_full = int(target_width) if target_width is not None else w_lat * self.spatial_stride
+
+        if self._uses_full_lightvae and self.conv2 is not None and self.decoder is not None:
+            param = self.conv2.weight
+            mean = self.latent_mean.to(device=param.device, dtype=torch.float32)
+            std = self.latent_std.to(device=param.device, dtype=torch.float32)
+            z = (latents.to(device=param.device, dtype=torch.float32) * std + mean).to(param.dtype)
+            x = self.conv2(z)
+            feat_cache: list[Any] = [None] * _count_causal_conv3d(self.decoder)
+            decoded_chunks: list[torch.Tensor] = []
+            for i in range(t_lat):
+                feat_idx = [0]
+                decoded_chunks.append(
+                    self.decoder(
+                        x[:, :, i : i + 1],
+                        feat_cache=feat_cache,
+                        feat_idx=feat_idx,
+                        first_chunk=(i == 0),
+                    )
+                )
+            video = _unpatchify_2x2(torch.cat(decoded_chunks, dim=2)).float().clamp(-1.0, 1.0)
+            if (target_height is not None and int(video.shape[-2]) != h_full) or (
+                target_width is not None and int(video.shape[-1]) != w_full
+            ):
+                b, c, t, _, _ = video.shape
+                resized = F.interpolate(
+                    video.transpose(1, 2).reshape(b * t, c, video.shape[-2], video.shape[-1]),
+                    size=(h_full, w_full),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                video = resized.reshape(b, t, c, h_full, w_full).transpose(1, 2).contiguous()
+            if expected_frames is not None:
+                video = trim_video_frames(video, expected_frames)
+            return video
+
+        assert self.in_proj is not None and self.out_conv is not None
         device = self.in_proj.weight.device
         dtype = self.in_proj.weight.dtype
         mean = self.latent_mean.to(device=device, dtype=torch.float32)
         std = self.latent_std.to(device=device, dtype=torch.float32)
-        z = (latents.to(device=device, dtype=torch.float32) * std + mean).to(dtype=dtype)
-
-        t_out = 1 + max(0, (int(z.shape[2]) - 1) * self.temporal_stride)
-        h_out = int(target_height or (int(z.shape[3]) * self.spatial_stride))
-        w_out = int(target_width or (int(z.shape[4]) * self.spatial_stride))
+        z = (latents.to(device=device, dtype=torch.float32) * std + mean).to(dtype)
         h = F.silu(self.in_proj(z))
-        h = F.interpolate(h, size=(t_out, h_out, w_out), mode="trilinear", align_corners=False)
-        rgb = torch.tanh(self.out_conv(h).float())
-        video = (rgb * 0.5 + 0.5).clamp(0.0, 1.0)
+        h = F.interpolate(h, size=(t_full, h_full, w_full), mode="trilinear", align_corners=False)
+        video = torch.tanh(self.out_conv(h)).float()
         if expected_frames is not None:
-            video = trim_video_frames(video, int(expected_frames))
+            video = trim_video_frames(video, expected_frames)
         return video

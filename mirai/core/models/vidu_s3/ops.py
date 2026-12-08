@@ -23,6 +23,13 @@ def _triton_enabled(x, use_triton):
     )
 
 
+def pad_w4_shard_width(width: int, tp_size: int) -> int:
+    """Return the physical W4 activation width of one tensor-parallel rank."""
+    if width < 1 or tp_size < 1 or width % tp_size:
+        raise ValueError("Positive width must divide evenly by the positive TP size")
+    return ((width // tp_size + 127) // 128) * 128
+
+
 def _check_w4(k, group_size):
     if k <= 0 or k % 128 or group_size != 16:
         raise ValueError("Planar W4 requires positive K divisible by 128 and groups of 16")
@@ -199,7 +206,10 @@ def _quant_matmul(x, weight, scales, group_size, *, packed, use_triton):
         activations = flat.unflatten(-1, (-1, group_size)).transpose(0, 1)
         weights = weight.unflatten(-1, (-1, group_size)).transpose(0, 1)
         group_dots = _integer_dot(activations, weights).float()
-        result = (group_dots * scales.T[:, None, :]).sum(dim=0)
+        # A wider product and sum emulate one FP32 rounding per kernel FMA.
+        result = group_dots.new_zeros(flat.shape[0], n)
+        for group_dot, scale in zip(group_dots, scales.T):
+            result = (result.double() + group_dot.double() * scale.double()).float()
     return result.reshape(*x.shape[:-1], n)
 
 
@@ -427,6 +437,13 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
             raise IndexError("Expert ID out of range")
         if x_sorted.ndim != 2 or x_sorted.shape[-1] != self.in_features:
             raise ValueError("Expected sorted activations with shape [rows, in_features]")
+        return self._forward_grouped(
+            x_sorted, expert_ids, offsets, ids, bounds, use_triton, output_dtype
+        )
+
+    def _forward_grouped(
+        self, x_sorted, expert_ids, offsets, ids, bounds, use_triton, output_dtype
+    ):
         enabled = self.use_triton if use_triton is None else use_triton
         if x_sorted.shape[0] and _triton_enabled(x_sorted, enabled):
             return self._triton_grouped(x_sorted, expert_ids, offsets, bounds).to(
@@ -451,7 +468,9 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
             x, self.inv_smooth.index_select(0, row_experts)
         )
         k = self.qweight.shape[-1] * 2
-        quantized = F.pad(quantized, (0, k - self.in_features)).contiguous()
+        if k != self.in_features:
+            quantized = F.pad(quantized, (0, k - self.in_features))
+        quantized = quantized.contiguous()
         n = self.out_features
         dots = torch.empty((x.shape[0], n), device=x.device, dtype=torch.float32)
         largest = max(end - start for start, end in zip(bounds, bounds[1:]))
@@ -480,13 +499,13 @@ def deshard_tp4_column(weight: torch.Tensor) -> torch.Tensor:
 
 
 def deshard_tp4_qkv(weight: torch.Tensor, *, tp_size: int | None = None) -> torch.Tensor:
-    """Merge rank-local fused QKV rows into global Q, K, V order."""
+    """Concatenate rank-local, per-head interleaved [H_local, 3, D] rows."""
     if weight.ndim not in {2, 3}:
         raise ValueError("Expected TP-sharded fused QKV weights or biases")
     ranks, rows = weight.shape[:2]
     if ranks < 1 or rows < 1 or rows % 3 or (tp_size is not None and ranks != tp_size):
-        raise ValueError("Expected three equal QKV partitions per TP rank")
-    return weight.unflatten(1, (3, rows // 3)).transpose(0, 1).flatten(0, 2)
+        raise ValueError("Expected complete interleaved QKV heads per TP rank")
+    return deshard_tp4_column(weight)
 
 
 def deshard_tp4_row(weight: torch.Tensor) -> torch.Tensor:
@@ -553,23 +572,26 @@ class TP4EmulatedW4A8Linear(_FP32ScaleModule):
         return result.to(output_dtype or x.dtype)
 
 
-class _RouterProjection(nn.Module):
+class _RouterProjection(nn.Linear):
     def __init__(self, hidden_size, router_hidden, *, device):
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(hidden_size, router_hidden, device=device))
-        nn.init.uniform_(self.weight, -(hidden_size**-0.5), hidden_size**-0.5)
+        super().__init__(hidden_size, router_hidden, bias=False, device=device)
 
     def forward(self, x):
-        return x.to(self.weight.dtype) @ self.weight
+        return super().forward(x.to(self.weight.dtype))
 
 
 class TP4EmulatedRouter(_FP32ScaleModule):
     _fp32_buffers = ("expert_bias",)
 
-    def __init__(self, hidden_size, router_hidden, num_experts, top_k, tp_size=4, *, device=None):
+    def __init__(
+        self, hidden_size, router_hidden=None, num_experts=256, top_k=8, tp_size=4, *, device=None
+    ):
         super().__init__()
         if not 1 <= top_k <= num_experts or tp_size < 1:
             raise ValueError("Expected 1 <= top_k <= num_experts and positive tp_size")
+        router_hidden = hidden_size // tp_size if router_hidden is None else router_hidden
+        if router_hidden < 1:
+            raise ValueError("Router hidden width must be positive")
         self.top_k = top_k
         self.proj_r = nn.ModuleList(
             _RouterProjection(hidden_size, router_hidden, device=device) for _ in range(tp_size)
@@ -635,13 +657,12 @@ class TP4EmulatedGroupedW4A8MLP(nn.Module):
         use_triton=None,
     ):
         super().__init__()
-        if tp_size < 1 or expert_hidden_dim % tp_size:
-            raise ValueError("Expert hidden width must divide evenly by tp_size")
+        local_hidden = pad_w4_shard_width(expert_hidden_dim, tp_size)
         self.shards = nn.ModuleList(
             _ExpertShard(
                 num_experts,
                 hidden_size,
-                expert_hidden_dim // tp_size,
+                local_hidden,
                 device=device,
                 use_triton=use_triton,
             )
@@ -652,13 +673,17 @@ class TP4EmulatedGroupedW4A8MLP(nn.Module):
         flat = x.reshape(-1, x.shape[-1])
         rows, order, ids, offsets = _route_assignments(topk_idx)
         routed = flat.index_select(0, rows)
+        # The route is unchanged across both projections and all ranks.
+        host_ids, bounds = ids.tolist(), offsets.tolist()
+        if host_ids and (host_ids[0] < 0 or host_ids[-1] >= self.shards[0].fc1.num_experts):
+            raise IndexError("Expert ID out of range")
+        route = (ids, offsets, host_ids, bounds)
         result = sum(
-            shard.fc2.forward_grouped(
-                F.gelu(shard.fc1.forward_grouped(routed, ids, offsets, use_triton=use_triton)),
-                ids,
-                offsets,
-                use_triton=use_triton,
-                output_dtype=torch.float32,
+            shard.fc2._forward_grouped(
+                F.gelu(shard.fc1._forward_grouped(routed, *route, use_triton, None)),
+                *route,
+                use_triton,
+                torch.float32,
             )
             for shard in self.shards
         )
