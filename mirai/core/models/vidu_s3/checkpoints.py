@@ -417,6 +417,7 @@ def load_vidu_s3_backbone(
 
     with torch.device("meta"):
         model = ViduS3MoEBackbone(config, dtype=dtype)
+        model.requires_grad_(False)
 
     block_prefix_base = "vidu_blocks."
     non_block_keys = [k for k in model.state_dict().keys() if not k.startswith(block_prefix_base)]

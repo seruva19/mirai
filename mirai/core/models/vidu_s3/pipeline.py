@@ -174,6 +174,12 @@ class ViduS3Pipeline(NativeVideoPipeline):
     def get_training_model(self) -> Any | None:
         return self.transformer
 
+    def has_quantized_frozen_weights(self) -> bool:
+        return str(self.options.get("gemm_backend", "w4a8")).strip().lower() != "bf16"
+
+    def preserves_native_parameter_dtypes(self) -> bool:
+        return True
+
     def validate_config(self, config: Any | None = None) -> list[str]:
         errors: list[str] = []
         if (
@@ -394,11 +400,37 @@ class ViduS3Pipeline(NativeVideoPipeline):
             return
         self.place_offloaded_modules(device=target, strategy=self._residency_strategy)
 
+    def set_text_encoder_weight_quantization(self, quantization: str) -> None:
+        resolved = str(quantization or "none").strip().lower()
+        if resolved not in {"none", "nf4", "int8"}:
+            raise ValueError(
+                f"Vidu-S3 text_encoder_weight_quantization must be 'none', 'nf4', or 'int8'; got {quantization!r}."
+            )
+        self.options["text_encoder_weight_quantization"] = resolved
+        self.assets.text_quantization = resolved
+
     def load_text_encoder(self, *, device: str = "cpu") -> None:
         self.assets.load_text_encoder(device=device)
 
     def encode_prompt(self, prompt: str, *, device: str = "cpu") -> torch.Tensor:
         return self.assets.encode_prompt(prompt, device=device)
+
+    def encode_conditioned_prompt_pair(
+        self,
+        prompt: str,
+        negative_prompt: str,
+        *,
+        prepared: PreparedInferenceConditioning,
+        device: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode the positive prompt and skip empty negative prompts (distilled CFG=1.0)."""
+        _ = prepared
+        pos = self.encode_prompt(prompt, device=device)
+        if str(negative_prompt or "").strip():
+            neg = self.encode_prompt(negative_prompt, device=device)
+        else:
+            neg = pos.new_zeros((pos.shape[0], 1, pos.shape[-1]))
+        return pos, neg
 
     def offload_text_encoder(self) -> None:
         self.assets.offload_text_encoder()
@@ -563,13 +595,21 @@ class ViduS3Pipeline(NativeVideoPipeline):
             raise ValueError(
                 f"Vidu-S3 Editing-Pro uses a fixed 2-step causal Euler grid (1.0 -> 0.75 -> 0.0); got denoise_steps={denoise_steps}."
             )
-        if self.transformer is None:
-            self.load_model()
+        target_device = self._last_device
+        if target_device is None:
+            if generator is not None:
+                target_device = generator.device
+            elif isinstance(context, torch.Tensor):
+                target_device = context.device
+            else:
+                target_device = torch.device("cpu")
+        if self.transformer is None or self._last_device is None:
+            self.place_offloaded_modules(device=target_device, strategy=self._residency_strategy)
         assert self.transformer is not None
         if prepared.source_latent is None:
             raise ValueError("Vidu-S3 Editing-Pro requires prepared source_latent from input_video.")
 
-        device = self._last_device or next(self.transformer.parameters()).device
+        device = self._last_device or target_device
         source_latents = prepared.source_latent.to(device=device, dtype=self.dtype)
         ref_latents: Sequence[torch.Tensor] = tuple(
             ref.to(device=device, dtype=self.dtype)
@@ -726,7 +766,7 @@ class ViduS3ModelFamilyProvider(ModelFamilyProvider):
 
     def generation_defaults(self) -> FamilyGenerationDefaults:
         return FamilyGenerationDefaults(
-            negative_prompt="",
+            negative_prompt=None,
             steps=2,
             cfg_scale=1.0,
             scheduler="euler",

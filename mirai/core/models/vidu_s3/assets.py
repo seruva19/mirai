@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -80,8 +81,14 @@ class ViduS3Assets:
         return self.text_encoder
 
     def offload_text_encoder(self) -> None:
-        if self.text_encoder is not None and self.text_quantization not in {"nf4", "int8"}:
-            self.text_encoder.to("cpu")
+        if self.text_encoder is not None:
+            if self.text_quantization in {"nf4", "int8"}:
+                # BitsAndBytes quantized modules cannot safely round-trip via .to("cpu");
+                # release the quantized handle so VRAM returns to the denoiser budget.
+                self.text_encoder = None
+                gc.collect()
+            else:
+                self.text_encoder.to("cpu")
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 

@@ -33,7 +33,8 @@ Verified single-process end-to-end on a single SM120 GPU (`17` frames = `5` late
 | `Refiner/editing` 6B INT8 (`384p -> 768p`, `5` chunks) | `29.6 s` (**`5.9 s/chunk`**) | `10.05 / 9.05 GiB` | `4.20 GiB` |
 | `LightVAE` decode Refined `768p` (EMA) | `0.26 s` | `2.65 / 1.77 GiB` | `4.20 GiB` |
 
-- Overall single-GPU envelope fits comfortably within **96 GiB host RAM + 32 GiB VRAM** (and `24 GiB` VRAM without text-encoder quantization, or `< 12 GiB` VRAM with `T5Gemma` NF4 quantization).
+- Overall single-GPU envelope fits comfortably within **96 GiB host RAM + 32 GiB VRAM** (`17.25 GiB` peak VRAM with BF16 `T5Gemma-9B`, or **`13.21 GiB`** NVML peak VRAM end-to-end with `T5Gemma-9B` NF4).
+- Verified full CLI (`scripts/infer.py` + `configs/vidu_s3/inference_editing_pro_disk_stream.toml` + `--refine`) on a `33`-frame (`9`-chunk, `2` live FIFO KV-cache evictions) `384x384 -> 768x768 @ 24 fps` clip: **`238.1 s` total wall time**, **`13.21 GiB` peak VRAM** (NVML), **`87.21 GiB` peak VmHWM** (`0.24 s` warm `stream_disk` reload).
 
 ## Offline assets and licensing
 
