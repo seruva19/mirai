@@ -16,9 +16,12 @@ to a single ``scripts/infer.py`` run for the same seed and geometry.
 
 from __future__ import annotations
 
+import os
+import re
 import sys
 import shutil
 import subprocess
+import tempfile
 import time
 import wave
 import math
@@ -256,6 +259,105 @@ def decode_pipeline_media(
             f"{tuple(frames.shape)}."
         )
     return media_path
+
+
+def _probe_input_audio_stream(ffmpeg: str, source_video_path: Path) -> bool:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is not None:
+        completed = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+                str(source_video_path),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"ffprobe input audio probe failed: {completed.stderr.strip()}"
+            )
+        return any(line.strip() == "audio" for line in completed.stdout.splitlines())
+
+    av_error: Exception | None = None
+    try:
+        import av
+    except ImportError:
+        av = None
+    if av is not None:
+        try:
+            with av.open(str(source_video_path)) as container:
+                return bool(container.streams.audio)
+        except Exception as exc:
+            av_error = exc
+
+    completed = subprocess.run(
+        [ffmpeg, "-i", str(source_video_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    stderr_lines = completed.stderr.splitlines()
+    has_input = any(re.match(r"^\s*Input #0,", line) for line in stderr_lines)
+    stream_lines = [line for line in stderr_lines if re.match(r"^\s*Stream #0:\d+", line)]
+    if has_input and stream_lines:
+        return any(
+            re.match(r"^\s*Stream #0:\d+[^:]*:\s*Audio:", line) for line in stream_lines
+        )
+    detail = completed.stderr.strip() or (str(av_error) if av_error is not None else "unreadable media")
+    raise RuntimeError(f"ffmpeg input audio probe failed: {detail}")
+
+
+def _remux_input_audio(video_path: Path, source_video_path: Path) -> bool:
+    video_path = Path(video_path)
+    source_video_path = Path(source_video_path)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise RuntimeError("ffmpeg is required when inference.preserve_input_audio=true.")
+    if not _probe_input_audio_stream(ffmpeg, source_video_path):
+        return False
+
+    tmp_handle = tempfile.NamedTemporaryFile(
+        dir=str(video_path.parent),
+        prefix=f".{video_path.stem}.audioremux.",
+        suffix=video_path.suffix,
+        delete=False,
+    )
+    tmp_path = Path(tmp_handle.name)
+    tmp_handle.close()
+    try:
+        completed = subprocess.run(
+            [
+                ffmpeg, "-y", "-loglevel", "error",
+                "-i", str(video_path),
+                "-i", str(source_video_path),
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", "copy",
+                "-shortest",
+                str(tmp_path),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg input audio remux failed: {completed.stderr.strip()}"
+            )
+        os.replace(tmp_path, video_path)
+        return True
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def resolve_inference_mode(pipeline) -> str:
@@ -864,6 +966,7 @@ class InferenceSession:
         input_audio: Any | None = None,
         reference_images: Sequence[Any] | None = None,
         denoising_strength: float | None = None,
+        preserve_input_audio: bool | None = None,
     ) -> dict:
         """Run one denoise + decode and return the ``scripts/infer.py`` payload.
 
@@ -948,12 +1051,18 @@ class InferenceSession:
         from mirai.core.inference.conditioning import (
             TEXT_TO_IMAGE,
             TEXT_TO_VIDEO,
+            VIDEO_TO_VIDEO,
             InferenceConditioningRequest,
             normalize_inference_task,
         )
 
         task_key = normalize_inference_task(
             task if task is not None else self.cfg.inference.task
+        )
+        effective_preserve_input_audio = (
+            bool(getattr(self.cfg.inference, "preserve_input_audio", False))
+            if preserve_input_audio is None
+            else bool(preserve_input_audio)
         )
         effective_frames = 1 if task_key == TEXT_TO_IMAGE else int(frames)
         validate_recipe = getattr(self.pipeline, "validate_inference_recipe", None)
@@ -1194,6 +1303,7 @@ class InferenceSession:
         video_written = False
         media_written = False
         media_path: Path | None = None
+        audio_preserved = False
         encoded_context = None
         conditioning_scope = None
         if (
@@ -1362,6 +1472,16 @@ class InferenceSession:
                 print(f"[warning] {exc}", file=sys.stderr)
                 media_written = False
                 video_written = False
+            if (
+                effective_preserve_input_audio
+                and video_written
+                and task_key == VIDEO_TO_VIDEO
+                and media_path is not None
+                and isinstance(input_video, (str, Path))
+            ):
+                source_video_path = Path(input_video)
+                if source_video_path.is_file():
+                    audio_preserved = _remux_input_audio(media_path, source_video_path)
             if timings is not None:
                 timings["decode_s"] = _sync_perf_counter() - _decode_t0
 
@@ -1389,6 +1509,8 @@ class InferenceSession:
             "runtime_policy": runtime_policy_summary(self.cfg),
             "runtime_policy_notes": list(self.runtime_policy_notes),
         }
+        if effective_preserve_input_audio and video_written:
+            payload["audio_preserved"] = bool(audio_preserved)
         if task_key != TEXT_TO_VIDEO:
             payload["task"] = task_key
             payload["media_written"] = media_written
@@ -1429,6 +1551,7 @@ __all__ = [
     "InferenceSession",
     "decode_pipeline_media",
     "decode_pipeline_video",
+    "_remux_input_audio",
     "resolve_inference_mode",
     "resolve_output_fps",
     "serialize_inference_latent",

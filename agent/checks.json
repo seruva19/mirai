@@ -2078,6 +2078,7 @@
       ],
       "commands": [
         "python -m pytest tests/test_block_swap_release.py mirai/core/training/residency/contracts/block_swap.py mirai/core/training/residency/contracts/tape_sac.py mirai/core/training/residency/contracts/tape_sac_gpu.py mirai/core/training/residency/contracts/h2d_ring.py mirai/core/training/residency/contracts/device_residency.py mirai/core/training/residency/contracts/pinned_host_budget.py mirai/core/models/compressed_weights/packed/contracts/residency.py tests/test_packed_gds_batch_and_lookahead.py mirai/core/moe/contracts/training_prefetch.py -q",
+        "python -m pytest tests/test_vidu_s3_direct_shards.py -q",
         "python -m pytest mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming.py mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/relay_recompute.py mirai/core/moe/contracts/relay_recompute_gpu.py -q -s",
         "python -m pytest mirai/core/moe/contracts/fused_gated_moe_gpu.py -q",
@@ -2298,7 +2299,7 @@
       "commands": [
         "python -m pytest mirai/core/models/contracts/flashinfer_dit_ops.py -q -k 'not sm120'",
         "python -m pytest tests/test_magi2_inference_decoupled_topk.py -q",
-        "python -m pytest mirai/core/inference/contracts/conditioning.py tests/test_inference_session.py tests/test_lingbot_native_inference.py tests/test_cfg_batching.py tests/test_preview_solvers.py tests/test_sampler_parity.py tests/test_expert_feature_cache.py -q",
+        "python -m pytest mirai/core/inference/contracts/conditioning.py tests/test_inference_session.py tests/test_lingbot_native_inference.py tests/test_cfg_batching.py tests/test_preview_solvers.py tests/test_sampler_parity.py tests/test_expert_feature_cache.py tests/test_inference_audio_remux.py -q",
         "python -m pytest mirai/core/inference/contracts/rhymeflow_scheduler.py mirai/core/models/lingbot_video/contracts/rhymeflow.py mirai/core/models/agnes_video/contracts/rhymeflow.py mirai/core/models/magi2_preview/contracts/rhymeflow.py -q",
         "python -m pytest tests/test_joint_media_inference.py tests/test_joint_media_preview.py -q",
         "python -m pytest tests/test_magi2_conditioning.py -q",
@@ -2315,7 +2316,7 @@
         "python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention.py -q",
         "python -m pytest mirai/core/inference/contracts/lingbot_vsqa.py -q",
         "python -m pytest mirai/core/inference/contracts/sparse_cache_coupling.py -q",
-        "python -m pytest tests/test_vidu_s3_family.py -q",
+        "python -m pytest tests/test_vidu_s3_family.py tests/test_vidu_s3_ops_fastpath.py -q",
         "python -m pytest tests/test_inference_conditioning.py -q"
       ],
       "invariants": [

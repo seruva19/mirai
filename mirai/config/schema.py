@@ -402,6 +402,7 @@ class InferenceConfig:
     esea_schedule_path: str = ""
     allot_plan_path: str = ""
     input_audio: str = ""
+    preserve_input_audio: bool = False
     reference_images: list[str] = field(default_factory=list)
     denoising_strength: float = 1.0
     prompt_rewriter: str = "none"
@@ -464,6 +465,8 @@ class InferenceConfig:
     refiner_block_swap_mode: str = "sync"
 
     def __post_init__(self) -> None:
+        if type(self.preserve_input_audio) is not bool:
+            raise ConfigError("inference.preserve_input_audio must be a boolean.")
         reference_images = self.reference_images
         if isinstance(reference_images, tuple):
             reference_images = list(reference_images)
@@ -833,6 +836,7 @@ class MemoryConfig:
     expert_fused_iq1: bool = False
     quantization_block_size: int = 64
     weight_residency_strategy: str = "disabled"
+    stream_disk_direct_shards: bool = False
     expert_weight_access: str = "auto"
     expert_dequant_chunk_size: int = 0
     expert_device_cache_gib: float = 0.0
@@ -939,6 +943,16 @@ class MemoryConfig:
     def __post_init__(self) -> None:
         if type(self.tape_sac_recompute_moe_act) is not bool:
             raise ConfigError("memory.tape_sac_recompute_moe_act must be a boolean.")
+        if type(self.stream_disk_direct_shards) is not bool:
+            raise ConfigError("memory.stream_disk_direct_shards must be a boolean.")
+        if (
+            self.stream_disk_direct_shards
+            and str(self.weight_residency_strategy).strip().lower() != "stream_disk"
+        ):
+            raise ConfigError(
+                "memory.stream_disk_direct_shards=true requires "
+                "memory.weight_residency_strategy='stream_disk'."
+            )
         value = self.moe_packed_backward
         if not isinstance(value, str) or value.strip().lower() not in {"reference", "triton_w4a16_fused"}:
             raise ConfigError("memory.moe_packed_backward has an unsupported value.")
@@ -1156,6 +1170,7 @@ class TrainingConfig:
                 "esea_schedule_path",
                 "allot_plan_path",
                 "input_audio",
+                "preserve_input_audio",
                 "reference_images",
                 "denoising_strength",
                 "prompt_rewriter",
@@ -1424,6 +1439,9 @@ class TrainingConfig:
         if not isinstance(raw_input_audio, str):
             raise ConfigError("inference.input_audio must be a path string.")
         inference_input_audio = str(raw_input_audio).strip()
+        preserve_input_audio = inference_table.get("preserve_input_audio", False)
+        if type(preserve_input_audio) is not bool:
+            raise ConfigError("inference.preserve_input_audio must be a boolean.")
         if inference_input_audio and inference_task not in {
             "audio_to_video",
             "image_to_video",
@@ -2276,6 +2294,7 @@ class TrainingConfig:
             "expert_fused_iq1",
             "quantization_block_size",
             "weight_residency_strategy",
+            "stream_disk_direct_shards",
             "expert_weight_access",
             "expert_dequant_chunk_size",
             "expert_device_cache_gib",
@@ -4413,6 +4432,7 @@ class TrainingConfig:
             weight_residency_strategy=str(
                 memory_table.get("weight_residency_strategy", "disabled")
             ),
+            stream_disk_direct_shards=memory_table.get("stream_disk_direct_shards", False),
             expert_weight_access=str(memory_table.get("expert_weight_access", "auto")),
             expert_dequant_chunk_size=int(
                 memory_table.get("expert_dequant_chunk_size", 0)
@@ -5036,6 +5056,7 @@ class TrainingConfig:
                 esea_schedule_path=esea_schedule_path,
                 allot_plan_path=allot_plan_path,
                 input_audio=inference_input_audio,
+                preserve_input_audio=preserve_input_audio,
                 reference_images=inference_table.get("reference_images", []),
                 denoising_strength=denoising_strength,
                 prompt_rewriter=prompt_rewriter,

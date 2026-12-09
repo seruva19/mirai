@@ -68,6 +68,7 @@ class MemoryFeatureCapabilities:
     trainable_parameter_offload: bool = False
     expert_on_load_formats: tuple[str, ...] = ()
     family_packed_weight_format: bool = False
+    stream_disk_direct_shards: bool = False
 
 
 @dataclass(frozen=True)
@@ -772,6 +773,7 @@ class BasePipeline(ABC):
         block_residency_priority: str = "index",
         block_swap_transfer_strategy: str = "per_tensor",
         execution_mode: "WeightResidencyExecutionMode | str" = "training",
+        stream_disk_direct_shards: bool = False,
     ) -> None:
         """Configure frozen-weight residency behavior.
 
@@ -779,6 +781,10 @@ class BasePipeline(ABC):
         ``"training"``, so an implementation that ignores it keeps its existing
         training contract.
         """
+        if stream_disk_direct_shards:
+            raise ValueError(
+                f"{type(self).__name__} does not implement memory.stream_disk_direct_shards=true."
+            )
 
     def flush_runtime_offloads(self) -> None:
         """Flush runtime swap/offload state at safe boundaries."""

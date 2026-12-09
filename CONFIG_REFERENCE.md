@@ -2234,6 +2234,22 @@ factor raised to the number of denoising steps since its anchor.
 
 Optional audio source path used by `audio_to_video`, or as an additional source modality for `image_to_video` and `video_to_video`. The CLI `--input-audio` override takes precedence. Other tasks reject a configured audio source before model execution.
 
+### `preserve_input_audio`
+
+- **Type:** bool
+- **Default:** `false`
+
+Default-off audio passthrough for `video_to_video` output. When enabled and a
+generation writes an MP4 while `input_video` is an existing local path, Mirai
+probes that source video for an audio stream. If one is present, the decoded
+video and source audio are copied into the output container without
+re-encoding; if none is present, the output is left unchanged. Tensor inputs,
+missing paths, non-V2V tasks, and latent-only partial results do not remux.
+Enabling this option requires `ffmpeg`; probe or remux failures raise instead
+of silently dropping the source audio. The CLI `--preserve-input-audio` flag
+enables the same behavior, and the payload reports `audio_preserved` only when
+the option is enabled and a video was written.
+
 ### `reference_images`
 
 - **Type:** list[str]
@@ -6041,6 +6057,20 @@ Quant block size (nf4) (compressed_weights, [`specs.py`](mirai/core/moe/runtime/
 - **Allowed / range:** `disabled`, `block_swap`, `stream_disk`
 
 Frozen transformer-block residency policy ([`device_placement.py`](mirai/core/training/residency/device_placement.py), [`block_swap.py`](mirai/core/training/residency/block_swap.py)). `block_swap` retains immutable staging tensors in RAM. `stream_disk` atomically writes each non-resident block to a safetensors-backed mapping under the run output directory, defaults to streaming every block when `training.blocks_to_swap=0`, and uses the same bounded forward/backward residency schedule. It requires `block_swap_transfer_strategy="per_tensor"`; trainable adapter tensors are never written into the immutable backing files.
+
+### `stream_disk_direct_shards`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** strict boolean; `true` requires `weight_residency_strategy="stream_disk"`
+
+Default-off direct shard residency for explicit disk streaming. `false`
+preserves the standard `stream_disk` behavior of writing immutable per-block
+backing files under the run output directory. `true` requests that a provider
+bind supported published safetensors shards directly as immutable backing
+storage instead of writing those per-block copies. Providers or checkpoint
+layouts that do not support direct shard binding fail explicitly; trainable
+adapter tensors are never treated as immutable backing storage.
 
 ### `expert_weight_access`
 

@@ -456,6 +456,7 @@ def _configure_pipeline_runtime(
             )
         pipeline.configure_moe_optimization_policy(moe_optimization_policy)
     if memory_caps.weight_residency_strategy:
+        direct_shards = bool(getattr(config.memory, "stream_disk_direct_shards", False))
         residency_options = dict(
             strategy=weight_residency_strategy,
             blocks_to_swap=config.training.blocks_to_swap,
@@ -471,6 +472,17 @@ def _configure_pipeline_runtime(
         ).strip().lower()
         if transfer_strategy != "per_tensor":
             residency_options["block_swap_transfer_strategy"] = transfer_strategy
+        if direct_shards:
+            if weight_residency_strategy != "stream_disk":
+                raise ValueError(
+                    "memory.stream_disk_direct_shards=true requires memory.weight_residency_strategy='stream_disk'."
+                )
+            if not memory_caps.stream_disk_direct_shards:
+                raise ValueError(
+                    f"model.type='{config.model.type}' does not implement memory.stream_disk_direct_shards=true."
+                )
+            residency_options["offload_dir"] = None
+            residency_options["stream_disk_direct_shards"] = True
         pipeline.set_weight_residency_strategy(**residency_options)
     elif memory_caps.block_swap:
         pipeline.set_block_swap(

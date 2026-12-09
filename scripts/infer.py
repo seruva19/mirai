@@ -82,6 +82,12 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--input-image", default="", help="Condition image for TI2V.")
     p.add_argument("--input-video", default="", help="Source video for V2V.")
+    p.add_argument(
+        "--preserve-input-audio",
+        action="store_true",
+        default=False,
+        help="Copy the source video audio stream into the decoded V2V output when present.",
+    )
     p.add_argument("--input-audio", default="", help="Condition audio for A2V, I2V, or V2V.")
     p.add_argument(
         "--reference-image",
@@ -459,6 +465,12 @@ def main() -> int:
             session.pipeline, "reset_inference_routing_trace"
         ):
             session.pipeline.reset_inference_routing_trace()
+        preserve_input_audio = bool(
+            args.preserve_input_audio
+            or getattr(session.cfg.inference, "preserve_input_audio", False)
+        )
+        if args.preserve_input_audio:
+            session.cfg.inference.preserve_input_audio = True
         timings_box: dict | None = {} if collect_timings else None
         payload = session.generate(
             prompt=args.prompt,
@@ -488,6 +500,7 @@ def main() -> int:
                 else None
             ),
             denoising_strength=args.denoising_strength,
+            preserve_input_audio=preserve_input_audio,
         )
         if collect_timings and timings_box is not None:
             conditioning_s = float(timings_box.get("conditioning_s", 0.0))

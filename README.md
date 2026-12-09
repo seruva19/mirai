@@ -150,6 +150,7 @@ configuration and compatibility rules are documented in
 - **Inference solvers** — Native Euler, Flow-UniPC, DPM++ 2M, and checkpoint-bound stochastic few-step sampling where declared by a provider.
 - **Classifier-free guidance** — Sequential execution and capability-gated batched path with variable-length prefix masks.
 - **Batch inference sessions** — Per-request negative prompts, seeds, FPS, and decoding of saved latent outputs.
+- **Input audio preservation** — Optionally remuxes the input video's audio track onto `video_to_video` outputs via `ffmpeg` stream copy (experimental).
 - **Expert-branch feature caching** — Opt-in cross-timestep reuse of pre-combine routed expert outputs within configurable drift and span bounds. [(paper)](https://arxiv.org/abs/2606.15615)
 - **RhymeFlow Euler reference** — Asynchronous selected-frame Euler sampling for video and joint audio/video providers using full-context approximations (experimental). [(paper)](https://arxiv.org/abs/2606.06309)
 - **CFG scheduling and unconditional reuse** — Active guidance interval and unconditional prediction refresh cadence controls (experimental).
@@ -253,6 +254,7 @@ configuration and compatibility rules are documented in
 - **Block-swap host-memory check interval** — Configures how frequently training block-swap hooks sample available host RAM.
 - **Pinned host staging for block swap** — Async CUDA block swapping keeping frozen weights in pageable RAM via a bounded pool of pinned buffers.
 - **Explicit disk-backed block streaming** — Holds non-resident frozen block tensors in atomic safetensors mappings loaded through the bounded residency schedule.
+- **Direct shard disk residency** — Streams read-only safetensors shards directly via mmap views without materializing per-block offload copies (experimental).
 - **Routing-aware block residency** — Retains blocks using execution phase and observed routing heat under a configured residency budget.
 - **Bounded H2D residency ring** — Flat pinned buffers and bounded slots limiting ring-owned in-flight expert transfers and staging allocations.
 - **Expert-aware activation checkpointing** — Checkpoint policies preserving routed-expert semantics while controlling recomputation and saved tensors.

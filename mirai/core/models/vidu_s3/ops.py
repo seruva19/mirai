@@ -14,6 +14,9 @@ except ImportError:
     tl = None
 
 
+_INTEGER_DTYPES = frozenset({torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64})
+
+
 def _triton_enabled(x, use_triton):
     return (
         use_triton is not False
@@ -84,33 +87,45 @@ def dynamic_quantize_activation_int8(
     return (smoothed / row_scale).round().clamp(-127, 127).to(torch.int8), row_scale
 
 
+def _tensors_share_values(tensors, cache_owner, cache_attr):
+    del cache_owner, cache_attr
+    if len(tensors) <= 1:
+        return True
+    first = tensors[0]
+    layout = (first.data_ptr(), first.shape, first.stride(), first.dtype, first.device)
+    if all((t.data_ptr(), t.shape, t.stride(), t.dtype, t.device) == layout for t in tensors[1:]):
+        return True
+    # On CUDA, never trigger a host sync via torch.equal(); share only exact aliases.
+    if first.is_cuda:
+        return False
+    return all(torch.equal(t, first) for t in tensors[1:])
+
+
+def _build_grouped_tile_schedule(counts, num_experts, total_rows):
+    offsets = F.pad(counts.cumsum(0), (1, 0))
+    tiles_per_expert = (counts + 15) // 16
+    tile_offsets = F.pad(tiles_per_expert.cumsum(0), (1, 0))
+    max_tiles = total_rows // 16 + min(num_experts, total_rows)
+    tile_ids = torch.arange(max_tiles, device=counts.device, dtype=torch.int64)
+    tile_segment = torch.searchsorted(tile_offsets[1:], tile_ids, right=True)
+    return offsets, tile_offsets, tile_segment, max_tiles
+
+
 if triton is not None:
 
     @triton.jit
-    def _quantized_dot(
+    def _quantized_dot_tile(
         X,
         W,
         G,
         Y,
-        M: tl.constexpr,
+        tile_start,
+        end,
         N: tl.constexpr,
         K: tl.constexpr,
         GROUP: tl.constexpr,
         PACKED: tl.constexpr,
-        EXPERT_IDS=None,
-        OFFSETS=None,
-        GROUPED: tl.constexpr = False,
     ):
-        if GROUPED:
-            segment = tl.program_id(2)
-            expert = tl.load(EXPERT_IDS + segment).to(tl.int64)
-            start = tl.load(OFFSETS + segment).to(tl.int64)
-            end = tl.load(OFFSETS + segment + 1).to(tl.int64)
-            W += expert * N * (K // 2)
-            G += expert * N * (K // GROUP)
-        else:
-            start, end = 0, M
-        tile_start = start + tl.program_id(0) * 16
         rows = tile_start + tl.arange(0, 16)
         cols = tl.program_id(1) * 32 + tl.arange(0, 32)
         if PACKED:
@@ -163,6 +178,57 @@ if triton is not None:
             accum,
             (rows[:, None] < end) & (cols[None, :] < N),
         )
+
+    @triton.jit
+    def _quantized_dot(
+        X,
+        W,
+        G,
+        Y,
+        M: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        GROUP: tl.constexpr,
+        PACKED: tl.constexpr,
+    ):
+        _quantized_dot_tile(X, W, G, Y, tl.program_id(0) * 16, M, N, K, GROUP, PACKED)
+
+    @triton.jit
+    def _quantized_dot_grouped_tiles(
+        X,
+        W,
+        G,
+        Y,
+        OFFSETS,
+        TILE_OFFSETS,
+        TILE_SEGMENT,
+        EXPERT_IDS,
+        NUM_SEGMENTS: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        HAS_EXPERT_IDS: tl.constexpr,
+    ):
+        tile_id = tl.program_id(0)
+        segment = tl.load(TILE_SEGMENT + tile_id).to(tl.int64)
+        if segment < NUM_SEGMENTS:
+            expert = segment
+            if HAS_EXPERT_IDS:
+                expert = tl.load(EXPERT_IDS + segment).to(tl.int64)
+            local_tile = tile_id - tl.load(TILE_OFFSETS + segment).to(tl.int64)
+            start = tl.load(OFFSETS + segment).to(tl.int64)
+            end = tl.load(OFFSETS + segment + 1).to(tl.int64)
+            _quantized_dot_tile(
+                X,
+                W + expert * N * (K // 2),
+                G + expert * N * (K // 16),
+                Y,
+                start + local_tile * 16,
+                end,
+                N,
+                K,
+                16,
+                True,
+            )
 
 
 def _integer_dot(x, w):
@@ -317,13 +383,24 @@ class _SignMagProjection(_FP32ScaleModule):
                 )
         return self
 
-    def _project(self, x, qweight, group_scale, channel_scale, inv_smooth, bias, use_triton):
+    def _quantize(self, x, inv_smooth):
         if x.shape[-1] != self.in_features:
             raise ValueError("Activation width must match in_features")
         quantized, row_scale = dynamic_quantize_activation_int8(x, inv_smooth)
-        padding = qweight.shape[-1] * 2 - self.in_features
+        padding = self.qweight.shape[-1] * 2 - self.in_features
         if padding:
             quantized = F.pad(quantized, (0, padding))
+        return quantized, row_scale
+
+    def _project(self, x, qweight, group_scale, channel_scale, inv_smooth, bias, use_triton):
+        quantized, row_scale = self._quantize(x, inv_smooth)
+        return self._project_quantized(
+            quantized, row_scale, qweight, group_scale, channel_scale, bias, use_triton
+        )
+
+    def _project_quantized(
+        self, quantized, row_scale, qweight, group_scale, channel_scale, bias, use_triton
+    ):
         output = _quant_matmul(
             quantized,
             qweight,
@@ -372,6 +449,17 @@ class SignMagW4A8Linear(_SignMagProjection):
             self.bias,
             use_triton,
         ).to(output_dtype or x.dtype)
+
+    def forward_quantized(self, quantized, row_scale, *, use_triton=None, output_dtype=None):
+        return self._project_quantized(
+            quantized,
+            row_scale,
+            self.qweight,
+            self.group_scale,
+            self.channel_scale,
+            self.bias,
+            use_triton,
+        ).to(output_dtype or row_scale.dtype)
 
 
 class GroupedSignMagW4A8Linear(_SignMagProjection):
@@ -424,71 +512,94 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
         ).to(output_dtype or x.dtype)
 
     def forward_grouped(self, x_sorted, expert_ids, offsets, *, use_triton=None, output_dtype=None):
+        if x_sorted.ndim != 2 or x_sorted.shape[-1] != self.in_features:
+            raise ValueError("Expected sorted activations with shape [rows, in_features]")
+        if offsets.ndim != 1 or expert_ids.ndim != 1 or offsets.shape[0] != expert_ids.shape[0] + 1:
+            raise ValueError("Offsets must delimit the sorted rows for each expert ID")
+        if expert_ids.dtype not in _INTEGER_DTYPES or offsets.dtype not in _INTEGER_DTYPES:
+            raise TypeError("expert_ids and offsets must have integer dtypes")
         ids = expert_ids.tolist()
         bounds = offsets.tolist()
         if (
-            len(bounds) != len(ids) + 1
-            or bounds[0] != 0
+            bounds[0] != 0
             or bounds[-1] != x_sorted.shape[0]
             or any(start > stop for start, stop in zip(bounds, bounds[1:]))
         ):
             raise ValueError("Offsets must delimit the sorted rows for each expert ID")
         if any(not 0 <= expert < self.num_experts for expert in ids):
             raise IndexError("Expert ID out of range")
-        if x_sorted.ndim != 2 or x_sorted.shape[-1] != self.in_features:
-            raise ValueError("Expected sorted activations with shape [rows, in_features]")
-        return self._forward_grouped(
-            x_sorted, expert_ids, offsets, ids, bounds, use_triton, output_dtype
-        )
-
-    def _forward_grouped(
-        self, x_sorted, expert_ids, offsets, ids, bounds, use_triton, output_dtype
-    ):
         enabled = self.use_triton if use_triton is None else use_triton
         if x_sorted.shape[0] and _triton_enabled(x_sorted, enabled):
-            return self._triton_grouped(x_sorted, expert_ids, offsets, bounds).to(
+            return self._triton_grouped(x_sorted, expert_ids, offsets).to(
                 output_dtype or x_sorted.dtype
             )
-        chunks = [
-            self.forward_expert(
-                x_sorted[start:stop], expert, use_triton=use_triton, output_dtype=output_dtype
-            )
-            for expert, start, stop in zip(ids, bounds, bounds[1:])
-            if start != stop
-        ]
+        return self._forward_grouped(x_sorted, ids, bounds, use_triton, output_dtype)
+
+    def _forward_grouped(self, x_sorted, ids, bounds, use_triton, output_dtype, prequantized=None):
+        dtype = output_dtype or x_sorted.dtype
+        chunks = []
+        for expert, start, stop in zip(ids, bounds, bounds[1:]):
+            if start == stop:
+                continue
+            if prequantized is None:
+                chunk = self.forward_expert(
+                    x_sorted[start:stop], expert, use_triton=use_triton, output_dtype=dtype
+                )
+            else:
+                quantized, row_scale = prequantized
+                chunk = self._project_quantized(
+                    quantized[start:stop],
+                    row_scale[start:stop],
+                    self.qweight[expert],
+                    self.group_scale[expert],
+                    self.channel_scale[expert],
+                    None if self.bias is None else self.bias[expert],
+                    use_triton,
+                ).to(dtype)
+            chunks.append(chunk)
         if not chunks:
-            return x_sorted.new_empty((0, self.out_features), dtype=output_dtype or x_sorted.dtype)
+            return x_sorted.new_empty((0, self.out_features), dtype=dtype)
         return torch.cat(chunks, dim=0)
 
-    def _triton_grouped(self, x, expert_ids, offsets, bounds):
-        expert_ids = expert_ids.to(device=x.device, dtype=torch.long).contiguous()
-        offsets = offsets.to(device=x.device, dtype=torch.long).contiguous()
-        row_experts = expert_ids.repeat_interleave(offsets.diff(), output_size=x.shape[0])
-        quantized, row_scale = dynamic_quantize_activation_int8(
-            x, self.inv_smooth.index_select(0, row_experts)
-        )
-        k = self.qweight.shape[-1] * 2
-        if k != self.in_features:
-            quantized = F.pad(quantized, (0, k - self.in_features))
-        quantized = quantized.contiguous()
+    def _triton_grouped(self, x, expert_ids, offsets):
+        expert_ids = expert_ids.to(device=x.device, dtype=torch.int64).contiguous()
+        counts = offsets.to(device=x.device, dtype=torch.int64).diff()
+        row_experts = expert_ids.repeat_interleave(counts, output_size=x.shape[0])
+        schedule = _build_grouped_tile_schedule(counts, expert_ids.numel(), x.shape[0])
+        return self._triton_grouped_scheduled(x, row_experts, *schedule, expert_ids=expert_ids)
+
+    def _triton_grouped_scheduled(
+        self,
+        x,
+        row_experts,
+        offsets,
+        tile_offsets,
+        tile_segment,
+        max_tiles,
+        *,
+        expert_ids=None,
+        prequantized=None,
+    ):
+        if prequantized is None:
+            prequantized = self._quantize(x, self.inv_smooth.index_select(0, row_experts))
+        quantized, row_scale = prequantized
         n = self.out_features
         dots = torch.empty((x.shape[0], n), device=x.device, dtype=torch.float32)
-        largest = max(end - start for start, end in zip(bounds, bounds[1:]))
-        _quantized_dot[(triton.cdiv(largest, 16), triton.cdiv(n, 32), len(bounds) - 1)](
-            quantized,
+        _quantized_dot_grouped_tiles[(max_tiles, triton.cdiv(n, 32))](
+            quantized.contiguous(),
             self.qweight.contiguous(),
             self.group_scale.contiguous(),
             dots,
-            x.shape[0],
-            n,
-            k,
-            self.group_size,
-            True,
-            expert_ids,
             offsets,
-            True,
+            tile_offsets,
+            tile_segment,
+            expert_ids,
+            offsets.numel() - 1,
+            n,
+            self.qweight.shape[-1] * 2,
+            expert_ids is not None,
         )
-        output = dots.float() * (row_scale * self.channel_scale.index_select(0, row_experts))
+        output = dots * (row_scale * self.channel_scale.index_select(0, row_experts))
         return (
             output if self.bias is None else output + self.bias.index_select(0, row_experts).float()
         )
@@ -554,6 +665,30 @@ class TP4EmulatedW4A8Linear(_FP32ScaleModule):
     def forward(self, x, *, use_triton=None, output_dtype=None):
         if x.shape[-1] != self.in_features:
             raise ValueError("Activation width must match in_features")
+        if (
+            self.tp_mode == "column"
+            and len(self.shards) > 1
+            and _tensors_share_values(
+                [shard.inv_smooth for shard in self.shards], self, "_shared_inv_smooth_cache"
+            )
+        ):
+            first = self.shards[0]
+            quantized, row_scale = first._quantize(x, first.inv_smooth)
+            result = torch.cat(
+                [
+                    shard.forward_quantized(
+                        quantized, row_scale, use_triton=use_triton, output_dtype=torch.float32
+                    )
+                    for shard in self.shards
+                ],
+                dim=-1,
+            )
+            return self._finish(result, output_dtype or x.dtype)
+        return self.forward_reference(x, use_triton=use_triton, output_dtype=output_dtype)
+
+    def forward_reference(self, x, *, use_triton=None, output_dtype=None):
+        if x.shape[-1] != self.in_features:
+            raise ValueError("Activation width must match in_features")
         if self.tp_mode == "column":
             result = torch.cat(
                 [
@@ -567,9 +702,12 @@ class TP4EmulatedW4A8Linear(_FP32ScaleModule):
                 shard(part, use_triton=use_triton, output_dtype=torch.float32)
                 for shard, part in zip(self.shards, x.chunk(self.tp_size, dim=-1))
             )
+        return self._finish(result, output_dtype or x.dtype)
+
+    def _finish(self, result, dtype):
         if self.bias is not None:
             result = result + self.bias.float()
-        return result.to(output_dtype or x.dtype)
+        return result.to(dtype)
 
 
 class _RouterProjection(nn.Linear):
@@ -626,6 +764,22 @@ def _route_assignments(expert_ids):
     return order // expert_ids.shape[-1], order, ids, offsets
 
 
+def _route_assignments_device(topk_idx, num_experts, device):
+    if topk_idx.dtype not in _INTEGER_DTYPES:
+        raise TypeError("topk_idx must have an integer dtype")
+    flat_ids = topk_idx.reshape(-1).to(device=device, dtype=torch.int64)
+    order = flat_ids.argsort(stable=True)
+    rows = order // topk_idx.shape[-1]
+    row_experts = flat_ids.index_select(0, order)
+    counts = torch.zeros(num_experts, device=device, dtype=torch.int64)
+    counts.scatter_add_(0, row_experts, torch.ones_like(row_experts))
+    return (
+        rows,
+        order,
+        (row_experts, *_build_grouped_tile_schedule(counts, num_experts, flat_ids.numel())),
+    )
+
+
 class _ExpertShard(nn.Module):
     def __init__(self, num_experts, hidden_size, local_hidden, *, device, use_triton):
         super().__init__()
@@ -671,22 +825,67 @@ class TP4EmulatedGroupedW4A8MLP(nn.Module):
 
     def forward(self, x, topk_idx, topk_weights, *, use_triton=None):
         flat = x.reshape(-1, x.shape[-1])
+        first = self.shards[0].fc1
+        enabled = first.use_triton if use_triton is None else use_triton
+        if x.numel() and topk_idx.numel() and _triton_enabled(flat, enabled):
+            rows, order, schedule = _route_assignments_device(topk_idx, first.num_experts, x.device)
+            routed = flat.index_select(0, rows)
+            prequantized = self._quantize_shared_fc1(routed, schedule[0])
+            result = sum(
+                shard.fc2._triton_grouped_scheduled(
+                    F.gelu(
+                        shard.fc1._triton_grouped_scheduled(
+                            routed, *schedule, prequantized=prequantized
+                        ).to(x.dtype)
+                    ),
+                    *schedule,
+                )
+                for shard in self.shards
+            )
+            return self._combine(x, flat, rows, order, result, topk_weights)
+        return self._forward_host(x, topk_idx, topk_weights, use_triton, share=True)
+
+    def forward_reference(self, x, topk_idx, topk_weights, *, use_triton=None):
+        return self._forward_host(x, topk_idx, topk_weights, use_triton, share=False)
+
+    def _quantize_shared_fc1(self, routed, row_experts):
+        if len(self.shards) > 1 and _tensors_share_values(
+            [shard.fc1.inv_smooth for shard in self.shards], self, "_shared_fc1_inv_smooth_cache"
+        ):
+            first = self.shards[0].fc1
+            return first._quantize(routed, first.inv_smooth.index_select(0, row_experts))
+        return None
+
+    def _forward_host(self, x, topk_idx, topk_weights, use_triton, *, share):
+        flat = x.reshape(-1, x.shape[-1])
         rows, order, ids, offsets = _route_assignments(topk_idx)
         routed = flat.index_select(0, rows)
-        # The route is unchanged across both projections and all ranks.
         host_ids, bounds = ids.tolist(), offsets.tolist()
         if host_ids and (host_ids[0] < 0 or host_ids[-1] >= self.shards[0].fc1.num_experts):
             raise IndexError("Expert ID out of range")
-        route = (ids, offsets, host_ids, bounds)
+        prequantized = None
+        if share and routed.shape[0]:
+            prequantized = self._quantize_shared_fc1(
+                routed, topk_idx.reshape(-1).index_select(0, order)
+            )
         result = sum(
             shard.fc2._forward_grouped(
-                F.gelu(shard.fc1._forward_grouped(routed, *route, use_triton, None)),
-                *route,
+                F.gelu(
+                    shard.fc1._forward_grouped(
+                        routed, host_ids, bounds, use_triton, None, prequantized
+                    )
+                ),
+                host_ids,
+                bounds,
                 use_triton,
                 torch.float32,
             )
             for shard in self.shards
         )
+        return self._combine(x, flat, rows, order, result, topk_weights)
+
+    @staticmethod
+    def _combine(x, flat, rows, order, result, topk_weights):
         weighted = result * topk_weights.flatten()[order, None].float()
         return (
             torch.zeros_like(flat, dtype=torch.float32)

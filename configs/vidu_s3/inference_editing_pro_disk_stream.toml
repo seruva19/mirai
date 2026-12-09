@@ -38,6 +38,7 @@ text_encoder_weight_quantization = "nf4"
 
 [memory]
 weight_residency_strategy = "stream_disk"
+stream_disk_direct_shards = true
 block_swap_prefetch_depth = 1
 minimum_system_memory_gib = 8.0
 max_pinned_host_gib = 16.0

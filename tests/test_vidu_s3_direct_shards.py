@@ -1,0 +1,308 @@
+import json
+from collections import Counter, defaultdict
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from mirai.core.models.vidu_s3 import checkpoints
+from mirai.core.models.vidu_s3.backbone import ViduS3BackboneConfig, ViduS3MoEBackbone
+from mirai.core.models.vidu_s3.pipeline import ViduS3Pipeline
+from mirai.core.training.residency.block_swap import BlockSwapManager
+from mirai.core.training.residency.device_placement import (
+    configure_inference_weight_residency,
+    resolve_inference_weight_residency,
+)
+from mirai.core.training.residency.tensor_residency import ImmutableModuleResidency
+
+
+@pytest.fixture
+def published_tp4(tmp_path):
+    torch.manual_seed(303)
+    config = ViduS3BackboneConfig(
+        hidden_size=128,
+        num_heads=4,
+        head_dim=32,
+        num_layers=2,
+        dense_ffn_dim=256,
+        num_experts=4,
+        top_k=2,
+        expert_hidden_dim=128,
+        caption_dim=64,
+        latent_channels=4,
+        patch_size=(1, 2, 2),
+        tp_size=4,
+        gemm_backend="w4a8",
+        sink_frames=1,
+        cache_frames=3,
+        router_hidden=32,
+    )
+    model = ViduS3MoEBackbone(config, dtype=torch.float32)
+    root = tmp_path / "checkpoint"
+    checkpoints.save_vidu_s3_checkpoint(model, root, sharded=False)
+    (root / "model.safetensors").unlink()
+    published = {}
+    ranked = defaultdict(dict)
+    for key, tensor in model.state_dict().items():
+        source_key, rank = checkpoints.resolve_published_source_key(key)
+        if rank is None:
+            published[source_key] = tensor.contiguous()
+        else:
+            ranked[source_key][rank] = tensor
+    for key, ranks in ranked.items():
+        if key.endswith(".inv_smooth") and all(torch.equal(value, ranks[0]) for value in ranks.values()):
+            published[key] = ranks[0].contiguous()
+        else:
+            published[key] = torch.stack([ranks[rank] for rank in range(4)])
+
+    weight_map = {}
+    items = list(published.items())
+    for index in range(3):
+        shard_name = f"model-{index}.safetensors"
+        shard = dict(items[index::3])
+        save_file(shard, str(root / shard_name))
+        weight_map.update(dict.fromkeys(shard, shard_name))
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+    return root
+
+
+def _pipeline(root):
+    return ViduS3Pipeline(
+        dtype=torch.float32, family_params={"backbone_path": str(root), "gemm_backend": "w4a8"}
+    )
+
+
+@pytest.mark.parametrize("supply_offload_dir", [False, True])
+def test_published_direct_shards_preserve_mmap_and_output(
+    published_tp4, tmp_path, monkeypatch, supply_offload_dir
+):
+    original_open = checkpoints.safe_open
+    opened = Counter()
+    closed = Counter()
+    source_tensors = {}
+
+    def observe_open(path, **kwargs):
+        name = Path(path).name
+
+        class ObservedHandle:
+            def __enter__(self):
+                opened[name] += 1
+                self.context = original_open(path, **kwargs)
+                self.handle = self.context.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                closed[name] += 1
+                return self.context.__exit__(*exc)
+
+            def get_tensor(self, key):
+                tensor = self.handle.get_tensor(key)
+                source_tensors[key] = tensor
+                return tensor
+
+        return ObservedHandle()
+
+    direct_dir = tmp_path / "unused"
+    pipeline = _pipeline(published_tp4)
+    with monkeypatch.context() as patch:
+        patch.setattr(checkpoints, "safe_open", observe_open)
+        pipeline.set_weight_residency_strategy(
+            strategy="stream_disk", blocks_to_swap=2, mode="sync",
+            stream_disk_direct_shards=True,
+        )
+        if supply_offload_dir:
+            pipeline.transformer = checkpoints.load_vidu_s3_backbone(
+                published_tp4, gemm_backend="w4a8", dtype=torch.float32,
+                stream_disk_dir=direct_dir, stream_disk_direct_shards=True,
+            )
+        else:
+            pipeline.load_model()
+
+    assert opened == closed == Counter({f"model-{i}.safetensors": 1 for i in range(3)})
+    assert list(tmp_path.rglob("block_*.safetensors")) == []
+    model = pipeline.transformer
+    ranked_views = shared_views = 0
+    with torch.no_grad():
+        for key, bound in model.state_dict().items():
+            published_key, rank = checkpoints.resolve_published_source_key(key)
+            if rank is None:
+                continue
+            source = source_tensors[published_key]
+            if source.ndim == bound.ndim + 1:
+                assert bound.data_ptr() == source[rank].data_ptr()
+                ranked_views += 1
+            else:
+                assert published_key.endswith(".inv_smooth")
+                assert bound.data_ptr() == source.data_ptr()
+                shared_views += 1
+            assert bound.is_contiguous()
+    assert ranked_views > 0 and shared_views >= 4
+    source_tensors.clear()
+
+    pipeline.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    assert pipeline.get_block_swap_state()["stream_disk_direct_shards"] is True
+    assert all(
+        unit.pinned_bytes == unit.backing_store_bytes == 0
+        for unit in pipeline._block_swap_manager._units.values()
+    )
+    assert list(tmp_path.rglob("block_*.safetensors")) == []
+
+    baseline = checkpoints.load_vidu_s3_backbone(published_tp4, gemm_backend="w4a8", dtype=torch.float32)
+    legacy = _pipeline(published_tp4)
+    with pytest.raises(ValueError, match="requires an explicit offload_dir"):
+        legacy.set_weight_residency_strategy(strategy="stream_disk", blocks_to_swap=2)
+    legacy_dir = tmp_path / "legacy"
+    legacy.set_weight_residency_strategy(
+        strategy="stream_disk", blocks_to_swap=2, mode="sync", offload_dir=str(legacy_dir),
+        stream_disk_direct_shards=False,
+    )
+    legacy.load_model()
+    legacy.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    assert sorted(p.name for p in tmp_path.rglob("block_*.safetensors")) == [
+        "block_0000.safetensors", "block_0001.safetensors"
+    ]
+
+    source = torch.randn(1, 4, 2, 4, 4)
+    refs = (torch.randn(1, 4, 1, 4, 4),)
+    caption = torch.randn(1, 2, 64)
+
+    def run(backbone):
+        return backbone.generate_editing_chunks(
+            source, refs, caption, generator=torch.Generator().manual_seed(11)
+        )
+
+    expected = run(baseline)
+    assert (run(model) - expected).abs().max().item() == 0.0
+    assert (run(legacy.transformer) - expected).abs().max().item() == 0.0
+    pipeline.flush_runtime_offloads()
+    assert (run(model) - expected).abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize("transport", ["sync", "stream"])
+def test_direct_residency_transfers_each_mmap_view_once(tmp_path, monkeypatch, transport):
+    path = tmp_path / "weights.safetensors"
+    save_file({"weight": torch.arange(16).reshape(4, 4)}, str(path))
+    with checkpoints.safe_open(str(path), framework="pt", device="cpu") as handle:
+        source = handle.get_tensor("weight")
+    module = torch.nn.Module()
+    module.register_buffer("left", source[1])
+    module.register_buffer("alias", source[1])
+    module.register_buffer("right", source[2])
+    original_to = torch.Tensor.to
+    transfers = []
+
+    def copy_tensor(tensor):
+        transfers.append(tensor.data_ptr())
+        return original_to(tensor, device="cpu", copy=True)
+
+    unit = ImmutableModuleResidency(
+        module,
+        disk_path=tmp_path / "block_0000.safetensors",
+        direct_mmap=True,
+    )
+    pointers = [source[1].data_ptr(), source[1].data_ptr(), source[2].data_ptr()]
+    assert [slot.cpu_tensor.data_ptr() for slot in unit._slots] == pointers
+    assert unit.pinned_bytes == unit.backing_store_bytes == 0
+    assert not list(tmp_path.glob("block_*.safetensors"))
+
+    def copying_to(tensor, *args, **kwargs):
+        assert kwargs["non_blocking"] == (transport != "sync")
+        return copy_tensor(tensor)
+
+    monkeypatch.setattr(torch.Tensor, "to", copying_to)
+    if transport == "sync":
+        unit.load("cpu")
+    else:
+        stream = object()
+        recorded = []
+        event = SimpleNamespace(record=recorded.append)
+        monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+        monkeypatch.setattr(torch.cuda, "Event", lambda: event)
+        assert unit.load("cuda", stream=stream) is event
+        assert recorded == [stream]
+    assert transfers == [pointers[0], pointers[2]]
+    assert module.left.data_ptr() == module.alias.data_ptr() != pointers[0]
+    unit.offload()
+    assert [value.data_ptr() for value in module.buffers()] == pointers
+
+
+def _config(strategy, direct_shards):
+    return SimpleNamespace(
+        inference=SimpleNamespace(blocks_to_swap=2),
+        memory=SimpleNamespace(
+            weight_residency_strategy=strategy, stream_disk_direct_shards=direct_shards,
+        ),
+        logging=SimpleNamespace(output_dir="output"),
+    )
+
+
+@pytest.mark.parametrize("strategy", ["disabled", "block_swap"])
+def test_direct_shards_requires_stream_disk(strategy):
+    with pytest.raises(ValueError, match="requires strategy='stream_disk'"):
+        _pipeline(".").set_weight_residency_strategy(
+            strategy=strategy, blocks_to_swap=2, stream_disk_direct_shards=True,
+        )
+    with pytest.raises(ValueError, match="requires memory.weight_residency_strategy='stream_disk'"):
+        resolve_inference_weight_residency(_config(strategy, True))
+
+
+def test_inference_direct_shards_only_passes_keyword_when_enabled():
+    class LegacyPipeline:
+        def supports_weight_residency_strategy(self):
+            return True
+
+        def set_weight_residency_strategy(
+            self, *, strategy, blocks_to_swap, mode, block_swap_backward, offload_dir,
+            block_residency_planner, block_swap_prefetch_depth, block_residency_priority,
+            block_swap_transfer_strategy, execution_mode,
+        ):
+            self.offload_dir = offload_dir
+
+    pipeline = LegacyPipeline()
+    assert configure_inference_weight_residency(pipeline, config=_config("stream_disk", False)) == "stream_disk"
+    assert pipeline.offload_dir == "output/weight_stream"
+    config = _config("stream_disk", True)
+    assert resolve_inference_weight_residency(config).offload_dir == ""
+    with pytest.raises(ValueError, match="pipeline does not support memory.stream_disk_direct_shards"):
+        configure_inference_weight_residency(pipeline, config=config)
+    direct_pipeline = _pipeline(".")
+    assert "stream_disk_direct_shards" not in direct_pipeline.get_block_swap_state()
+    assert configure_inference_weight_residency(direct_pipeline, config=config) == "stream_disk"
+    assert direct_pipeline.get_block_swap_state()["stream_disk_direct_shards"] is True
+
+    class KwargsStubPipeline:
+        def supports_weight_residency_strategy(self):
+            return True
+
+        def set_weight_residency_strategy(self, **kwargs):
+            self.kwargs = kwargs
+
+    with pytest.raises(ValueError, match="pipeline does not support memory.stream_disk_direct_shards"):
+        configure_inference_weight_residency(KwargsStubPipeline(), config=config)
+
+    with pytest.raises(ValueError, match="direct_mmap residency cannot be combined"):
+        ImmutableModuleResidency(torch.nn.Linear(2, 2), direct_mmap=True, staging_pool=object())
+
+    with pytest.raises(ValueError, match="requires asynchronous RAM-backed block swap"):
+        BlockSwapManager(
+            total_blocks=2,
+            blocks_to_swap=1,
+            mode="async",
+            block_swap_transfer_strategy="pinned_staging",
+            stream_disk_direct_shards=True,
+        )
+
+    linear = torch.nn.Linear(4, 2, bias=False)
+    sharded = torch.zeros(2, 2, 2, dtype=linear.weight.dtype)
+    with pytest.raises(checkpoints.ViduS3CheckpointError, match="without copying"):
+        checkpoints._validate_and_assign_state(
+            linear,
+            {"weight": sharded},
+            allow_tp_deshard=True,
+            preserve_mmap=True,
+        )

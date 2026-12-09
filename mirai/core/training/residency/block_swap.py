@@ -63,6 +63,7 @@ class BlockSwapManager:
         block_swap_transfer_strategy: str = "per_tensor",
         block_scores: Mapping[int, float] | Sequence[float] | None = None,
         disk_offload_dir: str | None = None,
+        stream_disk_direct_shards: bool = False,
     ):
         self.total_blocks = max(0, int(total_blocks))
         self.blocks_to_swap = max(0, min(int(blocks_to_swap), self.total_blocks))
@@ -75,6 +76,7 @@ class BlockSwapManager:
         self._prefetch_depth = int(block_swap_prefetch_depth)
         self._block_scores = block_scores
         self._transfer_strategy = str(block_swap_transfer_strategy).strip().lower()
+        self._stream_disk_direct_shards = bool(stream_disk_direct_shards)
         self._disk_offload_dir = (
             Path(disk_offload_dir) if str(disk_offload_dir or "").strip() else None
         )
@@ -83,7 +85,9 @@ class BlockSwapManager:
                 "block_swap_transfer_strategy must be one of: per_tensor, flat_ring, pinned_staging, routed_experts."
             )
         if self._transfer_strategy in {"pinned_staging", "routed_experts"} and (
-            self.mode != "async" or self._disk_offload_dir is not None
+            self.mode != "async"
+            or self._disk_offload_dir is not None
+            or self._stream_disk_direct_shards
         ):
             raise ValueError(f"{self._transfer_strategy} requires asynchronous RAM-backed block swap.")
         self._plan = self._build_plan()
@@ -215,17 +219,19 @@ class BlockSwapManager:
         for index, module in units:
             idx = int(index)
             resident = self._is_resident(idx)
-            if resident or self._transfer_strategy != "flat_ring":
-                unit_budget = 0 if resident or staging else remaining
+            direct_mmap = self._stream_disk_direct_shards and not resident
+            if resident or direct_mmap or self._transfer_strategy != "flat_ring":
+                unit_budget = 0 if resident or staging or direct_mmap else remaining
                 disk_path = (
                     self._disk_offload_dir / f"block_{idx:04d}.safetensors"
-                    if self._disk_offload_dir is not None and not resident
+                    if self._disk_offload_dir is not None and not resident and not direct_mmap
                     else None
                 )
                 unit = ImmutableModuleResidency(
                     module,
                     pin_budget_bytes=unit_budget,
                     disk_path=disk_path,
+                    direct_mmap=direct_mmap,
                     staging_pool=None if resident else self._host_staging_pool,
                 )
                 if remaining is not None and not resident:

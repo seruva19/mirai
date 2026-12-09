@@ -123,18 +123,22 @@ class ImmutableModuleResidency:
         pin_budget_bytes: int | None = None,
         disk_path: str | Path | None = None,
         staging_pool: PinnedHostStagingPool | None = None,
+        direct_mmap: bool = False,
     ) -> None:
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for tensor residency.")
+        if direct_mmap and staging_pool is not None:
+            raise ValueError("direct_mmap residency cannot be combined with pinned host staging.")
         self.module = module
         self._slots: list[_TensorSlot] = []
         self._device_tensors: list[Any] = []
         self._device: torch.device | None = None
         self._pin_budget_bytes = pin_budget_bytes
         self._pinned_bytes = 0
-        self._disk_path = Path(disk_path) if disk_path is not None else None
+        self._direct_mmap = direct_mmap
+        self._disk_path = Path(disk_path) if disk_path is not None and not direct_mmap else None
         self._staging_pool = staging_pool
-        self._pinning_enabled = self._disk_path is None and staging_pool is None
+        self._pinning_enabled = not direct_mmap and self._disk_path is None and staging_pool is None
         for owner in module.modules():
             for name, parameter in owner._parameters.items():
                 if parameter is None or bool(parameter.requires_grad):
@@ -199,6 +203,8 @@ class ImmutableModuleResidency:
         the module budget is exhausted.
         """
 
+        if self._direct_mmap:
+            return tensor
         if self._staging_pool is not None:
             if tensor.is_pinned():
                 return torch.empty_like(tensor, pin_memory=False).copy_(tensor)
@@ -241,32 +247,48 @@ class ImmutableModuleResidency:
     def device(self) -> str:
         return "cpu" if self._device is None else str(self._device)
 
+    def _transfer_sources(self) -> tuple[list[Any], list[int]]:
+        if not self._direct_mmap:
+            return [slot.cpu_tensor for slot in self._slots], list(range(len(self._slots)))
+        sources = []
+        indices = []
+        by_view = {}
+        for slot in self._slots:
+            tensor = slot.cpu_tensor
+            key = (tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
+            if key not in by_view:
+                by_view[key] = len(sources)
+                sources.append(tensor)
+            indices.append(by_view[key])
+        return sources, indices
+
     def load(self, device: Any, *, stream: Any | None = None) -> Any | None:
         target = torch.device(device)
         if self._device == target:
             return None
+        sources, indices = self._transfer_sources()
         if target.type != "cuda" or stream is None:
             copies = [
-                slot.cpu_tensor.to(device=target, non_blocking=False)
-                for slot in self._slots
+                tensor.to(device=target, non_blocking=False)
+                for tensor in sources
             ]
-            for slot, value in zip(self._slots, copies, strict=True):
-                slot.assign(value)
+            for slot, index in zip(self._slots, indices, strict=True):
+                slot.assign(copies[index])
             self._device_tensors = copies
             self._device = target
             return None
         with torch.cuda.stream(stream):
             if self._staging_pool is None:
                 copies = [
-                    slot.cpu_tensor.to(device=target, non_blocking=True)
-                    for slot in self._slots
+                    tensor.to(device=target, non_blocking=True)
+                    for tensor in sources
                 ]
             else:
                 copies = self._staging_pool.copy_to_device(
-                    [slot.cpu_tensor for slot in self._slots], device=target, stream=stream,
+                    sources, device=target, stream=stream,
                 )
-            for slot, value in zip(self._slots, copies, strict=True):
-                slot.assign(value)
+            for slot, index in zip(self._slots, indices, strict=True):
+                slot.assign(copies[index])
             event = torch.cuda.Event()
             event.record(stream)
         self._device_tensors = copies

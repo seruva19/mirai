@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from inspect import signature
 from typing import Any
 
 try:
@@ -78,6 +79,7 @@ class InferenceWeightResidency:
     blocks_to_swap: int
     mode: str
     offload_dir: str
+    stream_disk_direct_shards: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -94,6 +96,7 @@ def resolve_inference_weight_residency(config: Any) -> InferenceWeightResidency:
     swap count with no transport would otherwise be a silently ignored key.
     """
 
+    direct_shards = bool(getattr(config.memory, "stream_disk_direct_shards", False))
     blocks_to_swap = int(getattr(config.inference, "blocks_to_swap", 0))
     if blocks_to_swap < 0:
         raise ValueError("inference.blocks_to_swap must be >= 0.")
@@ -106,6 +109,10 @@ def resolve_inference_weight_residency(config: Any) -> InferenceWeightResidency:
     ).strip().lower()
     if strategy in {"", "auto"}:
         strategy = "block_swap"
+    if direct_shards and strategy != "stream_disk":
+        raise ValueError(
+            "memory.stream_disk_direct_shards=true requires memory.weight_residency_strategy='stream_disk'."
+        )
     if strategy not in _OFFLOADED_STRATEGIES:
         raise ValueError(
             "inference.blocks_to_swap > 0 requires "
@@ -125,7 +132,8 @@ def resolve_inference_weight_residency(config: Any) -> InferenceWeightResidency:
         strategy=strategy,
         blocks_to_swap=blocks_to_swap,
         mode=str(getattr(config.inference, "block_swap_mode", "sync")).strip().lower(),
-        offload_dir=str(getattr(config.logging, "output_dir", "")) + "/weight_stream",
+        offload_dir="" if direct_shards else str(getattr(config.logging, "output_dir", "")) + "/weight_stream",
+        stream_disk_direct_shards=direct_shards,
     )
 
 
@@ -146,7 +154,7 @@ def configure_inference_weight_residency(pipeline: Any, *, config: Any) -> str |
             f"model.type='{config.model.type}' does not implement weight "
             "residency, so inference.blocks_to_swap cannot be honored."
         )
-    pipeline.set_weight_residency_strategy(
+    options = dict(
         strategy=request.strategy,
         blocks_to_swap=request.blocks_to_swap,
         mode=request.mode,
@@ -167,6 +175,21 @@ def configure_inference_weight_residency(pipeline: Any, *, config: Any) -> str |
         ),
         execution_mode=WeightResidencyExecutionMode.INFERENCE,
     )
+    setter = pipeline.set_weight_residency_strategy
+    if request.stream_disk_direct_shards:
+        caps_fn = getattr(pipeline, "get_memory_feature_capabilities", None)
+        if not callable(caps_fn) or not bool(getattr(caps_fn(), "stream_disk_direct_shards", False)):
+            raise ValueError(
+                "The pipeline does not support memory.stream_disk_direct_shards=true."
+            )
+        options["stream_disk_direct_shards"] = True
+        try:
+            signature(setter).bind(**options)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "The pipeline does not support memory.stream_disk_direct_shards=true."
+            ) from exc
+    setter(**options)
     return request.strategy
 
 

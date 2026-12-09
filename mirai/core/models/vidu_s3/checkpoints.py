@@ -7,6 +7,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -269,6 +270,7 @@ def _validate_and_assign_state(
     *,
     prefix: str = "",
     allow_tp_deshard: bool = False,
+    preserve_mmap: bool = False,
 ) -> list[str]:
     """Validate tensor shapes/dtypes (supporting direct or published TP keys) and assign onto module."""
     expected_state = module.state_dict()
@@ -289,13 +291,19 @@ def _validate_and_assign_state(
                     source = source[rank]
                 elif pub_key.endswith(".inv_smooth") and tuple(source.shape) == tuple(target.shape):
                     # Published column-split W4A8 projections share unsharded inv_smooth across TP ranks.
-                    source = source.clone()
+                    if not preserve_mmap:
+                        source = source.clone()
                 else:
                     raise ViduS3CheckpointError(
                         f"Published TP tensor '{pub_key}' shape {tuple(source.shape)} "
                         f"cannot supply rank {rank} for '{full_key}' ({tuple(target.shape)})."
                     )
         if allow_tp_deshard:
+            if preserve_mmap and tuple(source.shape) != tuple(target.shape):
+                raise ViduS3CheckpointError(
+                    f"Direct shard binding cannot deshard '{full_key}' "
+                    f"from {tuple(source.shape)} to {tuple(target.shape)} without copying."
+                )
             source = _deshard_if_needed(full_key, source, tuple(target.shape))
         elif tuple(source.shape) != tuple(target.shape):
             raise ViduS3CheckpointError(
@@ -306,20 +314,30 @@ def _validate_and_assign_state(
                 raise ViduS3CheckpointError(
                     f"Quantized tensor '{full_key}' dtype mismatch: got {source.dtype}, expected {target.dtype}."
                 )
+        elif preserve_mmap:
+            if source.dtype != target.dtype:
+                raise ViduS3CheckpointError(
+                    f"Direct shard binding requires exact dtype match for '{full_key}': "
+                    f"got {source.dtype}, expected {target.dtype}."
+                )
         else:
             source = source.to(dtype=target.dtype)
 
+        if preserve_mmap and not source.is_contiguous():
+            raise ViduS3CheckpointError(
+                f"Direct shard binding requires a contiguous view for '{full_key}'."
+            )
+
+        bound = source.detach() if preserve_mmap else source.detach().contiguous()
         parts = rel_key.split(".")
         owner: Any = module
         for part in parts[:-1]:
             owner = getattr(owner, part)
         leaf = parts[-1]
         if leaf in owner._parameters:
-            owner._parameters[leaf] = torch.nn.Parameter(
-                source.detach().contiguous(), requires_grad=False
-            )
+            owner._parameters[leaf] = torch.nn.Parameter(bound, requires_grad=False)
         elif leaf in owner._buffers:
-            owner._buffers[leaf] = source.detach().contiguous()
+            owner._buffers[leaf] = bound
         else:
             raise ViduS3CheckpointError(f"Unexpected state key '{full_key}' on {type(module).__name__}.")
         loaded.append(full_key)
@@ -331,7 +349,13 @@ def _validate_and_assign_state(
     return loaded
 
 
-def _load_keys_from_spec(spec: ViduS3CheckpointSpec, model_keys: list[str]) -> dict[str, torch.Tensor]:
+def _load_keys_from_spec(
+    spec: ViduS3CheckpointSpec,
+    model_keys: list[str],
+    *,
+    shard_stack: ExitStack | None = None,
+    shard_handles: dict[str, Any] | None = None,
+) -> dict[str, torch.Tensor]:
     """Read only the requested model keys (or their published equivalents) from safetensors shards."""
     by_shard: dict[str, set[str]] = {}
     for key in model_keys:
@@ -347,6 +371,15 @@ def _load_keys_from_spec(spec: ViduS3CheckpointSpec, model_keys: list[str]) -> d
     loaded: dict[str, torch.Tensor] = {}
     for shard_name, shard_keys in by_shard.items():
         shard_path = spec.root / shard_name
+        if shard_stack is not None and shard_handles is not None:
+            if shard_name not in shard_handles:
+                shard_handles[shard_name] = shard_stack.enter_context(
+                    safe_open(str(shard_path), framework="pt", device="cpu")
+                )
+            handle = shard_handles[shard_name]
+            for key in sorted(shard_keys):
+                loaded[key] = handle.get_tensor(key)
+            continue
         with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
             for key in sorted(shard_keys):
                 loaded[key] = handle.get_tensor(key)
@@ -401,6 +434,7 @@ def load_vidu_s3_backbone(
     sink_frames: int | None = None,
     cache_frames: int | None = None,
     stream_disk_dir: str | Path | None = None,
+    stream_disk_direct_shards: bool = False,
     device: str | torch.device = "cpu",
     dtype: torch.dtype = torch.bfloat16,
 ) -> ViduS3MoEBackbone:
@@ -419,53 +453,62 @@ def load_vidu_s3_backbone(
         model = ViduS3MoEBackbone(config, dtype=dtype)
         model.requires_grad_(False)
 
-    block_prefix_base = "vidu_blocks."
-    non_block_keys = [k for k in model.state_dict().keys() if not k.startswith(block_prefix_base)]
-    non_block_tensors = _load_keys_from_spec(spec, non_block_keys)
+    with ExitStack() as stack:
+        shard_stack = stack if stream_disk_direct_shards else None
+        shard_handles: dict[str, Any] = {}
+        block_prefix_base = "vidu_blocks."
+        non_block_keys = [k for k in model.state_dict().keys() if not k.startswith(block_prefix_base)]
+        non_block_tensors = _load_keys_from_spec(spec, non_block_keys, shard_stack=shard_stack, shard_handles=shard_handles)
 
-    for top_name in ("patch_embed", "c_embed", "timestep_embed", "final_layer"):
-        sub = getattr(model, top_name)
-        _validate_and_assign_state(
-            sub, non_block_tensors, prefix=f"{top_name}.", allow_tp_deshard=allow_deshard
+        for top_name in ("patch_embed", "c_embed", "timestep_embed", "final_layer"):
+            sub = getattr(model, top_name)
+            _validate_and_assign_state(
+                sub, non_block_tensors, prefix=f"{top_name}.", allow_tp_deshard=allow_deshard,
+                preserve_mmap=stream_disk_direct_shards,
+            )
+
+        offload_root = (
+            Path(stream_disk_dir).expanduser()
+            if stream_disk_dir is not None and not stream_disk_direct_shards
+            else None
         )
+        for block_idx, block in enumerate(model.vidu_blocks):
+            shard_path = offload_root / f"block_{block_idx:04d}.safetensors" if offload_root is not None else None
+            if shard_path is not None and shard_path.is_file():
+                entries = _iter_residency_tensors(block)
+                try:
+                    mapped = load_file(str(shard_path), device="cpu")
+                except Exception:
+                    mapped = None
+                if (
+                    mapped is not None
+                    and len(mapped) == len(entries)
+                    and all(
+                        f"tensor_{idx:06d}" in mapped
+                        and tuple(mapped[f"tensor_{idx:06d}"].shape) == tuple(ref.shape)
+                        and mapped[f"tensor_{idx:06d}"].dtype == ref.dtype
+                        for idx, (_, _, _, ref) in enumerate(entries)
+                    )
+                ):
+                    for idx, (owner, name, is_param, _) in enumerate(entries):
+                        tensor = mapped[f"tensor_{idx:06d}"]
+                        if is_param:
+                            owner._parameters[name] = torch.nn.Parameter(tensor, requires_grad=False)
+                        else:
+                            owner._buffers[name] = tensor
+                    continue
+            prefix = f"{block_prefix_base}{block_idx}."
+            block_keys = [f"{prefix}{rel}" for rel in block.state_dict().keys()]
+            block_tensors = _load_keys_from_spec(spec, block_keys, shard_stack=shard_stack, shard_handles=shard_handles)
+            _validate_and_assign_state(
+                block, block_tensors, prefix=prefix, allow_tp_deshard=allow_deshard,
+                preserve_mmap=stream_disk_direct_shards,
+            )
+            del block_tensors
+            if shard_path is not None:
+                materialize_block_to_disk_shard(block, shard_path)
 
-    offload_root = Path(stream_disk_dir).expanduser() if stream_disk_dir is not None else None
-    for block_idx, block in enumerate(model.vidu_blocks):
-        shard_path = offload_root / f"block_{block_idx:04d}.safetensors" if offload_root is not None else None
-        if shard_path is not None and shard_path.is_file():
-            entries = _iter_residency_tensors(block)
-            try:
-                mapped = load_file(str(shard_path), device="cpu")
-            except Exception:
-                mapped = None
-            if (
-                mapped is not None
-                and len(mapped) == len(entries)
-                and all(
-                    f"tensor_{idx:06d}" in mapped
-                    and tuple(mapped[f"tensor_{idx:06d}"].shape) == tuple(ref.shape)
-                    and mapped[f"tensor_{idx:06d}"].dtype == ref.dtype
-                    for idx, (_, _, _, ref) in enumerate(entries)
-                )
-            ):
-                for idx, (owner, name, is_param, _) in enumerate(entries):
-                    tensor = mapped[f"tensor_{idx:06d}"]
-                    if is_param:
-                        owner._parameters[name] = torch.nn.Parameter(tensor, requires_grad=False)
-                    else:
-                        owner._buffers[name] = tensor
-                continue
-        prefix = f"{block_prefix_base}{block_idx}."
-        block_keys = [f"{prefix}{rel}" for rel in block.state_dict().keys()]
-        block_tensors = _load_keys_from_spec(spec, block_keys)
-        _validate_and_assign_state(
-            block, block_tensors, prefix=prefix, allow_tp_deshard=allow_deshard
-        )
-        del block_tensors
-        if shard_path is not None:
-            materialize_block_to_disk_shard(block, shard_path)
-
-    if offload_root is None and torch.device(device).type != "cpu":
+    if offload_root is None and not stream_disk_direct_shards and torch.device(device).type != "cpu":
         model.to(device=device)
     model.eval()
     return model

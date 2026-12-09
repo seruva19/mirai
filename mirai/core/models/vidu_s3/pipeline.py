@@ -102,6 +102,7 @@ class ViduS3Pipeline(NativeVideoPipeline):
         )
 
         self._residency_strategy: str = "disabled"
+        self._stream_disk_direct_shards: bool = False
         self._blocks_to_swap: int = 0
         self._block_swap_mode: str = "async"
         self._block_swap_backward: bool = False
@@ -166,7 +167,8 @@ class ViduS3Pipeline(NativeVideoPipeline):
             attention_backend=self.attention_backend,
             sink_frames=self.options.get("sink_frames"),
             cache_frames=self.options.get("cache_frames"),
-            stream_disk_dir=stream_dir,
+            stream_disk_dir=None if self._stream_disk_direct_shards else stream_dir,
+            stream_disk_direct_shards=self._stream_disk_direct_shards,
             device="cpu",
             dtype=self.dtype,
         )
@@ -272,6 +274,7 @@ class ViduS3Pipeline(NativeVideoPipeline):
             block_swap=True,
             weight_residency_strategy=True,
             runtime_offload_flush=True,
+            stream_disk_direct_shards=True,
         )
 
     def get_block_swap_units(self) -> list[tuple[int, Any]]:
@@ -302,6 +305,7 @@ class ViduS3Pipeline(NativeVideoPipeline):
         block_residency_priority: str = "index",
         block_swap_transfer_strategy: str = "per_tensor",
         execution_mode: Any = WeightResidencyExecutionMode.INFERENCE,
+        stream_disk_direct_shards: bool = False,
     ) -> None:
         resolved = str(strategy).strip().lower()
         if resolved not in {"disabled", "block_swap", "stream_disk"}:
@@ -310,9 +314,12 @@ class ViduS3Pipeline(NativeVideoPipeline):
             )
         if int(blocks_to_swap) < 0:
             raise ValueError("Vidu-S3 blocks_to_swap must be nonnegative.")
-        if resolved == "stream_disk" and not offload_dir:
+        if stream_disk_direct_shards and resolved != "stream_disk":
+            raise ValueError("Vidu-S3 stream_disk_direct_shards=true requires strategy='stream_disk'.")
+        if resolved == "stream_disk" and not stream_disk_direct_shards and not offload_dir:
             raise ValueError("Vidu-S3 stream_disk requires an explicit offload_dir.")
         self._residency_strategy = resolved
+        self._stream_disk_direct_shards = stream_disk_direct_shards
         self._blocks_to_swap = int(blocks_to_swap)
         self._block_swap_mode = str(mode or "async")
         self._block_swap_backward = bool(block_swap_backward)
@@ -351,7 +358,8 @@ class ViduS3Pipeline(NativeVideoPipeline):
             block_swap_prefetch_depth=self._block_swap_prefetch_depth,
             block_residency_priority=self._block_residency_priority,
             block_swap_transfer_strategy=self._block_swap_transfer_strategy,
-            disk_offload_dir=disk_dir,
+            disk_offload_dir=None if self._stream_disk_direct_shards else disk_dir,
+            stream_disk_direct_shards=self._stream_disk_direct_shards,
         )
         manager.bind(units, device=target_device)
         for idx, block in units:
@@ -375,12 +383,15 @@ class ViduS3Pipeline(NativeVideoPipeline):
         self.flush_runtime_offloads()
 
     def get_block_swap_state(self) -> dict[str, Any]:
-        return {
+        state: dict[str, Any] = {
             "strategy": self._residency_strategy,
             "blocks_to_swap": self._blocks_to_swap,
             "active": self._block_swap_manager is not None,
             "disk_offload_dir": self._block_offload_dir,
         }
+        if self._stream_disk_direct_shards:
+            state["stream_disk_direct_shards"] = True
+        return state
 
     def release_base_transformer(self) -> None:
         """Move base transformer off GPU while preserving any stashed ViduS3RefinerContext."""
