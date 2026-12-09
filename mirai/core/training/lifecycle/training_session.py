@@ -127,7 +127,7 @@ def create_training_session(
 ) -> TrainingSession:
     load_configured_model_provider_module(config)
     provider = get_model_family_provider(str(config.model.type))
-    if provider is not None and not provider.is_trainable_model():
+    if provider is not None and not provider.is_trainable_config(config):
         raise ValueError(
             f"Model family '{provider.model_type}' is inference-only and does not support training."
         )

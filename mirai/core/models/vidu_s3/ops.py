@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from torch import nn
+from torch.autograd.function import once_differentiable
 from torch.nn import functional as F
 
 try:
@@ -412,6 +415,103 @@ class _SignMagProjection(_FP32ScaleModule):
         return output if bias is None else output + bias.float()
 
 
+def _w4_input_grad(grad_output, packed, group_size):
+    qweight, group_scale, channel_scale, inv_smooth = packed
+    dtype = (
+        torch.bfloat16
+        if grad_output.is_cuda and grad_output.dtype == torch.bfloat16
+        else torch.float32
+    )
+    weight = unpack_signmag_w4_planar_k128(qweight, group_scale, channel_scale, group_size)
+    with torch.autocast(device_type=grad_output.device.type, enabled=False):
+        grad_x = grad_output.to(dtype) @ weight[..., :inv_smooth.shape[-1]].to(dtype)
+    return grad_x.float() * inv_smooth.float()
+
+
+class _SignMagW4A8LinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, projection, packed, bias, use_triton, dtype, prequantized):
+        ctx.save_for_backward(*packed)
+        ctx.group_size = projection.group_size
+        ctx.input_dtype = x.dtype
+        if prequantized is None:
+            result = projection._project(x, *packed, bias, use_triton)
+        else:
+            result = projection._project_quantized(*prequantized, *packed[:3], bias, use_triton)
+        return result.to(dtype)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        grad_x = _w4_input_grad(grad_output, ctx.saved_tensors, ctx.group_size)
+        return grad_x.to(ctx.input_dtype), None, None, None, None, None, None
+
+
+class _GroupedSignMagW4A8Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, projection, expert_ids, offsets, project):
+        ctx.save_for_backward(
+            projection.qweight,
+            projection.group_scale,
+            projection.channel_scale,
+            projection.inv_smooth,
+            expert_ids,
+            offsets,
+        )
+        ctx.group_size = projection.group_size
+        ctx.input_dtype = x.dtype
+        return project(x)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        qweight, group_scale, channel_scale, inv_smooth, expert_ids, offsets = ctx.saved_tensors
+        bounds = offsets.tolist()
+        ids = range(len(bounds) - 1) if expert_ids is None else expert_ids.tolist()
+        grad_x = grad_output.new_empty(
+            (grad_output.shape[0], inv_smooth.shape[-1]), dtype=ctx.input_dtype
+        )
+        for expert, start, stop in zip(ids, bounds, bounds[1:]):
+            if start < stop:
+                packed = (
+                    qweight[expert], group_scale[expert], channel_scale[expert], inv_smooth[expert]
+                )
+                grad_x[start:stop] = _w4_input_grad(grad_output[start:stop], packed, ctx.group_size)
+        return grad_x, None, None, None, None
+
+
+class _TP4ColumnW4A8LinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, projection, use_triton):
+        ctx.save_for_backward(
+            *(
+                tensor
+                for shard in projection.shards
+                for tensor in (
+                    shard.qweight, shard.group_scale, shard.channel_scale, shard.inv_smooth
+                )
+            )
+        )
+        ctx.group_sizes = tuple(shard.group_size for shard in projection.shards)
+        ctx.input_dtype = x.dtype
+        return projection._forward_shared_column(x, use_triton)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        packed = ctx.saved_tensors
+        grad_x = None
+        parts = grad_output.chunk(len(ctx.group_sizes), dim=-1)
+        # Match the order of the reference graph's accumulation into x.
+        for index in reversed(range(len(parts))):
+            start = index * 4
+            grad_part = _w4_input_grad(
+                parts[index], packed[start : start + 4], ctx.group_sizes[index]
+            ).to(ctx.input_dtype)
+            grad_x = grad_part if grad_x is None else grad_x + grad_part
+        return grad_x, None, None
+
+
 class SignMagW4A8Linear(_SignMagProjection):
     def __init__(
         self,
@@ -440,6 +540,11 @@ class SignMagW4A8Linear(_SignMagProjection):
         )._load_float(weight, bias, inv_smooth)
 
     def forward(self, x, *, use_triton=None, output_dtype=None):
+        if torch.is_grad_enabled() and x.requires_grad:
+            packed = self.qweight, self.group_scale, self.channel_scale, self.inv_smooth
+            return _SignMagW4A8LinearFn.apply(
+                x, self, packed, self.bias, use_triton, output_dtype or x.dtype, None
+            )
         return self._project(
             x,
             self.qweight,
@@ -501,6 +606,8 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
     def forward_expert(self, x, expert_id, *, use_triton=None, output_dtype=None):
         if not 0 <= expert_id < self.num_experts:
             raise IndexError("Expert ID out of range")
+        if torch.is_grad_enabled() and x.requires_grad:
+            return self._forward_expert_grad(x, expert_id, use_triton, output_dtype or x.dtype)
         return self._project(
             x,
             self.qweight[expert_id],
@@ -510,6 +617,16 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
             None if self.bias is None else self.bias[expert_id],
             use_triton,
         ).to(output_dtype or x.dtype)
+
+    def _forward_expert_grad(self, x, expert, use_triton, dtype, prequantized=None):
+        packed = (
+            self.qweight[expert],
+            self.group_scale[expert],
+            self.channel_scale[expert],
+            self.inv_smooth[expert],
+        )
+        bias = None if self.bias is None else self.bias[expert]
+        return _SignMagW4A8LinearFn.apply(x, self, packed, bias, use_triton, dtype, prequantized)
 
     def forward_grouped(self, x_sorted, expert_ids, offsets, *, use_triton=None, output_dtype=None):
         if x_sorted.ndim != 2 or x_sorted.shape[-1] != self.in_features:
@@ -529,6 +646,20 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
         if any(not 0 <= expert < self.num_experts for expert in ids):
             raise IndexError("Expert ID out of range")
         enabled = self.use_triton if use_triton is None else use_triton
+        if torch.is_grad_enabled() and x_sorted.requires_grad:
+            dtype = output_dtype or x_sorted.dtype
+            if x_sorted.shape[0] and _triton_enabled(x_sorted, enabled):
+                def project(x):
+                    return self._triton_grouped(x, expert_ids, offsets).to(dtype)
+            else:
+                project = partial(
+                    self._forward_grouped,
+                    ids=ids,
+                    bounds=bounds,
+                    use_triton=use_triton,
+                    output_dtype=output_dtype,
+                )
+            return _GroupedSignMagW4A8Fn.apply(x_sorted, self, expert_ids, offsets, project)
         if x_sorted.shape[0] and _triton_enabled(x_sorted, enabled):
             return self._triton_grouped(x_sorted, expert_ids, offsets).to(
                 output_dtype or x_sorted.dtype
@@ -547,17 +678,28 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
                 )
             else:
                 quantized, row_scale = prequantized
-                chunk = self._project_quantized(
-                    quantized[start:stop],
-                    row_scale[start:stop],
-                    self.qweight[expert],
-                    self.group_scale[expert],
-                    self.channel_scale[expert],
-                    None if self.bias is None else self.bias[expert],
-                    use_triton,
-                ).to(dtype)
+                if torch.is_grad_enabled() and x_sorted.requires_grad:
+                    chunk = self._forward_expert_grad(
+                        x_sorted[start:stop],
+                        expert,
+                        use_triton,
+                        dtype,
+                        (quantized[start:stop], row_scale[start:stop]),
+                    )
+                else:
+                    chunk = self._project_quantized(
+                        quantized[start:stop],
+                        row_scale[start:stop],
+                        self.qweight[expert],
+                        self.group_scale[expert],
+                        self.channel_scale[expert],
+                        None if self.bias is None else self.bias[expert],
+                        use_triton,
+                    ).to(dtype)
             chunks.append(chunk)
         if not chunks:
+            if torch.is_grad_enabled() and x_sorted.requires_grad:
+                return x_sorted.to(dtype).reshape(0, self.out_features)
             return x_sorted.new_empty((0, self.out_features), dtype=dtype)
         return torch.cat(chunks, dim=0)
 
@@ -579,7 +721,21 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
         *,
         expert_ids=None,
         prequantized=None,
+        output_dtype=None,
     ):
+        if torch.is_grad_enabled() and x.requires_grad:
+            project = partial(
+                self._triton_grouped_scheduled,
+                row_experts=row_experts,
+                offsets=offsets,
+                tile_offsets=tile_offsets,
+                tile_segment=tile_segment,
+                max_tiles=max_tiles,
+                expert_ids=expert_ids,
+                prequantized=prequantized,
+                output_dtype=output_dtype,
+            )
+            return _GroupedSignMagW4A8Fn.apply(x, self, expert_ids, offsets, project)
         if prequantized is None:
             prequantized = self._quantize(x, self.inv_smooth.index_select(0, row_experts))
         quantized, row_scale = prequantized
@@ -600,9 +756,10 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
             expert_ids is not None,
         )
         output = dots * (row_scale * self.channel_scale.index_select(0, row_experts))
-        return (
+        output = (
             output if self.bias is None else output + self.bias.index_select(0, row_experts).float()
         )
+        return output if output_dtype is None else output.to(output_dtype)
 
 
 def deshard_tp4_column(weight: torch.Tensor) -> torch.Tensor:
@@ -642,6 +799,8 @@ class TP4EmulatedW4A8Linear(_FP32ScaleModule):
         tp_size=4,
         bias=False,
         *,
+        logical_in_features=None,
+        logical_out_features=None,
         device=None,
         use_triton=None,
     ):
@@ -650,10 +809,20 @@ class TP4EmulatedW4A8Linear(_FP32ScaleModule):
             raise ValueError("Expected positive tp_size and column or row mode")
         if (out_features if tp_mode == "column" else in_features) % tp_size:
             raise ValueError("Sharded dimension must divide evenly by tp_size")
+        logical_in = in_features if logical_in_features is None else int(logical_in_features)
+        logical_out = out_features if logical_out_features is None else int(logical_out_features)
+        if not 0 < logical_in <= in_features or not 0 < logical_out <= out_features:
+            raise ValueError("Logical TP4 dimensions must lie in (0, physical_features]")
+        if tp_mode == "row" and (logical_in % tp_size or logical_out != out_features):
+            raise ValueError("Row-sharded logical_in_features must divide evenly by tp_size")
+        if tp_mode == "column" and (logical_out % tp_size or logical_in != in_features):
+            raise ValueError("Column-sharded logical_out_features must divide evenly by tp_size")
         self.tp_mode = tp_mode
         self.tp_size = tp_size
         self.in_features = in_features
         self.out_features = out_features
+        self.logical_in_features = logical_in
+        self.logical_out_features = logical_out
         local_in = in_features // tp_size if tp_mode == "row" else in_features
         local_out = out_features // tp_size if tp_mode == "column" else out_features
         self.shards = nn.ModuleList(
@@ -672,19 +841,26 @@ class TP4EmulatedW4A8Linear(_FP32ScaleModule):
                 [shard.inv_smooth for shard in self.shards], self, "_shared_inv_smooth_cache"
             )
         ):
-            first = self.shards[0]
-            quantized, row_scale = first._quantize(x, first.inv_smooth)
-            result = torch.cat(
-                [
-                    shard.forward_quantized(
-                        quantized, row_scale, use_triton=use_triton, output_dtype=torch.float32
-                    )
-                    for shard in self.shards
-                ],
-                dim=-1,
+            result = (
+                _TP4ColumnW4A8LinearFn.apply(x, self, use_triton)
+                if torch.is_grad_enabled() and x.requires_grad
+                else self._forward_shared_column(x, use_triton)
             )
             return self._finish(result, output_dtype or x.dtype)
         return self.forward_reference(x, use_triton=use_triton, output_dtype=output_dtype)
+
+    def _forward_shared_column(self, x, use_triton):
+        first = self.shards[0]
+        quantized, row_scale = first._quantize(x, first.inv_smooth)
+        return torch.cat(
+            [
+                shard.forward_quantized(
+                    quantized, row_scale, use_triton=use_triton, output_dtype=torch.float32
+                )
+                for shard in self.shards
+            ],
+            dim=-1,
+        )
 
     def forward_reference(self, x, *, use_triton=None, output_dtype=None):
         if x.shape[-1] != self.in_features:
@@ -780,6 +956,103 @@ def _route_assignments_device(topk_idx, num_experts, device):
     )
 
 
+if triton is not None:
+
+    @triton.jit
+    def _segmented_linear_kernel(
+        X, W, Y, OFFSETS, TILE_OFFSETS, TILE_SEGMENT,
+        E: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+        SX_M: tl.constexpr, SX_K: tl.constexpr,
+        SW_E: tl.constexpr, SW_N: tl.constexpr, SW_K: tl.constexpr,
+    ):
+        tile = tl.program_id(0)
+        expert = tl.load(TILE_SEGMENT + tile)
+        if expert < E:
+            start = tl.load(OFFSETS + expert)
+            end = tl.load(OFFSETS + expert + 1)
+            local = tile - tl.load(TILE_OFFSETS + expert)
+            rows = start + local * 16 + tl.arange(0, 16)
+            cols = tl.program_id(1) * 32 + tl.arange(0, 32)
+            inner = tl.arange(0, 32)
+            result = tl.full((16, 32), 0, tl.float32)
+            for block in range(tl.cdiv(K, 32)):
+                k = block * 32 + inner
+                x = tl.load(
+                    X + rows[:, None] * SX_M + k[None, :] * SX_K,
+                    (rows[:, None] < end) & (k[None, :] < K), other=0,
+                )
+                w = tl.load(
+                    W + expert * SW_E + cols[None, :] * SW_N + k[:, None] * SW_K,
+                    (cols[None, :] < N) & (k[:, None] < K), other=0,
+                )
+                # TF32 truncation can change the next W4A8 activation quantization.
+                result = tl.dot(x, w, result, input_precision="ieee")
+            tl.store(Y + rows[:, None] * N + cols[None, :], result,
+                     (rows[:, None] < end) & (cols[None, :] < N))
+
+    @triton.jit
+    def _segmented_linear_dw_kernel(
+        X, DY, DW, OFFSETS, N: tl.constexpr, K: tl.constexpr,
+        SX_M: tl.constexpr, SX_K: tl.constexpr, SY_M: tl.constexpr, SY_N: tl.constexpr,
+    ):
+        expert = tl.program_id(0)
+        start = tl.load(OFFSETS + expert)
+        end = tl.load(OFFSETS + expert + 1)
+        if start < end:
+            cols = tl.program_id(1) * 32 + tl.arange(0, 32)
+            inner = tl.program_id(2) * 32 + tl.arange(0, 32)
+            result = tl.full((32, 32), 0, tl.float32)
+            for block in range(tl.cdiv(end - start, 32)):
+                rows = start + block * 32 + tl.arange(0, 32)
+                dy = tl.load(
+                    DY + cols[:, None] * SY_N + rows[None, :] * SY_M,
+                    (cols[:, None] < N) & (rows[None, :] < end), other=0,
+                )
+                x = tl.load(
+                    X + rows[:, None] * SX_M + inner[None, :] * SX_K,
+                    (rows[:, None] < end) & (inner[None, :] < K), other=0,
+                )
+                result = tl.dot(dy, x, result, input_precision="ieee")
+            tl.store(DW + (expert * N + cols[:, None]) * K + inner[None, :], result,
+                     (cols[:, None] < N) & (inner[None, :] < K))
+
+
+def _segmented_linear(x, weight, offsets, tile_offsets, tile_segment):
+    experts, outputs, inputs = weight.shape
+    out = x.new_empty((x.shape[0], outputs))
+    with torch.cuda.device(x.device):
+        _segmented_linear_kernel[(tile_segment.numel(), triton.cdiv(outputs, 32))](
+            x, weight, out, offsets, tile_offsets, tile_segment,
+            experts, outputs, inputs, *x.stride(), *weight.stride(),
+        )
+    return out
+
+
+class _SegmentedLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, offsets, tile_offsets, tile_segment):
+        ctx.save_for_backward(x if weight.requires_grad else None, weight, offsets,
+                              tile_offsets, tile_segment)
+        return _segmented_linear(x, weight, offsets, tile_offsets, tile_segment)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        x, weight, offsets, tile_offsets, tile_segment = ctx.saved_tensors
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = _segmented_linear(grad, weight.transpose(1, 2), offsets, tile_offsets, tile_segment)
+        dw = None
+        if ctx.needs_input_grad[1]:
+            experts, outputs, inputs = weight.shape
+            dw = weight.new_zeros(weight.shape)
+            with torch.cuda.device(grad.device):
+                _segmented_linear_dw_kernel[(experts, triton.cdiv(outputs, 32), triton.cdiv(inputs, 32))](
+                    x, grad, dw, offsets, outputs, inputs, *x.stride(), *grad.stride(),
+                )
+        return dx, dw, None, None, None
+
+
 class _ExpertShard(nn.Module):
     def __init__(self, num_experts, hidden_size, local_hidden, *, device, use_triton):
         super().__init__()
@@ -812,6 +1085,10 @@ class TP4EmulatedGroupedW4A8MLP(nn.Module):
     ):
         super().__init__()
         local_hidden = pad_w4_shard_width(expert_hidden_dim, tp_size)
+        self.tp_size = tp_size
+        self.expert_hidden_dim = expert_hidden_dim
+        self.logical_local_hidden = expert_hidden_dim // tp_size
+        self.padded_local_hidden = local_hidden
         self.shards = nn.ModuleList(
             _ExpertShard(
                 num_experts,
@@ -823,7 +1100,7 @@ class TP4EmulatedGroupedW4A8MLP(nn.Module):
             for _ in range(tp_size)
         )
 
-    def forward(self, x, topk_idx, topk_weights, *, use_triton=None):
+    def forward(self, x, topk_idx, topk_weights, *, use_triton=None, adapter=None):
         flat = x.reshape(-1, x.shape[-1])
         first = self.shards[0].fc1
         enabled = first.use_triton if use_triton is None else use_triton
@@ -831,19 +1108,37 @@ class TP4EmulatedGroupedW4A8MLP(nn.Module):
             rows, order, schedule = _route_assignments_device(topk_idx, first.num_experts, x.device)
             routed = flat.index_select(0, rows)
             prequantized = self._quantize_shared_fc1(routed, schedule[0])
+            if adapter is not None:
+                projections = (
+                    (
+                        partial(
+                            shard.fc1._triton_grouped_scheduled,
+                            prequantized=prequantized, output_dtype=x.dtype,
+                        ),
+                        shard.fc2._triton_grouped_scheduled,
+                    )
+                    for shard in self.shards
+                )
+                result = adapter(
+                    routed, projections, projection_args=schedule,
+                    device_schedule=schedule[:-1],
+                )
+                return self._combine(x, flat, rows, order, result, topk_weights)
             result = sum(
                 shard.fc2._triton_grouped_scheduled(
                     F.gelu(
                         shard.fc1._triton_grouped_scheduled(
-                            routed, *schedule, prequantized=prequantized
-                        ).to(x.dtype)
+                            routed, *schedule, prequantized=prequantized, output_dtype=x.dtype
+                        )
                     ),
                     *schedule,
                 )
                 for shard in self.shards
             )
             return self._combine(x, flat, rows, order, result, topk_weights)
-        return self._forward_host(x, topk_idx, topk_weights, use_triton, share=True)
+        return self._forward_host(
+            x, topk_idx, topk_weights, use_triton, share=True, adapter=adapter
+        )
 
     def forward_reference(self, x, topk_idx, topk_weights, *, use_triton=None):
         return self._forward_host(x, topk_idx, topk_weights, use_triton, share=False)
@@ -853,10 +1148,12 @@ class TP4EmulatedGroupedW4A8MLP(nn.Module):
             [shard.fc1.inv_smooth for shard in self.shards], self, "_shared_fc1_inv_smooth_cache"
         ):
             first = self.shards[0].fc1
+            if torch.is_grad_enabled() and routed.requires_grad:
+                routed = routed.detach()
             return first._quantize(routed, first.inv_smooth.index_select(0, row_experts))
         return None
 
-    def _forward_host(self, x, topk_idx, topk_weights, use_triton, *, share):
+    def _forward_host(self, x, topk_idx, topk_weights, use_triton, *, share, adapter=None):
         flat = x.reshape(-1, x.shape[-1])
         rows, order, ids, offsets = _route_assignments(topk_idx)
         routed = flat.index_select(0, rows)
@@ -868,6 +1165,25 @@ class TP4EmulatedGroupedW4A8MLP(nn.Module):
             prequantized = self._quantize_shared_fc1(
                 routed, topk_idx.reshape(-1).index_select(0, order)
             )
+        if adapter is not None and routed.shape[0]:
+            projections = (
+                (
+                    partial(
+                        shard.fc1._forward_grouped,
+                        use_triton=use_triton, output_dtype=None, prequantized=prequantized,
+                    ),
+                    partial(
+                        shard.fc2._forward_grouped,
+                        use_triton=use_triton, output_dtype=torch.float32,
+                    ),
+                )
+                for shard in self.shards
+            )
+            result = adapter(
+                routed, projections, projection_args=(host_ids, bounds),
+                host_segments=(host_ids, bounds),
+            )
+            return self._combine(x, flat, rows, order, result, topk_weights)
         result = sum(
             shard.fc2._forward_grouped(
                 F.gelu(

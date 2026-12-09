@@ -287,6 +287,10 @@ def _configure_pipeline_runtime(
 ) -> None:
     memory_caps = pipeline.get_memory_feature_capabilities()
     extension_caps = pipeline.get_model_extension_capabilities()
+    from mirai.core.models.providers import get_model_family_provider
+
+    provider = get_model_family_provider(str(config.model.type))
+    training_admitted = provider is None or provider.is_trainable_config(config)
     if getattr(config.adapter, "selected_expert_mixed_roles", False) and not extension_caps.selected_expert_mixed_roles:
         raise ValueError(
             f"model.type='{config.model.type}' does not support mixed selected-expert roles."
@@ -359,7 +363,7 @@ def _configure_pipeline_runtime(
                 "adapter.lora_init='eva' requires training.compile=false during "
                 "activation calibration."
             )
-    if extension_caps.adapter_target_presets:
+    if extension_caps.adapter_target_presets and training_admitted:
         pipeline.set_adapter_config(config.adapter)
         if str(config.adapter.type).strip().lower() == "selected_expert":
             selection_mode = str(config.adapter.expert_selection).strip().lower()

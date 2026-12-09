@@ -465,7 +465,7 @@ class Trainer:
         from mirai.core.models.providers import get_model_family_provider
 
         provider = get_model_family_provider(str(self.config.model.type))
-        if provider is not None and not provider.is_trainable_model():
+        if provider is not None and not provider.is_trainable_config(self.config):
             raise ValueError(
                 f"Model family '{self.config.model.type}' is inference-only and does not "
                 "support training, dry-run, or loss computation."

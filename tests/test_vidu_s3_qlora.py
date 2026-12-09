@@ -1,0 +1,738 @@
+import json
+from collections import defaultdict
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from mirai.config.loader import load_config
+from mirai.config.runtime_policy import validate_runtime_compatibility
+from mirai.config.schema import (
+    AdapterConfig,
+    ConfigError,
+    InferenceConfig,
+    MemoryConfig,
+    ModelConfig,
+    ModelParams,
+    StrategyConfig,
+    TrainingConfig,
+    TrainingSection,
+)
+from mirai.core.models.vidu_s3 import checkpoints, ops
+from mirai.core.models.vidu_s3.backbone import ViduS3BackboneConfig, ViduS3MoEBackbone
+from mirai.core.models.vidu_s3.pipeline import ViduS3Pipeline
+from mirai.core.training.objectives.flow_matching import FlowMatchingObjective
+from mirai.core.training.objectives.sampling import NoiseGenerator, UniformTimestepSampler
+from mirai.core.training.runtime.contract import validate_training_runtime_config
+from mirai.core.training.trainer import Trainer
+from test_vidu_s3_w4a8_backward import _fill
+from mirai.core.builtins import register_builtin_components
+
+
+def _schema_config(params):
+    return TrainingConfig.from_dict({"model": {"type": "vidu-s3", "params": params}})
+
+
+def test_schema_validation_and_public_preset():
+    config = _schema_config({})
+    assert config.model.params.allow_distilled_training is False
+    assert config.model.params.vidu_s3_training_objective == "euler_2step"
+    config = _schema_config(
+        {
+            "allow_distilled_training": True,
+            "vidu_s3_training_objective": "grid_velocity_1step",
+        }
+    )
+    assert config.model.params.allow_distilled_training is True
+    assert config.model.params.vidu_s3_training_objective == "grid_velocity_1step"
+    for value in (1, "true"):
+        with pytest.raises(ConfigError, match="allow_distilled_training"):
+            _schema_config({"allow_distilled_training": value})
+    for value in ("bad", 1, None):
+        with pytest.raises(ConfigError, match="vidu_s3_training_objective"):
+            _schema_config({"vidu_s3_training_objective": value})
+
+    preset = load_config("configs/vidu_s3/train_qlora_w4a8_disk_stream.toml")
+    assert preset.model.type == "vidu-s3"
+    assert preset.model.params.allow_distilled_training is True
+    assert preset.model.params.vidu_s3_training_objective == "euler_2step"
+    assert preset.adapter.type == "lora"
+    assert preset.adapter.rank == 8
+    assert preset.adapter.alpha == 8.0
+    assert preset.adapter.target_preset == "all_with_experts"
+    assert preset.adapter.train_router is True
+    assert preset.training.gradient_checkpointing == "standard"
+    assert preset.training.max_steps == 100
+    assert preset.training.batch_size == 1
+    assert preset.training.gradient_accumulation == 1
+    assert preset.training.blocks_to_swap == 29
+    assert preset.training.block_swap_mode == "sync"
+    assert preset.optimizer.lr == pytest.approx(1e-4)
+    assert preset.memory.weight_residency_strategy == "stream_disk"
+    assert preset.memory.stream_disk_direct_shards is True
+
+
+def _gate_config(*, allow: bool) -> TrainingConfig:
+    return TrainingConfig(
+        preset=None,
+        model=ModelConfig(
+            type="vidu-s3",
+            path="./models/vidu-s3",
+            dtype="bf16",
+            attention_backend="auto",
+            params=ModelParams(
+                variant="vidu-s3-editing-pro",
+                allow_distilled_training=allow,
+                strict_native_assets=False,
+            ),
+        ),
+        strategy=StrategyConfig(type="text_to_video", params={}),
+        training=TrainingSection(seed=1, batch_size=1),
+        adapter=AdapterConfig(target_preset="all_with_experts", rank=2, alpha=2.0),
+    )
+
+
+def test_distilled_training_gate_fail_closed_and_opt_in(monkeypatch):
+    register_builtin_components()
+    closed = _gate_config(allow=False)
+    with pytest.raises(ValueError, match="inference-only"):
+        validate_runtime_compatibility(closed, entrypoint="trainer")
+    with pytest.raises(ValueError, match="inference-only"):
+        validate_training_runtime_config(closed)
+
+    from mirai.core.training.lifecycle import training_session
+    from mirai.core.training.runtime import trainer as runtime_trainer
+
+    with pytest.raises(ValueError, match="inference-only"):
+        training_session.create_training_session(
+            config=closed,
+            config_path="config.toml",
+            runtime_policy_notes=[],
+            output_dir="unused",
+        )
+    with pytest.raises(ValueError, match="inference-only"):
+        Trainer(closed)
+
+    allowed = _gate_config(allow=True)
+    validate_runtime_compatibility(allowed, entrypoint="trainer")
+    validate_training_runtime_config(allowed)
+
+    def cache_passed(config):
+        raise RuntimeError("cache gate passed")
+
+    monkeypatch.setattr(
+        training_session,
+        "ensure_cache_artifacts_for_training",
+        cache_passed,
+    )
+    with pytest.raises(SystemExit, match="cache gate passed"):
+        training_session.create_training_session(
+            config=allowed,
+            config_path="config.toml",
+            runtime_policy_notes=[],
+            output_dir="unused",
+        )
+
+    def configure_passed(**kwargs):
+        raise RuntimeError("trainer gate passed")
+
+    monkeypatch.setattr(runtime_trainer, "_configure_pipeline_runtime", configure_passed)
+    with pytest.raises(RuntimeError, match="trainer gate passed"):
+        Trainer(allowed)
+
+
+def _write_published_tp4(root, *, seed: int = 303):
+    root.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(seed)
+    config = ViduS3BackboneConfig(
+        hidden_size=128,
+        num_heads=4,
+        head_dim=32,
+        num_layers=2,
+        dense_ffn_dim=256,
+        num_experts=4,
+        top_k=2,
+        expert_hidden_dim=128,
+        caption_dim=64,
+        caption_length=3,
+        latent_channels=4,
+        patch_size=(1, 2, 2),
+        tp_size=4,
+        gemm_backend="w4a8",
+        sink_frames=1,
+        cache_frames=3,
+        router_hidden=32,
+    )
+    model = ViduS3MoEBackbone(config, dtype=torch.float32)
+    for module in model.modules():
+        if isinstance(module, ops._SignMagProjection):
+            _fill(module, torch.random.default_generator)
+    checkpoints.save_vidu_s3_checkpoint(model, root, sharded=False)
+    (root / "model.safetensors").unlink()
+    published = {}
+    ranked = defaultdict(dict)
+    for key, tensor in model.state_dict().items():
+        source_key, rank = checkpoints.resolve_published_source_key(key)
+        if rank is None:
+            published[source_key] = tensor.contiguous()
+        else:
+            ranked[source_key][rank] = tensor
+    for key, ranks in ranked.items():
+        if key.endswith(".inv_smooth") and all(
+            torch.equal(value, ranks[0]) for value in ranks.values()
+        ):
+            published[key] = ranks[0].contiguous()
+        else:
+            published[key] = torch.stack([ranks[rank] for rank in range(4)])
+    weight_map = {}
+    items = list(published.items())
+    for index in range(3):
+        shard_name = f"model-{index}.safetensors"
+        shard = dict(items[index::3])
+        save_file(shard, str(root / shard_name))
+        weight_map.update(dict.fromkeys(shard, shard_name))
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+    return root
+
+
+@pytest.fixture(scope="module")
+def published_tp4(tmp_path_factory):
+    return _write_published_tp4(tmp_path_factory.mktemp("vidu_s3_qlora") / "checkpoint", seed=303)
+
+
+def _adapter_config(preset):
+    return SimpleNamespace(
+        type="lora",
+        target_preset=preset,
+        rank=3,
+        alpha=3.0,
+        train_router=True,
+        lora_init="kaiming",
+        use_rslora=False,
+        timestep_rank_schedule="none",
+        timestep_band_min=0.0,
+        timestep_band_max=1.0,
+    )
+
+
+def _pipeline(root, objective, preset):
+    pipe = ViduS3Pipeline(
+        dtype=torch.float32,
+        family_params={"backbone_path": str(root), "gemm_backend": "w4a8"},
+        allow_distilled_training=True,
+        vidu_s3_training_objective=objective,
+    )
+    pipe.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=2,
+        mode="sync",
+        stream_disk_direct_shards=True,
+    )
+    pipe.set_gradient_checkpointing("standard")
+    pipe.set_adapter_config(_adapter_config(preset))
+    pipe.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    return pipe
+
+
+def _batch(*, paired: bool, seed: int = 0):
+    generator = torch.Generator().manual_seed(seed)
+    target = torch.randn(1, 4, 2, 4, 4, generator=generator)
+    caption = torch.randn(1, 3, 64, generator=generator)
+    if paired:
+        return {
+            "source_latents": torch.randn(1, 4, 2, 4, 4, generator=generator),
+            "target_latents": target,
+            "text_embeds": {"caption": caption},
+        }
+    return {"latents": target, "text_embeds": caption}
+
+
+def _train_one_step(pipe, batch, *, seed=0):
+    inputs = pipe.prepare_training_inputs(
+        batch,
+        timestep_sampler=UniformTimestepSampler(seed=seed),
+        noise_generator=NoiseGenerator(seed=seed + 1),
+        objective=None,
+        training=True,
+    )
+    prediction = pipe.forward(
+        inputs.noisy_latents,
+        inputs.timestep,
+        inputs.text_embeds,
+        **inputs.extra_forward_kwargs,
+    )
+    target = pipe.compute_target(
+        noise=inputs.noise,
+        clean_latents=inputs.clean_latents,
+        timesteps=inputs.timestep,
+    )
+    loss = torch.nn.functional.mse_loss(prediction.float(), target.float())
+    assert torch.isfinite(loss)
+    params = pipe.get_trainable_parameters()
+    assert params
+    before = {name: param.detach().clone() for name, param in pipe.get_named_trainable_parameters()}
+    frozen_before = {
+        name: tensor.detach().clone()
+        for name, tensor in pipe.transformer.state_dict().items()
+        if any(token in name for token in ("qweight", "group_scale", "channel_scale", "inv_smooth"))
+    }
+    optimizer = torch.optim.AdamW(params, lr=0.02, weight_decay=0.0)
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    assert any(
+        param.grad is not None and torch.isfinite(param.grad).all() and bool(param.grad.abs().sum())
+        for param in params
+    )
+    optimizer.step()
+    updates = {
+        name: (param.detach() - before[name]).abs().max().item()
+        for name, param in pipe.get_named_trainable_parameters()
+    }
+    assert max(updates.values()) > 0.0
+    frozen_after = pipe.transformer.state_dict()
+    for name, before_tensor in frozen_before.items():
+        torch.testing.assert_close(frozen_after[name], before_tensor, rtol=0.0, atol=0.0)
+    return loss.detach(), inputs, prediction.detach()
+
+
+@pytest.mark.parametrize("paired", [True, False])
+@pytest.mark.parametrize("objective", ["euler_2step", "grid_velocity_1step"])
+@pytest.mark.parametrize("preset", ["attention_only", "attention_and_dense", "all_with_experts"])
+def test_train_save_load_infer_end_to_end(published_tp4, preset, objective, paired):
+    pipe = _pipeline(published_tp4, objective, preset)
+    assert pipe.get_block_swap_state()["stream_disk_direct_shards"] is True
+    assert pipe.transformer.gradient_checkpointing is True
+    loss, inputs, _ = _train_one_step(pipe, _batch(paired=paired, seed=11), seed=13)
+    assert torch.isfinite(loss)
+    if objective == "euler_2step":
+        torch.testing.assert_close(inputs.timestep, torch.ones_like(inputs.timestep))
+    else:
+        assert set(inputs.timestep.tolist()) <= {0.75, 1.0}
+    expected_source = (
+        _batch(paired=paired, seed=11)["source_latents"] if paired else inputs.clean_latents
+    )
+    torch.testing.assert_close(inputs.extra_forward_kwargs["source_latents"], expected_source)
+
+    state = pipe.state_dict()
+    assert state
+    assert "__mirai_adapter_lineage__" in state
+    tensor_keys = [key for key in state if key != "__mirai_adapter_lineage__"]
+    assert tensor_keys
+    assert all("lora" in key for key in tensor_keys)
+    assert not any(
+        token in key
+        for key in tensor_keys
+        for token in ("base_layer", "qweight", "group_scale", "channel_scale", "inv_smooth")
+    )
+
+    inference_latents = torch.randn(1, 4, 2, 4, 4, generator=torch.Generator().manual_seed(19))
+    inference_source = torch.randn(1, 4, 2, 4, 4, generator=torch.Generator().manual_seed(23))
+    inference_caption = torch.randn(1, 3, 64, generator=torch.Generator().manual_seed(29))
+    with torch.no_grad():
+        adapted_output = pipe.forward(
+            inference_latents,
+            0.42,
+            inference_caption,
+            source_latents=inference_source,
+        ).cpu()
+
+    fresh = _pipeline(published_tp4, objective, preset)
+    with torch.no_grad():
+        base_output = fresh.forward(
+            inference_latents,
+            0.42,
+            inference_caption,
+            source_latents=inference_source,
+        ).cpu()
+    fresh.load_state_dict(state)
+    with torch.no_grad():
+        restored_output = fresh.forward(
+            inference_latents,
+            0.42,
+            inference_caption,
+            source_latents=inference_source,
+        ).cpu()
+    assert (restored_output - adapted_output).abs().max().item() == 0.0
+    assert (restored_output - base_output).abs().max().item() > 0.0
+
+
+def test_trainer_constructor_loads_toy_training_config(published_tp4):
+    register_builtin_components()
+    config = TrainingConfig(
+        preset=None,
+        model=ModelConfig(
+            type="vidu-s3",
+            path="./models/vidu-s3",
+            dtype="fp32",
+            attention_backend="auto",
+            params=ModelParams(
+                variant="vidu-s3-editing-pro",
+                allow_distilled_training=True,
+                strict_native_assets=False,
+                family_params={
+                    "backbone_path": str(published_tp4),
+                    "gemm_backend": "w4a8",
+                },
+            ),
+        ),
+        strategy=StrategyConfig(type="text_to_video", params={}),
+        training=TrainingSection(
+            seed=1,
+            batch_size=1,
+            gradient_checkpointing="standard",
+            blocks_to_swap=2,
+            block_swap_mode="sync",
+        ),
+        adapter=AdapterConfig(
+            target_preset="attention_and_dense",
+            rank=2,
+            alpha=2.0,
+            train_router=True,
+        ),
+        memory=MemoryConfig(
+            weight_residency_strategy="stream_disk",
+            stream_disk_direct_shards=True,
+        ),
+    )
+    trainer = Trainer(config)
+    assert isinstance(trainer.pipeline, ViduS3Pipeline)
+    assert trainer.pipeline.allow_distilled_training is True
+    assert trainer.pipeline.vidu_s3_training_objective == "euler_2step"
+    assert trainer.pipeline.transformer is not None
+    assert trainer.pipeline.transformer.gradient_checkpointing is True
+    assert trainer.pipeline.get_trainable_parameters()
+    assert trainer.weight_residency_strategy == "stream_disk"
+    trainer.close()
+
+
+def test_flow_matching_objective_end_to_end_step(published_tp4):
+    pipe = _pipeline(published_tp4, "grid_velocity_1step", "attention_and_dense")
+    objective = FlowMatchingObjective()
+    inputs = pipe.prepare_training_inputs(
+        _batch(paired=True, seed=31),
+        timestep_sampler=UniformTimestepSampler(seed=37),
+        noise_generator=NoiseGenerator(seed=41),
+        objective=objective,
+        training=True,
+    )
+    prediction = pipe.forward(
+        inputs.noisy_latents,
+        inputs.timestep,
+        inputs.text_embeds,
+        **inputs.extra_forward_kwargs,
+    )
+    target = objective.compute_target(
+        pipeline=pipe,
+        prediction=prediction,
+        clean_latents=inputs.clean_latents,
+        noise=inputs.noise,
+        timesteps=inputs.timestep,
+    )
+    loss = torch.nn.functional.mse_loss(prediction.float(), target.float())
+    assert torch.isfinite(loss)
+    params = pipe.get_trainable_parameters()
+    before = [param.detach().clone() for param in params]
+    optimizer = torch.optim.AdamW(params, lr=0.02, weight_decay=0.0)
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    optimizer.step()
+    assert any(
+        (param.detach() - previous).abs().max().item() > 0.0
+        for param, previous in zip(params, before, strict=True)
+    )
+
+
+def test_euler_2step_rollout_is_strictly_causal_across_frames(published_tp4):
+    pipe = _pipeline(published_tp4, "euler_2step", "all_with_experts")
+    pipe.transformer.eval()
+    g = torch.Generator().manual_seed(91)
+    noisy = torch.randn(1, 4, 2, 4, 4, generator=g)
+    source = torch.randn(1, 4, 2, 4, 4, generator=g)
+    caption = torch.randn(1, 3, 64, generator=g)
+    noisy_perturbed = noisy.clone()
+    noisy_perturbed[:, :, 1:] = torch.randn(1, 4, 1, 4, 4, generator=g) * 5.0
+    source_perturbed = source.clone()
+    source_perturbed[:, :, 1:] = torch.randn(1, 4, 1, 4, 4, generator=g) * 5.0
+    with torch.no_grad():
+        base = pipe.forward(
+            noisy,
+            torch.ones(1),
+            {"caption": caption},
+            source_latents=source,
+            vidu_s3_objective="euler_2step",
+        )
+        perturbed = pipe.forward(
+            noisy_perturbed,
+            torch.ones(1),
+            {"caption": caption},
+            source_latents=source_perturbed,
+            vidu_s3_objective="euler_2step",
+        )
+    torch.testing.assert_close(perturbed[:, :, :1], base[:, :, :1], atol=0.0, rtol=0.0)
+    assert not torch.equal(perturbed[:, :, 1:], base[:, :, 1:])
+
+
+def test_euler_2step_gradient_checkpointing_matches_uncheckpointed(published_tp4):
+    pipe_plain = _pipeline(published_tp4, "euler_2step", "all_with_experts")
+    pipe_ckpt = _pipeline(published_tp4, "euler_2step", "all_with_experts")
+    pipe_ckpt.load_adapter_state(pipe_plain.state_dict())
+    pipe_plain.set_gradient_checkpointing("off")
+    pipe_ckpt.set_gradient_checkpointing("standard")
+    g = torch.Generator().manual_seed(97)
+    noisy = torch.randn(1, 4, 2, 4, 4, generator=g)
+    source = torch.randn(1, 4, 2, 4, 4, generator=g)
+    target = torch.randn(1, 4, 2, 4, 4, generator=g)
+    caption = torch.randn(1, 3, 64, generator=g)
+
+    def run(pipe):
+        out = pipe.forward(
+            noisy,
+            torch.ones(1),
+            {"caption": caption},
+            source_latents=source,
+            vidu_s3_objective="euler_2step",
+        )
+        loss = torch.nn.functional.mse_loss(out.float(), target.float())
+        loss.backward()
+        return out.detach(), [p.grad.detach().clone() for p in pipe.get_trainable_parameters()]
+
+    out_plain, grads_plain = run(pipe_plain)
+    out_ckpt, grads_ckpt = run(pipe_ckpt)
+    torch.testing.assert_close(out_ckpt, out_plain, atol=0.0, rtol=0.0)
+    assert any(grad.count_nonzero().item() > 0 for grad in grads_ckpt)
+    for actual, expected in zip(grads_ckpt, grads_plain, strict=True):
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+
+def test_euler_2step_frame2_loss_propagates_through_frame1_kv_history(published_tp4):
+    pipe_plain = _pipeline(published_tp4, "euler_2step", "all_with_experts")
+    pipe_ckpt = _pipeline(published_tp4, "euler_2step", "all_with_experts")
+    pipe_ckpt.load_adapter_state(pipe_plain.state_dict())
+    pipe_plain.set_gradient_checkpointing("off")
+    pipe_ckpt.set_gradient_checkpointing("standard")
+    g = torch.Generator().manual_seed(103)
+    noisy_base = torch.randn(1, 4, 2, 4, 4, generator=g)
+    source_base = torch.randn(1, 4, 2, 4, 4, generator=g)
+    caption = torch.randn(1, 3, 64, generator=g)
+
+    def run(pipe):
+        noisy = noisy_base.clone().requires_grad_(True)
+        source = source_base.clone().requires_grad_(True)
+        out = pipe.forward(
+            noisy,
+            torch.ones(1),
+            {"caption": caption},
+            source_latents=source,
+            vidu_s3_objective="euler_2step",
+        )
+        # Supervise ONLY frame 2 so any gradient on frame 1 inputs must flow via committed KV history.
+        loss = out[:, :, 1:].float().square().sum()
+        loss.backward()
+        return (
+            noisy.grad.detach().clone(),
+            source.grad.detach().clone(),
+            [p.grad.detach().clone() for p in pipe.get_trainable_parameters()],
+        )
+
+    noisy_plain, source_plain, grads_plain = run(pipe_plain)
+    noisy_ckpt, source_ckpt, grads_ckpt = run(pipe_ckpt)
+    assert torch.isfinite(noisy_plain[:, :, :1]).all() and noisy_plain[:, :, :1].abs().max() > 0.0
+    assert torch.isfinite(source_plain[:, :, :1]).all() and source_plain[:, :, :1].abs().max() > 0.0
+    torch.testing.assert_close(noisy_ckpt, noisy_plain, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(source_ckpt, source_plain, atol=1e-5, rtol=1e-4)
+    for actual, expected in zip(grads_ckpt, grads_plain, strict=True):
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+
+def test_trainer_configures_direct_shard_streaming_before_loading_backbone(
+    published_tp4, monkeypatch
+):
+    from mirai.core.models.vidu_s3 import pipeline as pipeline_module
+
+    calls: list[dict[str, object]] = []
+    real_loader = pipeline_module.load_vidu_s3_backbone
+
+    def spy_loader(*args, **kwargs):
+        calls.append(dict(kwargs))
+        return real_loader(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline_module, "load_vidu_s3_backbone", spy_loader)
+    config = TrainingConfig(
+        model=ModelConfig(
+            type="vidu-s3",
+            path=str(published_tp4),
+            dtype="fp32",
+            params=ModelParams(
+                variant="vidu-s3-editing-pro",
+                allow_distilled_training=True,
+                vidu_s3_training_objective="euler_2step",
+                family_params={"backbone_path": str(published_tp4), "gemm_backend": "w4a8"},
+            ),
+        ),
+        training=TrainingSection(
+            gradient_checkpointing="standard",
+            blocks_to_swap=2,
+            block_swap_mode="sync",
+        ),
+        adapter=AdapterConfig(
+            target_preset="attention_and_dense",
+            rank=2,
+            alpha=2.0,
+            train_router=True,
+        ),
+        memory=MemoryConfig(
+            weight_residency_strategy="stream_disk",
+            stream_disk_direct_shards=True,
+        ),
+    )
+    trainer = Trainer(config)
+    try:
+        assert trainer.pipeline.get_trainable_parameters()
+        assert len(calls) == 1
+        assert calls[0]["stream_disk_direct_shards"] is True
+        assert calls[0]["stream_disk_dir"] is None
+    finally:
+        trainer.close()
+
+
+def test_pipeline_lineage_rejects_cross_loading_same_layout_different_weights(tmp_path):
+    first_dir = _write_published_tp4(tmp_path / "base_a", seed=101)
+    second_dir = _write_published_tp4(tmp_path / "base_b", seed=202)
+    pipe_a = _pipeline(first_dir, "euler_2step", "attention_and_dense")
+    pipe_b = _pipeline(second_dir, "euler_2step", "attention_and_dense")
+    assert pipe_a._adapter_lineage["checkpoint_fingerprint"]
+    assert (
+        pipe_a._adapter_lineage["checkpoint_fingerprint"]
+        != pipe_b._adapter_lineage["checkpoint_fingerprint"]
+    )
+    payload = pipe_a.state_dict()
+    with pytest.raises(ValueError, match="checkpoint_fingerprint"):
+        pipe_b.load_adapter_state(payload)
+
+
+def test_pipeline_lineage_detects_single_interior_weight_mutation(published_tp4):
+    from mirai.core.models.vidu_s3.qlora import build_vidu_s3_adapter_lineage
+
+    pipe_a = _pipeline(published_tp4, "euler_2step", "attention_and_dense")
+    pipe_b = _pipeline(published_tp4, "euler_2step", "attention_and_dense")
+    payload = pipe_a.state_dict()
+    mutated = False
+    with torch.no_grad():
+        for name, tensor in pipe_b.transformer.state_dict().items():
+            if "lora_" in name or tensor.numel() < 1024 or not tensor.is_floating_point():
+                continue
+            flat = tensor.reshape(-1)
+            mid = flat.numel() // 2
+            flat[mid] = flat[mid] + 1.0
+            mutated = True
+            break
+    assert mutated
+    pipe_b._adapter_lineage = build_vidu_s3_adapter_lineage(
+        pipe_b.transformer,
+        pipe_b._adapter_spec,
+        variant=pipe_b.variant,
+    )
+    assert (
+        pipe_a._adapter_lineage["checkpoint_fingerprint"]
+        != pipe_b._adapter_lineage["checkpoint_fingerprint"]
+    )
+    with pytest.raises(ValueError, match="checkpoint_fingerprint"):
+        pipe_b.load_adapter_state(payload)
+
+
+def test_inference_validation_remains_enforced_when_distilled_training_enabled():
+    bad_task = TrainingConfig(
+        model=ModelConfig(
+            type="vidu-s3",
+            params=ModelParams(
+                variant="vidu-s3-editing-pro",
+                allow_distilled_training=True,
+            ),
+        ),
+        inference=InferenceConfig(task="text_to_video", denoising_strength=1.0),
+    )
+    validate_runtime_compatibility(bad_task, entrypoint="trainer")
+    with pytest.raises(ValueError, match="inference.task"):
+        validate_runtime_compatibility(bad_task, entrypoint="infer")
+
+    bad_strength = TrainingConfig(
+        model=ModelConfig(
+            type="vidu-s3",
+            params=ModelParams(
+                variant="vidu-s3-editing-pro",
+                allow_distilled_training=True,
+            ),
+        ),
+        inference=InferenceConfig(task="video_to_video", denoising_strength=0.5),
+    )
+    with pytest.raises(ValueError, match="denoising_strength"):
+        validate_runtime_compatibility(bad_strength, entrypoint="infer")
+
+    too_many_refs = TrainingConfig(
+        model=ModelConfig(
+            type="vidu-s3",
+            params=ModelParams(
+                variant="vidu-s3-editing-pro",
+                allow_distilled_training=True,
+            ),
+        ),
+        inference=InferenceConfig(
+            task="video_to_video",
+            denoising_strength=1.0,
+            reference_images=("a.png", "b.png", "c.png"),
+        ),
+    )
+    with pytest.raises(ValueError, match="reference_images"):
+        validate_runtime_compatibility(too_many_refs, entrypoint="infer")
+
+
+def test_pipeline_forward_preserves_backbone_keyword_interface(published_tp4):
+    pipe = _pipeline(published_tp4, "euler_2step", "attention_only")
+    g = torch.Generator().manual_seed(111)
+    hidden = torch.randn(1, 4, 1, 4, 4, generator=g)
+    caption = torch.randn(1, 3, 64, generator=g)
+    source = torch.randn(1, 4, 1, 4, 4, generator=g)
+    with torch.no_grad():
+        via_keywords = pipe.forward(
+            hidden_states=hidden,
+            timestep=0.75,
+            caption_embeds=caption,
+            source_latents=source,
+        )
+        direct = pipe.transformer(
+            hidden_states=hidden,
+            timestep=0.75,
+            caption_embeds=caption,
+            source_latents=source,
+        )
+    torch.testing.assert_close(via_keywords, direct, atol=0.0, rtol=0.0)
+
+
+def test_grid_velocity_eval_alternates_across_batch_size_one_and_accepts_rank_dropout_one(
+    published_tp4,
+):
+    pipe = _pipeline(published_tp4, "grid_velocity_1step", "attention_only")
+    pipe.set_adapter_runtime(rank_dropout=1.0, lora_parameter_dropout=0.0)
+    sampler = UniformTimestepSampler(seed=1)
+    noise_gen = NoiseGenerator(seed=2)
+    objective = FlowMatchingObjective()
+    batch = _batch(paired=False, seed=3)
+    first = pipe.prepare_training_inputs(
+        batch,
+        timestep_sampler=sampler,
+        noise_generator=noise_gen,
+        objective=objective,
+        training=False,
+    )
+    second = pipe.prepare_training_inputs(
+        batch,
+        timestep_sampler=sampler,
+        noise_generator=noise_gen,
+        objective=objective,
+        training=False,
+    )
+    assert first.timestep.tolist() == [1.0]
+    assert second.timestep.tolist() == [0.75]

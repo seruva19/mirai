@@ -9701,6 +9701,46 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "vidu_s3_qlora_training",
+      "kind": "adapter",
+      "owner": "mirai/core/models/vidu_s3/pipeline.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence"
+      ],
+      "symbols": [
+        "ViduS3Pipeline",
+        "set_adapter_config",
+        "prepare_training_inputs"
+      ],
+      "config_keys": [
+        "model.params.allow_distilled_training",
+        "model.params.vidu_s3_training_objective"
+      ],
+      "disabled_config": {
+        "model.params.allow_distilled_training": false,
+        "model.params.vidu_s3_training_objective": "euler_2step"
+      },
+      "contract_paths": [
+        "tests/test_vidu_s3_qlora.py",
+        "tests/test_vidu_s3_qlora_module.py",
+        "tests/test_vidu_s3_w4a8_backward.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Vidu-S3 QLoRA-W4A8 adapter training",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": "",
+      "status": "experimental"
     }
   ]
 }

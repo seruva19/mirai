@@ -2239,7 +2239,8 @@
         "python -m pytest tests/test_resume_equivalence.py -q",
         "python -m pytest tests/test_logging_callbacks_contract.py -q",
         "python -m pytest tests/test_cache_registration_lineage.py -q",
-        "python -m pytest tests/test_layerwise_microbatch_contract.py tests/test_scoped_weight_lease_contract.py tests/test_tape_sac_moe_act_and_loss_spike.py -q"
+        "python -m pytest tests/test_layerwise_microbatch_contract.py tests/test_scoped_weight_lease_contract.py tests/test_tape_sac_moe_act_and_loss_spike.py -q",
+        "python -m pytest tests/test_vidu_s3_qlora.py tests/test_vidu_s3_qlora_module.py tests/test_vidu_s3_w4a8_backward.py -q"
       ],
       "invariants": [
         "cache-to-train-to-resume completes",

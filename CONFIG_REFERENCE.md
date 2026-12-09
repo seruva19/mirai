@@ -446,6 +446,29 @@ Out-of-tree providers may define typed options under
 validation to `ModelFamilyProvider.validate_family_params`; the base provider
 rejects non-empty values so unsupported options cannot be silently ignored.
 
+### `allow_distilled_training`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** `true`, `false`
+
+Opt-in admission gate for training model families whose released checkpoints use
+a distilled inference schedule. It is false by default, so those families remain
+inference-only unless a configuration explicitly enables the supported training
+path. For Vidu-S3 Editing-Pro this gate enables experimental QLoRA-W4A8 adapter
+training.
+
+### `vidu_s3_training_objective`
+
+- **Type:** str
+- **Default:** `"euler_2step"`
+- **Allowed / range:** `euler_2step`, `grid_velocity_1step`
+
+Training objective used by the experimental Vidu-S3 Editing-Pro adapter path.
+`euler_2step` trains the two-step distilled Euler prediction;
+`grid_velocity_1step` trains the one-step velocity prediction on the distilled
+timestep grid. The key is inert unless `allow_distilled_training` is true.
+
 ### `family_params`
 
 - **Type:** table

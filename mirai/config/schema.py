@@ -177,6 +177,8 @@ def _parse_progressive_sparsification_policy(
 @dataclass
 class ModelParams:
     variant: str = "lingbot-video-moe-30b-a3b"
+    allow_distilled_training: bool = False
+    vidu_s3_training_objective: str = "euler_2step"
     vsqa_training: bool = False
     vsqa_cube: list[int] = field(default_factory=lambda: [1, 4, 4])
     vsqa_sparsity: float = 0.9
@@ -368,6 +370,15 @@ class ModelParams:
     family_params: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if type(self.allow_distilled_training) is not bool:
+            raise ConfigError("model.params.allow_distilled_training must be a boolean.")
+        if (
+            not isinstance(self.vidu_s3_training_objective, str)
+            or self.vidu_s3_training_objective not in {"euler_2step", "grid_velocity_1step"}
+        ):
+            raise ConfigError(
+                "model.params.vidu_s3_training_objective must be 'euler_2step' or 'grid_velocity_1step'."
+            )
         if type(self.moe_routing_canaries) is not bool:
             raise ConfigError("model.params.moe_routing_canaries must be a boolean.")
 
@@ -1673,6 +1684,8 @@ class TrainingConfig:
             raise ConfigError("VSQA training flag, cube, stage boundaries, and score limit have invalid types.")
         model_params_allowed = {
             "variant",
+            "allow_distilled_training",
+            "vidu_s3_training_objective",
             "vsqa_training",
             "vsqa_cube",
             "vsqa_sparsity",
@@ -2785,6 +2798,10 @@ class TrainingConfig:
                 ),
                 text_encoder_path=str(model_params_table.get("text_encoder_path", "")),
                 denoiser_subfolder=str(model_params_table.get("denoiser_subfolder", "transformer")),
+                allow_distilled_training=model_params_table.get("allow_distilled_training", False),
+                vidu_s3_training_objective=model_params_table.get(
+                    "vidu_s3_training_objective", "euler_2step"
+                ),
                 family_params=dict(family_params),
             ),
         )

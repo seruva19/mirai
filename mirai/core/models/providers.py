@@ -211,6 +211,10 @@ class ModelFamilyProvider:
     def is_trainable_model(self) -> bool:
         return bool(self.supports_training)
 
+    def is_trainable_config(self, cfg: Any | None = None) -> bool:
+        del cfg
+        return self.is_trainable_model()
+
     def supports_reference_images(self) -> bool:
         return int(self.max_reference_images) > 0
 
@@ -302,7 +306,13 @@ class ModelFamilyProvider:
             )
         return notes
 
-    def validate_runtime_compatibility(self, cfg: "TrainingConfig") -> list[str]:
+    def validate_runtime_compatibility(
+        self,
+        cfg: "TrainingConfig",
+        *,
+        entrypoint: str | None = None,
+    ) -> list[str]:
+        del entrypoint
         family_errors = self.validate_family_params(
             dict(getattr(cfg.model.params, "family_params", {}) or {})
         )

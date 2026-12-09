@@ -1,0 +1,38 @@
+# Experimental Vidu-S3 Editing-Pro QLoRA-W4A8 adapter training over direct-shard disk streaming.
+# Requires local offline weights under ./models/vidu-s3 (see model_support/vidu_s3.md).
+
+[model]
+type = "vidu-s3"
+path = "./models/vidu-s3"
+dtype = "bf16"
+
+[model.params]
+variant = "vidu-s3-editing-pro"
+allow_distilled_training = true
+vidu_s3_training_objective = "euler_2step"
+
+[adapter]
+type = "lora"
+rank = 8
+alpha = 8.0
+target_preset = "all_with_experts"
+train_router = true
+
+[training]
+gradient_checkpointing = "standard"
+max_steps = 100
+batch_size = 1
+gradient_accumulation = 1
+blocks_to_swap = 29
+block_swap_mode = "sync"
+
+[optimizer]
+type = "adamw"
+lr = 1e-4
+
+[memory]
+weight_residency_strategy = "stream_disk"
+stream_disk_direct_shards = true
+
+[dataset]
+path = "./data/videos"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from torch import nn
@@ -18,7 +19,10 @@ from .ops import (
     TP4EmulatedRouter,
     TP4EmulatedW4A8Linear,
     _FP32ScaleModule,
+    _SegmentedLinear,
     _route_assignments,
+    _route_assignments_device,
+    _triton_enabled,
     pad_w4_shard_width,
 )
 from .rotary import apply_rotary_emb_3d, build_temporal_rope_phases, build_video_rope_phases
@@ -109,7 +113,15 @@ class ViduS3KVCache:
     def history_frame_indices(self) -> list[int]:
         return self.committed_frame_ids
 
-    def commit_frame(self, layer_idx: int, k: torch.Tensor, v: torch.Tensor, *, frame_index=None):
+    def commit_frame(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        frame_index=None,
+        detach: bool = True,
+    ):
         previous = self._last_frame_ids[layer_idx]
         index = previous + 1 if frame_index is None else frame_index
         if index <= previous:
@@ -117,7 +129,9 @@ class ViduS3KVCache:
         self._last_frame_ids[layer_idx] = index
         frames = self.history[layer_idx]
         indices = self._frame_ids[layer_idx]
-        frames.append((k.detach().contiguous(), v.detach().contiguous()))
+        k_stored = k.detach().contiguous() if detach else k.contiguous()
+        v_stored = v.detach().contiguous() if detach else v.contiguous()
+        frames.append((k_stored, v_stored))
         indices.append(index)
         if len(frames) > self.cache_frames:
             del frames[self.sink_frames]
@@ -221,10 +235,22 @@ class _DenseMLP(nn.Module):
         super().__init__()
         hidden = config.hidden_size
         if config.gemm_backend == "w4a8" and tp_size is not None:
-            width = tp_size * pad_w4_shard_width(width, tp_size)
-            self.linear_fc1 = TP4EmulatedW4A8Linear(hidden, width, tp_size=tp_size, device=device)
+            logical_width = width
+            padded_width = tp_size * pad_w4_shard_width(width, tp_size)
+            self.linear_fc1 = TP4EmulatedW4A8Linear(
+                hidden,
+                padded_width,
+                tp_size=tp_size,
+                logical_out_features=logical_width,
+                device=device,
+            )
             self.linear_fc2 = TP4EmulatedW4A8Linear(
-                width, hidden, tp_mode="row", tp_size=tp_size, device=device
+                padded_width,
+                hidden,
+                tp_mode="row",
+                tp_size=tp_size,
+                logical_in_features=logical_width,
+                device=device,
             )
         else:
 
@@ -255,24 +281,45 @@ class _FloatExperts(nn.Module):
         nn.init.uniform_(self.fc1, -(shape[2] ** -0.5), shape[2] ** -0.5)
         nn.init.uniform_(self.fc2, -(shape[1] ** -0.5), shape[1] ** -0.5)
 
-    def forward(self, x, indices, weights):
+    def forward(self, x, indices, weights, *, adapter=None):
         flat = x.reshape(-1, x.shape[-1])
+        if indices.numel() and _triton_enabled(flat, None):
+            rows, order, schedule = _route_assignments_device(indices, self.fc1.shape[0], x.device)
+            routed = flat.index_select(0, rows)
+            def project(value, weight):
+                operand = weight if weight.requires_grad else weight.detach()
+                return _SegmentedLinear.apply(value.to(weight.dtype), operand, *schedule[1:-1])
+
+            fc1 = partial(project, weight=self.fc1)
+            fc2 = partial(project, weight=self.fc2)
+            result = (
+                fc2(F.gelu(fc1(routed)))
+                if adapter is None
+                else adapter(routed, ((fc1, fc2),), device_schedule=schedule[:-1])
+            )
+            return TP4EmulatedGroupedW4A8MLP._combine(x, flat, rows, order, result.float(), weights)
         rows, order, ids, offsets = _route_assignments(indices)
         routed = flat.index_select(0, rows)
-        bounds = offsets.tolist()
-        outputs = [
-            F.linear(F.gelu(F.linear(routed[start:end], self.fc1[expert])), self.fc2[expert])
-            for expert, start, end in zip(ids.tolist(), bounds, bounds[1:])
-        ]
-        if not outputs:
+        host_ids, bounds = ids.tolist(), offsets.tolist()
+        if not host_ids:
             return x
-        weighted = torch.cat(outputs).float() * weights.flatten()[order, None].float()
-        return (
-            torch.zeros_like(flat, dtype=torch.float32)
-            .index_add(0, rows, weighted)
-            .reshape_as(x)
-            .to(x.dtype)
-        )
+        if adapter is None:
+            result = torch.cat([
+                F.linear(F.gelu(F.linear(routed[start:end], self.fc1[expert])), self.fc2[expert])
+                for expert, start, end in zip(host_ids, bounds, bounds[1:])
+            ])
+        else:
+            def project(value, weight):
+                return torch.cat([
+                    F.linear(value[start:end], weight[expert].detach())
+                    for expert, start, end in zip(host_ids, bounds, bounds[1:])
+                ])
+
+            result = adapter(
+                routed, ((partial(project, weight=self.fc1), partial(project, weight=self.fc2)),),
+                host_segments=(host_ids, bounds),
+            )
+        return TP4EmulatedGroupedW4A8MLP._combine(x, flat, rows, order, result.float(), weights)
 
 
 def _rms_norm(x):
@@ -286,6 +333,13 @@ def _select_condition(modulation, selector):
     if selector.ndim == 1:
         return modulation.index_select(1, selector)
     return modulation.gather(1, selector.unsqueeze(-1).expand(-1, -1, modulation.shape[-1]))
+
+
+def _attention_norm(norm, x):
+    if torch.is_grad_enabled() and x.requires_grad and not norm.weight.requires_grad:
+        # Residency can rebind the parameter's storage before backward.
+        return F.rms_norm(x, norm.normalized_shape, norm.weight.detach(), norm.eps)
+    return norm(x)
 
 
 class _VideoSelfAttention(nn.Module):
@@ -375,7 +429,7 @@ class _ViduBlock(nn.Module):
             if caption
             else (attn.q_layernorm, attn.k_layernorm)
         )
-        return q_norm(q), k_norm(k), v, modulation
+        return _attention_norm(q_norm, q), _attention_norm(k_norm, k), v, modulation
 
     def _finish(self, x, attention, modulation, *, caption=False):
         attn = self.self_attention
@@ -522,6 +576,7 @@ class ViduS3MoEBackbone(nn.Module):
     def __init__(self, config: ViduS3BackboneConfig | None = None, *, device=None, dtype=None):
         super().__init__()
         self.config = config if config is not None else ViduS3BackboneConfig()
+        self.gradient_checkpointing: bool = False
         cfg = self.config
         self.patch_embed = _PatchEmbedding(cfg, device=device, dtype=dtype)
         self.c_embed = CaptionEmbedding(
@@ -605,24 +660,259 @@ class ViduS3MoEBackbone(nn.Module):
         condition = self._condition(timestep, x.shape[0])
         caption = self.c_embed(caption_embeds)
         clean = self._condition(0.0, x.shape[0])
+        checkpoint_blocks = self.gradient_checkpointing and torch.is_grad_enabled()
         for i, block in enumerate(self.vidu_blocks):
-            _, caption, _, caption_kv = block(
-                None,
-                clean,
-                None,
-                caption=caption,
-                update_context=i + 1 < self.config.num_layers,
-            )
-            x, _, source, _ = block(
-                x,
-                condition,
-                rope,
-                static_context=(caption_kv,),
-                source=source,
-                source_segment=segment,
-                clean_condition=clean,
-            )
+            update_context = i + 1 < self.config.num_layers
+            if checkpoint_blocks:
+                from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
+
+                step = partial(self._block_step, block, rope, segment, update_context)
+                args = (x, caption, condition, clean)
+                if source is not None:
+                    args += (source,)
+                # Both block calls must complete their residency hooks on replay.
+                with set_checkpoint_early_stop(False):
+                    outputs = checkpoint(step, *args, use_reentrant=False)
+            else:
+                outputs = self._block_step(
+                    block, rope, segment, update_context, x, caption, condition, clean, source
+                )
+            x, caption = outputs[:2]
+            source = outputs[2] if len(outputs) == 3 else None
         return self._unpatch(x, grid, condition, hidden_states.dtype)
+
+    @staticmethod
+    def _block_step(block, rope, segment, update_context, x, caption, condition, clean, source=None):
+        _, caption, _, caption_kv = block(
+            None, clean, None, caption=caption, update_context=update_context
+        )
+        x, _, source, _ = block(
+            x,
+            condition,
+            rope,
+            static_context=(caption_kv,),
+            source=source,
+            source_segment=segment,
+            clean_condition=clean,
+        )
+        return (x, caption) if source is None else (x, caption, source)
+
+    @staticmethod
+    def _prefill_caption_block(block, update_context, caption, condition):
+        _, caption_out, _, caption_kv = block(
+            None,
+            condition,
+            None,
+            caption=caption,
+            update_context=update_context,
+        )
+        return caption_out, caption_kv[0], caption_kv[1]
+
+    @staticmethod
+    def _chunk_block_step(
+        block,
+        rope,
+        segment,
+        cache_rotated,
+        num_history,
+        num_static,
+        has_source,
+        has_reuse_source,
+        x,
+        condition,
+        *extra,
+    ):
+        pos = 0
+        clean_condition = None
+        source = None
+        reused_source_kv = None
+        if has_source:
+            clean_condition = extra[pos]
+            source = extra[pos + 1]
+            pos += 2
+        if has_reuse_source:
+            reused_source_kv = (extra[pos], extra[pos + 1])
+            pos += 2
+        history = [
+            (extra[pos + 2 * idx], extra[pos + 2 * idx + 1]) for idx in range(num_history)
+        ]
+        pos += 2 * num_history
+        static = [
+            (extra[pos + 2 * idx], extra[pos + 2 * idx + 1]) for idx in range(num_static)
+        ]
+        x_out, current, source_out, source_kv = block(
+            x,
+            condition,
+            rope,
+            history=history,
+            static_context=static,
+            source=source,
+            source_segment=segment,
+            source_kv=reused_source_kv,
+            clean_condition=clean_condition,
+            cache_rotated=cache_rotated,
+        )
+        outputs = [x_out, current[0], current[1]]
+        if has_source:
+            outputs.extend((source_out, source_kv[0], source_kv[1]))
+        return tuple(outputs)
+
+    def _forward_chunk_differentiable(
+        self,
+        target_latent,
+        source_latent,
+        timestep,
+        *,
+        cache: ViduS3KVCache,
+        frame_index: int,
+        commit_kv: bool,
+        checkpoint_blocks: bool,
+    ):
+        if not cache._prefilled or len(cache.history) != self.config.num_layers:
+            raise ValueError("Chunk execution requires a cache prefilled for this layer count")
+        if self.config.patch_size[0] != 1 or target_latent.shape[-3] != 1:
+            raise ValueError(
+                "Causal editing requires one latent frame per temporal patch and chunk"
+            )
+        if frame_index <= max(cache._last_frame_ids):
+            raise ValueError("Chunk index must follow the committed cache history")
+        past_frames = len(cache.history[0])
+        x, grid, rope, source, segment = self._video_tokens(
+            target_latent, source_latent, past_frames
+        )
+        condition = self._condition(timestep, x.shape[0])
+        clean = self._condition(0.0, x.shape[0]) if source is not None else None
+        reuse_source = source is None and cache._source_frame == frame_index
+        rolling_start = min(cache.sink_frames, past_frames)
+        window = build_video_rope_phases(
+            ((past_frames - rolling_start, *grid[1:]),),
+            cache.sink_frames,
+            self.config.head_dim,
+            x.device,
+        )
+        cache_rotated = frame_index < cache.sink_frames
+        pending, source_kvs = [], []
+        if checkpoint_blocks:
+            from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
+        for i, block in enumerate(self.vidu_blocks):
+            history = list(cache.history[i][:rolling_start])
+            rolling = cache.history[i][rolling_start:]
+            if rolling:
+                keys, values = (torch.cat(parts, dim=1) for parts in zip(*rolling))
+                history.append((apply_rotary_emb_3d(keys, window), values))
+            static = [kv for kv in (cache.reference_kv[i], cache.caption_kv[i]) if kv is not None]
+            has_source = source is not None
+            has_reuse_source = reuse_source and i < len(cache._source_kv)
+            extra: list[torch.Tensor] = []
+            if has_source:
+                assert clean is not None and source is not None
+                extra.extend((clean, source))
+            if has_reuse_source:
+                extra.extend(cache._source_kv[i])
+            for hist_k, hist_v in history:
+                extra.extend((hist_k, hist_v))
+            for stat_k, stat_v in static:
+                extra.extend((stat_k, stat_v))
+            step = partial(
+                self._chunk_block_step,
+                block,
+                rope,
+                segment,
+                cache_rotated,
+                len(history),
+                len(static),
+                has_source,
+                has_reuse_source,
+            )
+            if checkpoint_blocks:
+                with set_checkpoint_early_stop(False):
+                    outputs = checkpoint(step, x, condition, *extra, use_reentrant=False)
+            else:
+                outputs = step(x, condition, *extra)
+            x = outputs[0]
+            current = (outputs[1], outputs[2])
+            if has_source:
+                source = outputs[3]
+                source_kvs.append((outputs[4], outputs[5]))
+            if commit_kv:
+                pending.append(current)
+        output = self._unpatch(x, grid, condition, target_latent.dtype)
+        for i, (k, v) in enumerate(pending):
+            cache.commit_frame(i, k, v, frame_index=frame_index, detach=False)
+        if commit_kv:
+            cache._source_frame, cache._source_kv = None, []
+        elif source_latent is not None:
+            cache._source_frame, cache._source_kv = frame_index, source_kvs
+        return output
+
+    def forward_causal_euler(
+        self,
+        noisy_latents: torch.Tensor,
+        caption_embeds: torch.Tensor,
+        source_latents: torch.Tensor | None = None,
+        *,
+        timesteps: Sequence[float] | None = None,
+    ) -> torch.Tensor:
+        """Differentiable causal Euler rollout matching inference KV-history semantics."""
+        times = tuple(self.config.euler_timesteps if timesteps is None else timesteps)
+        if (
+            len(times) < 2
+            or not (0 < times[0] <= 1 and times[-1] == 0)
+            or any(a <= b for a, b in zip(times, times[1:]))
+        ):
+            raise ValueError("Expected a strictly descending Euler schedule ending at zero")
+        if noisy_latents.ndim != 5 or noisy_latents.shape[2] == 0:
+            raise ValueError("Expected nonempty [B, C, T, H, W] noisy latents")
+        if source_latents is not None and source_latents.shape != noisy_latents.shape:
+            raise ValueError("Source and noisy latents must have identical shapes")
+        if self.config.patch_size[0] != 1:
+            raise ValueError("Causal editing requires patch_size[0] == 1")
+        cfg = self.config
+        cache = ViduS3KVCache(cfg.num_layers, cfg.sink_frames, cfg.cache_frames)
+        checkpoint_blocks = self.gradient_checkpointing and torch.is_grad_enabled()
+        caption = self.c_embed(caption_embeds)
+        clean = self._condition(0.0, caption.shape[0])
+        if checkpoint_blocks:
+            from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
+        captions = []
+        for i, block in enumerate(self.vidu_blocks):
+            update_context = i + 1 < cfg.num_layers
+            if checkpoint_blocks:
+                with set_checkpoint_early_stop(False):
+                    caption, cap_k, cap_v = checkpoint(
+                        partial(self._prefill_caption_block, block, update_context),
+                        caption,
+                        clean,
+                        use_reentrant=False,
+                    )
+            else:
+                caption, cap_k, cap_v = self._prefill_caption_block(
+                    block, update_context, caption, clean
+                )
+            captions.append((cap_k, cap_v))
+        cache.caption_kv[:] = captions
+        cache._prefilled = True
+        frames = []
+        num_frames = int(noisy_latents.shape[2])
+        for index in range(num_frames):
+            target = noisy_latents[:, :, index : index + 1]
+            source_frame = (
+                None if source_latents is None else source_latents[:, :, index : index + 1]
+            )
+            for now, later in zip(times, times[1:]):
+                velocity = self._forward_chunk_differentiable(
+                    target,
+                    source_frame,
+                    now,
+                    cache=cache,
+                    frame_index=index,
+                    commit_kv=later == 0.0,
+                    checkpoint_blocks=checkpoint_blocks,
+                )
+                target = (target.float() + (later - now) * velocity.float()).to(target.dtype)
+                source_frame = None
+            frames.append(target)
+        return torch.cat(frames, dim=2)
 
     @torch.no_grad()
     def precompute_adaln(self):
@@ -736,7 +1026,7 @@ class ViduS3MoEBackbone(nn.Module):
                 pending.append(current)
         output = self._unpatch(x, grid, condition, target_latent.dtype, table_index)
         for i, (k, v) in enumerate(pending):
-            cache.commit_frame(i, k, v, frame_index=frame_index)
+            cache.commit_frame(i, k, v, frame_index=frame_index, detach=False)
         if commit_kv:
             cache._source_frame, cache._source_kv = None, []
         elif source_latent is not None:

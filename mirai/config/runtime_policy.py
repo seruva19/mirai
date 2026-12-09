@@ -141,12 +141,12 @@ def validate_runtime_compatibility(
             "sparse-MoE native path."
         )
     normalized_entrypoint = _normalize_entrypoint(entrypoint)
-    if not provider.is_trainable_model():
-        scoped_constructor_entrypoint = _SHARED_CONSTRUCTOR_ENTRYPOINT.get()
-        scoped_inference_constructor = (
-            normalized_entrypoint == "trainer"
-            and scoped_constructor_entrypoint in _INFERENCE_ONLY_ENTRYPOINTS
-        )
+    scoped_constructor_entrypoint = _SHARED_CONSTRUCTOR_ENTRYPOINT.get()
+    scoped_inference_constructor = (
+        normalized_entrypoint == "trainer"
+        and scoped_constructor_entrypoint in _INFERENCE_ONLY_ENTRYPOINTS
+    )
+    if not provider.is_trainable_config(cfg):
         if (
             normalized_entrypoint not in _INFERENCE_ONLY_ENTRYPOINTS
             and not scoped_inference_constructor
@@ -158,7 +158,15 @@ def validate_runtime_compatibility(
                 f"also fail closed. Allowed entrypoints: {allowed}."
             )
     _validate_inference_decoupled_topk_policy(cfg, entrypoint=entrypoint, provider=provider)
-    errors = list(provider.validate_runtime_compatibility(cfg))
+    effective_entrypoint = (
+        scoped_constructor_entrypoint if scoped_inference_constructor else normalized_entrypoint
+    )
+    try:
+        errors = list(
+            provider.validate_runtime_compatibility(cfg, entrypoint=effective_entrypoint)
+        )
+    except TypeError:
+        errors = list(provider.validate_runtime_compatibility(cfg))
     if errors:
         joined = "\n".join(f"- {message}" for message in errors)
         raise ValueError(

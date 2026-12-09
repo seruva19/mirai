@@ -83,7 +83,7 @@ def normalize_checkpointing_mode(value: bool | str) -> str:
 def validate_training_runtime_config(config: TrainingConfig) -> None:
     load_configured_model_provider_module(config)
     provider = get_model_family_provider(str(config.model.type))
-    if provider is not None and not provider.is_trainable_model():
+    if provider is not None and not provider.is_trainable_config(config):
         raise ValueError(
             f"Model family '{provider.model_type}' is inference-only and does not support training."
         )

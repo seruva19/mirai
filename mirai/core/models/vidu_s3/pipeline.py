@@ -14,7 +14,11 @@ from mirai.core.inference.conditioning import (
     InferenceConditioningRequest,
     PreparedInferenceConditioning,
 )
-from mirai.core.models.base import MemoryFeatureCapabilities, SyntheticBatchSpec
+from mirai.core.models.base import (
+    MemoryFeatureCapabilities,
+    ModelExtensionCapabilities,
+    SyntheticBatchSpec,
+)
 from mirai.core.models.native_video import NativeVideoPipeline, VideoLatentLayout
 from mirai.core.models.providers import (
     FamilyGenerationDefaults,
@@ -31,6 +35,16 @@ from mirai.core.training.residency.tensor_residency import (
 from .assets import ViduS3Assets
 from .backbone import ViduS3BackboneConfig, ViduS3MoEBackbone
 from .checkpoints import load_vidu_s3_backbone, load_vidu_s3_refiner
+from .qlora import (
+    VIDU_S3_ADAPTER_PRESETS,
+    build_vidu_s3_adapter_lineage,
+    extract_vidu_s3_adapter_state,
+    inject_vidu_s3_qlora,
+    load_vidu_s3_adapter_state,
+    set_vidu_s3_adapter_runtime,
+    set_vidu_s3_lora_scale,
+    validate_vidu_s3_adapter_payload,
+)
 from .refiner import ViduS3EditingRefiner
 from .vae import VIDU_S3_FPS, VIDU_S3_SPATIAL_STRIDE, VIDU_S3_TEMPORAL_STRIDE
 
@@ -77,6 +91,8 @@ class ViduS3Pipeline(NativeVideoPipeline):
         variant: str = "vidu-s3-editing-pro",
         attention_backend: str = "auto",
         strict_native_assets: bool = True,
+        allow_distilled_training: bool = False,
+        vidu_s3_training_objective: str = "euler_2step",
         family_params: Mapping[str, Any] | None = None,
         transformer: ViduS3MoEBackbone | None = None,
         refiner: ViduS3EditingRefiner | None = None,
@@ -89,6 +105,21 @@ class ViduS3Pipeline(NativeVideoPipeline):
         self.variant = str(variant or "vidu-s3-editing-pro")
         self.attention_backend = str(attention_backend or "auto")
         self.strict_native_assets = bool(strict_native_assets)
+        self.allow_distilled_training = bool(allow_distilled_training)
+        objective = str(vidu_s3_training_objective or "euler_2step")
+        if objective not in {"euler_2step", "grid_velocity_1step"}:
+            raise ValueError(
+                "Vidu-S3 training objective must be 'euler_2step' or 'grid_velocity_1step'."
+            )
+        self.vidu_s3_training_objective = objective
+        self._adapter_spec = None
+        self._pending_adapter_config: dict[str, Any] | None = None
+        self._adapter_lineage = None
+        self._lora_scale = 1.0
+        self._rank_dropout = 0.0
+        self._lora_parameter_dropout = 0.0
+        self._eval_grid_step = 0
+        self._gradient_checkpointing = "off"
         self.options: dict[str, Any] = dict(family_params or {})
         self.options.setdefault("model_path", str(model_path or ""))
         self.options.setdefault("fps", VIDU_S3_FPS)
@@ -143,6 +174,10 @@ class ViduS3Pipeline(NativeVideoPipeline):
             variant=str(getattr(params, "variant", "vidu-s3-editing-pro") or "vidu-s3-editing-pro"),
             attention_backend=str(getattr(model_cfg, "attention_backend", "auto") or "auto"),
             strict_native_assets=bool(getattr(params, "strict_native_assets", True)),
+            allow_distilled_training=bool(getattr(params, "allow_distilled_training", False)),
+            vidu_s3_training_objective=str(
+                getattr(params, "vidu_s3_training_objective", "euler_2step")
+            ),
             family_params=family_params,
         )
 
@@ -172,6 +207,33 @@ class ViduS3Pipeline(NativeVideoPipeline):
             device="cpu",
             dtype=self.dtype,
         )
+        self.transformer.gradient_checkpointing = self._gradient_checkpointing in {
+            "on",
+            "true",
+            "standard",
+        }
+        self._apply_pending_adapter()
+
+    def _apply_pending_adapter(self) -> None:
+        if (
+            self.transformer is None
+            or self._pending_adapter_config is None
+            or self._adapter_spec is not None
+        ):
+            return
+        spec = inject_vidu_s3_qlora(self.transformer, **self._pending_adapter_config)
+        self._adapter_spec = spec
+        self._adapter_lineage = build_vidu_s3_adapter_lineage(
+            self.transformer,
+            spec,
+            variant=self.variant,
+        )
+        set_vidu_s3_lora_scale(self.transformer, self._lora_scale)
+        set_vidu_s3_adapter_runtime(
+            self.transformer,
+            rank_dropout=self._rank_dropout,
+            lora_parameter_dropout=self._lora_parameter_dropout,
+        )
 
     def get_training_model(self) -> Any | None:
         return self.transformer
@@ -184,6 +246,15 @@ class ViduS3Pipeline(NativeVideoPipeline):
 
     def validate_config(self, config: Any | None = None) -> list[str]:
         errors: list[str] = []
+        objective = self.vidu_s3_training_objective
+        if config is not None:
+            params = getattr(getattr(config, "model", None), "params", None)
+            objective = str(getattr(params, "vidu_s3_training_objective", objective))
+        if objective not in {"euler_2step", "grid_velocity_1step"}:
+            errors.append(
+                "Vidu-S3 model.params.vidu_s3_training_objective must be "
+                "'euler_2step' or 'grid_velocity_1step'."
+            )
         if (
             self.transformer is None
             and not str(self.model_path or "").strip()
@@ -198,37 +269,343 @@ class ViduS3Pipeline(NativeVideoPipeline):
             )
         return errors
 
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
+    def get_adapter_target_presets(self) -> dict[str, list[str]]:
+        return {key: list(value) for key, value in VIDU_S3_ADAPTER_PRESETS.items()}
+
+    def get_model_extension_capabilities(self) -> ModelExtensionCapabilities:
+        return ModelExtensionCapabilities(
+            adapter_target_presets=True,
+            adapter_runtime_controls=True,
+            adapter_type_controls=True,
+        )
+
+    def set_adapter_type(self, adapter_type: str) -> None:
+        if str(adapter_type) != "lora":
+            raise ValueError("Vidu-S3 supports only LoRA adapters.")
+
+    def set_adapter_config(self, config: Any) -> None:
+        if str(getattr(config, "type", "lora")) != "lora":
+            raise ValueError("Vidu-S3 supports LoRA adapters.")
+        if (
+            str(getattr(config, "timestep_rank_schedule", "none")).lower() != "none"
+            or float(getattr(config, "timestep_band_min", 0.0)) != 0.0
+            or float(getattr(config, "timestep_band_max", 1.0)) != 1.0
+        ):
+            raise ValueError(
+                "Vidu-S3 does not support adapter timestep schedules or timestep bands."
+            )
+        raw_target_modules = getattr(config, "target_modules", None)
+        explicit_targets = None
+        if raw_target_modules is not None:
+            if isinstance(raw_target_modules, str):
+                raise ValueError("Vidu-S3 adapter target_modules must be a sequence.")
+            explicit_targets = tuple(raw_target_modules)
+        preset = str(getattr(config, "target_preset", "") or "").strip()
+        if not preset:
+            preset = "attention_and_dense"
+        elif preset not in VIDU_S3_ADAPTER_PRESETS:
+            raise ValueError(f"Unsupported Vidu-S3 LoRA target preset: {preset}.")
+        init = str(getattr(config, "init", getattr(config, "lora_init", "kaiming")))
+        candidate = {
+            "rank": int(getattr(config, "rank", 8)),
+            "alpha": float(getattr(config, "alpha", getattr(config, "rank", 8))),
+            "target_preset": preset,
+            "target_modules": explicit_targets,
+            "train_router": bool(getattr(config, "train_router", False)),
+            "init": init,
+            "use_rslora": bool(getattr(config, "use_rslora", False)),
+            "adapter_dtype": self.dtype,
+        }
+        if self._adapter_spec is not None:
+            current = {
+                "rank": self._adapter_spec.rank,
+                "alpha": self._adapter_spec.alpha,
+                "target_preset": self._adapter_spec.target_preset,
+                "target_modules": self._adapter_spec.target_modules,
+                "train_router": self._adapter_spec.train_router,
+                "init": self._adapter_spec.init,
+                "use_rslora": self._adapter_spec.use_rslora,
+                "adapter_dtype": self._adapter_spec.adapter_dtype,
+            }
+            if current != candidate:
+                raise ValueError(
+                    "Vidu-S3 adapters are already configured with different targets or ranks."
+                )
+            return
+        if self._pending_adapter_config is not None:
+            if self._pending_adapter_config != candidate:
+                raise ValueError(
+                    "Vidu-S3 adapters are already configured with different targets or ranks."
+                )
+            return
+        self._pending_adapter_config = candidate
+        if self.transformer is not None:
+            self._apply_pending_adapter()
+
+    def set_adapter_runtime(
+        self,
+        *,
+        rank_dropout: float = 0.0,
+        lora_parameter_dropout: float = 0.0,
+    ) -> None:
+        rank_value = float(rank_dropout)
+        param_value = float(lora_parameter_dropout)
+        if not 0.0 <= rank_value <= 1.0:
+            raise ValueError("Vidu-S3 rank_dropout must be in [0, 1].")
+        if not 0.0 <= param_value < 1.0:
+            raise ValueError("Vidu-S3 lora_parameter_dropout must be in [0, 1).")
+        self._rank_dropout = rank_value
+        self._lora_parameter_dropout = param_value
+        if self.transformer is None:
+            return
+        set_vidu_s3_adapter_runtime(
+            self.transformer,
+            rank_dropout=rank_value,
+            lora_parameter_dropout=param_value,
+        )
+
+    def set_lora_scale(self, scale: float) -> None:
+        self._lora_scale = float(scale)
+        if self.transformer is not None:
+            set_vidu_s3_lora_scale(self.transformer, self._lora_scale)
+
+    def get_lora_scale(self) -> float:
+        return self._lora_scale
+
+    def set_gradient_checkpointing(self, enabled: bool | str) -> None:
+        if isinstance(enabled, bool):
+            mode = "standard" if enabled else "off"
+        else:
+            mode = str(enabled).strip().lower()
+        if mode not in {"off", "false", "on", "true", "standard"}:
+            raise ValueError("Vidu-S3 gradient checkpointing supports off or standard.")
+        self._gradient_checkpointing = mode
+        if self.transformer is not None:
+            self.transformer.gradient_checkpointing = mode in {"on", "true", "standard"}
+
+    def forward(
+        self,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
         if self.transformer is None:
             self.load_model()
         assert self.transformer is not None
-        return self.transformer(*args, **kwargs)
+        training_keys = {"noisy_latents", "timesteps", "text_embeds", "vidu_s3_objective"}
+        backbone_keys = {"hidden_states", "timestep", "caption_embeds"}
+        if any(key in kwargs for key in backbone_keys) and not any(
+            key in kwargs for key in training_keys
+        ):
+            return self.transformer(*args, **kwargs)
+        if len(args) > 4:
+            raise TypeError(
+                "Vidu-S3 forward accepts at most four positional arguments "
+                "(noisy_latents, timesteps, text_embeds, source_latents)."
+            )
+        remaining = list(args)
+        if remaining:
+            if "noisy_latents" in kwargs:
+                raise TypeError("Vidu-S3 forward got multiple values for 'noisy_latents'.")
+            noisy_latents = remaining.pop(0)
+        elif "noisy_latents" in kwargs:
+            noisy_latents = kwargs.pop("noisy_latents")
+        else:
+            raise TypeError("Vidu-S3 forward missing required argument 'noisy_latents'.")
+        if remaining:
+            if "timesteps" in kwargs:
+                raise TypeError("Vidu-S3 forward got multiple values for 'timesteps'.")
+            timesteps = remaining.pop(0)
+        elif "timesteps" in kwargs:
+            timesteps = kwargs.pop("timesteps")
+        else:
+            raise TypeError("Vidu-S3 forward missing required argument 'timesteps'.")
+        if remaining:
+            if "text_embeds" in kwargs:
+                raise TypeError("Vidu-S3 forward got multiple values for 'text_embeds'.")
+            text_embeds = remaining.pop(0)
+        elif "text_embeds" in kwargs:
+            text_embeds = kwargs.pop("text_embeds")
+        else:
+            raise TypeError("Vidu-S3 forward missing required argument 'text_embeds'.")
+        if remaining:
+            if "source_latents" in kwargs:
+                raise TypeError("Vidu-S3 forward got multiple values for 'source_latents'.")
+            source_latents = remaining.pop(0)
+        else:
+            source_latents = kwargs.pop("source_latents", None)
+        objective_mode = kwargs.pop("vidu_s3_objective", None)
+        if kwargs:
+            raise TypeError(f"Unexpected Vidu-S3 forward arguments: {sorted(kwargs)}")
+        if objective_mode is not None and objective_mode not in {"euler_2step", "grid_velocity_1step"}:
+            raise ValueError(
+                "Vidu-S3 training objective must be 'euler_2step' or 'grid_velocity_1step'."
+            )
+        caption = text_embeds
+        if isinstance(caption, Mapping):
+            if "caption" in caption:
+                caption = caption["caption"]
+            elif "t5" in caption:
+                caption = caption["t5"]
+            else:
+                caption = next(iter(caption.values()))
+        caption = torch.as_tensor(caption, device=noisy_latents.device)
+        if caption.ndim == 2:
+            caption = caption.unsqueeze(1) if caption.shape[0] == noisy_latents.shape[0] else caption.unsqueeze(0)
+        if caption.ndim != 3:
+            raise ValueError("Vidu-S3 caption embeddings must have shape [B, S, C].")
+        caption = caption.to(device=noisy_latents.device, dtype=noisy_latents.dtype)
+        if source_latents is not None:
+            source_latents = torch.as_tensor(source_latents, device=noisy_latents.device).to(
+                device=noisy_latents.device,
+                dtype=noisy_latents.dtype,
+            )
+        if objective_mode == "euler_2step":
+            return self.transformer.forward_causal_euler(
+                noisy_latents,
+                caption,
+                source_latents=source_latents,
+            )
+        return self.transformer(noisy_latents, timesteps, caption, source_latents=source_latents)
 
     def apply_noise(
         self,
-        latents: torch.Tensor,
+        clean_latents: torch.Tensor,
         noise: torch.Tensor,
         timesteps: torch.Tensor,
     ) -> torch.Tensor:
-        t = timesteps.to(device=latents.device, dtype=torch.float32).view(-1, *([1] * (latents.ndim - 1)))
-        return ((1.0 - t) * latents.float() + t * noise.float()).to(latents.dtype)
+        t = timesteps.to(device=clean_latents.device, dtype=torch.float32).view(
+            -1, *([1] * (clean_latents.ndim - 1))
+        )
+        return ((1.0 - t) * clean_latents.float() + t * noise.float()).to(clean_latents.dtype)
 
     def compute_target(
         self,
-        latents: torch.Tensor,
         noise: torch.Tensor,
+        clean_latents: torch.Tensor,
         timesteps: torch.Tensor,
     ) -> torch.Tensor:
         del timesteps
-        return (noise.float() - latents.float()).to(latents.dtype)
+        if self.vidu_s3_training_objective == "euler_2step":
+            return clean_latents
+        return (noise.float() - clean_latents.float()).to(clean_latents.dtype)
+
+    def prepare_training_inputs(
+        self,
+        batch: dict[str, Any],
+        *,
+        timestep_sampler: Any,
+        noise_generator: Any,
+        objective: Any,
+        training: bool,
+        conditioning: Any = None,
+    ) -> Any:
+        del timestep_sampler, objective, conditioning
+        from mirai.core.training.strategies.base import TrainingInputs
+
+        target_latents = batch["target_latents"] if "target_latents" in batch else batch["latents"]
+        source_latents = batch["source_latents"] if "source_latents" in batch else target_latents
+        caption = batch["text_embeds"]
+        if isinstance(caption, Mapping):
+            if "caption" in caption:
+                caption = caption["caption"]
+            elif "t5" in caption:
+                caption = caption["t5"]
+            else:
+                caption = next(iter(caption.values()))
+        caption = torch.as_tensor(caption, device=target_latents.device)
+        if caption.ndim == 2:
+            caption = caption.unsqueeze(1) if caption.shape[0] == target_latents.shape[0] else caption.unsqueeze(0)
+        if caption.ndim != 3:
+            raise ValueError("Vidu-S3 text_embeds must resolve to shape [B, S, C].")
+        noise = noise_generator.sample(target_latents)
+        batch_size = int(target_latents.shape[0])
+        if self.vidu_s3_training_objective == "euler_2step":
+            sigma = torch.ones((batch_size,), device=target_latents.device, dtype=torch.float32)
+            noisy = noise
+        else:
+            if training:
+                choices = torch.randint(0, 2, (batch_size,), device=target_latents.device)
+                sigma = torch.where(choices == 0, 1.0, 0.75).to(torch.float32)
+            else:
+                start = self._eval_grid_step
+                sigma = torch.tensor(
+                    [1.0 if (start + index) % 2 == 0 else 0.75 for index in range(batch_size)],
+                    device=target_latents.device,
+                    dtype=torch.float32,
+                )
+                self._eval_grid_step = start + batch_size
+            noisy = self.apply_noise(target_latents, noise, sigma)
+        return TrainingInputs(
+            noisy_latents=noisy,
+            timestep=sigma,
+            clean_latents=target_latents,
+            noise=noise,
+            text_embeds={"caption": caption},
+            loss_mask=batch.get("loss_mask"),
+            extra_forward_kwargs={
+                "source_latents": source_latents,
+                "vidu_s3_objective": self.vidu_s3_training_objective,
+            },
+        )
 
     def get_trainable_parameters(self) -> list[torch.nn.Parameter]:
-        return []
+        if self.transformer is None and self._pending_adapter_config is not None:
+            self.load_model()
+        if self.transformer is None:
+            return []
+        return [param for param in self.transformer.parameters() if param.requires_grad]
 
-    def state_dict(self) -> dict[str, Any]:
+    def get_named_trainable_parameters(self) -> list[tuple[str, torch.nn.Parameter]]:
+        if self.transformer is None and self._pending_adapter_config is not None:
+            self.load_model()
+        if self.transformer is None:
+            return []
+        return [
+            (name, param)
+            for name, param in self.transformer.named_parameters()
+            if param.requires_grad
+        ]
+
+    def state_dict(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args, kwargs
+        if self._adapter_spec is not None or self._pending_adapter_config is not None:
+            if self.transformer is None:
+                self.load_model()
+            assert self.transformer is not None
+            return extract_vidu_s3_adapter_state(
+                self.transformer,
+                lineage=self._adapter_lineage,
+            )
         return {} if self.transformer is None else self.transformer.state_dict()
 
+    def validate_adapter_payload(self, payload: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        if self._adapter_spec is None and self._pending_adapter_config is not None:
+            self.load_model()
+        if self._adapter_spec is None or self._adapter_lineage is None:
+            raise ValueError("Vidu-S3 adapters are not configured.")
+        return validate_vidu_s3_adapter_payload(
+            payload,
+            expected_lineage=self._adapter_lineage,
+        )
+
+    def load_adapter_state(self, state: Mapping[str, Any]) -> None:
+        if self._adapter_spec is None and self._pending_adapter_config is not None:
+            self.load_model()
+        if self._adapter_spec is None or self._adapter_lineage is None:
+            raise ValueError("Vidu-S3 adapters are not configured.")
+        if self.transformer is None:
+            self.load_model()
+        assert self.transformer is not None
+        load_vidu_s3_adapter_state(
+            self.transformer,
+            state,
+            expected_lineage=self._adapter_lineage,
+        )
+
     def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True) -> Any:
+        if self._adapter_spec is not None or self._pending_adapter_config is not None:
+            del strict
+            return self.load_adapter_state(state_dict)
         if self.transformer is None:
             self.load_model()
         assert self.transformer is not None
@@ -775,6 +1152,15 @@ class ViduS3ModelFamilyProvider(ModelFamilyProvider):
             max_reference_images=2,
         )
 
+    def is_trainable_config(self, cfg: Any | None = None) -> bool:
+        return bool(
+            getattr(
+                getattr(getattr(cfg, "model", None), "params", None),
+                "allow_distilled_training",
+                False,
+            )
+        )
+
     def generation_defaults(self) -> FamilyGenerationDefaults:
         return FamilyGenerationDefaults(
             negative_prompt=None,
@@ -814,10 +1200,25 @@ class ViduS3ModelFamilyProvider(ModelFamilyProvider):
             errors.append("Vidu-S3 family_params.fps must be positive.")
         return errors
 
-    def validate_runtime_compatibility(self, cfg: Any) -> list[str]:
-        errors = list(super().validate_runtime_compatibility(cfg))
+    def validate_runtime_compatibility(
+        self,
+        cfg: Any,
+        *,
+        entrypoint: str | None = None,
+    ) -> list[str]:
+        errors = list(super().validate_runtime_compatibility(cfg, entrypoint=entrypoint))
         inference = getattr(cfg, "inference", None)
-        if inference is not None:
+        training_entrypoint = (
+            entrypoint is not None
+            and entrypoint not in {"infer", "inference", "eval-generate"}
+        )
+        exempt_inference_checks = self.is_trainable_config(cfg) and training_entrypoint
+        if exempt_inference_checks:
+            task_error = (
+                f"Model family '{self.model_type}' does not support inference.task="
+            )
+            errors = [error for error in errors if not error.startswith(task_error)]
+        if inference is not None and not exempt_inference_checks:
             task = str(getattr(inference, "task", VIDEO_TO_VIDEO) or VIDEO_TO_VIDEO).strip().lower()
             if task not in {VIDEO_TO_VIDEO, "v2v"}:
                 errors.append(
