@@ -358,7 +358,7 @@ def test_grouped_packed_row_bounds(ends):
 
     with pytest.raises(ValueError, match="group ends"):
         _validate_group_ends(torch.tensor(ends), 5, 3)
-    _validate_group_ends(torch.tensor([0, 3, 3, 4]), 5, 3)
+    _validate_group_ends(torch.tensor([0, 3, 3, 5]), 5, 3)
 
 
 @pytest.mark.parametrize("pair", [False, True])

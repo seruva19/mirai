@@ -478,6 +478,7 @@ class KvikioGdsReader:
         self._arena_lock = threading.Lock()
         self._slot_device: int | None = None
         self._slot_condition = threading.Condition()
+        self._borrowed_slots_by_thread: dict[int, int] = {}
         self._async_ops = 0
         self._read_ops = 0
         self._read_bytes = 0
@@ -757,8 +758,37 @@ class KvikioGdsReader:
             index = -1 if cpu else consumer.device.index
             if not cpu and any(dest is not None and dest.device != consumer.device for _, _, dest in planned):
                 raise ValueError("GPUDirect Storage destination is on another CUDA device.")
-            for start in range(0, len(planned), self.batch_depth):
-                wave = planned[start:start + self.batch_depth]
+            with self._slot_condition:
+                reserved = getattr(self, "_speculative_slot", None)
+                demand_capacity = len(self._slots) if reserved is None else reserved
+                held_by_me = self._borrowed_slots_by_thread.get(threading.get_ident(), 0)
+            avail_for_me = max(0, demand_capacity - held_by_me)
+            if avail_for_me == 0:
+                # Caller already holds every demand slot via borrow_batch_device on this
+                # thread; use a transient aligned slot to avoid self-deadlock on fallback.
+                allocation = torch.empty(
+                    self._slot_bytes + GDS_STORAGE_ALIGNMENT_BYTES - 1,
+                    dtype=torch.uint8,
+                    device=target,
+                )
+                padding = -allocation.data_ptr() % GDS_STORAGE_ALIGNMENT_BYTES
+                temp_slot = _GdsSlot(buffer=allocation[padding:padding + self._slot_bytes])
+                try:
+                    for item in planned:
+                        with self._batch_lock:
+                            if self._drain_failed:
+                                raise GdsUnavailableError("The cuFile batch queue could not be drained.")
+                            self._check_speculation(cancelled)
+                            transfers.extend(
+                                self._read_batch_wave([item], [(-1, temp_slot)], target, consumer, cancelled)
+                            )
+                finally:
+                    if temp_slot.stream is not None:
+                        temp_slot.stream.synchronize()
+                return transfers
+            wave_limit = min(self.batch_depth, avail_for_me)
+            for start in range(0, len(planned), wave_limit):
+                wave = planned[start:start + wave_limit]
                 with ExitStack() as stack:
                     self._check_speculation(cancelled)
                     slots = stack.enter_context(self._acquire_slots(index, len(wave), wait=True))
@@ -832,16 +862,27 @@ class KvikioGdsReader:
                 if slots is None:
                     yield None
                     return
-                with self._batch_lock:
-                    if self._drain_failed:
-                        raise GdsUnavailableError("The cuFile batch queue could not be drained.")
-                    self._check_speculation(cancelled)
-                    transfers = self._read_batch_wave(
-                        planned, slots, target, consumer, cancelled, borrow_views=True
+                tid = threading.get_ident()
+                with self._slot_condition:
+                    self._borrowed_slots_by_thread[tid] = (
+                        self._borrowed_slots_by_thread.get(tid, 0) + len(slots)
                     )
                 try:
+                    with self._batch_lock:
+                        if self._drain_failed:
+                            raise GdsUnavailableError("The cuFile batch queue could not be drained.")
+                        self._check_speculation(cancelled)
+                        transfers = self._read_batch_wave(
+                            planned, slots, target, consumer, cancelled, borrow_views=True
+                        )
                     yield transfers
                 finally:
+                    with self._slot_condition:
+                        remaining = self._borrowed_slots_by_thread.get(tid, 0) - len(slots)
+                        if remaining > 0:
+                            self._borrowed_slots_by_thread[tid] = remaining
+                        else:
+                            self._borrowed_slots_by_thread.pop(tid, None)
                     if consumer is not None:
                         consumed = torch.cuda.Event()
                         consumed.record(consumer)

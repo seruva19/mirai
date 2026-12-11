@@ -245,8 +245,9 @@ class ActiveExpertLoRA(nn.Module):
         # A loaded mask that is not all-ones implies selection was active in the
         # source checkpoint; restore the flag so batched_subset_forward honors it.
         if f"{prefix}active_expert_mask" in state_dict:
-            self._expert_selection_active = bool(
-                (self.active_expert_mask < 1.0).any().item()
+            bound = getattr(self, "compact_expert_ids", lambda: None)()
+            self._expert_selection_active = (
+                bound is not None or bool((self.active_expert_mask < 1.0).any().item())
             )
 
     def _alpha(self) -> float:
