@@ -416,6 +416,7 @@ class _GdsSlot:
     stream: Any | None = None
     buffer: Any | None = None
     busy: bool = False
+    released_event: Any | None = None
 
 
 class KvikioGdsReader:
@@ -457,7 +458,10 @@ class KvikioGdsReader:
         self._batch_lock = threading.Lock()
         self._drain_failed = False
         self._quarantined_buffers: tuple[Any, ...] = ()
-        self._batch_stats = dict.fromkeys(("submits", "ops", "partial_polls", "cancels", "errors"), 0)
+        self._batch_stats = dict.fromkeys(
+            ("submits", "ops", "partial_polls", "cancels", "errors", "borrowed_zero_d2d_ops"),
+            0,
+        )
         self._compat_mode_active = False
         self._lookahead_slots = vram_lookahead_slots
         self._lookahead_lock = threading.Lock()
@@ -766,7 +770,67 @@ class KvikioGdsReader:
         if cancelled is not None and cancelled.is_set():
             raise _SpeculationCancelled("Speculative GDS read was reclaimed for demand.")
 
-    def _read_batch_wave(self, wave, slots, target, consumer, cancelled) -> list[PackedCudaTransfer]:
+    @contextmanager
+    def borrow_batch_device(
+        self,
+        requests: Sequence[GdsBatchReadRequest],
+        *,
+        device: Any,
+        cancelled: threading.Event | None = None,
+    ):
+        """Yield zero-D2D views directly into registered GDS slots for one wave."""
+        if not self.batch_depth:
+            raise ValueError("Batched GPUDirect Storage is disabled.")
+        if self._closed:
+            raise RuntimeError("GPUDirect Storage reader is closed.")
+        if self._drain_failed:
+            raise GdsUnavailableError("The cuFile batch queue could not be drained.")
+        if len(requests) > self.batch_depth:
+            raise ValueError("Borrowed GDS batch cannot exceed batch_depth slots.")
+        import torch
+
+        target = torch.device(device)
+        cpu = target.type == "cpu" and self._allow_mock_device
+        if not cpu and target.type != "cuda":
+            raise ValueError("GPUDirect Storage requires a CUDA target device.")
+        planned = []
+        for request in requests:
+            window = plan_aligned_read(
+                offset=request.offset, nbytes=request.nbytes, file_size=self._file_sizes[request.shard],
+            )
+            if window.read_bytes > self._slot_bytes:
+                raise ValueError("GPUDirect Storage range exceeds its aligned slot capacity.")
+            planned.append((self._batch_file_slots[request.shard], window, None))
+        if not planned:
+            yield []
+            return
+        with nullcontext() if cpu else torch.cuda.device(target):
+            consumer = None if cpu else torch.cuda.current_stream(target)
+            index = -1 if cpu else consumer.device.index
+            with ExitStack() as stack:
+                with self._batch_lock:
+                    if self._drain_failed:
+                        raise GdsUnavailableError("The cuFile batch queue could not be drained.")
+                    self._check_speculation(cancelled)
+                    slots = [stack.enter_context(self._acquire_slot(index)) for _ in planned]
+                    self._check_speculation(cancelled)
+                    transfers = self._read_batch_wave(
+                        planned, slots, target, consumer, cancelled, borrow_views=True
+                    )
+                try:
+                    yield transfers
+                finally:
+                    if consumer is not None:
+                        consumed = torch.cuda.Event()
+                        consumed.record(consumer)
+                        for _, slot in slots:
+                            slot.released_event = consumed
+                            if slot.stream is not None:
+                                slot.stream.wait_event(consumed)
+
+    def _read_batch_wave(
+        self, wave, slots, target, consumer, cancelled, *, borrow_views: bool = False
+    ) -> list[PackedCudaTransfer]:
         import torch
 
         backend = self._batch_backend
@@ -782,7 +846,12 @@ class KvikioGdsReader:
                 with nullcontext() if slot.stream is None else torch.cuda.stream(slot.stream):
                     if slot.buffer is None:
                         slot.buffer = self._allocate_slot(index, target)
-                    if slot.stream is not None:
+                    if slot.released_event is not None:
+                        # Only wait on the host if the previous GPU consumer is still in flight.
+                        if not slot.released_event.query():
+                            slot.released_event.synchronize()
+                        slot.released_event = None
+                    elif slot.stream is not None:
                         # cuFile batch DMA is independent of the CUDA stream.
                         slot.stream.synchronize()
                 limit = backend.max_op_bytes if isinstance(backend, CtypesCuFileBatchBackend) else 0
@@ -804,6 +873,12 @@ class KvikioGdsReader:
                 self._poll_batch(backend, subwave, cancelled)
                 submitted = False
             for (_, slot), (_, window, destination) in zip(slots, wave, strict=True):
+                if borrow_views and destination is None:
+                    view = slot.buffer[window.payload_offset:window.payload_offset + window.payload_bytes]
+                    with self._stats_lock:
+                        self._batch_stats["borrowed_zero_d2d_ops"] += 1
+                    transfers.append(PackedCudaTransfer(view, None))
+                    continue
                 writable = None
                 if consumer is not None and destination is not None:
                     writable = torch.cuda.Event()
@@ -821,6 +896,7 @@ class KvikioGdsReader:
                     if slot.stream is not None:
                         ready = torch.cuda.Event()
                         ready.record(slot.stream)
+                        slot.released_event = ready
                         if destination is not None:
                             consumer.wait_event(ready)
                     transfers.append(PackedCudaTransfer(payload, ready))

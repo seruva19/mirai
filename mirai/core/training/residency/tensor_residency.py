@@ -31,6 +31,13 @@ class _TensorSlot:
             self.owner._buffers[self.name] = tensor
 
 
+_COALESCED_ALIGNMENT = 16
+
+
+def _align_up(value: int, alignment: int = _COALESCED_ALIGNMENT) -> int:
+    return ((int(value) + alignment - 1) // alignment) * alignment
+
+
 class PinnedHostStagingPool:
     """Stage contiguous CPU tensor bytes in a bounded, reusable host ring."""
 
@@ -60,6 +67,151 @@ class PinnedHostStagingPool:
         with torch.inference_mode():
             staged.copy_(source)
         return staged
+
+    def _stage_coalesced_chunk(
+        self,
+        index: int,
+        segments: list[tuple[Any, int, int, int]],
+        chunk_len: int,
+    ) -> Any:
+        event = self._events[index]
+        if event is not None:
+            event.synchronize()
+        staged = self._buffers[index][:chunk_len]
+        with torch.inference_mode():
+            for source_bytes, src_start, dst_start, length in segments:
+                staged[dst_start:dst_start + length].copy_(
+                    source_bytes[src_start:src_start + length]
+                )
+        return staged
+
+    def copy_coalesced_into(
+        self,
+        sources: list[Any],
+        flat_target: Any,
+        offsets: list[int],
+        *,
+        stream: Any,
+        total_bytes: int | None = None,
+    ) -> int:
+        """Pack multiple CPU tensors into pinned chunks and issue coalesced H2D copies.
+
+        Returns the number of H2D chunk transfers submitted on ``stream``.
+        """
+
+        if not sources:
+            return 0
+        capacity = self._buffers[0].numel()
+        if total_bytes is None:
+            end_offsets = [
+                int(offset) + int(src.numel()) * int(src.element_size())
+                for src, offset in zip(sources, offsets, strict=True)
+            ]
+            total_bytes = max(end_offsets, default=0)
+        if total_bytes <= 0:
+            return 0
+
+        source_views = [
+            (
+                src.contiguous().view(-1).view(torch.uint8),
+                int(offset),
+                int(offset) + int(src.numel()) * int(src.element_size()),
+            )
+            for src, offset in zip(sources, offsets, strict=True)
+        ]
+
+        def chunk_plans():
+            idx = 0
+            count = len(source_views)
+            for chunk_start in range(0, total_bytes, capacity):
+                chunk_end = min(total_bytes, chunk_start + capacity)
+                while idx < count and source_views[idx][2] <= chunk_start:
+                    idx += 1
+                segments: list[tuple[Any, int, int, int]] = []
+                scan = idx
+                while scan < count and source_views[scan][1] < chunk_end:
+                    s_bytes, s_start, s_end = source_views[scan]
+                    ov_start = max(chunk_start, s_start)
+                    ov_end = min(chunk_end, s_end)
+                    if ov_end > ov_start:
+                        segments.append(
+                            (s_bytes, ov_start - s_start, ov_start - chunk_start, ov_end - ov_start)
+                        )
+                    scan += 1
+                if segments:
+                    yield chunk_start, chunk_end - chunk_start, segments
+
+        iterator = iter(chunk_plans())
+        pending = None
+        transfers = 0
+        try:
+            current = next(iterator, None)
+            while current is not None:
+                chunk_start, chunk_len, segments = current
+                slot_idx = self._next_slot
+                future = (
+                    pending
+                    if pending is not None
+                    else self._worker.submit(
+                        self._stage_coalesced_chunk, slot_idx, segments, chunk_len
+                    )
+                )
+                pending = None
+                staged = future.result()
+                self._next_slot = (slot_idx + 1) % len(self._buffers)
+                current = next(iterator, None)
+                if current is not None:
+                    pending = self._worker.submit(
+                        self._stage_coalesced_chunk,
+                        self._next_slot,
+                        current[2],
+                        current[1],
+                    )
+                flat_target.narrow(0, chunk_start, chunk_len).copy_(
+                    staged, non_blocking=True
+                )
+                transfers += 1
+                event = self._events[slot_idx]
+                if event is None:
+                    event = torch.cuda.Event()
+                event.record(stream)
+                self._events[slot_idx] = event
+        except BaseException:
+            stream.synchronize()
+            if pending is not None:
+                pending.exception()
+            raise
+        return transfers
+
+    def copy_coalesced_to_device(
+        self,
+        sources: list[Any],
+        *,
+        device: Any,
+        stream: Any,
+    ) -> tuple[list[Any], Any]:
+        """Allocate one flat device buffer and fill it with coalesced pinned H2D chunks."""
+
+        if not sources:
+            return [], None
+        offsets: list[int] = []
+        cursor = 0
+        for src in sources:
+            cursor = _align_up(cursor)
+            offsets.append(cursor)
+            cursor += int(src.numel()) * int(src.element_size())
+        total_bytes = _align_up(cursor)
+        flat_target = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+        self.copy_coalesced_into(
+            sources, flat_target, offsets, stream=stream, total_bytes=total_bytes
+        )
+        views = [
+            flat_target.narrow(
+                0, offset, int(src.numel()) * int(src.element_size())
+            ).view(src.dtype).view(tuple(src.shape))
+            for src, offset in zip(sources, offsets, strict=True)
+        ]
+        return views, flat_target
 
     def copy_to_device(self, sources: list[Any], *, device: Any, stream: Any) -> list[Any]:
         copies = [torch.empty_like(source, device=device) for source in sources]
@@ -127,8 +279,6 @@ class ImmutableModuleResidency:
     ) -> None:
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for tensor residency.")
-        if direct_mmap and staging_pool is not None:
-            raise ValueError("direct_mmap residency cannot be combined with pinned host staging.")
         self.module = module
         self._slots: list[_TensorSlot] = []
         self._device_tensors: list[Any] = []
@@ -278,11 +428,16 @@ class ImmutableModuleResidency:
             self._device = target
             return None
         with torch.cuda.stream(stream):
+            backing_buffer = None
             if self._staging_pool is None:
                 copies = [
                     tensor.to(device=target, non_blocking=True)
                     for tensor in sources
                 ]
+            elif self._direct_mmap:
+                copies, backing_buffer = self._staging_pool.copy_coalesced_to_device(
+                    sources, device=target, stream=stream,
+                )
             else:
                 copies = self._staging_pool.copy_to_device(
                     sources, device=target, stream=stream,
@@ -291,7 +446,9 @@ class ImmutableModuleResidency:
                 slot.assign(copies[index])
             event = torch.cuda.Event()
             event.record(stream)
-        self._device_tensors = copies
+        self._device_tensors = (
+            [backing_buffer, *copies] if backing_buffer is not None else copies
+        )
         self._device = target
         return event
 

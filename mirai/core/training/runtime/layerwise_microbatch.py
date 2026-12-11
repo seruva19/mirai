@@ -130,8 +130,8 @@ def _dequantize_int8_block(
     orig_dtype: torch.dtype,
     device: torch.device,
 ) -> torch.Tensor:
-    q = quantized.to(device=device, dtype=torch.float32, non_blocking=True)
-    s = scales.to(device=device, dtype=torch.float32, non_blocking=True).unsqueeze(1)
+    q = quantized.to(device=device, non_blocking=True).to(dtype=torch.float32)
+    s = scales.to(device=device, non_blocking=True).to(dtype=torch.float32).unsqueeze(1)
     numel = 1
     for dim in orig_shape:
         numel *= dim
@@ -257,7 +257,10 @@ class LayerwiseBoundaryStore:
                 hb += entry.scales.numel() * entry.scales.element_size()
             self.current_host_bytes = max(0, self.current_host_bytes - hb)
         if entry.event is not None:
-            entry.event.synchronize()
+            if entry.device.type == "cuda":
+                torch.cuda.current_stream(entry.device).wait_event(entry.event)
+            else:
+                entry.event.synchronize()
         if entry.codec == "int8_block256":
             assert entry.scales is not None
             return _dequantize_int8_block(

@@ -307,6 +307,7 @@ class PublicationContractTests(unittest.TestCase):
                 "lr_find.py",
                 "plan_expert_consolidation.py",
                 "prepare_sharq_weights.py",
+                "probe_hw.py",
                 "profile_spec_prefetch.py",
                 "prune_diet.py",
                 "prune_experts.py",

@@ -62,6 +62,13 @@
       ]
     },
     {
+      "path": "scripts/tools/probe_hw.py",
+      "checks": [
+        "residency",
+        "static"
+      ]
+    },
+    {
       "path": "scripts/tools/calibrate_spec_prefetch.py",
       "checks": [
         "static",
@@ -2047,6 +2054,7 @@
         "scripts/tools/calibrate_learned_expert_prefetch.py",
         "scripts/tools/capture_spec_prefetch.py",
         "scripts/tools/profile_spec_prefetch.py",
+        "scripts/tools/probe_hw.py",
         "mirai/core/models/lingbot_video/spec_prefetch_profile.py",
         "mirai/core/models/lingbot_video/contracts/spec_prefetch_profile.py",
         "mirai/core/models/lingbot_video/spec_prefetch_calibration.py",
@@ -2079,6 +2087,7 @@
       "commands": [
         "python -m pytest tests/test_block_swap_release.py mirai/core/training/residency/contracts/block_swap.py mirai/core/training/residency/contracts/tape_sac.py mirai/core/training/residency/contracts/tape_sac_gpu.py mirai/core/training/residency/contracts/h2d_ring.py mirai/core/training/residency/contracts/device_residency.py mirai/core/training/residency/contracts/pinned_host_budget.py mirai/core/models/compressed_weights/packed/contracts/residency.py tests/test_packed_gds_batch_and_lookahead.py mirai/core/moe/contracts/training_prefetch.py -q",
         "python -m pytest tests/test_vidu_s3_direct_shards.py -q",
+        "python -m pytest tests/test_probe_hw.py -q",
         "python -m pytest mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming.py mirai/core/models/compressed_weights/packed/contracts/bitplane_streaming_gpu.py -q",
         "python -m pytest mirai/core/moe/contracts/relay_recompute.py mirai/core/moe/contracts/relay_recompute_gpu.py -q -s",
         "python -m pytest mirai/core/moe/contracts/fused_gated_moe_gpu.py -q",
@@ -2359,6 +2368,7 @@
         "scripts/agent/probe_native_expert_compaction.py",
         "scripts/tools/capture_spec_prefetch.py",
         "scripts/tools/profile_spec_prefetch.py",
+        "scripts/tools/probe_hw.py",
         "mirai/core/models/flashinfer_dit_ops.py",
         "mirai/core/models/contracts/flashinfer_dit_ops.py",
         "scripts/agent/probe_lazy_sparse_backward_attention.py",

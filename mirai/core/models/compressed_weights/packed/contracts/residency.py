@@ -557,6 +557,101 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
         finally:
             mapping.close()
 
+    def test_single_slice_run_avoids_clone_and_uses_coalesced_upload(self) -> None:
+        from types import SimpleNamespace
+
+        from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import PackedStreamHostCache
+
+        reader = StreamingPackedTensorMapping.__new__(StreamingPackedTensorMapping)
+        reader._closed = False
+        reader._cache_expert_slices = True
+        reader._cache = PackedStreamHostCache(1024 * 1024)
+        reader._region = mock.Mock(return_value=SimpleNamespace(shape=(6, 4), nbytes=6 * 4 * 4))
+        reader._bounded_runs = lambda _key, idxs: ((idxs[0], 1),) if len(idxs) == 1 else ((0, 2), (4, 1))
+        run_0_1 = torch.arange(8, dtype=torch.int32).reshape(2, 4)
+        run_4 = torch.arange(16, 20, dtype=torch.int32).reshape(1, 4)
+        reader._read_slice_run_batch = mock.Mock(return_value=(run_0_1, run_4))
+
+        slices = reader._host_expert_slice_tensors("experts", (0, 1, 4))
+        self.assertEqual(len(slices), 3)
+        # Single-slice run (index 4) reuses its exclusive read buffer without cloning.
+        self.assertEqual(slices[2].data_ptr(), run_4.data_ptr())
+        # Multi-slice run (indices 0, 1) isolates each slice for exact cache eviction accounting.
+        self.assertNotEqual(slices[0].data_ptr(), run_0_1.data_ptr())
+        self.assertNotEqual(slices[1].data_ptr(), run_0_1.data_ptr())
+        torch.testing.assert_close(slices[0], run_0_1[0])
+        torch.testing.assert_close(slices[1], run_0_1[1])
+        torch.testing.assert_close(slices[2], run_4[0])
+
+    def test_borrow_through_cuda_arena_returns_zero_d2d_views(self) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+
+        reader = StreamingPackedTensorMapping.__new__(StreamingPackedTensorMapping)
+        reader._closed = True
+        reader._staging_arena = None
+        reader._staging_arena_device = None
+        reader._staging_pool = None
+        storage = torch.zeros(64, dtype=torch.uint8)
+        arena = mock.Mock()
+        arena.lease.side_effect = lambda _: nullcontext(storage)
+        device = torch.device("cpu")
+        stream = SimpleNamespace(device=device)
+        a = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+        b = torch.tensor([5, 6], dtype=torch.int32)
+        module = "mirai.core.models.compressed_weights.packed"
+        with mock.patch(f"{module}.fixed_cuda_arena.FixedCudaArena", return_value=arena):
+            with reader.borrow_through_cuda_arena([a, b], device, None, stream) as views:
+                self.assertEqual(len(views), 2)
+                self.assertEqual(views[0].data_ptr(), storage.data_ptr())
+                self.assertEqual(views[1].data_ptr(), storage.data_ptr() + 16)
+                torch.testing.assert_close(views[0], a)
+                torch.testing.assert_close(views[1], b)
+
+    def test_preload_ring_fragmented_pinned_uses_async_coalesced_transfer(self) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        source = torch.arange(24, dtype=torch.int32).reshape(6, 4)
+        mapping = PrefetchedPreloadedPackedTensorMapping(
+            {"experts": source}, prefetch_depth=2, pin_budget_bytes=1024 * 1024
+        )
+        fake_stream = SimpleNamespace(device=torch.device("cpu"))
+        fake_event = mock.Mock()
+        try:
+            with mock.patch.object(torch.Tensor, "is_pinned", return_value=True), mock.patch.object(
+                mapping, "_cuda_stream", return_value=fake_stream
+            ), mock.patch("torch.cuda.stream", return_value=nullcontext()), mock.patch(
+                "torch.cuda.Event", return_value=fake_event
+            ):
+                # Emulate CUDA target on CPU by mapping host_batch.to -> cpu tensor.
+                real_to = torch.Tensor.to
+
+                def cpu_to(self_t, *args, **kwargs):
+                    kwargs = dict(kwargs)
+                    kwargs.pop("device", None)
+                    kwargs.pop("non_blocking", None)
+                    dtype = kwargs.pop("dtype", None)
+                    return real_to(self_t, dtype=dtype) if dtype is not None else self_t.clone()
+
+                with mock.patch.object(torch.Tensor, "to", cpu_to):
+                    transfer = mapping._copy_fragmented_pinned(
+                        source, (4, 0, 2), target=torch.device("cuda:0"), dtype=None, stream=fake_stream
+                    )
+            self.assertIsInstance(transfer, PackedCudaTransfer)
+            self.assertIs(transfer.ready, fake_event)
+            fake_event.record.assert_called_once_with(fake_stream)
+            torch.testing.assert_close(transfer.tensor, source.index_select(0, torch.tensor([4, 0, 2])))
+            snap = mapping.snapshot()
+            self.assertEqual(snap["preload_fragmented_bypasses"], 0)
+            self.assertEqual(snap["preload_fragmented_coalesced_batches"], 1)
+            self.assertEqual(snap["h2d_ops"], 1)
+        finally:
+            mapping.close()
+
 
 class PackedStatePinBudgetTests(unittest.TestCase):
     """Packed-state pinning must honor memory.max_pinned_host_gib."""

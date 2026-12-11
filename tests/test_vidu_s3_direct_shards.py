@@ -285,17 +285,25 @@ def test_inference_direct_shards_only_passes_keyword_when_enabled():
     with pytest.raises(ValueError, match="pipeline does not support memory.stream_disk_direct_shards"):
         configure_inference_weight_residency(KwargsStubPipeline(), config=config)
 
-    with pytest.raises(ValueError, match="direct_mmap residency cannot be combined"):
-        ImmutableModuleResidency(torch.nn.Linear(2, 2), direct_mmap=True, staging_pool=object())
-
     with pytest.raises(ValueError, match="requires asynchronous RAM-backed block swap"):
         BlockSwapManager(
             total_blocks=2,
             blocks_to_swap=1,
             mode="async",
-            block_swap_transfer_strategy="pinned_staging",
+            block_swap_transfer_strategy="routed_experts",
             stream_disk_direct_shards=True,
         )
+
+    for strategy in ("pinned_staging", "flat_ring"):
+        mgr = BlockSwapManager(
+            total_blocks=2,
+            blocks_to_swap=1,
+            mode="async",
+            block_swap_transfer_strategy=strategy,
+            stream_disk_direct_shards=True,
+        )
+        assert mgr.blocks_to_swap == 1
+        assert mgr._stream_disk_direct_shards is True
 
     linear = torch.nn.Linear(4, 2, bias=False)
     sharded = torch.zeros(2, 2, 2, dtype=linear.weight.dtype)
@@ -306,3 +314,100 @@ def test_inference_direct_shards_only_passes_keyword_when_enabled():
             allow_tp_deshard=True,
             preserve_mmap=True,
         )
+
+
+def test_direct_mmap_coalesced_pinned_staging_and_flat_ring_preserve_views(tmp_path, monkeypatch):
+    from mirai.core.training.residency.h2d_ring_residency import FlatRingResidencyPool
+    from mirai.core.training.residency.tensor_residency import PinnedHostStagingPool
+
+    path = tmp_path / "weights.safetensors"
+    save_file(
+        {
+            "w0": torch.arange(16, dtype=torch.float32).reshape(4, 4),
+            "w1": torch.arange(16, 32, dtype=torch.float32).reshape(4, 4),
+        },
+        str(path),
+    )
+    with checkpoints.safe_open(str(path), framework="pt", device="cpu") as handle:
+        w0 = handle.get_tensor("w0")
+        w1 = handle.get_tensor("w1")
+
+    module = torch.nn.Module()
+    module.register_buffer("a", w0[0])
+    module.register_buffer("a_alias", w0[0])
+    module.register_buffer("b", w1[1])
+    orig_ptrs = [w0[0].data_ptr(), w0[0].data_ptr(), w1[1].data_ptr()]
+
+    # Mock CUDA primitives so coalesced pinned staging runs deterministically on CPU.
+    real_empty = torch.empty
+
+    def cpu_empty(*size, **kwargs):
+        kwargs.pop("pin_memory", None)
+        kwargs["device"] = "cpu"
+        return real_empty(*size, **kwargs)
+
+    recorded_events = []
+
+    class _FakeEvent:
+        def record(self, stream):
+            recorded_events.append(stream)
+
+        def synchronize(self):
+            return None
+
+    class _FakeStream:
+        def wait_event(self, _ev):
+            return None
+
+        def synchronize(self):
+            return None
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: _FakeStream())
+
+    pool = PinnedHostStagingPool(4096, slots=2)
+    try:
+        unit = ImmutableModuleResidency(
+            module,
+            direct_mmap=True,
+            staging_pool=pool,
+        )
+        assert unit.pinned_bytes == 0
+        assert unit.backing_store_bytes == 0
+        assert [slot.cpu_tensor.data_ptr() for slot in unit._slots] == orig_ptrs
+
+        fake_stream = _FakeStream()
+        ev = unit.load("cuda", stream=fake_stream)
+        assert isinstance(ev, _FakeEvent)
+        # All buffers live in one coalesced flat buffer and share alias storage.
+        assert module.a.data_ptr() == module.a_alias.data_ptr() != orig_ptrs[0]
+        torch.testing.assert_close(module.a, w0[0])
+        torch.testing.assert_close(module.b, w1[1])
+        # Coalesced transfer packs all tensors into 1 chunk transfer + 1 load completion event.
+        assert len(recorded_events) == 2
+
+        unit.offload()
+        assert [buf.data_ptr() for buf in module.buffers()] == orig_ptrs
+
+        # Verify FlatRingResidencyPool with direct_mmap + staging_pool.
+        recorded_events.clear()
+        ring = FlatRingResidencyPool(
+            [module],
+            ring_size=2,
+            pin_budget_bytes=0,
+            direct_mmap=True,
+            staging_pool=pool,
+        )
+        assert ring.pinned_bytes == 0
+        ring_unit = ring.units[0]
+        ring_ev = ring_unit.load("cuda", stream=fake_stream)
+        assert isinstance(ring_ev, _FakeEvent)
+        assert module.a.data_ptr() == module.a_alias.data_ptr() != orig_ptrs[0]
+        torch.testing.assert_close(module.a, w0[0])
+        torch.testing.assert_close(module.b, w1[1])
+        ring_unit.offload()
+        assert [buf.data_ptr() for buf in module.buffers()] == orig_ptrs
+    finally:
+        pool.close()

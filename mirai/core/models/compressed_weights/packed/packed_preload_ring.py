@@ -162,6 +162,7 @@ class PrefetchedPreloadedPackedTensorMapping(
         self._h2d_bytes = 0
         self._direct_pinned_batches = 0
         self._fragmented_bypasses = 0
+        self._fragmented_coalesced_batches = 0
         self._closed = False
 
     def __getitem__(self, key: str) -> Any:
@@ -216,17 +217,7 @@ class PrefetchedPreloadedPackedTensorMapping(
         dtype: Any | None = None,
     ) -> bool:
         requested = self._normalize_indices(str(key), indices)
-        source = self._base[str(key)]
         target = torch.device(device)
-        if (
-            target.type == "cuda"
-            and bool(source.is_pinned())
-            and len(_contiguous_runs(tuple(sorted(set(requested)))))
-            == len(set(requested))
-        ):
-            with self._stats_lock:
-                self._fragmented_bypasses += 1
-            return False
         return PackedStreamPrefetchHost.prefetch_slices_to_device(
             self, str(key), requested, device=target, dtype=dtype
         )
@@ -240,12 +231,7 @@ class PrefetchedPreloadedPackedTensorMapping(
         dtype: Any | None = None,
     ) -> Any:
         requested = self._normalize_indices(str(key), indices)
-        source = self._base[str(key)]
         target = torch.device(device)
-        if self._is_fragmented_pinned(source, requested, target):
-            return self._copy_fragmented_pinned(
-                source, requested, target=target, dtype=dtype
-            )
         return PackedStreamPrefetchHost.get_slices_to_device(
             self, str(key), requested, device=target, dtype=dtype
         )
@@ -271,9 +257,9 @@ class PrefetchedPreloadedPackedTensorMapping(
         if bool(source.is_pinned()):
             unique = tuple(sorted(set(requested)))
             runs = _contiguous_runs(unique)
-            if len(runs) == len(unique):
+            if len(unique) > 1 and len(runs) == len(unique):
                 return self._copy_fragmented_pinned(
-                    source, requested, target=target, dtype=dtype
+                    source, requested, target=target, dtype=dtype, stream=stream
                 )
             with torch.cuda.stream(stream):
                 restore = tuple(unique.index(item) for item in requested)
@@ -329,6 +315,7 @@ class PrefetchedPreloadedPackedTensorMapping(
         return (
             target.type == "cuda"
             and bool(source.is_pinned())
+            and len(unique) > 1
             and len(_contiguous_runs(unique)) == len(unique)
         )
 
@@ -339,17 +326,49 @@ class PrefetchedPreloadedPackedTensorMapping(
         *,
         target: Any,
         dtype: Any | None,
-    ) -> Any:
-        parts = [
-            source[item].to(device=target, dtype=dtype, non_blocking=True)
-            for item in requested
-        ]
-        result = torch.stack(parts, dim=0)
+        stream: Any | None = None,
+    ) -> PackedCudaTransfer:
+        copy_stream = self._cuda_stream(target) if stream is None else stream
+        shape = (len(requested), *tuple(source.shape[1:]))
+        slot_index, host_batch = self._host_ring.acquire(shape, source.dtype)
+        slot_released = False
+        try:
+            if bool(host_batch.is_pinned()):
+                index = torch.as_tensor(requested, dtype=torch.long)
+                torch.index_select(source, 0, index, out=host_batch)
+                with torch.cuda.stream(copy_stream):
+                    result = host_batch.to(
+                        device=target,
+                        dtype=dtype,
+                        non_blocking=True,
+                    )
+                    event = torch.cuda.Event()
+                    event.record(copy_stream)
+                self._host_ring.release(slot_index, copy_event=event)
+                slot_released = True
+                h2d_ops = 1
+            else:
+                self._host_ring.release(slot_index, copy_event=None)
+                slot_released = True
+                with torch.cuda.stream(copy_stream):
+                    result = torch.empty(shape, dtype=source.dtype, device=target)
+                    for out_idx, src_idx in enumerate(requested):
+                        result[out_idx].copy_(source[src_idx], non_blocking=True)
+                    if dtype is not None and dtype != result.dtype:
+                        result = result.to(dtype=dtype)
+                    event = torch.cuda.Event()
+                    event.record(copy_stream)
+                h2d_ops = len(requested)
+        except Exception:
+            if not slot_released:
+                self._host_ring.release(slot_index, copy_event=None)
+            raise
         nbytes = int(source[0].numel()) * int(source.element_size()) * len(requested)
         with self._stats_lock:
-            self._h2d_ops += len(parts)
+            self._h2d_ops += h2d_ops
             self._h2d_bytes += nbytes
-        return result
+            self._fragmented_coalesced_batches += 1
+        return PackedCudaTransfer(result, event)
 
     def snapshot(self) -> dict[str, int | float | str]:
         with self._stats_lock:
@@ -359,6 +378,7 @@ class PrefetchedPreloadedPackedTensorMapping(
                 "h2d_bytes": self._h2d_bytes,
                 "preload_direct_pinned_batches": self._direct_pinned_batches,
                 "preload_fragmented_bypasses": self._fragmented_bypasses,
+                "preload_fragmented_coalesced_batches": self._fragmented_coalesced_batches,
             }
         snapshot.update(self._host_ring.snapshot())
         snapshot.update(self._prefetch.snapshot())

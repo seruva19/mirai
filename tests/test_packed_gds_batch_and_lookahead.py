@@ -848,3 +848,31 @@ def test_expert_lookahead_uses_async_warm_ids_for_shared_gds_reader() -> None:
     assert len(warmed) == 1
     assert tuple(warmed[0]) == ("mlp.experts_nf4",)
     assert warmed[0]["mlp.experts_nf4"].dtype == torch.long
+
+
+def test_gds_borrow_batch_device_yields_zero_d2d_slot_views(tmp_path) -> None:
+    tensor = _source_tensor(experts=4, slice_bytes=4096)
+    mapping, _backend, source = _mapping(
+        tmp_path,
+        tensor=tensor,
+        batch_depth=2,
+        backend=MockCuFileBatchBackend(completions_per_poll=2),
+    )
+    try:
+        region = mapping._region("experts")
+        slice_bytes = region.nbytes // region.shape[0]
+        reqs = [
+            GdsBatchReadRequest(region.shard, region.offset + 0 * slice_bytes, slice_bytes, None),
+            GdsBatchReadRequest(region.shard, region.offset + 2 * slice_bytes, slice_bytes, None),
+        ]
+        reader = mapping._gds
+        assert reader is not None
+        with reader.borrow_batch_device(reqs, device="cpu") as transfers:
+            assert len(transfers) == 2
+            slot_ptrs = {slot.buffer.data_ptr() for slot in reader._slots if slot.buffer is not None}
+            for transfer, expected_row in zip(transfers, (source[0], source[2]), strict=True):
+                assert transfer.tensor.data_ptr() in slot_ptrs
+                torch.testing.assert_close(transfer.tensor, expected_row)
+        assert reader._batch_stats["borrowed_zero_d2d_ops"] == 2
+    finally:
+        mapping.close()

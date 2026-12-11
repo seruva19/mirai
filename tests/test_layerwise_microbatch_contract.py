@@ -743,3 +743,61 @@ def test_magi2_core_moe_route_replay_parity() -> None:
             assert torch.equal(probs_rep, probs_ref)
             assert torch.equal(x_rep.grad, x_grad_ref)
             assert torch.equal(moe.gate.grad, gate_grad_ref)
+
+
+def test_boundary_store_pop_uses_cuda_stream_wait_event_without_host_sync() -> None:
+    from mirai.core.training.runtime.layerwise_microbatch import _StoredBoundary
+
+    for codec in ("bf16", "int8_block256"):
+        store = LayerwiseBoundaryStore(num_layers=2, window=1, codec=codec, budget_gib=1.0)
+        fake_event = mock.Mock()
+        fake_stream = mock.Mock()
+        cuda_dev = torch.device("cuda:0")
+        if codec == "int8_block256":
+            quantized = torch.ones((1, 256), dtype=torch.int8)
+            scales = torch.ones((1,), dtype=torch.float32)
+            entry = _StoredBoundary(
+                tensor=quantized,
+                scales=scales,
+                orig_shape=(2, 4),
+                orig_dtype=torch.bfloat16,
+                device=cuda_dev,
+                codec=codec,
+                event=fake_event,
+                in_vram=False,
+            )
+            store._slots[(0, 0)] = entry
+            store.current_host_bytes = quantized.numel() + scales.numel() * 4
+            expected = torch.ones((2, 4), dtype=torch.bfloat16)
+            with mock.patch("torch.cuda.current_stream", return_value=fake_stream), mock.patch(
+                "mirai.core.training.runtime.layerwise_microbatch._dequantize_int8_block",
+                return_value=expected,
+            ) as dequant:
+                restored = store.pop(0, 0)
+            dequant.assert_called_once()
+            assert torch.equal(restored, expected)
+        else:
+            host_tensor = mock.MagicMock()
+            host_tensor.numel.return_value = 8
+            host_tensor.element_size.return_value = 2
+            moved = torch.zeros((2, 4), dtype=torch.bfloat16)
+            host_tensor.to.return_value = moved
+            entry = _StoredBoundary(
+                tensor=host_tensor,
+                scales=None,
+                orig_shape=(2, 4),
+                orig_dtype=torch.bfloat16,
+                device=cuda_dev,
+                codec=codec,
+                event=fake_event,
+                in_vram=False,
+            )
+            store._slots[(0, 0)] = entry
+            store.current_host_bytes = 16
+            with mock.patch("torch.cuda.current_stream", return_value=fake_stream):
+                restored = store.pop(0, 0)
+            assert restored is moved
+            host_tensor.to.assert_called_once_with(device=cuda_dev, non_blocking=True)
+        fake_stream.wait_event.assert_called_once_with(fake_event)
+        fake_event.synchronize.assert_not_called()
+        assert store.current_host_bytes == 0

@@ -225,14 +225,17 @@ class ThirtyTwoGibProfileConfigTests(unittest.TestCase):
         self.assertEqual(config.model.params.moe_restore_backend, "triton")
 
     def test_profiles_do_not_delegate_to_the_tier_table(self) -> None:
-        """A named hardware profile states its own keys.
+        """A named hardware profile states its own keys explicitly.
 
-        The tier table stops at compute capability 10.x, so a current 32 GiB
-        consumer device has no matching tier and `hardware_policy = "tiered"`
-        would fail closed instead of filling anything in.
+        Even when a matching tier exists in hardware_tiers.toml (including
+        SM120 32 GiB devices), the shipped hardware profile configs leave
+        `hardware_policy = "disabled"` and state explicit values.
         """
 
-        self.assertIsNone(resolve_tier(profile=((12, 0), PROFILE_DEVICE_MEMORY_GIB)))
+        tier = resolve_tier(profile=((12, 0), PROFILE_DEVICE_MEMORY_GIB))
+        self.assertIsNotNone(tier)
+        assert tier is not None
+        self.assertEqual(tier["name"], "sm120_vram_le_32_gib")
         for path in _ALL_CONFIGS:
             with self.subTest(config=path.name):
                 entrypoint = "train" if path in _TRAIN_CONFIGS else "infer"

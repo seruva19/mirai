@@ -508,7 +508,45 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 return transfer.tensor if stream is None else transfer
 
         if self._cache_expert_slices and self._cache.enabled:
-            host_tensors = (self._host_expert_slice_batch(str(key), unique_indices),)
+            host_slices = self._host_expert_slice_tensors(str(key), unique_indices)
+            if target.type != "cuda":
+                stacked = torch.stack(
+                    [host_slices[idx] for idx in restore_order], dim=0
+                )
+                return (
+                    stacked.to(device=target, dtype=dtype)
+                    if dtype is not None
+                    else stacked
+                )
+            ordered_slices = host_slices
+            needs_gpu_reorder = reordered
+            if reordered and len(requested) == len(unique_indices):
+                ordered_slices = tuple(host_slices[idx] for idx in restore_order)
+                needs_gpu_reorder = False
+            stream = self._cuda_stream(target)
+            with torch.cuda.stream(stream):
+                stacked, h2d_ops = self._copy_slices_to_contiguous_device(
+                    ordered_slices, target, dtype, stream
+                )
+                if needs_gpu_reorder:
+                    stacked = stacked.index_select(
+                        0,
+                        torch.as_tensor(
+                            restore_order,
+                            device=target,
+                            dtype=torch.long,
+                        ),
+                    )
+                event = torch.cuda.Event()
+                event.record(stream)
+            transferred = sum(
+                int(tensor.numel()) * int(tensor.element_size())
+                for tensor in ordered_slices
+            )
+            with self._stats_lock:
+                self._h2d_ops += h2d_ops
+                self._h2d_bytes += transferred
+            return PackedCudaTransfer(stacked, event)
         else:
             cache_key = packed_stream_cache_key(str(key), unique_indices)
             host_tensors = self._cache.get(cache_key)
@@ -697,6 +735,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
             def fill_on_miss(key, requested):
                 nonlocal slot
+                if self._gds is not None:
+                    borrowed_gds = self._try_borrow_gds_field(key, requested, target, leases)
+                    if borrowed_gds is not None:
+                        return borrowed_gds
                 if slot is None:
                     with self._staging_lock:
                         stream = torch.cuda.current_stream(target)
@@ -760,6 +802,57 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             ready.record(producer)
             return PackedCudaSlotTransfer(tensor, ready, producer, ownership.pop_all().close)
 
+    def _try_borrow_gds_field(self, key, requested, target, leases: ExitStack):
+        """Return a zero-D2D view from GDS lookahead or GDS batch slots when safe."""
+        unique_indices = tuple(sorted(set(requested)))
+        restore_order = _restore_order(requested, unique_indices)
+        if restore_order != tuple(range(len(requested))):
+            return None
+        stream = self._cuda_stream(target)
+        consumer = torch.cuda.current_stream(target)
+        if getattr(self._gds, "vram_lookahead_enabled", False):
+            cache = self._gds.lookahead_cache(stream.device, stream)
+            hit = cache.acquire_demand((key, unique_indices))
+            if hit is not None:
+                tensor, ready, lease = hit
+                if ready is not None:
+                    consumer.wait_event(ready)
+
+                def _release_lookahead() -> None:
+                    try:
+                        done = torch.cuda.Event()
+                        done.record(consumer)
+                        stream.wait_event(done)
+                    finally:
+                        cache.release_slot(lease)
+
+                leases.callback(_release_lookahead)
+                return tensor
+            return None
+        if getattr(self, "_gds_batch_depth", 0) and hasattr(self._gds, "borrow_batch_device"):
+            runs = self._bounded_runs(key, unique_indices)
+            if len(runs) == 1:
+                region = self._region(key)
+                slice_bytes = region.nbytes // region.shape[0]
+                start, count = runs[0]
+                nbytes = count * slice_bytes
+                request = GdsBatchReadRequest(
+                    region.shard, region.offset + start * slice_bytes, nbytes, None
+                )
+                transfers = leases.enter_context(
+                    self._gds.borrow_batch_device([request], device=target)
+                )
+                transfer = transfers[0]
+                if transfer.ready is not None:
+                    consumer.wait_event(transfer.ready)
+                with self._stats_lock:
+                    self._read_ops += 1
+                    self._read_bytes += nbytes
+                return transfer.tensor.view(torch_dtype(region.dtype_name)).reshape(
+                    count, *region.shape[1:]
+                )
+        return None
+
     def _fill_packed_slot(self, key, region, indices, slot, target, nbytes):
         if self._gds is not None:
             if getattr(self._gds, "vram_lookahead_enabled", False):
@@ -771,6 +864,20 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 dest.copy_(transfer.tensor)
                 return dest
             return self._read_borrowed_gds_field(key, region, indices, slot, target)
+        if getattr(self, "_cache_expert_slices", False) and self._cache.enabled:
+            requested = self._normalize_indices(key, indices)
+            unique_indices = tuple(sorted(set(requested)))
+            host_slices = self._host_expert_slice_tensors(key, unique_indices)
+            slice_map = dict(zip(unique_indices, host_slices, strict=True))
+            ordered = [slice_map[idx] for idx in requested]
+            tensor = slot[:nbytes].view(ordered[0].dtype).reshape(
+                len(requested), *ordered[0].shape
+            )
+            ops = self._upload_packed_slices_to_slot(ordered, slot[:nbytes], target)
+            with self._stats_lock:
+                self._h2d_ops += ops
+                self._h2d_bytes += nbytes
+            return tensor
         source = self._get_slices_to_device_now(key, indices, device="cpu")
         tensor = slot[:nbytes].view(source.dtype).view(source.shape)
         self._upload_packed_slot(source, tensor, target)
@@ -778,6 +885,38 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             self._h2d_ops += 1
             self._h2d_bytes += nbytes
         return tensor
+
+    def _upload_packed_slices_to_slot(self, slices, flat_slot, target) -> int:
+        consumer = torch.cuda.current_stream(target)
+        producer = self._cuda_stream(target)
+        if producer != consumer:
+            producer.wait_stream(consumer)
+        slice_bytes = int(slices[0].numel()) * int(slices[0].element_size())
+        offsets = [idx * slice_bytes for idx in range(len(slices))]
+        total_bytes = len(slices) * slice_bytes
+        try:
+            with self._staging_lock, torch.cuda.stream(producer):
+                pool = self._pinned_staging_pool()
+                if pool is None:
+                    for idx, src in enumerate(slices):
+                        flat_slot[idx * slice_bytes : (idx + 1) * slice_bytes].copy_(
+                            src.view(-1).view(torch.uint8)
+                        )
+                    ops = len(slices)
+                else:
+                    ops = pool.copy_coalesced_into(
+                        list(slices),
+                        flat_slot,
+                        offsets,
+                        stream=producer,
+                        total_bytes=total_bytes,
+                    )
+            if producer != consumer:
+                consumer.wait_stream(producer)
+            return max(int(ops), 1)
+        except BaseException:
+            producer.synchronize()
+            raise
 
     def _upload_packed_slot(self, source, tensor, target):
         consumer = torch.cuda.current_stream(target)
@@ -845,7 +984,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             for (_, count), transfer in zip(runs, transfers, strict=True)
         ]
 
-    def _host_expert_slice_batch(self, key, indices):
+    def _host_expert_slice_tensors(self, key, indices) -> tuple[Any, ...]:
         cache_keys = {index: packed_stream_cache_key(key, (index,), access="slice") for index in indices}
         region = self._region(key)
         slice_nbytes = region.nbytes // max(int(region.shape[0]), 1)
@@ -856,17 +995,26 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             }
             missing = tuple(index for index in indices if tensors[index] is None)
             runs = self._bounded_runs(key, missing)
-            for (start, _count), run_tensor in zip(
+            for (start, count), run_tensor in zip(
                 runs, self._read_slice_run_batch(key, runs, priority="high"), strict=True,
             ):
-                for offset, tensor in enumerate(run_tensor):
-                    index = start + offset
-                    # Each cached slice must own its storage so byte accounting
-                    # stays accurate after other slices from the same run expire.
-                    entry = (tensor.clone(),)
-                    tensors[index] = entry
-                    self._cache.put(cache_keys[index], entry)
-            return torch.stack([tensors[index][0] for index in indices])
+                if count == 1:
+                    # Single-slice runs already own exclusive backing storage.
+                    entry = (run_tensor[0],)
+                    tensors[start] = entry
+                    self._cache.put(cache_keys[start], entry)
+                else:
+                    for offset, tensor in enumerate(run_tensor):
+                        index = start + offset
+                        # Multi-slice runs share one backing buffer, so isolate each slice
+                        # for exact per-slice cache byte accounting on eviction.
+                        entry = (tensor.clone(),)
+                        tensors[index] = entry
+                        self._cache.put(cache_keys[index], entry)
+            return tuple(tensors[index][0] for index in indices)
+
+    def _host_expert_slice_batch(self, key, indices):
+        return torch.stack(list(self._host_expert_slice_tensors(key, indices)))
 
     def warm_expert_cache(self, requests: Mapping[str, Sequence[int]]) -> bool:
         """Offer one bounded, best-effort batch of speculative reads."""
@@ -1003,14 +1151,18 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                         if wave and wave_bytes + run_bytes > max_wave_bytes:
                             if self._closed:
                                 return
-                            for (start, _count), run_tensor in zip(
+                            for (start, count), run_tensor in zip(
                                 wave, self._read_slice_run_batch(key, wave, priority="low"), strict=True,
                             ):
                                 if self._closed:
                                     return
-                                for offset, tensor in enumerate(run_tensor):
-                                    cache_key = packed_stream_cache_key(key, (start + offset,), access="slice")
-                                    self._cache.put(cache_key, (tensor.clone(),))
+                                if count == 1:
+                                    cache_key = packed_stream_cache_key(key, (start,), access="slice")
+                                    self._cache.put(cache_key, (run_tensor[0],))
+                                else:
+                                    for offset, tensor in enumerate(run_tensor):
+                                        cache_key = packed_stream_cache_key(key, (start + offset,), access="slice")
+                                        self._cache.put(cache_key, (tensor.clone(),))
                             wave = []
                             wave_bytes = 0
                         wave.append(run)
@@ -1018,14 +1170,18 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     if wave:
                         if self._closed:
                             return
-                        for (start, _count), run_tensor in zip(
+                        for (start, count), run_tensor in zip(
                             wave, self._read_slice_run_batch(key, wave, priority="low"), strict=True,
                         ):
                             if self._closed:
                                 return
-                            for offset, tensor in enumerate(run_tensor):
-                                cache_key = packed_stream_cache_key(key, (start + offset,), access="slice")
-                                self._cache.put(cache_key, (tensor.clone(),))
+                            if count == 1:
+                                cache_key = packed_stream_cache_key(key, (start,), access="slice")
+                                self._cache.put(cache_key, (run_tensor[0],))
+                            else:
+                                for offset, tensor in enumerate(run_tensor):
+                                    cache_key = packed_stream_cache_key(key, (start + offset,), access="slice")
+                                    self._cache.put(cache_key, (tensor.clone(),))
         except Exception:
             # The demand path retries the read and owns error reporting for required weights.
             with self._warm_lock:
@@ -1459,6 +1615,99 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         elif self._prefetch_dense_device != stream.device:
             raise ValueError("Packed CUDA prefetch dense slots are bound to one device.")
         return self._prefetch_dense_arena
+
+    def _copy_slices_to_contiguous_device(self, slices, target, dtype, stream):
+        """Upload cached host slices directly into one contiguous GPU tensor."""
+        slice_bytes = int(slices[0].numel()) * int(slices[0].element_size())
+        total_bytes = len(slices) * slice_bytes
+        with self._staging_lock:
+            pool = self._pinned_staging_pool()
+            if self._raw_staging:
+                if total_bytes <= _MAX_RANGE_BYTES and pool is not None:
+                    stacked = torch.empty(
+                        (len(slices), *slices[0].shape),
+                        dtype=slices[0].dtype,
+                        device=target,
+                    )
+                    arena = self._cuda_staging_arena(target, stream)
+                    offsets = [idx * slice_bytes for idx in range(len(slices))]
+                    with arena.lease(stream) as storage:
+                        slot = storage[:total_bytes]
+                        ops = pool.copy_coalesced_into(
+                            list(slices),
+                            slot,
+                            offsets,
+                            stream=stream,
+                            total_bytes=total_bytes,
+                        )
+                        stacked.view(-1).view(torch.uint8).copy_(slot)
+                    return (
+                        stacked if dtype is None else stacked.to(dtype=dtype),
+                        max(int(ops), 1),
+                    )
+                copies = self._copy_through_cuda_arena(slices, target, dtype, stream)
+                return torch.stack(copies, dim=0), len(slices)
+            if pool is not None:
+                stacked = torch.empty(
+                    (len(slices), *slices[0].shape),
+                    dtype=slices[0].dtype,
+                    device=target,
+                )
+                offsets = [idx * slice_bytes for idx in range(len(slices))]
+                ops = pool.copy_coalesced_into(
+                    list(slices),
+                    stacked.view(-1).view(torch.uint8),
+                    offsets,
+                    stream=stream,
+                    total_bytes=total_bytes,
+                )
+                return (
+                    stacked if dtype is None else stacked.to(dtype=dtype),
+                    max(int(ops), 1),
+                )
+        copies = [
+            tensor.to(device=target, dtype=dtype, non_blocking=bool(tensor.is_pinned()))
+            for tensor in slices
+        ]
+        return torch.stack(copies, dim=0), len(slices)
+
+    @contextmanager
+    def borrow_through_cuda_arena(self, host_tensors, target, dtype, stream):
+        """Yield zero-D2D views inside a leased FixedCudaArena slot when they fit."""
+        tensors = list(host_tensors)
+        if not tensors:
+            yield []
+            return
+        total_bytes = 0
+        offsets: list[int] = []
+        same_dtype = True
+        for source in tensors:
+            if dtype is not None and source.dtype != dtype:
+                same_dtype = False
+            total_bytes = (total_bytes + 15) // 16 * 16
+            offsets.append(total_bytes)
+            total_bytes += int(source.numel()) * int(source.element_size())
+        if not same_dtype or total_bytes > _MAX_RANGE_BYTES:
+            yield self._copy_through_cuda_arena(tensors, target, dtype, stream)
+            return
+        arena = self._cuda_staging_arena(target, stream)
+        with arena.lease(stream) as storage:
+            slot = storage[:total_bytes]
+            if self._staging_pool is not None:
+                self._staging_pool.copy_coalesced_into(
+                    tensors, slot, offsets, stream=stream, total_bytes=total_bytes
+                )
+            else:
+                for source, offset in zip(tensors, offsets, strict=True):
+                    nbytes = int(source.numel()) * int(source.element_size())
+                    slot[offset : offset + nbytes].copy_(source.view(-1).view(torch.uint8))
+            views = [
+                slot[offset : offset + int(source.numel()) * int(source.element_size())]
+                .view(source.dtype)
+                .view(source.shape)
+                for source, offset in zip(tensors, offsets, strict=True)
+            ]
+            yield views
 
     def _copy_through_cuda_arena(self, host_tensors, target, dtype, stream):
         arena = self._cuda_staging_arena(target, stream)

@@ -47,7 +47,7 @@ class _RingSlot:
 
 
 class FlatRingModuleResidency:
-    """One immutable block backed by a permanent flat CPU master."""
+    """One immutable block backed by a flat CPU master or direct mmap views."""
 
     def __init__(
         self,
@@ -56,14 +56,26 @@ class FlatRingModuleResidency:
         module: Any,
         rank: int,
         bindings: list[_TensorBinding],
-        cpu_flat: Any,
+        cpu_flat: Any | None,
         pinned_bytes: int,
+        total_bytes: int | None = None,
+        cpu_views: list[Any] | None = None,
+        mmap_sources: list[Any] | None = None,
+        mmap_offsets: list[int] | None = None,
     ) -> None:
         self._pool = pool
         self.module = module
         self.rank = int(rank)
         self._bindings = bindings
         self._cpu_flat = cpu_flat
+        self._cpu_views = cpu_views
+        self._mmap_sources = mmap_sources
+        self._mmap_offsets = mmap_offsets
+        self._total_bytes = (
+            int(total_bytes)
+            if total_bytes is not None
+            else (int(cpu_flat.numel()) if cpu_flat is not None else 0)
+        )
         self._pinned_bytes = int(pinned_bytes)
         self._device: Any | None = None
         self._slot_index: int | None = None
@@ -71,7 +83,7 @@ class FlatRingModuleResidency:
 
     @property
     def bytes(self) -> int:
-        return int(self._cpu_flat.numel())
+        return self._total_bytes
 
     @property
     def pinned_bytes(self) -> int:
@@ -86,6 +98,10 @@ class FlatRingModuleResidency:
         return "cpu" if self._device is None else str(self._device)
 
     def _assign_cpu(self) -> None:
+        if self._cpu_views is not None:
+            for binding, cpu_tensor in zip(self._bindings, self._cpu_views, strict=True):
+                binding.assign(cpu_tensor)
+            return
         for binding in self._bindings:
             binding.assign(binding.view(self._cpu_flat))
 
@@ -118,10 +134,14 @@ class FlatRingResidencyPool:
         *,
         ring_size: int,
         pin_budget_bytes: int | None,
+        direct_mmap: bool = False,
+        staging_pool: Any | None = None,
     ) -> None:
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for flat H2D residency.")
         self.ring_size = max(1, int(ring_size))
+        self._direct_mmap = bool(direct_mmap)
+        self._staging_pool = staging_pool
         self._target: Any | None = None
         self._slots: list[_RingSlot] = []
         self._h2d_copies = 0
@@ -129,6 +149,25 @@ class FlatRingResidencyPool:
         self.units: list[FlatRingModuleResidency] = []
         remaining = pin_budget_bytes
         for rank, module in enumerate(modules):
+            if self._direct_mmap:
+                bindings, cpu_views, unique_sources, unique_offsets, total_bytes = (
+                    self._inventory_direct_mmap(module)
+                )
+                unit = FlatRingModuleResidency(
+                    self,
+                    module=module,
+                    rank=rank,
+                    bindings=bindings,
+                    cpu_flat=None,
+                    pinned_bytes=0,
+                    total_bytes=total_bytes,
+                    cpu_views=cpu_views,
+                    mmap_sources=unique_sources,
+                    mmap_offsets=unique_offsets,
+                )
+                unit._assign_cpu()
+                self.units.append(unit)
+                continue
             bindings, sources, total_bytes = self._inventory(module)
             use_pinned = remaining is None or total_bytes <= int(remaining)
             cpu_flat = self._allocate_cpu(total_bytes, pin=use_pinned)
@@ -148,6 +187,60 @@ class FlatRingResidencyPool:
             if remaining is not None:
                 remaining = max(0, int(remaining) - pinned_bytes)
         self._slot_bytes = max((unit.bytes for unit in self.units), default=0)
+
+    @staticmethod
+    def _inventory_direct_mmap(
+        module: Any,
+    ) -> tuple[list[_TensorBinding], list[Any], list[Any], list[int], int]:
+        bindings: list[_TensorBinding] = []
+        cpu_views: list[Any] = []
+        unique_sources: list[Any] = []
+        unique_offsets: list[int] = []
+        by_view: dict[tuple[Any, ...], int] = {}
+        offset = 0
+
+        def _register(owner: Any, name: str, kind: str, tensor: Any) -> None:
+            nonlocal offset
+            source = tensor.detach().to(device="cpu").contiguous()
+            nbytes = int(source.numel()) * int(source.element_size())
+            view_key = (
+                source.data_ptr(),
+                tuple(source.shape),
+                tuple(source.stride()),
+                source.dtype,
+            )
+            if view_key in by_view:
+                binding_offset = by_view[view_key]
+            else:
+                offset = _align(offset)
+                binding_offset = offset
+                by_view[view_key] = binding_offset
+                unique_sources.append(source)
+                unique_offsets.append(binding_offset)
+                offset += nbytes
+            bindings.append(
+                _TensorBinding(
+                    owner=owner,
+                    name=str(name),
+                    kind=kind,
+                    shape=tuple(source.shape),
+                    dtype=source.dtype,
+                    offset=binding_offset,
+                    nbytes=nbytes,
+                )
+            )
+            cpu_views.append(source)
+
+        for owner in module.modules():
+            for name, parameter in owner._parameters.items():
+                if parameter is None or bool(parameter.requires_grad):
+                    continue
+                _register(owner, str(name), "parameter", parameter)
+            for name, buffer in owner._buffers.items():
+                if buffer is None or not torch.is_tensor(buffer):
+                    continue
+                _register(owner, str(name), "buffer", buffer)
+        return bindings, cpu_views, unique_sources, unique_offsets, _align(offset)
 
     @staticmethod
     def _inventory(module: Any) -> tuple[list[_TensorBinding], list[Any], int]:
@@ -250,14 +343,34 @@ class FlatRingResidencyPool:
             )
 
         def _copy() -> Any | None:
+            active_stream = stream if stream is not None else torch.cuda.current_stream(target)
             if slot.free_event is not None:
-                torch.cuda.current_stream(target).wait_event(slot.free_event)
-            slot.flat.narrow(0, 0, unit.bytes).copy_(
-                unit._cpu_flat, non_blocking=bool(unit.pinned_bytes)
-            )
+                active_stream.wait_event(slot.free_event)
+            if unit._mmap_sources is not None and unit._mmap_offsets is not None:
+                if self._staging_pool is not None and stream is not None:
+                    self._staging_pool.copy_coalesced_into(
+                        unit._mmap_sources,
+                        slot.flat,
+                        unit._mmap_offsets,
+                        stream=stream,
+                        total_bytes=unit.bytes,
+                    )
+                else:
+                    for src, offset in zip(
+                        unit._mmap_sources, unit._mmap_offsets, strict=True
+                    ):
+                        nbytes = int(src.numel()) * int(src.element_size())
+                        slot.flat.narrow(0, offset, nbytes).copy_(
+                            src.view(-1).view(torch.uint8),
+                            non_blocking=False,
+                        )
+            else:
+                slot.flat.narrow(0, 0, unit.bytes).copy_(
+                    unit._cpu_flat, non_blocking=bool(unit.pinned_bytes)
+                )
             unit._assign_device(slot.flat)
             event = torch.cuda.Event()
-            event.record(torch.cuda.current_stream(target))
+            event.record(active_stream)
             return event
 
         if stream is None:

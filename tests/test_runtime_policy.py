@@ -239,6 +239,52 @@ class RuntimePolicyTests(unittest.TestCase):
                 entrypoint="unit",
             )
 
+    def test_hardware_tiers_match_sm120_le_and_gt_32_gib(self) -> None:
+        from mirai.config.hardware_tiers import (
+            resolve_hardware_memory_plan,
+            resolve_tier,
+        )
+        from mirai.config.schema import MemoryConfig
+
+        tier_32 = resolve_tier(profile=((12, 0), 32.0))
+        self.assertIsNotNone(tier_32)
+        assert tier_32 is not None
+        self.assertEqual(tier_32["name"], "sm120_vram_le_32_gib")
+        self.assertEqual(tier_32["expert_dequant_chunk_size"], 16)
+
+        tier_24 = resolve_tier(profile=((12, 9), 24.0))
+        self.assertIsNotNone(tier_24)
+        assert tier_24 is not None
+        self.assertEqual(tier_24["name"], "sm120_vram_le_32_gib")
+
+        tier_96 = resolve_tier(profile=((12, 0), 96.0))
+        self.assertIsNotNone(tier_96)
+        assert tier_96 is not None
+        self.assertEqual(tier_96["name"], "sm120_vram_gt_32_gib")
+        self.assertEqual(tier_96["expert_dequant_chunk_size"], 16)
+
+        self.assertIsNone(resolve_tier(profile=((7, 5), 24.0)))
+
+        plan_32 = resolve_hardware_memory_plan(
+            MemoryConfig(hardware_policy="tiered", frozen_weight_quantization="int8"),
+            profile=((12, 0), 31.8),
+        )
+        self.assertIsNotNone(plan_32)
+        assert plan_32 is not None
+        self.assertEqual(plan_32.tier_name, "sm120_vram_le_32_gib")
+        self.assertAlmostEqual(plan_32.device_residency_budget_gib, 31.8 * 0.75, places=4)
+        self.assertAlmostEqual(plan_32.expert_device_cache_gib, 2.0, places=4)
+
+        plan_96 = resolve_hardware_memory_plan(
+            MemoryConfig(hardware_policy="tiered", frozen_weight_quantization="int8"),
+            profile=((12, 0), 96.0),
+        )
+        self.assertIsNotNone(plan_96)
+        assert plan_96 is not None
+        self.assertEqual(plan_96.tier_name, "sm120_vram_gt_32_gib")
+        self.assertAlmostEqual(plan_96.device_residency_budget_gib, 96.0 * 0.80, places=4)
+        self.assertAlmostEqual(plan_96.expert_device_cache_gib, 8.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

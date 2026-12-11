@@ -84,12 +84,18 @@ class BlockSwapManager:
             raise ValueError(
                 "block_swap_transfer_strategy must be one of: per_tensor, flat_ring, pinned_staging, routed_experts."
             )
-        if self._transfer_strategy in {"pinned_staging", "routed_experts"} and (
+        if self._transfer_strategy == "routed_experts" and (
             self.mode != "async"
             or self._disk_offload_dir is not None
             or self._stream_disk_direct_shards
         ):
             raise ValueError(f"{self._transfer_strategy} requires asynchronous RAM-backed block swap.")
+        if self._transfer_strategy == "pinned_staging" and (
+            self.mode != "async" or self._disk_offload_dir is not None
+        ):
+            raise ValueError(
+                "pinned_staging requires asynchronous RAM-backed or direct-shard block swap."
+            )
         self._plan = self._build_plan()
         # ``gpu_blocks`` is the count of blocks that remain resident; the plan
         # owns their concrete indices.
@@ -200,9 +206,14 @@ class BlockSwapManager:
         )
         remaining = self._host_pin_budget_bytes()
         staging = self._transfer_strategy == "pinned_staging"
-        if staging:
+        direct_flat_staging = (
+            self._transfer_strategy == "flat_ring"
+            and self._stream_disk_direct_shards
+            and self.mode == "async"
+        )
+        if staging or direct_flat_staging:
             if self._transfer_stream is None:
-                raise ValueError("pinned_staging block swap requires a CUDA device.")
+                raise ValueError(f"{self._transfer_strategy} block swap requires a CUDA device.")
             largest = max((
                 _immutable_module_bytes(module)
                 for idx, module in units if not self._is_resident(int(idx))
@@ -220,7 +231,7 @@ class BlockSwapManager:
             idx = int(index)
             resident = self._is_resident(idx)
             direct_mmap = self._stream_disk_direct_shards and not resident
-            if resident or direct_mmap or self._transfer_strategy != "flat_ring":
+            if resident or self._transfer_strategy != "flat_ring":
                 unit_budget = 0 if resident or staging or direct_mmap else remaining
                 disk_path = (
                     self._disk_offload_dir / f"block_{idx:04d}.safetensors"
@@ -246,7 +257,9 @@ class BlockSwapManager:
             self._flat_ring = FlatRingResidencyPool(
                 [module for _, module in swap_modules],
                 ring_size=self._prefetch_depth + 1,
-                pin_budget_bytes=remaining,
+                pin_budget_bytes=0 if self._stream_disk_direct_shards else remaining,
+                direct_mmap=self._stream_disk_direct_shards,
+                staging_pool=self._host_staging_pool,
             )
             for (idx, _), unit in zip(
                 swap_modules, self._flat_ring.units, strict=True
