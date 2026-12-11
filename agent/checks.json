@@ -2368,7 +2368,6 @@
         "scripts/agent/probe_native_expert_compaction.py",
         "scripts/tools/capture_spec_prefetch.py",
         "scripts/tools/profile_spec_prefetch.py",
-        "scripts/tools/probe_hw.py",
         "mirai/core/models/flashinfer_dit_ops.py",
         "mirai/core/models/contracts/flashinfer_dit_ops.py",
         "scripts/agent/probe_lazy_sparse_backward_attention.py",

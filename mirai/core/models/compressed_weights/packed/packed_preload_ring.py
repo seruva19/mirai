@@ -163,6 +163,8 @@ class PrefetchedPreloadedPackedTensorMapping(
         self._direct_pinned_batches = 0
         self._fragmented_bypasses = 0
         self._fragmented_coalesced_batches = 0
+        self._fragmented_pageable_fallbacks = 0
+        self._quarantined_slots = 0
         self._closed = False
 
     def __getitem__(self, key: str) -> Any:
@@ -332,6 +334,8 @@ class PrefetchedPreloadedPackedTensorMapping(
         shape = (len(requested), *tuple(source.shape[1:]))
         slot_index, host_batch = self._host_ring.acquire(shape, source.dtype)
         slot_released = False
+        upload_queued = False
+        coalesced = False
         try:
             if bool(host_batch.is_pinned()):
                 index = torch.as_tensor(requested, dtype=torch.long)
@@ -342,10 +346,12 @@ class PrefetchedPreloadedPackedTensorMapping(
                         dtype=dtype,
                         non_blocking=True,
                     )
+                    upload_queued = True
                     event = torch.cuda.Event()
                     event.record(copy_stream)
                 self._host_ring.release(slot_index, copy_event=event)
                 slot_released = True
+                coalesced = True
                 h2d_ops = 1
             else:
                 self._host_ring.release(slot_index, copy_event=None)
@@ -359,15 +365,28 @@ class PrefetchedPreloadedPackedTensorMapping(
                     event = torch.cuda.Event()
                     event.record(copy_stream)
                 h2d_ops = len(requested)
-        except Exception:
+        except BaseException:
             if not slot_released:
-                self._host_ring.release(slot_index, copy_event=None)
+                if upload_queued:
+                    try:
+                        copy_stream.synchronize()
+                    except BaseException:
+                        # Quarantine the slot instead of returning it while DMA may still read it.
+                        with self._stats_lock:
+                            self._quarantined_slots += 1
+                    else:
+                        self._host_ring.release(slot_index, copy_event=None)
+                else:
+                    self._host_ring.release(slot_index, copy_event=None)
             raise
         nbytes = int(source[0].numel()) * int(source.element_size()) * len(requested)
         with self._stats_lock:
             self._h2d_ops += h2d_ops
             self._h2d_bytes += nbytes
-            self._fragmented_coalesced_batches += 1
+            if coalesced:
+                self._fragmented_coalesced_batches += 1
+            else:
+                self._fragmented_pageable_fallbacks += 1
         return PackedCudaTransfer(result, event)
 
     def snapshot(self) -> dict[str, int | float | str]:
@@ -379,6 +398,8 @@ class PrefetchedPreloadedPackedTensorMapping(
                 "preload_direct_pinned_batches": self._direct_pinned_batches,
                 "preload_fragmented_bypasses": self._fragmented_bypasses,
                 "preload_fragmented_coalesced_batches": self._fragmented_coalesced_batches,
+                "preload_fragmented_pageable_fallbacks": self._fragmented_pageable_fallbacks,
+                "preload_quarantined_slots": self._quarantined_slots,
             }
         snapshot.update(self._host_ring.snapshot())
         snapshot.update(self._prefetch.snapshot())

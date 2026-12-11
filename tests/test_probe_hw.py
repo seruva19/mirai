@@ -168,6 +168,12 @@ class ProbeHwTests(unittest.TestCase):
                 parsed["memory"]["shard_roots"],
                 f"{root_fast}:2,{root_slow}:1",
             )
+            self.assertNotIn("layerwise_microbatch_size", parsed["memory"])
+            self.assertIn("training", parsed)
+            self.assertEqual(
+                parsed["training"]["layerwise_microbatch_window"],
+                report.recommendation.layerwise_microbatch_window,
+            )
 
     def test_real_non_overlapping_read_and_cli_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -216,6 +222,57 @@ class ProbeHwTests(unittest.TestCase):
                 payload["recommendation"]["shard_roots_cli"],
                 f"{shard}:1",
             )
+
+    def test_small_file_skips_overlapping_concurrent_pass_and_exact_vram_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tiny = Path(tmp) / "tiny.safetensors"
+            tiny.write_bytes(b"\x11" * 4096)
+            offsets: list[int] = []
+
+            def track_read(
+                file_path: Path,
+                *,
+                start_offset: int,
+                target_bytes: int,
+                chunk_bytes: int,
+                align_bytes: int,
+                use_direct: bool,
+            ) -> tuple[int, float, bool]:
+                _ = (file_path, chunk_bytes, align_bytes, use_direct)
+                offsets.append(start_offset)
+                return target_bytes, 0.001, False
+
+            captured_cuda_kwargs: dict[str, object] = {}
+
+            def capture_cuda(**kwargs: object) -> probe_hw.CudaProbeResult:
+                captured_cuda_kwargs.update(kwargs)
+                return probe_hw.CudaProbeResult(
+                    available=True,
+                    device_name="Blackwell 32.004 GiB",
+                    compute_capability=(12, 0),
+                    total_vram_gib=32.0,
+                    exact_vram_gib=32.004,
+                    matched_tier="sm120_vram_gt_32_gib",
+                )
+
+            report = probe_hw.run_hardware_probe(
+                storage_paths=[tiny],
+                sample_mib=0.016,
+                chunk_mib=0.004,
+                use_direct=False,
+                sysfs_root=Path(tmp) / "no_sysfs",
+                read_window_fn=track_read,
+                cuda_probe_fn=capture_cuda,
+                ram_detect_fn=lambda: (64.0, 50.0),
+            )
+            self.assertEqual(offsets, [0])
+            self.assertEqual(report.storage_probes[0].bytes_read_concurrent, 0)
+            self.assertTrue(
+                any("too small for two disjoint" in w for w in report.recommendation.warnings)
+            )
+            self.assertEqual(captured_cuda_kwargs.get("use_direct"), False)
+            # exact_vram_gib > 32.0 uses 0.80 budget fraction (25.6 GiB), not 0.75 (24.0 GiB).
+            self.assertEqual(report.recommendation.vram_budget_gib, 25.6)
 
 
 if __name__ == "__main__":

@@ -777,8 +777,14 @@ class KvikioGdsReader:
         *,
         device: Any,
         cancelled: threading.Event | None = None,
+        wait: bool = True,
     ):
-        """Yield zero-D2D views directly into registered GDS slots for one wave."""
+        """Yield zero-D2D views directly into registered GDS slots for one wave.
+
+        When ``wait=False`` and fewer than ``len(requests)`` slots are
+        immediately free, yields ``None`` without blocking so callers can fall
+        back to an owning-copy path without risking slot-exhaustion deadlock.
+        """
         if not self.batch_depth:
             raise ValueError("Batched GPUDirect Storage is disabled.")
         if self._closed:
@@ -786,6 +792,9 @@ class KvikioGdsReader:
         if self._drain_failed:
             raise GdsUnavailableError("The cuFile batch queue could not be drained.")
         if len(requests) > self.batch_depth:
+            if not wait:
+                yield None
+                return
             raise ValueError("Borrowed GDS batch cannot exceed batch_depth slots.")
         import torch
 
@@ -799,6 +808,9 @@ class KvikioGdsReader:
                 offset=request.offset, nbytes=request.nbytes, file_size=self._file_sizes[request.shard],
             )
             if window.read_bytes > self._slot_bytes:
+                if not wait:
+                    yield None
+                    return
                 raise ValueError("GPUDirect Storage range exceeds its aligned slot capacity.")
             planned.append((self._batch_file_slots[request.shard], window, None))
         if not planned:
@@ -812,7 +824,12 @@ class KvikioGdsReader:
                     if self._drain_failed:
                         raise GdsUnavailableError("The cuFile batch queue could not be drained.")
                     self._check_speculation(cancelled)
-                    slots = [stack.enter_context(self._acquire_slot(index)) for _ in planned]
+                    slots = stack.enter_context(
+                        self._acquire_slots(index, len(planned), wait=wait)
+                    )
+                    if slots is None:
+                        yield None
+                        return
                     self._check_speculation(cancelled)
                     transfers = self._read_batch_wave(
                         planned, slots, target, consumer, cancelled, borrow_views=True
@@ -960,6 +977,47 @@ class KvikioGdsReader:
             if pending:
                 with self._stats_lock:
                     self._batch_stats["partial_polls"] += 1
+
+    @contextmanager
+    def _acquire_slots(self, device_index: int, count: int, *, wait: bool = True):
+        if count <= 0:
+            yield []
+            return
+        with self._slot_condition:
+            if self._slot_device is not None and self._slot_device != device_index:
+                raise ValueError("GPUDirect Storage slots are bound to one CUDA device.")
+            reserved = getattr(self, "_speculative_slot", None)
+            indices = range(len(self._slots) if reserved is None else reserved)
+            if count > len(indices):
+                if not wait:
+                    yield None
+                    return
+                raise ValueError("Requested GPUDirect Storage slots exceed pool capacity.")
+            if wait:
+                self._slot_condition.wait_for(
+                    lambda: self._closed
+                    or getattr(self, "_drain_failed", False)
+                    or sum(not self._slots[i].busy for i in indices) >= count
+                )
+            if self._closed:
+                raise RuntimeError("GPUDirect Storage reader is closed.")
+            if getattr(self, "_drain_failed", False):
+                raise GdsUnavailableError("The cuFile batch queue could not be drained.")
+            free = [i for i in indices if not self._slots[i].busy]
+            if len(free) < count:
+                yield None
+                return
+            chosen = [(i, self._slots[i]) for i in free[:count]]
+            self._slot_device = device_index
+            for _, slot in chosen:
+                slot.busy = True
+        try:
+            yield chosen
+        finally:
+            with self._slot_condition:
+                for _, slot in chosen:
+                    slot.busy = False
+                self._slot_condition.notify_all()
 
     @contextmanager
     def _acquire_slot(self, device_index: int, *, speculative: bool = False):

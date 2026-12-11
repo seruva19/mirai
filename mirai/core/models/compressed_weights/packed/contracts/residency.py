@@ -648,7 +648,40 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
             snap = mapping.snapshot()
             self.assertEqual(snap["preload_fragmented_bypasses"], 0)
             self.assertEqual(snap["preload_fragmented_coalesced_batches"], 1)
+            self.assertEqual(snap["preload_fragmented_pageable_fallbacks"], 0)
             self.assertEqual(snap["h2d_ops"], 1)
+        finally:
+            mapping.close()
+
+    def test_preload_ring_event_failure_drains_or_quarantines_pinned_slot(self) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        source = torch.arange(24, dtype=torch.int32).reshape(6, 4)
+        mapping = PrefetchedPreloadedPackedTensorMapping(
+            {"experts": source}, prefetch_depth=2, pin_budget_bytes=1024 * 1024
+        )
+        fake_stream = SimpleNamespace(
+            device=torch.device("cpu"),
+            synchronize=mock.Mock(side_effect=RuntimeError("cuda sync error")),
+        )
+        try:
+            with mock.patch.object(torch.Tensor, "is_pinned", return_value=True), mock.patch.object(
+                mapping, "_cuda_stream", return_value=fake_stream
+            ), mock.patch("torch.cuda.stream", return_value=nullcontext()), mock.patch(
+                "torch.cuda.Event", side_effect=RuntimeError("event alloc failed")
+            ), mock.patch.object(
+                torch.Tensor, "to", lambda self_t, *a, **kw: self_t.clone()
+            ), mock.patch.object(
+                mapping._host_ring, "release", wraps=mapping._host_ring.release
+            ) as release_spy:
+                with self.assertRaisesRegex(RuntimeError, "event alloc failed"):
+                    mapping._copy_fragmented_pinned(
+                        source, (4, 0, 2), target=torch.device("cuda:0"), dtype=None, stream=fake_stream
+                    )
+                fake_stream.synchronize.assert_called_once_with()
+                release_spy.assert_not_called()
+            self.assertEqual(mapping.snapshot()["preload_quarantined_slots"], 1)
         finally:
             mapping.close()
 

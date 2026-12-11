@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from dataclasses import asdict, dataclass, field
+import errno
 import json
 import mmap
 import os
@@ -102,6 +103,7 @@ class CudaProbeResult:
     device_name: str | None = None
     compute_capability: tuple[int, int] | None = None
     total_vram_gib: float | None = None
+    exact_vram_gib: float | None = None
     async_engine_count: int | None = None
     pinned_h2d_gb_s: float | None = None
     overlap_read_gb_s: float | None = None
@@ -115,7 +117,7 @@ class HardwareRecommendation:
     shard_root_weights: tuple[tuple[str, int], ...]
     shard_roots_cli: str | None
     weight_ratio_uncertainty: tuple[float, float] | None
-    layerwise_microbatch_size: int
+    layerwise_microbatch_window: int
     exclusive_host_ram_budget_gib: float
     vram_budget_gib: float | None
     matched_tier: str | None
@@ -395,7 +397,7 @@ def _read_non_overlapping_window(
     align = max(4096, int(align_bytes))
     chunk = max(align, (int(chunk_bytes) // align) * align)
     offset = (int(start_offset) // align) * align
-    flags = os.O_RDONLY
+    flags = os.O_RDONLY | int(getattr(os, "O_BINARY", 0))
     direct_flag = getattr(os, "O_DIRECT", 0)
     direct_used = False
 
@@ -411,10 +413,7 @@ def _read_non_overlapping_window(
     try:
         file_size = os.fstat(fd).st_size
         usable = ((file_size - offset) // align) * align if file_size > offset else 0
-        if usable <= 0:
-            offset = 0
-            usable = (file_size // align) * align
-        if usable <= 0:
+        if usable <= 0 and offset == 0:
             usable = file_size
         to_read = min(int(target_bytes), usable)
         if to_read <= 0:
@@ -422,34 +421,53 @@ def _read_non_overlapping_window(
 
         read_total = 0
         if direct_used:
-            aligned_buf = mmap.mmap(-1, chunk)
-            view = memoryview(aligned_buf)
+            aligned_buf = mmap.mmap(-1, chunk + align)
+            raw_view = memoryview(aligned_buf)
             try:
-                t0 = time.perf_counter()
-                pos = offset
-                while read_total < to_read:
-                    step = min(chunk, to_read - read_total)
-                    if direct_used and step % align != 0:
-                        step = (step // align) * align
-                    if step <= 0:
-                        break
-                    if hasattr(os, "preadv"):
-                        got = os.preadv(fd, [view[:step]], pos)
-                    else:
-                        os.lseek(fd, pos, os.SEEK_SET)
-                        got = (
-                            os.readv(fd, [view[:step]])
-                            if hasattr(os, "readv")
-                            else len(os.read(fd, step))
-                        )
-                    if got <= 0:
-                        break
-                    read_total += got
-                    pos += got
-                elapsed = max(time.perf_counter() - t0, 1e-9)
-                return read_total, elapsed, direct_used
+                base_addr = ctypes.addressof(ctypes.c_char.from_buffer(raw_view))
+                pad = (-base_addr) % align
+                view = raw_view[pad : pad + chunk]
+                try:
+                    t0 = time.perf_counter()
+                    pos = offset
+                    while read_total < to_read:
+                        step = min(chunk, to_read - read_total)
+                        if step % align != 0:
+                            step = (step // align) * align
+                        if step <= 0:
+                            break
+                        if hasattr(os, "preadv"):
+                            got = os.preadv(fd, [view[:step]], pos)
+                        else:
+                            os.lseek(fd, pos, os.SEEK_SET)
+                            got = (
+                                os.readv(fd, [view[:step]])
+                                if hasattr(os, "readv")
+                                else len(os.read(fd, step))
+                            )
+                        if got <= 0:
+                            break
+                        read_total += got
+                        pos += got
+                    elapsed = max(time.perf_counter() - t0, 1e-9)
+                    return read_total, elapsed, True
+                except OSError as exc:
+                    fallback_errnos = {
+                        errno.EINVAL,
+                        errno.EPERM,
+                        getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+                        getattr(errno, "ENOTSUP", errno.EINVAL),
+                    }
+                    if read_total > 0 or exc.errno not in fallback_errnos:
+                        raise
+                    os.close(fd)
+                    fd = os.open(str(file_path), flags)
+                    direct_used = False
+                    read_total = 0
+                finally:
+                    view.release()
             finally:
-                view.release()
+                raw_view.release()
                 aligned_buf.close()
 
         t0 = time.perf_counter()
@@ -498,13 +516,30 @@ def benchmark_storage_paths(
         sparse = _is_sparse_file(st)
         prepared.append((str(root_path), sample_file, st, dio, align, sparse))
 
+    # Reserve strictly disjoint solo and concurrent windows before reading so
+    # the concurrent pass never rereads offset 0 from page cache.
+    window_plans: list[tuple[int, int | None, int]] = []
+    for _root_str, _sample_file, st, _dio, align, _sparse in prepared:
+        file_size = int(st.st_size)
+        if file_size >= 2 * align:
+            half_aligned = ((file_size // 2) // align) * align
+            solo_budget = min(target_bytes, max(align, half_aligned))
+            second_offset: int | None = solo_budget
+            conc_budget = min(target_bytes, file_size - solo_budget)
+        else:
+            solo_budget = min(target_bytes, file_size)
+            second_offset = None
+            conc_budget = 0
+        window_plans.append((solo_budget, second_offset, conc_budget))
+
     solo_results: list[tuple[int, float, bool]] = []
-    for _root_str, sample_file, _st, _dio, align, _sparse in prepared:
+    for idx, (_root_str, sample_file, _st, _dio, align, _sparse) in enumerate(prepared):
+        solo_budget, _second_offset, _conc_budget = window_plans[idx]
         solo_results.append(
             read_window_fn(
                 sample_file,
                 start_offset=0,
-                target_bytes=target_bytes,
+                target_bytes=solo_budget,
                 chunk_bytes=chunk_bytes,
                 align_bytes=align,
                 use_direct=use_direct,
@@ -512,13 +547,14 @@ def benchmark_storage_paths(
         )
 
     def _run_concurrent(idx: int) -> tuple[int, float, bool]:
-        _root_str, sample_file, st, _dio, align, _sparse = prepared[idx]
-        solo_bytes = solo_results[idx][0]
-        second_offset = solo_bytes if (solo_bytes + align) < st.st_size else 0
+        _root_str, sample_file, _st, _dio, align, _sparse = prepared[idx]
+        _solo_budget, second_offset, conc_budget = window_plans[idx]
+        if second_offset is None or conc_budget <= 0:
+            return 0, 0.0, False
         return read_window_fn(
             sample_file,
             start_offset=second_offset,
-            target_bytes=target_bytes,
+            target_bytes=conc_budget,
             chunk_bytes=chunk_bytes,
             align_bytes=align,
             use_direct=use_direct,
@@ -596,6 +632,8 @@ def probe_cuda_h2d(
     *,
     sample_mib: float = 64.0,
     storage_sample_file: Path | None = None,
+    storage_align_bytes: int = 4096,
+    use_direct: bool = True,
     skip_cuda: bool = False,
 ) -> CudaProbeResult:
     """Measure pinned H2D throughput and optional concurrent storage+H2D overlap."""
@@ -612,8 +650,9 @@ def probe_cuda_h2d(
     idx = torch.cuda.current_device()
     props = torch.cuda.get_device_properties(idx)
     cap = tuple(int(v) for v in torch.cuda.get_device_capability(idx))
-    total_vram_gib = round(float(props.total_memory) / 1024**3, 2)
-    tier = resolve_tier(profile=((cap[0], cap[1]), total_vram_gib))
+    raw_vram_gib = float(props.total_memory) / 1024**3
+    total_vram_gib = round(raw_vram_gib, 2)
+    tier = resolve_tier(profile=((cap[0], cap[1]), raw_vram_gib))
     tier_name = str(tier["name"]) if tier is not None else None
     async_engines = getattr(props, "async_engine_count", None)
 
@@ -635,14 +674,16 @@ def probe_cuda_h2d(
     overlap_read_gb_s: float | None = None
     overlap_h2d_gb_s: float | None = None
     if storage_sample_file is not None and storage_sample_file.is_file():
+        align_bytes = max(int(storage_align_bytes), 4096)
+
         def _disk_worker() -> tuple[int, float, bool]:
             return _read_non_overlapping_window(
                 storage_sample_file,
                 start_offset=0,
                 target_bytes=num_bytes,
                 chunk_bytes=4 * 1024 * 1024,
-                align_bytes=4096,
-                use_direct=True,
+                align_bytes=align_bytes,
+                use_direct=use_direct,
             )
 
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -662,6 +703,7 @@ def probe_cuda_h2d(
         device_name=str(props.name),
         compute_capability=(cap[0], cap[1]),
         total_vram_gib=total_vram_gib,
+        exact_vram_gib=raw_vram_gib,
         async_engine_count=int(async_engines) if async_engines is not None else None,
         pinned_h2d_gb_s=pinned_h2d_gb_s,
         overlap_read_gb_s=overlap_read_gb_s,
@@ -731,6 +773,11 @@ def build_hardware_recommendation(
                 f"Sample file {probe.sample_file} appears sparse; benchmark numbers "
                 "may overstate physical NVMe throughput."
             )
+        if probe.bytes_read_concurrent == 0:
+            warnings.append(
+                f"Sample file {probe.sample_file} is too small for two disjoint aligned "
+                "windows; concurrent read measurement was skipped."
+            )
 
     weights, uncertainty, storage_warnings = _compute_shard_root_weights(
         storage_probes, aggregate_concurrent_gb_s
@@ -752,9 +799,12 @@ def build_hardware_recommendation(
         host_cap = 32.0
 
     vram_cap: float | None = None
-    if cuda.available and cuda.total_vram_gib is not None:
-        frac = 0.75 if cuda.total_vram_gib <= 32.0 else 0.80
-        vram_cap = round(cuda.total_vram_gib * frac, 1)
+    effective_vram = (
+        cuda.exact_vram_gib if cuda.exact_vram_gib is not None else cuda.total_vram_gib
+    )
+    if cuda.available and effective_vram is not None:
+        frac = 0.75 if effective_vram <= 32.0 else 0.80
+        vram_cap = round(effective_vram * frac, 1)
 
     # Recommend larger layerwise microbatch amortization when storage bandwidth is tighter.
     eff_bw = aggregate_concurrent_gb_s or max(
@@ -776,7 +826,7 @@ def build_hardware_recommendation(
         shard_root_weights=weights,
         shard_roots_cli=shard_roots_cli,
         weight_ratio_uncertainty=uncertainty,
-        layerwise_microbatch_size=microbatch_m,
+        layerwise_microbatch_window=microbatch_m,
         exclusive_host_ram_budget_gib=host_cap,
         vram_budget_gib=vram_cap,
         matched_tier=cuda.matched_tier,
@@ -801,12 +851,14 @@ def render_toml_snippet(report: HardwareProbeReport) -> str:
     lines.append(f"host_ram_budget_gib = {rec.exclusive_host_ram_budget_gib:.1f}")
     if rec.vram_budget_gib is not None:
         lines.append(f"device_residency_budget_gib = {rec.vram_budget_gib:.1f}")
-    lines.append(f"layerwise_microbatch_size = {rec.layerwise_microbatch_size}")
     if rec.shard_roots_cli:
         lines.append(f'shard_roots = "{_toml_escape(rec.shard_roots_cli)}"')
         if rec.weight_ratio_uncertainty is not None:
             lo, hi = rec.weight_ratio_uncertainty
             lines.append(f"# measured_root_ratio_band = [{lo:.2f}, {hi:.2f}]")
+    lines.append("")
+    lines.append("[training]")
+    lines.append(f"layerwise_microbatch_window = {rec.layerwise_microbatch_window}")
     if rec.warnings:
         lines.append("")
         for warn in rec.warnings:
@@ -840,9 +892,16 @@ def run_hardware_probe(
         read_window_fn=read_window_fn,
     )
     first_sample = Path(probes[0].sample_file) if probes else None
+    first_align = (
+        max(probes[0].dio_align.mem_align, probes[0].dio_align.offset_align, 4096)
+        if probes
+        else 4096
+    )
     cuda = cuda_probe_fn(
         sample_mib=sample_mib,
         storage_sample_file=first_sample,
+        storage_align_bytes=first_align,
+        use_direct=use_direct,
         skip_cuda=skip_cuda,
     )
     rec = build_hardware_recommendation(
