@@ -543,6 +543,13 @@ class BasePipeline(ABC):
         """Get current adapter scale."""
         return 1.0
 
+    def normalize_adapter_payload(
+        self, payload: Mapping[str, Any], *, lora_format: str = "auto"
+    ) -> dict[str, Any] | None:
+        """Optionally normalize a family-owned adapter payload instead of generic LoRA normalization."""
+        _ = payload, lora_format
+        return None
+
     def validate_adapter_payload(self, payload: dict[str, Any]) -> None:
         """Validate provider-owned lineage before adapter format normalization."""
         _ = payload

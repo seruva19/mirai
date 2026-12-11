@@ -1,5 +1,6 @@
 import json
 from collections import defaultdict
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,7 @@ from mirai.config.schema import (
 from mirai.core.models.vidu_s3 import checkpoints, ops
 from mirai.core.models.vidu_s3.backbone import ViduS3BackboneConfig, ViduS3MoEBackbone
 from mirai.core.models.vidu_s3.pipeline import ViduS3Pipeline
+from mirai.core.models.vidu_s3.qlora import save_vidu_s3_adapter_file
 from mirai.core.training.objectives.flow_matching import FlowMatchingObjective
 from mirai.core.training.objectives.sampling import NoiseGenerator, UniformTimestepSampler
 from mirai.core.training.runtime.contract import validate_training_runtime_config
@@ -218,22 +220,27 @@ def _adapter_config(preset):
     )
 
 
-def _pipeline(root, objective, preset):
+def _pipeline(root, objective, preset, *, swapped: bool = True):
     pipe = ViduS3Pipeline(
         dtype=torch.float32,
         family_params={"backbone_path": str(root), "gemm_backend": "w4a8"},
         allow_distilled_training=True,
         vidu_s3_training_objective=objective,
     )
-    pipe.set_weight_residency_strategy(
-        strategy="stream_disk",
-        blocks_to_swap=2,
-        mode="sync",
-        stream_disk_direct_shards=True,
-    )
-    pipe.set_gradient_checkpointing("standard")
-    pipe.set_adapter_config(_adapter_config(preset))
-    pipe.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    if swapped:
+        pipe.set_weight_residency_strategy(
+            strategy="stream_disk",
+            blocks_to_swap=2,
+            mode="sync",
+            stream_disk_direct_shards=True,
+        )
+        pipe.set_gradient_checkpointing("standard")
+        pipe.set_adapter_config(_adapter_config(preset))
+        pipe.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    else:
+        pipe.set_gradient_checkpointing("off")
+        pipe.set_adapter_config(_adapter_config(preset))
+        pipe.place_offloaded_modules(device="cpu", strategy="disabled")
     return pipe
 
 
@@ -476,8 +483,8 @@ def test_euler_2step_rollout_is_strictly_causal_across_frames(published_tp4):
 
 
 def test_euler_2step_gradient_checkpointing_matches_uncheckpointed(published_tp4):
-    pipe_plain = _pipeline(published_tp4, "euler_2step", "all_with_experts")
-    pipe_ckpt = _pipeline(published_tp4, "euler_2step", "all_with_experts")
+    pipe_plain = _pipeline(published_tp4, "euler_2step", "all_with_experts", swapped=False)
+    pipe_ckpt = _pipeline(published_tp4, "euler_2step", "all_with_experts", swapped=True)
     pipe_ckpt.load_adapter_state(pipe_plain.state_dict())
     pipe_plain.set_gradient_checkpointing("off")
     pipe_ckpt.set_gradient_checkpointing("standard")
@@ -508,8 +515,8 @@ def test_euler_2step_gradient_checkpointing_matches_uncheckpointed(published_tp4
 
 
 def test_euler_2step_frame2_loss_propagates_through_frame1_kv_history(published_tp4):
-    pipe_plain = _pipeline(published_tp4, "euler_2step", "all_with_experts")
-    pipe_ckpt = _pipeline(published_tp4, "euler_2step", "all_with_experts")
+    pipe_plain = _pipeline(published_tp4, "euler_2step", "all_with_experts", swapped=False)
+    pipe_ckpt = _pipeline(published_tp4, "euler_2step", "all_with_experts", swapped=True)
     pipe_ckpt.load_adapter_state(pipe_plain.state_dict())
     pipe_plain.set_gradient_checkpointing("off")
     pipe_ckpt.set_gradient_checkpointing("standard")
@@ -736,3 +743,325 @@ def test_grid_velocity_eval_alternates_across_batch_size_one_and_accepts_rank_dr
     )
     assert first.timestep.tolist() == [1.0]
     assert second.timestep.tolist() == [0.75]
+
+
+def test_inference_session_roundtrips_native_adapter_with_router_and_experts(
+    published_tp4,
+    tmp_path: Path,
+):
+    from mirai.core.inference.session import InferenceSession
+
+    train_pipe = _pipeline(
+        published_tp4,
+        "euler_2step",
+        "all_with_experts",
+        swapped=True,
+    )
+    with torch.no_grad():
+        for idx, param in enumerate(train_pipe.get_trainable_parameters()):
+            param.fill_(0.01 * (idx + 1))
+    saved_state = train_pipe.state_dict()
+    adapter_file = tmp_path / "vidu_native_adapter.safetensors"
+    save_vidu_s3_adapter_file(
+        train_pipe.transformer,
+        adapter_file,
+        lineage=train_pipe._adapter_lineage,
+    )
+
+    infer_toml = tmp_path / "infer_vidu_s3.toml"
+    infer_toml.write_text(
+        f"""
+[model]
+type = "vidu-s3"
+path = "{published_tp4.parent.parent.parent.as_posix()}"
+dtype = "fp32"
+
+[model.params]
+variant = "vidu-s3-editing-pro"
+allow_distilled_training = false
+
+[model.params.family_params]
+backbone_path = "{published_tp4.as_posix()}"
+gemm_backend = "w4a8"
+sink_frames = 1
+cache_frames = 3
+
+[memory]
+weight_residency_strategy = "stream_disk"
+stream_disk_direct_shards = true
+
+[inference]
+task = "video_to_video"
+denoising_strength = 1.0
+blocks_to_swap = 2
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    session = InferenceSession.from_config(
+        str(infer_toml),
+        adapter=str(adapter_file),
+        lora_format="auto",
+        device_fn=lambda: torch.device("cpu"),
+    )
+    loaded_state = session.pipeline.state_dict()
+    assert loaded_state.keys() == saved_state.keys()
+    assert any("proj_lora_a" in key for key in loaded_state)
+    assert any("gate_lora_a" in key for key in loaded_state)
+    assert any("fc1_lora" in key for key in loaded_state)
+    for key, expected in saved_state.items():
+        if key == "__mirai_adapter_lineage__":
+            assert torch.equal(loaded_state[key], expected)
+        else:
+            torch.testing.assert_close(loaded_state[key], expected, atol=0.0, rtol=0.0)
+
+    with pytest.raises(ValueError, match="lora_format"):
+        InferenceSession.from_config(
+            str(infer_toml),
+            adapter=str(adapter_file),
+            lora_format="kohya",
+            device_fn=lambda: torch.device("cpu"),
+        )
+
+
+def test_rejected_native_adapter_rolls_back_and_null_adapter_dtype_roundtrips(
+    published_tp4,
+    tmp_path: Path,
+):
+    from mirai.core.inference.session import InferenceSession
+    from mirai.core.models.vidu_s3.qlora import (
+        build_vidu_s3_adapter_lineage,
+        extract_vidu_s3_adapter_state,
+        inject_vidu_s3_qlora,
+        iter_vidu_s3_adapter_modules,
+    )
+
+    # 1. Rejected payload with missing expert tensor rolls back cleanly so a different-rank retry succeeds.
+    rank3_pipe = _pipeline(published_tp4, "euler_2step", "all_with_experts", swapped=True)
+    bad_payload = dict(rank3_pipe.state_dict())
+    missing_key = next(key for key in bad_payload if "fc1_lora" in key)
+    del bad_payload[missing_key]
+
+    rank4_pipe = ViduS3Pipeline(
+        dtype=torch.float32,
+        family_params={"backbone_path": str(published_tp4), "gemm_backend": "w4a8"},
+        allow_distilled_training=True,
+    )
+    rank4_pipe.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=2,
+        mode="sync",
+        stream_disk_direct_shards=True,
+    )
+    rank4_pipe.set_adapter_config(
+        SimpleNamespace(
+            type="lora",
+            target_preset="all_with_experts",
+            rank=4,
+            alpha=4.0,
+            train_router=True,
+            lora_init="kaiming",
+            use_rslora=False,
+            timestep_rank_schedule="none",
+            timestep_band_min=0.0,
+            timestep_band_max=1.0,
+        )
+    )
+    rank4_pipe.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    with torch.no_grad():
+        for idx, param in enumerate(rank4_pipe.get_trainable_parameters()):
+            param.fill_(0.02 * (idx + 1))
+    valid_rank4_payload = rank4_pipe.state_dict()
+
+    fresh_pipe = ViduS3Pipeline(
+        dtype=torch.float32,
+        family_params={"backbone_path": str(published_tp4), "gemm_backend": "w4a8"},
+    )
+    fresh_pipe.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=2,
+        mode="sync",
+        stream_disk_direct_shards=True,
+    )
+    with pytest.raises(ValueError, match="tensor keys do not match"):
+        fresh_pipe.validate_adapter_payload(bad_payload)
+    assert fresh_pipe._adapter_spec is None
+    assert fresh_pipe._pending_adapter_config is None
+    assert fresh_pipe._adapter_lineage is None
+    assert not list(iter_vidu_s3_adapter_modules(fresh_pipe.transformer))
+
+    fresh_pipe.validate_adapter_payload(valid_rank4_payload)
+    fresh_pipe.load_adapter_state(valid_rank4_payload)
+    assert fresh_pipe._adapter_spec is not None
+    assert fresh_pipe._adapter_spec.rank == 4
+
+    # 2. Native adapter saved with injector default adapter_dtype=None (JSON null) round-trips through InferenceSession.
+    null_dtype_pipe = ViduS3Pipeline(
+        dtype=torch.float32,
+        family_params={"backbone_path": str(published_tp4), "gemm_backend": "w4a8"},
+    )
+    null_dtype_pipe.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=2,
+        mode="sync",
+        stream_disk_direct_shards=True,
+    )
+    null_dtype_pipe.load_model()
+    spec_null = inject_vidu_s3_qlora(
+        null_dtype_pipe.transformer,
+        rank=3,
+        alpha=3.0,
+        target_preset="all_with_experts",
+        train_router=True,
+        adapter_dtype=None,
+    )
+    assert spec_null.adapter_dtype is None
+    lineage_null = build_vidu_s3_adapter_lineage(
+        null_dtype_pipe.transformer,
+        spec_null,
+        variant=null_dtype_pipe.variant,
+    )
+    assert lineage_null["adapter"]["adapter_dtype"] is None
+    null_adapter_file = tmp_path / "vidu_null_dtype_adapter.safetensors"
+    save_vidu_s3_adapter_file(
+        null_dtype_pipe.transformer,
+        null_adapter_file,
+        lineage=lineage_null,
+    )
+    expected_null_state = extract_vidu_s3_adapter_state(
+        null_dtype_pipe.transformer,
+        lineage=lineage_null,
+    )
+
+    infer_toml = tmp_path / "infer_null_dtype.toml"
+    infer_toml.write_text(
+        f"""
+[model]
+type = "vidu-s3"
+path = "{published_tp4.parent.parent.parent.as_posix()}"
+dtype = "fp32"
+
+[model.params]
+variant = "vidu-s3-editing-pro"
+allow_distilled_training = false
+
+[model.params.family_params]
+backbone_path = "{published_tp4.as_posix()}"
+gemm_backend = "w4a8"
+sink_frames = 1
+cache_frames = 3
+
+[memory]
+weight_residency_strategy = "stream_disk"
+stream_disk_direct_shards = true
+
+[inference]
+task = "video_to_video"
+denoising_strength = 1.0
+blocks_to_swap = 2
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    session = InferenceSession.from_config(
+        str(infer_toml),
+        adapter=str(null_adapter_file),
+        lora_format="auto",
+        device_fn=lambda: torch.device("cpu"),
+    )
+    assert session.pipeline._adapter_spec is not None
+    assert session.pipeline._adapter_spec.adapter_dtype is None
+    loaded_null_state = session.pipeline.state_dict()
+    assert loaded_null_state.keys() == expected_null_state.keys()
+
+
+def test_swapped_training_requires_gradient_checkpointing(published_tp4):
+    for strategy, blocks_to_swap in (("stream_disk", 0), ("block_swap", 2)):
+        cfg = TrainingConfig(
+            model=ModelConfig(
+                type="vidu-s3",
+                path=str(published_tp4.parent.parent.parent),
+                dtype="fp32",
+                params=ModelParams(
+                    variant="vidu-s3-editing-pro",
+                    allow_distilled_training=True,
+                    family_params={"backbone_path": str(published_tp4)},
+                ),
+            ),
+            training=TrainingSection(
+                gradient_checkpointing="off",
+                blocks_to_swap=blocks_to_swap,
+                block_swap_mode="sync",
+            ),
+            memory=MemoryConfig(
+                weight_residency_strategy=strategy,
+                stream_disk_direct_shards=(strategy == "stream_disk"),
+            ),
+        )
+        with pytest.raises(ValueError, match="gradient_checkpointing"):
+            validate_runtime_compatibility(cfg, entrypoint="train")
+
+    pipe = _pipeline(published_tp4, "euler_2step", "attention_only")
+    pipe.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=0,
+        mode="sync",
+        stream_disk_direct_shards=True,
+    )
+    pipe.set_gradient_checkpointing("off")
+    pipe.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    noisy = torch.randn(1, 4, 1, 4, 4)
+    caption = torch.randn(1, 3, 64)
+    with pytest.raises(ValueError, match="gradient checkpointing"):
+        pipe.forward(
+            noisy_latents=noisy,
+            timesteps=torch.tensor([1.0]),
+            text_embeds=caption,
+            vidu_s3_objective="euler_2step",
+        )
+
+
+def test_stream_disk_zero_blocks_to_swap_streams_all_blocks_without_whole_model_move(
+    published_tp4,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    pipe = _pipeline(published_tp4, "euler_2step", "attention_only")
+    pipe.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=0,
+        mode="sync",
+        stream_disk_direct_shards=True,
+    )
+    pipe.set_gradient_checkpointing("standard")
+
+    def forbid_whole_model_to(*args, **kwargs):
+        raise AssertionError("stream_disk with blocks_to_swap=0 must not move the whole transformer")
+
+    monkeypatch.setattr(pipe.transformer, "to", forbid_whole_model_to)
+    pipe.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    assert pipe._block_swap_manager is not None
+    assert pipe._block_swap_manager.blocks_to_swap == len(pipe.get_block_swap_units())
+
+
+def test_runtime_policy_does_not_swallow_internal_validator_type_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import mirai.config.runtime_policy as runtime_policy_module
+
+    class BrokenValidatorProvider:
+        def is_trainable_config(self, cfg):
+            del cfg
+            return True
+
+        def validate_runtime_compatibility(self, cfg, *, entrypoint=None):
+            del cfg, entrypoint
+            raise TypeError("internal validator bug")
+
+    monkeypatch.setattr(
+        runtime_policy_module,
+        "_provider_for_config",
+        lambda _cfg: BrokenValidatorProvider(),
+    )
+    cfg = TrainingConfig(model=ModelConfig(type="vidu-s3"))
+    with pytest.raises(TypeError, match="internal validator bug"):
+        validate_runtime_compatibility(cfg, entrypoint="train")

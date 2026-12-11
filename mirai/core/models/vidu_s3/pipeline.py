@@ -38,12 +38,16 @@ from .checkpoints import load_vidu_s3_backbone, load_vidu_s3_refiner
 from .qlora import (
     VIDU_S3_ADAPTER_PRESETS,
     build_vidu_s3_adapter_lineage,
+    compute_vidu_s3_backbone_lineage,
     extract_vidu_s3_adapter_state,
     inject_vidu_s3_qlora,
     load_vidu_s3_adapter_state,
+    parse_vidu_s3_adapter_lineage,
+    remove_vidu_s3_qlora,
     set_vidu_s3_adapter_runtime,
     set_vidu_s3_lora_scale,
     validate_vidu_s3_adapter_payload,
+    validate_vidu_s3_adapter_tensors,
 )
 from .refiner import ViduS3EditingRefiner
 from .vae import VIDU_S3_FPS, VIDU_S3_SPATIAL_STRIDE, VIDU_S3_TEMPORAL_STRIDE
@@ -391,6 +395,15 @@ class ViduS3Pipeline(NativeVideoPipeline):
         if self.transformer is None:
             self.load_model()
         assert self.transformer is not None
+        if (
+            torch.is_grad_enabled()
+            and self._block_swap_manager is not None
+            and not bool(self.transformer.gradient_checkpointing)
+        ):
+            raise ValueError(
+                "Vidu-S3 training with block swapping or disk streaming requires "
+                "gradient checkpointing enabled."
+            )
         training_keys = {"noisy_latents", "timesteps", "text_embeds", "vidu_s3_objective"}
         backbone_keys = {"hidden_states", "timestep", "caption_embeds"}
         if any(key in kwargs for key in backbone_keys) and not any(
@@ -578,17 +591,128 @@ class ViduS3Pipeline(NativeVideoPipeline):
             )
         return {} if self.transformer is None else self.transformer.state_dict()
 
+    def normalize_adapter_payload(
+        self, payload: Mapping[str, Any], *, lora_format: str = "auto"
+    ) -> dict[str, Any]:
+        fmt = str(lora_format or "auto").strip().lower()
+        if fmt not in {"auto", "peft"}:
+            raise ValueError(
+                f"Vidu-S3 native adapter payloads require lora_format='auto' or 'peft'; got {lora_format!r}."
+            )
+        nested = payload.get("adapter_state")
+        if isinstance(nested, Mapping):
+            return dict(nested)
+        return dict(payload)
+
+    def _configure_adapter_from_payload_if_unset(self, payload: Mapping[str, Any]) -> None:
+        if self._adapter_spec is not None or self._pending_adapter_config is not None:
+            return
+        lineage = parse_vidu_s3_adapter_lineage(payload)
+        adapter_meta = lineage.get("adapter")
+        if not isinstance(adapter_meta, Mapping):
+            raise ValueError("Invalid Vidu-S3 adapter lineage: missing adapter metadata.")
+        dtype_lookup = {
+            "torch.bfloat16": torch.bfloat16,
+            "bfloat16": torch.bfloat16,
+            "torch.float16": torch.float16,
+            "float16": torch.float16,
+            "torch.float32": torch.float32,
+            "float32": torch.float32,
+        }
+        raw_dtype = adapter_meta.get("adapter_dtype")
+        if raw_dtype is None:
+            adapter_dtype = None
+        elif isinstance(raw_dtype, str) and raw_dtype in dtype_lookup:
+            adapter_dtype = dtype_lookup[raw_dtype]
+        else:
+            raise ValueError(f"Unsupported Vidu-S3 adapter_dtype in lineage: {raw_dtype!r}.")
+        preset = str(adapter_meta.get("target_preset", "") or "").strip()
+        if preset not in VIDU_S3_ADAPTER_PRESETS:
+            raise ValueError(f"Unsupported Vidu-S3 LoRA target preset in lineage: {preset!r}.")
+        raw_targets = adapter_meta.get("target_modules")
+        if raw_targets is None:
+            explicit_targets = None
+        elif isinstance(raw_targets, Sequence) and not isinstance(raw_targets, (str, bytes)):
+            explicit_targets = tuple(str(item) for item in raw_targets)
+        else:
+            raise ValueError("Invalid Vidu-S3 adapter lineage: target_modules must be a sequence or null.")
+        raw_rank = adapter_meta.get("rank")
+        raw_alpha = adapter_meta.get("alpha")
+        if isinstance(raw_rank, bool) or not isinstance(raw_rank, int) or raw_rank <= 0:
+            raise ValueError(f"Invalid Vidu-S3 adapter rank in lineage: {raw_rank!r}.")
+        if isinstance(raw_alpha, bool) or not isinstance(raw_alpha, (int, float)):
+            raise ValueError(f"Invalid Vidu-S3 adapter alpha in lineage: {raw_alpha!r}.")
+        candidate = {
+            "rank": int(raw_rank),
+            "alpha": float(raw_alpha),
+            "target_preset": preset,
+            "target_modules": explicit_targets,
+            "train_router": bool(adapter_meta.get("train_router", False)),
+            "init": str(adapter_meta.get("init", "kaiming")),
+            "use_rslora": bool(adapter_meta.get("use_rslora", False)),
+            "adapter_dtype": adapter_dtype,
+        }
+        if self.transformer is None:
+            self.load_model()
+        assert self.transformer is not None
+        expected_backbone = compute_vidu_s3_backbone_lineage(
+            self.transformer,
+            variant=self.variant,
+        )
+        for key in (
+            "schema_version",
+            "family",
+            "variant",
+            "architecture",
+            "structure_sha256",
+            "checkpoint_fingerprint",
+        ):
+            if lineage.get(key) != expected_backbone[key]:
+                raise ValueError(f"Vidu-S3 adapter lineage mismatch: {key}")
+        spec = inject_vidu_s3_qlora(self.transformer, **candidate)
+        try:
+            candidate_lineage = build_vidu_s3_adapter_lineage(
+                self.transformer,
+                spec,
+                variant=self.variant,
+                checkpoint_fingerprint=expected_backbone["checkpoint_fingerprint"],
+            )
+            state = validate_vidu_s3_adapter_payload(
+                payload,
+                expected_lineage=candidate_lineage,
+            )
+            validate_vidu_s3_adapter_tensors(self.transformer, state)
+        except Exception:
+            remove_vidu_s3_qlora(self.transformer)
+            raise
+        self._pending_adapter_config = candidate
+        self._adapter_spec = spec
+        self._adapter_lineage = candidate_lineage
+        set_vidu_s3_lora_scale(self.transformer, self._lora_scale)
+        set_vidu_s3_adapter_runtime(
+            self.transformer,
+            rank_dropout=self._rank_dropout,
+            lora_parameter_dropout=self._lora_parameter_dropout,
+        )
+
     def validate_adapter_payload(self, payload: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        if self._adapter_spec is None and self._pending_adapter_config is None:
+            self._configure_adapter_from_payload_if_unset(payload)
         if self._adapter_spec is None and self._pending_adapter_config is not None:
             self.load_model()
         if self._adapter_spec is None or self._adapter_lineage is None:
             raise ValueError("Vidu-S3 adapters are not configured.")
-        return validate_vidu_s3_adapter_payload(
+        state = validate_vidu_s3_adapter_payload(
             payload,
             expected_lineage=self._adapter_lineage,
         )
+        assert self.transformer is not None
+        validate_vidu_s3_adapter_tensors(self.transformer, state)
+        return state
 
     def load_adapter_state(self, state: Mapping[str, Any]) -> None:
+        if self._adapter_spec is None and self._pending_adapter_config is None:
+            self._configure_adapter_from_payload_if_unset(state)
         if self._adapter_spec is None and self._pending_adapter_config is not None:
             self.load_model()
         if self._adapter_spec is None or self._adapter_lineage is None:
@@ -716,7 +840,12 @@ class ViduS3Pipeline(NativeVideoPipeline):
         self._clear_block_swap_hooks()
         resolved = str(strategy or self._residency_strategy).strip().lower()
         units = self.get_block_swap_units()
-        if resolved == "disabled" or self._blocks_to_swap <= 0 or not units:
+        effective_blocks_to_swap = (
+            len(units)
+            if resolved == "stream_disk" and self._blocks_to_swap == 0
+            else self._blocks_to_swap
+        )
+        if resolved == "disabled" or effective_blocks_to_swap <= 0 or not units:
             self.transformer.to(device=target_device)
             return
 
@@ -728,7 +857,7 @@ class ViduS3Pipeline(NativeVideoPipeline):
         disk_dir = self._block_offload_dir if resolved == "stream_disk" else None
         manager = BlockSwapManager(
             total_blocks=len(units),
-            blocks_to_swap=min(self._blocks_to_swap, len(units)),
+            blocks_to_swap=min(effective_blocks_to_swap, len(units)),
             mode=self._block_swap_mode,
             block_swap_backward=True,
             block_residency_planner=self._block_residency_planner,
@@ -1218,6 +1347,28 @@ class ViduS3ModelFamilyProvider(ModelFamilyProvider):
                 f"Model family '{self.model_type}' does not support inference.task="
             )
             errors = [error for error in errors if not error.startswith(task_error)]
+            memory = getattr(cfg, "memory", None)
+            training = getattr(cfg, "training", None)
+            residency_strategy = str(
+                getattr(memory, "weight_residency_strategy", "disabled") or "disabled"
+            ).strip().lower()
+            blocks_to_swap = int(getattr(training, "blocks_to_swap", 0) or 0)
+            swapped_training = (
+                residency_strategy == "stream_disk"
+                or (residency_strategy == "block_swap" and blocks_to_swap > 0)
+            )
+            raw_ckpt = getattr(training, "gradient_checkpointing", False)
+            ckpt_enabled = (
+                raw_ckpt
+                if isinstance(raw_ckpt, bool)
+                else str(raw_ckpt or "").strip().lower() in {"on", "true", "standard"}
+            )
+            if swapped_training and not ckpt_enabled:
+                errors.append(
+                    f"Vidu-S3 training with memory.weight_residency_strategy='{residency_strategy}' "
+                    "requires training.gradient_checkpointing enabled so evicted W4A8/router blocks "
+                    "do not remain pinned in autograd."
+                )
         if inference is not None and not exempt_inference_checks:
             task = str(getattr(inference, "task", VIDEO_TO_VIDEO) or VIDEO_TO_VIDEO).strip().lower()
             if task not in {VIDEO_TO_VIDEO, "v2v"}:

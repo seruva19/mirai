@@ -316,14 +316,118 @@ def _probe_input_audio_stream(ffmpeg: str, source_video_path: Path) -> bool:
     raise RuntimeError(f"ffmpeg input audio probe failed: {detail}")
 
 
+def _probe_video_duration_seconds(ffmpeg: str, video_path: Path) -> float | None:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is not None:
+        for entry in ("stream=duration", "format=duration"):
+            cmd = [ffprobe, "-v", "error"]
+            if entry.startswith("stream="):
+                cmd.extend(["-select_streams", "v:0"])
+            cmd.extend(["-show_entries", entry, "-of", "csv=p=0", str(video_path)])
+            completed = subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if completed.returncode == 0:
+                for line in completed.stdout.splitlines():
+                    text = line.strip()
+                    if not text or text.upper() == "N/A":
+                        continue
+                    try:
+                        value = float(text)
+                    except ValueError:
+                        continue
+                    if value > 0.0:
+                        return value
+
+    try:
+        import av
+    except ImportError:
+        av = None
+    if av is not None:
+        try:
+            with av.open(str(video_path)) as container:
+                if container.streams.video:
+                    stream = container.streams.video[0]
+                    if stream.duration is not None and stream.time_base is not None:
+                        value = float(stream.duration * stream.time_base)
+                        if value > 0.0:
+                            return value
+                if container.duration is not None:
+                    value = float(container.duration) / float(av.time_base)
+                    if value > 0.0:
+                        return value
+        except Exception:
+            pass
+
+    completed = subprocess.run(
+        [ffmpeg, "-i", str(video_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", completed.stderr)
+    if match:
+        hours, minutes, seconds = match.groups()
+        value = int(hours) * 3600.0 + int(minutes) * 60.0 + float(seconds)
+        if value > 0.0:
+            return value
+    return None
+
+
+def _paths_collide(first: Path, second: Path) -> bool:
+    try:
+        if first.exists() and second.exists():
+            return os.path.samefile(first, second)
+    except OSError:
+        pass
+    resolved_first = os.path.normcase(str(first.resolve(strict=False)))
+    resolved_second = os.path.normcase(str(second.resolve(strict=False)))
+    return resolved_first == resolved_second
+
+
+def _validate_preserve_input_audio_paths(
+    *,
+    source_video_path: Path,
+    out_path: Path,
+    task_key: str,
+) -> None:
+    from mirai.core.inference.conditioning import TEXT_TO_IMAGE
+
+    derived_media_path = (
+        out_path.with_suffix(".png")
+        if task_key == TEXT_TO_IMAGE
+        else out_path.with_suffix(".mp4")
+    )
+    candidates = (
+        out_path,
+        out_path.with_suffix(".pt"),
+        derived_media_path,
+    )
+    for target in candidates:
+        if _paths_collide(source_video_path, target):
+            raise ValueError(
+                "inference.preserve_input_audio=true cannot overwrite the source input_video "
+                f"({source_video_path}) via output path {target}; choose a distinct output path."
+            )
+
+
 def _remux_input_audio(video_path: Path, source_video_path: Path) -> bool:
     video_path = Path(video_path)
     source_video_path = Path(source_video_path)
+    if _paths_collide(video_path, source_video_path):
+        raise ValueError(
+            "Cannot remux input audio in place when generated video path and source input_video "
+            f"resolve to the same file ({source_video_path})."
+        )
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise RuntimeError("ffmpeg is required when inference.preserve_input_audio=true.")
     if not _probe_input_audio_stream(ffmpeg, source_video_path):
         return False
+    video_duration = _probe_video_duration_seconds(ffmpeg, video_path)
 
     tmp_handle = tempfile.NamedTemporaryFile(
         dir=str(video_path.parent),
@@ -334,18 +438,20 @@ def _remux_input_audio(video_path: Path, source_video_path: Path) -> bool:
     tmp_path = Path(tmp_handle.name)
     tmp_handle.close()
     try:
+        cmd = [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-i", str(video_path),
+            "-i", str(source_video_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "copy",
+        ]
+        if video_duration is not None:
+            cmd.extend(["-t", f"{video_duration:.6f}"])
+        cmd.append(str(tmp_path))
         completed = subprocess.run(
-            [
-                ffmpeg, "-y", "-loglevel", "error",
-                "-i", str(video_path),
-                "-i", str(source_video_path),
-                "-map", "0:v:0",
-                "-map", "1:a:0",
-                "-c:v", "copy",
-                "-c:a", "copy",
-                "-shortest",
-                str(tmp_path),
-            ],
+            cmd,
             check=False,
             capture_output=True,
             text=True,
@@ -572,7 +678,14 @@ class InferenceSession:
             trainer.load_state_dict(ckpt.get("trainer_state", {}))
         if adapter_path:
             adapter_payload = load_adapter_payload(adapter_path)
-            adapter_state = normalize_adapter_state(adapter_payload, lora_format=lora_format)
+            normalize_native = getattr(trainer.pipeline, "normalize_adapter_payload", None)
+            adapter_state = (
+                normalize_native(adapter_payload, lora_format=lora_format)
+                if callable(normalize_native)
+                else None
+            )
+            if adapter_state is None:
+                adapter_state = normalize_adapter_state(adapter_payload, lora_format=lora_format)
             trainer.pipeline.validate_adapter_payload(adapter_state)
             trainer.pipeline.load_adapter_state(adapter_state)
         trainer.pipeline.eval()
@@ -1272,6 +1385,17 @@ class InferenceSession:
         negative_prompt = rewritten.negative_prompt
         use_native = self.use_native
         out_path = Path(out_path)
+        if (
+            effective_preserve_input_audio
+            and task_key == VIDEO_TO_VIDEO
+            and isinstance(input_video, (str, Path))
+            and str(input_video).strip()
+        ):
+            _validate_preserve_input_audio_paths(
+                source_video_path=Path(input_video),
+                out_path=out_path,
+                task_key=task_key,
+            )
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Refine pre-flight (fail fast BEFORE the expensive base denoise). Only

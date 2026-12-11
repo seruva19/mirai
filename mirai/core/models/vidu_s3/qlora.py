@@ -459,6 +459,17 @@ def iter_vidu_s3_adapter_modules(backbone):
     return (module for module in backbone.modules() if isinstance(module, _ADAPTER_TYPES))
 
 
+def remove_vidu_s3_qlora(backbone: ViduS3MoEBackbone) -> None:
+    wrapped = [
+        (name, module)
+        for name, module in backbone.named_modules()
+        if isinstance(module, _ADAPTER_TYPES)
+    ]
+    for name, module in reversed(wrapped):
+        parent, _, leaf = name.rpartition(".")
+        setattr(backbone.get_submodule(parent), leaf, module.base_layer)
+
+
 def set_vidu_s3_lora_scale(backbone, scale: float):
     for module in iter_vidu_s3_adapter_modules(backbone):
         module.set_lora_scale(scale)
@@ -517,9 +528,8 @@ def compute_vidu_s3_checkpoint_fingerprint(backbone: nn.Module) -> str:
     return digest.hexdigest()
 
 
-def build_vidu_s3_adapter_lineage(
+def compute_vidu_s3_backbone_lineage(
     backbone,
-    spec: ViduS3AdapterSpec,
     *,
     variant: str = "vidu-s3-editing-pro",
     checkpoint_fingerprint: str = "",
@@ -530,8 +540,6 @@ def build_vidu_s3_adapter_lineage(
         for name, tensor in backbone.state_dict().items()
         if name not in adapter_keys
     )
-    adapter = asdict(spec)
-    adapter["adapter_dtype"] = None if spec.adapter_dtype is None else str(spec.adapter_dtype)
     resolved_fingerprint = (
         str(checkpoint_fingerprint)
         if checkpoint_fingerprint
@@ -542,10 +550,27 @@ def build_vidu_s3_adapter_lineage(
         "family": "vidu-s3",
         "variant": variant,
         "architecture": json.loads(_json(asdict(backbone.config))),
-        "adapter": json.loads(_json(adapter)),
         "structure_sha256": hashlib.sha256(_json(structure).encode()).hexdigest(),
         "checkpoint_fingerprint": resolved_fingerprint,
     }
+
+
+def build_vidu_s3_adapter_lineage(
+    backbone,
+    spec: ViduS3AdapterSpec,
+    *,
+    variant: str = "vidu-s3-editing-pro",
+    checkpoint_fingerprint: str = "",
+) -> dict[str, Any]:
+    base_lineage = compute_vidu_s3_backbone_lineage(
+        backbone,
+        variant=variant,
+        checkpoint_fingerprint=checkpoint_fingerprint,
+    )
+    adapter = asdict(spec)
+    adapter["adapter_dtype"] = None if spec.adapter_dtype is None else str(spec.adapter_dtype)
+    base_lineage["adapter"] = json.loads(_json(adapter))
+    return base_lineage
 
 
 def extract_vidu_s3_adapter_state(
@@ -561,11 +586,7 @@ def extract_vidu_s3_adapter_state(
     return state
 
 
-def validate_vidu_s3_adapter_payload(
-    payload: Mapping[str, Any],
-    *,
-    expected_lineage: Mapping[str, Any],
-) -> dict[str, torch.Tensor]:
+def parse_vidu_s3_adapter_lineage(payload: Mapping[str, Any]) -> dict[str, Any]:
     encoded = payload.get(_LINEAGE_KEY)
     if not isinstance(encoded, torch.Tensor) or encoded.dtype != torch.uint8 or encoded.ndim != 1:
         raise ValueError("Missing or invalid Vidu-S3 adapter lineage")
@@ -573,6 +594,30 @@ def validate_vidu_s3_adapter_payload(
         lineage = json.loads(bytes(encoded.tolist()))
         if not isinstance(lineage, dict):
             raise ValueError
+        if type(lineage["schema_version"]) is not int or lineage["schema_version"] != 1:
+            raise ValueError("Unsupported Vidu-S3 adapter schema version")
+        if lineage["family"] != "vidu-s3":
+            raise ValueError("Invalid Vidu-S3 adapter family")
+        for key in (
+            "variant",
+            "architecture",
+            "adapter",
+            "structure_sha256",
+            "checkpoint_fingerprint",
+        ):
+            _ = lineage[key]
+    except (KeyError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("Invalid Vidu-S3 adapter lineage") from error
+    return lineage
+
+
+def validate_vidu_s3_adapter_payload(
+    payload: Mapping[str, Any],
+    *,
+    expected_lineage: Mapping[str, Any],
+) -> dict[str, torch.Tensor]:
+    lineage = parse_vidu_s3_adapter_lineage(payload)
+    try:
         expected = json.loads(_json(dict(expected_lineage)))
         for key in (
             "schema_version",
@@ -585,10 +630,6 @@ def validate_vidu_s3_adapter_payload(
         ):
             if _json(lineage[key]) != _json(expected[key]):
                 raise ValueError(f"Vidu-S3 adapter lineage mismatch: {key}")
-        if type(lineage["schema_version"]) is not int or lineage["schema_version"] != 1:
-            raise ValueError("Unsupported Vidu-S3 adapter schema version")
-        if lineage["family"] != "vidu-s3":
-            raise ValueError("Invalid Vidu-S3 adapter family")
     except (KeyError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("Invalid Vidu-S3 adapter lineage") from error
     state = {key: value for key, value in payload.items() if key != _LINEAGE_KEY}
@@ -597,8 +638,10 @@ def validate_vidu_s3_adapter_payload(
     return state
 
 
-def load_vidu_s3_adapter_state(backbone, payload, *, expected_lineage: Mapping[str, Any]) -> None:
-    state = validate_vidu_s3_adapter_payload(payload, expected_lineage=expected_lineage)
+def validate_vidu_s3_adapter_tensors(
+    backbone,
+    state: Mapping[str, torch.Tensor],
+) -> None:
     expected = dict(_adapter_state(backbone))
     if not expected or state.keys() != expected.keys():
         raise ValueError("Vidu-S3 adapter tensor keys do not match")
@@ -607,6 +650,11 @@ def load_vidu_s3_adapter_state(backbone, payload, *, expected_lineage: Mapping[s
             raise ValueError(f"Vidu-S3 adapter tensor shape mismatch: {key}")
         if tensor.layout != torch.strided or not tensor.is_floating_point() or tensor.is_meta:
             raise ValueError(f"Invalid Vidu-S3 adapter tensor: {key}")
+
+
+def load_vidu_s3_adapter_state(backbone, payload, *, expected_lineage: Mapping[str, Any]) -> None:
+    state = validate_vidu_s3_adapter_payload(payload, expected_lineage=expected_lineage)
+    validate_vidu_s3_adapter_tensors(backbone, state)
     backbone.load_state_dict(state, strict=False)
 
 

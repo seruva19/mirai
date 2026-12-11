@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+import inspect
 from typing import Any
 
 from mirai.config.schema import TrainingConfig
@@ -161,12 +162,15 @@ def validate_runtime_compatibility(
     effective_entrypoint = (
         scoped_constructor_entrypoint if scoped_inference_constructor else normalized_entrypoint
     )
-    try:
-        errors = list(
-            provider.validate_runtime_compatibility(cfg, entrypoint=effective_entrypoint)
-        )
-    except TypeError:
-        errors = list(provider.validate_runtime_compatibility(cfg))
+    validator = provider.validate_runtime_compatibility
+    params = inspect.signature(validator).parameters
+    accepts_entrypoint = "entrypoint" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    if accepts_entrypoint:
+        errors = list(validator(cfg, entrypoint=effective_entrypoint))
+    else:
+        errors = list(validator(cfg))
     if errors:
         joined = "\n".join(f"- {message}" for message in errors)
         raise ValueError(

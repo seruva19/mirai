@@ -96,6 +96,7 @@ def _install_media_tool_mock(
     source_has_audio: bool,
     ffprobe_available: bool = True,
     remux_returncode: int = 0,
+    video_duration: str = "1.500000",
 ) -> list[list[str]]:
     calls: list[list[str]] = []
 
@@ -111,6 +112,8 @@ def _install_media_tool_mock(
         argv = [str(part) for part in command]
         calls.append(argv)
         if argv[0] == "ffprobe":
+            if "stream=duration" in argv or "format=duration" in argv:
+                return _completed(argv, 0, stdout=f"{video_duration}\n")
             return _completed(
                 argv,
                 0,
@@ -118,9 +121,11 @@ def _install_media_tool_mock(
             )
         if len(argv) > 1 and argv[1] == "-i":
             stderr = (
-                "Input #0, mov,mp4:\n  Stream #0:0: Video: h264\n  Stream #0:1: Audio: aac\n"
+                "Input #0, mov,mp4:\n"
+                "  Duration: 00:00:01.50, start: 0.000000\n"
+                "  Stream #0:0: Video: h264\n  Stream #0:1: Audio: aac\n"
                 if source_has_audio
-                else "Input #0, mov,mp4:\n  Stream #0:0: Video: h264\n"
+                else "Input #0, mov,mp4:\n  Duration: 00:00:01.50, start: 0.000000\n  Stream #0:0: Video: h264\n"
             )
             return _completed(argv, 1, stderr=stderr)
         Path(argv[-1]).write_bytes(b"remuxed-video")
@@ -140,8 +145,8 @@ def test_remux_input_audio_copies_source_audio(monkeypatch: pytest.MonkeyPatch, 
 
     assert _remux_input_audio(video, source) is True
 
-    probe, remux = calls
-    assert probe == [
+    audio_probe, duration_probe, remux = calls
+    assert audio_probe == [
         "ffprobe",
         "-v",
         "error",
@@ -152,6 +157,18 @@ def test_remux_input_audio_copies_source_audio(monkeypatch: pytest.MonkeyPatch, 
         "-of",
         "csv=p=0",
         str(source),
+    ]
+    assert duration_probe == [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=duration",
+        "-of",
+        "csv=p=0",
+        str(video),
     ]
     assert remux[:-1] == [
         "ffmpeg",
@@ -170,8 +187,10 @@ def test_remux_input_audio_copies_source_audio(monkeypatch: pytest.MonkeyPatch, 
         "copy",
         "-c:a",
         "copy",
-        "-shortest",
+        "-t",
+        "1.500000",
     ]
+    assert "-shortest" not in remux
     tmp_out = Path(remux[-1])
     assert tmp_out.parent == video.parent
     assert tmp_out.name.startswith(f".{video.stem}.audioremux.")
@@ -212,7 +231,7 @@ def test_remux_input_audio_uses_ffmpeg_probe_when_ffprobe_is_absent(
     assert _remux_input_audio(video, source) is True
 
     assert calls[0][:3] == ["ffmpeg", "-i", str(source)]
-    assert any("-map" in part for part in calls[1])
+    assert any("-map" in part for part in calls[-1])
     assert video.read_bytes() == b"remuxed-video"
 
 
@@ -405,11 +424,12 @@ def test_generate_preserves_input_audio_when_enabled(
     assert payload["audio_preserved"] is True
     assert (tmp_path / "output.mp4").read_bytes() == b"remuxed-video"
     assert calls[0][0] == "ffprobe"
-    remux = calls[1]
+    remux = calls[-1]
     assert remux[0] == "ffmpeg"
     assert remux[1:3] == ["-y", "-loglevel"]
-    for token in ("-c:v", "copy", "-c:a", "-shortest", "-map"):
+    for token in ("-c:v", "copy", "-c:a", "-t", "-map"):
         assert token in remux
+    assert "-shortest" not in remux
 
 
 def test_generate_soft_skips_source_without_audio(
@@ -603,3 +623,94 @@ def test_ffmpeg_fallback_ignores_audio_text_in_metadata(
     monkeypatch.setattr(session_module.subprocess, "run", run)
     assert _remux_input_audio(video, source) is False
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("out_name", ["clip.pt", "clip.mp4"])
+def test_generate_rejects_output_collision_with_source_before_writing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    out_name: str,
+) -> None:
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"original-source-with-audio")
+    latent = tmp_path / "latent.pt"
+    torch.save(torch.zeros(1), latent)
+    session = _decode_only_session(preserve_input_audio=True)
+
+    def forbid_decode(**kwargs):
+        del kwargs
+        raise AssertionError("decode_pipeline_media must not overwrite source on path collision")
+
+    monkeypatch.setattr(session_module, "decode_pipeline_media", forbid_decode)
+    monkeypatch.setattr(session_module, "runtime_policy_summary", lambda _cfg: {})
+    monkeypatch.setattr(
+        session_module,
+        "get_model_family_provider",
+        lambda _model_type: _AudioRemuxProvider(),
+    )
+
+    with pytest.raises(ValueError, match="cannot overwrite the source input_video"):
+        session.generate(
+            prompt="prompt",
+            negative_prompt="",
+            out_path=tmp_path / out_name,
+            input_video=str(source),
+            decode_latent=str(latent),
+            preserve_input_audio=True,
+            frames=2,
+            height=8,
+            width=8,
+            steps=1,
+            fps=24.0,
+        )
+
+    assert source.read_bytes() == b"original-source-with-audio"
+
+
+def test_remux_short_audio_preserves_all_generated_video_frames(tmp_path: Path) -> None:
+    import shutil
+
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if ffmpeg is None or ffprobe is None:
+        pytest.skip("ffmpeg/ffprobe unavailable")
+
+    generated = tmp_path / "generated.mp4"
+    short_source = tmp_path / "short_audio_source.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=8:d=2.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(generated),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=red:s=64x64:r=8:d=0.4",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            str(short_source),
+        ],
+        check=True,
+    )
+
+    assert _remux_input_audio(generated, short_source) is True
+
+    frames_out = subprocess.run(
+        [
+            ffprobe, "-v", "error",
+            "-select_streams", "v:0",
+            "-count_frames",
+            "-show_entries", "stream=nb_read_frames",
+            "-of", "csv=p=0",
+            str(generated),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert int(frames_out) == 16
