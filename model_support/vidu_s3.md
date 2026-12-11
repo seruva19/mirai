@@ -96,11 +96,21 @@ python scripts/infer.py \
   `memory.stream_disk_direct_shards = true` streams read-only mmap slices
   directly from the published safetensors shards without duplicating per-block
   files on disk.
-- **Measured single-GPU envelope (SM120):** End-to-end CLI run on a 33-frame
-  (9 latent chunks, 2 live FIFO KV-cache evictions) `384x384 -> 768x768 @ 24 fps`
-  clip with `stream_disk`, NF4 `T5Gemma-9B`, and `--refine` completes in
-  `238.1 s` at `13.21 GiB` peak NVML VRAM and `87.21 GiB` peak host VmHWM
-  (`14.5 s/chunk` Editing-Pro steady-state, `5.9 s/chunk` Refiner).
+- **Measured single-GPU inference envelopes:**
+  - *SM120 (`384x384 -> 768x768 @ 24 fps`, 33 frames / 9 latent chunks, 2 live
+    FIFO KV-cache evictions):* End-to-end CLI run with `stream_disk`, NF4
+    `T5Gemma-9B`, and `--refine` completes in `238.1 s` at `13.21 GiB` peak
+    NVML VRAM and `87.21 GiB` peak host VmHWM (`14.5 s/chunk` Editing-Pro
+    steady-state, `5.9 s/chunk` Refiner).
+  - *A100-SXM4-40GB / `83 GiB` host RAM (`stream_disk_direct_shards = true`):*
+    29-layer direct-shard mmap load completes in `3.53 s` cold (`0.34 s` warm)
+    with `0` materialized `block_*.safetensors` copies. On real `vidu_blocks.1`
+    (`576` tokens, 256 routed experts, top-8), the zero-sync grouped Triton MoE
+    fast path runs in `70.4 ms` vs `779.5 ms` reference (`11.07x`, `max_abs =
+    1.5e-5` BF16; `x_qkv` `max_abs = 0.0`). Full CLI inference with 2 reference
+    images, `--preserve-input-audio`, and `--refine` (`1664x960`, 9 frames)
+    peaks at `19.91 GiB` NVML VRAM and `57.74 GiB` host VmHWM while preserving
+    the source AAC audio track.
 
 ## Training
 
@@ -127,6 +137,15 @@ Experimental opt-in QLoRA-W4A8 adapter training is gated behind
   routed experts (`attention_only`, `attention_and_dense`, `all_with_experts`),
   and optional router LoRA via `adapter.train_router = true`. Trainable LoRA
   weights remain GPU-resident while frozen W4A8 blocks stream from disk.
+- **Measured 29-layer QLoRA envelope (A100-SXM4-40GB / `83 GiB` host RAM):**
+  Full 29-layer `euler_2step` training (`rank = 8`, `all_with_experts`,
+  `train_router = true`, `570` trainable tensors / `713.72M` parameters) over
+  `stream_disk_direct_shards = true` with `gradient_checkpointing = "standard"`
+  peaks at `15.90 GiB` NVML VRAM (`14.00 GiB` PyTorch allocated) and
+  `70.63 GiB` host VmHWM with `0` materialized per-block shard files and
+  `570/570` finite nonzero gradients across attention, dense, expert, and
+  router adapters. The saved adapter (`1361.5 MiB`) round-trips end-to-end
+  through `scripts/infer.py --adapter`.
 
 ## Model-specific features
 
