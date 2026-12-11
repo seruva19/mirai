@@ -972,7 +972,9 @@ class KvikioGdsReader:
                     try:
                         backend.cancel()
                     except BaseException as drain_error:
-                        self._quarantine_batch()
+                        self._quarantine_batch(
+                            tuple(slot.buffer for _, slot in slots if slot.buffer is not None)
+                        )
                         if not isinstance(drain_error, Exception):
                             raise
                         raise GdsUnavailableError("The cuFile batch queue could not be drained.") from drain_error
@@ -992,9 +994,15 @@ class KvikioGdsReader:
             self._read_seconds += time.perf_counter() - started
         return transfers
 
-    def _quarantine_batch(self) -> None:
+    def _quarantine_batch(self, extra_buffers: tuple[Any, ...] = ()) -> None:
         self._drain_failed = True
-        self._quarantined_buffers = tuple(slot.buffer for slot in self._slots if slot.buffer is not None)
+        seen: set[int] = set()
+        quarantined: list[Any] = []
+        for buf in (*(slot.buffer for slot in self._slots if slot.buffer is not None), *extra_buffers):
+            if id(buf) not in seen:
+                seen.add(id(buf))
+                quarantined.append(buf)
+        self._quarantined_buffers = tuple(quarantined)
         _GDS_DMA_QUARANTINE.append((
             self._batch_backend, self._batch_fds, self._slots, self._arena, self._quarantined_buffers,
         ))
