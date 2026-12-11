@@ -1447,6 +1447,7 @@ def test_johnson_two_stage_expert_order_minimizes_makespan() -> None:
 def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
     import collections
     import threading
+    import time
     from mirai.core.models.compressed_weights.packed.packed_contract import (
         COMPRESSED_WEIGHT_PACKED_STATE_SCHEMA_VERSION,
     )
@@ -1580,6 +1581,46 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
     reg_thread.join(timeout=2.0)
     assert not reg_thread.is_alive()
     assert reg_result["mapping"] == {10: 0, 11: 1}
+
+    # 2b. Unrelated stalled in-flight read + registration barrier never strands a cancelled post-barrier ticket.
+    bridge_stalled = _EdgeMockBridge(data)
+    bridge_stalled.release_gate = threading.Event()
+    ring_stalled = RollingIoUringMissRing(bridge=bridge_stalled, slot_count=2, slot_bytes=4096, device_id=22)
+    try:
+        stalled_buf = bytearray(4096)
+        t_stalled = ring_stalled.submit(fd=10, offset=0, read_bytes=4096, target=memoryview(stalled_buf))
+        deadline = time.monotonic() + 2.0
+        while not bridge_stalled.submissions and time.monotonic() < deadline:
+            threading.Event().wait(0.002)
+        assert len(bridge_stalled.submissions) == 1
+        reg_done: dict[str, object] = {}
+
+        def _run_stalled_reg() -> None:
+            reg_done["mapping"] = ring_stalled.register_files([10, 11])
+
+        stalled_reg_thread = threading.Thread(target=_run_stalled_reg, daemon=True)
+        stalled_reg_thread.start()
+        threading.Event().wait(0.02)
+        cancelled_buf = bytearray(4096)
+        with pytest.raises(ValueError, match="must be in 1..4096"):
+            ring_stalled.read_batch_rolling(
+                [
+                    (10, 4096, 4096, 0, memoryview(cancelled_buf)),
+                    (10, 0, 8192, 0, memoryview(bytearray(4096))),
+                ]
+            )
+        bridge_stalled.release_gate.set()
+        assert t_stalled.wait(timeout=2.0)[1] == 4096
+        assert bytes(stalled_buf) == data[:4096]
+        stalled_reg_thread.join(timeout=2.0)
+        assert not stalled_reg_thread.is_alive()
+        assert reg_done["mapping"] == {10: 0, 11: 1}
+        # Cancelled post-barrier ticket was never submitted and never mutated caller memory.
+        assert len(bridge_stalled.submissions) == 1
+        assert bytes(cancelled_buf) == b"\x00" * 4096
+    finally:
+        bridge_stalled.release_gate.set()
+        ring_stalled.close()
     # 3. Retryable and concurrent close(): first close quarantines under lease; concurrent retries close handle once.
     lease2 = ring_batch.submit(fd=10, offset=0, read_bytes=4096)
     lease2.wait(timeout=2.0)

@@ -200,6 +200,7 @@ class RollingReadTicket:
         self._done = threading.Event()
         self._settled = threading.Event()
         self._cancelled = threading.Event()
+        self._state = "queued"
         self._error: BaseException | None = None
         self._result_bytes = 0
         self._slot_index: int | None = None
@@ -210,10 +211,25 @@ class RollingReadTicket:
 
     def cancel(self) -> None:
         self._cancelled.set()
+        settle_now = False
         with self._lock:
             if not self._done.is_set():
                 self._error = RollingReadCancelledError("Rolling io_uring read was cancelled.")
                 self._done.set()
+            if self._state == "queued":
+                self._state = "cancelled"
+                settle_now = True
+        if settle_now:
+            self._settled.set()
+
+    def _claim_for_submit(self) -> bool:
+        with self._lock:
+            if self._state != "queued" or self._cancelled.is_set():
+                self._state = "cancelled"
+                self._settled.set()
+                return False
+            self._state = "in_flight"
+            return True
 
     @property
     def cancelled(self) -> bool:
@@ -236,6 +252,7 @@ class RollingReadTicket:
         finish_fence: Any = None
         should_finish_immediately = False
         with self._lock:
+            self._state = "completed"
             if self._cancelled.is_set() or self._released:
                 should_finish_immediately = True
                 finish_fence = self._early_fence if self._released else None
@@ -261,6 +278,7 @@ class RollingReadTicket:
 
     def _complete_err(self, error: BaseException) -> None:
         with self._lock:
+            self._state = "failed"
             if self._error is None:
                 self._error = error
             self._done.set()
@@ -823,36 +841,35 @@ class RollingIoUringMissRing:
 
     def _run_loop(self) -> None:
         backlog: deque[RollingReadTicket] = deque()
-        pending_queue: deque[RollingReadTicket | _RegisterFilesRequest | None] = deque()
         pending_reg: _RegisterFilesRequest | None = None
         stopping = False
         try:
             while True:
                 self._poll_fenced_slots()
-                # Always drain _pending into pending_queue so cancelled tickets behind a
-                # register_files barrier or shutdown sentinel still settle immediately.
-                while True:
+                # Drain newly submitted work until a register_files barrier or shutdown sentinel.
+                # Unsubmitted cancelled tickets settle immediately in O(1) inside cancel(), so
+                # we do not need to drain or rescan items queued behind a registration barrier.
+                while pending_reg is None and not stopping:
                     try:
-                        if (
-                            not backlog
-                            and not pending_queue
-                            and pending_reg is None
-                            and not stopping
-                            and self._inflight_count == 0
-                        ):
+                        if not backlog and self._inflight_count == 0:
                             item = self._pending.get(timeout=0.05)
                         else:
                             item = self._pending.get_nowait()
                     except queue.Empty:
                         break
-                    if isinstance(item, RollingReadTicket) and item.cancelled:
+                    if item is None:
+                        stopping = True
+                        break
+                    if isinstance(item, _RegisterFilesRequest):
+                        pending_reg = item
+                        break
+                    if item.cancelled:
                         self._cancelled_ops += 1
                         item._mark_settled()
                         continue
-                    pending_queue.append(item)
+                    backlog.append(item)
 
-                # Settle cancelled tickets in both backlog and post-barrier pending_queue
-                # immediately, regardless of slot availability or registration barriers.
+                # Drop cancelled backlog tickets so they never block pending_reg or shutdown.
                 if backlog:
                     kept: deque[RollingReadTicket] = deque()
                     while backlog:
@@ -863,31 +880,6 @@ class RollingIoUringMissRing:
                         else:
                             kept.append(queued)
                     backlog = kept
-                if pending_queue:
-                    kept_pending: deque[RollingReadTicket | _RegisterFilesRequest | None] = deque()
-                    while pending_queue:
-                        queued_item = pending_queue.popleft()
-                        if isinstance(queued_item, RollingReadTicket) and queued_item.cancelled:
-                            self._cancelled_ops += 1
-                            queued_item._mark_settled()
-                        else:
-                            kept_pending.append(queued_item)
-                    pending_queue = kept_pending
-
-                # Advance pending_queue into backlog until the next barrier or shutdown sentinel.
-                while pending_reg is None and not stopping and pending_queue:
-                    next_item = pending_queue.popleft()
-                    if next_item is None:
-                        stopping = True
-                        break
-                    if isinstance(next_item, _RegisterFilesRequest):
-                        pending_reg = next_item
-                        break
-                    if next_item.cancelled:
-                        self._cancelled_ops += 1
-                        next_item._mark_settled()
-                        continue
-                    backlog.append(next_item)
 
                 # Submit as many queued requests as we have free slots (no wave barrier).
                 while backlog:
@@ -896,11 +888,10 @@ class RollingIoUringMissRing:
                             break
                         slot_idx = self._free_slots.popleft()
                     ticket = backlog.popleft()
-                    if ticket.cancelled:
+                    if not ticket._claim_for_submit():
                         self._cancelled_ops += 1
                         with self._state_lock:
                             self._free_slots.append(slot_idx)
-                        ticket._mark_settled()
                         continue
                     self._submit_ticket(ticket, slot_idx)
 
@@ -915,18 +906,17 @@ class RollingIoUringMissRing:
                 elif stopping and not backlog:
                     self._drain_fenced_slots(timeout=4.0)
                     break
-                elif backlog or pending_reg is not None or pending_queue:
+                elif backlog:
                     # Waiting on GPU consumer release fences for leased slots.
                     threading.Event().wait(0.001)
         except BaseException as exc:
-            self._fail_all_work(exc, backlog, pending_reg, pending_queue)
+            self._fail_all_work(exc, backlog, pending_reg)
 
     def _fail_all_work(
         self,
         error: BaseException,
         backlog: deque[RollingReadTicket],
         pending_reg: _RegisterFilesRequest | None = None,
-        pending_queue: deque[RollingReadTicket | _RegisterFilesRequest | None] | None = None,
     ) -> None:
         tickets_to_fail: list[RollingReadTicket] = []
         regs_to_fail: list[_RegisterFilesRequest] = []
@@ -934,13 +924,6 @@ class RollingIoUringMissRing:
             regs_to_fail.append(pending_reg)
         while backlog:
             tickets_to_fail.append(backlog.popleft())
-        if pending_queue is not None:
-            while pending_queue:
-                queued_item = pending_queue.popleft()
-                if isinstance(queued_item, RollingReadTicket):
-                    tickets_to_fail.append(queued_item)
-                elif isinstance(queued_item, _RegisterFilesRequest):
-                    regs_to_fail.append(queued_item)
         with self._state_lock:
             if self._failed is None:
                 self._failed = error
