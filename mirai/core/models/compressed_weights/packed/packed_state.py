@@ -6,8 +6,9 @@ import copy
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from mirai.core.lineage import sha256_file
 from mirai.core.moe.storage.aliases import logical_to_physical_from_manifest_spec
@@ -1246,11 +1247,13 @@ def save_compressed_weights_packed_state(
     *,
     metadata: Mapping[str, str] | None = None,
     storage_alignment_bytes: int = 0,
+    shard_roots: Sequence[tuple[Path | str, int]] | str | None = None,
 ) -> Path:
     inventory, manifest = _packed_state_inventory(root)
     return save_compressed_weights_packed_tensors(
         path, dict(inventory), manifest, metadata=metadata,
         storage_alignment_bytes=storage_alignment_bytes,
+        shard_roots=shard_roots,
     )
 
 def save_compressed_weights_packed_tensors(
@@ -1260,6 +1263,7 @@ def save_compressed_weights_packed_tensors(
     *,
     metadata: Mapping[str, str] | None = None,
     storage_alignment_bytes: int = 0,
+    shard_roots: Sequence[tuple[Path | str, int]] | str | None = None,
 ) -> Path:
     try:
         from safetensors.torch import save_file
@@ -1306,7 +1310,22 @@ def save_compressed_weights_packed_tensors(
         current_bytes += tensor_bytes
     if current:
         partitions.append(current)
-    if len(partitions) <= 1:
+    parsed_roots = None
+    if shard_roots is not None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_layout import (
+            parse_shard_roots,
+            plan_asymmetric_shard_roots,
+        )
+
+        parsed_roots = parse_shard_roots(shard_roots)
+        total_weight = sum(weight for _root, weight in parsed_roots)
+        # Ensure multi-root asymmetric striping splits across roots even when total size fits in one shard.
+        if len(parsed_roots) > 1 and len(partitions) < total_weight and len(inventory) >= 2:
+            target_shards = min(len(inventory), max(len(parsed_roots), total_weight))
+            partitions = [[] for _ in range(target_shards)]
+            for idx, (key, _tensor) in enumerate(inventory):
+                partitions[idx % target_shards].append(key)
+    if len(partitions) <= 1 and parsed_roots is None:
         tensors = {key: tensor.detach().to(device="cpu").contiguous()
                    for key, tensor in inventory}
         save_safetensors_with_storage_alignment(
@@ -1315,11 +1334,21 @@ def save_compressed_weights_packed_tensors(
         return output
     shard_count = len(partitions)
     weight_map: dict[str, str] = {}
+    shard_locations: dict[str, str] = {}
     stem = output.name.removesuffix(".safetensors")
     tensor_by_key = dict(inventory)
-    for shard_index, keys in enumerate(partitions, start=1):
-        shard_name = f"{stem}-{shard_index:05d}-of-{shard_count:05d}.safetensors"
-        shard_path = output.with_name(shard_name)
+    shard_names = [
+        f"{stem}-{shard_index:05d}-of-{shard_count:05d}.safetensors"
+        for shard_index in range(1, shard_count + 1)
+    ]
+    root_assignments = (
+        plan_asymmetric_shard_roots(shard_names, parsed_roots)
+        if parsed_roots is not None
+        else {}
+    )
+    for shard_index, (shard_name, keys) in enumerate(zip(shard_names, partitions, strict=True), start=1):
+        physical_path = root_assignments.get(shard_name, output.with_name(shard_name))
+        physical_path.parent.mkdir(parents=True, exist_ok=True)
         shard_tensors = {
             key: tensor_by_key[key].detach().to(device="cpu").contiguous()
             for key in keys
@@ -1327,15 +1356,26 @@ def save_compressed_weights_packed_tensors(
         save_safetensors_with_storage_alignment(
             save_file,
             shard_tensors,
-            shard_path,
+            physical_path,
             metadata=(payload_metadata if shard_index == 1 else None),
             alignment_bytes=storage_alignment_bytes,
         )
+        if parsed_roots is not None:
+            shard_locations[shard_name] = str(physical_path.resolve())
+            link_path = output.with_name(shard_name)
+            if link_path.resolve() != physical_path.resolve():
+                try:
+                    if link_path.exists() or link_path.is_symlink():
+                        link_path.unlink()
+                    os.symlink(physical_path.resolve(), link_path)
+                except OSError:
+                    # Platforms without symlink privilege rely on shard_locations in .index.json.
+                    pass
         for key in keys:
             weight_map[key] = shard_name
         del shard_tensors
     index_path = output.with_name(output.name + ".index.json")
-    index_payload = {
+    index_payload: dict[str, Any] = {
         "format": "mirai.compressed_weights.sharded_safetensors",
         "metadata": {
             **{str(k): str(v) for k, v in dict(metadata or {}).items()},
@@ -1351,6 +1391,9 @@ def save_compressed_weights_packed_tensors(
         },
         "weight_map": weight_map,
     }
+    if parsed_roots is not None:
+        index_payload["shard_roots"] = [[str(root), weight] for root, weight in parsed_roots]
+        index_payload["shard_locations"] = shard_locations
     index_path.write_text(json.dumps(index_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return index_path
 
@@ -1386,10 +1429,15 @@ def packed_artifact_fingerprint(path: str | Path) -> str:
     digest.update(b"\0")
     digest.update(sha256_file(artifact).encode("ascii"))
     digest.update(b"\0")
+    shard_locations = payload.get("shard_locations")
+    if not isinstance(shard_locations, Mapping):
+        shard_locations = None
+    from mirai.core.models.compressed_weights.packed.packed_stream_layout import (
+        resolve_indexed_shard_path,
+    )
+
     for shard_name in shard_names:
-        if Path(shard_name).name != shard_name:
-            raise ValueError("Packed artifact shard names must be local filenames.")
-        shard = artifact.with_name(shard_name)
+        shard = resolve_indexed_shard_path(artifact.parent, shard_name, shard_locations)
         if not shard.is_file():
             raise FileNotFoundError(f"Packed artifact shard was not found: {shard}.")
         digest.update(shard_name.encode("utf-8"))

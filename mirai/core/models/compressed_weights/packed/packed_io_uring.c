@@ -33,6 +33,9 @@ struct mirai_ring {
     size_t batch_map_bytes;
     uint32_t fixed_slots;
     uint32_t queue_depth;
+    int external_slots;
+    int buffers_registered;
+    uint32_t registered_fd_count;
 };
 
 struct mirai_uring_read_op {
@@ -43,6 +46,12 @@ struct mirai_uring_read_op {
     int32_t result;
     uint16_t ioprio;
     uint16_t slot_index;
+};
+
+struct mirai_uring_cqe_item {
+    uint64_t user_data;
+    int32_t result;
+    uint32_t flags;
 };
 
 static uint16_t packed_ioprio(uint16_t packed)
@@ -94,6 +103,7 @@ static int open_ring(void **result, int fixed, int sqpoll, int hugepages)
             else {
                 state->fixed_buffer = buffer;
                 state->fixed_buffer_bytes = MIRAI_FIXED_BYTES;
+                state->buffers_registered = 1;
             }
         }
         if (rc < 0) {
@@ -184,6 +194,7 @@ int mirai_uring_open_batched(
                 state->batch_slot_bytes = stride;
                 state->batch_map_bytes = bytes;
                 state->fixed_slots = fixed_slots;
+                state->buffers_registered = 1;
             }
         }
         if (rc < 0) {
@@ -376,14 +387,205 @@ int mirai_uring_read_batch(void *handle, struct mirai_uring_read_op *ops, uint32
     return 0;
 }
 
+int mirai_uring_open_rolling(
+    void **result,
+    uint32_t queue_depth,
+    int sqpoll,
+    void *external_base,
+    uint32_t slot_count,
+    size_t slot_stride)
+{
+    if (result == NULL)
+        return -EINVAL;
+    uint32_t depth = queue_depth;
+    if (depth < 2)
+        depth = 2;
+    if (depth > MIRAI_MAX_QUEUE_DEPTH)
+        depth = MIRAI_MAX_QUEUE_DEPTH;
+    if (slot_count > MIRAI_MAX_QUEUE_DEPTH)
+        return -EINVAL;
+    if (slot_count > 0 && (external_base == NULL || slot_stride == 0))
+        return -EINVAL;
+    if (slot_count > 0 && slot_stride > SIZE_MAX / (size_t)slot_count)
+        return -EINVAL;
+
+    struct mirai_ring *state = calloc(1, sizeof(*state));
+    if (state == NULL)
+        return -ENOMEM;
+    struct io_uring_params params = {0};
+    if (sqpoll) {
+        params.flags = IORING_SETUP_SQPOLL;
+        params.sq_thread_idle = 1000;
+    }
+    int rc = io_uring_queue_init_params(depth, &state->ring, &params);
+    if (rc < 0) {
+        free(state);
+        return rc;
+    }
+    state->ready = 1;
+    state->queue_depth = depth;
+    if (sqpoll && !(params.features & IORING_FEAT_SQPOLL_NONFIXED)) {
+        io_uring_queue_exit(&state->ring);
+        free(state);
+        return -EOPNOTSUPP;
+    }
+    if (slot_count > 0) {
+        struct iovec *iov = calloc(slot_count, sizeof(*iov));
+        if (iov == NULL) {
+            io_uring_queue_exit(&state->ring);
+            free(state);
+            return -ENOMEM;
+        }
+        for (uint32_t index = 0; index < slot_count; index++) {
+            iov[index].iov_base = (char *)external_base + (size_t)index * slot_stride;
+            iov[index].iov_len = slot_stride;
+        }
+        rc = io_uring_register_buffers(&state->ring, iov, slot_count);
+        free(iov);
+        if (rc < 0) {
+            io_uring_queue_exit(&state->ring);
+            free(state);
+            return rc;
+        }
+        state->batch_slots = external_base;
+        state->batch_slot_bytes = slot_stride;
+        state->batch_map_bytes = slot_stride * (size_t)slot_count;
+        state->fixed_slots = slot_count;
+        state->external_slots = 1;
+        state->buffers_registered = 1;
+    }
+    *result = state;
+    return 0;
+}
+
+int mirai_uring_register_files(void *handle, const int *fds, uint32_t count)
+{
+    struct mirai_ring *state = handle;
+    if (state == NULL || !state->ready)
+        return -EIO;
+    if (count > 0 && fds == NULL)
+        return -EINVAL;
+    if (state->registered_fd_count > 0) {
+        int urc = io_uring_unregister_files(&state->ring);
+        if (urc < 0)
+            return urc;
+        state->registered_fd_count = 0;
+    }
+    if (count == 0)
+        return 0;
+    int rc = io_uring_register_files(&state->ring, fds, count);
+    if (rc == 0)
+        state->registered_fd_count = count;
+    return rc;
+}
+
+int mirai_uring_submit_one(
+    void *handle,
+    int fd_or_index,
+    int use_fixed_file,
+    void *buffer,
+    uint32_t length,
+    uint64_t offset,
+    uint16_t slot_index,
+    int use_fixed_buf,
+    uint16_t ioprio,
+    uint64_t user_data)
+{
+    struct mirai_ring *state = handle;
+    if (state == NULL || !state->ready)
+        return -EIO;
+    if (fd_or_index < 0 || buffer == NULL || length == 0)
+        return -EINVAL;
+    if (use_fixed_file && (uint32_t)fd_or_index >= state->registered_fd_count)
+        return -EINVAL;
+    if (use_fixed_buf) {
+        if (state->batch_slots == NULL || slot_index >= state->fixed_slots)
+            return -EINVAL;
+        uintptr_t base = (uintptr_t)mirai_uring_fixed_slot(handle, slot_index);
+        uintptr_t address = (uintptr_t)buffer;
+        if (address < base || address - base > state->batch_slot_bytes
+                || (size_t)length > state->batch_slot_bytes - (address - base))
+            return -EINVAL;
+    }
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&state->ring);
+    if (sqe == NULL)
+        return -EBUSY;
+    if (use_fixed_buf)
+        io_uring_prep_read_fixed(sqe, fd_or_index, buffer, length, offset, slot_index);
+    else
+        io_uring_prep_read(sqe, fd_or_index, buffer, length, offset);
+    if (use_fixed_file)
+        sqe->flags |= IOSQE_FIXED_FILE;
+    sqe->user_data = user_data;
+    if (ioprio != 0)
+        sqe->ioprio = packed_ioprio(ioprio);
+    int rc = io_uring_submit(&state->ring);
+    if (rc < 0) {
+        io_uring_queue_exit(&state->ring);
+        state->ready = 0;
+    }
+    return rc;
+}
+
+int mirai_uring_reap_cqes(
+    void *handle,
+    struct mirai_uring_cqe_item *out,
+    uint32_t max_count,
+    int wait_min)
+{
+    struct mirai_ring *state = handle;
+    if (state == NULL || !state->ready)
+        return -EIO;
+    if (max_count == 0)
+        return 0;
+    if (out == NULL)
+        return -EINVAL;
+    uint32_t reaped = 0;
+    if (wait_min > 0) {
+        struct io_uring_cqe *cqe = NULL;
+        int rc;
+        do {
+            rc = io_uring_wait_cqe(&state->ring, &cqe);
+        } while (rc == -EINTR);
+        if (rc < 0)
+            return rc;
+        out[reaped].user_data = cqe->user_data;
+        out[reaped].result = cqe->res;
+        out[reaped].flags = cqe->flags;
+        io_uring_cqe_seen(&state->ring, cqe);
+        reaped++;
+    }
+    while (reaped < max_count) {
+        struct io_uring_cqe *cqe = NULL;
+        int rc = io_uring_peek_cqe(&state->ring, &cqe);
+        if (rc == -EAGAIN || cqe == NULL)
+            break;
+        if (rc < 0)
+            return reaped > 0 ? (int)reaped : rc;
+        out[reaped].user_data = cqe->user_data;
+        out[reaped].result = cqe->res;
+        out[reaped].flags = cqe->flags;
+        io_uring_cqe_seen(&state->ring, cqe);
+        reaped++;
+    }
+    return (int)reaped;
+}
+
 void mirai_uring_close(void *handle)
 {
     struct mirai_ring *state = handle;
-    if (state->ready)
+    if (state == NULL)
+        return;
+    if (state->ready) {
+        if (state->registered_fd_count > 0)
+            io_uring_unregister_files(&state->ring);
+        if (state->buffers_registered)
+            io_uring_unregister_buffers(&state->ring);
         io_uring_queue_exit(&state->ring);
+    }
     if (state->fixed_buffer != NULL)
         munmap(state->fixed_buffer, state->fixed_buffer_bytes);
-    if (state->batch_slots != NULL)
+    if (state->batch_slots != NULL && !state->external_slots)
         munmap(state->batch_slots, state->batch_map_bytes);
     free(state);
 }

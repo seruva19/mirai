@@ -7,10 +7,13 @@ import errno
 import io
 import mmap
 import os
+import queue
 import sys
 import threading
-from collections.abc import Iterator, Sequence
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -109,6 +112,715 @@ class MiraiUringReadOp(ctypes.Structure):
         ("ioprio", ctypes.c_uint16),
         ("slot_index", ctypes.c_uint16),
     ]
+
+
+class MiraiUringCqeItem(ctypes.Structure):
+    _fields_ = [
+        ("user_data", ctypes.c_uint64),
+        ("result", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
+_ROLLING_SLOT_INDEX_MASK = 0xFFFF
+_ROLLING_GEN_SHIFT = 16
+_ROLLING_GEN_MASK = (1 << 48) - 1
+_DEFAULT_MAX_ROLLING_RING_BYTES = 4 * 1024 * 1024 * 1024
+
+
+def encode_rolling_user_data(slot_index: int, generation: int) -> int:
+    if not 0 <= slot_index <= _ROLLING_SLOT_INDEX_MASK:
+        raise ValueError(f"Rolling slot index out of 16-bit range: {slot_index}.")
+    gen = int(generation) & _ROLLING_GEN_MASK
+    if gen == 0:
+        gen = 1
+    return (gen << _ROLLING_GEN_SHIFT) | (int(slot_index) & _ROLLING_SLOT_INDEX_MASK)
+
+
+def decode_rolling_user_data(user_data: int) -> tuple[int, int]:
+    slot_index = int(user_data) & _ROLLING_SLOT_INDEX_MASK
+    generation = (int(user_data) >> _ROLLING_GEN_SHIFT) & _ROLLING_GEN_MASK
+    return slot_index, generation
+
+
+@dataclass
+class _RollingSlot:
+    index: int
+    view: memoryview
+    address: int
+    in_flight: bool = False
+    leased: bool = False
+    generation: int = 0
+    expected_bytes: int = 0
+    payload_offset: int = 0
+    payload_bytes: int = 0
+    ticket: RollingReadTicket | None = None
+    release_fence: Any = None
+
+
+class RollingReadCancelledError(RuntimeError):
+    """Raised when a queued or in-flight rolling read is cancelled."""
+
+
+class RollingReadTicket:
+    """Async completion handle for one slot-backed rolling io_uring read."""
+
+    def __init__(
+        self,
+        ring: RollingIoUringMissRing,
+        *,
+        fd: int,
+        offset: int,
+        read_bytes: int,
+        payload_offset: int,
+        payload_bytes: int,
+        priority: str,
+        target: memoryview | None = None,
+        on_complete: Callable[[memoryview, int], None] | None = None,
+    ) -> None:
+        self._ring = ring
+        self.fd = int(fd)
+        self.offset = int(offset)
+        self.read_bytes = int(read_bytes)
+        self.payload_offset = int(payload_offset)
+        self.payload_bytes = int(payload_bytes)
+        self.priority = priority
+        self.target = target
+        self.on_complete = on_complete
+        self._done = threading.Event()
+        self._cancelled = threading.Event()
+        self._error: BaseException | None = None
+        self._result_bytes = 0
+        self._slot_index: int | None = None
+        self._slot_generation: int = 0
+        self._payload_view: memoryview | None = None
+        self._released = False
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+        if not self._done.is_set():
+            self._error = RollingReadCancelledError("Rolling io_uring read was cancelled.")
+            self._done.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def _complete_ok(
+        self,
+        *,
+        slot_index: int,
+        generation: int,
+        read_bytes: int,
+        payload_view: memoryview | None,
+    ) -> None:
+        if self._cancelled.is_set():
+            # Slot was cancelled while in flight; release immediately without waking error overwrite.
+            self._ring._finish_slot_lease(slot_index, generation, fence=None)
+            return
+        self._slot_index = slot_index
+        self._slot_generation = generation
+        self._result_bytes = read_bytes
+        self._payload_view = payload_view
+        self._done.set()
+
+    def _complete_err(self, error: BaseException) -> None:
+        if self._error is None:
+            self._error = error
+        self._done.set()
+
+    def wait(self, timeout: float | None = None) -> tuple[memoryview | None, int]:
+        if not self._done.wait(timeout=timeout):
+            raise TimeoutError("Timed out waiting for rolling io_uring read completion.")
+        if self._error is not None:
+            raise self._error
+        return self._payload_view, self._result_bytes
+
+    def release(self, fence: Any = None) -> None:
+        if self._released:
+            return
+        self._released = True
+        if self._payload_view is not None:
+            try:
+                self._payload_view.release()
+            except ValueError:
+                pass
+            self._payload_view = None
+        if self._slot_index is not None:
+            self._ring._finish_slot_lease(self._slot_index, self._slot_generation, fence=fence)
+
+
+class RollingIoUringMissRing:
+    """Bounded dual-registered rolling io_uring miss ring with generation tags.
+
+    Eliminates wave-wide ring barriers by running a single submitter/reaper
+    thread over a bounded ring of aligned slots registered with io_uring
+    (and optionally CUDA-pinned for zero-CPU-copy NVMe -> pinned -> H2D).
+    """
+
+    def __init__(
+        self,
+        *,
+        bridge: Any,
+        slot_count: int = 32,
+        slot_bytes: int = 2 * 1024 * 1024,
+        alignment: int = 4096,
+        max_ring_bytes: int = _DEFAULT_MAX_ROLLING_RING_BYTES,
+        sqpoll: bool = False,
+        dual_register_cuda: bool = False,
+        device_id: int = 0,
+    ) -> None:
+        if slot_count < 2 or slot_count > 256:
+            raise ValueError("Rolling io_uring slot_count must be between 2 and 256.")
+        if slot_bytes <= 0 or alignment <= 0:
+            raise ValueError("Rolling io_uring slot_bytes and alignment must be positive.")
+        stride = ((int(slot_bytes) + int(alignment) - 1) // int(alignment)) * int(alignment)
+        total_bytes = stride * int(slot_count)
+        if total_bytes > int(max_ring_bytes):
+            raise ValueError(
+                f"Rolling io_uring ring bytes ({total_bytes}) exceeds bound ({max_ring_bytes})."
+            )
+        self._bridge = bridge
+        self.device_id = int(device_id)
+        self.slot_count = int(slot_count)
+        self.slot_bytes = int(stride)
+        self.alignment = int(alignment)
+        self.ring_bytes = int(total_bytes)
+        self._sqpoll = bool(sqpoll)
+        self._dual_registered_cuda = False
+        self._pinned_tensor: Any = None
+        self._slab: mmap.mmap | None = None
+        self._slab_view: memoryview | None = None
+        self._base_address = 0
+        self._handle: Any = None
+        self._fixed_fds: dict[int, int] = {}
+        self._fd_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._closed = False
+        self._pending: queue.SimpleQueue[RollingReadTicket | None] = queue.SimpleQueue()
+        self._free_slots: deque[int] = deque(range(self.slot_count))
+        self._fenced_slots: deque[tuple[int, Any]] = deque()
+        self._inflight_count = 0
+        self._submitted_ops = 0
+        self._completed_ops = 0
+        self._cancelled_ops = 0
+        self._stale_cqes = 0
+        self._short_read_errors = 0
+        self._generation_counter = 0
+
+        self._allocate_backing(dual_register_cuda=dual_register_cuda)
+        self._open_bridge_ring()
+        self._slots = self._build_slots()
+        self._worker = threading.Thread(
+            target=self._run_loop,
+            name=f"mirai-uring-dev-{self.device_id}",
+            daemon=True,
+        )
+        self._worker.start()
+
+    def _allocate_backing(self, *, dual_register_cuda: bool) -> None:
+        if dual_register_cuda:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    pad = self.alignment
+                    raw = torch.empty(
+                        self.ring_bytes + pad, dtype=torch.uint8, pin_memory=True
+                    )
+                    offset = (-int(raw.data_ptr())) % self.alignment
+                    aligned = raw.narrow(0, offset, self.ring_bytes)
+                    self._pinned_tensor = raw
+                    self._slab_view = memoryview(aligned.numpy()).cast("B")
+                    self._base_address = int(aligned.data_ptr())
+                    self._dual_registered_cuda = True
+                    return
+            except Exception:
+                pass
+        padding = 0 if mmap.PAGESIZE % self.alignment == 0 else self.alignment - 1
+        slab = mmap.mmap(-1, self.ring_bytes + padding)
+        raw_view = memoryview(slab)
+        start = (-buffer_address(raw_view)) % self.alignment
+        self._slab = slab
+        self._slab_view = raw_view[start : start + self.ring_bytes]
+        self._base_address = buffer_address(self._slab_view)
+        raw_view.release()
+
+    def _open_bridge_ring(self) -> None:
+        if isinstance(self._bridge, ctypes.CDLL):
+            open_rolling = self._bridge.mirai_uring_open_rolling
+            open_rolling.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_uint32,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_size_t,
+            ]
+            open_rolling.restype = ctypes.c_int
+            reg_files = self._bridge.mirai_uring_register_files
+            reg_files.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_uint32,
+            ]
+            reg_files.restype = ctypes.c_int
+            submit_one = self._bridge.mirai_uring_submit_one
+            submit_one.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_uint16,
+                ctypes.c_int,
+                ctypes.c_uint16,
+                ctypes.c_uint64,
+            ]
+            submit_one.restype = ctypes.c_int
+            reap_cqes = self._bridge.mirai_uring_reap_cqes
+            reap_cqes.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(MiraiUringCqeItem),
+                ctypes.c_uint32,
+                ctypes.c_int,
+            ]
+            reap_cqes.restype = ctypes.c_int
+            close_fn = self._bridge.mirai_uring_close
+            close_fn.argtypes = [ctypes.c_void_p]
+            close_fn.restype = None
+            handle = ctypes.c_void_p()
+            rc = open_rolling(
+                ctypes.byref(handle),
+                self.slot_count,
+                int(self._sqpoll),
+                ctypes.c_void_p(self._base_address),
+                self.slot_count,
+                self.slot_bytes,
+            )
+            if rc < 0:
+                self._release_backing()
+                raise OSError(-rc, f"io_uring rolling initialization failed: {os.strerror(-rc)}")
+            self._handle = handle
+        else:
+            handle = self._bridge.open_rolling(
+                queue_depth=self.slot_count,
+                sqpoll=self._sqpoll,
+                external_base=self._base_address,
+                slot_count=self.slot_count,
+                slot_stride=self.slot_bytes,
+            )
+            self._handle = handle
+
+    def _build_slots(self) -> list[_RollingSlot]:
+        assert self._slab_view is not None
+        slots: list[_RollingSlot] = []
+        for idx in range(self.slot_count):
+            start = idx * self.slot_bytes
+            view = self._slab_view[start : start + self.slot_bytes]
+            slots.append(_RollingSlot(index=idx, view=view, address=self._base_address + start))
+        return slots
+
+    def register_files(self, fds: Sequence[int]) -> dict[int, int]:
+        unique_fds = list(dict.fromkeys(int(fd) for fd in fds))
+        with self._fd_lock:
+            if isinstance(self._bridge, ctypes.CDLL):
+                arr = (ctypes.c_int * len(unique_fds))(*unique_fds)
+                rc = self._bridge.mirai_uring_register_files(self._handle, arr, len(unique_fds))
+                if rc < 0:
+                    raise OSError(-rc, f"io_uring register_files failed: {os.strerror(-rc)}")
+            elif hasattr(self._bridge, "register_files"):
+                self._bridge.register_files(self._handle, unique_fds)
+            self._fixed_fds = {fd: idx for idx, fd in enumerate(unique_fds)}
+            return dict(self._fixed_fds)
+
+    def submit(
+        self,
+        *,
+        fd: int,
+        offset: int,
+        read_bytes: int,
+        payload_offset: int = 0,
+        payload_bytes: int | None = None,
+        priority: str = "high",
+        target: memoryview | None = None,
+        on_complete: Callable[[memoryview, int], None] | None = None,
+    ) -> RollingReadTicket:
+        if self._closed:
+            raise RuntimeError("Rolling io_uring miss ring is closed.")
+        if priority not in {"high", "low"}:
+            raise ValueError("Rolling read priority must be 'high' or 'low'.")
+        if read_bytes <= 0 or read_bytes > self.slot_bytes:
+            raise ValueError(
+                f"Rolling read length ({read_bytes}) must be in 1..{self.slot_bytes}."
+            )
+        pbytes = read_bytes - payload_offset if payload_bytes is None else int(payload_bytes)
+        if payload_offset < 0 or pbytes < 0 or payload_offset + pbytes > read_bytes:
+            raise ValueError("Rolling read payload window lies outside read_bytes.")
+        ticket = RollingReadTicket(
+            self,
+            fd=fd,
+            offset=offset,
+            read_bytes=read_bytes,
+            payload_offset=payload_offset,
+            payload_bytes=pbytes,
+            priority=priority,
+            target=target,
+            on_complete=on_complete,
+        )
+        self._pending.put(ticket)
+        return ticket
+
+    def read_batch_rolling(
+        self,
+        requests: Sequence[tuple[int, int, int, int, memoryview]],
+        *,
+        priority: str = "high",
+    ) -> list[int]:
+        """Submit ``(fd, file_offset, read_bytes, payload_offset, target)`` without wave locks."""
+        tickets = [
+            self.submit(
+                fd=fd,
+                offset=file_offset,
+                read_bytes=read_bytes,
+                payload_offset=payload_offset,
+                payload_bytes=len(target),
+                priority=priority,
+                target=target,
+            )
+            for fd, file_offset, read_bytes, payload_offset, target in requests
+        ]
+        results: list[int] = []
+        for ticket in tickets:
+            _view, count = ticket.wait()
+            results.append(count)
+        return results
+
+    def _finish_slot_lease(self, slot_index: int, generation: int, *, fence: Any = None) -> None:
+        with self._state_lock:
+            slot = self._slots[slot_index]
+            if slot.generation != generation or not slot.leased:
+                return
+            slot.leased = False
+            if fence is not None and not fence.query():
+                slot.release_fence = fence
+                self._fenced_slots.append((slot_index, fence))
+            else:
+                slot.release_fence = None
+                self._free_slots.append(slot_index)
+
+    def _poll_fenced_slots(self) -> None:
+        with self._state_lock:
+            remaining = len(self._fenced_slots)
+            for _ in range(remaining):
+                slot_index, fence = self._fenced_slots.popleft()
+                if fence.query():
+                    self._slots[slot_index].release_fence = None
+                    self._free_slots.append(slot_index)
+                else:
+                    self._fenced_slots.append((slot_index, fence))
+
+    def _next_generation(self) -> int:
+        self._generation_counter = (self._generation_counter + 1) & _ROLLING_GEN_MASK
+        if self._generation_counter == 0:
+            self._generation_counter = 1
+        return self._generation_counter
+
+    def _submit_ticket(self, ticket: RollingReadTicket, slot_index: int) -> None:
+        slot = self._slots[slot_index]
+        gen = self._next_generation()
+        user_data = encode_rolling_user_data(slot_index, gen)
+        ioprio = (2 << 13) | (0 if ticket.priority == "high" else 7)
+        with self._fd_lock:
+            fixed_idx = self._fixed_fds.get(ticket.fd)
+        fd_or_index = fixed_idx if fixed_idx is not None else ticket.fd
+        use_fixed_file = int(fixed_idx is not None)
+        with self._state_lock:
+            slot.in_flight = True
+            slot.leased = False
+            slot.generation = gen
+            slot.expected_bytes = ticket.read_bytes
+            slot.payload_offset = ticket.payload_offset
+            slot.payload_bytes = ticket.payload_bytes
+            slot.ticket = ticket
+            self._inflight_count += 1
+        try:
+            if isinstance(self._bridge, ctypes.CDLL):
+                rc = self._bridge.mirai_uring_submit_one(
+                    self._handle,
+                    fd_or_index,
+                    use_fixed_file,
+                    ctypes.c_void_p(slot.address),
+                    ticket.read_bytes,
+                    ticket.offset,
+                    slot_index,
+                    1,
+                    ioprio,
+                    user_data,
+                )
+                if rc < 0:
+                    raise OSError(-rc, f"io_uring submit_one failed: {os.strerror(-rc)}")
+            else:
+                self._bridge.submit_one(
+                    self._handle,
+                    fd_or_index=fd_or_index,
+                    use_fixed_file=bool(use_fixed_file),
+                    slot_view=slot.view,
+                    length=ticket.read_bytes,
+                    offset=ticket.offset,
+                    slot_index=slot_index,
+                    use_fixed_buf=True,
+                    ioprio=ioprio,
+                    user_data=user_data,
+                )
+            self._submitted_ops += 1
+        except BaseException as exc:
+            with self._state_lock:
+                slot.in_flight = False
+                slot.ticket = None
+                self._inflight_count = max(0, self._inflight_count - 1)
+                self._free_slots.append(slot_index)
+            ticket._complete_err(exc)
+
+    def _reap_available(self, *, wait_min: int) -> int:
+        if isinstance(self._bridge, ctypes.CDLL):
+            items = (MiraiUringCqeItem * self.slot_count)()
+            count = int(
+                self._bridge.mirai_uring_reap_cqes(
+                    self._handle, items, self.slot_count, int(wait_min)
+                )
+            )
+            if count < 0:
+                raise OSError(-count, f"io_uring reap_cqes failed: {os.strerror(-count)}")
+            completions = [(int(items[i].user_data), int(items[i].result)) for i in range(count)]
+        else:
+            completions = list(
+                self._bridge.reap_cqes(
+                    self._handle, max_count=self.slot_count, wait_min=int(wait_min)
+                )
+            )
+        for user_data, res in completions:
+            self._handle_cqe(user_data, res)
+        return len(completions)
+
+    def _handle_cqe(self, user_data: int, res: int) -> None:
+        slot_index, gen = decode_rolling_user_data(user_data)
+        with self._state_lock:
+            if slot_index >= self.slot_count:
+                self._stale_cqes += 1
+                return
+            slot = self._slots[slot_index]
+            if not slot.in_flight or slot.generation != gen or slot.ticket is None:
+                self._stale_cqes += 1
+                return
+            slot.in_flight = False
+            self._inflight_count = max(0, self._inflight_count - 1)
+            ticket = slot.ticket
+            slot.ticket = None
+            expected = slot.expected_bytes
+            p_off = slot.payload_offset
+            p_bytes = slot.payload_bytes
+        if ticket.cancelled:
+            self._cancelled_ops += 1
+            with self._state_lock:
+                self._free_slots.append(slot_index)
+            return
+        if res < 0:
+            with self._state_lock:
+                self._free_slots.append(slot_index)
+            ticket._complete_err(OSError(-res, f"Rolling io_uring read failed: {os.strerror(-res)}"))
+            return
+        if res != expected:
+            self._short_read_errors += 1
+            with self._state_lock:
+                self._free_slots.append(slot_index)
+            ticket._complete_err(
+                EOFError(f"Rolling io_uring read returned {res} of {expected} bytes.")
+            )
+            return
+        self._completed_ops += 1
+        payload_slice = slot.view[p_off : p_off + p_bytes]
+        if ticket.target is not None:
+            try:
+                ticket.target[:] = payload_slice
+                if ticket.on_complete is not None:
+                    ticket.on_complete(ticket.target, res)
+            finally:
+                payload_slice.release()
+                with self._state_lock:
+                    self._free_slots.append(slot_index)
+            ticket._complete_ok(
+                slot_index=slot_index, generation=gen, read_bytes=res, payload_view=None
+            )
+            return
+        with self._state_lock:
+            slot.leased = True
+        if ticket.on_complete is not None:
+            try:
+                ticket.on_complete(payload_slice, res)
+            except BaseException as exc:
+                payload_slice.release()
+                self._finish_slot_lease(slot_index, gen, fence=None)
+                ticket._complete_err(exc)
+                return
+        ticket._complete_ok(
+            slot_index=slot_index, generation=gen, read_bytes=res, payload_view=payload_slice
+        )
+
+    def _run_loop(self) -> None:
+        backlog: deque[RollingReadTicket] = deque()
+        stopping = False
+        while True:
+            self._poll_fenced_slots()
+            # Drain newly submitted tickets without blocking if work is already in flight.
+            while True:
+                try:
+                    if not backlog and self._inflight_count == 0 and not stopping:
+                        item = self._pending.get(timeout=0.05)
+                    else:
+                        item = self._pending.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    stopping = True
+                    break
+                if item.cancelled:
+                    self._cancelled_ops += 1
+                    continue
+                backlog.append(item)
+
+            # Submit as many queued requests as we have free slots (no wave barrier).
+            while backlog:
+                with self._state_lock:
+                    if not self._free_slots:
+                        break
+                    slot_idx = self._free_slots.popleft()
+                ticket = backlog.popleft()
+                if ticket.cancelled:
+                    self._cancelled_ops += 1
+                    with self._state_lock:
+                        self._free_slots.append(slot_idx)
+                    continue
+                self._submit_ticket(ticket, slot_idx)
+
+            if self._inflight_count > 0:
+                try:
+                    wait_min = 1 if (not backlog or not self._free_slots) else 0
+                    self._reap_available(wait_min=wait_min)
+                except BaseException as exc:
+                    self._fail_all_inflight(exc)
+                    break
+            elif stopping and not backlog:
+                break
+            elif backlog:
+                # Waiting on GPU consumer release fences for leased slots.
+                threading.Event().wait(0.001)
+
+    def _fail_all_inflight(self, error: BaseException) -> None:
+        with self._state_lock:
+            for slot in self._slots:
+                if slot.in_flight and slot.ticket is not None:
+                    ticket = slot.ticket
+                    slot.in_flight = False
+                    slot.ticket = None
+                    ticket._complete_err(error)
+            self._inflight_count = 0
+
+    def snapshot(self) -> dict[str, int | bool]:
+        with self._state_lock:
+            return {
+                "rolling_device_id": self.device_id,
+                "rolling_slot_count": self.slot_count,
+                "rolling_slot_bytes": self.slot_bytes,
+                "rolling_ring_bytes": self.ring_bytes,
+                "rolling_dual_registered_cuda": self._dual_registered_cuda,
+                "rolling_registered_fds": len(self._fixed_fds),
+                "rolling_submitted_ops": self._submitted_ops,
+                "rolling_completed_ops": self._completed_ops,
+                "rolling_cancelled_ops": self._cancelled_ops,
+                "rolling_stale_cqes": self._stale_cqes,
+                "rolling_short_read_errors": self._short_read_errors,
+            }
+
+    def _release_backing(self) -> None:
+        for slot in getattr(self, "_slots", ()):
+            try:
+                slot.view.release()
+            except ValueError:
+                pass
+        if self._slab_view is not None:
+            try:
+                self._slab_view.release()
+            except ValueError:
+                pass
+            self._slab_view = None
+        if self._slab is not None:
+            self._slab.close()
+            self._slab = None
+        self._pinned_tensor = None
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._pending.put(None)
+        if self._worker.is_alive():
+            self._worker.join(timeout=5.0)
+        if self._handle is not None:
+            if isinstance(self._bridge, ctypes.CDLL):
+                self._bridge.mirai_uring_close(self._handle)
+            elif hasattr(self._bridge, "close"):
+                self._bridge.close(self._handle)
+            self._handle = None
+        self._release_backing()
+
+
+class DeviceScopedIoUringPool:
+    """Manage one independent RollingIoUringMissRing per physical device (st_dev)."""
+
+    def __init__(
+        self,
+        *,
+        ring_factory: Callable[[int], RollingIoUringMissRing],
+    ) -> None:
+        self._ring_factory = ring_factory
+        self._rings: dict[int, RollingIoUringMissRing] = {}
+        self._lock = threading.Lock()
+
+    def ring_for_path(self, path: Path) -> RollingIoUringMissRing:
+        dev_id = int(os.stat(path.resolve()).st_dev)
+        return self.ring_for_device(dev_id)
+
+    def ring_for_device(self, dev_id: int) -> RollingIoUringMissRing:
+        key = int(dev_id)
+        with self._lock:
+            ring = self._rings.get(key)
+            if ring is None:
+                ring = self._ring_factory(key)
+                self._rings[key] = ring
+            return ring
+
+    @property
+    def device_count(self) -> int:
+        with self._lock:
+            return len(self._rings)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "device_queue_count": len(self._rings),
+                "devices": {
+                    str(dev_id): ring.snapshot() for dev_id, ring in sorted(self._rings.items())
+                },
+            }
+
+    def close(self) -> None:
+        with self._lock:
+            rings = list(self._rings.values())
+            self._rings.clear()
+        for ring in rings:
+            ring.close()
 
 
 class PackedShardReader:
@@ -319,7 +1031,8 @@ class IoUringPackedShardReader(DirectPackedShardReader):
     _FIXED_BYTES = 2 * 1024 * 1024
     _FIXED_MODES = {"fixed", "fixed_sqpoll", "fixed_sqpoll_hugepages"}
     _BATCH_MODES = {"batch", "batch_sqpoll", "batch_sqpoll_hugepages"}
-    _MODES = {"legacy", *_FIXED_MODES, *_BATCH_MODES}
+    _ROLLING_MODES = {"rolling", "rolling_sqpoll"}
+    _MODES = {"legacy", *_FIXED_MODES, *_BATCH_MODES, *_ROLLING_MODES}
 
     @property
     def fixed_buffer_bytes(self) -> int:
@@ -343,9 +1056,9 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                 for name in (
                     "_bridge", "_handle", "_ring_lock", "_fixed", "mode", "_queue_depth",
                     "_fixed_slots", "_fixed_slot_bytes", "_registered_buffer_bytes", "_batch_available",
-                    "_persistent_wave_arena", "_zero_copy_reads", "_wave_arena",
+                    "_persistent_wave_arena", "_zero_copy_reads", "_wave_arena", "_rolling_ring",
                 ):
-                    setattr(self, name, getattr(shared, name))
+                    setattr(self, name, getattr(shared, name, None))
                 self._batch_ops = 0
                 self._batch_waves = 0
                 return
@@ -375,11 +1088,19 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             self._registered_buffer_bytes = 0
             self._batch_ops = 0
             self._batch_waves = 0
+            self._rolling_ring: RollingIoUringMissRing | None = None
             self._batch_available = all(
                 hasattr(self._bridge, name)
                 for name in (
                     "mirai_uring_open_batched", "mirai_uring_fixed_slot",
                     "mirai_uring_queue_depth", "mirai_uring_read_batch",
+                )
+            )
+            self._rolling_available = all(
+                hasattr(self._bridge, name)
+                for name in (
+                    "mirai_uring_open_rolling", "mirai_uring_register_files",
+                    "mirai_uring_submit_one", "mirai_uring_reap_cqes",
                 )
             )
             if self.mode == "legacy":
@@ -388,6 +1109,25 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             elif self.mode in self._FIXED_MODES:
                 result = self._open_legacy_fixed()
                 self._queue_depth = 2
+            elif self.mode in self._ROLLING_MODES:
+                if self._rolling_available:
+                    dev_id = int(os.stat(path.resolve()).st_dev)
+                    self._rolling_ring = RollingIoUringMissRing(
+                        bridge=self._bridge,
+                        slot_count=depth,
+                        slot_bytes=self._FIXED_BYTES,
+                        alignment=self.alignment.alignment_bytes,
+                        sqpoll=(self.mode == "rolling_sqpoll"),
+                        dual_register_cuda=True,
+                        device_id=dev_id,
+                    )
+                    self._queue_depth = depth
+                    self._fixed_slots = depth
+                    self._fixed_slot_bytes = self._FIXED_BYTES
+                    self._registered_buffer_bytes = self._rolling_ring.ring_bytes
+                    result = 0
+                else:
+                    result = self._open_batched(depth)
             else:
                 result = self._open_batched(depth)
             if result < 0:
@@ -519,6 +1259,32 @@ class IoUringPackedShardReader(DirectPackedShardReader):
     ) -> list[int]:
         if priority not in {"high", "low"}:
             raise ValueError("Packed batch read priority must be 'high' or 'low'.")
+        rolling_ring = getattr(self, "_rolling_ring", None)
+        if rolling_ring is not None:
+            from .packed_storage_alignment import plan_aligned_read
+
+            targets = [buffer.cast("B") for buffer, _offset in requests]
+            if not targets:
+                return []
+            planned_rolling: list[tuple[int, int, int, int, memoryview]] = []
+            for target, (_buffer, offset) in zip(targets, requests, strict=True):
+                if not len(target):
+                    raise ValueError("Packed batch reads require non-empty destination buffers.")
+                window = plan_aligned_read(
+                    offset=int(offset), nbytes=len(target), file_size=self.alignment.file_size,
+                    alignment_bytes=self.alignment.alignment_bytes,
+                )
+                if window.read_bytes > rolling_ring.slot_bytes:
+                    return super().readinto_batch(requests, priority=priority)
+                planned_rolling.append(
+                    (self.fd, window.file_offset, window.read_bytes, window.payload_offset, target)
+                )
+            counts = rolling_ring.read_batch_rolling(planned_rolling, priority=priority)
+            for count in counts:
+                self._record_read(count)
+            self._batch_ops += len(counts)
+            self._batch_waves += 1
+            return counts
         if self.mode not in self._BATCH_MODES or not self._batch_available:
             return super().readinto_batch(requests, priority=priority)
         from .packed_storage_alignment import plan_aligned_read
@@ -643,7 +1409,13 @@ class IoUringPackedShardReader(DirectPackedShardReader):
     def close(self) -> None:
         with self._ring_lock:
             if self._owns_ring:
-                self._bridge.mirai_uring_close(self._handle)
+                rolling_ring = getattr(self, "_rolling_ring", None)
+                if rolling_ring is not None:
+                    rolling_ring.close()
+                    self._rolling_ring = None
+                if getattr(self, "_handle", None):
+                    self._bridge.mirai_uring_close(self._handle)
+                    self._handle = ctypes.c_void_p()
                 super().close()
             else:
                 os.close(self.fd)

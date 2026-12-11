@@ -57,31 +57,40 @@ class LazyPackedTensorMapping(Mapping[str, Any]):
             raise RuntimeError("safetensors is required to load packed states.") from exc
         self._safe_open = safe_open
         self._root = path.parent
+        self._shard_locations: dict[str, str] = {}
         if path.name.endswith(".index.json"):
             payload = json.loads(path.read_text(encoding="utf-8"))
             raw_map = payload.get("weight_map", {})
             if not isinstance(raw_map, dict) or not raw_map:
                 raise ValueError("Packed compressed_weights index has no weight_map.")
             self._weight_map = {str(key): str(value) for key, value in raw_map.items()}
+            raw_locations = payload.get("shard_locations")
+            if isinstance(raw_locations, dict):
+                self._shard_locations = {str(k): str(v) for k, v in raw_locations.items()}
         else:
             with safe_open(str(path), framework="pt", device="cpu") as handle:
                 self._weight_map = {str(key): path.name for key in handle.keys()}
 
+    def _shard_path(self, shard_name: str) -> Path:
+        from .packed_stream_layout import resolve_indexed_shard_path
+
+        return resolve_indexed_shard_path(self._root, shard_name, self._shard_locations)
+
     def __getitem__(self, key: str) -> Any:
         shard_name = self._weight_map[str(key)]
-        with self._safe_open(str(self._root / shard_name), framework="pt", device="cpu") as handle:
+        with self._safe_open(str(self._shard_path(shard_name)), framework="pt", device="cpu") as handle:
             return handle.get_tensor(str(key))
 
     def get_slice(self, key: str, index: int) -> Any:
         shard_name = self._weight_map[str(key)]
-        with self._safe_open(str(self._root / shard_name), framework="pt", device="cpu") as handle:
+        with self._safe_open(str(self._shard_path(shard_name)), framework="pt", device="cpu") as handle:
             return handle.get_slice(str(key))[int(index)]
 
     def get_range(self, key: str, start: int, end: int) -> Any:
         """Read a contiguous leading-axis range without loading the tensor."""
 
         shard_name = self._weight_map[str(key)]
-        with self._safe_open(str(self._root / shard_name), framework="pt", device="cpu") as handle:
+        with self._safe_open(str(self._shard_path(shard_name)), framework="pt", device="cpu") as handle:
             return handle.get_slice(str(key))[int(start) : int(end)]
 
     def tensor_shape_dtype(self, key: str) -> tuple[tuple[int, ...], str]:

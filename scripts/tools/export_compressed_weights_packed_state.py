@@ -85,6 +85,7 @@ def export_compressed_weights_packed_state_from_config(
     rotation_checkpoint_interval: int = 25,
     rotation_device: str = "auto",
     rotation_max_workspace_gib: float = 2.0,
+    shard_roots: str | None = None,
 ) -> dict[str, Any]:
     if str(getattr(config.memory, "expert_input_scale_path", "")).strip():
         raise ValueError("Packed-state export does not support expert input scale artifacts.")
@@ -198,8 +199,12 @@ def export_compressed_weights_packed_state_from_config(
         "strategy": "compressed_weights",
         "quant_format": scheme,
     }
-    saved_path = pipeline.save_packed_frozen_weight_state(
-        output_path, metadata=artifact_metadata
+    saved_path = (
+        None
+        if shard_roots
+        else pipeline.save_packed_frozen_weight_state(
+            output_path, metadata=artifact_metadata
+        )
     )
     if saved_path is None:
         saved_path = save_compressed_weights_packed_state(
@@ -210,6 +215,7 @@ def export_compressed_weights_packed_state_from_config(
                 if config.memory.packed_stream_backend in {"direct_io", "io_uring", "gds"} else 0
             ),
             metadata=artifact_metadata,
+            shard_roots=shard_roots,
         )
     return {
         "status": "ok",
@@ -246,6 +252,11 @@ def main() -> int:
         default="auto",
     )
     parser.add_argument("--rotation-max-workspace-gib", type=float, default=2.0)
+    parser.add_argument(
+        "--shard-roots",
+        default=None,
+        help="Optional comma-separated multi-SSD placement spec, e.g. /mnt/gen5:2,/data/gen4:1.",
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -258,6 +269,7 @@ def main() -> int:
         rotation_checkpoint_interval=args.rotation_checkpoint_interval,
         rotation_device=args.rotation_device,
         rotation_max_workspace_gib=args.rotation_max_workspace_gib,
+        shard_roots=args.shard_roots,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0

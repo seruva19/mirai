@@ -300,16 +300,20 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         shard_reader = {"direct_io": DirectPackedShardReader, "io_uring": IoUringPackedShardReader}.get(
             self._backend, PackedShardReader,
         )
-        fixed_reader = None
+        # Partition io_uring queues per physical block device (st_dev) so fast and
+        # slow NVMe drives never serialize on a single shared ring lock.
+        fixed_readers_by_dev: dict[int, IoUringPackedShardReader] = {}
         try:
             for name, shard_path in shard_paths.items():
                 if self._backend == "io_uring":
+                    dev_id = int(os.stat(shard_path.resolve()).st_dev)
+                    shared_for_dev = fixed_readers_by_dev.get(dev_id)
                     reader = IoUringPackedShardReader(
-                        shard_path, shared=fixed_reader, persistent_wave_arena=persistent_wave_arena,
+                        shard_path, shared=shared_for_dev, persistent_wave_arena=persistent_wave_arena,
                         zero_copy_reads=zero_copy_reads,
                     )
-                    if reader.mode != "legacy" and fixed_reader is None:
-                        fixed_reader = reader
+                    if reader.mode != "legacy" and shared_for_dev is None:
+                        fixed_readers_by_dev[dev_id] = reader
                 elif self._backend == "direct_io":
                     reader = DirectPackedShardReader(
                         shard_path, persistent_wave_arena=persistent_wave_arena, zero_copy_reads=zero_copy_reads,
@@ -318,6 +322,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     reader = shard_reader(shard_path)
                 self._shards[name] = reader
                 self._metadata_read_bytes += int(getattr(reader, "metadata_read_bytes", 0))
+            self._io_uring_device_queues = len(fixed_readers_by_dev) if self._backend == "io_uring" else 0
         except Exception:
             for shard in self._shards.values():
                 shard.close()
@@ -367,7 +372,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._prefetch: Any | None = None
         if depth:
             self._prefetch = PackedStreamPrefetchRing(depth)
-        self._uring_fixed_bytes = 0 if fixed_reader is None else fixed_reader.fixed_buffer_bytes
+        self._uring_fixed_bytes = sum(
+            int(reader.fixed_buffer_bytes) for reader in fixed_readers_by_dev.values()
+        )
         self._pin_cap_bytes = max(0, _pin_budget_bytes() - self._uring_fixed_bytes)
         self._staging_lock = threading.RLock()
         self._staging_pool = None
@@ -1372,6 +1379,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 )
                 snapshot["io_uring_batch_waves"] = sum(
                     int(getattr(shard, "_batch_waves", 0)) for shard in self._shards.values()
+                )
+                snapshot["io_uring_device_queues"] = int(
+                    getattr(self, "_io_uring_device_queues", 0)
                 )
             if self._raw_staging:
                 snapshot["cuda_staging_arena_bytes"] = (

@@ -876,3 +876,200 @@ def test_gds_borrow_batch_device_yields_zero_d2d_slot_views(tmp_path) -> None:
         assert reader._batch_stats["borrowed_zero_d2d_ops"] == 2
     finally:
         mapping.close()
+
+
+def test_rolling_io_uring_miss_ring_generation_tags_short_read_and_cancel() -> None:
+    from collections import deque
+    import threading
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import (
+        DeviceScopedIoUringPool,
+        RollingIoUringMissRing,
+        RollingReadCancelledError,
+        decode_rolling_user_data,
+        encode_rolling_user_data,
+    )
+
+    class _MockRollingBridge:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.lock = threading.Lock()
+            self.pending: deque[tuple[int, int]] = deque()
+            self.registered_fds: list[int] = []
+            self.inject_stale_once = True
+            self.short_read_offset: int | None = None
+
+        def open_rolling(self, **_kwargs: object) -> object:
+            return object()
+
+        def register_files(self, _handle: object, fds: list[int]) -> None:
+            self.registered_fds = list(fds)
+
+        def submit_one(
+            self,
+            _handle: object,
+            *,
+            fd_or_index: int,
+            use_fixed_file: bool,
+            slot_view: memoryview,
+            length: int,
+            offset: int,
+            slot_index: int,
+            use_fixed_buf: bool,
+            ioprio: int,
+            user_data: int,
+        ) -> None:
+            _ = (fd_or_index, use_fixed_file, slot_index, use_fixed_buf, ioprio)
+            with self.lock:
+                if self.inject_stale_once:
+                    self.inject_stale_once = False
+                    # Emit a stale generation CQE for the same slot before the live completion.
+                    s_idx, gen = decode_rolling_user_data(user_data)
+                    self.pending.append((encode_rolling_user_data(s_idx, gen + 7), length))
+                if self.short_read_offset is not None and offset == self.short_read_offset:
+                    slot_view[: length // 2] = self.payload[offset : offset + length // 2]
+                    self.pending.append((user_data, length // 2))
+                else:
+                    slot_view[:length] = self.payload[offset : offset + length]
+                    self.pending.append((user_data, length))
+
+        def reap_cqes(
+            self, _handle: object, *, max_count: int, wait_min: int
+        ) -> list[tuple[int, int]]:
+            _ = wait_min
+            out: list[tuple[int, int]] = []
+            with self.lock:
+                while self.pending and len(out) < max_count:
+                    out.append(self.pending.popleft())
+            if not out:
+                threading.Event().wait(0.002)
+            return out
+
+        def close(self, _handle: object) -> None:
+            pass
+
+    data = bytes((i * 31) % 251 for i in range(4096 * 8))
+    bridge = _MockRollingBridge(data)
+    ring = RollingIoUringMissRing(
+        bridge=bridge, slot_count=3, slot_bytes=4096, alignment=4096, device_id=42
+    )
+    try:
+        mapping = ring.register_files([10, 11])
+        assert mapping == {10: 0, 11: 1}
+        assert bridge.registered_fds == [10, 11]
+
+        # Rolling wraparound across 6 ops (> 3 slots) with out-of-band stale CQE rejected.
+        dests = [bytearray(4096) for _ in range(6)]
+        counts = ring.read_batch_rolling(
+            [(10, i * 4096, 4096, 0, memoryview(dests[i])) for i in range(6)]
+        )
+        assert counts == [4096] * 6
+        for i in range(6):
+            assert bytes(dests[i]) == data[i * 4096 : (i + 1) * 4096]
+
+        # Short-read error propagates cleanly without leaking the slot.
+        bridge.short_read_offset = 4096
+        t_short = ring.submit(fd=10, offset=4096, read_bytes=4096, target=memoryview(bytearray(4096)))
+        with pytest.raises(EOFError, match="2048 of 4096"):
+            t_short.wait(timeout=2.0)
+
+        # Cancelled ticket raises RollingReadCancelledError cleanly.
+        bridge.short_read_offset = None
+        t_cancel = ring.submit(fd=11, offset=0, read_bytes=4096)
+        t_cancel.cancel()
+        with pytest.raises(RollingReadCancelledError):
+            t_cancel.wait(timeout=2.0)
+
+        snap = ring.snapshot()
+        assert snap["rolling_stale_cqes"] == 1
+        assert snap["rolling_short_read_errors"] == 1
+        assert snap["rolling_completed_ops"] == 6
+    finally:
+        ring.close()
+
+    # Per-device st_dev pool creates independent rings for distinct block devices.
+    created: list[int] = []
+    pool = DeviceScopedIoUringPool(
+        ring_factory=lambda dev: (
+            created.append(dev)
+            or RollingIoUringMissRing(
+                bridge=_MockRollingBridge(data), slot_count=2, slot_bytes=4096, device_id=dev
+            )
+        )
+    )
+    try:
+        r1 = pool.ring_for_device(100)
+        r2 = pool.ring_for_device(200)
+        assert r1 is not r2
+        assert pool.ring_for_device(100) is r1
+        assert pool.device_count == 2
+        assert created == [100, 200]
+    finally:
+        pool.close()
+
+
+def test_asymmetric_multi_root_2_to_1_export_and_streaming_readback(tmp_path) -> None:
+    from mirai.core.models.compressed_weights.packed.packed_contract import (
+        COMPRESSED_WEIGHT_PACKED_STATE_SCHEMA_VERSION,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_residency import (
+        LazyPackedTensorMapping,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_state import (
+        packed_artifact_fingerprint,
+        save_compressed_weights_packed_tensors,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_stream import (
+        StreamingPackedTensorMapping,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_stream_layout import (
+        load_packed_regions,
+        parse_shard_roots,
+        plan_asymmetric_shard_roots,
+    )
+
+    root_gen5 = tmp_path / "gen5"
+    root_gen4 = tmp_path / "gen4"
+    spec = f"{root_gen5}:2,{root_gen4}:1"
+    parsed = parse_shard_roots(spec)
+    assert parsed == ((root_gen5, 2), (root_gen4, 1))
+
+    # 6 shards under 2:1 -> exactly 4 on gen5, 2 on gen4.
+    names = [f"s{i}.safetensors" for i in range(6)]
+    planned = plan_asymmetric_shard_roots(names, parsed)
+    assert sum(1 for p in planned.values() if p.parent == root_gen5) == 4
+    assert sum(1 for p in planned.values() if p.parent == root_gen4) == 2
+
+    tensors = {
+        f"layer{i}.experts": torch.arange(i * 16, (i + 1) * 16, dtype=torch.int32).reshape(4, 4)
+        for i in range(6)
+    }
+    manifest = {
+        "format": "mirai.compressed_weights.packed_state",
+        "schema_version": COMPRESSED_WEIGHT_PACKED_STATE_SCHEMA_VERSION,
+        "modules": {},
+    }
+    index_path = save_compressed_weights_packed_tensors(
+        tmp_path / "index_dir" / "model.safetensors",
+        tensors,
+        manifest,
+        shard_roots=spec,
+    )
+    assert index_path.name.endswith(".index.json")
+    assert packed_artifact_fingerprint(index_path).startswith("sha256:")
+    regions, shard_paths = load_packed_regions(index_path)
+    assert set(regions) == set(tensors)
+    assert len(shard_paths) >= 3
+    assert any(p.resolve().parent == root_gen5.resolve() for p in shard_paths.values())
+    assert any(p.resolve().parent == root_gen4.resolve() for p in shard_paths.values())
+
+    lazy = LazyPackedTensorMapping(index_path)
+    for key, expected in tensors.items():
+        torch.testing.assert_close(lazy[key], expected)
+
+    reader = StreamingPackedTensorMapping(index_path, backend="staged")
+    try:
+        for key, expected in tensors.items():
+            got = reader.get_slices_to_device(key, [0, 2], device="cpu")
+            torch.testing.assert_close(got, expected[[0, 2]])
+    finally:
+        reader.close()
