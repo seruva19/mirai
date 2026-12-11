@@ -1502,7 +1502,7 @@ def packed_artifact_fingerprint(path: str | Path) -> str:
         digest.update(b"\0")
         for replica_idx, replica_path in enumerate(shard_replicas.get(shard_name, ())):
             if not replica_path.is_file():
-                raise FileNotFoundError(f"Packed artifact replica was not found: {replica_path}.")
+                continue
             digest.update(f"replica:{shard_name}:{replica_idx}".encode("utf-8"))
             digest.update(b"\0")
             digest.update(sha256_file(replica_path).encode("ascii"))

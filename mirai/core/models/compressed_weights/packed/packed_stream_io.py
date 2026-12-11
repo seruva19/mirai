@@ -248,14 +248,16 @@ class RollingReadTicket:
                 self._result_bytes = read_bytes
                 self._payload_view = payload_view
                 self._done.set()
-        if should_finish_immediately:
-            if payload_view is not None:
-                try:
-                    payload_view.release()
-                except ValueError:
-                    pass
-            self._ring._finish_slot_lease(slot_index, generation, fence=finish_fence)
-        self._settled.set()
+        try:
+            if should_finish_immediately:
+                if payload_view is not None:
+                    try:
+                        payload_view.release()
+                    except ValueError:
+                        pass
+                self._ring._finish_slot_lease(slot_index, generation, fence=finish_fence)
+        finally:
+            self._settled.set()
 
     def _complete_err(self, error: BaseException) -> None:
         with self._lock:
@@ -344,6 +346,7 @@ class RollingIoUringMissRing:
         self._fd_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._closed = False
+        self._teardown_complete = False
         self._failed: BaseException | None = None
         self._pending: queue.SimpleQueue[
             RollingReadTicket | _RegisterFilesRequest | None
@@ -491,6 +494,9 @@ class RollingIoUringMissRing:
     def _execute_register_files(self, req: _RegisterFilesRequest) -> None:
         try:
             with self._fd_lock:
+                # Native registration unregisters prior fds first; clear Python map upfront
+                # so a failed replacement never leaves stale fixed-file indices behind.
+                self._fixed_fds.clear()
                 if isinstance(self._bridge, ctypes.CDLL):
                     arr = (ctypes.c_int * len(req.fds))(*req.fds)
                     rc = self._bridge.mirai_uring_register_files(self._handle, arr, len(req.fds))
@@ -591,19 +597,33 @@ class RollingIoUringMissRing:
             if slot.generation != generation or not slot.leased:
                 return
             slot.leased = False
-            if fence is not None and not fence.query():
-                slot.release_fence = fence
-                self._fenced_slots.append((slot_index, fence))
-            else:
+            if fence is None:
                 slot.release_fence = None
                 self._free_slots.append(slot_index)
+                return
+            # Record fence before querying so any query failure keeps the slot quarantined.
+            slot.release_fence = fence
+            try:
+                ready = bool(fence.query())
+            except BaseException:
+                return
+            if ready:
+                slot.release_fence = None
+                self._free_slots.append(slot_index)
+            else:
+                self._fenced_slots.append((slot_index, fence))
 
     def _poll_fenced_slots(self) -> None:
         with self._state_lock:
             remaining = len(self._fenced_slots)
             for _ in range(remaining):
                 slot_index, fence = self._fenced_slots.popleft()
-                if fence.query():
+                try:
+                    ready = bool(fence.query())
+                except BaseException:
+                    # Leave slot.release_fence set (quarantined) without crashing worker.
+                    continue
+                if ready:
                     self._slots[slot_index].release_fence = None
                     self._free_slots.append(slot_index)
                 else:
@@ -611,17 +631,23 @@ class RollingIoUringMissRing:
 
     def _drain_fenced_slots(self, *, timeout: float = 4.0) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
+        all_drained = True
         while True:
             with self._state_lock:
                 if not self._fenced_slots:
-                    return True
+                    return all_drained
                 slot_index, fence = self._fenced_slots.popleft()
-            ready = bool(fence.query())
-            if not ready:
-                sync = getattr(fence, "synchronize", None)
-                if callable(sync):
-                    sync()
-                    ready = bool(fence.query())
+            try:
+                ready = bool(fence.query())
+                if not ready:
+                    sync = getattr(fence, "synchronize", None)
+                    if callable(sync):
+                        sync()
+                        ready = bool(fence.query())
+            except BaseException:
+                # Keep slot.release_fence set (quarantined) and continue draining valid fences.
+                all_drained = False
+                continue
             if ready:
                 with self._state_lock:
                     self._slots[slot_index].release_fence = None
@@ -822,6 +848,18 @@ class RollingIoUringMissRing:
                         continue
                     backlog.append(item)
 
+                # Settle cancelled backlog tickets immediately even when all slots are leased.
+                if backlog:
+                    kept: deque[RollingReadTicket] = deque()
+                    while backlog:
+                        queued = backlog.popleft()
+                        if queued.cancelled:
+                            self._cancelled_ops += 1
+                            queued._mark_settled()
+                        else:
+                            kept.append(queued)
+                    backlog = kept
+
                 # Submit as many queued requests as we have free slots (no wave barrier).
                 while backlog:
                     with self._state_lock:
@@ -927,14 +965,15 @@ class RollingIoUringMissRing:
 
     def close(self) -> None:
         with self._state_lock:
-            if self._closed:
+            if self._teardown_complete:
                 return
-            self._closed = True
-            self._pending.put(None)
+            if not self._closed:
+                self._closed = True
+                self._pending.put(None)
         if self._worker.is_alive():
             self._worker.join(timeout=5.0)
         if self._worker.is_alive():
-            # Quarantine native ring and backing slab rather than risking UAF.
+            # Quarantine native ring and backing slab rather than risking UAF; retryable later.
             raise RuntimeError(
                 "Rolling io_uring worker did not stop before close timeout; resources quarantined."
             )
@@ -952,6 +991,8 @@ class RollingIoUringMissRing:
                 self._bridge.close(self._handle)
             self._handle = None
         self._release_backing()
+        with self._state_lock:
+            self._teardown_complete = True
 
 
 class DeviceScopedIoUringPool:
@@ -995,10 +1036,19 @@ class DeviceScopedIoUringPool:
 
     def close(self) -> None:
         with self._lock:
-            rings = list(self._rings.values())
-            self._rings.clear()
-        for ring in rings:
-            ring.close()
+            items = list(self._rings.items())
+        first_error: BaseException | None = None
+        for dev_id, ring in items:
+            try:
+                ring.close()
+                with self._lock:
+                    if self._rings.get(dev_id) is ring:
+                        self._rings.pop(dev_id, None)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
 
 class PackedShardReader:
@@ -1642,7 +1692,9 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                     self._handle = ctypes.c_void_p()
                 super().close()
             else:
-                os.close(self.fd)
+                if self.fd >= 0:
+                    os.close(self.fd)
+                    self.fd = -1
 
 
 def pin_budget_bytes() -> int:

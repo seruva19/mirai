@@ -1381,6 +1381,17 @@ def test_straggler_replica_export_load_and_dynamic_dispatch(tmp_path, monkeypatc
     finally:
         rep_file.write_bytes(original_bytes)
 
+    # Removing an optional replica must NOT break fingerprinting or streaming reads.
+    rep_file.unlink()
+    try:
+        fp_missing = packed_artifact_fingerprint(index_path)
+        assert fp_missing != fp_before
+        with StreamingPackedTensorMapping(index_path, backend="staged") as degraded_reader:
+            for key, expected in tensors.items():
+                torch.testing.assert_close(degraded_reader[key], expected)
+    finally:
+        rep_file.write_bytes(original_bytes)
+
     # Dynamic dispatcher routes away from congested primary Gen4 onto free Gen5 replica.
     dispatcher = ReplicaAwareDeviceDispatcher(device_bandwidth_gbps={1: 7.0, 2: 14.0})
     candidates = [(1, root_gen4 / "s0.safetensors"), (2, root_gen5 / "s0.safetensors")]
@@ -1431,3 +1442,204 @@ def test_johnson_two_stage_expert_order_minimizes_makespan() -> None:
             johnson_two_stage_expert_order((bad,))
         with pytest.raises(ValueError, match="finite"):
             estimate_two_stage_makespan((0,), {0: bad})
+
+
+def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
+    import collections
+    import threading
+    from mirai.core.models.compressed_weights.packed.packed_contract import (
+        COMPRESSED_WEIGHT_PACKED_STATE_SCHEMA_VERSION,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_state import (
+        save_compressed_weights_packed_tensors,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_stream import (
+        StreamingPackedTensorMapping,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import (
+        DeviceScopedIoUringPool,
+        RollingIoUringMissRing,
+    )
+
+    class _EdgeMockBridge:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.lock = threading.Lock()
+            self.pending: collections.deque[tuple[int, int]] = collections.deque()
+            self.fail_register = False
+            self.submissions: list[tuple[int, bool]] = []
+            self.closed_count = 0
+            self.release_gate: threading.Event | None = None
+
+        def open_rolling(self, **_kwargs: object) -> object:
+            return object()
+
+        def register_files(self, _handle: object, fds: list[int]) -> None:
+            if self.fail_register:
+                raise OSError(22, "simulated register_files failure")
+            _ = fds
+
+        def submit_one(
+            self,
+            _handle: object,
+            *,
+            fd_or_index: int,
+            use_fixed_file: bool,
+            slot_view: memoryview,
+            length: int,
+            offset: int,
+            slot_index: int,
+            use_fixed_buf: bool,
+            ioprio: int,
+            user_data: int,
+        ) -> None:
+            _ = (slot_index, use_fixed_buf, ioprio)
+            with self.lock:
+                self.submissions.append((fd_or_index, use_fixed_file))
+                slot_view[:length] = self.payload[offset : offset + length]
+                self.pending.append((user_data, length))
+
+        def reap_cqes(
+            self, _handle: object, *, max_count: int, wait_min: int
+        ) -> list[tuple[int, int]]:
+            _ = wait_min
+            gate = self.release_gate
+            if gate is not None and not gate.is_set():
+                gate.wait(timeout=0.005)
+                if not gate.is_set():
+                    return []
+            out: list[tuple[int, int]] = []
+            with self.lock:
+                while self.pending and len(out) < max_count:
+                    out.append(self.pending.popleft())
+            if not out:
+                threading.Event().wait(0.002)
+            return out
+
+        def close(self, _handle: object) -> None:
+            self.closed_count += 1
+
+    class _BrokenFence:
+        def query(self) -> bool:
+            raise RuntimeError("broken cuda event query")
+
+    data = bytes((i * 17) % 251 for i in range(4096 * 4))
+
+    # 1. Fence query failure on early release settles ticket, keeps worker alive, and quarantines handle.
+    bridge_fence = _EdgeMockBridge(data)
+    bridge_fence.release_gate = threading.Event()
+    ring_fence = RollingIoUringMissRing(bridge=bridge_fence, slot_count=2, slot_bytes=4096, device_id=1)
+    t_early = ring_fence.submit(fd=10, offset=0, read_bytes=4096)
+    t_early.release(fence=_BrokenFence())
+    bridge_fence.release_gate.set()
+    assert t_early._wait_settled(timeout=2.0) is True
+    # Other slot still works -> worker thread stayed healthy.
+    buf_ok = bytearray(4096)
+    assert ring_fence.read_batch_rolling([(10, 4096, 4096, 0, memoryview(buf_ok))]) == [4096]
+    assert bytes(buf_ok) == data[4096:8192]
+    with pytest.raises(RuntimeError, match="quarantined"):
+        ring_fence.close()
+    assert bridge_fence.closed_count == 0
+
+    # 2. Cancelled backlog ticket settles promptly even with 0 free slots (direct + failed batch).
+    bridge_batch = _EdgeMockBridge(data)
+    ring_batch = RollingIoUringMissRing(bridge=bridge_batch, slot_count=2, slot_bytes=4096, device_id=2)
+    lease0 = ring_batch.submit(fd=10, offset=0, read_bytes=4096)
+    lease1 = ring_batch.submit(fd=10, offset=4096, read_bytes=4096)
+    lease_view0, lease_n0 = lease0.wait(timeout=2.0)
+    lease_view1, lease_n1 = lease1.wait(timeout=2.0)
+    assert lease_view0 is not None and lease_n0 == 4096
+    assert lease_view1 is not None and lease_n1 == 4096
+    t_backlog = ring_batch.submit(fd=10, offset=0, read_bytes=4096, target=memoryview(bytearray(4096)))
+    threading.Event().wait(0.02)
+    t_backlog.cancel()
+    assert t_backlog._wait_settled(timeout=2.0) is True
+    with pytest.raises(ValueError, match="must be in 1..4096"):
+        ring_batch.read_batch_rolling(
+            [
+                (10, 0, 4096, 0, memoryview(bytearray(4096))),
+                (10, 0, 8192, 0, memoryview(bytearray(4096))),
+            ]
+        )
+    # 3. Retryable close(): first close quarantines while leases are held; retry after release closes handle.
+    with pytest.raises(RuntimeError, match="quarantined"):
+        ring_batch.close()
+    assert bridge_batch.closed_count == 0
+    lease0.release()
+    lease1.release()
+    ring_batch.close()
+    assert bridge_batch.closed_count == 1
+
+    # 4. DeviceScopedIoUringPool.close() closes sibling rings and stays retryable after quarantine.
+    bridge_p1 = _EdgeMockBridge(data)
+    bridge_p2 = _EdgeMockBridge(data)
+    pool = DeviceScopedIoUringPool(
+        ring_factory=lambda dev: RollingIoUringMissRing(
+            bridge=bridge_p1 if dev == 1 else bridge_p2, slot_count=2, slot_bytes=4096, device_id=dev
+        )
+    )
+    r_p1 = pool.ring_for_device(1)
+    _r_p2 = pool.ring_for_device(2)
+    p1_lease = r_p1.submit(fd=10, offset=0, read_bytes=4096)
+    p1_lease.wait(timeout=2.0)
+    with pytest.raises(RuntimeError, match="quarantined"):
+        pool.close()
+    assert bridge_p1.closed_count == 0
+    assert bridge_p2.closed_count == 1
+    p1_lease.release()
+    pool.close()
+    assert bridge_p1.closed_count == 1
+
+    # 5. Failed register_files replacement clears _fixed_fds so later reads fall back to raw fd.
+    bridge_reg = _EdgeMockBridge(data)
+    ring_reg = RollingIoUringMissRing(bridge=bridge_reg, slot_count=2, slot_bytes=4096, device_id=3)
+    try:
+        assert ring_reg.register_files([10, 11]) == {10: 0, 11: 1}
+        bridge_reg.fail_register = True
+        with pytest.raises(OSError, match="simulated register_files failure"):
+            ring_reg.register_files([20, 21])
+        assert ring_reg.snapshot()["rolling_registered_fds"] == 0
+        out_raw = bytearray(4096)
+        assert ring_reg.read_batch_rolling([(10, 0, 4096, 0, memoryview(out_raw))]) == [4096]
+        assert bridge_reg.submissions[-1] == (10, False)
+    finally:
+        ring_reg.close()
+
+    # 6. StreamingPackedTensorMapping.close() closes sibling readers on error and supports retry.
+    tensors = {
+        "a.w": torch.arange(8, dtype=torch.int32),
+        "b.w": torch.arange(8, 16, dtype=torch.int32),
+    }
+    manifest = {
+        "format": "mirai.compressed_weights.packed_state",
+        "schema_version": COMPRESSED_WEIGHT_PACKED_STATE_SCHEMA_VERSION,
+        "modules": {},
+    }
+    index_path = save_compressed_weights_packed_tensors(tmp_path / "m" / "model.safetensors", tensors, manifest)
+    mapping = StreamingPackedTensorMapping(index_path, backend="staged")
+    orig_readers = list(mapping._shards.values())
+    fail_once = {"failed": False}
+    sibling_closed = {"count": 0}
+
+    class _RetryReader:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def close(self) -> None:
+            if not fail_once["failed"]:
+                fail_once["failed"] = True
+                raise RuntimeError("transient close quarantine")
+            self._inner.close()  # type: ignore[attr-defined]
+
+    class _SiblingReader:
+        def close(self) -> None:
+            sibling_closed["count"] += 1
+
+    mapping._shards = {"s0": _RetryReader(orig_readers[0]), "s1": _SiblingReader()}  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="transient close quarantine"):
+        mapping.close()
+    assert sibling_closed["count"] == 1
+    assert mapping._teardown_complete is False
+    mapping.close()
+    assert sibling_closed["count"] == 1
+    assert mapping._teardown_complete is True

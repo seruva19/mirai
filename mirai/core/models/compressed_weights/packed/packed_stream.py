@@ -406,6 +406,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             max_workers=workers, thread_name_prefix="mirai-packed-read"
         )
         self._closed = False
+        self._teardown_complete = False
+        self._closed_readers: set[int] = set()
         self._stats_lock = threading.Lock()
         self._stream_lock = threading.Lock()
         self._streams: dict[str, Any] = {}
@@ -1520,43 +1522,56 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     def close(self) -> None:
         with self._warm_lock:
-            if self._closed:
+            if self._teardown_complete:
                 return
+            first_close = not self._closed
             self._closed = True
-            warmer = self._warm_executor
-        if warmer is not None:
-            if self._gds is not None and self._gds_device is not None:
-                self._gds.cancel_lookahead()
-            warmer.shutdown(wait=True, cancel_futures=True)
-        with self._prefetch_dense_lock:
-            if self._prefetch_dense_arena is not None:
-                self._prefetch_dense_arena.synchronize()
-                self._prefetch_dense_arena = None
-        if self._prefetch is not None:
-            self._prefetch.close()
-        with self._prefetch_packed_lock:
-            if self._prefetch_packed_arena is not None:
-                self._prefetch_packed_arena.synchronize()
-                self._prefetch_packed_arena = None
-        self._executor.shutdown(wait=True, cancel_futures=False)
-        with self._staging_lock:
-            if self._staging_arena is not None:
-                self._staging_arena.synchronize()
-                for stream in self._streams.values():
-                    stream.synchronize()
-                self._staging_arena = None
-            if self._staging_pool is not None:
-                self._staging_pool.close()
-                self._staging_pool = None
-                with self._stats_lock:
-                    self._pinned_in_flight = 0
-        self._cache.clear()
-        if self._gds is not None:
-            self._gds.close()
-        for rep_reader in self._replica_readers:
-            rep_reader.close()
-        for shard in self._shards.values():
-            shard.close()
+            warmer = self._warm_executor if first_close else None
+        if first_close:
+            if warmer is not None:
+                if self._gds is not None and self._gds_device is not None:
+                    self._gds.cancel_lookahead()
+                warmer.shutdown(wait=True, cancel_futures=True)
+            with self._prefetch_dense_lock:
+                if self._prefetch_dense_arena is not None:
+                    self._prefetch_dense_arena.synchronize()
+                    self._prefetch_dense_arena = None
+            if self._prefetch is not None:
+                self._prefetch.close()
+            with self._prefetch_packed_lock:
+                if self._prefetch_packed_arena is not None:
+                    self._prefetch_packed_arena.synchronize()
+                    self._prefetch_packed_arena = None
+            self._executor.shutdown(wait=True, cancel_futures=False)
+            with self._staging_lock:
+                if self._staging_arena is not None:
+                    self._staging_arena.synchronize()
+                    for stream in self._streams.values():
+                        stream.synchronize()
+                    self._staging_arena = None
+                if self._staging_pool is not None:
+                    self._staging_pool.close()
+                    self._staging_pool = None
+                    with self._stats_lock:
+                        self._pinned_in_flight = 0
+            self._cache.clear()
+            if self._gds is not None:
+                self._gds.close()
+        first_error: BaseException | None = None
+        for reader in self._all_shard_readers():
+            rid = id(reader)
+            if rid in self._closed_readers:
+                continue
+            try:
+                reader.close()
+                self._closed_readers.add(rid)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+        with self._warm_lock:
+            self._teardown_complete = True
 
     def __enter__(self) -> StreamingPackedTensorMapping:
         return self

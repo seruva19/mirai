@@ -1792,10 +1792,12 @@ def execute_cross_clip_expert_union(
     Per-clip outputs are accumulated in canonical top-k slot order, eliminating
     cross-expert reduction-order drift. In the default batched union mode, tokens
     from all clips routed to the same expert are concatenated into one ``run_expert``
-    call (exact when ``run_expert`` is bitwise batch-size-invariant, otherwise matching
-    sequential execution within floating-point matmul associativity). Set
+    call; this assumes ``run_expert`` is row-independent (no cross-token batch
+    statistics) and matches sequential execution within floating-point matmul
+    associativity (or bitwise when ``run_expert`` is batch-size-invariant). Set
     ``preserve_per_clip_batch=True`` to invoke ``run_expert`` per clip while still
-    visiting each union expert once, preserving exact per-clip batch shapes.
+    visiting each union expert once, preserving exact per-clip batch shapes for
+    any callback.
     """
     plan = build_cross_clip_expert_union(requests)
     req_by_id = {str(req.clip_id): req for req in requests}
