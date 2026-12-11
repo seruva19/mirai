@@ -261,6 +261,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         zero_copy_reads: bool = False,
         cache_eviction: str = "lru",
         cache_pinned_fraction: float = 0.0,
+        cache_scan_resistant: bool = False,
+        cache_exclusive_vram: bool = False,
         gds_batch_depth: int = 0,
         gds_vram_lookahead_slots: int = 0,
         gds_allow_compat: bool = False,
@@ -282,7 +284,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._report_read_optimizations = persistent_wave_arena or zero_copy_reads
         self._zero_copy_reads = zero_copy_reads and self._backend in {"direct_io", "io_uring"}
         self._cache = PackedStreamHostCache(
-            cache_capacity_bytes, eviction_policy=cache_eviction, pinned_fraction=cache_pinned_fraction,
+            cache_capacity_bytes,
+            eviction_policy=cache_eviction,
+            pinned_fraction=cache_pinned_fraction,
+            scan_resistant=cache_scan_resistant,
+            exclusive_vram=cache_exclusive_vram,
         )
         if staging_capacity_bytes is not None and (staging_capacity_bytes < 0 or self._backend == "gds"):
             raise ValueError("Packed staging capacity requires a nonnegative host-backed buffer budget.")
@@ -1338,6 +1344,18 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     def set_cache_access_schedule(self, keys: Sequence[PackedStreamCacheKey]) -> None:
         self._cache.set_access_schedule(keys)
+
+    def mark_vram_resident(self, keys: Sequence[PackedStreamCacheKey]) -> int:
+        return self._cache.mark_vram_resident(keys)
+
+    def unmark_vram_resident(self, keys: Sequence[PackedStreamCacheKey]) -> None:
+        self._cache.unmark_vram_resident(keys)
+
+    def set_tail_protected_keys(self, keys: Sequence[PackedStreamCacheKey]) -> None:
+        self._cache.set_tail_protected_keys(keys)
+
+    def clear_tail_protected_keys(self) -> None:
+        self._cache.clear_tail_protected_keys()
 
     def snapshot(self) -> dict[str, int | float | str]:
         with self._stats_lock:

@@ -36,7 +36,14 @@ class PackedStreamHostCache:
     """Byte-bounded cache over immutable host tensors returned by range reads."""
 
     def __init__(
-        self, capacity_bytes: int = 0, *, eviction_policy: str = "lru", pinned_fraction: float = 0.0
+        self,
+        capacity_bytes: int = 0,
+        *,
+        eviction_policy: str = "lru",
+        pinned_fraction: float = 0.0,
+        scan_resistant: bool = False,
+        exclusive_vram: bool = False,
+        ghost_capacity: int = 4096,
     ) -> None:
         capacity = int(capacity_bytes)
         if capacity < 0:
@@ -47,6 +54,16 @@ class PackedStreamHostCache:
         if not 0 <= self._pinned_fraction <= 1:
             raise ValueError("Packed stream cache pinned fraction must be between 0 and 1.")
         self._eviction_policy = eviction_policy
+        self._scan_resistant = bool(scan_resistant)
+        self._exclusive_vram = bool(exclusive_vram)
+        self._ghost_capacity = max(64, int(ghost_capacity))
+        self._ghost_history: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
+        self._vram_resident_keys: set[PackedStreamCacheKey] = set()
+        self._tail_protected_keys: set[PackedStreamCacheKey] = set()
+        self._scan_rejections = 0
+        self._exclusive_evictions = 0
+        self._exclusive_evicted_bytes = 0
+        self._exclusive_skips = 0
         self._pinned_keys: set[PackedStreamCacheKey] = set()
         self._pinned_bytes = self._pinned_skips = self._opt_skips = 0
         self._positions: dict[PackedStreamCacheKey, list[int]] = {}
@@ -127,6 +144,53 @@ class PackedStreamHostCache:
             self._cursor = -1
             self._pending_misses.clear()
 
+    def mark_vram_resident(self, keys: Sequence[PackedStreamCacheKey]) -> int:
+        """Mark keys as VRAM-resident and evict duplicate host copies when exclusive."""
+        evicted = 0
+        with self._lock:
+            for key in keys:
+                self._vram_resident_keys.add(key)
+                if not self._exclusive_vram:
+                    continue
+                if self._reserved_counts.get(key, 0) > 0:
+                    continue
+                entry = self._entries.pop(key, None)
+                if entry is not None:
+                    evicted_bytes = int(entry[1])
+                    self._resident_bytes -= evicted_bytes
+                    if key in self._pinned_keys:
+                        self._pinned_keys.discard(key)
+                        self._pinned_bytes = max(0, self._pinned_bytes - evicted_bytes)
+                    self._exclusive_evictions += 1
+                    self._exclusive_evicted_bytes += evicted_bytes
+                    evicted += 1
+        return evicted
+
+    def unmark_vram_resident(self, keys: Sequence[PackedStreamCacheKey]) -> None:
+        """Clear VRAM residency marks so demoted weights may enter host RAM again."""
+        with self._lock:
+            for key in keys:
+                self._vram_resident_keys.discard(key)
+
+    def is_vram_resident(self, key: PackedStreamCacheKey) -> bool:
+        with self._lock:
+            return key in self._vram_resident_keys
+
+    def set_tail_protected_keys(self, keys: Sequence[PackedStreamCacheKey]) -> None:
+        """Protect backward LIFO tail keys from eviction ahead of non-tail entries."""
+        with self._lock:
+            self._tail_protected_keys = set(keys)
+
+    def clear_tail_protected_keys(self) -> None:
+        with self._lock:
+            self._tail_protected_keys.clear()
+
+    def _record_ghost(self, key: PackedStreamCacheKey) -> None:
+        self._ghost_history[key] = None
+        self._ghost_history.move_to_end(key)
+        while len(self._ghost_history) > self._ghost_capacity:
+            self._ghost_history.popitem(last=False)
+
     def _next_use_distance(self, key: PackedStreamCacheKey) -> float:
         positions = self._positions.get(key)
         if not positions:
@@ -193,6 +257,20 @@ class PackedStreamHostCache:
             if nbytes > self._capacity_bytes:
                 self._oversize_rejections += 1
                 return False
+            if self._exclusive_vram and key in self._vram_resident_keys:
+                self._exclusive_skips += 1
+                return False
+            if (
+                self._scan_resistant
+                and key not in self._entries
+                and key not in self._tail_protected_keys
+                and self._resident_bytes + nbytes > self._capacity_bytes
+            ):
+                if key not in self._ghost_history:
+                    self._record_ghost(key)
+                    self._scan_rejections += 1
+                    return False
+                del self._ghost_history[key]
             if self._eviction_policy == "pinned_fraction" or (
                 self._eviction_policy == "schedule_opt" and self._explicit_schedule
             ):
@@ -206,9 +284,19 @@ class PackedStreamHostCache:
                         candidate
                         for candidate in self._entries
                         if self._reserved_counts.get(candidate, 0) == 0
+                        and candidate not in self._tail_protected_keys
                     ),
                     None,
                 )
+                if victim is None:
+                    victim = next(
+                        (
+                            candidate
+                            for candidate in self._entries
+                            if self._reserved_counts.get(candidate, 0) == 0
+                        ),
+                        None,
+                    )
                 if victim is None:
                     if previous is not None:
                         self._entries[key] = previous
@@ -219,6 +307,8 @@ class PackedStreamHostCache:
                 self._resident_bytes -= evicted_bytes
                 self._evictions += 1
                 self._evicted_bytes += evicted_bytes
+                if self._scan_resistant:
+                    self._record_ghost(victim)
             self._entries[key] = (value, nbytes)
             self._resident_bytes += nbytes
             self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
@@ -244,7 +334,15 @@ class PackedStreamHostCache:
             ]
             optimize = self._eviction_policy == "schedule_opt"
             if optimize:
-                candidates.sort(key=self._next_use_distance, reverse=True)
+                candidates.sort(
+                    key=lambda item: (
+                        item not in self._tail_protected_keys,
+                        self._next_use_distance(item),
+                    ),
+                    reverse=True,
+                )
+            elif self._tail_protected_keys:
+                candidates.sort(key=lambda item: item in self._tail_protected_keys)
             new_distance = self._next_use_distance(key) if optimize else 0
             for victim in candidates:
                 if optimize and new_distance >= self._next_use_distance(victim) < float("inf"):
@@ -265,6 +363,8 @@ class PackedStreamHostCache:
             self._resident_bytes -= evicted_bytes
             self._evictions += 1
             self._evicted_bytes += evicted_bytes
+            if self._scan_resistant:
+                self._record_ghost(victim)
         if pinned:
             self._pinned_bytes += nbytes - previous_bytes
         elif (
@@ -285,6 +385,9 @@ class PackedStreamHostCache:
             self._resident_bytes = 0
             self._pinned_keys.clear()
             self._pinned_bytes = 0
+            self._ghost_history.clear()
+            self._vram_resident_keys.clear()
+            self._tail_protected_keys.clear()
             self._cursor = -1
             self._pending_misses.clear()
             if not self._explicit_schedule:
@@ -351,6 +454,22 @@ class PackedStreamHostCache:
                     cache_pinned_skips=self._pinned_skips,
                     cache_opt_skips=self._opt_skips,
                 )
+            if self._exclusive_vram or self._exclusive_evictions or self._exclusive_skips:
+                stats.update(
+                    cache_exclusive_vram=int(self._exclusive_vram),
+                    cache_vram_resident_keys=len(self._vram_resident_keys),
+                    cache_exclusive_evictions=int(self._exclusive_evictions),
+                    cache_exclusive_evicted_bytes=int(self._exclusive_evicted_bytes),
+                    cache_exclusive_skips=int(self._exclusive_skips),
+                )
+            if self._scan_resistant:
+                stats.update(
+                    cache_scan_resistant=1,
+                    cache_scan_rejections=int(self._scan_rejections),
+                    cache_ghost_entries=len(self._ghost_history),
+                )
+            if self._tail_protected_keys:
+                stats["cache_tail_protected_keys"] = len(self._tail_protected_keys)
             return stats
 
 

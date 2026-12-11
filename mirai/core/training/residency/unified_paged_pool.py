@@ -34,6 +34,14 @@ class CompletionFence(Protocol):
     def query(self) -> bool: ...
 
 
+class ExclusiveHostCacheHook(Protocol):
+    """Optional host RAM cache notified on VRAM weight admission and eviction."""
+
+    def mark_vram_resident(self, keys: Sequence[Hashable]) -> Any: ...
+
+    def unmark_vram_resident(self, keys: Sequence[Hashable]) -> Any: ...
+
+
 class _CompletedFence:
     def query(self) -> bool:
         return True
@@ -128,6 +136,8 @@ class UnifiedPagedPool:
         device: Any = "cpu",
         weight_floor_pages: int = 0,
         training_mode: bool = False,
+        host_cache: ExclusiveHostCacheHook | None = None,
+        exclusive_host_cache: bool = False,
     ) -> None:
         if (type(capacity_bytes) is not int or type(page_bytes) is not int
                 or page_bytes <= 0 or capacity_bytes <= 0 or capacity_bytes % page_bytes):
@@ -166,6 +176,27 @@ class UnifiedPagedPool:
         self._closed = False
         self.training_mode = bool(training_mode)
         self._step_active = False
+        self._host_cache = host_cache
+        self._exclusive_host_cache = bool(exclusive_host_cache) and host_cache is not None
+        self._host_exclusive_keys: set[Hashable] = set()
+        self._lifo_tail_keys: set[Hashable] = set()
+
+    def set_lifo_tail_keys(self, keys: Sequence[Hashable]) -> None:
+        """Protect backward LIFO tail weight keys from eviction before non-tail entries."""
+        self._lifo_tail_keys = set(keys)
+
+    def clear_lifo_tail_keys(self) -> None:
+        self._lifo_tail_keys.clear()
+
+    def _notify_host_admitted(self, key: Hashable) -> None:
+        if self._exclusive_host_cache and self._host_cache is not None:
+            self._host_exclusive_keys.add(key)
+            self._host_cache.mark_vram_resident((key,))
+
+    def _notify_host_evicted(self, key: Hashable) -> None:
+        if self._exclusive_host_cache and self._host_cache is not None and key in self._host_exclusive_keys:
+            self._host_exclusive_keys.discard(key)
+            self._host_cache.unmark_vram_resident((key,))
 
     def _entry(self, handle: PageHandle) -> _Entry:
         if self._closed or handle.pool_id != self._id:
@@ -215,7 +246,11 @@ class UnifiedPagedPool:
             (e for e in self._entries.values()
              if e.handle.key != exclude and e.handle.kind is PageKind.WEIGHT
              and e.state == "ready" and not e.readers and not e.reuse_fences),
-            key=lambda e: (first_use.get(e.handle.key, float("inf")), -e.handle.slot),
+            key=lambda e: (
+                e.handle.key not in self._lifo_tail_keys,
+                first_use.get(e.handle.key, float("inf")),
+                -e.handle.slot,
+            ),
             reverse=True,
         )
         victims: list[_Entry] = []
@@ -233,6 +268,8 @@ class UnifiedPagedPool:
     def _remove(self, entry: _Entry) -> None:
         del self._entries[entry.handle.key]
         self._free.update(entry.handle.pages)
+        if entry.handle.kind is PageKind.WEIGHT:
+            self._notify_host_evicted(entry.handle.key)
 
     def request(
         self, key: Hashable, size_bytes: int, *, kind: PageKind,
@@ -323,8 +360,12 @@ class UnifiedPagedPool:
              if entry.handle.kind is PageKind.WEIGHT and entry.handle.key not in protected
              and not entry.writer and entry.readers == len(fences_by_handle.get(entry.handle, ()))
              and (entry.state == "ready" or (entry.state == "transferring" and entry.fence is not None))),
-            key=lambda entry: (len(entry.handle.pages) != count,
-                               abs(len(entry.handle.pages) - count), -entry.handle.slot),
+            key=lambda entry: (
+                entry.handle.key in self._lifo_tail_keys,
+                len(entry.handle.pages) != count,
+                abs(len(entry.handle.pages) - count),
+                -entry.handle.slot,
+            ),
         )
         shortfall = count - len(self._free) - len(retired_selection)
         victims: list[_Entry] = []
@@ -568,6 +609,8 @@ class UnifiedPagedPool:
                         self._remove(entry)
                 else:
                     entry.state, entry.fence, entry.source = "ready", None, None
+                    if entry.handle.kind is PageKind.WEIGHT:
+                        self._notify_host_admitted(entry.handle.key)
         index = 0
         while index < len(self._read_fences):
             handle, fence = self._read_fences[index]
@@ -727,6 +770,7 @@ class UnifiedPagedPool:
             self._remove(entry)
             raise
         entry.state, entry.source = "ready", None
+        self._notify_host_admitted(entry.handle.key)
 
     def reference_views(self, lease: PageReadLease) -> tuple[Any, ...]:
         if self.device.type != "cpu" or lease._pool is not self or lease._released:
@@ -852,6 +896,11 @@ class UnifiedPagedPool:
                 or any(e.readers or e.writer or e.reuse_fences or e.state in {"transferring", "failed"}
                        for e in self._entries.values())):
             raise RuntimeError("Paged pool has outstanding transfer or reader leases.")
+        if self._exclusive_host_cache and self._host_cache is not None and self._host_exclusive_keys:
+            keys_to_release = tuple(self._host_exclusive_keys)
+            self._host_exclusive_keys.clear()
+            self._host_cache.unmark_vram_resident(keys_to_release)
+        self._lifo_tail_keys.clear()
         self._entries.clear()
         self._storage = None
         self._planner.release(self._owner)
@@ -893,6 +942,6 @@ class TrainingPagedPoolManager:
 
 
 __all__ = [
-    "CompletionFence", "PageGenerationMismatchError", "PageHandle", "PageKind", "PageReadLease",
-    "PageWriteLease", "TrainingPagedPoolManager", "UnifiedPagedPool",
+    "CompletionFence", "ExclusiveHostCacheHook", "PageGenerationMismatchError", "PageHandle",
+    "PageKind", "PageReadLease", "PageWriteLease", "TrainingPagedPoolManager", "UnifiedPagedPool",
 ]

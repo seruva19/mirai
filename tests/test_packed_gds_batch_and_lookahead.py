@@ -1073,3 +1073,57 @@ def test_asymmetric_multi_root_2_to_1_export_and_streaming_readback(tmp_path) ->
             torch.testing.assert_close(got, expected[[0, 2]])
     finally:
         reader.close()
+
+
+def test_exclusive_vram_scan_resistant_and_lifo_tail_host_cache() -> None:
+    from mirai.core.models.compressed_weights.packed.packed_stream_cache import (
+        PackedStreamHostCache,
+        packed_stream_cache_key,
+    )
+
+    k_hot_a = packed_stream_cache_key("layer0.w", (0,), access="slice")
+    k_hot_b = packed_stream_cache_key("layer0.w", (1,), access="slice")
+    k_tail = packed_stream_cache_key("layer3.w", (0,), access="slice")
+    k_cold_1 = packed_stream_cache_key("layer1.w", (0,), access="slice")
+    k_cold_2 = packed_stream_cache_key("layer1.w", (1,), access="slice")
+
+    # Capacity holds exactly 2 entries of 16 bytes each.
+    t = lambda v: torch.full((4,), v, dtype=torch.int32)
+    cache = PackedStreamHostCache(32, scan_resistant=True, exclusive_vram=True)
+    assert cache.put(k_hot_a, (t(1),)) is True
+    assert cache.put(k_hot_b, (t(2),)) is True
+
+    # One-shot cold scan must NOT evict hot entries.
+    assert cache.put(k_cold_1, (t(3),)) is False
+    assert cache.put(k_cold_2, (t(4),)) is False
+    assert cache.contains(k_hot_a) and cache.contains(k_hot_b)
+    assert cache.snapshot()["cache_scan_rejections"] == 2
+
+    # Second access to k_cold_1 (present in ghost history) gets admitted.
+    assert cache.put(k_cold_1, (t(3),)) is True
+    assert cache.contains(k_cold_1)
+
+    # Exclusive VRAM admission evicts host copy and blocks duplicate put until unmarked.
+    assert cache.mark_vram_resident((k_cold_1,)) == 1
+    assert not cache.contains(k_cold_1)
+    assert cache.is_vram_resident(k_cold_1)
+    assert cache.put(k_cold_1, (t(3),)) is False
+    snap = cache.snapshot()
+    assert snap["cache_exclusive_evictions"] == 1
+    assert snap["cache_exclusive_evicted_bytes"] == 16
+    assert snap["cache_exclusive_skips"] == 1
+    cache.unmark_vram_resident((k_cold_1,))
+    assert not cache.is_vram_resident(k_cold_1)
+
+    # LIFO tail protection keeps tail key resident while non-tail entries evict first.
+    cache.clear()
+    cache_tail = PackedStreamHostCache(32)
+    cache_tail.set_tail_protected_keys((k_tail,))
+    assert cache_tail.put(k_tail, (t(9),)) is True
+    assert cache_tail.put(k_hot_a, (t(1),)) is True
+    # Touch k_hot_a so k_tail is older in LRU order, yet tail protection keeps k_tail.
+    assert cache_tail.get(k_hot_a) is not None
+    assert cache_tail.put(k_hot_b, (t(2),)) is True
+    assert cache_tail.contains(k_tail)
+    assert cache_tail.contains(k_hot_b)
+    assert not cache_tail.contains(k_hot_a)

@@ -801,3 +801,158 @@ def test_boundary_store_pop_uses_cuda_stream_wait_event_without_host_sync() -> N
         fake_stream.wait_event.assert_called_once_with(fake_event)
         fake_event.synchronize.assert_not_called()
         assert store.current_host_bytes == 0
+
+
+def test_unified_paged_pool_exclusive_host_cache_and_lifo_tail_protection() -> None:
+    from mirai.core.models.compressed_weights.packed.packed_stream_cache import PackedStreamHostCache
+    from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
+    from mirai.core.training.residency.unified_paged_pool import PageKind, UnifiedPagedPool
+
+    host_cache = PackedStreamHostCache(64, exclusive_vram=True)
+    k0 = ("slice", "layer0.w", (0,))
+    k1 = ("slice", "layer1.w", (0,))
+    k_tail = ("slice", "layer3.w", (0,))
+    for k, val in ((k0, 1), (k1, 2), (k_tail, 3)):
+        assert host_cache.put(k, (torch.full((4,), val, dtype=torch.uint8),)) is True
+
+    planner = DeviceResidencyPlanner(16)
+    pool = UnifiedPagedPool(
+        planner=planner,
+        owner="vram_pool",
+        capacity_bytes=8,
+        page_bytes=4,
+        device="cpu",
+        host_cache=host_cache,
+        exclusive_host_cache=True,
+    )
+    try:
+        pool.set_lifo_tail_keys((k_tail,))
+        # Admit tail weight and k0 into the 2-page pool -> both evicted from host RAM.
+        h_tail, _ = pool.request(k_tail, 4, kind=PageKind.WEIGHT)
+        pool.write_reference(h_tail, (torch.full((4,), 3, dtype=torch.uint8),))
+        h0, _ = pool.request(k0, 4, kind=PageKind.WEIGHT)
+        pool.write_reference(h0, (torch.full((4,), 1, dtype=torch.uint8),))
+        assert not host_cache.contains(k_tail) and not host_cache.contains(k0)
+        assert host_cache.is_vram_resident(k_tail) and host_cache.is_vram_resident(k0)
+
+        # Requesting k1 must evict k0 (non-tail) and preserve k_tail (LIFO tail).
+        h1, _ = pool.request(k1, 4, kind=PageKind.WEIGHT)
+        pool.write_reference(h1, (torch.full((4,), 2, dtype=torch.uint8),))
+        assert pool.current_handle(k_tail) is not None
+        assert pool.current_handle(k1) is not None
+        assert pool.current_handle(k0) is None
+        # Evicted k0 was unmarked from VRAM residency and can enter host RAM again.
+        assert not host_cache.is_vram_resident(k0)
+        assert host_cache.put(k0, (torch.full((4,), 1, dtype=torch.uint8),)) is True
+    finally:
+        pool.close()
+    assert not host_cache.is_vram_resident(k_tail)
+    assert not host_cache.is_vram_resident(k1)
+
+
+def test_backward_oracle_plan_bitset_lookahead_and_asymmetric_eviction_order() -> None:
+    from mirai.core.training.runtime.layerwise_microbatch import (
+        BackwardOraclePlan,
+        RoutingRecord,
+        build_backward_oracle_plan,
+        experts_to_bitset,
+    )
+
+    routing_table = [
+        [RoutingRecord(0, 0, union_experts=frozenset({1, 3})), RoutingRecord(0, 1, union_experts=frozenset({3, 4}))],
+        [RoutingRecord(1, 0, union_experts=frozenset({0, 2})), RoutingRecord(1, 1, union_experts=frozenset({2}))],
+        [RoutingRecord(2, 0, union_experts=frozenset({5})), RoutingRecord(2, 1, union_experts=frozenset({6}))],
+        [RoutingRecord(3, 0, union_experts=frozenset({0, 7})), RoutingRecord(3, 1, union_experts=frozenset({7}))],
+    ]
+    plan = build_backward_oracle_plan(routing_table, num_layers=4, vram_tail_layers=2)
+    assert isinstance(plan, BackwardOraclePlan)
+    assert plan.tail_layers == frozenset({2, 3})
+    assert [entry.layer_idx for entry in plan.layers] == [3, 2, 1, 0]
+    assert plan.active_experts_for(0) == frozenset({1, 3, 4})
+    assert plan.active_bitset_for(0) == experts_to_bitset({1, 3, 4})
+    assert [e.layer_idx for e in plan.lookahead_layers(3, depth=2)] == [2, 1]
+
+    # Generalized Belady-MIN eviction at layer 2:
+    # - (3, 7): already consumed (> 2) -> evict first
+    # - (1, 9): inactive in layer 1 -> evict before any active future extent
+    # - (0, 1) on fast Gen5 (14 GB/s) vs (0, 3) on slow Gen4 (7 GB/s) at same distance 2:
+    #   fast-SSD extent evicts before slow-SSD extent!
+    # - (2, 5): current layer (distance 0) -> keep last!
+    order = plan.eviction_order(
+        current_layer_idx=2,
+        resident_extents={
+            (2, 5): (1024, 14.0),
+            (0, 1): (1024, 14.0),
+            (0, 3): (1024, 7.0),
+            (1, 9): (1024, 7.0),
+            (3, 7): (1024, 7.0),
+        },
+    )
+    assert set(order[:2]) == {(3, 7), (1, 9)}
+    assert order[2] == (0, 1)
+    assert order[3] == (0, 3)
+    assert order[4] == (2, 5)
+
+    # End-to-end execute_layerwise_microbatches invokes oracle + LIFO tail + multi-layer lookahead hooks.
+    seen_tails: list[tuple[int, ...]] = []
+    seen_oracles: list[BackwardOraclePlan] = []
+    prefetched: list[tuple[int, frozenset[int] | None]] = []
+
+    class _OracleToyAdapter:
+        def __init__(self) -> None:
+            self.weights = torch.nn.ParameterList(
+                [torch.nn.Parameter(torch.eye(4)) for _ in range(4)]
+            )
+
+        def num_layers(self) -> int:
+            return 4
+
+        def has_trainable_prologue(self) -> bool:
+            return False
+
+        def prologue(self, batch: dict[str, Any], *, requires_grad: bool):
+            return batch["x"], None
+
+        def forward_layer(self, layer_idx, hidden, cond_state, *, record_routing=False, replay_routing=None):
+            out = hidden @ self.weights[layer_idx]
+            rec = RoutingRecord(layer_idx, 0, union_experts=frozenset({layer_idx})) if record_routing else None
+            return out, rec
+
+        def epilogue_and_loss(self, hidden_last, cond_state, batch, *, grad_accum):
+            loss = (hidden_last ** 2).mean() / grad_accum
+            return type("LossRes", (), {"loss": loss, "loss_pre_accum": loss * grad_accum})()
+
+        def enter_layer_residency(self, layer_idx, active_experts=None):
+            from contextlib import nullcontext
+
+            return nullcontext()
+
+        def prefetch_layer(self, layer_idx, active_experts=None):
+            prefetched.append((layer_idx, active_experts))
+
+        def set_lifo_tail_layers(self, layers):
+            seen_tails.append(tuple(layers))
+
+        def set_backward_oracle_plan(self, oracle_plan):
+            seen_oracles.append(oracle_plan)
+
+        def release_step_leases(self):
+            pass
+
+    adapter = _OracleToyAdapter()
+    metrics_dict, non_finite, exec_metrics = execute_layerwise_microbatches(
+        adapter=adapter,
+        grad_accum=2,
+        build_batch=lambda i: {"x": torch.ones((2, 4)) * (i + 1)},
+        params=list(adapter.weights),
+        config=LayerwiseMicrobatchConfig(
+            window=2, vram_tail_layers=2, backward_oracle_lookahead=2
+        ),
+    )
+    assert not non_finite
+    assert seen_tails == [(2, 3), ()]
+    assert len(seen_oracles) == 1
+    assert [idx for idx, _ in prefetched] == [2, 1, 0]
+    assert exec_metrics.backward_oracle_tail_layers == 2
+    assert exec_metrics.backward_oracle_active_expert_reads == 4
+    assert metrics_dict["diagnostics"]["backward_oracle_tail_layers"] == 2

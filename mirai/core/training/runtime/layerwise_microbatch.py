@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy
 from dataclasses import dataclass, fields, is_dataclass
@@ -30,6 +30,7 @@ class LayerwiseMicrobatchConfig:
     vram_tail_layers: int = 0
     rng_mode: str = "strict_rng_free"
     scoped_weight_borrow: bool = False
+    backward_oracle_lookahead: int = 1
 
     def resolve_window(self, grad_accum: int) -> int:
         g = int(grad_accum)
@@ -52,6 +53,127 @@ class RoutingRecord:
     expert_indices: tuple[torch.Tensor, ...] = ()
     union_experts: frozenset[int] = frozenset()
     aux: Any = None
+
+
+def experts_to_bitset(experts: Sequence[int] | frozenset[int]) -> int:
+    """Encode non-negative expert indices as a compact deterministic bitset."""
+    mask = 0
+    for expert_id in experts:
+        idx = int(expert_id)
+        if idx < 0:
+            raise ValueError(f"Expert index must be >= 0, got {idx}.")
+        mask |= 1 << idx
+    return mask
+
+
+@dataclass(frozen=True)
+class BackwardLayerOracle:
+    """Exact active-expert set captured in Phase F for one Phase B layer."""
+
+    layer_idx: int
+    active_experts: frozenset[int]
+    active_bitset: int
+    microbatch_count: int
+    is_tail_layer: bool = False
+
+
+@dataclass(frozen=True)
+class BackwardOraclePlan:
+    """Intra-step Phase F -> Phase B deterministic active-expert and LIFO tail plan."""
+
+    num_layers: int
+    tail_layers: frozenset[int]
+    layers: tuple[BackwardLayerOracle, ...]
+
+    def layer(self, layer_idx: int) -> BackwardLayerOracle:
+        pos = self.num_layers - 1 - int(layer_idx)
+        if pos < 0 or pos >= len(self.layers):
+            raise IndexError(f"Layer index {layer_idx} out of range for {self.num_layers} layers.")
+        return self.layers[pos]
+
+    def active_experts_for(self, layer_idx: int) -> frozenset[int]:
+        return self.layer(layer_idx).active_experts
+
+    def active_bitset_for(self, layer_idx: int) -> int:
+        return self.layer(layer_idx).active_bitset
+
+    def lookahead_layers(self, current_layer_idx: int, depth: int = 1) -> tuple[BackwardLayerOracle, ...]:
+        """Return up to ``depth`` upcoming Phase B layers strictly after ``current_layer_idx``."""
+        count = max(0, int(depth))
+        if count == 0:
+            return ()
+        out: list[BackwardLayerOracle] = []
+        for offset in range(1, count + 1):
+            target = int(current_layer_idx) - offset
+            if target < 0:
+                break
+            out.append(self.layer(target))
+        return tuple(out)
+
+    def eviction_order(
+        self,
+        current_layer_idx: int,
+        resident_extents: Mapping[tuple[int, int], tuple[int, float]],
+    ) -> list[tuple[int, int]]:
+        """Rank resident ``(layer_idx, expert_id)`` extents from best victim to keep.
+
+        Extents from already-consumed layers or inactive in remaining Phase B
+        layers evict first. Remaining extents follow a generalized Belady-MIN
+        order weighted by reload time ``extent_bytes / bandwidth_gbps`` so
+        slower-device or larger extents are retained ahead of cheaper reloads
+        at equal backward distance.
+        """
+        cur = int(current_layer_idx)
+
+        def _victim_score(item: tuple[tuple[int, int], tuple[int, float]]) -> tuple[int, int, float, int, int]:
+            (layer_idx, expert_id), (extent_bytes, bw_gbps) = item
+            reload_cost = float(max(0, int(extent_bytes))) / max(float(bw_gbps), 1e-6)
+            if layer_idx > cur:
+                return (2, 0, -reload_cost, -layer_idx, -expert_id)
+            if layer_idx < 0 or layer_idx >= self.num_layers:
+                return (2, 0, -reload_cost, -layer_idx, -expert_id)
+            oracle = self.layer(layer_idx)
+            if expert_id not in oracle.active_experts:
+                return (2, 0, -reload_cost, -layer_idx, -expert_id)
+            distance = cur - layer_idx
+            return (0 if distance == 0 else 1, distance, -reload_cost, -layer_idx, -expert_id)
+
+        ranked = sorted(resident_extents.items(), key=_victim_score, reverse=True)
+        return [key for key, _meta in ranked]
+
+
+def build_backward_oracle_plan(
+    routing_table: Sequence[Sequence[RoutingRecord | None]],
+    *,
+    num_layers: int,
+    vram_tail_layers: int = 0,
+) -> BackwardOraclePlan:
+    """Build a deterministic reverse-order Phase B oracle from Phase F routing records."""
+    layers_count = int(num_layers)
+    tail_count = max(0, min(int(vram_tail_layers), layers_count))
+    tail_layers = frozenset(range(layers_count - tail_count, layers_count))
+    reverse_entries: list[BackwardLayerOracle] = []
+    for layer_idx in range(layers_count - 1, -1, -1):
+        merged: set[int] = set()
+        records = routing_table[layer_idx] if layer_idx < len(routing_table) else ()
+        for rec in records:
+            if rec is not None and rec.union_experts:
+                merged.update(int(e) for e in rec.union_experts)
+        frozen = frozenset(merged)
+        reverse_entries.append(
+            BackwardLayerOracle(
+                layer_idx=layer_idx,
+                active_experts=frozen,
+                active_bitset=experts_to_bitset(frozen),
+                microbatch_count=len(records),
+                is_tail_layer=layer_idx in tail_layers,
+            )
+        )
+    return BackwardOraclePlan(
+        num_layers=layers_count,
+        tail_layers=tail_layers,
+        layers=tuple(reverse_entries),
+    )
 
 
 @runtime_checkable
@@ -315,6 +437,8 @@ class LayerwiseExecutionMetrics:
     scoped_weight_borrows: int = 0
     scoped_weight_generation_checks: int = 0
     scoped_weight_peak_leases: int = 0
+    backward_oracle_active_expert_reads: int = 0
+    backward_oracle_tail_layers: int = 0
 
 
 def _zero_param_grads(params: Sequence[Any]) -> None:
@@ -504,6 +628,24 @@ def execute_layerwise_microbatches(
                 metrics.peak_boundary_host_bytes, store.peak_host_bytes
             )
 
+            backward_oracle = build_backward_oracle_plan(
+                routing_table,
+                num_layers=num_layers,
+                vram_tail_layers=config.vram_tail_layers,
+            )
+            metrics.backward_oracle_active_expert_reads += sum(
+                len(layer_oracle.active_experts) for layer_oracle in backward_oracle.layers
+            )
+            metrics.backward_oracle_tail_layers = max(
+                metrics.backward_oracle_tail_layers, len(backward_oracle.tail_layers)
+            )
+            set_tail_hook = getattr(adapter, "set_lifo_tail_layers", None)
+            if callable(set_tail_hook) and backward_oracle.tail_layers:
+                set_tail_hook(tuple(sorted(backward_oracle.tail_layers)))
+            set_oracle_hook = getattr(adapter, "set_backward_oracle_plan", None)
+            if callable(set_oracle_hook):
+                set_oracle_hook(backward_oracle)
+
             cond_leaves: list[list[torch.Tensor]] = []
             if trainable_prologue:
                 for local_m, cond in enumerate(cond_states):
@@ -562,27 +704,25 @@ def execute_layerwise_microbatches(
             hidden_states.clear()
 
             # Phase B: recompute and backpropagate each layer in reverse order.
-            union_per_layer: list[frozenset[int]] = []
-            for layer_idx in range(num_layers):
-                merged: set[int] = set()
-                for rec in routing_table[layer_idx]:
-                    if rec is not None and rec.union_experts:
-                        merged.update(rec.union_experts)
-                union_per_layer.append(frozenset(merged))
-
             if config.scoped_weight_borrow:
                 from mirai.core.models.compressed_weights.packed.fixed_cuda_arena import scoped_weight_borrow_scope
 
+            lookahead_depth = max(1, int(config.backward_oracle_lookahead))
+            prefetched_layers: set[int] = set()
             for layer_idx in range(num_layers - 1, -1, -1):
+                active_for_layer = backward_oracle.active_experts_for(layer_idx)
                 if config.scoped_weight_borrow:
-                    adapter.prefetch_layer(layer_idx, union_per_layer[layer_idx])
-                elif layer_idx > 0:
-                    adapter.prefetch_layer(layer_idx - 1, union_per_layer[layer_idx - 1])
+                    adapter.prefetch_layer(layer_idx, active_for_layer)
+                else:
+                    for upcoming in backward_oracle.lookahead_layers(layer_idx, lookahead_depth):
+                        if upcoming.layer_idx not in prefetched_layers:
+                            prefetched_layers.add(upcoming.layer_idx)
+                            adapter.prefetch_layer(upcoming.layer_idx, upcoming.active_experts)
                 metrics.layer_residency_entries += 1
                 scope = scoped_weight_borrow_scope() if config.scoped_weight_borrow else nullcontext()
                 with scope as borrow_scope:
                     try:
-                        with adapter.enter_layer_residency(layer_idx, union_per_layer[layer_idx]):
+                        with adapter.enter_layer_residency(layer_idx, active_for_layer):
                             for local_m in range(window_size):
                                 boundary = store.pop(layer_idx, local_m)
                                 grad_out = grad_hidden[local_m]
@@ -661,6 +801,8 @@ def execute_layerwise_microbatches(
         diagnostics["layerwise_layer_residency_entries"] = metrics.layer_residency_entries
         diagnostics["layerwise_peak_boundary_host_bytes"] = metrics.peak_boundary_host_bytes
         diagnostics["layerwise_prologue_replays"] = metrics.prologue_replays
+        diagnostics["backward_oracle_active_expert_reads"] = metrics.backward_oracle_active_expert_reads
+        diagnostics["backward_oracle_tail_layers"] = metrics.backward_oracle_tail_layers
         if config.scoped_weight_borrow:
             diagnostics["scoped_weight_borrows"] = metrics.scoped_weight_borrows
             diagnostics["scoped_weight_generation_checks"] = metrics.scoped_weight_generation_checks
@@ -691,6 +833,9 @@ def execute_layerwise_microbatches(
                     finish_backward_offloads()
             finally:
                 try:
+                    clear_tail_hook = getattr(adapter, "set_lifo_tail_layers", None)
+                    if callable(clear_tail_hook):
+                        clear_tail_hook(())
                     adapter.release_step_leases()
                 except BaseException:
                     succeeded = False
