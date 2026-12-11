@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import math
 from typing import Any, Protocol, runtime_checkable
 
 
@@ -14,6 +15,14 @@ class ExpertStageCost:
     expert_id: int
     transfer_time: float
     compute_time: float
+
+
+def _validate_stage_cost(cost: ExpertStageCost) -> tuple[float, float]:
+    a_e = float(cost.transfer_time)
+    b_e = float(cost.compute_time)
+    if not (math.isfinite(a_e) and math.isfinite(b_e)) or a_e < 0.0 or b_e < 0.0:
+        raise ValueError("Expert transfer_time and compute_time must be finite and >= 0.")
+    return a_e, b_e
 
 
 def johnson_two_stage_expert_order(items: Sequence[ExpertStageCost]) -> tuple[int, ...]:
@@ -29,10 +38,7 @@ def johnson_two_stage_expert_order(items: Sequence[ExpertStageCost]) -> tuple[in
     s1: list[ExpertStageCost] = []
     s2: list[ExpertStageCost] = []
     for item in items:
-        a_e = float(item.transfer_time)
-        b_e = float(item.compute_time)
-        if a_e < 0.0 or b_e < 0.0:
-            raise ValueError("Expert transfer_time and compute_time must be >= 0.")
+        a_e, b_e = _validate_stage_cost(item)
         if a_e <= b_e:
             s1.append(item)
         else:
@@ -50,9 +56,9 @@ def estimate_two_stage_makespan(
     stage1_done = 0.0
     stage2_done = 0.0
     for expert_id in order:
-        cost = costs[int(expert_id)]
-        stage1_done += float(cost.transfer_time)
-        stage2_done = max(stage1_done, stage2_done) + float(cost.compute_time)
+        a_e, b_e = _validate_stage_cost(costs[int(expert_id)])
+        stage1_done += a_e
+        stage2_done = max(stage1_done, stage2_done) + b_e
     return stage2_done
 
 

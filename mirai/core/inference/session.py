@@ -1784,44 +1784,69 @@ def build_cross_clip_expert_union(
 def execute_cross_clip_expert_union(
     requests: Sequence[ClipExpertRequest],
     run_expert: Callable[[int, torch.Tensor, tuple[str, ...], tuple[float, ...], tuple[Any, ...]], torch.Tensor],
+    *,
+    preserve_per_clip_batch: bool = False,
 ) -> tuple[dict[str, torch.Tensor], CrossClipExpertUnionPlan]:
     """Execute one MoE layer across independent clips with one load per union expert.
 
-    Per-clip outputs are accumulated in canonical top-k slot order so floating-point
-    reduction is bit-exact with sequential per-clip execution regardless of union order.
+    Per-clip outputs are accumulated in canonical top-k slot order, eliminating
+    cross-expert reduction-order drift. In the default batched union mode, tokens
+    from all clips routed to the same expert are concatenated into one ``run_expert``
+    call (exact when ``run_expert`` is bitwise batch-size-invariant, otherwise matching
+    sequential execution within floating-point matmul associativity). Set
+    ``preserve_per_clip_batch=True`` to invoke ``run_expert`` per clip while still
+    visiting each union expert once, preserving exact per-clip batch shapes.
     """
     plan = build_cross_clip_expert_union(requests)
     req_by_id = {str(req.clip_id): req for req in requests}
     # Store per-clip per-slot contributions (T, K, D_out) and sum across K canonically.
     slot_buffers: dict[str, torch.Tensor | None] = {str(req.clip_id): None for req in requests}
     for dispatch in plan.dispatches:
-        chunks: list[torch.Tensor] = []
-        row_clip_ids: list[str] = []
-        row_timesteps: list[float] = []
-        row_conds: list[Any] = []
-        slice_sizes: list[int] = []
-        for assignment in dispatch.assignments:
+        if preserve_per_clip_batch:
+            per_assignment_outs: list[torch.Tensor] = []
+            for assignment in dispatch.assignments:
+                req = req_by_id[assignment.clip_id]
+                selected = req.tokens.index_select(0, assignment.token_positions)
+                n_rows = int(selected.shape[0])
+                per_assignment_outs.append(
+                    run_expert(
+                        dispatch.expert_id,
+                        selected,
+                        (assignment.clip_id,) * n_rows,
+                        (float(req.timestep),) * n_rows,
+                        (req.conditioning,) * n_rows,
+                    )
+                )
+        else:
+            chunks: list[torch.Tensor] = []
+            row_clip_ids: list[str] = []
+            row_timesteps: list[float] = []
+            row_conds: list[Any] = []
+            slice_sizes: list[int] = []
+            for assignment in dispatch.assignments:
+                req = req_by_id[assignment.clip_id]
+                selected = req.tokens.index_select(0, assignment.token_positions)
+                n_rows = int(selected.shape[0])
+                chunks.append(selected)
+                slice_sizes.append(n_rows)
+                row_clip_ids.extend([assignment.clip_id] * n_rows)
+                row_timesteps.extend([float(req.timestep)] * n_rows)
+                row_conds.extend([req.conditioning] * n_rows)
+            stacked = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+            expert_out = run_expert(
+                dispatch.expert_id,
+                stacked,
+                tuple(row_clip_ids),
+                tuple(row_timesteps),
+                tuple(row_conds),
+            )
+            per_assignment_outs = []
+            offset = 0
+            for n_rows in slice_sizes:
+                per_assignment_outs.append(expert_out[offset : offset + n_rows])
+                offset += n_rows
+        for assignment, out_slice in zip(dispatch.assignments, per_assignment_outs, strict=True):
             req = req_by_id[assignment.clip_id]
-            selected = req.tokens.index_select(0, assignment.token_positions)
-            n_rows = int(selected.shape[0])
-            chunks.append(selected)
-            slice_sizes.append(n_rows)
-            row_clip_ids.extend([assignment.clip_id] * n_rows)
-            row_timesteps.extend([float(req.timestep)] * n_rows)
-            row_conds.extend([req.conditioning] * n_rows)
-        stacked = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
-        expert_out = run_expert(
-            dispatch.expert_id,
-            stacked,
-            tuple(row_clip_ids),
-            tuple(row_timesteps),
-            tuple(row_conds),
-        )
-        offset = 0
-        for assignment, n_rows in zip(dispatch.assignments, slice_sizes, strict=True):
-            req = req_by_id[assignment.clip_id]
-            out_slice = expert_out[offset : offset + n_rows]
-            offset += n_rows
             buf = slot_buffers[assignment.clip_id]
             if buf is None:
                 buf = torch.zeros(

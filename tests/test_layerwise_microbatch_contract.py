@@ -1014,3 +1014,86 @@ def test_joint_host_ram_budget_planner_and_dynamic_boundary_coupling() -> None:
     assert store.available_weight_cache_bytes() == 1024
     store.clear()
     assert observed_budgets == [960, 1024, 1024]
+
+    # Joint cap is enforced at both check_budget() and save() even when budget_gib is larger.
+    tight_store = LayerwiseBoundaryStore(
+        num_layers=2,
+        window=1,
+        codec="bf16",
+        budget_gib=1.0,
+        joint_host_ram_budget_bytes=32,
+    )
+    with pytest.raises(ValueError, match="exceeding budget"):
+        tight_store.check_budget(torch.zeros((4, 8), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="exceeded its host RAM budget"):
+        tight_store.save(0, 0, torch.zeros((4, 8), dtype=torch.bfloat16))
+
+    # Tiny int8 boundary estimation matches padded 256-byte block + 4-byte scale (260 bytes).
+    tiny_plan = plan_joint_host_ram_budget(
+        total_host_ram_budget_bytes=4096,
+        num_layers=1,
+        window=1,
+        boundary_bytes_bf16=2,
+        weight_working_set_bytes=0,
+        allow_int8_codec=True,
+        compress_ms_per_boundary=0.0,
+    )
+    assert tiny_plan.boundary_codec == "bf16"
+    tiny_store = LayerwiseBoundaryStore(num_layers=1, window=1, codec="int8_block256", budget_gib=1.0)
+    assert tiny_store.estimate_host_bytes_per_boundary(torch.zeros((1,), dtype=torch.bfloat16)) == 260
+    forced_int8 = plan_joint_host_ram_budget(
+        total_host_ram_budget_bytes=4096,
+        num_layers=1,
+        window=1,
+        boundary_bytes_bf16=512,
+        weight_working_set_bytes=4096,
+        allow_int8_codec=True,
+        compress_ms_per_boundary=0.0,
+    )
+    assert forced_int8.boundary_codec == "int8_block256"
+    assert forced_int8.boundary_host_bytes == 260
+
+
+def test_tail_hook_failure_still_releases_step_leases() -> None:
+    leases_released = 0
+
+    class _FailingTailAdapter:
+        def __init__(self) -> None:
+            self.weights = [torch.nn.Parameter(torch.eye(4)) for _ in range(2)]
+
+        def num_layers(self) -> int:
+            return 2
+
+        def prepare_microbatch(self, batch, *, micro_idx):
+            return batch["x"], {}
+
+        def run_layer(self, layer_idx, hidden, cond_state, *, micro_idx, record_active_experts=None):
+            return hidden @ self.weights[layer_idx]
+
+        def epilogue_and_loss(self, hidden_last, cond_state, batch, *, grad_accum):
+            loss = (hidden_last ** 2).mean() / grad_accum
+            return type("LossRes", (), {"loss": loss, "loss_pre_accum": loss * grad_accum})()
+
+        def enter_layer_residency(self, layer_idx, active_experts=None):
+            from contextlib import nullcontext
+
+            return nullcontext()
+
+        def set_lifo_tail_layers(self, layers):
+            if not layers:
+                raise RuntimeError("tail hook boom")
+
+        def release_step_leases(self):
+            nonlocal leases_released
+            leases_released += 1
+
+    adapter = _FailingTailAdapter()
+    with pytest.raises(RuntimeError, match="tail hook boom"):
+        execute_layerwise_microbatches(
+            adapter=adapter,
+            grad_accum=1,
+            build_batch=lambda _i: {"x": torch.ones((2, 4))},
+            params=list(adapter.weights),
+            config=LayerwiseMicrobatchConfig(window=1, vram_tail_layers=1),
+        )
+    assert leases_released == 1

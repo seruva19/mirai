@@ -114,7 +114,9 @@ def plan_straggler_replicas(
         return {}
     root_weights = {root.resolve(): weight for root, weight in parsed}
     sorted_roots = sorted(parsed, key=lambda item: (-item[1], str(item[0])))
-    limit = max(1, int(len(shard_names) * fraction))
+    limit = int(len(shard_names) * fraction)
+    if limit < 1:
+        return {}
     scores = straggler_scores or {}
 
     def _rank_key(name: str) -> tuple[float, int, str]:
@@ -137,13 +139,50 @@ def plan_straggler_replicas(
     return replicas
 
 
+def local_shard_layout_path(index_path: Path) -> Path:
+    """Return the machine-local sidecar path storing multi-root shard placement and replicas."""
+    if index_path.name.endswith(".index.json"):
+        stem = index_path.name[: -len(".index.json")]
+        return index_path.with_name(stem + ".local_layout.json")
+    return index_path.with_name(index_path.name + ".local_layout.json")
+
+
+def load_local_shard_locations(
+    index_path: Path,
+    index_payload: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Load optional per-shard physical locations from the local layout sidecar or index."""
+    locations: dict[str, str] = {}
+    if isinstance(index_payload, Mapping):
+        raw_index_locs = index_payload.get("shard_locations")
+        if isinstance(raw_index_locs, Mapping):
+            locations.update({str(k): str(v) for k, v in raw_index_locs.items()})
+    sidecar = local_shard_layout_path(index_path)
+    if sidecar.is_file():
+        sidecar_payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        if isinstance(sidecar_payload, Mapping):
+            raw_sidecar_locs = sidecar_payload.get("shard_locations")
+            if isinstance(raw_sidecar_locs, Mapping):
+                locations.update({str(k): str(v) for k, v in raw_sidecar_locs.items()})
+    return locations
+
+
 def load_packed_shard_replicas(path: Path) -> dict[str, tuple[Path, ...]]:
-    """Read optional secondary shard replica paths from a packed .index.json."""
+    """Read optional secondary shard replica paths from the local layout sidecar or index."""
     if not path.is_file() or not path.name.endswith(".index.json"):
         return {}
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    raw_replicas = payload.get("shard_replicas")
-    if not isinstance(raw_replicas, Mapping):
+    raw_replicas: Mapping[str, Any] | None = None
+    sidecar = local_shard_layout_path(path)
+    if sidecar.is_file():
+        sidecar_payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        if isinstance(sidecar_payload, Mapping) and isinstance(sidecar_payload.get("shard_replicas"), Mapping):
+            raw_replicas = sidecar_payload["shard_replicas"]
+    if raw_replicas is None:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        candidate_raw = payload.get("shard_replicas")
+        if isinstance(candidate_raw, Mapping):
+            raw_replicas = candidate_raw
+    if raw_replicas is None:
         return {}
     result: dict[str, tuple[Path, ...]] = {}
     for raw_name, raw_paths in raw_replicas.items():
@@ -176,12 +215,9 @@ def resolve_indexed_shard_path(
     shard_name: str,
     shard_locations: Mapping[str, str] | None = None,
 ) -> Path:
-    """Resolve a shard filename from an index directory with optional shard_locations fallback."""
+    """Resolve a shard filename from an index directory, preferring explicit shard_locations."""
     if Path(shard_name).name != shard_name or shard_name in {".", ".."}:
         raise ValueError("Packed-state shard names must be local filenames.")
-    local_candidate = index_parent / shard_name
-    if local_candidate.is_file():
-        return local_candidate
     mapped = shard_locations.get(shard_name) if isinstance(shard_locations, Mapping) else None
     if mapped is not None:
         mapped_path = Path(str(mapped))
@@ -192,7 +228,7 @@ def resolve_indexed_shard_path(
                 f"Packed-state shard_locations entry for {shard_name!r} must end with {shard_name!r}."
             )
         return mapped_path
-    return local_candidate
+    return index_parent / shard_name
 
 
 def load_packed_regions(
@@ -218,9 +254,7 @@ def load_packed_regions(
         if not isinstance(raw_map, dict) or not raw_map:
             raise ValueError("Packed compressed_weights index has no weight_map.")
         weight_map = {str(key): str(value) for key, value in raw_map.items()}
-        raw_locations = payload.get("shard_locations")
-        if isinstance(raw_locations, dict):
-            shard_locations = {str(k): str(v) for k, v in raw_locations.items()}
+        shard_locations = load_local_shard_locations(path, payload)
     else:
         weight_map = {}
 

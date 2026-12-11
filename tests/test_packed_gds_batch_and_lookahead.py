@@ -983,8 +983,133 @@ def test_rolling_io_uring_miss_ring_generation_tags_short_read_and_cancel() -> N
         assert snap["rolling_stale_cqes"] == 1
         assert snap["rolling_short_read_errors"] == 1
         assert snap["rolling_completed_ops"] == 6
+
+        # Callback error on one ticket must fail only that ticket without stranding later ops.
+        def _boom(_view: memoryview, _n: int) -> None:
+            raise ValueError("callback exploded")
+
+        t_cb = ring.submit(
+            fd=10, offset=0, read_bytes=4096, target=memoryview(bytearray(4096)), on_complete=_boom
+        )
+        with pytest.raises(ValueError, match="callback exploded"):
+            t_cb.wait(timeout=2.0)
+
+        # Subsequent read still succeeds cleanly on the same live worker.
+        ok_buf = bytearray(4096)
+        assert ring.read_batch_rolling([(10, 0, 4096, 0, memoryview(ok_buf))]) == [4096]
+        assert bytes(ok_buf) == data[:4096]
+
+        # Failed read_batch_rolling cancels and drains sibling tickets before returning.
+        bridge.short_read_offset = 4096
+        sib_a = bytearray(4096)
+        sib_b = bytearray(4096)
+        with pytest.raises(EOFError, match="2048 of 4096"):
+            ring.read_batch_rolling(
+                [
+                    (10, 4096, 4096, 0, memoryview(sib_a)),
+                    (10, 8192, 4096, 0, memoryview(sib_b)),
+                ]
+            )
+        bridge.short_read_offset = None
+
+        # Early ticket.release() before completion must not leak zero-copy slots across wraparound.
+        for cycle in range(6):
+            t_early = ring.submit(fd=10, offset=(cycle % 4) * 4096, read_bytes=4096)
+            t_early.release()
+            t_early._wait_settled(timeout=2.0)
+
+        # Pending GPU fence is synchronized and drained cleanly on close().
+        class _FakeFence:
+            def __init__(self) -> None:
+                self.ready = False
+                self.synced = False
+
+            def query(self) -> bool:
+                return self.ready
+
+            def synchronize(self) -> None:
+                self.synced = True
+                self.ready = True
+
+        fence = _FakeFence()
+        t_zc = ring.submit(fd=10, offset=0, read_bytes=4096)
+        view, nread = t_zc.wait(timeout=2.0)
+        assert view is not None and nread == 4096
+        t_zc.release(fence=fence)
     finally:
         ring.close()
+    assert fence.synced is True
+
+    # Fatal reaper error must fail in-flight + backlog + pending tickets and reject future submits.
+    fail_gate = threading.Event()
+    reap_entered = threading.Event()
+
+    class _FailingReapBridge(_MockRollingBridge):
+        def reap_cqes(self, _handle: object, *, max_count: int, wait_min: int):
+            reap_entered.set()
+            fail_gate.wait(timeout=2.0)
+            raise OSError(5, "simulated io_uring reap failure")
+
+    failing_ring = RollingIoUringMissRing(
+        bridge=_FailingReapBridge(data), slot_count=2, slot_bytes=4096, device_id=99
+    )
+    try:
+        pending_tickets = [
+            failing_ring.submit(fd=10, offset=0, read_bytes=4096, target=memoryview(bytearray(4096)))
+            for _ in range(4)
+        ]
+        assert reap_entered.wait(timeout=2.0)
+        fail_gate.set()
+        for tk in pending_tickets:
+            with pytest.raises(OSError, match="simulated io_uring reap failure"):
+                tk.wait(timeout=2.0)
+        with pytest.raises(RuntimeError, match="failed"):
+            failing_ring.submit(fd=10, offset=0, read_bytes=4096, target=memoryview(bytearray(4096)))
+    finally:
+        fail_gate.set()
+        failing_ring.close()
+
+    # Rolling reader readinto() and oversized readinto_batch() chunk through rolling ring (never null _handle).
+    from mirai.core.models.compressed_weights.packed.packed_storage_alignment import (
+        PackedStorageAlignment,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import (
+        IoUringPackedShardReader,
+    )
+
+    chunk_bridge = _MockRollingBridge(data)
+    chunk_ring = RollingIoUringMissRing(
+        bridge=chunk_bridge, slot_count=3, slot_bytes=4096, alignment=4096, device_id=77
+    )
+    try:
+        reader = IoUringPackedShardReader.__new__(IoUringPackedShardReader)
+        reader.fd = 10
+        reader.alignment = PackedStorageAlignment(
+            alignment_bytes=4096, file_size=len(data), metadata_read_bytes=0
+        )
+        reader._rolling_ring = chunk_ring
+        reader._handle = None
+        reader._fixed = None
+        reader._batch_ops = 0
+        reader._batch_waves = 0
+        reader._count_lock = threading.Lock()
+        reader.read_bytes = 0
+
+        big_buf = bytearray(4096 * 2 + 128)
+        n_phys = reader.readinto(memoryview(big_buf), 100)
+        assert n_phys == 4096 * 3
+        assert bytes(big_buf) == data[100 : 100 + len(big_buf)]
+
+        b1 = bytearray(4096 * 2 + 64)
+        b2 = bytearray(2048)
+        batch_phys = reader.readinto_batch(
+            [(memoryview(b1), 0), (memoryview(b2), 4096 * 4 + 32)]
+        )
+        assert batch_phys == [4096 * 3, 4096]
+        assert bytes(b1) == data[: len(b1)]
+        assert bytes(b2) == data[4096 * 4 + 32 : 4096 * 4 + 32 + len(b2)]
+    finally:
+        chunk_ring.close()
 
     # Per-device st_dev pool creates independent rings for distinct block devices.
     created: list[int] = []
@@ -1055,12 +1180,32 @@ def test_asymmetric_multi_root_2_to_1_export_and_streaming_readback(tmp_path) ->
         shard_roots=spec,
     )
     assert index_path.name.endswith(".index.json")
+    # Distributable .index.json must NOT leak absolute workstation paths or shard_roots.
+    import json
+
+    index_text = index_path.read_text(encoding="utf-8")
+    index_json = json.loads(index_text)
+    assert "shard_roots" not in index_json
+    assert "shard_locations" not in index_json
+    assert "shard_replicas" not in index_json
+    assert str(tmp_path.resolve()) not in index_text
     assert packed_artifact_fingerprint(index_path).startswith("sha256:")
     regions, shard_paths = load_packed_regions(index_path)
     assert set(regions) == set(tensors)
     assert len(shard_paths) >= 3
     assert any(p.resolve().parent == root_gen5.resolve() for p in shard_paths.values())
     assert any(p.resolve().parent == root_gen4.resolve() for p in shard_paths.values())
+
+    # A stale local regular file in index_dir must not override the multi-root primary in local_layout.
+    stale_shard_name = next(iter(shard_paths))
+    stale_local = index_path.parent / stale_shard_name
+    if not stale_local.exists() and not stale_local.is_symlink():
+        stale_local.write_bytes(b"corrupted stale shard")
+        try:
+            _r2, resolved_paths = load_packed_regions(index_path)
+            assert resolved_paths[stale_shard_name].resolve() == shard_paths[stale_shard_name].resolve()
+        finally:
+            stale_local.unlink()
 
     lazy = LazyPackedTensorMapping(index_path)
     for key, expected in tensors.items():
@@ -1115,6 +1260,16 @@ def test_exclusive_vram_scan_resistant_and_lifo_tail_host_cache() -> None:
     cache.unmark_vram_resident((k_cold_1,))
     assert not cache.is_vram_resident(k_cold_1)
 
+    # Reserved entry marked VRAM-resident must evict immediately once last reservation releases.
+    assert cache.put(k_cold_1, (t(5),)) is True
+    token = cache.reserve((k_cold_1,))
+    assert cache.mark_vram_resident((k_cold_1,)) == 0
+    assert cache.contains(k_cold_1)
+    cache.release(token)
+    assert not cache.contains(k_cold_1)
+    assert cache.snapshot()["cache_exclusive_evictions"] == 2
+    cache.unmark_vram_resident((k_cold_1,))
+
     # LIFO tail protection keeps tail key resident while non-tail entries evict first.
     cache.clear()
     cache_tail = PackedStreamHostCache(32)
@@ -1129,7 +1284,7 @@ def test_exclusive_vram_scan_resistant_and_lifo_tail_host_cache() -> None:
     assert not cache_tail.contains(k_hot_a)
 
 
-def test_straggler_replica_export_load_and_dynamic_dispatch(tmp_path) -> None:
+def test_straggler_replica_export_load_and_dynamic_dispatch(tmp_path, monkeypatch) -> None:
     from mirai.core.models.compressed_weights.packed.packed_contract import (
         COMPRESSED_WEIGHT_PACKED_STATE_SCHEMA_VERSION,
     )
@@ -1154,6 +1309,11 @@ def test_straggler_replica_export_load_and_dynamic_dispatch(tmp_path) -> None:
     with pytest.raises(ValueError, match="0.05"):
         plan_straggler_replicas(["a.safetensors"], {"a.safetensors": root_gen4 / "a.safetensors"}, spec, replica_budget_fraction=0.10)
 
+    # Small artifact (2 shards) at 5% must NOT replicate 50% -> strict floor cap returns {}.
+    small_names = ["s00.safetensors", "s01.safetensors"]
+    small_primary = plan_asymmetric_shard_roots(small_names, spec)
+    assert plan_straggler_replicas(small_names, small_primary, spec, replica_budget_fraction=0.05) == {}
+
     # Plan 5% replicas across 20 shards -> exactly 1 shard from slow gen4 replicated to fast gen5.
     names = [f"s{i:02d}.safetensors" for i in range(20)]
     primary = plan_asymmetric_shard_roots(names, spec)
@@ -1163,16 +1323,27 @@ def test_straggler_replica_export_load_and_dynamic_dispatch(tmp_path) -> None:
     assert primary[rep_name].parent == root_gen4
     assert rep_path.parent == root_gen5
 
-    # Export with straggler_replica_fraction=0.05 creates bit-identical secondary copy and index metadata.
+    # Export 20 shards with straggler_replica_fraction=0.05 -> 1 bit-identical replica, wired into streaming + fingerprint.
+    from mirai.core.models.compressed_weights.packed.packed_state import (
+        packed_artifact_fingerprint,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_stream import (
+        StreamingPackedTensorMapping,
+    )
+
     tensors = {
-        f"layer{i}.w": torch.arange(i * 8, (i + 1) * 8, dtype=torch.int32).reshape(2, 4)
-        for i in range(6)
+        f"layer{i:02d}.w": torch.arange(i * 8, (i + 1) * 8, dtype=torch.int32).reshape(2, 4)
+        for i in range(20)
     }
     manifest = {
         "format": "mirai.compressed_weights.packed_state",
         "schema_version": COMPRESSED_WEIGHT_PACKED_STATE_SCHEMA_VERSION,
         "modules": {},
     }
+    monkeypatch.setattr(
+        "mirai.core.models.compressed_weights.packed.packed_state.resolve_packed_shard_size_bytes",
+        lambda: 32,
+    )
     index_path = save_compressed_weights_packed_tensors(
         tmp_path / "idx" / "model.safetensors",
         tensors,
@@ -1187,6 +1358,28 @@ def test_straggler_replica_export_load_and_dynamic_dispatch(tmp_path) -> None:
         assert len(rpaths) == 1
         assert rpaths[0].is_file()
         assert rpaths[0].read_bytes() == primary_paths[sname].read_bytes()
+
+    # StreamingPackedTensorMapping loads replicas into its replica dispatcher and reads cleanly.
+    stream_reader = StreamingPackedTensorMapping(index_path, backend="staged")
+    try:
+        for key, expected in tensors.items():
+            torch.testing.assert_close(stream_reader[key], expected)
+        stream_snap = stream_reader.snapshot()
+        assert stream_snap["replica_shards"] == 1
+        assert stream_snap["replica_dispatches"] >= 1
+    finally:
+        stream_reader.close()
+
+    # Modifying a replica file must invalidate packed_artifact_fingerprint().
+    fp_before = packed_artifact_fingerprint(index_path)
+    rep_file = next(iter(loaded_replicas.values()))[0]
+    original_bytes = rep_file.read_bytes()
+    rep_file.write_bytes(original_bytes[:-1] + bytes([original_bytes[-1] ^ 0xFF]))
+    try:
+        fp_after = packed_artifact_fingerprint(index_path)
+        assert fp_after != fp_before
+    finally:
+        rep_file.write_bytes(original_bytes)
 
     # Dynamic dispatcher routes away from congested primary Gen4 onto free Gen5 replica.
     dispatcher = ReplicaAwareDeviceDispatcher(device_bandwidth_gbps={1: 7.0, 2: 14.0})
@@ -1227,3 +1420,14 @@ def test_johnson_two_stage_expert_order_minimizes_makespan() -> None:
         for perm in itertools.permutations(costs.keys())
     )
     assert johnson_makespan == pytest.approx(optimal_makespan)
+
+    # NaN, inf, and negative durations are rejected by both entry points.
+    for bad in (
+        ExpertStageCost(0, transfer_time=float("nan"), compute_time=1.0),
+        ExpertStageCost(0, transfer_time=1.0, compute_time=float("inf")),
+        ExpertStageCost(0, transfer_time=-1.0, compute_time=1.0),
+    ):
+        with pytest.raises(ValueError, match="finite"):
+            johnson_two_stage_expert_order((bad,))
+        with pytest.raises(ValueError, match="finite"):
+            estimate_two_stage_makespan((0,), {0: bad})

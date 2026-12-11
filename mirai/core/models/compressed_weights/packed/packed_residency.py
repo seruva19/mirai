@@ -64,9 +64,9 @@ class LazyPackedTensorMapping(Mapping[str, Any]):
             if not isinstance(raw_map, dict) or not raw_map:
                 raise ValueError("Packed compressed_weights index has no weight_map.")
             self._weight_map = {str(key): str(value) for key, value in raw_map.items()}
-            raw_locations = payload.get("shard_locations")
-            if isinstance(raw_locations, dict):
-                self._shard_locations = {str(k): str(v) for k, v in raw_locations.items()}
+            from .packed_stream_layout import load_local_shard_locations
+
+            self._shard_locations = load_local_shard_locations(path, payload)
         else:
             with safe_open(str(path), framework="pt", device="cpu") as handle:
                 self._weight_map = {str(key): path.name for key in handle.keys()}

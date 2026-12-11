@@ -248,7 +248,7 @@ int mirai_uring_read(void *handle, int fd, void *buffer, unsigned length,
                     uint64_t offset)
 {
     struct mirai_ring *state = handle;
-    if (!state->ready)
+    if (state == NULL || !state->ready)
         return -EIO;
     struct io_uring_sqe *sqe = io_uring_get_sqe(&state->ring);
     if (sqe == NULL)
@@ -260,7 +260,7 @@ int mirai_uring_read(void *handle, int fd, void *buffer, unsigned length,
 int mirai_uring_read_fixed(void *handle, int fd, unsigned length, uint64_t offset)
 {
     struct mirai_ring *state = handle;
-    if (!state->ready)
+    if (state == NULL || !state->ready)
         return -EIO;
     if (state->fixed_buffer == NULL || length > MIRAI_FIXED_BYTES)
         return -EINVAL;
@@ -278,7 +278,7 @@ int mirai_uring_submit_batch(
     int use_fixed)
 {
     struct mirai_ring *state = handle;
-    if (!state->ready)
+    if (state == NULL || !state->ready)
         return -EIO;
     if (count == 0)
         return 0;
@@ -328,7 +328,7 @@ int mirai_uring_submit_batch(
 int mirai_uring_finish_batch(void *handle, struct mirai_uring_read_op *ops, uint32_t count)
 {
     struct mirai_ring *state = handle;
-    if (!state->ready)
+    if (state == NULL || !state->ready)
         return -EIO;
     if (count == 0)
         return 0;
@@ -357,7 +357,7 @@ int mirai_uring_finish_batch(void *handle, struct mirai_uring_read_op *ops, uint
 int mirai_uring_read_batch(void *handle, struct mirai_uring_read_op *ops, uint32_t count, int use_fixed)
 {
     struct mirai_ring *state = handle;
-    if (!state->ready)
+    if (state == NULL || !state->ready)
         return -EIO;
     if (count == 0)
         return 0;
@@ -543,10 +543,16 @@ int mirai_uring_reap_cqes(
     uint32_t reaped = 0;
     if (wait_min > 0) {
         struct io_uring_cqe *cqe = NULL;
+        struct __kernel_timespec ts = {
+            .tv_sec = 0,
+            .tv_nsec = 50L * 1000L * 1000L,
+        };
         int rc;
         do {
-            rc = io_uring_wait_cqe(&state->ring, &cqe);
+            rc = io_uring_wait_cqe_timeout(&state->ring, &cqe, &ts);
         } while (rc == -EINTR);
+        if (rc == -ETIME)
+            return 0;
         if (rc < 0)
             return rc;
         out[reaped].user_data = cqe->user_data;

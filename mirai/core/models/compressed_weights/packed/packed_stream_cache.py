@@ -114,6 +114,23 @@ class PackedStreamHostCache:
                 self._reserved_counts[key] += 1
             return token
 
+    def _evict_for_vram_exclusivity_locked(self, key: PackedStreamCacheKey) -> bool:
+        if not self._exclusive_vram or key not in self._vram_resident_keys:
+            return False
+        if self._reserved_counts.get(key, 0) > 0:
+            return False
+        entry = self._entries.pop(key, None)
+        if entry is None:
+            return False
+        evicted_bytes = int(entry[1])
+        self._resident_bytes -= evicted_bytes
+        if key in self._pinned_keys:
+            self._pinned_keys.discard(key)
+            self._pinned_bytes = max(0, self._pinned_bytes - evicted_bytes)
+        self._exclusive_evictions += 1
+        self._exclusive_evicted_bytes += evicted_bytes
+        return True
+
     def release(self, token: int) -> None:
         with self._lock:
             keys = self._reservations.pop(int(token), None)
@@ -125,6 +142,7 @@ class PackedStreamHostCache:
                     self._reserved_counts[key] = remaining
                 else:
                     del self._reserved_counts[key]
+                    self._evict_for_vram_exclusivity_locked(key)
 
     @contextmanager
     def reservation(self, keys: Sequence[PackedStreamCacheKey]) -> Iterator[int]:
@@ -150,19 +168,7 @@ class PackedStreamHostCache:
         with self._lock:
             for key in keys:
                 self._vram_resident_keys.add(key)
-                if not self._exclusive_vram:
-                    continue
-                if self._reserved_counts.get(key, 0) > 0:
-                    continue
-                entry = self._entries.pop(key, None)
-                if entry is not None:
-                    evicted_bytes = int(entry[1])
-                    self._resident_bytes -= evicted_bytes
-                    if key in self._pinned_keys:
-                        self._pinned_keys.discard(key)
-                        self._pinned_bytes = max(0, self._pinned_bytes - evicted_bytes)
-                    self._exclusive_evictions += 1
-                    self._exclusive_evicted_bytes += evicted_bytes
+                if self._evict_for_vram_exclusivity_locked(key):
                     evicted += 1
         return evicted
 

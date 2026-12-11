@@ -305,15 +305,22 @@ class LayerwiseBoundaryStore:
         self.peak_host_bytes: int = 0
         self.current_host_bytes: int = 0
 
+    @property
+    def effective_budget_bytes(self) -> int:
+        if self.joint_host_ram_budget_bytes > 0:
+            return min(self.budget_bytes, self.joint_host_ram_budget_bytes)
+        return self.budget_bytes
+
     def available_weight_cache_bytes(self) -> int:
         """Return remaining host RAM available for weight caching under the joint cap."""
         if self.joint_host_ram_budget_bytes <= 0:
             return 0
         return max(0, self.joint_host_ram_budget_bytes - self.current_host_bytes)
 
-    def _notify_weight_cache_budget(self) -> None:
+    def _notify_weight_cache_budget(self, *, prospective_host_bytes: int | None = None) -> None:
         if self.joint_host_ram_budget_bytes > 0 and callable(self._on_weight_cache_budget_change):
-            self._on_weight_cache_budget_change(self.available_weight_cache_bytes())
+            used = self.current_host_bytes if prospective_host_bytes is None else int(prospective_host_bytes)
+            self._on_weight_cache_budget_change(max(0, self.joint_host_ram_budget_bytes - used))
 
     def estimate_host_bytes_per_boundary(self, sample: torch.Tensor) -> int:
         numel = sample.numel()
@@ -327,9 +334,10 @@ class LayerwiseBoundaryStore:
     def check_budget(self, sample: torch.Tensor) -> int:
         host_layers = max(0, self.num_layers - self.vram_tail_layers)
         estimated = self.window * host_layers * self.estimate_host_bytes_per_boundary(sample)
-        if estimated > self.budget_bytes:
+        cap_bytes = self.effective_budget_bytes
+        if estimated > cap_bytes:
             est_gib = estimated / (1024 ** 3)
-            cap_gib = self.budget_bytes / (1024 ** 3)
+            cap_gib = cap_bytes / (1024 ** 3)
             raise ValueError(
                 f"Layer-wise boundary store requires ~{est_gib:.3f} GiB host RAM "
                 f"(M={self.window}, host_layers={host_layers}, codec={self.codec}), "
@@ -346,44 +354,54 @@ class LayerwiseBoundaryStore:
         orig_shape = tuple(src.shape)
         orig_dtype = src.dtype
         device = src.device
-        if not in_vram and self.current_host_bytes + self.estimate_host_bytes_per_boundary(src) > self.budget_bytes:
+        est_bytes = 0 if in_vram else self.estimate_host_bytes_per_boundary(src)
+        if not in_vram and self.current_host_bytes + est_bytes > self.effective_budget_bytes:
             raise ValueError("Layer-wise boundary store exceeded its host RAM budget.")
+        # Notify the weight cache before allocating host RAM so shared memory stays under cap.
+        if not in_vram and est_bytes > 0:
+            self._notify_weight_cache_budget(prospective_host_bytes=self.current_host_bytes + est_bytes)
         event = None
-        if self.codec == "int8_block256":
-            q, s, _, _ = _quantize_int8_block(src)
-            if in_vram or device.type != "cuda":
-                stored_t, stored_s = q.clone(), s.clone()
+        try:
+            if self.codec == "int8_block256":
+                q, s, _, _ = _quantize_int8_block(src)
+                if in_vram or device.type != "cuda":
+                    stored_t, stored_s = q.clone(), s.clone()
+                else:
+                    stored_t = torch.empty(q.shape, dtype=q.dtype, device="cpu", pin_memory=True)
+                    stored_s = torch.empty(s.shape, dtype=s.dtype, device="cpu", pin_memory=True)
+                    stored_t.copy_(q, non_blocking=True)
+                    stored_s.copy_(s, non_blocking=True)
+                    event = torch.cuda.Event()
+                    event.record(torch.cuda.current_stream(device))
+                host_bytes = 0 if in_vram else (stored_t.numel() * stored_t.element_size() + stored_s.numel() * stored_s.element_size())
+                self._slots[key] = _StoredBoundary(
+                    tensor=stored_t, scales=stored_s, orig_shape=orig_shape,
+                    orig_dtype=orig_dtype, device=device, codec=self.codec,
+                    event=event, in_vram=in_vram,
+                )
             else:
-                stored_t = torch.empty(q.shape, dtype=q.dtype, device="cpu", pin_memory=True)
-                stored_s = torch.empty(s.shape, dtype=s.dtype, device="cpu", pin_memory=True)
-                stored_t.copy_(q, non_blocking=True)
-                stored_s.copy_(s, non_blocking=True)
-                event = torch.cuda.Event()
-                event.record(torch.cuda.current_stream(device))
-            host_bytes = 0 if in_vram else (stored_t.numel() * stored_t.element_size() + stored_s.numel() * stored_s.element_size())
-            self._slots[key] = _StoredBoundary(
-                tensor=stored_t, scales=stored_s, orig_shape=orig_shape,
-                orig_dtype=orig_dtype, device=device, codec=self.codec,
-                event=event, in_vram=in_vram,
-            )
-        else:
-            if in_vram or device.type != "cuda":
-                stored_t = src.clone()
-            else:
-                stored_t = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
-                stored_t.copy_(src, non_blocking=True)
-                event = torch.cuda.Event()
-                event.record(torch.cuda.current_stream(device))
-            host_bytes = 0 if in_vram else (stored_t.numel() * stored_t.element_size())
-            self._slots[key] = _StoredBoundary(
-                tensor=stored_t, scales=None, orig_shape=orig_shape,
-                orig_dtype=orig_dtype, device=device, codec=self.codec,
-                event=event, in_vram=in_vram,
-            )
+                if in_vram or device.type != "cuda":
+                    stored_t = src.clone()
+                else:
+                    stored_t = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
+                    stored_t.copy_(src, non_blocking=True)
+                    event = torch.cuda.Event()
+                    event.record(torch.cuda.current_stream(device))
+                host_bytes = 0 if in_vram else (stored_t.numel() * stored_t.element_size())
+                self._slots[key] = _StoredBoundary(
+                    tensor=stored_t, scales=None, orig_shape=orig_shape,
+                    orig_dtype=orig_dtype, device=device, codec=self.codec,
+                    event=event, in_vram=in_vram,
+                )
+        except BaseException:
+            if not in_vram and est_bytes > 0:
+                self._notify_weight_cache_budget()
+            raise
         self.current_host_bytes += host_bytes
         if self.current_host_bytes > self.peak_host_bytes:
             self.peak_host_bytes = self.current_host_bytes
-        self._notify_weight_cache_budget()
+        if not in_vram and host_bytes != est_bytes:
+            self._notify_weight_cache_budget()
 
     def pop(self, layer_idx: int, micro_idx: int) -> torch.Tensor:
         key = (int(layer_idx), int(micro_idx))
@@ -467,11 +485,14 @@ def plan_joint_host_ram_budget(
         raise ValueError("min_weight_cache_bytes exceeds total_host_ram_budget_bytes.")
 
     host_layers = max(0, layers_count - max(0, min(int(vram_tail_layers), layers_count)))
-    int8_bytes = (
-        int(boundary_bytes_int8)
-        if boundary_bytes_int8 is not None
-        else max(1, (bf16_bytes + 1) // 2 + (bf16_bytes // 128) * 4)
-    )
+    if boundary_bytes_int8 is not None:
+        int8_bytes = int(boundary_bytes_int8)
+    elif bf16_bytes == 0:
+        int8_bytes = 0
+    else:
+        numel = (bf16_bytes + 1) // 2
+        num_blocks = (numel + _INT8_BLOCK_SIZE - 1) // _INT8_BLOCK_SIZE
+        int8_bytes = num_blocks * (_INT8_BLOCK_SIZE + 4)
     codecs: list[tuple[str, int, float]] = [("bf16", bf16_bytes, 0.0)]
     if allow_int8_codec:
         codecs.append(("int8_block256", int8_bytes, max(0.0, float(compress_ms_per_boundary))))
@@ -958,10 +979,12 @@ def execute_layerwise_microbatches(
                     finish_backward_offloads()
             finally:
                 try:
-                    clear_tail_hook = getattr(adapter, "set_lifo_tail_layers", None)
-                    if callable(clear_tail_hook):
-                        clear_tail_hook(())
-                    adapter.release_step_leases()
+                    try:
+                        clear_tail_hook = getattr(adapter, "set_lifo_tail_layers", None)
+                        if callable(clear_tail_hook):
+                            clear_tail_hook(())
+                    finally:
+                        adapter.release_step_leases()
                 except BaseException:
                     succeeded = False
                     raise

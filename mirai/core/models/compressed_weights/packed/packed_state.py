@@ -1365,15 +1365,27 @@ def save_compressed_weights_packed_tensors(
             alignment_bytes=storage_alignment_bytes,
         )
         if parsed_roots is not None:
-            shard_locations[shard_name] = str(physical_path.resolve())
             link_path = output.with_name(shard_name)
-            if link_path.resolve() != physical_path.resolve():
+            physical_resolved = physical_path.resolve()
+            index_dir_resolved = output.parent.resolve()
+            try:
+                rel_location = Path(os.path.relpath(physical_resolved, index_dir_resolved)).as_posix()
+            except ValueError:
+                rel_location = str(physical_resolved)
+            shard_locations[shard_name] = rel_location
+            if link_path.resolve() != physical_resolved:
+                # Fail loudly if a stale local shard cannot be removed before linking.
+                if link_path.exists() or link_path.is_symlink():
+                    link_path.unlink()
                 try:
-                    if link_path.exists() or link_path.is_symlink():
-                        link_path.unlink()
-                    os.symlink(physical_path.resolve(), link_path)
+                    symlink_target = (
+                        os.path.relpath(physical_resolved, link_path.parent.resolve())
+                        if not Path(rel_location).is_absolute()
+                        else str(physical_resolved)
+                    )
+                    os.symlink(symlink_target, link_path)
                 except OSError:
-                    # Platforms without symlink privilege rely on shard_locations in .index.json.
+                    # Platforms without symlink privilege rely on the local layout sidecar.
                     pass
         for key in keys:
             weight_map[key] = shard_name
@@ -1395,9 +1407,16 @@ def save_compressed_weights_packed_tensors(
         },
         "weight_map": weight_map,
     }
+    from mirai.core.models.compressed_weights.packed.packed_stream_layout import (
+        local_shard_layout_path,
+    )
+
+    local_layout_path = local_shard_layout_path(index_path)
     if parsed_roots is not None:
-        index_payload["shard_roots"] = [[str(root), weight] for root, weight in parsed_roots]
-        index_payload["shard_locations"] = shard_locations
+        local_layout_payload: dict[str, Any] = {
+            "format": "mirai.compressed_weights.local_shard_layout",
+            "shard_locations": shard_locations,
+        }
         if float(straggler_replica_fraction) > 0.0 and len(parsed_roots) >= 2:
             from mirai.core.models.compressed_weights.packed.packed_stream_layout import (
                 plan_straggler_replicas,
@@ -1410,13 +1429,25 @@ def save_compressed_weights_packed_tensors(
                 replica_budget_fraction=float(straggler_replica_fraction),
             )
             shard_replicas: dict[str, list[str]] = {}
+            index_dir_resolved = output.parent.resolve()
             for shard_name, replica_path in planned_replicas.items():
                 src_path = root_assignments[shard_name]
                 replica_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_path, replica_path)
-                shard_replicas[shard_name] = [str(replica_path.resolve())]
+                replica_resolved = replica_path.resolve()
+                try:
+                    rel_replica = Path(os.path.relpath(replica_resolved, index_dir_resolved)).as_posix()
+                except ValueError:
+                    rel_replica = str(replica_resolved)
+                shard_replicas[shard_name] = [rel_replica]
             if shard_replicas:
-                index_payload["shard_replicas"] = shard_replicas
+                local_layout_payload["shard_replicas"] = shard_replicas
+        local_layout_path.write_text(
+            json.dumps(local_layout_payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    elif local_layout_path.exists():
+        local_layout_path.unlink()
     index_path.write_text(json.dumps(index_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return index_path
 
@@ -1452,12 +1483,14 @@ def packed_artifact_fingerprint(path: str | Path) -> str:
     digest.update(b"\0")
     digest.update(sha256_file(artifact).encode("ascii"))
     digest.update(b"\0")
-    shard_locations = payload.get("shard_locations")
-    if not isinstance(shard_locations, Mapping):
-        shard_locations = None
     from mirai.core.models.compressed_weights.packed.packed_stream_layout import (
+        load_local_shard_locations,
+        load_packed_shard_replicas,
         resolve_indexed_shard_path,
     )
+
+    shard_locations = load_local_shard_locations(artifact, payload)
+    shard_replicas = load_packed_shard_replicas(artifact)
 
     for shard_name in shard_names:
         shard = resolve_indexed_shard_path(artifact.parent, shard_name, shard_locations)
@@ -1467,6 +1500,13 @@ def packed_artifact_fingerprint(path: str | Path) -> str:
         digest.update(b"\0")
         digest.update(sha256_file(shard).encode("ascii"))
         digest.update(b"\0")
+        for replica_idx, replica_path in enumerate(shard_replicas.get(shard_name, ())):
+            if not replica_path.is_file():
+                raise FileNotFoundError(f"Packed artifact replica was not found: {replica_path}.")
+            digest.update(f"replica:{shard_name}:{replica_idx}".encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(sha256_file(replica_path).encode("ascii"))
+            digest.update(b"\0")
     return "sha256:" + digest.hexdigest()
 
 

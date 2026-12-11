@@ -16,6 +16,7 @@ from typing import Any
 
 from .packed_stream_layout import PackedTensorRegion
 from .packed_stream_layout import load_packed_regions
+from .packed_stream_layout import load_packed_shard_replicas
 from .packed_stream_layout import torch_dtype
 from .packed_stream_prefetch import PackedCudaSlotTransfer, PackedCudaTransfer, PackedStreamPrefetchHost
 from .packed_stream_prefetch import PackedStreamPrefetchRing
@@ -24,7 +25,12 @@ from .packed_stream_cache import PackedStreamCacheKey, PackedStreamHostCache
 from .packed_stream_cache import packed_stream_cache_key
 from .packed_stream_gds import GdsBatchReadRequest, _SpeculationCancelled, validate_gds_options
 from .packed_stream_io import contiguous_runs as _contiguous_runs
-from .packed_stream_io import DirectPackedShardReader, IoUringPackedShardReader, PackedShardReader
+from .packed_stream_io import (
+    DirectPackedShardReader,
+    IoUringPackedShardReader,
+    PackedShardReader,
+    ReplicaAwareDeviceDispatcher,
+)
 from .packed_stream_io import allocate_aligned_uint8_tensor
 from .packed_stream_io import pin_budget_bytes as _pin_budget_bytes
 from .packed_stream_io import restore_order as _restore_order
@@ -303,33 +309,67 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 "memory.packed_stream_backend='gds'."
             )
         self._shards = {}
+        self._replica_readers: list[Any] = []
+        self._shard_candidates: dict[str, tuple[tuple[int, Path, Any], ...]] = {}
+        self._replica_dispatcher: ReplicaAwareDeviceDispatcher | None = None
         shard_reader = {"direct_io": DirectPackedShardReader, "io_uring": IoUringPackedShardReader}.get(
             self._backend, PackedShardReader,
         )
         # Partition io_uring queues per physical block device (st_dev) so fast and
         # slow NVMe drives never serialize on a single shared ring lock.
         fixed_readers_by_dev: dict[int, IoUringPackedShardReader] = {}
+        rolling_fds_by_ring: dict[int, tuple[Any, list[int]]] = {}
+
+        def _open_shard_reader(target_path: Path) -> tuple[int, Any]:
+            resolved_path = target_path.resolve()
+            dev_id = int(os.stat(resolved_path).st_dev)
+            if self._backend == "io_uring":
+                shared_for_dev = fixed_readers_by_dev.get(dev_id)
+                reader = IoUringPackedShardReader(
+                    target_path, shared=shared_for_dev, persistent_wave_arena=persistent_wave_arena,
+                    zero_copy_reads=zero_copy_reads,
+                )
+                if reader.mode != "legacy" and shared_for_dev is None:
+                    fixed_readers_by_dev[dev_id] = reader
+                rolling = getattr(reader, "_rolling_ring", None)
+                if rolling is not None:
+                    entry = rolling_fds_by_ring.setdefault(id(rolling), (rolling, []))
+                    entry[1].append(int(reader.fd))
+            elif self._backend == "direct_io":
+                reader = DirectPackedShardReader(
+                    target_path, persistent_wave_arena=persistent_wave_arena, zero_copy_reads=zero_copy_reads,
+                )
+            else:
+                reader = shard_reader(target_path)
+            self._metadata_read_bytes += int(getattr(reader, "metadata_read_bytes", 0))
+            return dev_id, reader
+
+        raw_replicas = (
+            load_packed_shard_replicas(path)
+            if tensor_aliases is None and path.name.endswith(".index.json")
+            else {}
+        )
         try:
             for name, shard_path in shard_paths.items():
-                if self._backend == "io_uring":
-                    dev_id = int(os.stat(shard_path.resolve()).st_dev)
-                    shared_for_dev = fixed_readers_by_dev.get(dev_id)
-                    reader = IoUringPackedShardReader(
-                        shard_path, shared=shared_for_dev, persistent_wave_arena=persistent_wave_arena,
-                        zero_copy_reads=zero_copy_reads,
-                    )
-                    if reader.mode != "legacy" and shared_for_dev is None:
-                        fixed_readers_by_dev[dev_id] = reader
-                elif self._backend == "direct_io":
-                    reader = DirectPackedShardReader(
-                        shard_path, persistent_wave_arena=persistent_wave_arena, zero_copy_reads=zero_copy_reads,
-                    )
-                else:
-                    reader = shard_reader(shard_path)
+                primary_dev, reader = _open_shard_reader(shard_path)
                 self._shards[name] = reader
-                self._metadata_read_bytes += int(getattr(reader, "metadata_read_bytes", 0))
+                candidates: list[tuple[int, Path, Any]] = [(primary_dev, shard_path, reader)]
+                for replica_path in raw_replicas.get(name, ()):
+                    if replica_path.is_file() and replica_path.resolve() != shard_path.resolve():
+                        rep_dev, rep_reader = _open_shard_reader(replica_path)
+                        self._replica_readers.append(rep_reader)
+                        candidates.append((rep_dev, replica_path, rep_reader))
+                if len(candidates) > 1:
+                    self._shard_candidates[name] = tuple(candidates)
+            for rolling_ring, fds in rolling_fds_by_ring.values():
+                if fds:
+                    rolling_ring.register_files(fds)
+            if self._shard_candidates:
+                self._replica_dispatcher = ReplicaAwareDeviceDispatcher()
             self._io_uring_device_queues = len(fixed_readers_by_dev) if self._backend == "io_uring" else 0
         except Exception:
+            for rep_reader in self._replica_readers:
+                rep_reader.close()
             for shard in self._shards.values():
                 shard.close()
             raise
@@ -357,6 +397,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     )
                 self._gds = KvikioGdsReader(shard_paths, slots=workers, slot_bytes=slot_bytes, **options)
             except Exception:
+                for rep_reader in self._replica_readers:
+                    rep_reader.close()
                 for shard in self._shards.values():
                     shard.close()
                 raise
@@ -1365,7 +1407,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 "read_bytes": int(self._read_bytes),
                 "metadata_read_bytes": int(self._metadata_read_bytes),
                 "storage_read_bytes": int(self._metadata_read_bytes + sum(
-                    shard.read_bytes for shard in self._shards.values()
+                    shard.read_bytes for shard in self._all_shard_readers()
                 )),
                 "read_seconds": float(self._read_seconds),
                 "h2d_ops": int(self._h2d_ops),
@@ -1393,10 +1435,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     (int(getattr(shard, "queue_depth", 0)) for shard in self._shards.values()), default=0,
                 )
                 snapshot["io_uring_batch_ops"] = sum(
-                    int(getattr(shard, "_batch_ops", 0)) for shard in self._shards.values()
+                    int(getattr(shard, "_batch_ops", 0)) for shard in self._all_shard_readers()
                 )
                 snapshot["io_uring_batch_waves"] = sum(
-                    int(getattr(shard, "_batch_waves", 0)) for shard in self._shards.values()
+                    int(getattr(shard, "_batch_waves", 0)) for shard in self._all_shard_readers()
                 )
                 snapshot["io_uring_device_queues"] = int(
                     getattr(self, "_io_uring_device_queues", 0)
@@ -1413,7 +1455,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 )
         snapshot.update(self._cache.snapshot())
         if self._report_read_optimizations:
-            readers = self._shards.values()
+            readers = self._all_shard_readers()
             arenas = {arena for reader in readers if (arena := getattr(reader, "_wave_arena", None)) is not None}
             snapshot.update(
                 wave_arena_bytes=sum(arena.arena_bytes for arena in arenas),
@@ -1441,6 +1483,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 gds_snapshot.get("gds_read_bytes", 0) + gds_metadata
             )
             snapshot.update(gds_snapshot)
+        if self._replica_dispatcher is not None:
+            snapshot.update(self._replica_dispatcher.snapshot())
+            snapshot["replica_shards"] = len(self._shard_candidates)
         if self._prefetch is not None:
             snapshot.update(self._prefetch.snapshot())
         with self._warm_lock:
@@ -1452,10 +1497,25 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 )
         return snapshot
 
+    def _all_shard_readers(self) -> tuple[Any, ...]:
+        return (*self._shards.values(), *self._replica_readers)
+
+    @contextmanager
+    def _select_shard_reader(self, shard_name: str, read_bytes: int) -> Iterator[Any]:
+        candidates = self._shard_candidates.get(shard_name)
+        dispatcher = self._replica_dispatcher
+        if not candidates or dispatcher is None:
+            yield self._shards[shard_name]
+            return
+        by_path = {path: reader for _dev, path, reader in candidates}
+        dispatch_candidates = [(dev, path) for dev, path, _reader in candidates]
+        with dispatcher.dispatch(dispatch_candidates, read_bytes) as (_dev, chosen_path):
+            yield by_path[chosen_path]
+
     def evict_file_cache(self) -> bool:
         """Request cold-cache reads where the OS exposes POSIX fadvise."""
         return self._backend != "gds" and all(
-            shard.evict_file_cache() for shard in self._shards.values()
+            shard.evict_file_cache() for shard in self._all_shard_readers()
         )
 
     def close(self) -> None:
@@ -1493,6 +1553,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._cache.clear()
         if self._gds is not None:
             self._gds.close()
+        for rep_reader in self._replica_readers:
+            rep_reader.close()
         for shard in self._shards.values():
             shard.close()
 
@@ -1526,7 +1588,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     ) -> Any:
         buffer = self._read_buffer(region, nbytes, offset=int(offset))
         started = time.perf_counter()
-        physical_bytes = self._shards[region.shard].readinto(memoryview(buffer.numpy()), int(offset))
+        with self._select_shard_reader(region.shard, int(nbytes)) as shard_reader:
+            physical_bytes = shard_reader.readinto(memoryview(buffer.numpy()), int(offset))
         elapsed = time.perf_counter() - started
         with self._stats_lock:
             self._read_ops += 1
@@ -1575,7 +1638,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if not requests:
             return ()
         started = time.perf_counter()
-        physical = self._shards[region.shard].readinto_batch(requests, priority=priority)
+        with self._select_shard_reader(region.shard, int(payload_bytes)) as shard_reader:
+            physical = shard_reader.readinto_batch(requests, priority=priority)
         elapsed = time.perf_counter() - started
         if self._overlap_telemetry is not None:
             self._record_io_wait(key, started)

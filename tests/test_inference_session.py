@@ -1217,7 +1217,7 @@ class PagedInferenceLifecycleTests(unittest.TestCase):
         self.assertEqual(events, ["prepare", "prepare", "release"])
         self.assertTrue(session._base_placement_dirty)
 
-    def test_cross_clip_expert_union_deduplicates_loads_and_is_bit_exact(self) -> None:
+    def test_cross_clip_expert_union_deduplicates_loads_and_matches_sequential(self) -> None:
         from mirai.core.inference.session import (
             ClipExpertRequest,
             execute_cross_clip_expert_union,
@@ -1246,16 +1246,17 @@ class PagedInferenceLifecycleTests(unittest.TestCase):
             conditioning=0.75,
         )
 
-        # Sequential per-clip baseline reference.
+        # Sequential per-clip baseline reference using per-clip expert batch shapes.
         seq_outputs = {}
         for req in (req_a, req_b):
             slot_outs = torch.zeros((req.tokens.shape[0], 2, dim), dtype=req.tokens.dtype)
-            for t_idx in range(req.tokens.shape[0]):
-                for k_idx in range(2):
-                    eid = int(req.expert_indices[t_idx, k_idx].item())
-                    scale = float(req.conditioning) + 0.1 * float(req.timestep)
-                    val = (req.tokens[t_idx : t_idx + 1] @ weights[eid]) * scale
-                    slot_outs[t_idx, k_idx] = val[0] * req.expert_weights[t_idx, k_idx]
+            scale = float(req.conditioning) + 0.1 * float(req.timestep)
+            for eid in sorted(set(int(v) for v in req.expert_indices.reshape(-1).tolist())):
+                pos = (req.expert_indices == eid).nonzero(as_tuple=False)
+                tok_pos = pos[:, 0]
+                slot_pos = pos[:, 1]
+                out = (req.tokens.index_select(0, tok_pos) @ weights[eid]) * scale
+                slot_outs[tok_pos, slot_pos] = out * req.expert_weights[tok_pos, slot_pos].unsqueeze(-1)
             seq_outputs[req.clip_id] = slot_outs[:, 0] + slot_outs[:, 1]
 
         loaded_experts: list[int] = []
@@ -1277,6 +1278,31 @@ class PagedInferenceLifecycleTests(unittest.TestCase):
         self.assertEqual(loaded_experts, [0, 1, 2, 3, 4, 5])
         for cid in ("clip_a", "clip_b"):
             torch.testing.assert_close(union_outputs[cid], seq_outputs[cid], rtol=1e-6, atol=1e-6)
+
+        # With preserve_per_clip_batch=True, per-clip matmul shapes are identical -> bit-exact torch.equal.
+        exact_outputs, exact_plan = execute_cross_clip_expert_union(
+            (req_a, req_b), _run_expert, preserve_per_clip_batch=True
+        )
+        self.assertEqual(exact_plan.union_expert_loads, 6)
+        for cid in ("clip_a", "clip_b"):
+            self.assertTrue(torch.equal(exact_outputs[cid], seq_outputs[cid]))
+
+        # Row-wise exact op is bit-exact even in batched union mode.
+        row_scales = [torch.randn(dim) for _ in range(num_experts)]
+
+        def _run_rowwise(expert_id, stacked_tokens, _clip_ids, timesteps, conds):
+            scales = torch.tensor(
+                [float(c) + 0.1 * float(t) for c, t in zip(conds, timesteps, strict=True)],
+                dtype=stacked_tokens.dtype,
+            ).unsqueeze(-1)
+            return stacked_tokens * row_scales[expert_id] * scales
+
+        row_union, _ = execute_cross_clip_expert_union((req_a, req_b), _run_rowwise)
+        row_exact, _ = execute_cross_clip_expert_union(
+            (req_a, req_b), _run_rowwise, preserve_per_clip_batch=True
+        )
+        for cid in ("clip_a", "clip_b"):
+            self.assertTrue(torch.equal(row_union[cid], row_exact[cid]))
 
 
 if __name__ == "__main__":
