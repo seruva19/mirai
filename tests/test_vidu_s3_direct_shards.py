@@ -411,3 +411,24 @@ def test_direct_mmap_coalesced_pinned_staging_and_flat_ring_preserve_views(tmp_p
         assert [buf.data_ptr() for buf in module.buffers()] == orig_ptrs
     finally:
         pool.close()
+
+
+def test_stream_disk_rejects_same_shape_checkpoint_revision(published_tp4, tmp_path):
+    cache = tmp_path / "blocks"
+
+    def load():
+        return checkpoints.load_vidu_s3_backbone(
+            published_tp4, gemm_backend="w4a8", dtype=torch.float32, stream_disk_dir=cache
+        )
+
+    model = load()
+    key = next(k for k, v in model.state_dict().items()
+               if k.startswith("vidu_blocks.0.") and v.is_floating_point()
+               and checkpoints.resolve_published_source_key(k) == (k, None))
+    del model
+    spec = checkpoints.inspect_vidu_s3_checkpoint(published_tp4)
+    path = published_tp4 / spec.weight_map[key]
+    tensors = {k: v.clone() for k, v in checkpoints.load_file(str(path)).items()}
+    tensors[key].add_(1)
+    save_file(tensors, str(path))
+    torch.testing.assert_close(load().state_dict()[key], tensors[key])

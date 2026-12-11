@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+import filecmp
+from pathlib import Path
 
 
 OPERATIONAL_CERTIFICATION_SCHEMA_VERSION = 1
@@ -48,13 +50,26 @@ def build_resume_equivalence_certification_report(**kwargs: Any) -> dict[str, ob
     return ResumeEquivalenceCertificationReport(**kwargs).to_dict()
 
 
+def distinct_checkpoint_files(full: Path, resumed: Path) -> bool:
+    return (
+        full.is_file() and resumed.is_file()
+        and not full.samefile(resumed)
+        and not filecmp.cmp(full, resumed, shallow=False)
+    )
+
+
 def validate_resume_equivalence_certification_report(payload: dict[str, Any]) -> list[str]:
     failures: list[str] = []
     if str(payload.get("status", "")).strip().lower() != "ok":
         failures.append("resume_certification_report: status must be 'ok'.")
-    if not bool(payload.get("global_step_match", False)):
+    full = Path(str(payload.get("full_checkpoint", "")))
+    resumed = Path(str(payload.get("resumed_checkpoint", "")))
+    if not distinct_checkpoint_files(full, resumed):
+        failures.append("resume_certification_report: distinct checkpoints required.")
+    if payload.get("global_step_match") is not True:
         failures.append("resume_certification_report: global_step_match must be true.")
-    if int(payload.get("compared_tensor_count", 0)) <= 0:
+    count = payload.get("compared_tensor_count")
+    if type(count) is not int or count <= 0:
         failures.append("resume_certification_report: compared_tensor_count must be > 0.")
     if list(payload.get("missing_tensor_keys", []) or []):
         failures.append("resume_certification_report: missing_tensor_keys must be empty.")

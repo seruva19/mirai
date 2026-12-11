@@ -708,7 +708,13 @@ def dispatch_attention(
         _require_backend(name, device=query.device)
     mask = attn_mask
     if mask is not None and mask.dtype != torch.bool:
-        mask = mask.to(torch.bool)
+        if mask.is_floating_point():
+            if mask.dtype != torch.float32 and mask.dtype != query.dtype:
+                mask = mask.to(dtype=query.dtype)
+        else:
+            if mask.is_complex() or not bool(((mask == 0) | (mask == 1)).all()):
+                raise ValueError("Integer attention masks must contain only 0 and 1.")
+            mask = mask.to(torch.bool)
     selection = _sdpa_selection(name)
     context = sdpa_kernel(selection) if selection is not None else nullcontext()
     with context:

@@ -41,3 +41,57 @@ def test_fp32_master_is_empty_without_trainable_router_parameters() -> None:
         [("blocks.0.router.weight", frozen), ("blocks.0.attn.weight", dense)]
     )
     assert not manager
+
+
+@pytest.mark.parametrize("offload", [False, True])
+@pytest.mark.parametrize("nonfinite", [False, True])
+def test_router_gradients_reach_validation_and_clipping(offload, nonfinite):
+    from types import SimpleNamespace
+    from mirai.core.models.lingbot_video.pipeline import LingBotVideoPipeline
+    from mirai.core.training.optim.gradients import (
+        has_non_finite_gradients, restore_gradients_from_cpu,
+    )
+    from mirai.core.training.runtime.execution import accumulate_training_gradients, apply_optimizer_update
+
+    working = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+    manager = RouterFp32Master([("router", working)])
+    params = [manager.substitute_named_params([("router", working)])[0][1]]
+    pipeline = LingBotVideoPipeline.__new__(LingBotVideoPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._router_fp32_master = manager
+    pipeline._trainable_parameter_offload = False
+    pipeline._moe_bias_update_rate = 0.0
+    pipeline._pending_router_loads = {}
+    pipeline._global_batch_load_accumulator = pipeline._routing_canary_load_accumulator = None
+    pipeline.supports_runtime_offload_flush = lambda: False
+    optimizer = torch.optim.SGD(params, lr=1)
+    if nonfinite:
+        working.register_hook(lambda grad: grad * float("nan"))
+
+    def compute_loss(batch):
+        loss = working.float().sum() * 50
+        return loss, dict(loss_pre_accum=loss, per_sample_loss=[0], loss_weights=[1],
+                          weighted_loss=[0], timesteps=[1])
+
+    trainer = SimpleNamespace(pipeline=pipeline, compute_loss=compute_loss)
+    result = accumulate_training_gradients(
+        trainer=trainer, grad_accum=2, build_batch=lambda _: {}, params=params,
+        gradient_cpu_offload=offload,
+    )
+    assert result.gradient_offload_ops == (2 if offload else 0)
+    assert working.grad is None
+    assert has_non_finite_gradients(params) == nonfinite
+    restore_gradients_from_cpu(params)
+    update = apply_optimizer_update(
+        params=params, optimizer=optimizer, pipeline=pipeline,
+        scheduler=SimpleNamespace(step=lambda: None), max_grad_norm=1,
+        optimizer_cpu_offload=False, non_finite_gradients=has_non_finite_gradients(params),
+        non_finite_grad_policy="skip_step", consecutive_skipped_steps=0,
+        max_consecutive_skipped_steps=2, skipped_steps=0, global_step=0,
+    )
+    assert update.advanced == (not nonfinite)
+    assert update.grad_norm == (None if nonfinite else 100.0)
+    assert working.item() == (0 if nonfinite else -1)
+    working.grad = torch.ones_like(working)
+    pipeline.clear_working_gradients()
+    assert working.grad is None

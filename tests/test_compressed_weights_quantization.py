@@ -2221,6 +2221,54 @@ class CompressedWeightPackedPreloadTests(unittest.TestCase):
         )
         return experts
 
+    def test_rebinding_weights_invalidates_resident_and_cached_rows(self):
+        experts = self._bound_packed_experts(num_experts=2, out_f=8, in_f=8)
+        experts.configure_expert_device_cache(0.001)
+        device = torch.device("cpu")
+
+        def read():
+            return experts._quantized_expert_batch("w1", [0], device=device)[0]
+
+        expected = read().clone()
+        generation = experts.weight_generation
+        experts._nf4_pair_codebook_cache[("w1", "w3")] = True
+        experts.load_quantized_weight(
+            "w1", weight_int8=torch.zeros(2, 8, 8), weight_scale=torch.ones(2, 8, 1),
+            group_size=8,
+        )
+        self.assertGreater(experts.weight_generation, generation)
+        self.assertFalse(experts._nf4_pair_codebook_cache)
+        self.assertFalse(read().any())
+        generation = experts.weight_generation
+        experts._pact_weight_layout_cache = {"w1": object()}
+        experts.bind_packed_source(
+            source=experts._packed_source, tensor_names=experts._packed_tensor_names,
+            group_sizes={key: 8 for key in experts._packed_shapes}, shapes=experts._packed_shapes,
+        )
+        self.assertGreater(experts.weight_generation, generation)
+        self.assertFalse(hasattr(experts, "_pact_weight_layout_cache"))
+        self.assertFalse(hasattr(experts, "w1_scale"))
+        self.assertTrue(expected.any())
+        torch.testing.assert_close(read(), expected)
+
+    def test_mixed_group_rotations_match_independent_projections(self):
+        torch.manual_seed(47)
+        experts = self._bound_packed_experts(num_experts=2, out_f=16, in_f=16)
+        experts.w1_group_size = 4
+        experts.w3_group_size = 16
+        x = torch.randn(2, 3, 16, requires_grad=True)
+
+        def project(key, value):
+            q, scale = experts._quantized_expert_batch(key, [0, 1], device=x.device)
+            return rotated_int8_linear(value, q, scale, getattr(experts, key + "_group_size"))
+
+        ref = project("w2", torch.nn.functional.silu(project("w1", x)) * project("w3", x))
+        result = experts._run_expert_chunk(x, [0, 1], torch.arange(2), device=x.device, rotated=True)
+        torch.testing.assert_close(result, ref)
+        torch.testing.assert_close(
+            torch.autograd.grad(result.sum(), x)[0], torch.autograd.grad(ref.sum(), x)[0]
+        )
+
     def test_batched_gather_packed_source_routing_and_fallback(self) -> None:
         """Preloaded packed source: public entrypoint == per-expert bytes, and a
         pageable cache defers to the per-expert loop (gather returns None)."""

@@ -271,3 +271,56 @@ class LoRAInterchangeFailFastTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdapterLoadTests(unittest.TestCase):
+    def test_sparse_condenser_roundtrip_and_full_selection_reset(self):
+        from mirai.core.models.adapters.lora import load_lora_state_dict, lora_state_dict
+        from mirai.core.models.compressed_weights.execution.active_expert_lora import ActiveExpertLoRA
+
+        module = ActiveExpertLoRA(
+            adapter_name="experts", num_experts=3, in_features=4, out_features=5,
+            rank=2, alpha=2,
+        )
+        module.enable_condenser(rank=2, alpha=3)
+        full = {k: v.clone() for k, v in lora_state_dict(module).items()}
+        module.set_active_experts([0, 2])
+        sparse = {k: v.clone() for k, v in lora_state_dict(module, sparse_expert_export=True).items()}
+        self.assertIn("experts.condenser_a", sparse)
+        with torch.no_grad():
+            module.cond_a.zero_()
+        load_lora_state_dict(module, sparse)
+        torch.testing.assert_close(module.cond_a, full["experts.condenser_a"])
+        for key, value in (("experts.active_expert_ids", torch.tensor([2, 2])),
+                           ("experts.condenser_a", module.cond_a.T)):
+            broken = {**sparse, key: value, "experts.condenser_alpha": torch.tensor([19.])}
+            with self.assertRaises(ValueError):
+                load_lora_state_dict(module, broken)
+            self.assertEqual(module.condenser_alpha.item(), 3.)
+        load_lora_state_dict(module, full)
+        self.assertFalse(module._expert_selection_active)
+        self.assertTrue(module.active_expert_mask.all())
+
+    def test_late_shape_or_key_error_preserves_earlier_rank_and_values(self):
+        from mirai.core.models.adapters.lora import LoRALinear, load_lora_state_dict, lora_state_dict
+        from mirai.core.models.adapters.lora_allocation import PARA_RANK_STATE_SUFFIX
+
+        root = torch.nn.Sequential(*[
+            LoRALinear(torch.nn.Linear(3, 4), rank=2, alpha=2) for _ in range(2)
+        ])
+        first = root[0].lora_a
+        original = {k: v.clone() for k, v in lora_state_dict(root).items()}
+        for invalid in ("transpose", "lora_b", "lora_alpha"):
+            state = dict(original)
+            state["0" + PARA_RANK_STATE_SUFFIX] = torch.tensor([3])
+            state["0.lora_a"] = torch.ones(3, 3)
+            state["0.lora_b"] = torch.ones(4, 3)
+            if invalid == "transpose":
+                state["1.lora_a"] = state["1.lora_a"].T
+            else:
+                del state["1." + invalid]
+            with self.assertRaises(ValueError):
+                load_lora_state_dict(root, state)
+            self.assertIs(root[0].lora_a, first)
+            self.assertEqual(root[0].rank, 2)
+            _assert_bit_identical(self, original, lora_state_dict(root))

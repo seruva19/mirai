@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import os
 import re
@@ -399,7 +400,35 @@ def _iter_residency_tensors(module: torch.nn.Module) -> list[tuple[torch.nn.Modu
     return entries
 
 
-def materialize_block_to_disk_shard(block: torch.nn.Module, shard_path: Path) -> Path:
+def _stream_source_digest(spec: ViduS3CheckpointSpec, config: ViduS3BackboneConfig) -> str:
+    manifest = {
+        "schema": 1, "config": spec.config, "export": spec.export_manifest,
+        "weight_map": spec.weight_map, "tp_size": config.tp_size,
+        "gemm_backend": config.gemm_backend,
+    }
+    digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode())
+    for shard in spec.shard_paths:
+        content = hashlib.sha256()
+        with shard.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(4 << 20), b""):
+                content.update(chunk)
+        digest.update(content.digest())
+    return digest.hexdigest()
+
+
+def _block_digest(block: torch.nn.Module, prefix: str, source: str) -> str:
+    paths = {owner: name for name, owner in block.named_modules()}
+    layout = [
+        (prefix + ".".join(filter(None, (paths[owner], name))), parameter,
+         list(tensor.shape), str(tensor.dtype))
+        for owner, name, parameter, tensor in _iter_residency_tensors(block)
+    ]
+    return hashlib.sha256(json.dumps([source, layout]).encode()).hexdigest()
+
+
+def materialize_block_to_disk_shard(
+    block: torch.nn.Module, shard_path: Path, *, fingerprint: str | None = None,
+) -> Path:
     """Write a single block's immutable tensors to block_{idx:04d}.safetensors and rebind as mmap."""
     shard_path.parent.mkdir(parents=True, exist_ok=True)
     entries = _iter_residency_tensors(block)
@@ -409,7 +438,8 @@ def materialize_block_to_disk_shard(block: torch.nn.Module, shard_path: Path) ->
     }
     tmp_path = shard_path.with_name(f".{shard_path.name}.tmp-{os.getpid()}")
     try:
-        save_file(payload, str(tmp_path))
+        metadata = {"fingerprint": fingerprint} if fingerprint else None
+        save_file(payload, str(tmp_path), metadata=metadata)
         os.replace(tmp_path, shard_path)
     finally:
         if tmp_path.exists():
@@ -472,12 +502,17 @@ def load_vidu_s3_backbone(
             if stream_disk_dir is not None and not stream_disk_direct_shards
             else None
         )
+        source_digest = _stream_source_digest(spec, config) if offload_root is not None else None
         for block_idx, block in enumerate(model.vidu_blocks):
+            prefix = f"{block_prefix_base}{block_idx}."
+            fingerprint = _block_digest(block, prefix, source_digest) if source_digest else None
             shard_path = offload_root / f"block_{block_idx:04d}.safetensors" if offload_root is not None else None
             if shard_path is not None and shard_path.is_file():
                 entries = _iter_residency_tensors(block)
                 try:
-                    mapped = load_file(str(shard_path), device="cpu")
+                    with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
+                        valid = (handle.metadata() or {}).get("fingerprint") == fingerprint
+                        mapped = {key: handle.get_tensor(key) for key in handle.keys()} if valid else None
                 except Exception:
                     mapped = None
                 if (
@@ -497,7 +532,6 @@ def load_vidu_s3_backbone(
                         else:
                             owner._buffers[name] = tensor
                     continue
-            prefix = f"{block_prefix_base}{block_idx}."
             block_keys = [f"{prefix}{rel}" for rel in block.state_dict().keys()]
             block_tensors = _load_keys_from_spec(spec, block_keys, shard_stack=shard_stack, shard_handles=shard_handles)
             _validate_and_assign_state(
@@ -506,7 +540,7 @@ def load_vidu_s3_backbone(
             )
             del block_tensors
             if shard_path is not None:
-                materialize_block_to_disk_shard(block, shard_path)
+                materialize_block_to_disk_shard(block, shard_path, fingerprint=fingerprint)
 
     if offload_root is None and not stream_disk_direct_shards and torch.device(device).type != "cpu":
         model.to(device=device)

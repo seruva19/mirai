@@ -806,6 +806,12 @@ class BasePipeline(ABC):
                 f"{type(self).__name__} does not support trainable parameter offload."
             )
 
+    def sync_optimizer_gradients(self) -> None:
+        """Transfer this backward's contributions to optimizer-owned parameters."""
+
+    def clear_working_gradients(self) -> None:
+        """Reset autograd gradients outside the optimizer's parameter groups."""
+
     def prepare_optimizer_step(self) -> None:
         """Materialize trainable parameters for the configured optimizer."""
 

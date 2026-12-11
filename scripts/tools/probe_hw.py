@@ -759,6 +759,7 @@ def _compute_shard_root_weights(
 def build_hardware_recommendation(
     *,
     total_ram_gib: float,
+    available_ram_gib: float | None = None,
     pcie_topology: PcieTopologyReport,
     storage_probes: Sequence[StorageRootProbe],
     aggregate_concurrent_gb_s: float,
@@ -797,6 +798,9 @@ def build_hardware_recommendation(
         host_cap = round(max(4.0, total_ram_gib * 0.75), 1)
     else:
         host_cap = 32.0
+
+    if available_ram_gib is not None and total_ram_gib > 0:
+        host_cap = min(host_cap, max(0.0, available_ram_gib - min(2.0, available_ram_gib * 0.25)))
 
     vram_cap: float | None = None
     effective_vram = (
@@ -848,17 +852,18 @@ def render_toml_snippet(report: HardwareProbeReport) -> str:
     ]
     if rec.matched_tier:
         lines.append(f'# matched_hardware_tier = "{_toml_escape(rec.matched_tier)}"')
-    lines.append(f"host_ram_budget_gib = {rec.exclusive_host_ram_budget_gib:.1f}")
+    lines.append(f"# host_ram_budget_gib = {rec.exclusive_host_ram_budget_gib:.1f}")
     if rec.vram_budget_gib is not None:
         lines.append(f"device_residency_budget_gib = {rec.vram_budget_gib:.1f}")
     if rec.shard_roots_cli:
-        lines.append(f'shard_roots = "{_toml_escape(rec.shard_roots_cli)}"')
+        lines.append(f'# shard_roots = "{_toml_escape(rec.shard_roots_cli)}"')
         if rec.weight_ratio_uncertainty is not None:
             lo, hi = rec.weight_ratio_uncertainty
             lines.append(f"# measured_root_ratio_band = [{lo:.2f}, {hi:.2f}]")
     lines.append("")
     lines.append("[training]")
-    lines.append(f"layerwise_microbatch_window = {rec.layerwise_microbatch_window}")
+    lines.append('# Only for grad_accum_schedule = "layerwise"')
+    lines.append(f"# layerwise_microbatch_window = {rec.layerwise_microbatch_window}")
     if rec.warnings:
         lines.append("")
         for warn in rec.warnings:
@@ -906,6 +911,7 @@ def run_hardware_probe(
     )
     rec = build_hardware_recommendation(
         total_ram_gib=total_ram,
+        available_ram_gib=avail_ram,
         pcie_topology=topology,
         storage_probes=probes,
         aggregate_concurrent_gb_s=agg_gb_s,

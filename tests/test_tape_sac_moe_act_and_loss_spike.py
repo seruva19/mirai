@@ -452,8 +452,23 @@ class LossSpikeGuardTests(unittest.TestCase):
                 attempt = [0]
                 orig = session.trainer.compute_loss_result
 
+                from mirai.core.training.optim.router_fp32_master import RouterFp32Master
+                from mirai.core.training.objectives.flow_matching import FlowMatchingObjective
+
+                working = nn.Parameter(torch.ones(1, dtype=torch.bfloat16))
+                manager = RouterFp32Master([("router", working)])
+                pipeline.clear_working_gradients = manager.clear_working_grads
+                objective = session.trainer.objective = FlowMatchingObjective()
+                objective.bucket_ema = {"wide": 1.0}
+
                 def _first_attempt_spike(batch):
                     attempt[0] += 1
+                    if attempt[0] == 2:
+                        working.grad = torch.full_like(working, 100)
+                        objective.bucket_ema["wide"] = 20.0
+                    if attempt[0] == 3:
+                        self.assertIsNone(working.grad)
+                        self.assertEqual(objective.bucket_ema, {"wide": 1.0})
                     r = orig(batch)
                     if attempt[0] <= 2:
                         big = r.loss * 30.0

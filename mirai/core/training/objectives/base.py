@@ -14,6 +14,7 @@ changes to the trainer core, loop, or loss engine.
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
@@ -39,10 +40,19 @@ class TrainingObjective(ABC):
     #: Whether this objective conditions on a diffusion timestep.
     samples_timesteps: bool = True
 
+    bucket_ema: dict[str, float] | None = None
+    _training = True
+
     def configure(self, config: Any) -> None:
         """Bind optional objective-owned trainable state from configuration."""
 
-        _ = config
+        mode = getattr(config.training, "loss_bucket_normalization", "none")
+        self.bucket_ema = {} if str(mode).strip().lower() == "per_bucket_mean" else None
+
+    def bucket_statistics(self) -> dict[str, float] | None:
+        if self.bucket_ema is None or self._training:
+            return self.bucket_ema
+        return dict(self.bucket_ema)
 
     def get_named_trainable_parameters(self) -> tuple[tuple[str, Any], ...]:
         """Return objective-owned optimizer parameters, if any."""
@@ -52,11 +62,20 @@ class TrainingObjective(ABC):
     def state_dict(self) -> dict[str, Any]:
         """Return objective-owned checkpoint state."""
 
-        return {}
+        return {"bucket_ema": dict(self.bucket_ema)} if self.bucket_ema else {}
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         """Restore objective-owned checkpoint state."""
 
+        if self.bucket_ema is not None:
+            state = dict(state)
+            stats = state.pop("bucket_ema", {})
+            if not isinstance(stats, dict) or any(
+                not isinstance(key, str) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value <= 0 for key, value in stats.items()
+            ):
+                raise ValueError("Invalid bucket loss statistics.")
+            self.bucket_ema = dict(stats)
         if state:
             raise ValueError(
                 f"{type(self).__name__} does not own checkpoint state."
@@ -70,7 +89,7 @@ class TrainingObjective(ABC):
     def train(self, mode: bool = True) -> None:
         """Set objective-owned modules to training or evaluation mode."""
 
-        _ = mode
+        self._training = mode
 
     def predict(
         self,

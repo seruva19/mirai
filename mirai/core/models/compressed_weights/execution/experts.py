@@ -282,6 +282,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         self._blockwise_fp8_meta: dict[str, BlockwiseFP8Meta] = {}
         self._blockwise_fp8_shapes: dict[str, tuple[int, ...]] = {}
         self._w4a8_metadata: dict[str, W4A8Metadata] = {}
+        self.weight_generation = 0
         # Cache of (key_a, key_b) -> bool: whether the two keys share bit-identical
         # NF4 codebooks so their packed stacks can be concatenated into one dequant.
         self._nf4_pair_codebook_cache: dict[tuple[str, str], bool] = {}
@@ -754,6 +755,23 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         if gate is not None:
             gate.bind_tokens_per_sample(int(value))
 
+    def _replace_packed_source(
+        self, source: Any, tensor_names: Mapping[str, str], shapes: Mapping[str, Iterable[int]],
+    ) -> None:
+        packed_shapes = {
+            str(key): tuple(int(dim) for dim in shape) for key, shape in shapes.items()
+        }
+        for key in self.expert_mlp_spec.tensor_names:
+            shape = packed_shapes.get(key)
+            if shape is None or len(shape) != 3 or shape[0] != self.num_experts:
+                raise ValueError(f"Invalid disk-backed grouped expert shape for '{key}': {shape}.")
+        self._invalidate_weight_caches()
+        for name in tensor_names:
+            self._buffers.pop(name, None)
+        self._packed_source = source
+        self._packed_tensor_names = {str(k): str(v) for k, v in tensor_names.items()}
+        self._packed_shapes = packed_shapes
+
     def bind_packed_source(
         self,
         *,
@@ -767,15 +785,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise ValueError(
                 "Disk-backed grouped experts require active_dequant or chunked_dequant."
             )
-        self._packed_source = source
-        self._packed_tensor_names = {str(k): str(v) for k, v in tensor_names.items()}
-        self._packed_shapes = {
-            str(key): tuple(int(dim) for dim in shape) for key, shape in shapes.items()
-        }
+        self._replace_packed_source(source, tensor_names, shapes)
         for key in self.expert_mlp_spec.tensor_names:
-            shape = self._packed_shapes.get(key)
-            if shape is None or len(shape) != 3 or int(shape[0]) != self.num_experts:
-                raise ValueError(f"Invalid disk-backed grouped expert shape for '{key}': {shape}.")
             setattr(self, f"{key}_group_size", int(group_sizes[key]))
             self.set_expert_rotation(
                 key,
@@ -800,20 +811,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise ValueError(
                 "Disk-backed grouped experts require active_dequant or chunked_dequant."
             )
-        self._packed_source = source
-        self._packed_tensor_names = {str(k): str(v) for k, v in tensor_names.items()}
-        self._packed_shapes = {
-            str(key): tuple(int(dim) for dim in shape) for key, shape in shapes.items()
-        }
+        self._replace_packed_source(source, tensor_names, shapes)
         self._nf4_meta = meta
         self._nf4_blocksize = int(meta.blocksize)
-        self._nf4_pair_codebook_cache.clear()
         for key in self.expert_mlp_spec.tensor_names:
-            shape = self._packed_shapes.get(key)
-            if shape is None or len(shape) != 3 or int(shape[0]) != self.num_experts:
-                raise ValueError(
-                    f"Invalid NF4 disk-backed grouped expert shape for '{key}': {shape}."
-                )
+            shape = self._packed_shapes[key]
             code_name = f"{key}_nf4_code"
             nested_code_name = f"{key}_nf4_ncode"
             if code_name not in codebooks or nested_code_name not in codebooks:
@@ -845,11 +847,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise ValueError(
                 "Disk-backed grouped experts require active_dequant or chunked_dequant."
             )
-        self._packed_source = source
-        self._packed_tensor_names = {str(k): str(v) for k, v in tensor_names.items()}
-        self._packed_shapes = {
-            str(key): tuple(int(dim) for dim in shape) for key, shape in shapes.items()
-        }
+        self._replace_packed_source(source, tensor_names, shapes)
         for key in self.expert_mlp_spec.tensor_names:
             shape = self._packed_shapes.get(key)
             meta = metadata.get(key)
@@ -1782,12 +1780,17 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         self._loaded_dense_keys.add(key)
         self._packed_source = None
 
-    def _set_buffer(self, name: str, value: torch.Tensor) -> None:
+    def _invalidate_weight_caches(self) -> None:
+        self._expert_device_cache.clear()
+        self.weight_generation += 1
+        self._nf4_pair_codebook_cache.clear()
         self.__dict__.pop("_pact_weight_layout_cache", None)
         cache = getattr(self, "_microbatch_weight_cache", None)
         if cache is not None:
             cache.invalidate(self)
-            self._nf4_pair_codebook_cache.clear()
+
+    def _set_buffer(self, name: str, value: torch.Tensor) -> None:
+        self._invalidate_weight_caches()
         if name in self._buffers:
             self._buffers[name] = value
         else:
@@ -3130,22 +3133,20 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 )
             from ..quantization.rotated_int8 import rotate_activations, rotated_int8_linear
 
-            # w1/w3 share one activation rotation; fp32/tf32 bmm retains parity.
-            g1 = int(getattr(self, "w1_group_size"))
+            g1 = int(self.w1_group_size)
+            g3 = int(self.w3_group_size)
             r1 = self.expert_rotation("w1")
             r3 = self.expert_rotation("w3")
-            if (r1 is None) != (r3 is None) or (r1 is not None and not torch.equal(r1, r3)):
-                raise RuntimeError("Packed INT8 w1/w3 execution requires a shared expert rotation.")
-            padded_rot = rotate_activations(
-                padded,
-                g1,
-                rotation=r1,
+            shared = g1 == g3 and (
+                r1 is r3 or (r1 is not None and r3 is not None and torch.equal(r1, r3))
             )
+            padded_rot = rotate_activations(padded, g1, rotation=r1)
+            up_rot = padded_rot if shared else rotate_activations(padded, g3, rotation=r3)
             q1, s1 = self._quantized_expert_batch("w1", active, device=device)
             q3, s3 = self._quantized_expert_batch("w3", active, device=device)
             gate = rotated_int8_linear(padded_rot, q1, s1, g1, x_already_rotated=True)
-            up = rotated_int8_linear(padded_rot, q3, s3, g1, x_already_rotated=True)
-            del q1, s1, q3, s3, padded_rot
+            up = rotated_int8_linear(up_rot, q3, s3, g3, x_already_rotated=True)
+            del q1, s1, q3, s3, padded_rot, up_rot
             adapter_w1 = self.expert_lora["w1"] if "w1" in self.expert_lora else None
             if adapter_w1 is not None:
                 gate = gate + adapter_w1.batched_subset_forward(padded, expert_indices=expert_ids)

@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from threading import Lock
+import weakref
 from typing import Any, Callable
 
 try:
@@ -31,6 +32,13 @@ class _OffloadedTensor:
     nbytes: int
     owner: "SelectiveActivationOffload"
     staged: "torch.cuda.Event | None" = None
+    ready: "torch.cuda.Event | None" = None
+
+    def __del__(self) -> None:
+        self.owner._return_host_buffer(
+            self.host, ready=self.ready or self.staged, reservation_bytes=self.nbytes
+        )
+        self.owner._release(self.nbytes)
 
 
 @dataclass
@@ -71,6 +79,12 @@ class _LayeredTensor:
     size: tuple[int, ...]
     stride: tuple[int, ...]
     storage_offset: int
+
+    def __del__(self) -> None:
+        storage = self.storage
+        storage.handle_count -= 1
+        if storage.handle_count == 0:
+            storage.owner._retire_storage(storage)
 
 
 @dataclass(frozen=True)
@@ -413,7 +427,8 @@ class SelectiveActivationOffload:
             storage = tensor.untyped_storage()
             key = (
                 int(tensor.device.index or 0),
-                int(storage.data_ptr()),
+                weakref.ref(storage),
+                tensor._version,
                 int(storage.nbytes()),
                 tensor.dtype,
             )
@@ -426,7 +441,7 @@ class SelectiveActivationOffload:
                 key,
             )
         self._unique_storage_id += 1
-        source = tensor.detach()
+        source = tensor.detach().contiguous()
         return (
             source,
             tuple(int(value) for value in source.shape),
@@ -481,6 +496,14 @@ class SelectiveActivationOffload:
             storage.reservation_live = False
 
     def _retire_storage(self, storage: _LayeredStorage) -> None:
+        if storage.host is not None:
+            self._return_host_buffer(
+                storage.host,
+                ready=storage.restored_event or storage.staged,
+                reservation_bytes=storage.nbytes,
+            )
+            storage.host = None
+        storage.restored = storage.source = None
         self._release_storage_reservation(storage)
         for key, candidate in tuple(self._shared_storages.items()):
             if candidate is storage:
@@ -528,7 +551,9 @@ class SelectiveActivationOffload:
                 nbytes=nbytes,
                 owner=self,
                 layer_index=layer_index,
-                source=source,
+                # A deferred transfer must snapshot the saved version even
+                # when another view mutates the base before the copy starts.
+                source=source.clone() if self.defer_layers and self.view_replay else source,
             )
             self._shared_storages[key] = storage
             self._storages_by_layer.setdefault(layer_index, []).append(storage)
@@ -557,7 +582,6 @@ class SelectiveActivationOffload:
 
     def _start_restore(self, storage: _LayeredStorage) -> "torch.Tensor":
         if storage.source is not None:
-            self._release_storage_reservation(storage)
             return storage.source
         if storage.restored is not None:
             return storage.restored
@@ -574,12 +598,6 @@ class SelectiveActivationOffload:
             restored.copy_(host)
             storage.restored = restored
             storage.restore_started = True
-            self._return_host_buffer(
-                host,
-                reservation_bytes=storage.nbytes,
-            )
-            storage.host = None
-            self._release_storage_reservation(storage)
             return restored
 
         copy_stream = self._copy_stream(storage.device)
@@ -598,13 +616,6 @@ class SelectiveActivationOffload:
         storage.restored = restored
         storage.restored_event = ready
         storage.restore_started = True
-        self._return_host_buffer(
-            host,
-            ready=ready,
-            reservation_bytes=storage.nbytes,
-        )
-        storage.host = None
-        self._release_storage_reservation(storage)
         return restored
 
     def prefetch_before_backward(self, layer_index: int) -> None:
@@ -627,17 +638,11 @@ class SelectiveActivationOffload:
             consumer = torch.cuda.current_stream(storage.device)
             consumer.wait_event(storage.restored_event)
             restored.record_stream(consumer)
-        output = restored.as_strided(
+        return restored.as_strided(
             value.size,
             value.stride,
-            value.storage_offset,
+            value.storage_offset + restored.storage_offset(),
         )
-        storage.handle_count = max(0, storage.handle_count - 1)
-        if storage.handle_count == 0:
-            storage.restored = None
-            storage.source = None
-            owner._retire_storage(storage)
-        return output
 
     def pack(self, tensor: "torch.Tensor"):
         if tensor.device.type != "cuda":
@@ -684,24 +689,14 @@ class SelectiveActivationOffload:
             return SelectiveActivationOffload._unpack_layered(value)
         if not isinstance(value, _OffloadedTensor):
             return value
-        owner = value.owner
-        ready: "torch.cuda.Event | None" = None
-        try:
-            if value.staged is None:
-                return value.host.to(device=value.device)
-            consumer = torch.cuda.current_stream(value.device)
-            consumer.wait_event(value.staged)
-            restored = value.host.to(device=value.device, non_blocking=True)
-            ready = torch.cuda.Event()
-            ready.record(consumer)
-            return restored
-        finally:
-            owner._return_host_buffer(
-                value.host,
-                ready=ready,
-                reservation_bytes=value.nbytes,
-            )
-            owner._release(value.nbytes)
+        if value.staged is None:
+            return value.host.to(device=value.device, copy=True)
+        consumer = torch.cuda.current_stream(value.device)
+        consumer.wait_event(value.ready or value.staged)
+        restored = value.host.to(device=value.device, non_blocking=True)
+        value.ready = torch.cuda.Event()
+        value.ready.record(consumer)
+        return restored
 
     def context(self):
         graph = getattr(getattr(torch, "autograd", None), "graph", None)

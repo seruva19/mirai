@@ -287,3 +287,40 @@ class AdaptiveWeightingConfigContract(unittest.TestCase):
                 setattr(getattr(config, section), field, value)
                 with self.assertRaisesRegex(ValueError, expected):
                     validate_training_runtime_config(config)
+
+
+def test_bucket_ema_uses_only_history_and_roundtrips():
+    from mirai.core.training.data.batches import build_batch_from_records
+    from mirai.core.training.objectives.engine import bucket_ids_from_batch
+
+    config = _tiny_testbed_config()
+    config.training.loss_bucket_normalization = "per_bucket_mean"
+    objective = FlowMatchingObjective()
+    objective.configure(config)
+    batch = build_batch_from_records([
+        dict(latent=torch.ones(1, 2, 2), text_embed=torch.ones(1, 2), bucket_id="wide")
+    ])
+    ids = bucket_ids_from_batch(batch)
+    assert ids == ["wide"]
+
+    def reduce(model, value):
+        losses = torch.tensor([value], requires_grad=True)
+        result = model.reduce(
+            per_sample_loss=losses, timesteps=torch.tensor([0.5]),
+            gradient_accumulation=1, config=config, bucket_ids=ids,
+        )
+        result.loss.backward()
+        return losses.grad
+
+    torch.testing.assert_close(reduce(objective, 21.0), torch.ones(1))
+    state = objective.state_dict()
+    assert state == {"bucket_ema": {"wide": 2.0}}
+    resumed = FlowMatchingObjective()
+    resumed.configure(config)
+    resumed.load_state_dict(state)
+    resumed.train(False)
+    torch.testing.assert_close(reduce(resumed, 8.0), torch.tensor([0.5]))
+    assert resumed.state_dict() == state
+    resumed.train()
+    torch.testing.assert_close(reduce(resumed, 4.0), reduce(objective, 4.0))
+    assert resumed.state_dict() == objective.state_dict()

@@ -148,6 +148,14 @@ def pack_prefix_weights(
         "group_size": geometry.group_size,
         "names": names,
         "sha256": hashes,
+        "physical_bytes_per_weight": sum(
+            field.numel() * field.element_size() for field in fields.values()
+        ) / weights.numel(),
+        "cold_read_bytes_per_weight": {
+            str(depth): (depth * geometry.plane_bytes + 4 * geometry.groups * (1 << depth))
+            / geometry.elements
+            for depth in range(1, 9)
+        },
     }
     return spec, fields
 

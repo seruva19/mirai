@@ -3723,7 +3723,9 @@ Additive noise offset (objectives/*, [`flow_loss.py`](mirai/core/training/object
 - **Default:** `"none"`
 - **Allowed / range:** `none`, `per_bucket_mean`
 
-Per-bucket loss normalization ([`engine.py`](mirai/core/training/objectives/engine.py)).
+`per_bucket_mean` divides each loss by its bucket's previous detached exponential
+mean (initial scale 1, decay 0.95). Positive finite training batch means update
+the checkpointed statistics. Evaluation leaves them unchanged.
 
 ### `blocks_to_swap`
 

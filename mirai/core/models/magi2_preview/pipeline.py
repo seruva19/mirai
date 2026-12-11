@@ -3137,6 +3137,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         """Drop prompt embeddings retained only for the adjacent refiner stage."""
 
         self._refiner_context_pair = None
+        self._refine_settings = None
+        self._refiner_generator_state = None
 
     def take_refiner_context(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Consume preview prompt embeddings so refinement need not re-encode."""

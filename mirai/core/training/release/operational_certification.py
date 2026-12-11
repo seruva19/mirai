@@ -8,6 +8,7 @@ from typing import Any
 from mirai.core.persistence.checkpoints import load_checkpoint
 from mirai.core.training.release.operational_certification_contract import (
     build_resume_equivalence_certification_report,
+    distinct_checkpoint_files,
 )
 from mirai.core.training.release.operational_matrix_contract import (
     build_operational_certification_matrix_report,
@@ -60,7 +61,19 @@ _BEHAVIOR_STATE_KEYS = (
 
 
 def _behavior_state(payload: dict[str, Any]) -> dict[str, Any]:
-    return {key: payload.get(key) for key in _BEHAVIOR_STATE_KEYS}
+    return {key: payload[key] for key in _BEHAVIOR_STATE_KEYS if key in payload}
+
+
+def _missing_state(payload: dict[str, Any]) -> set[str]:
+    missing = {
+        key for key in ("trainer_state", "optimizer_state", "scheduler_state", "torch_rng_state")
+        if not isinstance(payload.get(key), dict) or not payload[key]
+    }
+    if type(payload.get("global_step")) is not int:
+        missing.add("global_step")
+    if not isinstance(payload.get("rng_state"), (list, tuple)) or not payload["rng_state"]:
+        missing.add("rng_state")
+    return missing
 
 
 def build_resume_equivalence_certification(
@@ -82,13 +95,22 @@ def build_resume_equivalence_certification(
     full_keys = set(full_tensors)
     resumed_keys = set(resumed_tensors)
     shared_keys = sorted(full_keys & resumed_keys)
-    missing_keys = sorted(full_keys - resumed_keys)
+    missing_keys = sorted(
+        (full_keys - resumed_keys) | _missing_state(full_payload) | _missing_state(resumed_payload)
+    )
     extra_keys = sorted(resumed_keys - full_keys)
     mismatched_keys: list[str] = []
+    if not distinct_checkpoint_files(full_checkpoint, resumed_checkpoint):
+        mismatched_keys.append("checkpoint_identity")
+    compared_tensor_count = 0
+    compared_trainer_tensor = False
     max_abs_delta = 0.0
     for key in shared_keys:
         left = full_tensors[key]
         right = resumed_tensors[key]
+        # Optional state can be absent on both sides without providing evidence.
+        if left is None and right is None:
+            continue
         if torch.is_tensor(left) or torch.is_tensor(right):
             if not (torch.is_tensor(left) and torch.is_tensor(right)):
                 mismatched_keys.append(str(key))
@@ -96,6 +118,9 @@ def build_resume_equivalence_certification(
             if left.shape != right.shape or left.dtype != right.dtype:
                 mismatched_keys.append(str(key))
                 continue
+            if left.numel():
+                compared_tensor_count += 1
+                compared_trainer_tensor |= key.startswith("trainer_state.")
             if left.is_floating_point() or left.is_complex():
                 if left.numel():
                     max_abs_delta = max(
@@ -109,10 +134,15 @@ def build_resume_equivalence_certification(
             equal = type(left) is type(right) and left == right
         if not equal:
             mismatched_keys.append(str(key))
-    global_step_match = int(full_payload.get("global_step", 0)) == int(resumed_payload.get("global_step", 0))
+    if not compared_trainer_tensor:
+        missing_keys.append("trainer_state.tensor")
+    global_step_match = (
+        "global_step" not in missing_keys
+        and full_payload["global_step"] == resumed_payload["global_step"]
+    )
     status = (
         "ok"
-        if global_step_match and not missing_keys and not extra_keys and not mismatched_keys and shared_keys
+        if global_step_match and not missing_keys and not extra_keys and not mismatched_keys and compared_tensor_count > 0
         else "failed"
     )
     return build_resume_equivalence_certification_report(
@@ -122,7 +152,7 @@ def build_resume_equivalence_certification(
         full_checkpoint=str(full_checkpoint),
         resumed_checkpoint=str(resumed_checkpoint),
         global_step_match=global_step_match,
-        compared_tensor_count=len(shared_keys),
+        compared_tensor_count=compared_tensor_count,
         missing_tensor_keys=missing_keys,
         extra_tensor_keys=extra_keys,
         mismatched_tensor_keys=mismatched_keys,
@@ -237,7 +267,8 @@ def build_operational_certification_matrix(
             status=(
                 "ok"
                 if str(eval_report_payload.get("status", "")).strip().lower() == "ok"
-                and bool(eval_report_payload.get("absolute_thresholds_passed", False))
+                and eval_report_payload.get("absolute_thresholds_passed") is True
+                and eval_report_payload.get("absolute_thresholds_status") == "passed"
                 and bool(eval_report_payload.get("frame_metrics_complete", False))
                 else "failed"
             ),

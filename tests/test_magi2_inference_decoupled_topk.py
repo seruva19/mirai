@@ -277,3 +277,42 @@ def test_layer_telemetry_union_accumulates_without_route_sync():
     assert report["unique_experts"] == 3
     assert report["unique_experts_union_fraction"] == pytest.approx(3 / 12)
     assert report["observations"] == 2
+
+
+def test_scoped_trainer_accepts_inference_topk(monkeypatch):
+    from mirai.config.runtime_policy import shared_inference_model_constructor
+    from mirai.core.builtins import register_builtin_components
+    from mirai.core.training import trainer
+    from mirai.core.training.runtime import trainer as runtime
+
+    register_builtin_components()
+    cfg = TrainingConfig()
+    cfg.model.type = "magi2-preview"
+    cfg.inference.moe_inference_topk = 1
+    monkeypatch.setattr(trainer, "validate_native_backend_availability", lambda *a, **k: None)
+    monkeypatch.setattr(trainer, "_instantiate_model_pipeline", lambda *a: torch.nn.Identity())
+
+    class PolicyAccepted(Exception):
+        pass
+
+    def stop_before_device_setup(memory):
+        raise PolicyAccepted
+
+    monkeypatch.setattr(runtime, "apply_hardware_memory_plan", stop_before_device_setup)
+    with shared_inference_model_constructor(entrypoint="infer"), pytest.raises(PolicyAccepted):
+        trainer.Trainer(cfg)
+    with pytest.raises(ValueError, match="inference-only"):
+        validate_runtime_compatibility(cfg, entrypoint="trainer")
+
+
+def test_discard_refiner_resets_frame_settings_and_seed():
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._refiner_context_pair = (torch.ones(1), torch.ones(1))
+    pipeline._refine_settings = object()
+    pipeline._refiner_generator_state = torch.Generator().manual_seed(7).get_state()
+    pipeline.discard_refiner_context()
+    assert pipeline._refiner_context_pair is pipeline._refine_settings is None
+    assert pipeline.refiner_noise_generator(seed=91, device=torch.device("cpu")).initial_seed() == 91

@@ -1,10 +1,8 @@
-"""Data-free learned orthogonal rotations for grouped expert INT8 weights.
+"""Learned orthogonal rotations for grouped expert INT8 weights.
 
 The implementation adapts the learned-rotation principle from SpinQuant to
-Mirai's expert-weight storage boundary.  It does not reproduce SpinQuant's
-LLM-wide activation/KV calibration: one groupwise orthogonal transform is
-optimized for the shared w1/w3 input and one for w2, using only frozen expert
-weights and the exact rowwise INT8 quantizer used by Mirai.
+Mirai's expert-weight storage boundary. The optional activation sketch weights
+reconstruction errors in the original input coordinates.
 
 Reference:
     Liu et al., "SpinQuant: LLM quantization with learned rotations",
@@ -137,9 +135,22 @@ def _hard_fake_quantize(rotated: Any) -> Any:
     return (rotated / scale).round().clamp(-127, 127) * scale
 
 
-def _ste_fake_quantize(rotated: Any) -> Any:
-    hard = _hard_fake_quantize(rotated)
-    return rotated + (hard - rotated).detach()
+def _reconstruction_energy(values: Any, covariance: Any) -> Any:
+    if covariance is None:
+        return values.square().sum()
+    if covariance.ndim == 1:
+        return (values.square() * covariance).sum()
+    return ((values @ covariance) * values).sum()
+
+
+def _rotation_loss(source: Any, rotation: Any, covariance: Any) -> Any:
+    rotated = source @ rotation
+    hard = _hard_fake_quantize(rotated).detach()
+    error = rotated - hard
+    if covariance is not None:
+        error = error @ rotation.T
+    reference = _reconstruction_energy(source, covariance).clamp(min=1e-30)
+    return _reconstruction_energy(error, covariance) / reference
 
 
 def _group_rows(weight: Any, group_size: int) -> Any:
@@ -172,6 +183,7 @@ def _relative_error(
     rotation: Any,
     *,
     device: Any,
+    covariance: Any = None,
 ) -> float:
     squared_error = 0.0
     squared_reference = 0.0
@@ -179,13 +191,11 @@ def _relative_error(
         for chunk in chunks:
             source = chunk.to(device=device, dtype=torch.float32)
             rotated = source @ rotation
-            quantized = _hard_fake_quantize(rotated)
-            squared_error += float(
-                (quantized - rotated).square().sum().detach().cpu().item()
-            )
-            squared_reference += float(
-                rotated.square().sum().detach().cpu().item()
-            )
+            error = rotated - _hard_fake_quantize(rotated)
+            if covariance is not None:
+                error = error @ rotation.T
+            squared_error += float(_reconstruction_energy(error, covariance))
+            squared_reference += float(_reconstruction_energy(source, covariance))
     return math.sqrt(squared_error / max(squared_reference, 1e-30))
 
 
@@ -199,6 +209,7 @@ def learn_groupwise_expert_rotation(
     checkpoint_interval: int = 25,
     device: Any = "cpu",
     max_workspace_gib: float = 2.0,
+    activation_covariance: Any = None,
 ) -> LearnedRotationResult:
     """Optimize one shared groupwise rotation without materializing all rows.
 
@@ -206,7 +217,8 @@ def learn_groupwise_expert_rotation(
     after Mirai's existing Hadamard baseline.  Every candidate is orthogonal by
     construction.  Hard-quantization checkpoints retain the best matrix, so the
     stored result cannot regress from the fixed-Hadamard initialization on the
-    exact source tensors.
+    exact source tensors. Optional activation_covariance is a diagonal [G] or
+    one symmetric positive semidefinite [G, G] block shared by all groups.
     """
 
     resolved_group, _rows = _validate_sources(weights, group_size)
@@ -236,16 +248,30 @@ def learn_groupwise_expert_rotation(
         )
 
     target_device = torch.device(device)
+    covariance = None
+    if activation_covariance is not None:
+        covariance = torch.as_tensor(activation_covariance, dtype=torch.float32, device=target_device).detach()
+        if covariance.shape not in ((resolved_group,), (resolved_group, resolved_group)):
+            raise ValueError("Activation covariance must be a group diagonal or square block.")
+        if not bool(torch.isfinite(covariance).all()):
+            raise ValueError("Activation covariance must be finite.")
+        if covariance.ndim == 2:
+            if not torch.allclose(covariance, covariance.T):
+                raise ValueError("Activation covariance must be symmetric.")
+            eigenvalues = torch.linalg.eigvalsh(covariance)
+        else:
+            eigenvalues = covariance
+        if bool((eigenvalues < 0).any()) or not bool((eigenvalues > 0).any()):
+            raise ValueError("Activation covariance must be nonzero and positive semidefinite.")
     chunks = _row_chunks(
         weights,
         group_size=resolved_group,
         row_chunk_size=chunk_size,
     )
-    hadamard = _hadamard(
-        resolved_group,
-        device=target_device,
-        dtype=torch.float32,
-    )
+    if resolved_group == 2:
+        hadamard = torch.tensor([[1., 1.], [1., -1.]], device=target_device) / math.sqrt(2)
+    else:
+        hadamard = _hadamard(resolved_group, device=target_device, dtype=torch.float32)
     generator = torch.zeros(
         (resolved_group, resolved_group),
         dtype=torch.float32,
@@ -254,7 +280,7 @@ def learn_groupwise_expert_rotation(
     )
     optimizer = torch.optim.Adam((generator,), lr=lr)
 
-    initial_error = _relative_error(chunks, hadamard, device=target_device)
+    initial_error = _relative_error(chunks, hadamard, device=target_device, covariance=covariance)
     best_error = float(initial_error)
     best_rotation = hadamard.detach().to(device="cpu").clone()
     for step in range(steps):
@@ -263,10 +289,7 @@ def learn_groupwise_expert_rotation(
             dtype=torch.float32,
         )
         rotation = hadamard @ _cayley_delta(generator)
-        rotated = source @ rotation
-        quantized = _ste_fake_quantize(rotated)
-        denominator = rotated.detach().square().mean().clamp(min=1e-30)
-        loss = (quantized - rotated.detach()).square().mean() / denominator
+        loss = _rotation_loss(source, rotation, covariance)
         if not bool(torch.isfinite(loss).item()):
             raise RuntimeError("Learned rotation optimization produced non-finite loss.")
         optimizer.zero_grad(set_to_none=True)
@@ -278,15 +301,19 @@ def learn_groupwise_expert_rotation(
         )
         if should_checkpoint:
             with torch.no_grad():
-                candidate = hadamard @ _cayley_delta(generator)
-                candidate_error = _relative_error(
-                    chunks,
-                    candidate,
-                    device=target_device,
-                )
-                if candidate_error < best_error:
-                    best_error = float(candidate_error)
-                    best_rotation = candidate.detach().to(device="cpu").clone()
+                # The nearest integer can change after a step. Backtrack the
+                # first proposal if it crosses a quantization boundary.
+                for _ in range(12 if step == 0 else 1):
+                    candidate = hadamard @ _cayley_delta(generator)
+                    candidate_error = _relative_error(
+                        chunks, candidate, device=target_device, covariance=covariance,
+                    )
+                    if candidate_error < best_error:
+                        best_error = float(candidate_error)
+                        best_rotation = candidate.detach().to(device="cpu").clone()
+                        break
+                    if step == 0:
+                        generator.mul_(0.5)
 
     identity = torch.eye(resolved_group, dtype=torch.float32)
     gram_error = float(

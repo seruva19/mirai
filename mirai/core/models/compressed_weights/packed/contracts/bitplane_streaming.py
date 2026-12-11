@@ -578,3 +578,18 @@ def test_native_packed_artifact_checkpoint_reload_and_direct_route(tmp_path):
     expected_gradients = torch.autograd.grad(reference.square().sum(), (xr, sr, ar, br))
     for actual, expected in zip(gradients, expected_gradients):
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("size", [16, 64])
+def test_bitplane_storage_and_cold_read_include_fp32_codebooks(size):
+    weights = torch.randn(2, 1, size)
+    spec, fields = pack_prefix_weights(weights, group_size=size, prefix="projection")
+    assert spec["physical_bytes_per_weight"] == 1 + 2040 / size
+    assert sum(v.numel() * v.element_size() for v in fields.values()) == (
+        weights.numel() * spec["physical_bytes_per_weight"]
+    )
+    for depth in range(1, 9):
+        cold = spec["cold_read_bytes_per_weight"][str(depth)]
+        assert cold == depth / 8 + 4 * (1 << depth) / size
+        payload = read_prefix(fields, spec, 0, depth)
+        assert cold * size == sum(p.numel() for p in payload.planes) + 4 * payload.codebook.numel()

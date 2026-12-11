@@ -24,12 +24,15 @@ def test_attention_backend_registry_and_cpu_probe_are_explicit() -> None:
         "mx_fp4_native_qk",
         "mx_fp4_sequence_v",
         "mx_fp4_sequence_v_native",
+        "mx_fp4_sequence_v_triton_pnq",
+        "mx_fp4_sequence_v_triton_fused",
         "mx_fp4_sequence_v_cuda",
         "vc_fp8_cuda",
         "mx_fp4_cuda",
         "nvfp4_vsqa",
         "nvfp4_vsqa_native_qk",
         "nvfp4_vsqa_compiled_efq",
+        "nvfp4_vsqa_triton_efq",
         "qk4v8_mpfa",
         "qk4v8_mpfa_native",
         "nvfp4_vsqa_cuda",
@@ -42,10 +45,13 @@ def test_attention_backend_registry_and_cpu_probe_are_explicit() -> None:
     }
     assert statuses["auto"].available
     assert all(statuses[name].available for name in ("vc_fp8", "mx_fp4", "mx_fp4_sequence_v", "nvfp4_vsqa", "qk4v8_mpfa"))
-    for name in ("cudnn", "flash", "flash3", "flash4", "sage", "sage2", "flashinfer_nvfp4_sm120", "open_vc", "vc_fp8_cuda", "mx_fp4_cuda", "mx_fp4_sequence_v_cuda", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq", "qk4v8_mpfa_native", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"):
+    for name in ("cudnn", "flash", "flash3", "flash4", "sage", "sage2", "flashinfer_nvfp4_sm120", "open_vc", "vc_fp8_cuda", "mx_fp4_cuda", "mx_fp4_sequence_v_cuda", "nvfp4_vsqa_native_qk", "nvfp4_vsqa_compiled_efq", "nvfp4_vsqa_triton_efq", "qk4v8_mpfa_native", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"):
         assert not statuses[name].available
         assert statuses[name].reason == "CUDA device required"
-    for name in ("mx_fp4_native_qk", "mx_fp4_sequence_v_native"):
+    for name in (
+        "mx_fp4_native_qk", "mx_fp4_sequence_v_native",
+        "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_triton_fused",
+    ):
         assert not statuses[name].available
         assert statuses[name].reason == "native MXFP4 attention requires a CUDA device"
     # FlexAttention carries an eager lowering, so it is device-portable.
@@ -365,3 +371,15 @@ def test_available_pytorch_cuda_backend_matches_auto_gradients(backend: str) -> 
             rtol=3e-2,
             atol=3e-3,
         )
+
+
+def test_masked_sdpa_distinguishes_bias_and_visibility():
+    q = torch.zeros(1, 1, 1, 1)
+    k = torch.zeros(1, 2, 1, 1)
+    v = torch.tensor([2., 9.]).reshape_as(k)
+    for mask in (torch.tensor([[0., -torch.inf]], dtype=torch.float64),
+                 torch.tensor([[True, False]]), torch.tensor([[1, 0]])):
+        result = attention.dispatch_attention(q, k, v, attn_mask=mask)
+        assert result.item() == 2.
+    with pytest.raises(ValueError, match="only 0 and 1"):
+        attention.dispatch_attention(q, k, v, attn_mask=torch.tensor([[0, -1]]))

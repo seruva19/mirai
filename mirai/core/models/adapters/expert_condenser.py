@@ -133,7 +133,7 @@ def _adapter_tensor(value: Any, *, like: Any, name: str) -> Any:
         value = torch.tensor(value, dtype=like.dtype)
     tensor = value.detach().to(device=like.device, dtype=like.dtype)
     if tuple(tensor.shape) != tuple(like.shape):
-        if int(tensor.numel()) != int(like.numel()):
+        if not (name.endswith(".condenser_alpha") and tensor.numel() == like.numel() == 1):
             raise ValueError(
                 f"Adapter tensor '{name}' has shape {tuple(tensor.shape)}, "
                 f"expected {tuple(like.shape)}."

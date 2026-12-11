@@ -36,4 +36,5 @@ class RegressionObjective(TrainingObjective):
             timestep_eps=config.training.timestep_eps,
             bucket_ids=bucket_ids,
             loss_bucket_normalization=config.training.loss_bucket_normalization,
+            bucket_ema=self.bucket_statistics(),
         )

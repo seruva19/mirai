@@ -11,8 +11,8 @@ Mechanism (classic AMP "master weights", least-invasive form):
 * Keep an fp32 master ``nn.Parameter`` for each trainable router parameter.
 * The optimizer is built over the *masters* (via :meth:`substitute_named_params`
   on the named-parameter list the optimizer groups). Gradients still land on the
-  bf16 *working* copies (they are what the model forward uses), so before each
-  optimizer step the clipped working grad is copied up into the master's grad
+  bf16 *working* copies (they are what the model forward uses), so after each
+  backward the working grad is accumulated into the master's grad
   (:meth:`sync_grads_to_master`); the optimizer steps the fp32 masters, and the
   bf16 working copies are re-materialised from the masters (:meth:`materialize`).
 * Effect: sub-ULP updates accumulate losslessly in fp32 and periodically cross a
@@ -96,20 +96,17 @@ class RouterFp32Master:
         ]
 
     def sync_grads_to_master(self) -> None:
-        """Copy each (already clipped) working grad up into its master's grad.
-
-        Reads ``_mirai_cpu_grad`` when the trainer offloaded the grad to CPU,
-        else ``.grad``. A missing grad clears the master grad so the optimizer
-        skips that parameter this step.
-        """
+        """Consume this backward's gradients before validation, offload and clipping."""
         for _, working, master in self._entries:
-            grad = getattr(working, "_mirai_cpu_grad", None)
+            grad = working.grad
             if grad is None:
-                grad = getattr(working, "grad", None)
-            if grad is None:
-                master.grad = None
                 continue
-            master.grad = grad.detach().to(device=master.device, dtype=torch.float32)
+            contribution = grad.detach().to(device=master.device, dtype=torch.float32)
+            if master.grad is None:
+                master.grad = contribution
+            else:
+                master.grad.add_(contribution)
+            working.grad = None
 
     def materialize(self) -> None:
         """Re-materialise every bf16 working copy from its fp32 master (cast down)."""

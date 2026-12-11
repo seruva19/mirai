@@ -33,6 +33,7 @@ class FlowMatchingObjective(TrainingObjective):
         self._adaptive_weighting = None
 
     def configure(self, config) -> None:
+        super().configure(config)
         mode = str(config.training.loss_weighting).strip().lower()
         self._adaptive_weighting = (
             NoiseLevelUncertaintyWeighting(channels=128)
@@ -51,12 +52,14 @@ class FlowMatchingObjective(TrainingObjective):
 
     def state_dict(self):
         if self._adaptive_weighting is None:
-            return {}
+            return super().state_dict()
         return {
             "adaptive_weighting": self._adaptive_weighting.state_dict(),
         }
 
     def load_state_dict(self, state):
+        if self.bucket_ema is not None:
+            return super().load_state_dict(state)
         if self._adaptive_weighting is None:
             if state:
                 raise ValueError(
@@ -79,6 +82,7 @@ class FlowMatchingObjective(TrainingObjective):
             self._adaptive_weighting.to(device=device)
 
     def train(self, mode: bool = True) -> None:
+        super().train(mode)
         if self._adaptive_weighting is not None:
             self._adaptive_weighting.train(mode)
 
@@ -168,4 +172,5 @@ class FlowMatchingObjective(TrainingObjective):
             adaptive_weighting=self._adaptive_weighting,
             bucket_ids=bucket_ids,
             loss_bucket_normalization=config.training.loss_bucket_normalization,
+            bucket_ema=self.bucket_statistics(),
         )

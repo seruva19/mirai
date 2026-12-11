@@ -409,3 +409,47 @@ def test_disk_streaming_retains_learned_rotation_buffers(tmp_path):
     assert hasattr(store, "learned_rotation_W_gate")
     actual = store.materialize_segment("W_gate", 0, 2, dtype=torch.float32, device=torch.device("cpu"))
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_fixed_quantization_target_is_a_descent_direction():
+    from mirai.core.models.compressed_weights.quantization.learned_rotation import (
+        _cayley_delta, _hard_fake_quantize, _rotation_loss, learn_groupwise_expert_rotation,
+    )
+
+    source = torch.tensor([[1., 0.1]])
+    generator = torch.zeros(2, 2, requires_grad=True)
+    loss = _rotation_loss(source, _cayley_delta(generator), None)
+    gradient, = torch.autograd.grad(loss, generator)
+    updated = source @ _cayley_delta(-0.01 * gradient)
+    assert (updated - _hard_fake_quantize(updated)).norm() < (
+        source - _hard_fake_quantize(source)
+    ).norm()
+    for weights in (source, torch.randn(24, 4, generator=torch.Generator().manual_seed(7))):
+        result = learn_groupwise_expert_rotation(
+            [weights], group_size=weights.shape[-1], optimization_steps=1
+        )
+        assert result.optimized_relative_error < result.initial_relative_error
+
+
+def test_activation_weighted_rotation_matches_original_coordinate_error():
+    from mirai.core.models.compressed_weights.quantization.learned_rotation import (
+        _hard_fake_quantize, learn_groupwise_expert_rotation,
+    )
+
+    weights = torch.randn(12, 4, generator=torch.Generator().manual_seed(42))
+    diag = torch.tensor([1., 0.2, 3., 10.])
+    block = torch.diag(diag)
+    block[0, 1] = block[1, 0] = 0.3
+    for sketch in (diag, block):
+        covariance = torch.diag(sketch) if sketch.ndim == 1 else sketch
+        result = learn_groupwise_expert_rotation(
+            [weights], group_size=4, optimization_steps=1, activation_covariance=sketch,
+        )
+        r = result.rotation
+        error = weights - _hard_fake_quantize(weights @ r) @ r.T
+        expected = ((error @ covariance @ error.T).trace()
+                    / (weights @ covariance @ weights.T).trace()).sqrt()
+        assert result.optimized_relative_error == pytest.approx(expected.item(), abs=3e-7)
+        assert result.optimized_relative_error < result.initial_relative_error
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        learn_groupwise_expert_rotation([weights], group_size=4, activation_covariance=-diag)

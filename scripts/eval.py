@@ -84,7 +84,7 @@ def parse_args() -> argparse.Namespace:
 
 def _load_thresholds(path: str | Path) -> dict[str, object]:
     in_path = Path(path)
-    if not in_path.exists():
+    if not in_path.is_file():
         return {}
     payload = json.loads(in_path.read_text(encoding="utf-8"))
     return payload if isinstance(payload, dict) else {}
@@ -95,6 +95,8 @@ def _passes_absolute_thresholds(
     metrics: dict[str, float],
     thresholds: dict[str, object],
 ) -> tuple[bool, list[str]]:
+    if not thresholds:
+        return False, []
     failures: list[str] = []
     for key, raw in thresholds.items():
         name = str(key)
@@ -102,6 +104,9 @@ def _passes_absolute_thresholds(
             value = float(raw)
         except Exception:
             failures.append(f"{name}: non-numeric threshold")
+            continue
+        if not math.isfinite(value) or isinstance(raw, bool):
+            failures.append(f"{name}: non-finite or invalid threshold")
             continue
         if name.endswith("_max"):
             metric_name = name[: -len("_max")]
@@ -426,9 +431,12 @@ def main() -> int:
     )
     report["absolute_thresholds_path"] = str(args.thresholds)
     report["absolute_thresholds_passed"] = bool(abs_passed)
+    report["absolute_thresholds_status"] = (
+        "not_evaluated" if not active_thresholds else "passed" if abs_passed else "failed"
+    )
     report["absolute_threshold_failures"] = abs_failures
     report["skipped_absolute_thresholds"] = skipped_thresholds
-    if not abs_passed:
+    if active_thresholds and not abs_passed:
         report["status"] = "threshold_failed"
     if str(args.baseline_mode).strip():
         baseline_path = handle_baseline_mode(
@@ -444,7 +452,7 @@ def main() -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if abs_passed else 2
+    return 0 if not active_thresholds or abs_passed else 2
 
 
 if __name__ == "__main__":

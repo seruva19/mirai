@@ -19,6 +19,63 @@ from mirai.core.training.release.operational_certification import (
 
 
 class ReleaseEvidenceContractTests(unittest.TestCase):
+    def test_resume_requires_distinct_files_and_nonempty_tensor_state(self):
+        import json
+        from unittest.mock import patch
+        import torch
+        from mirai.core.training.release import operational_certification as cert
+        from mirai.core.training.release.operational_certification_contract import (
+            validate_resume_equivalence_certification_report as validate,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / name for name in ("full", "resumed")]
+            summaries = [path.with_suffix(".json") for path in paths]
+            for path, summary in zip(paths, summaries):
+                path.write_bytes(path.name.encode())
+                summary.write_text(json.dumps({"last_checkpoint": str(path)}))
+
+            def certify(payload):
+                with patch.object(cert, "load_checkpoint", return_value=payload):
+                    return cert.build_resume_equivalence_certification(
+                        train_summary_path=summaries[0], resume_summary_path=summaries[1],
+                    )
+
+            state = dict(global_step=1, optimizer_state={"step": 1}, scheduler_state={"epoch": 1},
+                         torch_rng_state={"cpu": torch.ones(3)}, rng_state=(1, None),
+                         trainer_state={"weight": torch.zeros(2)}, ema_state=None)
+            report = certify(state)
+            self.assertEqual(report["compared_tensor_count"], 2)
+            self.assertEqual(validate(report), [])
+            for invalid in ({}, dict(state, global_step=None), dict(state, optimizer_state={}),
+                            dict(state, trainer_state={"weight": None}),
+                            dict(state, trainer_state={"weight": torch.empty(0)})):
+                self.assertEqual(certify(invalid)["status"], "failed")
+            paths[1].write_bytes(paths[0].read_bytes())
+            self.assertEqual(certify(state)["status"], "failed")
+            self.assertTrue(validate(report))
+            summaries[1].write_text(summaries[0].read_text())
+            self.assertEqual(certify(state)["status"], "failed")
+
+    def test_absolute_thresholds_require_finite_evidence(self):
+        from scripts.eval import _load_thresholds, _passes_absolute_thresholds
+        from mirai.core.training.evaluation.eval_gate import validate_eval_thresholds
+        from mirai.core.training.release.release_evidence_contract import validate_eval_report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(_load_thresholds(Path(tmp) / "missing.json"), {})
+        for value in ("NaN", "inf", float("-inf")):
+            thresholds = {"test_loss_mean_max": value}
+            with self.assertRaises(ValueError):
+                validate_eval_thresholds(thresholds)
+            self.assertFalse(_passes_absolute_thresholds(
+                metrics={"test_loss_mean": 1.0}, thresholds=thresholds,
+            )[0])
+        self.assertFalse(_passes_absolute_thresholds(metrics={}, thresholds={})[0])
+        for evidence in ({}, {"absolute_thresholds_status": "not_evaluated"}):
+            failures = validate_eval_report(dict(absolute_thresholds_passed=True, **evidence))
+            self.assertTrue(any("absolute_thresholds_passed" in error for error in failures))
+
     def test_resume_certification_inventory_includes_non_pipeline_state(self) -> None:
         flattened = _flatten_state_tree(
             _behavior_state(

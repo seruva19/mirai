@@ -2129,6 +2129,40 @@ class ConfigTests(unittest.TestCase):
             "memory.packed_stream_cache_eviction='pinned_fraction'.",
         )
 
+    def test_cache_validation_isolated_and_sensitive_to_equal_mean_changes(self):
+        from unittest.mock import patch
+        import torch
+
+        benchmark = _load_benchmark_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sample.jpg").write_bytes(b"media")
+            caption = root / "sample.txt"
+            cache = root / "live.cache"
+            cache.write_bytes(b"live")
+            cfg = TrainingConfig()
+            cfg.dataset.path = str(root)
+            cfg.dataset.cache_path = str(cache)
+            for changed in (True, False):
+                seen = []
+
+                def build(local, seen=seen, changed=changed):
+                    path = Path(local.dataset.path)
+                    self.assertNotEqual(path, root)
+                    self.assertEqual((path / "sample.jpg").read_bytes(), b"media")
+                    self.assertNotEqual(local.dataset.cache_path, str(cache))
+                    seen.append((path / "sample.txt").read_text())
+                    values = [1, 0] if changed and len(seen) == 2 else [0, 1]
+                    return {"records": [{"text_embed": torch.tensor(values)}]}, 0
+
+                with patch.object(benchmark, "_ensure_cache", build):
+                    report = benchmark._cmd_cache_validate(None, cfg)
+                self.assertEqual(report["status"], "ok" if changed else "failed")
+                self.assertNotEqual(*seen)
+                self.assertFalse(caption.exists())
+                self.assertEqual(cache.read_bytes(), b"live")
+                self.assertEqual(cfg.dataset.path, str(root))
+
     def test_nvme_overlap_simulation_and_trace_replay_metrics(self) -> None:
         benchmark = _load_benchmark_module()
         synthetic = benchmark.simulate_nvme_overlap(

@@ -158,10 +158,10 @@ def validate_runtime_compatibility(
                 "and does not support training operations; unrecognized operations "
                 f"also fail closed. Allowed entrypoints: {allowed}."
             )
-    _validate_inference_decoupled_topk_policy(cfg, entrypoint=entrypoint, provider=provider)
     effective_entrypoint = (
         scoped_constructor_entrypoint if scoped_inference_constructor else normalized_entrypoint
     )
+    _validate_inference_decoupled_topk_policy(cfg, entrypoint=effective_entrypoint, provider=provider)
     validator = provider.validate_runtime_compatibility
     params = inspect.signature(validator).parameters
     accepts_entrypoint = "entrypoint" in params or any(

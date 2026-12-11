@@ -151,8 +151,10 @@ def build_batch_from_records(
             else:
                 raise ValueError("Record text_mask must match its embedding sequence length.")
     out["text_mask"] = text_mask
+    if any("bucket_id" in record for record in records):
+        out["bucket_ids"] = [str(record.get("bucket_id", "")) for record in records]
     extras = _collate_extra_tensors(records)
-    if set(extras) & {"latents", "text_embeds", "text_mask", "_step", "clip_embed", "source_loss_multiplier", "source_type", "training_task", "loss_mask"}:
+    if set(extras) & {"latents", "text_embeds", "text_mask", "_step", "bucket_ids", "bucket_id", "clip_embed", "source_loss_multiplier", "source_type", "training_task", "loss_mask"}:
         raise ValueError("Extra tensor fields conflict with standard training batch fields.")
     out.update(extras)
     if all("clip_embed" in record and record.get("clip_embed") is not None for record in records):

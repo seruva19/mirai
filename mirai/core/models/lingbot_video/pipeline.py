@@ -6449,12 +6449,15 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         if self._block_swap_manager is not None:
             self._block_swap_manager.finish_backward()
 
+    def sync_optimizer_gradients(self) -> None:
+        if self._router_fp32_master:
+            self._router_fp32_master.sync_grads_to_master()
+
+    def clear_working_gradients(self) -> None:
+        if self._router_fp32_master:
+            self._router_fp32_master.clear_working_grads()
+
     def prepare_optimizer_step(self) -> None:
-        # fp32 master: the optimizer groups over the fp32 masters, so bridge the
-        # (already clipped) working-copy grads up into the masters before step().
-        master = self._router_fp32_master
-        if master:
-            master.sync_grads_to_master()
         if not self._trainable_parameter_offload:
             return
         move_trainable_tensors(
@@ -6488,9 +6491,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
     def discard_optimizer_step(self) -> None:
         """Discard mutable state accumulated by a skipped optimizer step."""
         self._pending_router_loads = {}
-        master = self._router_fp32_master
-        if master:
-            master.clear_working_grads()
+        self.clear_working_gradients()
         if self._global_batch_load_accumulator is not None:
             self._global_batch_load_accumulator.reset()
         if self._routing_canary_load_accumulator is not None:

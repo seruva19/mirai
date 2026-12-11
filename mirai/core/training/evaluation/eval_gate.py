@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +39,13 @@ def validate_eval_thresholds(
             "Eval thresholds contain placeholders: " + ", ".join(bad)
         )
     invalid_metric_keys: list[str] = []
-    for key in thresholds:
+    for key, raw in thresholds.items():
+        try:
+            valid = not isinstance(raw, bool) and math.isfinite(float(raw))
+        except (ValueError, TypeError, OverflowError):
+            valid = False
+        if not valid:
+            raise ValueError(f"Eval threshold {key} must be finite and numeric.")
         name = str(key)
         if name.endswith("_max"):
             metric = name[: -len("_max")]

@@ -162,18 +162,20 @@ class ProbeHwTests(unittest.TestCase):
             snippet = probe_hw.render_toml_snippet(report)
             parsed = tomllib.loads(snippet)
             self.assertIn("memory", parsed)
-            self.assertEqual(parsed["memory"]["host_ram_budget_gib"], 80.0)
-            self.assertEqual(parsed["memory"]["device_residency_budget_gib"], 24.0)
-            self.assertEqual(
-                parsed["memory"]["shard_roots"],
-                f"{root_fast}:2,{root_slow}:1",
+            from mirai.config.schema import TrainingConfig
+
+            config = TrainingConfig.from_dict(parsed)
+            self.assertEqual(config.memory.device_residency_budget_gib, 24.0)
+            self.assertIn("# host_ram_budget_gib = 80.0", snippet)
+            self.assertIn("# shard_roots =", snippet)
+            self.assertIn('grad_accum_schedule = "layerwise"', snippet)
+            self.assertNotIn("layerwise_microbatch_window", parsed["training"])
+            constrained = probe_hw.build_hardware_recommendation(
+                total_ram_gib=96, available_ram_gib=2, pcie_topology=report.pcie_topology,
+                storage_probes=report.storage_probes, cuda=report.cuda,
+                aggregate_concurrent_gb_s=report.aggregate_concurrent_gb_s,
             )
-            self.assertNotIn("layerwise_microbatch_size", parsed["memory"])
-            self.assertIn("training", parsed)
-            self.assertEqual(
-                parsed["training"]["layerwise_microbatch_window"],
-                report.recommendation.layerwise_microbatch_window,
-            )
+            self.assertEqual(constrained.exclusive_host_ram_budget_gib, 1.5)
 
     def test_real_non_overlapping_read_and_cli_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

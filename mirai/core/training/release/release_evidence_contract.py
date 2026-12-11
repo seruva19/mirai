@@ -287,7 +287,10 @@ def validate_eval_report(payload: dict[str, Any]) -> list[str]:
     failures: list[str] = []
     if str(payload.get("status", "")).strip().lower() != "ok":
         failures.append("eval_report: status must be 'ok'.")
-    if not bool(payload.get("absolute_thresholds_passed", False)):
+    if (
+        payload.get("absolute_thresholds_passed") is not True
+        or payload.get("absolute_thresholds_status") != "passed"
+    ):
         failures.append("eval_report: absolute_thresholds_passed must be true.")
     if not bool(payload.get("frame_metrics_complete", False)):
         failures.append("eval_report: frame_metrics_complete must be true.")

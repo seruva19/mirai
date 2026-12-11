@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+import hashlib
 import json
 import math
 from pathlib import Path
 import random
+import shutil
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -61,10 +64,18 @@ _MEDIA_SUFFIXES = {
 }
 
 
-def _text_embed_scalar(value: object) -> float:
-    if isinstance(value, torch.Tensor):
-        return float(value.detach().float().mean().item())
-    return float(value)
+def _text_embedding_digest(payload: dict) -> str:
+    records = payload.get("records", [])
+    if not records:
+        raise ValueError("Cache validation requires a record.")
+    digest = hashlib.sha256()
+    for record in records:
+        tensor = torch.as_tensor(record["text_embed"]).detach().cpu().contiguous()
+        if not tensor.numel():
+            raise ValueError("Cache validation requires non-empty embeddings.")
+        digest.update(str((tensor.dtype, tuple(tensor.shape))).encode())
+        digest.update(tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
+    return digest.hexdigest()
 
 
 _IO_TRACE_KEYS = ("io_ms", "t_io", "t_io_ms", "t_wait_io_ms")
@@ -650,68 +661,42 @@ def _cmd_run(args: argparse.Namespace, cfg) -> dict:
 
 
 def _cmd_cache_validate(args: argparse.Namespace, cfg) -> dict:
-    cache_payload, _ = _ensure_cache(cfg)
-    records_before = list(cache_payload.get("records", []))
-    if not records_before:
-        raise SystemExit("Cache has no records.")
-
-    dataset_path = Path(cfg.dataset.path)
-    media_files = sorted(
-        [path for path in dataset_path.iterdir() if path.is_file() and path.suffix.lower() in _MEDIA_SUFFIXES]
+    media = sorted(
+        path for path in Path(cfg.dataset.path).iterdir()
+        if path.is_file() and path.suffix.lower() in _MEDIA_SUFFIXES
     )
-    if not media_files:
+    if not media:
         raise SystemExit("Dataset has no media files.")
-    sample_file = media_files[0]
-    caption_path = sample_file.with_suffix(".txt")
-    original_caption = caption_path.read_text(encoding="utf-8") if caption_path.exists() else ""
-    try:
-        before_embed = None
-        sample_id = sample_file.stem
-        for rec in records_before:
-            if str(rec.get("sample_id", "")).startswith(sample_id):
-                before_embed = _text_embed_scalar(rec.get("text_embed", 0.0))
-                break
-        caption_path.write_text((original_caption.strip() + ", drift_check\n").lstrip(", "), encoding="utf-8")
-        cache_payload_after = build_cache(
-            cfg.dataset.path,
-            cfg.dataset.cache_path,
-            max_cache_skip_ratio=cfg.dataset.max_cache_skip_ratio,
-            cache_mode=cfg.dataset.cache_mode,
-            cache_compression=cfg.dataset.cache_compression,
-            fp8_text_encoder=cfg.dataset.fp8_text_encoder,
-            clips_per_video=cfg.dataset.clips_per_video,
-            tag_shuffle_variants=cfg.dataset.tag_shuffle_variants,
-            partial_recovery=False,
-            mask_extension=cfg.dataset.mask_extension,
-            native_encode=model_supports_native_cache_encoding(str(cfg.model.type), cfg),
-            model_type=cfg.model.type,
-            model_variant=cfg.model.params.variant,
-            model_path=cfg.model.path,
-            model_dtype=cfg.model.dtype,
-            model_denoiser_subfolder=str(getattr(cfg.model.params, "denoiser_subfolder", "transformer")),
-            native_max_frames=33,
-            strict_native_assets=bool(cfg.model.params.strict_native_assets),
-        )
-        after_embed = None
-        for rec in cache_payload_after.get("records", []):
-            if str(rec.get("sample_id", "")).startswith(sample_id):
-                after_embed = _text_embed_scalar(rec.get("text_embed", 0.0))
-                break
-    finally:
-        caption_path.write_text(original_caption, encoding="utf-8")
-
-    cache_file = Path(cfg.dataset.cache_path)
-    disk_bytes = int(cache_file.stat().st_size) if cache_file.exists() else 0
-    return {
-        "status": "ok",
-        "sample_id": sample_id,
-        "before_text_embed": before_embed,
-        "after_text_embed": after_embed,
-        "invalidation_detected": bool(before_embed != after_embed),
-        "num_records": int(cache_payload_after.get("num_records", 0)),
-        "estimated_disk_bytes": int(cache_payload_after.get("estimated_disk_bytes", 0)),
-        "cache_file_bytes": int(disk_bytes),
-    }
+    sample = media[0]
+    with tempfile.TemporaryDirectory(prefix="cache-validation-") as directory:
+        root = Path(directory)
+        dataset = root / "dataset"
+        dataset.mkdir()
+        shutil.copyfile(sample, dataset / sample.name)
+        original = sample.with_suffix(".txt")
+        caption = dataset / original.name
+        text = original.read_text(encoding="utf-8") if original.exists() else ""
+        caption.write_text(text, encoding="utf-8")
+        isolated = deepcopy(cfg)
+        isolated.dataset.path = str(dataset)
+        cache = root / ("cache" + Path(cfg.dataset.cache_path).suffix)
+        isolated.dataset.cache_path = str(cache)
+        isolated.dataset.partial_recovery = False
+        before = _text_embedding_digest(_ensure_cache(isolated)[0])
+        caption.write_text("drift_check, " + text, encoding="utf-8")
+        after_payload, _ = _ensure_cache(isolated)
+        after = _text_embedding_digest(after_payload)
+        detected = before != after
+        return {
+            "status": "ok" if detected else "failed",
+            "sample_id": sample.stem,
+            "before_text_embed": before,
+            "after_text_embed": after,
+            "invalidation_detected": detected,
+            "num_records": int(after_payload.get("num_records", 0)),
+            "estimated_disk_bytes": int(after_payload.get("estimated_disk_bytes", 0)),
+            "cache_file_bytes": cache.stat().st_size if cache.is_file() else 0,
+        }
 
 
 def _loss_curve(cfg, records: list[dict], *, mode: str, steps: int) -> list[float]:
@@ -864,7 +849,7 @@ def main() -> int:
     report["runtime_policy_notes"] = list(runtime_policy_notes)
     out_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({"report_path": str(out_path), **report}, indent=2, sort_keys=True))
-    return 0
+    return 2 if report.get("status") == "failed" else 0
 
 
 if __name__ == "__main__":

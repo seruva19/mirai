@@ -13,7 +13,7 @@ from unittest import mock
 import pytest
 import torch
 
-from mirai.config.schema import ConfigError, TrainingConfig
+from mirai.config.schema import ConfigError, InferenceConfig, TrainingConfig
 from mirai.core.inference.conditioning import (
     AUDIO_TO_VIDEO,
     IMAGE_TO_VIDEO,
@@ -385,6 +385,7 @@ def _load_infer_module():
 class _FakeCliSession:
     def __init__(self) -> None:
         self.cfg = SimpleNamespace(
+            inference=InferenceConfig(),
             model=SimpleNamespace(
                 type="reference-cli-test",
                 params=SimpleNamespace(
@@ -465,3 +466,4 @@ def test_cli_reference_image_flags_preserve_order_and_omission_means_inherit(tmp
     ):
         assert infer.main() == 0
     assert inherited_session.generate_calls[0]["reference_images"] is None
+    assert inherited_session.generate_calls[0]["preserve_input_audio"] is False

@@ -531,7 +531,7 @@ class SelectiveActivationOffloadStagingTests(unittest.TestCase):
             )
         )
 
-    def test_unpack_releases_the_reservation_and_pools_the_buffer(self) -> None:
+    def test_last_handle_releases_the_reservation_and_pools_the_buffer(self) -> None:
         offload = self._offload()
         probe = torch.zeros(4, 8)
         nbytes = int(probe.numel() * probe.element_size())
@@ -543,6 +543,10 @@ class SelectiveActivationOffloadStagingTests(unittest.TestCase):
         value = _OffloadedTensor(staged, torch.device("cpu"), nbytes, offload)
         restored = SelectiveActivationOffload.unpack(value)
         torch.testing.assert_close(restored, probe)
+        torch.testing.assert_close(offload.unpack(value), probe)
+        self.assertEqual(offload.pooled_bytes, 0)
+        self.assertEqual(offload.reserved_bytes, nbytes)
+        del value
         self.assertEqual(offload.reserved_bytes, 0)
         self.assertEqual(offload.pooled_bytes, nbytes)
 
@@ -596,7 +600,54 @@ class SelectiveActivationOffloadStagingTests(unittest.TestCase):
         self.assertTrue(packed.storage.restore_started)
         restored = SelectiveActivationOffload.unpack(packed)
         torch.testing.assert_close(restored, source)
+        torch.testing.assert_close(offload.unpack(packed), source)
+        self.assertEqual(offload.pooled_bytes, 0)
+        del packed
         self.assertEqual(offload.reserved_bytes, 0)
+
+    def test_strided_slice_survives_repeated_saved_tensor_reads(self):
+        offload = self._offload()
+        leaf = torch.arange(16.0, requires_grad=True)
+        view = (leaf * 2).reshape(4, 4)[:, ::2]
+        with torch.autograd.graph.saved_tensors_hooks(offload._pack_layered, offload.unpack):
+            loss = view.square().sum()
+        loss.backward(retain_graph=True)
+        loss.backward()
+        torch.testing.assert_close(leaf.grad[::2], 16 * leaf.detach()[::2])
+        self.assertEqual(offload.reserved_bytes, 0)
+
+    def test_deferred_replay_keeps_the_saved_version(self):
+        offload = SelectiveActivationOffload(
+            min_bytes=0, max_bytes=0, pin_memory=False,
+            defer_layers=1, layer_count=3, view_replay=True,
+        )
+        base = torch.ones(8, requires_grad=True) * 2
+        with offload.layer(0):
+            before = offload._pack_layered(base[::2])
+            base.add_(1)
+            after = offload._pack_layered(base[::2])
+        offload.complete_forward_layer(1)
+        torch.testing.assert_close(offload.unpack(before), torch.full((4,), 2.))
+        torch.testing.assert_close(offload.unpack(after), torch.full((4,), 3.))
+
+    def test_view_snapshots_distinguish_storage_identity_and_version(self):
+        import weakref
+        from unittest.mock import patch
+
+        offload = SelectiveActivationOffload(
+            min_bytes=0, max_bytes=0, pin_memory=False, view_replay=True
+        )
+        with patch.object(torch.UntypedStorage, "data_ptr", return_value=42):
+            base = torch.ones(8, requires_grad=True) * 2
+            ref = weakref.ref(base.untyped_storage())
+            first = offload._pack_layered(base[::2])
+            base.add_(1)
+            second = offload._pack_layered(base[::2])
+            del base
+            self.assertIsNone(ref())
+            third = offload._pack_layered((torch.ones(8, requires_grad=True) * 4)[::2])
+        for handle, value in ((first, 2), (second, 3), (third, 4)):
+            torch.testing.assert_close(offload.unpack(handle), torch.full((4,), float(value)))
 
     def test_view_replay_shares_base_storage_and_restores_metadata(self) -> None:
         offload = SelectiveActivationOffload(
@@ -659,8 +710,11 @@ class SelectiveActivationOffloadStagingTests(unittest.TestCase):
         packed = offload.pack(source)
         self.assertIsNot(packed, source)
         restored = SelectiveActivationOffload.unpack(packed)
+        restored_again = SelectiveActivationOffload.unpack(packed)
         torch.testing.assert_close(restored, source, rtol=0, atol=0)
+        torch.testing.assert_close(restored_again, source, rtol=0, atol=0)
         self.assertEqual(offload.diagnostics()["offloaded_tensors"], 1)
+        del packed
         self.assertEqual(offload.reserved_bytes, 0)
 
     @unittest.skipUnless(

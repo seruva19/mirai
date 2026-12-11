@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 import weakref
@@ -985,6 +986,7 @@ def lora_state_dict(
             state[f"{name}{DORA_MAGNITUDE_SUFFIX}"] = (
                 module.dora_magnitude.detach()
             )
+        write_condenser_state(state, name=name, module=module)
         if sparse_policy.write_module_state(state, name=name, module=module):
             continue
         state[f"{name}.lora_a"] = module.lora_a.detach()
@@ -995,17 +997,98 @@ def lora_state_dict(
         # active; "all" mode retains full expert tensors.
         if selection_active:
             state[f"{name}{MASK_SUFFIX}"] = module.active_expert_mask.detach()
-        # Condenser LoRA (shared always-on guardrail): exported only when
-        # attached; rank 0 disables the condenser.
-        write_condenser_state(state, name=name, module=module)
     return state
+
+
+_ADAPTER_PARAMETERS = ("lora_a", "lora_b", "dora_magnitude", "cond_a", "cond_b")
+_ADAPTER_BUFFERS = ("lora_alpha", "active_expert_mask", "condenser_alpha")
+
+
+def _stage_adapter(module: nn.Module) -> nn.Module:
+    """Isolate mutable adapter tensors while sharing the frozen base."""
+    staged = copy(module)
+    staged._parameters = module._parameters.copy()
+    staged._buffers = module._buffers.copy()
+    for key in _ADAPTER_PARAMETERS:
+        parameter = module._parameters.get(key)
+        if parameter is not None:
+            staged._parameters[key] = nn.Parameter(
+                parameter.detach().clone(), requires_grad=parameter.requires_grad
+            )
+    for key in _ADAPTER_BUFFERS:
+        buffer = module._buffers.get(key)
+        if buffer is not None:
+            staged._buffers[key] = buffer.clone()
+    # The component owns a back-reference to the live host. Staging only
+    # needs the tensor fields and the local scalar cache.
+    if hasattr(module, "_condenser"):
+        staged._condenser = None
+    return staged
+
+
+def _commit_adapter(module: nn.Module, staged: nn.Module) -> None:
+    resized = module.rank != staged.rank
+    for key in _ADAPTER_PARAMETERS + _ADAPTER_BUFFERS:
+        value = getattr(staged, key, None)
+        if value is None:
+            continue
+        if resized and key in ("lora_a", "lora_b"):
+            setattr(module, key, value)
+        else:
+            getattr(module, key).copy_(value)
+    if resized:
+        module.rank = staged.rank
+        for key in ("_timestep_mask_per_sample", "_timestep_mask_uniform"):
+            if hasattr(module, key):
+                setattr(module, key, None)
+    for key in ("_expert_selection_active", "_alpha_value", "_condenser_alpha_value"):
+        if hasattr(staged, key):
+            setattr(module, key, getattr(staged, key))
+
+
+def _validate_expert_layout(module, name, state):
+    mask_key = name + MASK_SUFFIX
+    sparse_keys = (name + SPARSE_A_SUFFIX, name + SPARSE_B_SUFFIX, name + SPARSE_IDS_SUFFIX)
+    sparse = any(key in state for key in sparse_keys)
+    bound = getattr(module, "compact_expert_ids", lambda: None)()
+    if mask_key not in state:
+        if sparse or bound is not None:
+            raise ValueError(f"Missing selection mask for compact adapter '{name}'.")
+        if hasattr(module, "active_expert_mask"):
+            module.active_expert_mask.fill_(1)
+            module._expert_selection_active = False
+        return
+    if not hasattr(module, "active_expert_mask"):
+        raise ValueError(f"Unexpected expert mask for '{name}'.")
+    mask = torch.as_tensor(state[mask_key])
+    if mask.shape != module.active_expert_mask.shape or not bool(((mask == 0) | (mask == 1)).all()):
+        raise ValueError(f"Invalid expert mask for '{name}'.")
+    selected = tuple(mask.nonzero().flatten().tolist())
+    if bound is not None and selected != bound:
+        raise ValueError(f"Expert selection differs from bound rows for '{name}'.")
+    if not sparse:
+        return
+    if not all(key in state for key in sparse_keys) or any(
+        name + suffix in state for suffix in (".lora_a", ".lora_b")
+    ):
+        raise ValueError(f"Incomplete or ambiguous sparse factors for '{name}'.")
+    ids = torch.as_tensor(state[sparse_keys[2]])
+    if ids.ndim != 1 or ids.dtype not in (torch.int32, torch.int64) or tuple(ids.tolist()) != selected:
+        raise ValueError(f"Invalid selected expert IDs for '{name}'.")
+    for key, factor in zip(sparse_keys[:2], (module.lora_a, module.lora_b)):
+        if torch.as_tensor(state[key]).shape != (len(selected), *factor.shape[1:]):
+            raise ValueError(f"Invalid sparse factor shape for '{key}'.")
 
 
 def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
     if not isinstance(state, dict):
         raise ValueError("Adapter state must be a dictionary.")
     modules = dict(iter_lora_modules(root))
-    modules.update(dict(iter_lora_expert_tensor_modules(root)))
+    for name, expert in iter_lora_expert_tensor_modules(root):
+        if name in modules:
+            raise ValueError(f"Duplicate LoRA adapter name '{name}'.")
+        modules[name] = expert
+    staged_modules = {}
     missing: list[str] = []
     _known_suffixes = (
         ".lora_a",
@@ -1029,13 +1112,18 @@ def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
         and key.rsplit(".", 1)[0] not in modules
     ]
     with torch.no_grad():
-        for name, module in modules.items():
+        for name, target in modules.items():
+            if name + ".lora_alpha" not in state:
+                missing.append(name)
+                continue
+            module = staged_modules[name] = _stage_adapter(target)
             para_rank_key = f"{name}{PARA_RANK_STATE_SUFFIX}"
             if para_rank_key in state:
                 raw_para_rank = state[para_rank_key]
                 if (
                     not isinstance(raw_para_rank, torch.Tensor)
                     or raw_para_rank.numel() != 1
+                    or raw_para_rank.dtype not in (torch.int32, torch.int64)
                     or int(raw_para_rank.detach().cpu().item()) <= 0
                 ):
                     raise ValueError(
@@ -1068,13 +1156,20 @@ def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
                     f"DoRA state mismatch for '{name}': checkpoint "
                     f"use_dora={stored_dora}, configured use_dora={configured_dora}."
                 )
-            a_sel_key = f"{name}{SPARSE_A_SUFFIX}"
-            if a_sel_key in state:
+            _validate_expert_layout(module, name, state)
+            condenser_keys = (CONDENSER_A_SUFFIX, CONDENSER_B_SUFFIX, CONDENSER_ALPHA_SUFFIX)
+            attached = getattr(module, "cond_a", None) is not None
+            if any((name + suffix in state) != attached for suffix in condenser_keys):
+                raise ValueError(f"Incomplete or incompatible condenser state for '{name}'.")
+            load_condenser_state(state, name=name, module=module)
+            if configured_dora:
+                module.dora_magnitude.copy_(
+                    _adapter_tensor(state[magnitude_key], like=module.dora_magnitude, name=magnitude_key)
+                )
+            if name + SPARSE_A_SUFFIX in state:
                 load_compact_expert_adapter(module, name, state)
                 if hasattr(module, "_alpha_value"):
-                    module._alpha_value = float(
-                        module.lora_alpha.detach().float().item()
-                    )
+                    module._alpha_value = float(module.lora_alpha.item())
                 continue
             a_key = f"{name}.lora_a"
             b_key = f"{name}.lora_b"
@@ -1090,7 +1185,11 @@ def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
                     raise ValueError(
                         f"GoRA adapter factors for '{name}' must be tensors."
                     )
+                if raw_a.ndim != module.lora_a.ndim or raw_b.ndim != module.lora_b.ndim:
+                    raise ValueError(f"Invalid GoRA factor layout for '{name}'.")
                 stored_rank = int(raw_a.shape[-2])
+                if para_rank_key in state and stored_rank != module.rank:
+                    raise ValueError(f"Conflicting adapter ranks for '{name}'.")
                 if int(raw_b.shape[-1]) != stored_rank:
                     raise ValueError(
                         f"GoRA adapter factors for '{name}' disagree on rank."
@@ -1103,23 +1202,10 @@ def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
             module.lora_b.copy_(
                 _adapter_tensor(state[b_key], like=module.lora_b, name=b_key)
             )
-            if configured_dora:
-                module.dora_magnitude.copy_(
-                    _adapter_tensor(
-                        state[magnitude_key],
-                        like=module.dora_magnitude,
-                        name=magnitude_key,
-                    ).reshape_as(module.dora_magnitude)
-                )
             alpha_key = f"{name}.lora_alpha"
-            if alpha_key in state:
-                module.lora_alpha.copy_(
-                    _adapter_tensor(
-                        state[alpha_key],
-                        like=module.lora_alpha,
-                        name=alpha_key,
-                    ).reshape_as(module.lora_alpha)
-                )
+            module.lora_alpha.copy_(
+                _adapter_tensor(state[alpha_key], like=module.lora_alpha, name=alpha_key)
+            )
             mask_key = f"{name}.active_expert_mask"
             if mask_key in state and hasattr(module, "active_expert_mask"):
                 module.active_expert_mask.copy_(
@@ -1133,7 +1219,6 @@ def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
                     module._expert_selection_active = bool(
                         (module.active_expert_mask < 1.0).any().item()
                     )
-            load_condenser_state(state, name=name, module=module)
             if hasattr(module, "_alpha_value"):
                 module._alpha_value = float(
                     module.lora_alpha.detach().float().item()
@@ -1148,6 +1233,9 @@ def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
             "Adapter state contains LoRA tensors for unknown modules: "
             + ", ".join(sorted(unexpected))
         )
+    with torch.no_grad():
+        for name, module in modules.items():
+            _commit_adapter(module, staged_modules[name])
 
 
 def set_lora_scale(root: nn.Module, scale: float) -> None:
@@ -1311,7 +1399,7 @@ def _adapter_tensor(value: Any, *, like: Any, name: str) -> Any:
         value = torch.tensor(value, dtype=like.dtype)
     tensor = value.detach().to(device=like.device, dtype=like.dtype)
     if tuple(tensor.shape) != tuple(like.shape):
-        if int(tensor.numel()) != int(like.numel()):
+        if not (name.endswith(".lora_alpha") and tensor.numel() == like.numel() == 1):
             raise ValueError(
                 f"Adapter tensor '{name}' has shape {tuple(tensor.shape)}, "
                 f"expected {tuple(like.shape)}."

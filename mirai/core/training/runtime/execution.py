@@ -12,7 +12,7 @@ from mirai.core.moe.runtime.touch_guard import enforce_expert_touch_guard
 from mirai.core.tensors import to_jsonable, to_list, to_python_scalar
 from mirai.core.training.optim.gradients import PendingGradientOffload, offload_gradients_to_cpu
 from mirai.core.training.optim.gradients import resolve_non_finite_policy
-from mirai.core.training.optim.gradients import clip_grad_norm_with_offload
+from mirai.core.training.optim.gradients import clear_offloaded_gradients, clip_grad_norm_with_offload
 from mirai.core.training.objectives.engine import TrainingLossResult
 from mirai.core.training.residency.memory import oom_guidance_message
 from mirai.core.training.optim.optimizer import offload_optimizer_state_to_cpu
@@ -109,6 +109,7 @@ def accumulate_training_gradients(
     fp4_seed: int | None = None,
     gradient_buffer: GradientBuffer | None = None,
 ) -> GradientAccumulationResult:
+    sync_gradients = getattr(getattr(trainer, "pipeline", None), "sync_optimizer_gradients", None)
     training_paged_pool = getattr(trainer, "_training_paged_pool", None)
     config = getattr(trainer, "config", None)
     config_training = getattr(config, "training", None)
@@ -200,6 +201,8 @@ def accumulate_training_gradients(
                         to_list_fn=to_list,
                         to_json_fn=to_jsonable,
                     )
+                    if callable(sync_gradients):
+                        sync_gradients()
                 except RuntimeError as exc:
                     if callable(oom_error_predicate) and oom_error_predicate(exc):
                         report_fatal_training_error(exc)
@@ -326,6 +329,8 @@ def accumulate_training_gradients(
                         loss.backward()
                     else:
                         in_backward_experts.backward(loss)
+                    if callable(sync_gradients):
+                        sync_gradients()
                     if gradient_buffer is not None:
                         gradient_buffer.finish_backward()
                 except BaseException:
@@ -467,6 +472,7 @@ def apply_optimizer_update(
                 "Aborting due non_finite_grad_policy='abort'."
             )
         optimizer.zero_grad(set_to_none=True)
+        clear_offloaded_gradients(params)
         pipeline.discard_optimizer_step()
         if training_policies is not None:
             training_policies.after_optimizer_step(optimizer, applied=False)

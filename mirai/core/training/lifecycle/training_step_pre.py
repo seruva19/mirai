@@ -161,7 +161,14 @@ def _run_pre_postprocessed_training_step(
         step=run_state.global_step,
         payload={"global_step": int(run_state.global_step)},
     )
-    optimizer.zero_grad(set_to_none=True)
+
+    def reset_gradients() -> None:
+        optimizer.zero_grad(set_to_none=True)
+        clear_working = getattr(trainer.pipeline, "clear_working_gradients", None)
+        if callable(clear_working):
+            clear_working()
+
+    reset_gradients()
     live_control = getattr(session, "live_control", None)
     applied_control_holder: list[Any] = []
     if live_control is not None:
@@ -409,7 +416,7 @@ def _run_pre_postprocessed_training_step(
                     from mirai.core.training.runtime.loss_spike import restore_step_rollback_state
 
                     if restore_step_rollback_state(loss_spike_rollback_state):
-                        optimizer.zero_grad(set_to_none=True)
+                        reset_gradients()
                         replay_result = _run_gradient_accumulation(
                             lambda micro_batch_index: loss_spike_microbatch_cache[int(micro_batch_index)]
                         )
@@ -606,6 +613,12 @@ def _loss_spike_extra_state_hooks(session: Any) -> dict[str, Any]:
         hooks["training_policies"] = (
             lambda: deepcopy(training_policies.state_dict()),
             lambda state: training_policies.load_state_dict(deepcopy(state)),
+        )
+    objective = getattr(trainer, "objective", None)
+    if getattr(objective, "bucket_ema", None) is not None:
+        hooks["bucket_ema"] = (
+            lambda: dict(objective.bucket_ema),
+            lambda state: setattr(objective, "bucket_ema", dict(state)),
         )
     hooks["offloaded_gradients"] = (
         lambda: None,
