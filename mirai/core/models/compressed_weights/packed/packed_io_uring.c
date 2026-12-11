@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <time.h>
 
 #define MIRAI_FIXED_BYTES (2U * 1024U * 1024U)
 #define MIRAI_MAX_QUEUE_DEPTH 256U
@@ -271,6 +272,27 @@ int mirai_uring_read_fixed(void *handle, int fd, unsigned length, uint64_t offse
     return submit_and_wait(state);
 }
 
+/* A flushed SQE may still be visible to SQPOLL after a zero return.
+   Retry the published tail only, never prepare the same operation twice. */
+static int flush_prepared(struct mirai_ring *state, uint32_t count)
+{
+    const struct timespec pause = {.tv_nsec = 1000000L};
+    uint32_t submitted = 0;
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+        int rc = io_uring_submit(&state->ring);
+        if (rc < 0 && rc != -EINTR && rc != -EAGAIN)
+            return rc;
+        if (rc > 0)
+            submitted += (uint32_t)rc;
+        if (submitted >= count ||
+            ((state->ring.flags & IORING_SETUP_SQPOLL) && io_uring_sq_ready(&state->ring) == 0))
+            return (int)count;
+        if (rc <= 0)
+            nanosleep(&pause, NULL);
+    }
+    return -ETIMEDOUT;
+}
+
 int mirai_uring_submit_batch(
     void *handle,
     const struct mirai_uring_read_op *ops,
@@ -317,7 +339,7 @@ int mirai_uring_submit_batch(
         if (op->ioprio != 0)
             sqe->ioprio = packed_ioprio(op->ioprio);
     }
-    int rc = io_uring_submit(&state->ring);
+    int rc = flush_prepared(state, count);
     if (rc < 0) {
         io_uring_queue_exit(&state->ring);
         state->ready = 0;
@@ -479,51 +501,89 @@ int mirai_uring_register_files(void *handle, const int *fds, uint32_t count)
     return rc;
 }
 
-int mirai_uring_submit_one(
-    void *handle,
-    int fd_or_index,
-    int use_fixed_file,
-    void *buffer,
-    uint32_t length,
-    uint64_t offset,
-    uint16_t slot_index,
-    int use_fixed_buf,
-    uint16_t ioprio,
-    uint64_t user_data)
+struct mirai_uring_rolling_op {
+    struct mirai_uring_read_op read;
+    uint64_t user_data;
+    int32_t fixed_file;
+    int32_t fixed_buf;
+};
+
+static int validate_rolling_op(struct mirai_ring *state, const struct mirai_uring_rolling_op *op)
 {
-    struct mirai_ring *state = handle;
-    if (state == NULL || !state->ready)
-        return -EIO;
+    int fd_or_index = op->read.fd;
+    void *buffer = op->read.buffer;
+    uint32_t length = op->read.length;
+    uint16_t slot_index = op->read.slot_index;
     if (fd_or_index < 0 || buffer == NULL || length == 0)
         return -EINVAL;
-    if (use_fixed_file && (uint32_t)fd_or_index >= state->registered_fd_count)
+    if (op->fixed_file && (uint32_t)fd_or_index >= state->registered_fd_count)
         return -EINVAL;
-    if (use_fixed_buf) {
+    if (op->fixed_buf) {
         if (state->batch_slots == NULL || slot_index >= state->fixed_slots)
             return -EINVAL;
-        uintptr_t base = (uintptr_t)mirai_uring_fixed_slot(handle, slot_index);
+        uintptr_t base = (uintptr_t)mirai_uring_fixed_slot(state, slot_index);
         uintptr_t address = (uintptr_t)buffer;
         if (address < base || address - base > state->batch_slot_bytes
                 || (size_t)length > state->batch_slot_bytes - (address - base))
             return -EINVAL;
     }
-    struct io_uring_sqe *sqe = io_uring_get_sqe(&state->ring);
-    if (sqe == NULL)
+    return 0;
+}
+
+int mirai_uring_submit_rolling(void *handle, const struct mirai_uring_rolling_op *ops,
+                               uint32_t count)
+{
+    struct mirai_ring *state = handle;
+    if (state == NULL || !state->ready)
+        return -EIO;
+    if (!ops || !count || count > state->queue_depth)
+        return -EINVAL;
+    if (io_uring_sq_space_left(&state->ring) < count)
         return -EBUSY;
-    if (use_fixed_buf)
-        io_uring_prep_read_fixed(sqe, fd_or_index, buffer, length, offset, slot_index);
-    else
-        io_uring_prep_read(sqe, fd_or_index, buffer, length, offset);
-    if (use_fixed_file)
-        sqe->flags |= IOSQE_FIXED_FILE;
-    sqe->user_data = user_data;
-    if (ioprio != 0)
-        sqe->ioprio = packed_ioprio(ioprio);
-    int rc = io_uring_submit(&state->ring);
-    if (rc < 0) {
-        io_uring_queue_exit(&state->ring);
-        state->ready = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        int rc = validate_rolling_op(state, &ops[i]);
+        if (rc < 0)
+            return rc;
     }
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct mirai_uring_read_op *op = &ops[i].read;
+        struct io_uring_sqe *sqe = io_uring_get_sqe(&state->ring);
+        if (!sqe)
+            return -EBUSY;
+        if (ops[i].fixed_buf)
+            io_uring_prep_read_fixed(sqe, op->fd, op->buffer, op->length, op->offset, op->slot_index);
+        else
+            io_uring_prep_read(sqe, op->fd, op->buffer, op->length, op->offset);
+        if (ops[i].fixed_file)
+            sqe->flags |= IOSQE_FIXED_FILE;
+        sqe->user_data = ops[i].user_data;
+        if (op->ioprio)
+            sqe->ioprio = packed_ioprio(op->ioprio);
+    }
+    return flush_prepared(state, count);
+}
+
+int mirai_uring_submit_one(
+    void *handle, int fd_or_index, int use_fixed_file, void *buffer,
+    uint32_t length, uint64_t offset, uint16_t slot_index, int use_fixed_buf,
+    uint16_t ioprio, uint64_t user_data)
+{
+    struct mirai_uring_rolling_op op = {
+        .read = {fd_or_index, length, offset, buffer, 0, ioprio, slot_index},
+        .user_data = user_data, .fixed_file = use_fixed_file, .fixed_buf = use_fixed_buf,
+    };
+    return mirai_uring_submit_rolling(handle, &op, 1);
+}
+
+int mirai_uring_quiesce(void *handle)
+{
+    struct mirai_ring *state = handle;
+    if (!state || !state->ready || !state->buffers_registered)
+        return -EIO;
+    /* Unregistration waits for every reference to the external slab. */
+    int rc = io_uring_unregister_buffers(&state->ring);
+    if (rc == 0)
+        state->buffers_registered = 0;
     return rc;
 }
 
@@ -547,11 +607,8 @@ int mirai_uring_reap_cqes(
             .tv_sec = 0,
             .tv_nsec = 50L * 1000L * 1000L,
         };
-        int rc;
-        do {
-            rc = io_uring_wait_cqe_timeout(&state->ring, &cqe, &ts);
-        } while (rc == -EINTR);
-        if (rc == -ETIME)
+        int rc = io_uring_wait_cqe_timeout(&state->ring, &cqe, &ts);
+        if (rc == -ETIME || rc == -EINTR)
             return 0;
         if (rc < 0)
             return rc;
@@ -564,10 +621,12 @@ int mirai_uring_reap_cqes(
     while (reaped < max_count) {
         struct io_uring_cqe *cqe = NULL;
         int rc = io_uring_peek_cqe(&state->ring, &cqe);
-        if (rc == -EAGAIN || cqe == NULL)
+        if (rc == -EAGAIN)
             break;
         if (rc < 0)
-            return reaped > 0 ? (int)reaped : rc;
+            return rc;
+        if (cqe == NULL)
+            break;
         out[reaped].user_data = cqe->user_data;
         out[reaped].result = cqe->res;
         out[reaped].flags = cqe->flags;

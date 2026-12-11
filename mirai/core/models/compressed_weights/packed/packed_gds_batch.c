@@ -151,10 +151,12 @@ int mirai_gds_batch_open(int depth, int allow_compat, void **out, int *out_compa
     }
     int force_known = get_bool && !get_bool(CU_FORCE_COMPAT, &force_compat).err;
     int native_ready = props.value.nvfs.status != 0;
-    int fallback_allowed = !!(props.value.nvfs.control & (1u << CU_ALLOW_COMPAT));
-    b->compat = (force_known && force_compat) || (!native_ready && fallback_allowed);
+    int requested_native = !allow_compat;
+    int compat_fallback_allowed = !!(props.value.nvfs.control & (1u << CU_ALLOW_COMPAT));
+    b->compat = (force_known && force_compat) || (!native_ready && compat_fallback_allowed);
     error = -EOPNOTSUPP;
-    if ((!allow_compat && (!force_known || b->compat)) || (!native_ready && !b->compat))
+    if ((requested_native && (!force_known || b->compat || compat_fallback_allowed)) ||
+        (!native_ready && !b->compat))
         goto fail;
     /* Larger requests can enter cuFile compatibility mode. */
     b->native_limit = (uint64_t)props.value.buffer_cache * 1024 / ALIGNMENT * ALIGNMENT;
@@ -221,7 +223,7 @@ int mirai_gds_batch_submit(void *handle, const struct mirai_gds_batch_op *ops,
             op->devptr_base + op->devptr_offset > UINTPTR_MAX - op->size)
             return -EINVAL;
         if (!b->compat && (op->devptr_base % ALIGNMENT || op->devptr_offset % ALIGNMENT ||
-                           op->file_offset % ALIGNMENT))
+                           op->file_offset % ALIGNMENT || op->size % ALIGNMENT))
             return -EINVAL;
         if (!b->compat && b->native_limit && op->size > b->native_limit)
             return -EOPNOTSUPP;

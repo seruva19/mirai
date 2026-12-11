@@ -564,6 +564,9 @@ class KvikioGdsReader:
             driver_allows_compat = self._driver.get("allow_compat_mode")
             if type(native) is not bool or type(driver_allows_compat) is not bool:
                 raise ValueError("cuFile driver properties are unknown.")
+            requested_native = not allow_compat
+            if requested_native and driver_allows_compat:
+                raise ValueError("cuFile permits compatibility fallback.")
             compat = kvikio_compat or not native
             if not compat:
                 try:
@@ -827,13 +830,14 @@ class KvikioGdsReader:
                     slots = stack.enter_context(
                         self._acquire_slots(index, len(planned), wait=wait)
                     )
-                    if slots is None:
-                        yield None
-                        return
-                    self._check_speculation(cancelled)
-                    transfers = self._read_batch_wave(
-                        planned, slots, target, consumer, cancelled, borrow_views=True
-                    )
+                    if slots is not None:
+                        self._check_speculation(cancelled)
+                        transfers = self._read_batch_wave(
+                            planned, slots, target, consumer, cancelled, borrow_views=True
+                        )
+                if slots is None:
+                    yield None
+                    return
                 try:
                     yield transfers
                 finally:
@@ -988,10 +992,7 @@ class KvikioGdsReader:
                 raise ValueError("GPUDirect Storage slots are bound to one CUDA device.")
             reserved = getattr(self, "_speculative_slot", None)
             indices = range(len(self._slots) if reserved is None else reserved)
-            if count > len(indices):
-                if not wait:
-                    yield None
-                    return
+            if wait and count > len(indices):
                 raise ValueError("Requested GPUDirect Storage slots exceed pool capacity.")
             if wait:
                 self._slot_condition.wait_for(
@@ -1004,13 +1005,14 @@ class KvikioGdsReader:
             if getattr(self, "_drain_failed", False):
                 raise GdsUnavailableError("The cuFile batch queue could not be drained.")
             free = [i for i in indices if not self._slots[i].busy]
-            if len(free) < count:
-                yield None
-                return
-            chosen = [(i, self._slots[i]) for i in free[:count]]
-            self._slot_device = device_index
-            for _, slot in chosen:
-                slot.busy = True
+            chosen = [(i, self._slots[i]) for i in free[:count]] if len(free) >= count else []
+            if chosen:
+                self._slot_device = device_index
+                for _, slot in chosen:
+                    slot.busy = True
+        if not chosen:
+            yield None
+            return
         try:
             yield chosen
         finally:

@@ -278,3 +278,32 @@ def test_flashinfer_nvfp4_group_layout_and_reference(rule):
     ]), rtol=0, atol=0)
     with pytest.raises(RuntimeError, match="requires CUDA SM120"):
         grouped_nvfp4_flashinfer_sm120(x, payload, boundaries)
+
+
+def test_frozen_atoms_follow_storage_version_and_activation_quantization_avoids_item(monkeypatch):
+    payload = _payload("nvfp4", "standard", device="cpu", k=128, n=33)
+    inputs = torch.randn(5, 128)
+    with pytest.raises(ValueError, match="finite"):
+        quantize_microscaling("nvfp4", torch.tensor([float("nan")]))
+
+    def prepare(scales, ends=(2, 2, 5)):
+        return _flashinfer_nvfp4_inputs(inputs, payload.codes, scales, payload.global_scales, payload.meta, ends)
+
+    def unexpected_sync(*args):
+        raise AssertionError("Per-expert preparation synchronized with the host")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(torch.Tensor, "item", unexpected_sync)
+        first = prepare(payload.scales)
+        second = prepare(payload.scales.view_as(payload.scales))
+    assert first[3].data_ptr() == second[3].data_ptr()
+    for a, b in zip(first[:6], second[:6], strict=True):
+        assert torch.equal(a, b)
+    payload.scales[0, 0] ^= 1
+    updated = prepare(payload.scales)[3]
+    assert not torch.equal(updated, first[3])
+    other = prepare(payload.scales.clone())[3]
+    assert torch.equal(other, updated) and other.data_ptr() != updated.data_ptr()
+    changed = prepare(payload.scales, (0, 2, 5))[3]
+    expected, _ = grouped_scale_atoms(tuple(payload.scales[g].reshape(33, 8) for g in (1, 2)))
+    assert torch.equal(changed.flatten(), expected)

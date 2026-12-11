@@ -412,6 +412,7 @@ def build_routed_gemm_shape_key(
     output_dtype: object | None = None,
     accumulation_dtype: str = "float32",
     segmented: bool = False,
+    dw_shape: tuple[int, int, int] | None = None,
 ) -> RoutedGemmShapeKey:
     """Construct a provider-agnostic exact shape key from CUDA operands."""
 
@@ -421,9 +422,13 @@ def build_routed_gemm_shape_key(
     weight_device = getattr(weight, "device", None)
     if activation_device is None or activation_device.type != "cuda":
         raise ValueError("routed GEMM shape keys require CUDA activation")
+    if dw_shape is not None:
+        if role != "dw" or weight is not None:
+            raise ValueError("An implicit output layout is only valid for grouped dW.")
+        weight_device = activation_device
     if weight_device != activation_device:
         raise ValueError("routed GEMM activation and weight must share a CUDA device")
-    if getattr(activation, "ndim", None) != 2 or getattr(weight, "ndim", None) != 3:
+    if getattr(activation, "ndim", None) != 2 or (dw_shape is None and getattr(weight, "ndim", None) != 3):
         raise ValueError("routed GEMM shape key expects rank-2 activation and rank-3 weight")
     if isinstance(counts, torch.Tensor):
         if counts.ndim != 1:
@@ -431,16 +436,21 @@ def build_routed_gemm_shape_key(
         count_values = tuple(int(value) for value in counts.detach().to("cpu").tolist())
     else:
         count_values = tuple(int(value) for value in counts)  # type: ignore[arg-type]
-    if len(count_values) != int(weight.shape[0]):
+    groups, k_size, n_size = dw_shape or weight.shape
+    if len(count_values) != int(groups):
         raise ValueError("routed GEMM group counts must match the weight group axis")
     stats = routing_distribution_statistics(count_values)
     properties = torch.cuda.get_device_properties(activation_device)
     capability = torch.cuda.get_device_capability(activation_device)
-    strides = tuple(int(value) for value in activation.stride()) + tuple(
-        int(value) for value in weight.stride()
-    )
-    contiguous = bool(activation.is_contiguous() and weight.is_contiguous())
-    pointers = (int(activation.data_ptr()), int(weight.data_ptr()))
+    if dw_shape is None:
+        weight_strides = weight.stride()
+        pointers = (int(activation.data_ptr()), int(weight.data_ptr()))
+    else:
+        # The contiguous dW output is allocated by the launcher with CUDA allocator alignment.
+        weight_strides = (k_size * n_size, n_size, 1)
+        pointers = (int(activation.data_ptr()), 128)
+    strides = tuple(map(int, (*activation.stride(), *weight_strides)))
+    contiguous = bool(activation.is_contiguous() and (dw_shape is not None or weight.is_contiguous()))
     alignment = _common_power_of_two_alignment(pointers, maximum=128)
     return RoutedGemmShapeKey(
         backend="cuda",
@@ -456,9 +466,9 @@ def build_routed_gemm_shape_key(
         input_dtype=str(activation.dtype).removeprefix("torch."),
         output_dtype=str(output_dtype or activation.dtype).removeprefix("torch."),
         accumulation_dtype=accumulation_dtype,
-        k_size=int(weight.shape[1]),
-        n_size=int(weight.shape[2]),
-        group_count=int(weight.shape[0]),
+        k_size=int(k_size),
+        n_size=int(n_size),
+        group_count=int(groups),
         routed_rows=sum(count_values),
         top_k=int(top_k),
         stride_class="contiguous" if contiguous else "strided:" + ",".join(map(str, strides)),
@@ -520,6 +530,11 @@ class RoutedGemmAutotuner:
                 for entry in loaded.artifact.entries:
                     self._map.publish(entry.shape_key, entry)
             return self.last_cache_status
+
+    def cached_config(self, key: RoutedGemmShapeKey) -> RoutedGemmKernelConfig | None:
+        """Read an already published winner without file access or tuning."""
+        entry = self._map.get(key)
+        return None if entry is None else entry.config
 
     def resolve_config(
         self,

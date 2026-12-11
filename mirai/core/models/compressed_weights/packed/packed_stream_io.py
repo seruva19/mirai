@@ -11,6 +11,7 @@ import queue
 import sys
 import threading
 import time
+from bisect import bisect_right
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -115,6 +116,15 @@ class MiraiUringReadOp(ctypes.Structure):
     ]
 
 
+class _RollingOp(ctypes.Structure):
+    _fields_ = [
+        ("read", MiraiUringReadOp),
+        ("user_data", ctypes.c_uint64),
+        ("fixed_file", ctypes.c_int32),
+        ("fixed_buf", ctypes.c_int32),
+    ]
+
+
 class MiraiUringCqeItem(ctypes.Structure):
     _fields_ = [
         ("user_data", ctypes.c_uint64),
@@ -145,11 +155,24 @@ def decode_rolling_user_data(user_data: int) -> tuple[int, int]:
 
 
 @dataclass
+class _PhysicalRead:
+    file_offset: int
+    read_bytes: int
+    parts: list[tuple[int, memoryview]]
+
+    def copy_from(self, source: memoryview) -> None:
+        for start, target in self.parts:
+            target[:] = source[start:start + len(target)]
+
+
+@dataclass
 class _RollingSlot:
     index: int
     view: memoryview
     address: int
     in_flight: bool = False
+    deadline: float = 0.0
+    submitted: bool = False
     leased: bool = False
     generation: int = 0
     expected_bytes: int = 0
@@ -184,7 +207,7 @@ class RollingReadTicket:
         payload_offset: int,
         payload_bytes: int,
         priority: str,
-        target: memoryview | None = None,
+        target: memoryview | _PhysicalRead | None = None,
         on_complete: Callable[[memoryview, int], None] | None = None,
     ) -> None:
         self._ring = ring
@@ -325,6 +348,10 @@ class RollingIoUringMissRing:
     (and optionally CUDA-pinned for zero-CPU-copy NVMe -> pinned -> H2D).
     """
 
+    _SUBMIT_LIMIT = 8
+    _COMPLETION_TIMEOUT = 30.0
+    _PREPARED_TIMEOUT = 1.0
+
     def __init__(
         self,
         *,
@@ -366,6 +393,7 @@ class RollingIoUringMissRing:
         self._close_lock = threading.Lock()
         self._closed = False
         self._teardown_complete = False
+        self._drain_error = 0
         self._failed: BaseException | None = None
         self._pending: queue.SimpleQueue[
             RollingReadTicket | _RegisterFilesRequest | None
@@ -451,6 +479,13 @@ class RollingIoUringMissRing:
                 ctypes.c_uint64,
             ]
             submit_one.restype = ctypes.c_int
+            if hasattr(self._bridge, "mirai_uring_submit_rolling"):
+                batch = self._bridge.mirai_uring_submit_rolling
+                batch.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RollingOp), ctypes.c_uint32]
+                batch.restype = ctypes.c_int
+            if hasattr(self._bridge, "mirai_uring_quiesce"):
+                self._bridge.mirai_uring_quiesce.argtypes = [ctypes.c_void_p]
+                self._bridge.mirai_uring_quiesce.restype = ctypes.c_int
             reap_cqes = self._bridge.mirai_uring_reap_cqes
             reap_cqes.argtypes = [
                 ctypes.c_void_p,
@@ -539,7 +574,7 @@ class RollingIoUringMissRing:
         payload_offset: int = 0,
         payload_bytes: int | None = None,
         priority: str = "high",
-        target: memoryview | None = None,
+        target: memoryview | _PhysicalRead | None = None,
         on_complete: Callable[[memoryview, int], None] | None = None,
     ) -> RollingReadTicket:
         if priority not in {"high", "low"}:
@@ -572,7 +607,7 @@ class RollingIoUringMissRing:
 
     def read_batch_rolling(
         self,
-        requests: Sequence[tuple[int, int, int, int, memoryview]],
+        requests: Sequence[tuple[int, int, int, int, memoryview | _PhysicalRead]],
         *,
         priority: str = "high",
     ) -> list[int]:
@@ -586,7 +621,7 @@ class RollingIoUringMissRing:
                         offset=file_offset,
                         read_bytes=read_bytes,
                         payload_offset=payload_offset,
-                        payload_bytes=len(target),
+                        payload_bytes=target.read_bytes if isinstance(target, _PhysicalRead) else len(target),
                         priority=priority,
                         target=target,
                     )
@@ -684,7 +719,7 @@ class RollingIoUringMissRing:
             self._generation_counter = 1
         return self._generation_counter
 
-    def _submit_ticket(self, ticket: RollingReadTicket, slot_index: int) -> None:
+    def _prepare_ticket(self, ticket: RollingReadTicket, slot_index: int) -> _RollingOp:
         slot = self._slots[slot_index]
         gen = self._next_generation()
         user_data = encode_rolling_user_data(slot_index, gen)
@@ -702,43 +737,50 @@ class RollingIoUringMissRing:
             slot.payload_bytes = ticket.payload_bytes
             slot.ticket = ticket
             self._inflight_count += 1
-        try:
-            if isinstance(self._bridge, ctypes.CDLL):
-                rc = self._bridge.mirai_uring_submit_one(
-                    self._handle,
-                    fd_or_index,
-                    use_fixed_file,
-                    ctypes.c_void_p(slot.address),
-                    ticket.read_bytes,
-                    ticket.offset,
-                    slot_index,
-                    1,
-                    ioprio,
-                    user_data,
-                )
-                if rc < 0:
-                    raise OSError(-rc, f"io_uring submit_one failed: {os.strerror(-rc)}")
-            else:
-                self._bridge.submit_one(
-                    self._handle,
-                    fd_or_index=fd_or_index,
-                    use_fixed_file=bool(use_fixed_file),
-                    slot_view=slot.view,
-                    length=ticket.read_bytes,
-                    offset=ticket.offset,
-                    slot_index=slot_index,
-                    use_fixed_buf=True,
-                    ioprio=ioprio,
-                    user_data=user_data,
-                )
-            self._submitted_ops += 1
-        except BaseException as exc:
-            with self._state_lock:
-                slot.in_flight = False
-                slot.ticket = None
-                self._inflight_count = max(0, self._inflight_count - 1)
-                self._free_slots.append(slot_index)
-            ticket._complete_err(exc)
+            slot.submitted = False
+        return _RollingOp(
+            MiraiUringReadOp(fd_or_index, ticket.read_bytes, ticket.offset, slot.address, 0, ioprio, slot_index),
+            user_data, use_fixed_file, 1,
+        )
+
+    def _submit_ticket(self, op: _RollingOp) -> int | None:
+        read = op.read
+        if isinstance(self._bridge, ctypes.CDLL):
+            return self._bridge.mirai_uring_submit_one(
+                self._handle, read.fd, op.fixed_file, read.buffer, read.length, read.offset,
+                read.slot_index, op.fixed_buf, read.ioprio, op.user_data,
+            )
+        return self._bridge.submit_one(
+            self._handle, fd_or_index=read.fd, use_fixed_file=bool(op.fixed_file),
+            slot_view=self._slots[read.slot_index].view, length=read.length,
+            offset=read.offset, slot_index=read.slot_index, use_fixed_buf=True,
+            ioprio=read.ioprio, user_data=op.user_data,
+        )
+
+    def _flush_ready(self, ops: list[_RollingOp]) -> None:
+        if isinstance(self._bridge, ctypes.CDLL):
+            batch = getattr(self._bridge, "mirai_uring_submit_rolling", None)
+        else:
+            batch = getattr(self._bridge, "submit_batch", None)
+        if batch is None:
+            for op in ops:
+                self._mark_submitted([op], self._submit_ticket(op))
+        else:
+            array = (_RollingOp * len(ops))(*ops)
+            self._mark_submitted(ops, batch(self._handle, array, len(ops)))
+
+    def _mark_submitted(self, ops: list[_RollingOp], rc: int | None) -> None:
+        count = len(ops) if rc is None else int(rc)
+        if count < 0:
+            raise OSError(-count, f"io_uring submit failed: {os.strerror(-count)}")
+        if count > len(ops):
+            raise RuntimeError("Unexpected rolling io_uring submission count.")
+        now = time.monotonic()
+        for index, op in enumerate(ops):
+            slot = self._slots[op.read.slot_index]
+            slot.submitted = index < count
+            slot.deadline = now + (self._COMPLETION_TIMEOUT if slot.submitted else self._PREPARED_TIMEOUT)
+        self._submitted_ops += count
 
     def _reap_available(self, *, wait_min: int) -> int:
         if isinstance(self._bridge, ctypes.CDLL):
@@ -771,6 +813,9 @@ class RollingIoUringMissRing:
             if not slot.in_flight or slot.generation != gen or slot.ticket is None:
                 self._stale_cqes += 1
                 return
+            if not slot.submitted:
+                # A CQE also proves submission when SQPOLL consumed a published tail.
+                self._submitted_ops += 1
             slot.in_flight = False
             self._inflight_count = max(0, self._inflight_count - 1)
             ticket = slot.ticket
@@ -805,6 +850,8 @@ class RollingIoUringMissRing:
             try:
                 if ticket.cancelled:
                     cancelled_before_copy = True
+                elif isinstance(ticket.target, _PhysicalRead):
+                    ticket.target.copy_from(payload_slice)
                 else:
                     ticket.target[:] = payload_slice
                     if ticket.on_complete is not None:
@@ -849,7 +896,7 @@ class RollingIoUringMissRing:
                 # Drain newly submitted work until a register_files barrier or shutdown sentinel.
                 # Unsubmitted cancelled tickets settle immediately in O(1) inside cancel(), so
                 # we do not need to drain or rescan items queued behind a registration barrier.
-                while pending_reg is None and not stopping:
+                while pending_reg is None and not stopping and len(backlog) < self.slot_count:
                     try:
                         if not backlog and self._inflight_count == 0:
                             item = self._pending.get(timeout=0.05)
@@ -881,7 +928,7 @@ class RollingIoUringMissRing:
                             kept.append(queued)
                     backlog = kept
 
-                # Submit as many queued requests as we have free slots (no wave barrier).
+                ready: list[_RollingOp] = []
                 while backlog:
                     with self._state_lock:
                         if not self._free_slots:
@@ -893,7 +940,12 @@ class RollingIoUringMissRing:
                         with self._state_lock:
                             self._free_slots.append(slot_idx)
                         continue
-                    self._submit_ticket(ticket, slot_idx)
+                    ready.append(self._prepare_ticket(ticket, slot_idx))
+                    if len(ready) == self._SUBMIT_LIMIT:
+                        self._flush_ready(ready)
+                        ready.clear()
+                if ready:
+                    self._flush_ready(ready)
 
                 if pending_reg is not None and not backlog and self._inflight_count == 0:
                     self._execute_register_files(pending_reg)
@@ -903,6 +955,11 @@ class RollingIoUringMissRing:
                 if self._inflight_count > 0:
                     wait_min = 1 if (not backlog or not self._free_slots or pending_reg is not None) else 0
                     self._reap_available(wait_min=wait_min)
+                    now = time.monotonic()
+                    for slot in self._slots:
+                        if slot.in_flight and now >= slot.deadline:
+                            state = "completion" if slot.submitted else "submission"
+                            raise TimeoutError(f"Rolling io_uring {state} timed out.")
                 elif stopping and not backlog:
                     self._drain_fenced_slots(timeout=4.0)
                     break
@@ -911,6 +968,13 @@ class RollingIoUringMissRing:
                     threading.Event().wait(0.001)
         except BaseException as exc:
             self._fail_all_work(exc, backlog, pending_reg)
+            # Unregistration can block on DMA. Keep it inside the bounded worker join.
+            if self._inflight_count and isinstance(self._bridge, ctypes.CDLL):
+                if hasattr(self._bridge, "mirai_uring_quiesce"):
+                    self._drain_error = self._bridge.mirai_uring_quiesce(self._handle)
+                else:
+                    self._bridge.mirai_uring_close(self._handle)
+                    self._handle = None
 
     def _fail_all_work(
         self,
@@ -930,10 +994,8 @@ class RollingIoUringMissRing:
             for slot in self._slots:
                 if slot.in_flight and slot.ticket is not None:
                     tickets_to_fail.append(slot.ticket)
-                    slot.in_flight = False
+                    # DMA may still reference the slab. Only teardown can retire these slots.
                     slot.ticket = None
-                    self._free_slots.append(slot.index)
-            self._inflight_count = 0
             while True:
                 try:
                     item = self._pending.get_nowait()
@@ -1007,6 +1069,8 @@ class RollingIoUringMissRing:
                 )
             if self._handle is not None:
                 if isinstance(self._bridge, ctypes.CDLL):
+                    if self._drain_error < 0:
+                        raise OSError(-self._drain_error, "Could not drain rolling io_uring buffers; resources quarantined.")
                     self._bridge.mirai_uring_close(self._handle)
                 elif hasattr(self._bridge, "close"):
                     self._bridge.close(self._handle)
@@ -1383,6 +1447,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                     self._registered_buffer_bytes = self._rolling_ring.ring_bytes
                     result = 0
                 else:
+                    self.mode = "batch_sqpoll" if self.mode == "rolling_sqpoll" else "batch"
                     result = self._open_batched(depth)
             else:
                 result = self._open_batched(depth)
@@ -1450,7 +1515,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             ctypes.c_int,
         ]
         read_batch.restype = ctypes.c_int
-        sqpoll = self.mode != "batch"
+        sqpoll = self.mode in {"batch_sqpoll", "batch_sqpoll_hugepages"}
         hugepages = self.mode == "batch_sqpoll_hugepages"
         result = open_batched(
             ctypes.byref(self._handle), depth, sqpoll, hugepages, depth, self._FIXED_BYTES,
@@ -1561,68 +1626,94 @@ class IoUringPackedShardReader(DirectPackedShardReader):
         if priority not in {"high", "low"}:
             raise ValueError("Packed batch read priority must be 'high' or 'low'.")
         rolling_ring = getattr(self, "_rolling_ring", None)
+        if rolling_ring is None and (self.mode not in self._BATCH_MODES or not self._batch_available):
+            return super().readinto_batch(requests, priority=priority)
+        if not requests:
+            return []
+        limit = rolling_ring.slot_bytes if rolling_ring else self._fixed_slot_bytes or self._FIXED_BYTES
+        windows, physical = self._plan_batch(requests, limit, split=rolling_ring is not None)
         if rolling_ring is not None:
-            targets = [buffer.cast("B") for buffer, _offset in requests]
-            if not targets:
-                return []
-            planned_rolling: list[tuple[int, int, int, int, memoryview]] = []
-            chunk_owners: list[int] = []
-            for req_idx, (target, (_buffer, offset)) in enumerate(
-                zip(targets, requests, strict=True)
-            ):
-                if not len(target):
-                    raise ValueError("Packed batch reads require non-empty destination buffers.")
-                chunks = self._plan_rolling_chunks(target, int(offset), rolling_ring.slot_bytes)
-                planned_rolling.extend(chunks)
-                chunk_owners.extend([req_idx] * len(chunks))
-            chunk_counts = rolling_ring.read_batch_rolling(planned_rolling, priority=priority)
-            counts = [0] * len(targets)
-            for req_idx, count in zip(chunk_owners, chunk_counts, strict=True):
-                counts[req_idx] += int(count)
+            counts = rolling_ring.read_batch_rolling(
+                [(self.fd, w.file_offset, w.read_bytes, 0, w) for w in windows], priority=priority
+            )
             for count in counts:
                 self._record_read(count)
-            self._batch_ops += len(counts)
             self._batch_waves += 1
-            return counts
-        if self.mode not in self._BATCH_MODES or not self._batch_available:
-            return super().readinto_batch(requests, priority=priority)
+        else:
+            fixed = [w for w in windows if w.read_bytes <= self._fixed_slot_bytes]
+            large = [w for w in windows if w.read_bytes > self._fixed_slot_bytes]
+            if fixed:
+                self._read_waves(fixed, priority, use_fixed=True)
+            if large:
+                self._read_waves(large, priority, use_fixed=False)
+        self._batch_ops += len(requests)
+        return physical
+
+    def _plan_batch(
+        self, requests: Sequence[tuple[memoryview, int]], limit: int, *, split: bool
+    ) -> tuple[list[_PhysicalRead], list[int]]:
         from .packed_storage_alignment import plan_aligned_read
 
-        targets = [buffer.cast("B") for buffer, _offset in requests]
-        if not targets:
-            return []
-        windows = [
-            plan_aligned_read(
-                offset=int(offset), nbytes=len(target), file_size=self.alignment.file_size,
-                alignment_bytes=self.alignment.alignment_bytes,
-            )
-            for target, (_buffer, offset) in zip(targets, requests, strict=True)
-        ]
-        count = len(windows)
-        for target in targets:
+        windows: list[_PhysicalRead] = []
+        offsets: list[int] = []
+        separate: list[_PhysicalRead] = []
+        physical = [0] * len(requests)
+        for index in sorted(range(len(requests)), key=lambda i: requests[i][1]):
+            buffer, offset = requests[index]
+            target = buffer.cast("B")
             if not len(target):
                 raise ValueError("Packed batch reads require non-empty destination buffers.")
-        use_fixed = bool(
-            self._fixed_slots and all(window.read_bytes <= self._fixed_slot_bytes for window in windows)
-        )
+            aligned = plan_aligned_read(
+                offset=offset, nbytes=len(target), file_size=self.alignment.file_size,
+                alignment_bytes=self.alignment.alignment_bytes,
+            )
+            start = aligned.file_offset
+            end = start + aligned.read_bytes
+            direct = (
+                not split and getattr(self, "_zero_copy_reads", False)
+                and aligned.read_bytes == len(target)
+                and is_aligned_buffer(target, self.alignment.alignment_bytes)
+            )
+            if direct or (not split and aligned.read_bytes > limit):
+                separate.append(_PhysicalRead(start, aligned.read_bytes, [(aligned.payload_offset, target)]))
+                physical[index] = aligned.read_bytes
+                continue
+            # Sorted starts allow extension at the tail, even for nested payloads.
+            cursor = max(start, offsets[-1] + windows[-1].read_bytes) if windows else start
+            physical[index] = max(0, end - cursor)
+            while cursor < end:
+                if not windows or cursor > offsets[-1] + windows[-1].read_bytes or windows[-1].read_bytes == limit:
+                    windows.append(_PhysicalRead(cursor, 0, []))
+                    offsets.append(cursor)
+                stop = min(end, offsets[-1] + limit)
+                windows[-1].read_bytes = stop - offsets[-1]
+                cursor = stop
+            part = bisect_right(offsets, start) - 1
+            while part < len(windows) and offsets[part] < end:
+                window = windows[part]
+                first = max(offset, window.file_offset)
+                last = min(offset + len(target), window.file_offset + window.read_bytes)
+                if first < last:
+                    window.parts.append((first - window.file_offset, target[first - offset:last - offset]))
+                part += 1
+        windows.extend(separate)
+        return windows, physical
+
+    def _read_waves(self, windows: list[_PhysicalRead], priority: str, *, use_fixed: bool) -> None:
+        count = len(windows)
         # Use best-effort class (2) for both paths with distinct levels (0 vs 7)
         # so unprivileged Linux processes never hit EPERM from CAP_SYS_NICE RT checks.
         ioprio = (2 << 13) | (0 if priority == "high" else 7)
-        wave_limit = max(
-            1,
-            min(self._queue_depth, self._fixed_slots) if use_fixed else self._queue_depth,
-        )
-        physical: list[int] = []
+        wave_limit = min(16, self._queue_depth, self._fixed_slots if use_fixed else self._queue_depth)
         waves_executed = 0
         wave_start = 0
         while wave_start < count:
-            wave_targets = targets[wave_start:wave_start + wave_limit]
             wave_windows = windows[wave_start:wave_start + wave_limit]
             wave_count = len(wave_windows)
             zero_copy = getattr(self, "_zero_copy_reads", False) and all(
-                window.payload_offset == 0 and window.read_bytes == len(target)
-                and is_aligned_buffer(target, self.alignment.alignment_bytes)
-                for target, window in zip(wave_targets, wave_windows, strict=True)
+                len(window.parts) == 1 and window.read_bytes == len(window.parts[0][1])
+                and is_aligned_buffer(window.parts[0][1], self.alignment.alignment_bytes)
+                for window in wave_windows
             )
             wave_fixed = use_fixed and not zero_copy
             arena = getattr(self, "_wave_arena", None)
@@ -1636,7 +1727,6 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                         break
                     wave_count += 1
                 wave_windows = wave_windows[:wave_count]
-                wave_targets = wave_targets[:wave_count]
             ops = (MiraiUringReadOp * wave_count)()
             with ExitStack() as stack:
                 if getattr(self, "_persistent_wave_arena", False):
@@ -1652,7 +1742,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                         if not address:
                             raise RuntimeError("io_uring bridge returned no registered batch slot.")
                     elif zero_copy:
-                        address = buffer_address(wave_targets[index])
+                        address = buffer_address(window.parts[0][1])
                         slot_index = 0
                     else:
                         address = scratches[index][1]
@@ -1676,7 +1766,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                 )
                 if result < 0:
                     raise OSError(-result, f"io_uring batch read failed: {os.strerror(-result)}")
-                for index, (target, window) in enumerate(zip(wave_targets, wave_windows, strict=True)):
+                for index, window in enumerate(wave_windows):
                     read = int(ops[index].result)
                     if read < 0:
                         raise OSError(-read, f"io_uring batch read failed: {os.strerror(-read)}")
@@ -1687,15 +1777,12 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                     if zero_copy:
                         self._record_zero_copy(read)
                     else:
-                        source_address = int(ops[index].buffer) + window.payload_offset
-                        ctypes.memmove(buffer_address(target), source_address, len(target))
+                        for start, target in window.parts:
+                            ctypes.memmove(buffer_address(target), int(ops[index].buffer) + start, len(target))
                     self._record_read(read)
-                    physical.append(read)
                 waves_executed += 1
             wave_start += wave_count
-        self._batch_ops += count
         self._batch_waves += waves_executed
-        return physical
 
     def _read_aligned(self, buffer: memoryview, offset: int) -> int:
         if getattr(self, "_rolling_ring", None) is not None or not getattr(self, "_handle", None):

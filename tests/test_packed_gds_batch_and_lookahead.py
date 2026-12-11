@@ -349,7 +349,7 @@ def test_ctypes_batch_backend_preserves_open_failure(monkeypatch, code, reason) 
     assert exc.value.__cause__.errno == code
 
 
-def _fake_kvikio(*, compat: bool, forced=False, default_mode="AUTO", fallback_allowed=True):
+def _fake_kvikio(*, compat: bool, forced=False, default_mode="AUTO", fallback_allowed=False):
     driver = mock.Mock()
     driver.libcufile_version.return_value = (25, 10, 0)
     def get(name):
@@ -382,7 +382,7 @@ def _fake_kvikio(*, compat: bool, forced=False, default_mode="AUTO", fallback_al
 @pytest.mark.parametrize("batch_depth", [0, 2])
 def test_gds_compat_mode_fails_closed_unless_explicitly_allowed(tmp_path, batch_depth) -> None:
     shard = _write_aligned_shard(tmp_path, _source_tensor(experts=1, slice_bytes=4096))
-    kvikio, _driver, _defaults, handle = _fake_kvikio(compat=True)
+    kvikio, _driver, _defaults, handle = _fake_kvikio(compat=True, fallback_allowed=True)
     backend = MockCuFileBatchBackend() if batch_depth else None
     if backend is not None:
         backend.allow_mock_device = False
@@ -412,7 +412,7 @@ def test_gds_compat_mode_fails_closed_unless_explicitly_allowed(tmp_path, batch_
 @pytest.mark.parametrize("batch_depth", [0, 2])
 def test_gds_native_mode_reports_compatibility_zero(tmp_path, monkeypatch, allow_compat, batch_depth) -> None:
     shard = _write_aligned_shard(tmp_path, _source_tensor(experts=1, slice_bytes=4096))
-    kvikio, _driver, _defaults, handle = _fake_kvikio(compat=False)
+    kvikio, _driver, _defaults, handle = _fake_kvikio(compat=False, fallback_allowed=allow_compat)
     with mock.patch.dict(sys.modules, {
         "kvikio": kvikio,
         "kvikio.cufile_driver": kvikio.cufile_driver,
@@ -848,6 +848,35 @@ def test_expert_lookahead_uses_async_warm_ids_for_shared_gds_reader() -> None:
     assert len(warmed) == 1
     assert tuple(warmed[0]) == ("mlp.experts_nf4",)
     assert warmed[0]["mlp.experts_nf4"].dtype == torch.long
+
+
+def test_native_gds_requires_driver_fallback_disabled(tmp_path):
+    shard = _write_aligned_shard(tmp_path, _source_tensor())
+    kvikio, driver, defaults, _ = _fake_kvikio(compat=False, fallback_allowed=True)
+    with mock.patch.dict(sys.modules, {"kvikio": kvikio, "kvikio.cufile_driver": driver, "kvikio.defaults": defaults}):
+        with pytest.raises(GdsUnavailableError, match="packed_stream_gds_allow_compat"):
+            KvikioGdsReader({"experts": shard}, slots=2, slot_bytes=8192)
+    kvikio.CuFile.assert_not_called()
+
+
+def test_gds_nonblocking_borrow_releases_locks_before_fallback(tmp_path):
+    shard = _write_aligned_shard(tmp_path, _source_tensor())
+    reader = KvikioGdsReader(
+        {"experts": shard}, slots=2, slot_bytes=8192, batch_depth=2, batch_backend=MockCuFileBatchBackend()
+    )
+    try:
+        request = GdsBatchReadRequest("experts", 4096, 4096, None)
+        assert len(reader._slots) == 2
+        with reader._acquire_slots(-1, 1):
+            with reader.borrow_batch_device([request, request], device="cpu", wait=False) as result:
+                assert result is None
+                assert reader._batch_lock.acquire(blocking=False)
+                reader._batch_lock.release()
+                assert not reader._slot_condition._is_owned()
+                with reader.borrow_batch_device([request], device="cpu", wait=False) as fallback:
+                    assert len(fallback) == 1
+    finally:
+        reader.close()
 
 
 def test_gds_borrow_batch_device_yields_zero_d2d_slot_views(tmp_path) -> None:
@@ -1759,3 +1788,153 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
     mapping.close()
     assert sibling_closed["count"] == 1
     assert mapping._teardown_complete is True
+
+
+@pytest.mark.parametrize("completion", [False, True])
+def test_rolling_zero_submit_quarantines_until_completion_or_close(completion):
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import RollingIoUringMissRing
+
+    class Bridge:
+        def open_rolling(self, **kwargs):
+            return self
+
+        def submit_one(self, handle, **op):
+            self.op = op
+            return 0
+
+        def reap_cqes(self, handle, **kwargs):
+            if completion:
+                self.op["slot_view"][:4] = b"data"
+                return [(self.op["user_data"], 4)]
+            return []
+
+        def close(self, handle):
+            assert self.op["slot_view"].nbytes == 4096
+
+    bridge = Bridge()
+    ring = RollingIoUringMissRing(bridge=bridge, slot_count=2, slot_bytes=4096)
+    ring._PREPARED_TIMEOUT = 0.02
+    target = bytearray(4)
+    try:
+        ticket = ring.submit(fd=3, offset=0, read_bytes=4, target=memoryview(target))
+        if completion:
+            assert ticket.wait(timeout=2) == (None, 4)
+            assert target == b"data"
+            assert ring.snapshot()["rolling_submitted_ops"] == 1
+        else:
+            with pytest.raises(TimeoutError, match="submission"):
+                ticket.wait(timeout=2)
+            assert bridge.op["slot_index"] not in ring._free_slots
+            assert ring.snapshot()["rolling_submitted_ops"] == 0
+            assert target == bytes(4)
+            with pytest.raises(RuntimeError, match="failed"):
+                ring.submit(fd=3, offset=0, read_bytes=4)
+    finally:
+        ring.close()
+
+
+def test_rolling_microbatch_scatter_and_demand_flush():
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import (
+        IoUringPackedShardReader, RollingIoUringMissRing,
+    )
+
+    data = bytes(range(251)) * 512
+    calls = []
+    pending = []
+
+    class Bridge:
+        def open_rolling(self, **kwargs):
+            return self
+
+        def submit_batch(self, handle, ops, count):
+            calls.append(count)
+            for op in ops:
+                read = op.read
+                ctypes.memmove(read.buffer, data[read.offset:read.offset + read.length], read.length)
+                pending.append((op.user_data, read.length))
+            return count
+
+        def reap_cqes(self, handle, **kwargs):
+            result = pending[::-1]
+            pending.clear()
+            return result
+
+    ring = RollingIoUringMissRing(bridge=Bridge(), slot_count=12, slot_bytes=8192)
+    reader = IoUringPackedShardReader.__new__(IoUringPackedShardReader)
+    reader.fd = 3
+    reader._rolling_ring = ring
+    reader.alignment = SimpleNamespace(alignment_bytes=4096, file_size=len(data))
+    reader._batch_ops = reader._batch_waves = 0
+    try:
+        requests = [(memoryview(bytearray(n)), off) for off, n in [(8191, 7), (0, 9000), (9, 20), (12300, 4)]]
+        assert reader.readinto_batch(requests) == [0, 12288, 0, 4096]
+        for target, offset in requests:
+            assert bytes(target) == data[offset:offset + len(target)]
+        assert sum(calls) == 2
+        calls.clear()
+        entered, release = threading.Event(), threading.Event()
+
+        def hold_reaper(*args):
+            entered.set()
+            assert release.wait(timeout=3)
+
+        first = ring.submit(fd=3, offset=0, read_bytes=16, target=memoryview(bytearray(16)), on_complete=hold_reaper)
+        try:
+            assert entered.wait(timeout=2)
+            calls.clear()
+            tickets = [
+                ring.submit(fd=3, offset=i, read_bytes=16, target=memoryview(bytearray(16))) for i in range(10)
+            ]
+        finally:
+            release.set()
+        first.wait(timeout=2)
+        for i, ticket in enumerate(tickets):
+            assert ticket.wait(timeout=2) == (None, 16)
+            assert bytes(ticket.target) == data[i:i + 16]
+        assert calls == [8, 2]
+        assert reader.readinto(memoryview(bytearray(7)), 11) == 4096
+        assert calls[-1] == 1
+    finally:
+        ring.close()
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("rolling", "batch"), ("rolling_sqpoll", "batch_sqpoll")])
+def test_rolling_abi_fallback_separates_large_windows(monkeypatch, tmp_path, mode, expected):
+    from mirai.core.models.compressed_weights.packed import packed_stream_io as io
+
+    data = bytes(range(251)) * 256
+    slots = (ctypes.c_ubyte * (2 * 8192))()
+    calls = []
+
+    def read_batch(handle, ops, count, fixed):
+        calls.append((fixed, [(op.offset, op.length) for op in ops]))
+        for op in ops:
+            ctypes.memmove(op.buffer, data[op.offset:op.offset + op.length], op.length)
+            op.result = op.length
+        return 0
+
+    bridge = mock.Mock(spec=[
+        "mirai_uring_open", "mirai_uring_read", "mirai_uring_close", "mirai_uring_open_batched",
+        "mirai_uring_fixed_slot", "mirai_uring_queue_depth", "mirai_uring_read_batch",
+    ])
+    bridge.mirai_uring_open_batched.return_value = 0
+    bridge.mirai_uring_queue_depth.return_value = 2
+    bridge.mirai_uring_fixed_slot.side_effect = lambda handle, slot: ctypes.addressof(slots) + slot * 8192
+    bridge.mirai_uring_read_batch.side_effect = read_batch
+    monkeypatch.setenv("MIRAI_PACKED_IO_URING_MODE", mode)
+    monkeypatch.setenv("MIRAI_PACKED_IO_URING_LIBRARY", "mock")
+    monkeypatch.setenv("MIRAI_PACKED_IO_URING_DEPTH", "2")
+    monkeypatch.setattr(io.IoUringPackedShardReader, "_FIXED_BYTES", 8192)
+    with mock.patch.object(io.DirectPackedShardReader, "__init__", return_value=None), mock.patch.object(
+        io.ctypes, "CDLL", return_value=bridge
+    ):
+        reader = io.IoUringPackedShardReader(tmp_path)
+    assert reader.mode == expected
+    assert bridge.mirai_uring_open_batched.call_args.args[2] == (mode == "rolling_sqpoll")
+    reader.fd = 3
+    reader.alignment = SimpleNamespace(alignment_bytes=4096, file_size=len(data))
+    requests = [(memoryview(bytearray(n)), off) for off, n in [(16384, 10000), (4098, 8), (2, 5), (3, 5)]]
+    assert reader.readinto_batch(requests) == [12288, 4096, 4096, 0]
+    assert calls == [(1, [(0, 8192)]), (0, [(16384, 12288)])]
+    for target, offset in requests:
+        assert bytes(target) == data[offset:offset + len(target)]

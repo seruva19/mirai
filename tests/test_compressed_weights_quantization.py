@@ -2613,3 +2613,76 @@ class CompressedWeightRotatedInt8DispatchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_tiled_iq_grid_exact_bytes_and_bounded_distances():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from mirai.core.models.compressed_weights.quantization import gguf_quant as gguf
+
+    class MeasureDistances(TorchDispatchMode):
+        peak = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if func == torch.ops.aten.sub.Tensor and result.ndim == 5:
+                self.peak = max(self.peak, result.numel())
+            return result
+
+    def exhaustive(targets, grid):
+        return (targets.unsqueeze(-2) - grid).square().sum(-1).argmin(-1)
+
+    values = torch.randn(257, 256, generator=torch.Generator().manual_seed(43))
+    values[0].zero_()
+    values[1, :8] = torch.tensor([-1., 1., 1., 1., 1., 1., 1., 1.])
+    for encode in (gguf.quantize_iq2_xs, gguf.quantize_iq3_xxs):
+        with patch.object(gguf, "_nearest_grid_indices", exhaustive), MeasureDistances() as full:
+            expected = encode(values)
+        with MeasureDistances() as tiled:
+            actual = encode(values)
+        assert torch.equal(actual, expected)
+        assert 0 < tiled.peak <= 256 * 256 * 64
+        assert tiled.peak * 4 <= full.peak
+    grid = torch.full((130, 4), 10.)
+    grid[63], grid[64] = -1., 1.
+    assert gguf._nearest_grid_indices(torch.zeros(1, 1, 1, 4), grid).item() == 63
+
+
+def test_device_cache_rows_own_only_charged_storage():
+    for policy in ("lru", "routing_frequency", "oled_temporal"):
+        batch = torch.arange(16 * 32, dtype=torch.int8).reshape(16, 32)
+        scales = torch.arange(16, dtype=torch.float32)
+        cache = ExpertDeviceCache(36, admission_policy=policy)
+        key = cache.key("weights", 7, torch.device("cpu"))
+        assert cache.put(key, (batch[7], scales[7]))
+        q, s = cache.get(key)
+        assert (q.untyped_storage().nbytes(), s.untyped_storage().nbytes()) == (32, 4)
+        assert torch.equal(q, batch[7]) and torch.equal(s, scales[7])
+
+
+def test_device_cache_reads_only_unique_native_misses():
+    class Source:
+        def __init__(self):
+            self.calls = []
+            self.data = {"q": torch.arange(32, dtype=torch.int8).reshape(4, 8), "s": torch.arange(4).half()}
+
+        def get_slice(self, *args):
+            raise AssertionError("Unexpected host read")
+
+        def get_slices_to_device(self, name, indices, *, device, dtype=None):
+            self.calls.append((name, tuple(indices)))
+            return self.data[name][indices].to(device=device, dtype=dtype)
+
+    for batched in (False, True):
+        layer = CompressedGroupedExperts.__new__(CompressedGroupedExperts)
+        nn.Module.__init__(layer)
+        source = Source()
+        layer._packed_source = source
+        layer._packed_tensor_names = {"w1_int8": "q", "w1_scale": "s"}
+        layer._expert_device_cache = ExpertDeviceCache(1024)
+        layer._expert_device_cache_namespace = "test"
+        with active_moe_optimization_policy(MoEOptimizationPolicy(moe_batched_gather=batched)):
+            for ids in ([1], [3, 1, 3, 0], [1, 0, 3]):
+                codes, scales = layer._quantized_expert_batch("w1", ids, device=torch.device("cpu"))
+                assert torch.equal(codes, source.data["q"][ids])
+                assert scales.dtype == torch.float32 and torch.equal(scales, source.data["s"][ids].float())
+        assert source.calls == [("q", (1,)), ("s", (1,)), ("q", (3, 0)), ("s", (3, 0))]

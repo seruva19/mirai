@@ -958,3 +958,97 @@ def test_masked_row_grouped_mm_rejects_invalid_static_metadata(case: str, match:
         masked_row_grouped_mm(
             activation, weight, boundaries, mask, output, expert_start=expert_start
         )
+
+
+def _check_cpu_kernels():
+    from mirai.core.models.compressed_weights.execution import persistent
+    from mirai.core.moe.runtime import routed_gemm_triton as rt
+
+    x = (torch.arange(5 * 19).reshape(5, 19) % 4).half()
+    dy = (torch.arange(5 * 17).reshape(5, 17) % 3).half()
+    w = (torch.arange(3 * 19 * 17).reshape(3, 19, 17) % 5).half()
+    ends = torch.tensor([2, 2, 5], dtype=torch.int32)
+    gather = torch.tensor([3, -1, 0, -1, 2, -1, 4, -1, 3, -1])[::2]
+    selected = x[gather]
+    expected_dw = torch.stack([selected[a:b].T @ dy[a:b] for a, b in ((0, 2), (2, 2), (2, 5))])
+    dw = rt.triton_grouped_dw(x, dy, ends, groups=3, gather_rows=gather)
+    assert torch.equal(dw, expected_dw)
+    expected = torch.cat((selected[:2] @ w[0], selected[2:] @ w[2]))
+    out = torch.empty_like(dy)
+    kernel, _ = rt._tiled_indexed_kernel()
+    kernel[(3, 1, 2)](x, w, ends, gather.contiguous(), gather, out, *w.stride(), 19, 17, True, False, 16, 16, 16)
+    assert torch.equal(out, expected)
+    out.fill_(float("nan"))
+    wt = w.transpose(1, 2).contiguous()
+    persistent._grouped_gemm_expert_slice_kernel.fn[(1,)](
+        selected, wt, ends, out, 5, 17, 19, 3, 3, 1, 0, *selected.stride(), *wt.stride(),
+        *out.stride(), 16, 16, 16, 0,
+    )
+    assert torch.equal(out, expected)
+
+
+def test_grouped_kernels_cpu_interpreter():
+    pytest.importorskip("triton")
+    result = subprocess.run(
+        [sys.executable, "-c", "import runpy,sys; runpy.run_path(sys.argv[1])['_check_cpu_kernels']()", __file__],
+        env={**os.environ, "TRITON_INTERPRET": "1"}, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("role", ["forward", "dw"])
+def test_warm_routed_config_executes_one_launch_and_supports_capture(monkeypatch, role):
+    from unittest import mock
+    from mirai.core.moe.runtime import routed_gemm_ops as ops, routed_gemm_triton as rt
+
+    class Operand(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda:0")
+
+    x = torch.ones(3, 16, dtype=torch.bfloat16).as_subclass(Operand)
+    w = torch.ones(2, 16, 16, dtype=torch.bfloat16).as_subclass(Operand)
+    ends = torch.tensor([1, 3], dtype=torch.int32).as_subclass(Operand)
+    gather = torch.tensor([2, -1, 1, -1, 0, -1]).as_subclass(Operand)[::2]
+    ctx = mock.Mock()
+    ops._setup_context(ctx, (x, w, ends, gather, gather, 3, role), None)
+    normalized = ctx.save_for_backward.call_args.args[3]
+    assert normalized.is_contiguous() and torch.equal(normalized, gather)
+    empty = torch.empty(0, dtype=torch.int64)
+    monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: empty)
+    monkeypatch.setattr(rt, "_regular_tma_support", lambda *args, **kw: (False, ""))
+    tuner = rt.RoutedGemmAutotuner(mode="online")
+    monkeypatch.setattr(rt, "_active_autotuner", lambda *args: tuner)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: mock.Mock(
+        multi_processor_count=32, shared_memory_per_block_optin=65536,
+    ))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0))
+    capture = mock.Mock(return_value=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capture)
+    launch = mock.Mock(return_value=x)
+    monkeypatch.setattr(rt, "_launch_grouped_dw" if role == "dw" else "_launch_routed_grouped_mm", launch)
+
+    def call():
+        if role == "dw":
+            return rt.triton_grouped_dw(x, x, ends, groups=2, gather_rows=gather)
+        return rt.triton_routed_grouped_mm(x, w, ends, gather_rows=gather)
+
+    def warm(key, *, verify, benchmark):
+        winner = mock.Mock(config=tuner.conservative_config)
+        verify(winner)
+        tuner._map.publish(key, winner)
+        return winner.config
+
+    with mock.patch.object(tuner, "resolve_config", side_effect=warm):
+        call()
+    assert launch.call_count == 3
+    for capturing in (False, True):
+        capture.return_value = capturing
+        launch.reset_mock()
+        assert call() is x
+        launch.assert_called_once()
+        assert launch.call_args.args[3].is_contiguous()
+    tuner._map = type(tuner._map)(tuner.mode)
+    with pytest.raises(RuntimeError, match="before CUDA Graph capture"):
+        call()
+    launch.assert_called_once()

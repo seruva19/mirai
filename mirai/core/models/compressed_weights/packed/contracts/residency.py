@@ -828,14 +828,14 @@ class IoUringBatchBridgeContractTests(unittest.TestCase):
         offsets = [4099, 4101, 3]
         physical = reader.readinto_batch(list(zip(targets, offsets)), priority="low")
         self.assertEqual([len(item) for item in targets], [4, 4, 4])
-        self.assertTrue(all(count > 4 for count in physical))
+        self.assertEqual(physical, [4096, 0, 4096])
         for target, offset in zip(targets, offsets):
             self.assertEqual(bytes(target), payload[offset:offset + 4])
-        self.assertEqual([wave for wave, _ in calls], [2, 1])
+        self.assertEqual([wave for wave, _ in calls], [2])
         expected_low_ioprio = (2 << 13) | 7
         self.assertTrue(all(value == expected_low_ioprio for _wave, priorities in calls for value in priorities))
         self.assertEqual(reader._batch_ops, 3)
-        self.assertEqual(reader._batch_waves, 2)
+        self.assertEqual(reader._batch_waves, 1)
         calls.clear()
         high_target = memoryview(bytearray(4))
         reader.readinto_batch([(high_target, 3)], priority="high")

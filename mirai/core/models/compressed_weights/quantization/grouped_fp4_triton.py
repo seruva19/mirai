@@ -103,7 +103,7 @@ def _gguf_word(pointer, shift: tl.constexpr, valid):
 @triton.jit
 def _gguf_value(Codes, Grid, Signs, group, flat, valid, BLOCKS: tl.constexpr, GGUF_BYTES: tl.constexpr):
     # Byte layout and tables match the reference codecs in gguf_quant.py.
-    block = Codes + (group * BLOCKS + flat // 256) * GGUF_BYTES
+    block = Codes + (group.to(tl.int64) * BLOCKS + flat // 256) * GGUF_BYTES
     index = flat % 256
     if GGUF_BYTES == 56:
         sub = index // 8
@@ -159,7 +159,7 @@ def _gguf_value(Codes, Grid, Signs, group, flat, valid, BLOCKS: tl.constexpr, GG
 
 @triton.jit
 def _packed_tile(
-    X, Codes, Scales, Global, Y, group, row_start, end, column_tile,
+    X, Codes, Scales, Global, Y, group, begin, row_start, end, column_tile,
     K: tl.constexpr, N: tl.constexpr, M: tl.constexpr, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
     TRANSPOSED_STORAGE: tl.constexpr, MX: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GGUF_BYTES: tl.constexpr, INT4: tl.constexpr,
@@ -167,14 +167,9 @@ def _packed_tile(
     CODE_FIELD: tl.constexpr, SCALE_FIELD: tl.constexpr, GLOBAL_FIELD: tl.constexpr,
     CODE_LENGTH_BYTES: tl.constexpr, SCALE_LENGTH_BYTES: tl.constexpr, GLOBAL_LENGTH_BYTES: tl.constexpr,
 ):
-    if PAGED:
-        rows = row_start.to(tl.int64) + tl.arange(0, BM).to(tl.int64)
-        cols = column_tile.to(tl.int64) * BN + tl.arange(0, BN).to(tl.int64)
-        row_valid = (rows >= 0) & (rows < end) & (rows < M)
-    else:
-        rows = row_start + tl.arange(0, BM)
-        cols = column_tile * BN + tl.arange(0, BN)
-        row_valid = rows < end
+    rows = row_start.to(tl.int64) + tl.arange(0, BM).to(tl.int64)
+    cols = column_tile.to(tl.int64) * BN + tl.arange(0, BN).to(tl.int64)
+    row_valid = (rows >= 0) & (rows >= begin) & (rows < end) & (rows < M)
     if GGUF_BYTES == 0 and not INT4:
         if PAGED:
             group_scale = _page_table_fp32(
@@ -206,10 +201,10 @@ def _packed_tile(
                     PAGE_BYTES, MAX_PAGES, ARENA_PAGES,
                 )
             else:
-                packed = tl.load(Codes + group * (BLOCKS * SCALE_WIDTH // 2) + flat // 2, valid, 0)
+                packed = tl.load(Codes + group.to(tl.int64) * (BLOCKS * SCALE_WIDTH // 2) + flat // 2, valid, 0)
             nibble = (packed >> (4 * (flat & 1))) & 15
             if INT4:
-                scale = tl.load(Scales + group * BLOCKS + flat // SCALE_WIDTH, valid, 0)
+                scale = tl.load(Scales + group.to(tl.int64) * BLOCKS + flat // SCALE_WIDTH, valid, 0)
                 signed = nibble.to(tl.int32)
                 weights = tl.where(signed < 8, signed, signed - 16).to(tl.float32) * scale
             else:
@@ -220,7 +215,7 @@ def _packed_tile(
                         PAGE_BYTES, MAX_PAGES, ARENA_PAGES,
                     )
                 else:
-                    scale = tl.load(Scales + group * BLOCKS + flat // SCALE_WIDTH, valid, 0)
+                    scale = tl.load(Scales + group.to(tl.int64) * BLOCKS + flat // SCALE_WIDTH, valid, 0)
                 weights = _fp4_value(nibble) * _fp4_scale(scale, group_scale, MX)
         x = tl.load(X + rows[:, None] * K + inputs[None, :], row_valid[:, None] & (inputs[None, :] < K), 0)
         acc = tl.dot(x, weights.to(X.dtype.element_ty), acc)
@@ -230,7 +225,7 @@ def _packed_tile(
 @triton.jit
 def _grouped_fp4(
     X, Codes, Scales, Global, Ends, Y,
-    K: tl.constexpr, N: tl.constexpr, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
+    K: tl.constexpr, N: tl.constexpr, M: tl.constexpr, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
     TRANSPOSED_STORAGE: tl.constexpr, MX: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
     GGUF_BYTES: tl.constexpr = 0,
@@ -242,8 +237,8 @@ def _grouped_fp4(
     row_start = begin + tl.program_id(1) * BM
     if row_start < end:
         _packed_tile(
-            X, Codes, Scales, Global, Y, group, row_start, end, tl.program_id(2),
-            K, N, 0, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
+            X, Codes, Scales, Global, Y, group, begin, row_start, end, tl.program_id(2),
+            K, N, M, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
             False, 8, 1, 1, 0, 0, 0, 0, 0, 0,
         )
 
@@ -284,7 +279,7 @@ def _persistent_grouped_packed(
             tile_begin = tl.load(TileEnds + low - 1, mask=low > 0, other=0)
             row_start = begin + (row_tile - tile_begin) * BM
         _packed_tile(
-            X, Codes, Scales, Global, Y, low, row_start, end, task % column_tiles,
+            X, Codes, Scales, Global, Y, low, begin, row_start, end, task % column_tiles,
             K, N, M, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
             PAGED, PAGE_BYTES, MAX_PAGES, ARENA_PAGES, CODE_FIELD, SCALE_FIELD, GLOBAL_FIELD,
             CODE_LENGTH_BYTES, SCALE_LENGTH_BYTES, GLOBAL_LENGTH_BYTES,
@@ -318,6 +313,20 @@ def prepare_persistent_tile_ends(ends, rows, out):
     return out
 
 
+def _validate_group_ends(ends, rows, max_group_rows):
+    if not ends.numel():
+        if rows:
+            raise ValueError("Nonempty packed projections require group ends.")
+        return
+    lengths = ends.diff(prepend=ends.new_zeros(1))
+    valid = ((ends >= 0) & (ends <= rows) & (lengths >= 0) & (lengths <= max_group_rows)).all()
+    message = "Packed group ends must be ordered, in bounds and respect max_group_rows."
+    if ends.is_cuda:
+        torch._assert_async(valid, message)
+    elif not bool(valid):
+        raise ValueError(message)
+
+
 def _launch_packed_projection(
     x, codes, scales, global_scales, ends, result, *, columns, blocks, width,
     transposed, mx=False, gguf_bytes=0, int4=False, max_group_rows, persistent, tile_ends=None, tune=False, use_tuned=False,
@@ -333,7 +342,7 @@ def _launch_packed_projection(
               or tile_ends.device != ends.device or not tile_ends.is_contiguous()):
             raise ValueError("Persistent packed tile ends must be a contiguous int32 group vector.")
         programs = min(x.shape[0] * triton.cdiv(columns, 32), torch.cuda.get_device_properties(x.device).multi_processor_count)
-        prefix = (*args, tile_ends, result, groups, *dimensions[:2], 0, *dimensions[2:6])
+        prefix = (*args, tile_ends, result, groups, *dimensions[:2], x.shape[0], *dimensions[2:6])
         suffix = (gguf_bytes, int4, False, 8, 1, 1, 0, 0, 0, 0, 0, 0)
         tuning_key = (x.device, x.dtype, groups, x.shape[1], columns, blocks, width, transposed, mx, gguf_bytes, int4)
         if tune:
@@ -366,7 +375,9 @@ def _launch_packed_projection(
         if tile_ends is not None:
             raise ValueError("Packed tile ends require persistent execution.")
         grid = (groups, triton.cdiv(max_group_rows, 16), triton.cdiv(columns, 32))
-        _grouped_fp4[grid](*args, result, *dimensions, num_warps=4, enable_fp_fusion=not gguf_bytes)
+        _grouped_fp4[grid](
+            *args, result, *dimensions[:2], x.shape[0], *dimensions[2:], num_warps=4, enable_fp_fusion=not gguf_bytes
+        )
 
 
 def grouped_fp4_projection(
@@ -389,6 +400,7 @@ def grouped_fp4_projection(
         or any(tensor.device != x.device for tensor in (codes, scales, global_scales, ends))
     ):
         raise ValueError("Grouped FP4 payload layout does not match the projection.")
+    _validate_group_ends(ends, x.shape[0], max_group_rows)
     if out is None:
         result = x.new_empty((x.shape[0], columns))
     else:
@@ -501,6 +513,7 @@ def grouped_fp4_page_table_projection(
         or tile_ends.device != ends.device or not tile_ends.is_contiguous()
     ):
         raise ValueError("Grouped page-table FP4 tile ends must be a contiguous int32 group vector.")
+    _validate_group_ends(ends, x.shape[0], max_group_rows)
     inputs = (x, table, ends) + (() if tile_ends is None else (tile_ends,))
     if output_workspace is None:
         inputs += (arena,)
@@ -559,6 +572,7 @@ def grouped_gguf_projection(
         or codes.device != x.device or ends.device != x.device
     ):
         raise ValueError("Grouped GGUF payload layout does not match the projection.")
+    _validate_group_ends(ends, x.shape[0], max_group_rows)
     if out is None:
         result = x.new_empty((x.shape[0], columns))
     else:
@@ -610,6 +624,7 @@ def grouped_int4_projection(
         or any(tensor.device != x.device for tensor in (codes, scales, ends))
     ):
         raise ValueError("Grouped INT4 payload layout does not match the projection.")
+    _validate_group_ends(ends, x.shape[0], max_group_rows)
     if out is None:
         result = x.new_empty((x.shape[0], columns))
     else:

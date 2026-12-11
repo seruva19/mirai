@@ -351,3 +351,51 @@ def test_compute_island_retains_workspace_until_eviction_or_close(monkeypatch):
     assert second.synchronized and workspaces[1]() is None
     assert graph.stats["active_buckets"] == 0
 
+
+@pytest.mark.parametrize("ends", [[-1, 2], [3, 2], [1, 6], [0, 4]])
+def test_grouped_packed_row_bounds(ends):
+    from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import _validate_group_ends
+
+    with pytest.raises(ValueError, match="group ends"):
+        _validate_group_ends(torch.tensor(ends), 5, 3)
+    _validate_group_ends(torch.tensor([0, 3, 3, 4]), 5, 3)
+
+
+@pytest.mark.parametrize("pair", [False, True])
+@pytest.mark.parametrize("backend", ["bmm", "torch_grouped"])
+def test_chunked_frozen_dx_matches_dense_rows(monkeypatch, pair, backend):
+    from types import SimpleNamespace
+    from mirai.core.models.compressed_weights.execution import persistent as pe
+
+    calls = []
+    weights = (torch.arange(5 * 4 * 3).reshape(5, 4, 3) % 7).float()
+    grad = torch.arange(24).reshape(6, 4).float()
+    ends = torch.tensor([2, 2, 2, 2, 6], dtype=torch.int32)
+
+    def load(key, experts, **kwargs):
+        calls.append(experts)
+        return weights[list(experts)]
+
+    def load_pair(a, b, experts, **kwargs):
+        first = load(a, experts, **kwargs)
+        return first, first + 1
+
+    owner = SimpleNamespace(num_experts=5, _dequant_expert_stack=load, _dequant_expert_pair=load_pair)
+    ctx = SimpleNamespace(saved_tensors=(ends,), owner=owner, chunk_size=2, weight_dtype=grad.dtype,
+                          key="x", key_a="a", key_b="b")
+    monkeypatch.setattr(pe, "resolve_moe_gemm_backend", lambda *args, **kwargs: backend)
+    reference = pe.run_grouped_dx
+
+    def grouped(dy, w, offsets, *, backend):
+        assert len(w) <= 2 and int(offsets[-1]) == len(dy)
+        return reference(dy, w, offsets, backend="bmm")
+
+    monkeypatch.setattr(pe, "run_grouped_dx", grouped)
+    expected = reference(grad, weights, ends, backend="bmm")
+    if pair:
+        expected += reference(grad + 1, weights + 1, ends, backend="bmm")
+        actual = pe.FrozenPersistentStreamedLinearPair.backward(ctx, grad, grad + 1)[0]
+    else:
+        actual = pe.FrozenPersistentStreamedLinear.backward(ctx, grad)[0]
+    assert calls == [(0, 1), (2, 3), (4,)]
+    assert torch.equal(actual, expected)

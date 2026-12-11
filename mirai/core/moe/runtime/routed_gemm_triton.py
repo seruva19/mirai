@@ -9,6 +9,7 @@ resolved from cumulative row boundaries by a fixed-depth binary search.
 from __future__ import annotations
 
 from functools import cache
+from weakref import WeakKeyDictionary
 from typing import Any
 
 import torch
@@ -66,6 +67,25 @@ def _active_autotuner(activation: torch.Tensor, n_size: int) -> RoutedGemmAutotu
         )
         _AUTOTUNERS[identity] = tuner
     return tuner
+
+
+_WARM_COUNTS: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def _routing_counts(boundaries: torch.Tensor, capturing: bool) -> tuple[int, ...]:
+    # The tuning key includes routing distribution. Capture cannot copy CUDA counts to host.
+    storage = boundaries.untyped_storage()
+    version = None if boundaries.is_inference() else boundaries._version
+    layout = (boundaries.storage_offset(), boundaries.shape, boundaries.dtype, version)
+    if capturing:
+        cached = _WARM_COUNTS.get(storage)
+        if cached is None or cached[0] != layout:
+            raise RuntimeError("Warm up routed GEMM boundaries before CUDA Graph capture")
+        return cached[1]
+    ends = boundaries.detach().cpu().tolist()
+    counts = tuple(stop - start for start, stop in zip([0, *ends], ends))
+    _WARM_COUNTS[storage] = (layout, counts)
+    return counts
 
 
 @cache
@@ -154,7 +174,7 @@ def _kernel():
             ks = k0 + tl.arange(0, BLOCK_K)
             xv = tl.load(x + source * k_size + ks, mask=ks < k_size, other=0.0)
             wv = tl.load(
-                w + group * stride_wg + ks[:, None] * stride_wk + ns[None, :] * stride_wn,
+                w + group.to(tl.int64) * stride_wg + ks[:, None] * stride_wk + ns[None, :] * stride_wn,
                 mask=(ks[:, None] < k_size) & (ns[None, :] < n_size), other=0.0,
             )
             acc += tl.reshape(tl.dot(xv[None, :], wv), (BLOCK_N,))
@@ -204,7 +224,7 @@ def _tiled_indexed_kernel():
                 )
                 wv = tl.load(
                     w
-                    + group * stride_wg
+                    + group.to(tl.int64) * stride_wg
                     + ks[:, None] * stride_wk
                     + ns[None, :] * stride_wn,
                     mask=(ks[:, None] < k_size) & (ns[None, :] < n_size),
@@ -346,7 +366,7 @@ def _dw_kernel():
 
     @triton.jit
     def grouped_dw(x, dy, boundaries, gather_rows, dw,
-                   rows_total: tl.constexpr, k_size: tl.constexpr, n_size: tl.constexpr,
+                   k_size: tl.constexpr, n_size: tl.constexpr,
                    gather: tl.constexpr, BLOCK_M: tl.constexpr,
                    BLOCK_K: tl.constexpr, BLOCK_N: tl.constexpr):
         group = tl.program_id(0)
@@ -355,7 +375,7 @@ def _dw_kernel():
         start = tl.load(boundaries + group - 1, mask=group > 0, other=0)
         stop = tl.load(boundaries + group)
         acc = tl.zeros((BLOCK_K, BLOCK_N), tl.float32)
-        for row0 in range(0, rows_total, BLOCK_M):
+        for row0 in range(start, stop, BLOCK_M):
             rows = row0 + tl.arange(0, BLOCK_M)
             mask_rows = (rows >= start) & (rows < stop)
             source = tl.load(gather_rows + rows, mask=mask_rows, other=0) if gather else rows
@@ -369,7 +389,7 @@ def _dw_kernel():
             )
             acc += tl.dot(tl.trans(xv), dyv)
         tl.store(
-            dw + group * k_size * n_size + ks[:, None] * n_size + ns[None, :],
+            dw + group.to(tl.int64) * k_size * n_size + ks[:, None] * n_size + ns[None, :],
             acc, mask=(ks[:, None] < k_size) & (ns[None, :] < n_size),
         )
 
@@ -387,17 +407,18 @@ def triton_grouped_dw(
     """Grouped dW with one device launch and FP32 tensor-core accumulation."""
     k_size = int(activation.shape[1])
     n_size = int(grad_grouped.shape[1])
-    output = activation.new_empty((groups, k_size, n_size))
+    if gather_rows is not None:
+        gather_rows = gather_rows.contiguous()
     empty = torch.empty(0, dtype=torch.int64, device=activation.device)
     gather = gather_rows is not None
     tuner = _active_autotuner(activation, n_size)
     config = tuner.conservative_config
     if tuner.mode != "off":
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("routed GEMM dW tuning must finish before CUDA Graph capture")
-        counts = torch.diff(torch.cat((boundaries.new_zeros(1), boundaries)))
+        capturing = torch.cuda.is_current_stream_capturing()
+        counts = _routing_counts(boundaries, capturing)
         key = build_routed_gemm_shape_key(
-            activation, output, counts, implementation="indexed_sm80", role="dw",
+            activation, None, counts, implementation="indexed_sm80", role="dw",
+            dw_shape=(groups, k_size, n_size),
             fusion="gather" if gather else "grouped", top_k=1,
         )
 
@@ -409,24 +430,29 @@ def triton_grouped_dw(
                 activation, grad_grouped, boundaries,
                 gather_rows if gather else empty, groups, candidate, gather=gather,
             )
-            end.record(); end.synchronize()
+            end.record()
+            end.synchronize()
             del trial
             return RoutedGemmBenchmarkResult(candidate, start.elapsed_time(end) * 1000.0, 1)
 
-        reference = _launch_grouped_dw(
-            activation, grad_grouped, boundaries,
-            gather_rows if gather else empty, groups, _conservative_config(n_size),
-            gather=gather,
-        )
-
         def verify(winner: RoutedGemmBenchmarkResult) -> None:
+            reference = _launch_grouped_dw(
+                activation, grad_grouped, boundaries,
+                gather_rows if gather else empty, groups, _conservative_config(n_size),
+                gather=gather,
+            )
             candidate_output = _launch_grouped_dw(
                 activation, grad_grouped, boundaries,
                 gather_rows if gather else empty, groups, winner.config, gather=gather,
             )
             torch.testing.assert_close(candidate_output, reference, rtol=2e-2, atol=2e-2)
 
-        config = tuner.resolve_config(key, benchmark=benchmark, verify=verify)
+        if capturing:
+            config = tuner.cached_config(key)
+            if config is None:
+                raise RuntimeError("Warm up routed GEMM configuration before CUDA Graph capture")
+        else:
+            config = tuner.resolve_config(key, benchmark=benchmark, verify=verify)
     return _launch_grouped_dw(
         activation, grad_grouped, boundaries,
         gather_rows if gather else empty, groups, config, gather=gather,
@@ -447,7 +473,7 @@ def _launch_grouped_dw(
     kernel[(groups, triton.cdiv(k_size, block_k), triton.cdiv(n_size, block_n))](
         activation, grad_grouped, boundaries,
         gather_rows, output,
-        rows_total=int(grad_grouped.shape[0]), k_size=k_size, n_size=n_size, gather=gather,
+        k_size=k_size, n_size=n_size, gather=gather,
         BLOCK_M=32, BLOCK_K=block_k, BLOCK_N=block_n,
         num_warps=config.num_warps, num_stages=config.num_stages,
     )
@@ -669,13 +695,8 @@ def triton_routed_grouped_mm(
     tuner = _active_autotuner(activation, n_size)
     config = tuner.conservative_config
     if tuner.mode != "off":
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "routed GEMM tuning/cache resolution must finish before CUDA Graph capture"
-            )
-        counts = torch.diff(
-            torch.cat((boundaries.new_zeros(1), boundaries))
-        )
+        capturing = torch.cuda.is_current_stream_capturing()
+        counts = _routing_counts(boundaries, capturing)
         implementation = "regular_tma_sm90" if use_tma else "indexed_sm80"
         fusion = "gather" if gather else "scatter" if scatter else "grouped"
         key = build_routed_gemm_shape_key(
@@ -702,19 +723,18 @@ def triton_routed_grouped_mm(
             del trial
             return RoutedGemmBenchmarkResult(candidate, start.elapsed_time(end) * 1000.0, 1)
 
-        reference = (
-            _launch_regular_grouped_mm_tma(
-                activation, weight, boundaries, rows, _conservative_config(n_size)
-            )
-            if use_tma else
-            _launch_routed_grouped_mm(
-                activation, weight, boundaries, row_map, out_map, rows,
-                _conservative_config(n_size), gather=gather, scatter=scatter,
-                max_group_rows=max_group_rows,
-            )
-        )
-
         def verify(winner: RoutedGemmBenchmarkResult) -> None:
+            reference = (
+                _launch_regular_grouped_mm_tma(
+                    activation, weight, boundaries, rows, _conservative_config(n_size)
+                )
+                if use_tma else
+                _launch_routed_grouped_mm(
+                    activation, weight, boundaries, row_map, out_map, rows,
+                    _conservative_config(n_size), gather=gather, scatter=scatter,
+                    max_group_rows=max_group_rows,
+                )
+            )
             candidate_output = (
                 _launch_regular_grouped_mm_tma(
                     activation, weight, boundaries, rows, winner.config
@@ -728,7 +748,12 @@ def triton_routed_grouped_mm(
             )
             torch.testing.assert_close(candidate_output, reference, rtol=2e-2, atol=2e-2)
 
-        config = tuner.resolve_config(key, benchmark=benchmark, verify=verify)
+        if capturing:
+            config = tuner.cached_config(key)
+            if config is None:
+                raise RuntimeError("Warm up routed GEMM configuration before CUDA Graph capture")
+        else:
+            config = tuner.resolve_config(key, benchmark=benchmark, verify=verify)
     if use_tma:
         return _launch_regular_grouped_mm_tma(
             activation, weight, boundaries, rows, config
@@ -798,6 +823,7 @@ def _use_tiled_indexed_kernel(
 class _RoutedProjection(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, activation, weight, boundaries, gather_rows, scatter_rows):
+        gather_rows = gather_rows.contiguous()
         ctx.save_for_backward(activation, weight, boundaries, gather_rows, scatter_rows)
         ctx.input_rows = int(activation.shape[0])
         return triton_routed_grouped_mm(

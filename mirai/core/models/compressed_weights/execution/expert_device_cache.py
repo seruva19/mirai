@@ -18,6 +18,13 @@ def _tensor_bytes(value: Any) -> int:
     return int(value.numel()) * int(value.element_size())
 
 
+def _compact_rows(value: ExpertDeviceCacheValue) -> ExpertDeviceCacheValue:
+    return tuple(
+        tensor.clone() if tensor.untyped_storage().nbytes() > _tensor_bytes(tensor) else tensor
+        for tensor in value
+    )
+
+
 def _synchronized(method):
     @wraps(method)
     def wrapped(self, *args, **kwargs):
@@ -438,14 +445,7 @@ class ExpertDeviceCache:
             prior = self._entries.pop(key, None)
             if prior is not None:
                 self._resident_bytes -= prior[1]
-            # Clone sliced views into larger batched transfer allocations so
-            # one cached expert never pins the entire gather buffer in VRAM.
-            immutable_value = tuple(
-                tensor.clone()
-                if tensor.untyped_storage().nbytes() > tensor.numel() * tensor.element_size()
-                else tensor
-                for tensor in immutable_value
-            )
+            immutable_value = _compact_rows(immutable_value)
             self._async_entries.discard(key)
             self._entries[key] = (immutable_value, size)
             self._resident_bytes += size
@@ -486,7 +486,7 @@ class ExpertDeviceCache:
                 _old_value, old_size = self._entries.pop(old_key)
             self._resident_bytes -= old_size
             self._evictions += 1
-        self._entries[key] = (immutable_value, size)
+        self._entries[key] = (_compact_rows(immutable_value), size)
         self._resident_bytes += size
         self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
         return True

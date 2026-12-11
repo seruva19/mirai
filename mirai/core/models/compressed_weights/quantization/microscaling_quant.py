@@ -197,6 +197,7 @@ def quantize_microscaling(
     weight: "torch.Tensor",
     *,
     nvfp4_scale_rule: str = "standard",
+    validate_finite: bool = True,
 ) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor", MicroscalingMeta]:
     """Return encoded elements, block scales, global scale, and static metadata."""
     _require_torch()
@@ -209,7 +210,7 @@ def quantize_microscaling(
     if not shape:
         raise ValueError("microscaling quantization requires a non-scalar tensor.")
     flat = weight.detach().float().reshape(-1)
-    if not bool(torch.isfinite(flat).all().item()):
+    if validate_finite and not bool(torch.isfinite(flat).all().item()):
         raise ValueError("microscaling quantization requires finite weights.")
     padding = (-flat.numel()) % block_size
     if padding:

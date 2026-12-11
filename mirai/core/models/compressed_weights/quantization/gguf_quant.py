@@ -353,6 +353,26 @@ def dequantize_iq4_xs(
 # IQ3_XXS
 # --------------------------------------------------------------------------- #
 
+def _nearest_grid_indices(targets: "torch.Tensor", grid: "torch.Tensor") -> "torch.Tensor":
+    """Exact squared distances with a bounded superblock and codebook working set."""
+    indices = torch.empty(targets.shape[:-1], dtype=torch.int64, device=targets.device)
+    for start in range(0, targets.shape[0], 256):
+        tile = targets[start:start + 256]
+        best_dist = None
+        for base in range(0, grid.shape[0], 64):
+            distances = (tile.unsqueeze(-2) - grid[base:base + 64]).square().sum(-1)
+            dist, idx = distances.min(-1)
+            if best_dist is None:
+                best_dist, best_idx = dist, idx
+            else:
+                # The first grid row wins ties, including across codebook tiles.
+                better = dist < best_dist
+                best_dist = torch.where(better, dist, best_dist)
+                best_idx = torch.where(better, idx + base, best_idx)
+        indices[start:start + len(tile)] = best_idx
+    return indices
+
+
 def quantize_iq3_xxs(weight_2d: "torch.Tensor") -> "torch.Tensor":
     """Quantize a 2D tensor to IQ3_XXS packed blocks -> uint8 [N, 98].
 
@@ -376,8 +396,7 @@ def quantize_iq3_xxs(weight_2d: "torch.Tensor") -> "torch.Tensor":
 
     # Grid match: 8 groups of 4 per 32-block -> nearest of 256 grid rows.
     tg = (xb.abs() / db_safe[:, :, None]).reshape(n, 8, 8, 4)
-    dist = (tg[..., None, :] - grid[None, None, None, :, :]).pow(2).sum(-1)  # [n,8,8,256]
-    gi = dist.argmin(-1)  # [n,8,8] grid indices
+    gi = _nearest_grid_indices(tg, grid)
 
     # Signs: parity-constrained (decoded pattern always has even negatives).
     xg = xb.reshape(n, 8, 4, 8)
@@ -492,12 +511,7 @@ def quantize_iq2_xs(weight_2d: "torch.Tensor") -> "torch.Tensor":
     db_safe = torch.where(db > 0, db, torch.ones_like(db))
     targets = magnitudes / db_safe[:, :, None, None]
     grid = _table("grid_iq2xs", device)
-    grid_indices = torch.empty((n, 16, 2), dtype=torch.int64, device=device)
-    for half in range(2):
-        distance = (
-            targets[:, :, half, None, :] - grid[None, None, :, :]
-        ).square().sum(dim=-1)
-        grid_indices[:, :, half] = distance.argmin(dim=-1)
+    grid_indices = _nearest_grid_indices(targets, grid)
 
     bit_positions = torch.arange(7, device=device, dtype=torch.int64)
     sign_indices = (

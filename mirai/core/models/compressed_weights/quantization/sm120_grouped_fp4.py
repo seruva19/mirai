@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
 from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -117,6 +118,25 @@ def grouped_scale_atoms(blocks: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor,
     return torch.cat(chunks), tuple(offsets)
 
 
+_WEIGHT_ATOMS: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def _weight_scale_atoms(scales, rows, columns, groups):
+    # A storage owns at most one layout. Views and in-place updates must not alias
+    # a different scale matrix. Inference storage is immutable for its lifetime.
+    storage = scales.untyped_storage()
+    version = None if scales.is_inference() else scales._version
+    stream = torch.cuda.current_stream(scales.device).cuda_stream if scales.is_cuda else None
+    key = (version, scales.storage_offset(), scales.shape, scales.stride(), scales.dtype,
+           rows, columns, tuple(groups), stream)
+    cached = _WEIGHT_ATOMS.get(storage)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    atoms, _ = grouped_scale_atoms(tuple(scales[g].reshape(rows, columns) for g in groups))
+    _WEIGHT_ATOMS[storage] = (key, atoms)
+    return atoms
+
+
 def _ends(boundaries: torch.Tensor, *, rows: int, columns: int, fmt: str) -> GroupedFP4Layout:
     if boundaries.ndim != 1 or boundaries.dtype not in (torch.int32, torch.int64):
         raise ValueError("group boundaries must be an int32 or int64 vector")
@@ -151,7 +171,7 @@ def _native_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
     rows, k = map(int, inputs.shape)
     groups, n = int(codes.shape[0]), int(meta.shape[0])
     q32_count, q16_count = k // 32, k // 16
-    x_codes, x_scale_codes, _, _ = quantize_microscaling("mxfp8_e4m3", inputs)
+    x_codes, x_scale_codes, _, _ = quantize_microscaling("mxfp8_e4m3", inputs, validate_finite=False)
     x_codes = x_codes.reshape(rows, k).contiguous()
     x_scale_codes = x_scale_codes.reshape(rows, q32_count).contiguous()
     x_scales = _decode_e8m0(x_scale_codes).contiguous()
@@ -292,15 +312,14 @@ def _cutlass_native_forward(inputs, codes, scales, global_scales, meta, ends):
     if not inputs.shape[0]:
         return inputs.new_empty((0, meta.shape[0]))
     groups, n = int(codes.shape[0]), int(meta.shape[0])
-    x_codes, x_scales, _, _ = quantize_microscaling("mxfp8_e4m3", inputs)
+    x_codes, x_scales, _, _ = quantize_microscaling("mxfp8_e4m3", inputs, validate_finite=False)
     x_matrix = x_codes.reshape(-1, k).contiguous().view(torch.float8_e4m3fn)
     w_matrix = codes.reshape(groups, n, k // 2).contiguous().view(torch.float4_e2m1fn_x2).transpose(1, 2)
     x_scale_matrix = x_scales.reshape(-1, k // 32)
     weight_block = int(meta.block_size)
-    w_scale_matrix = scales.reshape(groups, n, k // weight_block)
     starts = (0, *ends[:-1])
     x_atoms, _ = grouped_scale_atoms(tuple(x_scale_matrix[a:b] for a, b in zip(starts, ends)))
-    w_atoms, _ = grouped_scale_atoms(tuple(w_scale_matrix[g] for g in range(groups)))
+    w_atoms = _weight_scale_atoms(scales, n, k // weight_block, range(groups))
     x_rows = sum(((b - a + 127) // 128) * 128 for a, b in zip(starts, ends))
     x_columns = ((k // 32 + 3) // 4) * 4
     x_atoms = x_atoms.view(x_rows, x_columns).view(torch.float8_e8m0fnu)
@@ -365,7 +384,7 @@ def _flashinfer_mxfp8_mxfp4_inputs(inputs, codes, scales, meta, ends):
         torch.nn.functional.pad(inputs[start:end], (0, 0, 0, length - (end - start)))
         for (_, start, end), length in zip(active, padded_lengths)
     ])
-    x_codes, x_scales, _, _ = quantize_microscaling("mxfp8_e4m3", padded_inputs)
+    x_codes, x_scales, _, _ = quantize_microscaling("mxfp8_e4m3", padded_inputs, validate_finite=False)
     x_matrix = x_codes.reshape(-1, k).contiguous().view(torch.float8_e4m3fn)
     x_scales = x_scales.reshape(-1, k // 32)
 
@@ -384,10 +403,9 @@ def _flashinfer_mxfp8_mxfp4_inputs(inputs, codes, scales, meta, ends):
 
     n_padded = ((n + 7) // 8) * 8
     weight_codes = codes.reshape(-1, n, k // 2)
-    weight_scales = scales.reshape(-1, n, k // 32)
     selected_codes = torch.stack([weight_codes[g] for g, _, _ in active])
     selected_codes = torch.nn.functional.pad(selected_codes, (0, 0, 0, n_padded - n)).contiguous()
-    weight_atoms, _ = grouped_scale_atoms(tuple(weight_scales[g] for g, _, _ in active))
+    weight_atoms = _weight_scale_atoms(scales, n, k // 32, tuple(g for g, _, _ in active))
     padded_n_scales = ((n_padded + 127) // 128) * 128
     weight_atoms = weight_atoms.view(len(active), padded_n_scales, k // 32)
     indptr = torch.tensor(boundaries, dtype=torch.int32, device=inputs.device)
@@ -452,7 +470,7 @@ def _flashinfer_nvfp4_inputs(inputs, codes, scales, global_scales, meta, ends):
         if offset > scale_rows:
             x_atoms.append(scales.new_zeros((offset - scale_rows) * columns))
         rows = torch.nn.functional.pad(inputs[start:stop], (0, 0, 0, length - (stop - start)))
-        x_codes, x_scales, x_global, _ = quantize_microscaling("nvfp4", rows)
+        x_codes, x_scales, x_global, _ = quantize_microscaling("nvfp4", rows, validate_finite=False)
         atoms, _ = grouped_scale_atoms((x_scales.reshape(length, columns),))
         x_parts.append(x_codes.reshape(length, k // 2))
         x_atoms.append(atoms)
@@ -461,7 +479,7 @@ def _flashinfer_nvfp4_inputs(inputs, codes, scales, global_scales, meta, ends):
     padded_n = (n + 31) // 32 * 32
     weights = torch.stack([codes[g].reshape(n, k // 2) for g, _, _ in active])
     weights = torch.nn.functional.pad(weights, (0, 0, 0, padded_n - n)).contiguous()
-    weight_atoms, _ = grouped_scale_atoms(tuple(scales[g].reshape(n, columns) for g, _, _ in active))
+    weight_atoms = _weight_scale_atoms(scales, n, columns, tuple(g for g, _, _ in active))
     return (
         torch.cat(x_parts), weights, torch.cat(x_atoms).view(scale_rows, columns),
         weight_atoms.view(len(active), (padded_n + 127) // 128 * 128, columns),
@@ -516,7 +534,7 @@ class _GroupedFP8FP4Reference(torch.autograd.Function):
                 rows = inputs[start:stop]
                 k = int(rows.shape[1])
                 padded = torch.nn.functional.pad(rows, (0, (-k) % 32))
-                x_codes = quantize_microscaling(activation_format, padded)
+                x_codes = quantize_microscaling(activation_format, padded, validate_finite=False)
                 x = dequantize_microscaling(*x_codes, dtype=torch.float32, device=inputs.device)[:, :k]
                 weight = dequantize_microscaling(
                     codes[group], scales[group], global_scales[group], meta,

@@ -111,7 +111,7 @@ def _grouped_gemm_expert_slice_kernel(
                 offs_n = tile_n_idx * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
                 w_ptrs = (
                     w_ptr
-                    + stride_we * local_expert_idx
+                    + tl.full((), stride_we, tl.int64) * local_expert_idx
                     + stride_wn * offs_n[:, None]
                     + stride_wk * offs_k[None, :]
                 )
@@ -123,10 +123,10 @@ def _grouped_gemm_expert_slice_kernel(
                 for _ in range(tl.cdiv(K, BLOCK_SIZE_K)):
                     mask_k = offs_k < K
                     x = tl.load(
-                        x_ptrs, mask=mask_m[:, None] & mask_k[None, :]
+                        x_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0
                     )
                     w = tl.load(
-                        w_ptrs, mask=mask_n[:, None] & mask_k[None, :]
+                        w_ptrs, mask=mask_n[:, None] & mask_k[None, :], other=0.0
                     )
                     accumulator += tl.dot(x, w.T)
                     offs_k += BLOCK_SIZE_K
@@ -211,6 +211,42 @@ def grouped_gemm_expert_slice(
     return output
 
 
+def _chunked_dx(ctx, offsets, backend, *gradients):
+    gradients = tuple(grad.to(dtype=ctx.weight_dtype).contiguous() for grad in gradients)
+    device = gradients[0].device
+    count = int(ctx.owner.num_experts)
+    # Explicit grouped backends consume local row ranges and rebased exclusive ends.
+    stops = [0, *offsets[ctx.chunk_size - 1::ctx.chunk_size].tolist()]
+    if count % ctx.chunk_size:
+        stops.append(gradients[0].shape[0])
+    result = None
+    for i, start in enumerate(range(0, count, ctx.chunk_size)):
+        stop = min(count, start + ctx.chunk_size)
+        experts = tuple(range(start, stop))
+        if len(gradients) == 1:
+            weights = (ctx.owner._dequant_expert_stack(ctx.key, experts, dtype=ctx.weight_dtype, device=device),)
+        else:
+            weights = ctx.owner._dequant_expert_pair(
+                ctx.key_a, ctx.key_b, experts, dtype=ctx.weight_dtype, device=device
+            )
+        if result is None:
+            result = gradients[0].new_empty((gradients[0].shape[0], weights[0].shape[2]))
+        first, last = stops[i:i + 2]
+        if first < last:
+            local = offsets[start:stop] - first
+            for j, (grad, weight) in enumerate(zip(gradients, weights, strict=True)):
+                dx = run_grouped_dx(grad[first:last], weight.contiguous(), local, backend=backend)
+                if j == 0:
+                    result[first:last].copy_(dx)
+                else:
+                    result[first:last].add_(dx)
+                del dx, weight
+        del weights
+    if result is None:
+        raise RuntimeError("Persistent expert execution requires experts.")
+    return result
+
+
 class FrozenPersistentStreamedLinear(torch.autograd.Function):
     """Persistent frozen linear over global offsets and fixed weight chunks."""
 
@@ -254,19 +290,7 @@ class FrozenPersistentStreamedLinear(torch.autograd.Function):
         expert_count = int(ctx.owner.num_experts)
         dx_backend = resolve_moe_gemm_backend("dx", device=grad_output.device)
         if dx_backend != "auto" and dx_backend != "persistent":
-            weight = ctx.owner._dequant_expert_stack(
-                ctx.key,
-                tuple(range(expert_count)),
-                dtype=ctx.weight_dtype,
-                device=grad_output.device,
-            ).contiguous()
-            grad_input = run_grouped_dx(
-                grad_output.to(dtype=ctx.weight_dtype).contiguous(),
-                weight,
-                m_offsets,
-                backend=dx_backend,
-            )
-            return grad_input, None, None, None, None
+            return _chunked_dx(ctx, m_offsets, dx_backend, grad_output), None, None, None, None
         grad_input = None
         grad_output = grad_output.to(dtype=ctx.weight_dtype).contiguous()
         for start in range(0, expert_count, ctx.chunk_size):
@@ -356,27 +380,8 @@ class FrozenPersistentStreamedLinearPair(torch.autograd.Function):
         expert_count = int(ctx.owner.num_experts)
         dx_backend = resolve_moe_gemm_backend("dx", device=grad_out_a.device)
         if dx_backend != "auto" and dx_backend != "persistent":
-            experts = tuple(range(expert_count))
-            weight_a, weight_b = ctx.owner._dequant_expert_pair(
-                ctx.key_a,
-                ctx.key_b,
-                experts,
-                dtype=ctx.weight_dtype,
-                device=grad_out_a.device,
-            )
-            grad_a = run_grouped_dx(
-                grad_out_a.to(dtype=ctx.weight_dtype).contiguous(),
-                weight_a.contiguous(),
-                m_offsets,
-                backend=dx_backend,
-            )
-            grad_b = run_grouped_dx(
-                grad_out_b.to(dtype=ctx.weight_dtype).contiguous(),
-                weight_b.contiguous(),
-                m_offsets,
-                backend=dx_backend,
-            )
-            return grad_a + grad_b, None, None, None, None, None
+            grad_input = _chunked_dx(ctx, m_offsets, dx_backend, grad_out_a, grad_out_b)
+            return grad_input, None, None, None, None, None
         grad_a = None
         grad_b = None
         grad_out_a = grad_out_a.to(dtype=ctx.weight_dtype).contiguous()

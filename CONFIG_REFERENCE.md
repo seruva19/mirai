@@ -6853,7 +6853,7 @@ Experimental cross-block device-memory lookahead for explicit GDS packed streami
 - **Default:** `false`
 - **Allowed / range:** strict boolean; `true` requires `packed_stream_backend="gds"`
 
-Experimental permission to open cuFile compatibility mode for debug validation. `false` fails closed when native GDS is unavailable, when the driver reports compatibility mode, or when the host cannot prove direct-I/O support. `true` permits that compatibility path but does not relabel it as native GDS: snapshots report `gds_compatibility_mode=1` for compatibility mode and `0` when native GDS is active. The setting does not change artifact bytes, request alignment, payload trimming, or tensor values.
+Experimental permission to open cuFile compatibility mode for debug validation. `false` fails closed when native GDS is unavailable, when the driver enables or permits compatibility fallback, or when the host cannot prove direct-I/O support. `true` permits that compatibility path but does not relabel it as native GDS: snapshots report `gds_compatibility_mode=1` for compatibility mode and `0` when native GDS is active. The setting does not change artifact bytes, request alignment, payload trimming, or tensor values.
 
 ### `packed_stream_overlap_telemetry`
 

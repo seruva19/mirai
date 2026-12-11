@@ -84,7 +84,7 @@ def _setup_context(ctx, inputs, output) -> None:
     del output
     activation, weight, boundaries, gather_rows, scatter_rows, _, _ = inputs
     ctx.save_for_backward(
-        activation, weight, boundaries, gather_rows, scatter_rows
+        activation, weight, boundaries, gather_rows.contiguous(), scatter_rows
     )
     ctx.input_rows = activation.shape[0]
 

@@ -3803,25 +3803,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         *,
         device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if (
-            not self._expert_device_cache.enabled
-            and self._packed_source is not None
-            and not hasattr(self, f"{key}_int8")
-        ):
+        if self._packed_source is not None and not hasattr(self, f"{key}_int8"):
             stream_to_device = getattr(self._packed_source, "get_slices_to_device", None)
             if callable(stream_to_device):
-                quantized = stream_to_device(
-                    self._packed_tensor_names[f"{key}_int8"],
-                    expert_indices,
-                    device=device,
-                )
-                scale = stream_to_device(
-                    self._packed_tensor_names[f"{key}_scale"],
-                    expert_indices,
-                    device=device,
-                    dtype=torch.float32,
-                )
-                return quantized, scale
+                if self._expert_device_cache.enabled:
+                    return self._quantized_expert_batch_cached_gather(key, expert_indices, device=device)
+                return self._stream_expert_rows(key, expert_indices, device=device)
         quantized_parts = []
         scale_parts = []
         hit_rows = 0
@@ -3862,6 +3849,15 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             )
         return torch.stack(quantized_parts, dim=0), torch.stack(scale_parts, dim=0)
 
+    def _stream_expert_rows(
+        self, key: str, expert_indices: list[int], *, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        read = self._packed_source.get_slices_to_device
+        return (
+            read(self._packed_tensor_names[f"{key}_int8"], expert_indices, device=device),
+            read(self._packed_tensor_names[f"{key}_scale"], expert_indices, device=device, dtype=torch.float32),
+        )
+
     def _quantized_expert_batch_gather(
         self,
         key: str,
@@ -3869,6 +3865,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         *,
         device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (
+            not hasattr(self, f"{key}_int8")
+            and callable(getattr(self._packed_source, "get_slices_to_device", None))
+        ):
+            return self._stream_expert_rows(key, expert_indices, device=device)
         return BatchedExpertGatherStrategy(enabled=True).gather(
             key=key,
             expert_indices=expert_indices,
