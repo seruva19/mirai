@@ -1471,6 +1471,8 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
             self.submissions: list[tuple[int, bool]] = []
             self.closed_count = 0
             self.release_gate: threading.Event | None = None
+            self.block_reap_until_gate = False
+            self.reap_blocked = threading.Event()
 
         def open_rolling(self, **_kwargs: object) -> object:
             return object()
@@ -1506,7 +1508,11 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
             _ = wait_min
             gate = self.release_gate
             if gate is not None and not gate.is_set():
-                gate.wait(timeout=0.005)
+                if self.block_reap_until_gate:
+                    self.reap_blocked.set()
+                    gate.wait(timeout=5.0)
+                else:
+                    gate.wait(timeout=0.005)
                 if not gate.is_set():
                     return []
             out: list[tuple[int, int]] = []
@@ -1585,13 +1591,12 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
     # 2b. Unrelated stalled in-flight read + registration barrier never strands a cancelled post-barrier ticket.
     bridge_stalled = _EdgeMockBridge(data)
     bridge_stalled.release_gate = threading.Event()
+    bridge_stalled.block_reap_until_gate = True
     ring_stalled = RollingIoUringMissRing(bridge=bridge_stalled, slot_count=2, slot_bytes=4096, device_id=22)
     try:
         stalled_buf = bytearray(4096)
         t_stalled = ring_stalled.submit(fd=10, offset=0, read_bytes=4096, target=memoryview(stalled_buf))
-        deadline = time.monotonic() + 2.0
-        while not bridge_stalled.submissions and time.monotonic() < deadline:
-            threading.Event().wait(0.002)
+        assert bridge_stalled.reap_blocked.wait(timeout=2.0) is True
         assert len(bridge_stalled.submissions) == 1
         reg_done: dict[str, object] = {}
 
@@ -1600,15 +1605,31 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
 
         stalled_reg_thread = threading.Thread(target=_run_stalled_reg, daemon=True)
         stalled_reg_thread.start()
-        threading.Event().wait(0.02)
+        deadline = time.monotonic() + 2.0
+        while ring_stalled._pending.qsize() < 1 and time.monotonic() < deadline:
+            threading.Event().wait(0.002)
+        assert ring_stalled._pending.qsize() >= 1
+
         cancelled_buf = bytearray(4096)
-        with pytest.raises(ValueError, match="must be in 1..4096"):
-            ring_stalled.read_batch_rolling(
-                [
-                    (10, 4096, 4096, 0, memoryview(cancelled_buf)),
-                    (10, 0, 8192, 0, memoryview(bytearray(4096))),
-                ]
-            )
+        batch_exc: list[BaseException] = []
+
+        def _run_failing_batch() -> None:
+            try:
+                ring_stalled.read_batch_rolling(
+                    [
+                        (10, 4096, 4096, 0, memoryview(cancelled_buf)),
+                        (10, 0, 8192, 0, memoryview(bytearray(4096))),
+                    ]
+                )
+            except BaseException as exc:
+                batch_exc.append(exc)
+
+        batch_thread = threading.Thread(target=_run_failing_batch, daemon=True)
+        batch_thread.start()
+        batch_thread.join(timeout=2.0)
+        assert not batch_thread.is_alive()
+        assert len(batch_exc) == 1 and isinstance(batch_exc[0], ValueError)
+
         bridge_stalled.release_gate.set()
         assert t_stalled.wait(timeout=2.0)[1] == 4096
         assert bytes(stalled_buf) == data[:4096]
