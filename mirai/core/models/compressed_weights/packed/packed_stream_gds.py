@@ -759,13 +759,15 @@ class KvikioGdsReader:
                 raise ValueError("GPUDirect Storage destination is on another CUDA device.")
             for start in range(0, len(planned), self.batch_depth):
                 wave = planned[start:start + self.batch_depth]
-                with self._batch_lock, ExitStack() as stack:
-                    if self._drain_failed:
-                        raise GdsUnavailableError("The cuFile batch queue could not be drained.")
+                with ExitStack() as stack:
                     self._check_speculation(cancelled)
-                    slots = [stack.enter_context(self._acquire_slot(index)) for _ in wave]
-                    self._check_speculation(cancelled)
-                    transfers.extend(self._read_batch_wave(wave, slots, target, consumer, cancelled))
+                    slots = stack.enter_context(self._acquire_slots(index, len(wave), wait=True))
+                    assert slots is not None
+                    with self._batch_lock:
+                        if self._drain_failed:
+                            raise GdsUnavailableError("The cuFile batch queue could not be drained.")
+                        self._check_speculation(cancelled)
+                        transfers.extend(self._read_batch_wave(wave, slots, target, consumer, cancelled))
         return transfers
 
     @staticmethod
@@ -823,21 +825,20 @@ class KvikioGdsReader:
             consumer = None if cpu else torch.cuda.current_stream(target)
             index = -1 if cpu else consumer.device.index
             with ExitStack() as stack:
+                self._check_speculation(cancelled)
+                slots = stack.enter_context(
+                    self._acquire_slots(index, len(planned), wait=wait)
+                )
+                if slots is None:
+                    yield None
+                    return
                 with self._batch_lock:
                     if self._drain_failed:
                         raise GdsUnavailableError("The cuFile batch queue could not be drained.")
                     self._check_speculation(cancelled)
-                    slots = stack.enter_context(
-                        self._acquire_slots(index, len(planned), wait=wait)
+                    transfers = self._read_batch_wave(
+                        planned, slots, target, consumer, cancelled, borrow_views=True
                     )
-                    if slots is not None:
-                        self._check_speculation(cancelled)
-                        transfers = self._read_batch_wave(
-                            planned, slots, target, consumer, cancelled, borrow_views=True
-                        )
-                if slots is None:
-                    yield None
-                    return
                 try:
                     yield transfers
                 finally:

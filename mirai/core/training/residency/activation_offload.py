@@ -551,9 +551,9 @@ class SelectiveActivationOffload:
                 nbytes=nbytes,
                 owner=self,
                 layer_index=layer_index,
-                # A deferred transfer must snapshot the saved version even
-                # when another view mutates the base before the copy starts.
-                source=source.clone() if self.defer_layers and self.view_replay else source,
+                # A deferred transfer must snapshot the saved version even when
+                # another alias mutates the tensor before the copy starts.
+                source=source.clone() if self.defer_layers else source,
             )
             self._shared_storages[key] = storage
             self._storages_by_layer.setdefault(layer_index, []).append(storage)

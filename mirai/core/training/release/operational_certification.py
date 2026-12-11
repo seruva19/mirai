@@ -48,6 +48,7 @@ _BEHAVIOR_STATE_KEYS = (
     "optimizer_identity",
     "scheduler_state",
     "rng_state",
+    "rng_version",
     "torch_rng_state",
     "skipped_steps",
     "consecutive_skipped_steps",
@@ -73,6 +74,13 @@ def _missing_state(payload: dict[str, Any]) -> set[str]:
         missing.add("global_step")
     if not isinstance(payload.get("rng_state"), (list, tuple)) or not payload["rng_state"]:
         missing.add("rng_state")
+    cfg = payload.get("config")
+    training_cfg = cfg.get("training") if isinstance(cfg, dict) else None
+    if isinstance(training_cfg, dict) and training_cfg.get("fp4_training_recipe", "off") != "off":
+        from mirai.core.training.objectives.fp4_training_recipe import RNG_VERSION
+
+        if type(payload.get("rng_version")) is not int or payload["rng_version"] != RNG_VERSION:
+            missing.add("rng_version")
     return missing
 
 

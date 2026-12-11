@@ -99,8 +99,9 @@ def load_compact_expert_adapter(
             ).reshape_as(module.lora_alpha)
         )
     if hasattr(module, "_expert_selection_active"):
-        module._expert_selection_active = bool(
-            (module.active_expert_mask < 1.0).any().item()
+        bound = getattr(module, "compact_expert_ids", lambda: None)()
+        module._expert_selection_active = (
+            bound is not None or bool((module.active_expert_mask < 1.0).any().item())
         )
 
 

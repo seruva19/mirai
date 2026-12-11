@@ -1216,8 +1216,9 @@ def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
                     ).reshape_as(module.active_expert_mask)
                 )
                 if hasattr(module, "_expert_selection_active"):
-                    module._expert_selection_active = bool(
-                        (module.active_expert_mask < 1.0).any().item()
+                    bound = getattr(module, "compact_expert_ids", lambda: None)()
+                    module._expert_selection_active = (
+                        bound is not None or bool((module.active_expert_mask < 1.0).any().item())
                     )
             if hasattr(module, "_alpha_value"):
                 module._alpha_value = float(

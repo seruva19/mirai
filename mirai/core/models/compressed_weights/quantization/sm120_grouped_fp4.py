@@ -123,9 +123,13 @@ _WEIGHT_ATOMS: WeakKeyDictionary = WeakKeyDictionary()
 
 def _weight_scale_atoms(scales, rows, columns, groups):
     # A storage owns at most one layout. Views and in-place updates must not alias
-    # a different scale matrix. Inference storage is immutable for its lifetime.
+    # a different scale matrix. Inference-mode tensors do not track _version across
+    # staging-buffer reuse, so skip caching to avoid stale scale atoms.
+    if scales.is_inference():
+        atoms, _ = grouped_scale_atoms(tuple(scales[g].reshape(rows, columns) for g in groups))
+        return atoms
     storage = scales.untyped_storage()
-    version = None if scales.is_inference() else scales._version
+    version = scales._version
     stream = torch.cuda.current_stream(scales.device).cuda_stream if scales.is_cuda else None
     key = (version, scales.storage_offset(), scales.shape, scales.stride(), scales.dtype,
            rows, columns, tuple(groups), stream)
@@ -534,7 +538,7 @@ class _GroupedFP8FP4Reference(torch.autograd.Function):
                 rows = inputs[start:stop]
                 k = int(rows.shape[1])
                 padded = torch.nn.functional.pad(rows, (0, (-k) % 32))
-                x_codes = quantize_microscaling(activation_format, padded, validate_finite=False)
+                x_codes = quantize_microscaling(activation_format, padded)
                 x = dequantize_microscaling(*x_codes, dtype=torch.float32, device=inputs.device)[:, :k]
                 weight = dequantize_microscaling(
                     codes[group], scales[group], global_scales[group], meta,

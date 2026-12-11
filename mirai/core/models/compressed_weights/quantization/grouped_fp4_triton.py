@@ -313,14 +313,16 @@ def prepare_persistent_tile_ends(ends, rows, out):
     return out
 
 
-def _validate_group_ends(ends, rows, max_group_rows):
+def _validate_group_ends(ends, rows, max_group_rows, *, persistent=False):
     if not ends.numel():
         if rows:
             raise ValueError("Nonempty packed projections require group ends.")
         return
     lengths = ends.diff(prepend=ends.new_zeros(1))
-    valid = ((ends >= 0) & (ends <= rows) & (lengths >= 0) & (lengths <= max_group_rows)).all()
-    message = "Packed group ends must be ordered, in bounds and respect max_group_rows."
+    valid = ((ends >= 0) & (ends <= rows) & (lengths >= 0)).all() & (ends[-1] == rows)
+    if not persistent or max_group_rows > 0:
+        valid = valid & (lengths <= max_group_rows).all()
+    message = "Packed group ends must be ordered, cover all rows, and respect max_group_rows."
     if ends.is_cuda:
         torch._assert_async(valid, message)
     elif not bool(valid):
@@ -400,7 +402,7 @@ def grouped_fp4_projection(
         or any(tensor.device != x.device for tensor in (codes, scales, global_scales, ends))
     ):
         raise ValueError("Grouped FP4 payload layout does not match the projection.")
-    _validate_group_ends(ends, x.shape[0], max_group_rows)
+    _validate_group_ends(ends, x.shape[0], max_group_rows, persistent=persistent)
     if out is None:
         result = x.new_empty((x.shape[0], columns))
     else:
@@ -513,7 +515,7 @@ def grouped_fp4_page_table_projection(
         or tile_ends.device != ends.device or not tile_ends.is_contiguous()
     ):
         raise ValueError("Grouped page-table FP4 tile ends must be a contiguous int32 group vector.")
-    _validate_group_ends(ends, x.shape[0], max_group_rows)
+    _validate_group_ends(ends, x.shape[0], max_group_rows, persistent=True)
     inputs = (x, table, ends) + (() if tile_ends is None else (tile_ends,))
     if output_workspace is None:
         inputs += (arena,)
@@ -572,7 +574,7 @@ def grouped_gguf_projection(
         or codes.device != x.device or ends.device != x.device
     ):
         raise ValueError("Grouped GGUF payload layout does not match the projection.")
-    _validate_group_ends(ends, x.shape[0], max_group_rows)
+    _validate_group_ends(ends, x.shape[0], max_group_rows, persistent=persistent)
     if out is None:
         result = x.new_empty((x.shape[0], columns))
     else:
@@ -624,7 +626,7 @@ def grouped_int4_projection(
         or any(tensor.device != x.device for tensor in (codes, scales, ends))
     ):
         raise ValueError("Grouped INT4 payload layout does not match the projection.")
-    _validate_group_ends(ends, x.shape[0], max_group_rows)
+    _validate_group_ends(ends, x.shape[0], max_group_rows, persistent=persistent)
     if out is None:
         result = x.new_empty((x.shape[0], columns))
     else:

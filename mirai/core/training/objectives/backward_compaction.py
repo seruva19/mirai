@@ -771,13 +771,18 @@ class _NativeGroupedGradient(torch.autograd.Function):
 
 
 def _unselected_squared_norm(x, dy, weight_dtype):
-    # For short routes tr((D D^T)(X X^T)) avoids an [out, in] product.
-    # A low-precision leaf rounds each product entry before norm reduction.
+    # For short routes tr((D D^T)(X X^T)) avoids an [out, in] product,
+    # falling back to tiled GEMM if catastrophic cancellation is detected.
     if x.shape[0] <= 64 and x.dtype == dy.dtype == weight_dtype and x.dtype in (
         torch.float32, torch.float64,
     ):
         d, a = dy.double(), x.double()
-        return ((d @ d.T) * (a @ a.T)).sum().clamp_min_(0)
+        gd, ga = d @ d.T, a @ a.T
+        prod = gd * ga
+        gram = prod.sum()
+        abs_sum = prod.abs().sum()
+        if abs_sum == 0 or (gram > 0 and abs_sum <= gram * 1e6):
+            return gram.clamp_min_(0)
     total = x.new_zeros((), dtype=torch.float64)
     for d in dy.split(_GROUPED_MATRIX_TILE, dim=1):
         for a in x.split(_GROUPED_MATRIX_TILE, dim=1):
