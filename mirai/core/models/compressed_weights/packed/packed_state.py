@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -1248,12 +1249,14 @@ def save_compressed_weights_packed_state(
     metadata: Mapping[str, str] | None = None,
     storage_alignment_bytes: int = 0,
     shard_roots: Sequence[tuple[Path | str, int]] | str | None = None,
+    straggler_replica_fraction: float = 0.0,
 ) -> Path:
     inventory, manifest = _packed_state_inventory(root)
     return save_compressed_weights_packed_tensors(
         path, dict(inventory), manifest, metadata=metadata,
         storage_alignment_bytes=storage_alignment_bytes,
         shard_roots=shard_roots,
+        straggler_replica_fraction=straggler_replica_fraction,
     )
 
 def save_compressed_weights_packed_tensors(
@@ -1264,6 +1267,7 @@ def save_compressed_weights_packed_tensors(
     metadata: Mapping[str, str] | None = None,
     storage_alignment_bytes: int = 0,
     shard_roots: Sequence[tuple[Path | str, int]] | str | None = None,
+    straggler_replica_fraction: float = 0.0,
 ) -> Path:
     try:
         from safetensors.torch import save_file
@@ -1394,6 +1398,25 @@ def save_compressed_weights_packed_tensors(
     if parsed_roots is not None:
         index_payload["shard_roots"] = [[str(root), weight] for root, weight in parsed_roots]
         index_payload["shard_locations"] = shard_locations
+        if float(straggler_replica_fraction) > 0.0 and len(parsed_roots) >= 2:
+            from mirai.core.models.compressed_weights.packed.packed_stream_layout import (
+                plan_straggler_replicas,
+            )
+
+            planned_replicas = plan_straggler_replicas(
+                shard_names,
+                root_assignments,
+                parsed_roots,
+                replica_budget_fraction=float(straggler_replica_fraction),
+            )
+            shard_replicas: dict[str, list[str]] = {}
+            for shard_name, replica_path in planned_replicas.items():
+                src_path = root_assignments[shard_name]
+                replica_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_path, replica_path)
+                shard_replicas[shard_name] = [str(replica_path.resolve())]
+            if shard_replicas:
+                index_payload["shard_replicas"] = shard_replicas
     index_path.write_text(json.dumps(index_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return index_path
 

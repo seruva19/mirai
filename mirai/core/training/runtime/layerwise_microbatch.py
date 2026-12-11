@@ -284,6 +284,8 @@ class LayerwiseBoundaryStore:
         codec: str = "bf16",
         vram_tail_layers: int = 0,
         budget_gib: float = 0.0,
+        joint_host_ram_budget_bytes: int = 0,
+        on_weight_cache_budget_change: Callable[[int], None] | None = None,
     ) -> None:
         if codec not in ALLOWED_LAYERWISE_BOUNDARY_CODECS:
             raise ValueError(f"Unsupported layerwise boundary codec {codec!r}.")
@@ -297,9 +299,21 @@ class LayerwiseBoundaryStore:
             if float(budget_gib) > 0.0
             else int(detect_cgroup_memory_max_bytes() * _DEFAULT_AUTO_BUDGET_FRACTION)
         )
+        self.joint_host_ram_budget_bytes = max(0, int(joint_host_ram_budget_bytes))
+        self._on_weight_cache_budget_change = on_weight_cache_budget_change
         self._slots: dict[tuple[int, int], _StoredBoundary] = {}
         self.peak_host_bytes: int = 0
         self.current_host_bytes: int = 0
+
+    def available_weight_cache_bytes(self) -> int:
+        """Return remaining host RAM available for weight caching under the joint cap."""
+        if self.joint_host_ram_budget_bytes <= 0:
+            return 0
+        return max(0, self.joint_host_ram_budget_bytes - self.current_host_bytes)
+
+    def _notify_weight_cache_budget(self) -> None:
+        if self.joint_host_ram_budget_bytes > 0 and callable(self._on_weight_cache_budget_change):
+            self._on_weight_cache_budget_change(self.available_weight_cache_bytes())
 
     def estimate_host_bytes_per_boundary(self, sample: torch.Tensor) -> int:
         numel = sample.numel()
@@ -369,6 +383,7 @@ class LayerwiseBoundaryStore:
         self.current_host_bytes += host_bytes
         if self.current_host_bytes > self.peak_host_bytes:
             self.peak_host_bytes = self.current_host_bytes
+        self._notify_weight_cache_budget()
 
     def pop(self, layer_idx: int, micro_idx: int) -> torch.Tensor:
         key = (int(layer_idx), int(micro_idx))
@@ -378,6 +393,7 @@ class LayerwiseBoundaryStore:
             if entry.scales is not None:
                 hb += entry.scales.numel() * entry.scales.element_size()
             self.current_host_bytes = max(0, self.current_host_bytes - hb)
+            self._notify_weight_cache_budget()
         if entry.event is not None:
             if entry.device.type == "cuda":
                 torch.cuda.current_stream(entry.device).wait_event(entry.event)
@@ -398,6 +414,115 @@ class LayerwiseBoundaryStore:
                 entry.event.synchronize()
         self._slots.clear()
         self.current_host_bytes = 0
+        self._notify_weight_cache_budget()
+
+
+@dataclass(frozen=True)
+class JointHostRamPlan:
+    """Cost-aware allocation splitting host RAM between boundary activations and weight cache."""
+
+    boundary_codec: str
+    retained_host_layers: int
+    recompute_layers: int
+    boundary_host_bytes: int
+    weight_cache_bytes: int
+    incremental_ssd_read_bytes: int
+    estimated_step_overhead_ms: float
+
+
+def plan_joint_host_ram_budget(
+    *,
+    total_host_ram_budget_bytes: int,
+    num_layers: int,
+    window: int,
+    boundary_bytes_bf16: int,
+    weight_working_set_bytes: int,
+    vram_tail_layers: int = 0,
+    boundary_bytes_int8: int | None = None,
+    ssd_bandwidth_gbps: float = 20.0,
+    recompute_ms_per_layer: float = 12.0,
+    compress_ms_per_boundary: float = 0.25,
+    allow_int8_codec: bool = False,
+    min_weight_cache_bytes: int = 0,
+) -> JointHostRamPlan:
+    """Choose the minimum-cost host RAM split between boundary activations and weight caching.
+
+    Evaluates retain, compress (when ``allow_int8_codec=True``), and boundary-recompute
+    trade-offs while strictly enforcing ``boundary_host_bytes + weight_cache_bytes <= total``.
+    """
+    total_budget = int(total_host_ram_budget_bytes)
+    layers_count = int(num_layers)
+    win = int(window)
+    bf16_bytes = int(boundary_bytes_bf16)
+    working_set = max(0, int(weight_working_set_bytes))
+    min_cache = max(0, int(min_weight_cache_bytes))
+    bw = float(ssd_bandwidth_gbps)
+    if total_budget <= 0:
+        raise ValueError("total_host_ram_budget_bytes must be > 0.")
+    if layers_count < 1 or win < 1:
+        raise ValueError("num_layers and window must be >= 1.")
+    if bf16_bytes < 0 or bw <= 0.0:
+        raise ValueError("boundary_bytes_bf16 must be >= 0 and ssd_bandwidth_gbps must be > 0.")
+    if min_cache > total_budget:
+        raise ValueError("min_weight_cache_bytes exceeds total_host_ram_budget_bytes.")
+
+    host_layers = max(0, layers_count - max(0, min(int(vram_tail_layers), layers_count)))
+    int8_bytes = (
+        int(boundary_bytes_int8)
+        if boundary_bytes_int8 is not None
+        else max(1, (bf16_bytes + 1) // 2 + (bf16_bytes // 128) * 4)
+    )
+    codecs: list[tuple[str, int, float]] = [("bf16", bf16_bytes, 0.0)]
+    if allow_int8_codec:
+        codecs.append(("int8_block256", int8_bytes, max(0.0, float(compress_ms_per_boundary))))
+
+    best: JointHostRamPlan | None = None
+    bytes_per_ms = bw * 1e6  # GB/s * 1e9 / 1e3 = bytes per millisecond
+    for codec_name, per_boundary_bytes, per_boundary_compress_ms in codecs:
+        for retained in range(host_layers, -1, -1):
+            recompute_layers = host_layers - retained
+            boundary_total = retained * win * per_boundary_bytes
+            if boundary_total + min_cache > total_budget:
+                continue
+            available_for_weights = total_budget - boundary_total
+            weight_cache_bytes = min(working_set, available_for_weights)
+            # If working set is smaller than minimum reserve, still respect available cap.
+            weight_cache_bytes = max(min_cache, weight_cache_bytes) if working_set >= min_cache else available_for_weights
+            weight_cache_bytes = min(weight_cache_bytes, available_for_weights)
+            incremental_ssd = max(0, working_set - weight_cache_bytes)
+            # Recomputing a dropped layer also re-reads weights not resident in host RAM.
+            recompute_miss_ratio = (
+                float(incremental_ssd) / float(working_set) if working_set > 0 else 0.0
+            )
+            recompute_ssd_bytes = int(
+                recompute_layers * (working_set / max(1, layers_count)) * recompute_miss_ratio
+            )
+            total_ssd_bytes = incremental_ssd + recompute_ssd_bytes
+            ssd_ms = float(total_ssd_bytes) / bytes_per_ms
+            recompute_ms = float(recompute_layers * win) * max(0.0, float(recompute_ms_per_layer))
+            compress_ms = float(retained * win) * per_boundary_compress_ms
+            overhead_ms = ssd_ms + recompute_ms + compress_ms
+            candidate = JointHostRamPlan(
+                boundary_codec=codec_name,
+                retained_host_layers=retained,
+                recompute_layers=recompute_layers,
+                boundary_host_bytes=boundary_total,
+                weight_cache_bytes=weight_cache_bytes,
+                incremental_ssd_read_bytes=total_ssd_bytes,
+                estimated_step_overhead_ms=overhead_ms,
+            )
+            if best is None or (
+                candidate.estimated_step_overhead_ms,
+                candidate.recompute_layers,
+                0 if candidate.boundary_codec == "bf16" else 1,
+            ) < (
+                best.estimated_step_overhead_ms,
+                best.recompute_layers,
+                0 if best.boundary_codec == "bf16" else 1,
+            ):
+                best = candidate
+    assert best is not None
+    return best
 
 
 def _capture_rng_state(device: torch.device) -> tuple[torch.Tensor, torch.Tensor | None]:

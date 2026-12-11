@@ -88,6 +88,89 @@ def plan_asymmetric_shard_roots(
     return assignment
 
 
+def plan_straggler_replicas(
+    shard_names: Sequence[str],
+    primary_assignments: Mapping[str, Path],
+    shard_roots: Sequence[tuple[Path | str, int]] | str,
+    *,
+    replica_budget_fraction: float = 0.05,
+    straggler_scores: Mapping[str, float] | None = None,
+) -> dict[str, Path]:
+    """Select up to 1-5% immutable straggler shards for secondary-root replication.
+
+    Shards placed on lower-weight (slower) roots or with higher explicit
+    ``straggler_scores`` are prioritized and replicated onto the highest-weight
+    alternate root so the dispatcher can route reads away from a busy drive.
+    """
+    fraction = float(replica_budget_fraction)
+    if fraction < 0.0 or fraction > 0.05:
+        raise ValueError(
+            f"straggler replica_budget_fraction must be in [0.0, 0.05], got {fraction}."
+        )
+    if fraction == 0.0 or not shard_names:
+        return {}
+    parsed = parse_shard_roots(shard_roots)
+    if len(parsed) < 2:
+        return {}
+    root_weights = {root.resolve(): weight for root, weight in parsed}
+    sorted_roots = sorted(parsed, key=lambda item: (-item[1], str(item[0])))
+    limit = max(1, int(len(shard_names) * fraction))
+    scores = straggler_scores or {}
+
+    def _rank_key(name: str) -> tuple[float, int, str]:
+        primary = primary_assignments.get(name)
+        primary_weight = root_weights.get(primary.parent.resolve(), 1) if primary is not None else 1
+        return (-float(scores.get(name, 0.0)), int(primary_weight), str(name))
+
+    ranked = sorted((str(name) for name in shard_names if str(name) in primary_assignments), key=_rank_key)
+    replicas: dict[str, Path] = {}
+    for name in ranked:
+        if len(replicas) >= limit:
+            break
+        primary_parent = primary_assignments[name].parent.resolve()
+        alternate = next(
+            (root for root, _weight in sorted_roots if root.resolve() != primary_parent),
+            None,
+        )
+        if alternate is not None:
+            replicas[name] = alternate / name
+    return replicas
+
+
+def load_packed_shard_replicas(path: Path) -> dict[str, tuple[Path, ...]]:
+    """Read optional secondary shard replica paths from a packed .index.json."""
+    if not path.is_file() or not path.name.endswith(".index.json"):
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    raw_replicas = payload.get("shard_replicas")
+    if not isinstance(raw_replicas, Mapping):
+        return {}
+    result: dict[str, tuple[Path, ...]] = {}
+    for raw_name, raw_paths in raw_replicas.items():
+        name = str(raw_name)
+        if Path(name).name != name or name in {".", ".."}:
+            raise ValueError("Packed-state shard replica names must be local filenames.")
+        if isinstance(raw_paths, (str, Path)):
+            entries = (raw_paths,)
+        elif isinstance(raw_paths, Sequence):
+            entries = tuple(raw_paths)
+        else:
+            continue
+        resolved: list[Path] = []
+        for entry in entries:
+            candidate = Path(str(entry))
+            if not candidate.is_absolute():
+                candidate = path.parent / candidate
+            if candidate.name != name:
+                raise ValueError(
+                    f"Packed-state shard_replicas entry for {name!r} must end with {name!r}."
+                )
+            resolved.append(candidate)
+        if resolved:
+            result[name] = tuple(resolved)
+    return result
+
+
 def resolve_indexed_shard_path(
     index_parent: Path,
     shard_name: str,

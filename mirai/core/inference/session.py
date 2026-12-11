@@ -25,8 +25,9 @@ import tempfile
 import time
 import wave
 import math
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import wraps
 from pathlib import Path
 from typing import Any, Sequence
@@ -1671,10 +1672,190 @@ class InferenceSession:
         return payload
 
 
+@dataclass(frozen=True)
+class ClipExpertRequest:
+    """One clip's routed token slice in a multi-clip inference queue."""
+
+    clip_id: str
+    timestep: float
+    tokens: torch.Tensor
+    expert_indices: torch.Tensor
+    expert_weights: torch.Tensor
+    conditioning: Any = None
+
+
+@dataclass(frozen=True)
+class CrossClipExpertAssignment:
+    """Per-clip token positions and routing slots assigned to one shared expert."""
+
+    clip_id: str
+    token_positions: torch.Tensor
+    slot_positions: torch.Tensor
+    route_weights: torch.Tensor
+
+
+@dataclass(frozen=True)
+class CrossClipExpertDispatch:
+    """Deduplicated cross-clip token group serviced by one expert weight load."""
+
+    expert_id: int
+    assignments: tuple[CrossClipExpertAssignment, ...]
+
+
+@dataclass(frozen=True)
+class CrossClipExpertUnionPlan:
+    """Bit-exact cross-clip expert request union across independent inference clips."""
+
+    union_experts: tuple[int, ...]
+    dispatches: tuple[CrossClipExpertDispatch, ...]
+    sequential_expert_loads: int
+    union_expert_loads: int
+    saved_expert_loads: int
+    dedup_ratio: float
+
+
+def build_cross_clip_expert_union(
+    requests: Sequence[ClipExpertRequest],
+) -> CrossClipExpertUnionPlan:
+    """Group routed tokens from independent clips by unique expert ID.
+
+    Independent clips may carry different timesteps, prompts, seeds, and
+    conditioning while sharing a single weight load per expert in the union.
+    """
+    if not requests:
+        return CrossClipExpertUnionPlan(
+            union_experts=(),
+            dispatches=(),
+            sequential_expert_loads=0,
+            union_expert_loads=0,
+            saved_expert_loads=0,
+            dedup_ratio=1.0,
+        )
+    seen_clip_ids: set[str] = set()
+    by_expert: dict[int, list[CrossClipExpertAssignment]] = {}
+    sequential_loads = 0
+    for req in requests:
+        cid = str(req.clip_id)
+        if cid in seen_clip_ids:
+            raise ValueError(f"Duplicate clip_id {cid!r} in cross-clip expert union.")
+        seen_clip_ids.add(cid)
+        if req.tokens.ndim != 2:
+            raise ValueError(f"Clip {cid!r} tokens must be 2D (T, D), got {tuple(req.tokens.shape)}.")
+        if req.expert_indices.ndim != 2 or req.expert_weights.shape != req.expert_indices.shape:
+            raise ValueError(
+                f"Clip {cid!r} expert_indices and expert_weights must share 2D shape (T, K)."
+            )
+        if req.expert_indices.shape[0] != req.tokens.shape[0]:
+            raise ValueError(f"Clip {cid!r} token count does not match routing table rows.")
+        indices_cpu = req.expert_indices.detach().to(device="cpu", dtype=torch.long)
+        unique_clip_experts = sorted({int(v) for v in indices_cpu.reshape(-1).tolist()})
+        sequential_loads += len(unique_clip_experts)
+        for expert_id in unique_clip_experts:
+            matches = (indices_cpu == expert_id).nonzero(as_tuple=False)
+            tok_pos = matches[:, 0].to(device=req.tokens.device, dtype=torch.long)
+            slot_pos = matches[:, 1].to(device=req.tokens.device, dtype=torch.long)
+            weights = req.expert_weights[tok_pos, slot_pos]
+            by_expert.setdefault(expert_id, []).append(
+                CrossClipExpertAssignment(
+                    clip_id=cid,
+                    token_positions=tok_pos,
+                    slot_positions=slot_pos,
+                    route_weights=weights,
+                )
+            )
+    union_experts = tuple(sorted(by_expert.keys()))
+    dispatches = tuple(
+        CrossClipExpertDispatch(expert_id=eid, assignments=tuple(by_expert[eid]))
+        for eid in union_experts
+    )
+    union_loads = len(union_experts)
+    saved = max(0, sequential_loads - union_loads)
+    dedup_ratio = float(sequential_loads) / float(max(1, union_loads)) if sequential_loads else 1.0
+    return CrossClipExpertUnionPlan(
+        union_experts=union_experts,
+        dispatches=dispatches,
+        sequential_expert_loads=sequential_loads,
+        union_expert_loads=union_loads,
+        saved_expert_loads=saved,
+        dedup_ratio=dedup_ratio,
+    )
+
+
+def execute_cross_clip_expert_union(
+    requests: Sequence[ClipExpertRequest],
+    run_expert: Callable[[int, torch.Tensor, tuple[str, ...], tuple[float, ...], tuple[Any, ...]], torch.Tensor],
+) -> tuple[dict[str, torch.Tensor], CrossClipExpertUnionPlan]:
+    """Execute one MoE layer across independent clips with one load per union expert.
+
+    Per-clip outputs are accumulated in canonical top-k slot order so floating-point
+    reduction is bit-exact with sequential per-clip execution regardless of union order.
+    """
+    plan = build_cross_clip_expert_union(requests)
+    req_by_id = {str(req.clip_id): req for req in requests}
+    # Store per-clip per-slot contributions (T, K, D_out) and sum across K canonically.
+    slot_buffers: dict[str, torch.Tensor | None] = {str(req.clip_id): None for req in requests}
+    for dispatch in plan.dispatches:
+        chunks: list[torch.Tensor] = []
+        row_clip_ids: list[str] = []
+        row_timesteps: list[float] = []
+        row_conds: list[Any] = []
+        slice_sizes: list[int] = []
+        for assignment in dispatch.assignments:
+            req = req_by_id[assignment.clip_id]
+            selected = req.tokens.index_select(0, assignment.token_positions)
+            n_rows = int(selected.shape[0])
+            chunks.append(selected)
+            slice_sizes.append(n_rows)
+            row_clip_ids.extend([assignment.clip_id] * n_rows)
+            row_timesteps.extend([float(req.timestep)] * n_rows)
+            row_conds.extend([req.conditioning] * n_rows)
+        stacked = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+        expert_out = run_expert(
+            dispatch.expert_id,
+            stacked,
+            tuple(row_clip_ids),
+            tuple(row_timesteps),
+            tuple(row_conds),
+        )
+        offset = 0
+        for assignment, n_rows in zip(dispatch.assignments, slice_sizes, strict=True):
+            req = req_by_id[assignment.clip_id]
+            out_slice = expert_out[offset : offset + n_rows]
+            offset += n_rows
+            buf = slot_buffers[assignment.clip_id]
+            if buf is None:
+                buf = torch.zeros(
+                    (req.tokens.shape[0], req.expert_indices.shape[1], out_slice.shape[-1]),
+                    dtype=out_slice.dtype,
+                    device=out_slice.device,
+                )
+                slot_buffers[assignment.clip_id] = buf
+            weighted = out_slice * assignment.route_weights.to(dtype=out_slice.dtype, device=out_slice.device).unsqueeze(-1)
+            buf[assignment.token_positions, assignment.slot_positions] = weighted
+    outputs: dict[str, torch.Tensor] = {}
+    for req in requests:
+        cid = str(req.clip_id)
+        buf = slot_buffers[cid]
+        if buf is None:
+            outputs[cid] = torch.zeros_like(req.tokens)
+        else:
+            acc = buf[:, 0]
+            for slot_idx in range(1, buf.shape[1]):
+                acc = acc + buf[:, slot_idx]
+            outputs[cid] = acc
+    return outputs, plan
+
+
 __all__ = [
+    "ClipExpertRequest",
+    "CrossClipExpertAssignment",
+    "CrossClipExpertDispatch",
+    "CrossClipExpertUnionPlan",
     "InferenceSession",
+    "build_cross_clip_expert_union",
     "decode_pipeline_media",
     "decode_pipeline_video",
+    "execute_cross_clip_expert_union",
     "_remux_input_audio",
     "resolve_inference_mode",
     "resolve_output_fps",

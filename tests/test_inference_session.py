@@ -1217,6 +1217,67 @@ class PagedInferenceLifecycleTests(unittest.TestCase):
         self.assertEqual(events, ["prepare", "prepare", "release"])
         self.assertTrue(session._base_placement_dirty)
 
+    def test_cross_clip_expert_union_deduplicates_loads_and_is_bit_exact(self) -> None:
+        from mirai.core.inference.session import (
+            ClipExpertRequest,
+            execute_cross_clip_expert_union,
+        )
+
+        torch.manual_seed(17)
+        num_experts = 6
+        dim = 8
+        weights = [torch.randn(dim, dim) for _ in range(num_experts)]
+
+        # Two independent clips with different timesteps, token counts, and conditioning scales.
+        req_a = ClipExpertRequest(
+            clip_id="clip_a",
+            timestep=0.85,
+            tokens=torch.randn(5, dim),
+            expert_indices=torch.tensor([[0, 2], [1, 3], [2, 0], [4, 1], [3, 2]], dtype=torch.long),
+            expert_weights=torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2], [0.9, 0.1]]),
+            conditioning=1.25,
+        )
+        req_b = ClipExpertRequest(
+            clip_id="clip_b",
+            timestep=0.20,
+            tokens=torch.randn(4, dim),
+            expert_indices=torch.tensor([[2, 4], [0, 1], [3, 5], [1, 0]], dtype=torch.long),
+            expert_weights=torch.tensor([[0.55, 0.45], [0.65, 0.35], [0.75, 0.25], [0.4, 0.6]]),
+            conditioning=0.75,
+        )
+
+        # Sequential per-clip baseline reference.
+        seq_outputs = {}
+        for req in (req_a, req_b):
+            slot_outs = torch.zeros((req.tokens.shape[0], 2, dim), dtype=req.tokens.dtype)
+            for t_idx in range(req.tokens.shape[0]):
+                for k_idx in range(2):
+                    eid = int(req.expert_indices[t_idx, k_idx].item())
+                    scale = float(req.conditioning) + 0.1 * float(req.timestep)
+                    val = (req.tokens[t_idx : t_idx + 1] @ weights[eid]) * scale
+                    slot_outs[t_idx, k_idx] = val[0] * req.expert_weights[t_idx, k_idx]
+            seq_outputs[req.clip_id] = slot_outs[:, 0] + slot_outs[:, 1]
+
+        loaded_experts: list[int] = []
+
+        def _run_expert(expert_id, stacked_tokens, clip_ids, timesteps, conds):
+            loaded_experts.append(expert_id)
+            scales = torch.tensor(
+                [float(c) + 0.1 * float(t) for c, t in zip(conds, timesteps, strict=True)],
+                dtype=stacked_tokens.dtype,
+                device=stacked_tokens.device,
+            ).unsqueeze(-1)
+            return (stacked_tokens @ weights[expert_id]) * scales
+
+        union_outputs, plan = execute_cross_clip_expert_union((req_a, req_b), _run_expert)
+        # Clip A uses 5 experts {0,1,2,3,4}, Clip B uses 6 experts {0,1,2,3,4,5} -> 11 sequential vs 6 union!
+        self.assertEqual(plan.sequential_expert_loads, 11)
+        self.assertEqual(plan.union_expert_loads, 6)
+        self.assertEqual(plan.saved_expert_loads, 5)
+        self.assertEqual(loaded_experts, [0, 1, 2, 3, 4, 5])
+        for cid in ("clip_a", "clip_b"):
+            torch.testing.assert_close(union_outputs[cid], seq_outputs[cid], rtol=1e-6, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -86,6 +86,7 @@ def export_compressed_weights_packed_state_from_config(
     rotation_device: str = "auto",
     rotation_max_workspace_gib: float = 2.0,
     shard_roots: str | None = None,
+    straggler_replica_fraction: float = 0.0,
 ) -> dict[str, Any]:
     if str(getattr(config.memory, "expert_input_scale_path", "")).strip():
         raise ValueError("Packed-state export does not support expert input scale artifacts.")
@@ -216,6 +217,7 @@ def export_compressed_weights_packed_state_from_config(
             ),
             metadata=artifact_metadata,
             shard_roots=shard_roots,
+            straggler_replica_fraction=straggler_replica_fraction,
         )
     return {
         "status": "ok",
@@ -257,6 +259,12 @@ def main() -> int:
         default=None,
         help="Optional comma-separated multi-SSD placement spec, e.g. /mnt/gen5:2,/data/gen4:1.",
     )
+    parser.add_argument(
+        "--straggler-replica-fraction",
+        type=float,
+        default=0.0,
+        help="Optional fraction (0.0-0.05) of straggler shards to replicate onto the fastest alternate root.",
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -270,6 +278,7 @@ def main() -> int:
         rotation_device=args.rotation_device,
         rotation_max_workspace_gib=args.rotation_max_workspace_gib,
         shard_roots=args.shard_roots,
+        straggler_replica_fraction=args.straggler_replica_fraction,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0

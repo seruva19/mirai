@@ -11,7 +11,7 @@ import queue
 import sys
 import threading
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -1504,3 +1504,84 @@ def stack_tensors(tensors: Sequence[Any]) -> Any:
     if len(tensors) == 1:
         return tensors[0]
     return torch.cat(tuple(tensors), dim=0)
+
+
+class ReplicaAwareDeviceDispatcher:
+    """Dynamic least-estimated-finish-time dispatcher over immutable shard replicas.
+
+    For shards replicated across two or more storage devices (e.g. a 1-5% straggler
+    set mirrored between a primary and secondary SSD), selects whichever candidate
+    minimizes ``(inflight_bytes[dev] + read_bytes) / bandwidth_gbps[dev]`` while
+    preserving bit-exact read semantics.
+    """
+
+    def __init__(self, device_bandwidth_gbps: Mapping[int, float] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._bw: dict[int, float] = {
+            int(dev): max(1e-3, float(bw))
+            for dev, bw in (device_bandwidth_gbps or {}).items()
+        }
+        self._inflight_bytes: dict[int, int] = {}
+        self._dispatches = 0
+        self._replica_redirects = 0
+
+    def set_device_bandwidth(self, device_id: int, bandwidth_gbps: float) -> None:
+        with self._lock:
+            self._bw[int(device_id)] = max(1e-3, float(bandwidth_gbps))
+
+    def select_and_reserve(
+        self,
+        candidates: Sequence[tuple[int, Path]],
+        read_bytes: int,
+    ) -> tuple[int, Path]:
+        if not candidates:
+            raise ValueError("Replica dispatcher requires at least one candidate (device_id, path).")
+        nbytes = max(1, int(read_bytes))
+        with self._lock:
+            best_idx = 0
+            best_score: tuple[float, float, int] | None = None
+            for idx, (dev_raw, _path) in enumerate(candidates):
+                dev = int(dev_raw)
+                bw = self._bw.get(dev, 1.0)
+                queued = self._inflight_bytes.get(dev, 0)
+                eta = float(queued + nbytes) / bw
+                score = (eta, -bw, idx)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_idx = idx
+            chosen_dev, chosen_path = int(candidates[best_idx][0]), candidates[best_idx][1]
+            self._inflight_bytes[chosen_dev] = self._inflight_bytes.get(chosen_dev, 0) + nbytes
+            self._dispatches += 1
+            if best_idx > 0:
+                self._replica_redirects += 1
+            return chosen_dev, chosen_path
+
+    def release(self, device_id: int, read_bytes: int) -> None:
+        dev = int(device_id)
+        nbytes = max(1, int(read_bytes))
+        with self._lock:
+            remaining = self._inflight_bytes.get(dev, 0) - nbytes
+            if remaining > 0:
+                self._inflight_bytes[dev] = remaining
+            else:
+                self._inflight_bytes.pop(dev, None)
+
+    @contextmanager
+    def dispatch(
+        self,
+        candidates: Sequence[tuple[int, Path]],
+        read_bytes: int,
+    ) -> Iterator[tuple[int, Path]]:
+        chosen_dev, chosen_path = self.select_and_reserve(candidates, read_bytes)
+        try:
+            yield chosen_dev, chosen_path
+        finally:
+            self.release(chosen_dev, read_bytes)
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "replica_dispatches": int(self._dispatches),
+                "replica_redirects": int(self._replica_redirects),
+                "replica_inflight_bytes": sum(self._inflight_bytes.values()),
+            }

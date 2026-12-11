@@ -956,3 +956,61 @@ def test_backward_oracle_plan_bitset_lookahead_and_asymmetric_eviction_order() -
     assert exec_metrics.backward_oracle_tail_layers == 2
     assert exec_metrics.backward_oracle_active_expert_reads == 4
     assert metrics_dict["diagnostics"]["backward_oracle_tail_layers"] == 2
+
+
+def test_joint_host_ram_budget_planner_and_dynamic_boundary_coupling() -> None:
+    from mirai.core.training.runtime.layerwise_microbatch import (
+        JointHostRamPlan,
+        plan_joint_host_ram_budget,
+    )
+
+    gib = 1024 ** 3
+    # Total host RAM = 64 GiB, weight working set = 48 GiB, 32 layers, M=4, 256 MiB BF16 boundary.
+    # Full BF16 boundaries need 32 * 4 * 0.25 GiB = 32 GiB -> leaves 32 GiB for weights (16 GiB SSD read).
+    # INT8 boundaries halve RAM to ~16 GiB -> leaves ~48 GiB for weights (0 SSD read!) at tiny compress cost.
+    plan_int8 = plan_joint_host_ram_budget(
+        total_host_ram_budget_bytes=64 * gib,
+        num_layers=32,
+        window=4,
+        boundary_bytes_bf16=256 * (1024 ** 2),
+        weight_working_set_bytes=48 * gib,
+        ssd_bandwidth_gbps=20.0,
+        allow_int8_codec=True,
+    )
+    assert isinstance(plan_int8, JointHostRamPlan)
+    assert plan_int8.boundary_codec == "int8_block256"
+    assert plan_int8.boundary_host_bytes + plan_int8.weight_cache_bytes <= 64 * gib
+    assert plan_int8.incremental_ssd_read_bytes < 2 * gib
+
+    # With allow_int8_codec=False, strictly keeps bit-exact BF16 and respects the joint cap.
+    plan_bf16 = plan_joint_host_ram_budget(
+        total_host_ram_budget_bytes=64 * gib,
+        num_layers=32,
+        window=4,
+        boundary_bytes_bf16=256 * (1024 ** 2),
+        weight_working_set_bytes=48 * gib,
+        ssd_bandwidth_gbps=20.0,
+        recompute_ms_per_layer=2.0,
+        allow_int8_codec=False,
+    )
+    assert plan_bf16.boundary_codec == "bf16"
+    assert plan_bf16.boundary_host_bytes + plan_bf16.weight_cache_bytes <= 64 * gib
+    assert plan_bf16.estimated_step_overhead_ms <= plan_bf16.incremental_ssd_read_bytes / (20.0 * 1e6) + plan_bf16.recompute_layers * 4 * 2.0 + 1e-6
+
+    # Dynamic coupling callback on LayerwiseBoundaryStore tracks remaining weight-cache bytes.
+    observed_budgets: list[int] = []
+    store = LayerwiseBoundaryStore(
+        num_layers=2,
+        window=1,
+        codec="bf16",
+        budget_gib=1.0,
+        joint_host_ram_budget_bytes=1024,
+        on_weight_cache_budget_change=observed_budgets.append,
+    )
+    assert store.available_weight_cache_bytes() == 1024
+    store.save(0, 0, torch.zeros((4, 8), dtype=torch.bfloat16))  # 64 bytes
+    assert store.available_weight_cache_bytes() == 960
+    _ = store.pop(0, 0)
+    assert store.available_weight_cache_bytes() == 1024
+    store.clear()
+    assert observed_budgets == [960, 1024, 1024]

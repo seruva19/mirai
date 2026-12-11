@@ -1127,3 +1127,103 @@ def test_exclusive_vram_scan_resistant_and_lifo_tail_host_cache() -> None:
     assert cache_tail.contains(k_tail)
     assert cache_tail.contains(k_hot_b)
     assert not cache_tail.contains(k_hot_a)
+
+
+def test_straggler_replica_export_load_and_dynamic_dispatch(tmp_path) -> None:
+    from mirai.core.models.compressed_weights.packed.packed_contract import (
+        COMPRESSED_WEIGHT_PACKED_STATE_SCHEMA_VERSION,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_state import (
+        save_compressed_weights_packed_tensors,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import (
+        ReplicaAwareDeviceDispatcher,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_stream_layout import (
+        load_packed_regions,
+        load_packed_shard_replicas,
+        plan_asymmetric_shard_roots,
+        plan_straggler_replicas,
+    )
+
+    root_gen5 = tmp_path / "gen5"
+    root_gen4 = tmp_path / "gen4"
+    spec = f"{root_gen5}:2,{root_gen4}:1"
+
+    # Reject replica fraction > 5%.
+    with pytest.raises(ValueError, match="0.05"):
+        plan_straggler_replicas(["a.safetensors"], {"a.safetensors": root_gen4 / "a.safetensors"}, spec, replica_budget_fraction=0.10)
+
+    # Plan 5% replicas across 20 shards -> exactly 1 shard from slow gen4 replicated to fast gen5.
+    names = [f"s{i:02d}.safetensors" for i in range(20)]
+    primary = plan_asymmetric_shard_roots(names, spec)
+    replicas = plan_straggler_replicas(names, primary, spec, replica_budget_fraction=0.05)
+    assert len(replicas) == 1
+    rep_name, rep_path = next(iter(replicas.items()))
+    assert primary[rep_name].parent == root_gen4
+    assert rep_path.parent == root_gen5
+
+    # Export with straggler_replica_fraction=0.05 creates bit-identical secondary copy and index metadata.
+    tensors = {
+        f"layer{i}.w": torch.arange(i * 8, (i + 1) * 8, dtype=torch.int32).reshape(2, 4)
+        for i in range(6)
+    }
+    manifest = {
+        "format": "mirai.compressed_weights.packed_state",
+        "schema_version": COMPRESSED_WEIGHT_PACKED_STATE_SCHEMA_VERSION,
+        "modules": {},
+    }
+    index_path = save_compressed_weights_packed_tensors(
+        tmp_path / "idx" / "model.safetensors",
+        tensors,
+        manifest,
+        shard_roots=spec,
+        straggler_replica_fraction=0.05,
+    )
+    _regions, primary_paths = load_packed_regions(index_path)
+    loaded_replicas = load_packed_shard_replicas(index_path)
+    assert len(loaded_replicas) == 1
+    for sname, rpaths in loaded_replicas.items():
+        assert len(rpaths) == 1
+        assert rpaths[0].is_file()
+        assert rpaths[0].read_bytes() == primary_paths[sname].read_bytes()
+
+    # Dynamic dispatcher routes away from congested primary Gen4 onto free Gen5 replica.
+    dispatcher = ReplicaAwareDeviceDispatcher(device_bandwidth_gbps={1: 7.0, 2: 14.0})
+    candidates = [(1, root_gen4 / "s0.safetensors"), (2, root_gen5 / "s0.safetensors")]
+    # Saturate device 1 (Gen4).
+    dispatcher.select_and_reserve([(1, root_gen4 / "busy.safetensors")], read_bytes=10_000_000)
+    with dispatcher.dispatch(candidates, read_bytes=1_000_000) as (chosen_dev, chosen_path):
+        assert chosen_dev == 2
+        assert chosen_path == root_gen5 / "s0.safetensors"
+    dispatcher.release(1, 10_000_000)
+    snap = dispatcher.snapshot()
+    assert snap["replica_redirects"] == 1
+    assert snap["replica_inflight_bytes"] == 0
+
+
+def test_johnson_two_stage_expert_order_minimizes_makespan() -> None:
+    import itertools
+    from mirai.core.moe.routing.dispatch import (
+        ExpertStageCost,
+        estimate_two_stage_makespan,
+        johnson_two_stage_expert_order,
+    )
+
+    items = (
+        ExpertStageCost(0, transfer_time=5.0, compute_time=2.0),
+        ExpertStageCost(1, transfer_time=1.0, compute_time=6.0),
+        ExpertStageCost(2, transfer_time=4.0, compute_time=4.0),
+        ExpertStageCost(3, transfer_time=3.0, compute_time=1.0),
+        ExpertStageCost(4, transfer_time=2.0, compute_time=5.0),
+        ExpertStageCost(5, transfer_time=6.0, compute_time=3.0),
+    )
+    costs = {item.expert_id: item for item in items}
+    johnson_order = johnson_two_stage_expert_order(items)
+    assert set(johnson_order) == set(costs.keys())
+    johnson_makespan = estimate_two_stage_makespan(johnson_order, costs)
+    optimal_makespan = min(
+        estimate_two_stage_makespan(perm, costs)
+        for perm in itertools.permutations(costs.keys())
+    )
+    assert johnson_makespan == pytest.approx(optimal_makespan)
