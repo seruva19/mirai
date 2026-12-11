@@ -3935,3 +3935,28 @@ def test_magi2_device_group_offsets_match_cpu_reference_bit_for_bit():
     y_dev.backward(grad_out)
     assert torch.equal(x_ref.grad, x_dev.grad)
 
+
+def test_unit_refiner_guidance_conditional_and_strict_paths():
+    from types import SimpleNamespace
+    from mirai.core.models.magi2_preview.refiner import Magi2RefineSettings, run_refine
+
+    results = []
+    for strict in (False, True):
+        pipeline = _StubRefinePipeline()
+        pipeline.options = SimpleNamespace(refiner_strict_parity=strict)
+        pipeline.cached_context = (torch.ones(2, 8), torch.zeros(2, 8))
+        calls = []
+
+        def forward(latent, context, calls=calls):
+            calls.append(float(context.mean()))
+            return torch.full_like(latent, calls[-1])
+
+        pipeline.refiner_forward = forward
+        results.append(run_refine(
+            pipeline=pipeline, refiner=_StubRefinerAssets(), base_latent=torch.zeros(4, 3, 4, 4),
+            settings=Magi2RefineSettings(steps=2, cfg_scale=1., shift=5., height=64,
+                                         width=64, noise_index=220, scheduler="unipc"),
+            prompt="a", negative_prompt="", seed=0, device="cpu",
+        ))
+        assert calls == ([1., 0.] if strict else [1.]) * 2
+    torch.testing.assert_close(*results, rtol=0, atol=0)

@@ -276,6 +276,8 @@ def accumulate_training_gradients(
         try:
             for micro_batch_index in range(int(grad_accum)):
                 batch = build_batch(micro_batch_index)
+                if fp4_accumulators is not None:
+                    streams.microbatch = micro_batch_index
                 if hybrid_fp4:
                     trainer.pipeline.set_hybrid_fp4_microbatch_seed(fp4_seed, micro_batch_index)
                 if callable(on_forward_started):

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from mirai.core.training.objectives.fp4_training_recipe import PhiloxDraw
+
 if TYPE_CHECKING:
     import torch
 
@@ -34,6 +36,15 @@ _BF16_MAGNITUDE_LUT_SIZE = 1 << 15
 
 
 if _triton is not None:
+    from mirai.core.training.optim.philox_adamw_triton import _philox
+
+    @_triton.jit
+    def _uniform(ptr, offsets, mask, base, microbatch, key0, key1, PHILOX: _tl.constexpr):
+        if PHILOX:
+            bits, _ = _philox(offsets.to(_tl.uint64) + base.to(_tl.uint64), microbatch, key0, key1)
+            return (bits >> 8).to(_tl.float32) * 5.960464477539063e-8
+        else:
+            return _tl.load(ptr + offsets, mask=mask, other=0.0).to(_tl.float32)
 
     @_triton.jit
     def _mxfp4_round_decode(value, row_scale, random):
@@ -84,9 +95,11 @@ if _triton is not None:
         rows_ptr,
         scale_ptr,
         random_ptr,
+        base, microbatch, key0, key1,
         prior_ptr,
         output_ptr,
         valid,
+        PHILOX: _tl.constexpr,
         HAS_PRIOR: _tl.constexpr,
         BLOCK: _tl.constexpr,
     ):
@@ -96,7 +109,7 @@ if _triton is not None:
 
         value = _tl.load(rows_ptr + offsets, mask=mask, other=0.0).to(_tl.float32)
         row_scale = _tl.load(scale_ptr + row, mask=mask, other=1.0).to(_tl.float32)
-        random = _tl.load(random_ptr + offsets, mask=mask, other=0.0).to(_tl.float32)
+        random = _uniform(random_ptr, offsets, mask, base, microbatch, key0, key1, PHILOX)
 
         decoded = _mxfp4_round_decode(value, row_scale, random)
         if HAS_PRIOR:
@@ -112,11 +125,13 @@ if _triton is not None:
         selected_id,
         scale_lut_ptr,
         random_ptr,
+        base, microbatch, key0, key1,
         prior_ptr,
         output_ptr,
         O: _tl.constexpr,
         I: _tl.constexpr,
         HAS_ROW: _tl.constexpr,
+        PHILOX: _tl.constexpr,
         HAS_PRIOR: _tl.constexpr,
         BM: _tl.constexpr,
     ):
@@ -148,7 +163,7 @@ if _triton is not None:
             .to(_tl.int32)
         )
         row_scale = _tl.load(scale_lut_ptr + magnitude_bits, mask=row_mask, other=1.0)
-        random = _tl.load(random_ptr + element_offsets, mask=element_mask, other=0.0)
+        random = _uniform(random_ptr, element_offsets, element_mask, base, microbatch, key0, key1, PHILOX)
         decoded = _mxfp4_round_decode(leaf, row_scale[:, None], random)
 
         if HAS_PRIOR:
@@ -163,11 +178,13 @@ if _triton is not None:
         dy_ptr,
         scale_lut_ptr,
         random_ptr,
+        base, microbatch, key0, key1,
         prior_ptr,
         output_ptr,
         K: _tl.constexpr,
         O: _tl.constexpr,
         I: _tl.constexpr,
+        PHILOX: _tl.constexpr,
         HAS_PRIOR: _tl.constexpr,
         BM: _tl.constexpr,
         BN: _tl.constexpr,
@@ -224,7 +241,7 @@ if _triton is not None:
             mask=row_mask,
             other=1.0,
         )
-        random = _tl.load(random_ptr + element_offsets, mask=element_mask, other=0.0)
+        random = _uniform(random_ptr, element_offsets, element_mask, base, microbatch, key0, key1, PHILOX)
         decoded = _mxfp4_round_decode(leaf, row_scale[:, None], random)
 
         if HAS_PRIOR:
@@ -240,14 +257,15 @@ if _triton is not None:
 def mxfp4_gradient_epilogue(
     rows: torch.Tensor,
     scale: torch.Tensor,
-    random: torch.Tensor,
+    random: torch.Tensor | PhiloxDraw,
     prior: torch.Tensor | None,
     *,
     valid: int,
 ) -> torch.Tensor:
     """Stochastically decode MXFP4 rows and optionally add prior FP32 values.
 
-    ``rows`` and ``random`` contain complete row-major 32-element blocks;
+    A Philox draw generates samples at global offsets. Explicit random tensors
+    support reference comparisons. Rows contain complete 32-element blocks and
     ``valid`` selects the output prefix for a ragged final block. ``scale``
     contains one positive, decoded E8M0 value per row. Input value checks and
     random-stream ownership remain with the caller.
@@ -256,6 +274,9 @@ def mxfp4_gradient_epilogue(
         _runtime()
         raise AssertionError("unreachable")
 
+    draw = random if isinstance(random, PhiloxDraw) else None
+    if draw is not None:
+        random = rows
     if not _torch.is_tensor(rows) or not _torch.is_tensor(scale) or not _torch.is_tensor(random):
         raise TypeError("MXFP4 epilogue rows, scale, and random must be tensors.")
     if prior is not None and not _torch.is_tensor(prior):
@@ -285,15 +306,18 @@ def mxfp4_gradient_epilogue(
     if capability < (8, 0):
         raise RuntimeError("MXFP4 Triton epilogue requires CUDA SM80 or newer.")
 
-    output = _torch.empty((valid,), dtype=_torch.float32, device=rows.device)
+    output = (prior if draw is not None and prior is not None else
+              _torch.empty((valid,), dtype=_torch.float32, device=rows.device))
     prior_ptr = rows if prior is None else prior
     _mxfp4_gradient_epilogue_kernel[(_triton.cdiv(valid, _BLOCK),)](
         rows,
         scale,
         random,
+        *((draw.offset, draw.microbatch, *draw.key) if draw is not None else (0, 0, 0, 0)),
         prior_ptr,
         output,
         valid,
+        PHILOX=draw is not None,
         HAS_PRIOR=prior is not None,
         BLOCK=_BLOCK,
         num_warps=4,
@@ -307,7 +331,7 @@ def mxfp4_dw_fused_k1_epilogue(
     dy: torch.Tensor,
     selected_id: int | None,
     scale_lut: torch.Tensor,
-    random: torch.Tensor,
+    random: torch.Tensor | PhiloxDraw,
     prior: torch.Tensor | None,
     output: torch.Tensor,
 ) -> torch.Tensor:
@@ -318,7 +342,7 @@ def mxfp4_dw_fused_k1_epilogue(
     and ``selected_id=None`` for an absent expert. Nonzero selected operands
     must be finite and have magnitudes in ``[2**-30, 2**30]``. ``scale_lut``
     is the canonical device FP32 table of length 32768 indexed by unsigned
-    BF16 magnitude bits. ``random`` and ``prior`` are flat expert-local slices;
+    BF16 magnitude bits. Explicit RNG tensors and ``prior`` are flat expert-local slices;
     ``output`` is a fresh contiguous ``[O, I]`` FP32 result slice.
 
     ``I`` must be divisible by 32 so each CTA owns complete canonical
@@ -330,6 +354,9 @@ def mxfp4_dw_fused_k1_epilogue(
         _runtime()
         raise AssertionError("unreachable")
 
+    draw = random if isinstance(random, PhiloxDraw) else None
+    if draw is not None:
+        random = scale_lut
     if not all(_torch.is_tensor(value) for value in (x, dy, scale_lut, random, output)):
         raise TypeError("Fused MXFP4 dW operands, LUT, RNG, and output must be tensors.")
     if prior is not None and not _torch.is_tensor(prior):
@@ -357,7 +384,7 @@ def mxfp4_dw_fused_k1_epilogue(
     numel = output_width * input_width
     if tuple(scale_lut.shape) != (_BF16_MAGNITUDE_LUT_SIZE,):
         raise ValueError("Fused MXFP4 scale LUT must have 32768 entries.")
-    if tuple(random.shape) != (numel,) or tuple(output.shape) != (output_width, input_width):
+    if (draw is None and tuple(random.shape) != (numel,)) or tuple(output.shape) != (output_width, input_width):
         raise ValueError("Fused MXFP4 RNG and output must match the expert-local [O, I] bank.")
     if prior is not None and tuple(prior.shape) != (numel,):
         raise ValueError("Fused MXFP4 prior must be a flat expert-local [O*I] slice.")
@@ -387,6 +414,7 @@ def mxfp4_dw_fused_k1_epilogue(
     output_storage = output.untyped_storage().data_ptr()
     if any(
         tensor.numel() and tensor.untyped_storage().data_ptr() == output_storage
+        and not (draw is not None and tensor is prior and tensor.data_ptr() == output.data_ptr())
         for tensor in tensors[:-1]
     ):
         raise ValueError("Fused MXFP4 dW output must use fresh storage.")
@@ -404,11 +432,13 @@ def mxfp4_dw_fused_k1_epilogue(
         0 if selected_id is None else selected_id,
         scale_lut,
         random,
+        *((draw.offset, draw.microbatch, *draw.key) if draw is not None else (0, 0, 0, 0)),
         prior_ptr,
         output,
         O=output_width,
         I=input_width,
         HAS_ROW=has_row,
+        PHILOX=draw is not None,
         HAS_PRIOR=prior is not None,
         BM=_FUSED_OUTPUT_ROWS,
         num_warps=4,
@@ -421,7 +451,7 @@ def mxfp4_dw_fused_block_epilogue(
     x: torch.Tensor,
     dy: torch.Tensor,
     scale_lut: torch.Tensor,
-    random: torch.Tensor,
+    random: torch.Tensor | PhiloxDraw,
     prior: torch.Tensor | None,
     output: torch.Tensor,
 ) -> torch.Tensor:
@@ -435,7 +465,7 @@ def mxfp4_dw_fused_block_epilogue(
     equivalent to the reference when every partial sum is exact.
 
     ``scale_lut`` is the canonical device FP32 table of length 32768 indexed
-    by unsigned BF16 magnitude bits. ``random`` and ``prior`` are flat
+    by unsigned BF16 magnitude bits. Explicit RNG tensors and ``prior`` are flat
     expert-local ``[O*I]`` slices, and ``output`` is a fresh contiguous
     ``[O, I]`` FP32 result. ``I`` must be divisible by 32 so each output row
     aligns with the canonical flat MXFP4 scale and RNG groups. Selection,
@@ -445,6 +475,9 @@ def mxfp4_dw_fused_block_epilogue(
         _runtime()
         raise AssertionError("unreachable")
 
+    draw = random if isinstance(random, PhiloxDraw) else None
+    if draw is not None:
+        random = scale_lut
     if not all(_torch.is_tensor(value) for value in (x, dy, scale_lut, random, output)):
         raise TypeError("Fused MXFP4 dW operands, LUT, RNG, and output must be tensors.")
     if prior is not None and not _torch.is_tensor(prior):
@@ -461,7 +494,7 @@ def mxfp4_dw_fused_block_epilogue(
     numel = output_width * input_width
     if tuple(scale_lut.shape) != (_BF16_MAGNITUDE_LUT_SIZE,):
         raise ValueError("Fused MXFP4 scale LUT must have 32768 entries.")
-    if tuple(random.shape) != (numel,) or tuple(output.shape) != (output_width, input_width):
+    if (draw is None and tuple(random.shape) != (numel,)) or tuple(output.shape) != (output_width, input_width):
         raise ValueError("Fused MXFP4 RNG and output must match the expert-local [O, I] bank.")
     if prior is not None and tuple(prior.shape) != (numel,):
         raise ValueError("Fused MXFP4 prior must be a flat expert-local [O*I] slice.")
@@ -491,6 +524,7 @@ def mxfp4_dw_fused_block_epilogue(
     output_storage = output.untyped_storage().data_ptr()
     if any(
         tensor.numel() and tensor.untyped_storage().data_ptr() == output_storage
+        and not (draw is not None and tensor is prior and tensor.data_ptr() == output.data_ptr())
         for tensor in tensors[:-1]
     ):
         raise ValueError("Fused MXFP4 dW output must use fresh storage.")
@@ -510,11 +544,13 @@ def mxfp4_dw_fused_block_epilogue(
         dy,
         scale_lut,
         random,
+        *((draw.offset, draw.microbatch, *draw.key) if draw is not None else (0, 0, 0, 0)),
         prior_ptr,
         output,
         K=reduction_rows,
         O=output_width,
         I=input_width,
+        PHILOX=draw is not None,
         HAS_PRIOR=prior is not None,
         BM=_FUSED_DW_OUTPUT_ROWS,
         BN=_ROW_WIDTH,

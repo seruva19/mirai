@@ -513,12 +513,15 @@ class Adapter(nn.Module):
         self.config = config
 
     def forward(self, tokens, coords, modality):
+        native = isinstance(tokens, tuple)
+        like = tokens[0] if native else tokens
         output_dtype = (torch.get_autocast_dtype("cuda")
-                        if tokens.is_cuda and torch.is_autocast_enabled("cuda") else tokens.dtype)
-        output = tokens.new_zeros((len(tokens), self.config.hidden_size), dtype=output_dtype)
+                        if like.is_cuda and torch.is_autocast_enabled("cuda") else like.dtype)
+        output = like.new_zeros((len(modality), self.config.hidden_size), dtype=output_dtype)
         for index, embedder in enumerate((self.video_embedder, self.audio_embedder, self.text_embedder)):
             mask = modality == index
-            output[mask] = embedder(tokens[mask, :embedder.in_features].float()).to(output_dtype)
+            rows = tokens[index] if native else tokens[mask]
+            output[mask] = embedder(rows[:, :embedder.in_features].float()).to(output_dtype)
         return output, self.rope(coords)
 
 
@@ -585,10 +588,11 @@ class AgnesDiT(nn.Module):
         self.block.gradient_checkpointing = bool(enabled)
 
     def forward(self, tokens, coords, modality, cu_seqlens):
-        if coords.shape != (len(tokens), 9) or modality.shape != (len(tokens),):
+        count = sum(map(len, tokens)) if isinstance(tokens, tuple) else len(tokens)
+        if coords.shape != (count, 9) or modality.shape != (count,):
             raise ValueError("invalid packed token metadata")
         bounds = cu_seqlens.tolist()
-        if len(bounds) < 2 or bounds[0] != 0 or bounds[-1] != len(tokens) or any(a >= b for a, b in zip(bounds, bounds[1:])):
+        if len(bounds) < 2 or bounds[0] != 0 or bounds[-1] != count or any(a >= b for a, b in zip(bounds, bounds[1:])):
             raise ValueError("cu_seqlens must delimit nonempty packed samples")
         if ((modality < 0) | (modality > 2)).any():
             raise ValueError("invalid modality")
@@ -601,7 +605,7 @@ class AgnesDiT(nn.Module):
         x, rope = self.adapter(tokens, coords, modality)
         x = x.to(self.config.params_dtype)[dispatcher.permute_mapping]
         x = self.block(x, rope, dispatcher, cu_seqlens)[dispatcher.inv_permute_mapping]
-        output = x.new_zeros((len(tokens), max(self.config.video_in_channels, self.config.audio_in_channels)))
+        output = x.new_zeros((count, max(self.config.video_in_channels, self.config.audio_in_channels)))
         for index, norm, projection in ((0, self.final_norm_video, self.final_linear_video), (1, self.final_norm_audio, self.final_linear_audio)):
             mask = modality == index
             output[mask, :projection.out_features] = projection(norm(x[mask].float())).to(output.dtype)

@@ -137,8 +137,11 @@ def _decode_e4m3(codes: "torch.Tensor") -> "torch.Tensor":
 
 def _encode_e8m0(scale: "torch.Tensor") -> "torch.Tensor":
     # Decode scale rounds upward so the block maximum remains representable.
-    exponent = torch.ceil(torch.log2(scale.float().clamp(min=2.0 ** -127)))
-    return (exponent.clamp(-127, 127) + 127).to(torch.uint8)
+    value = scale.float().clamp(min=2.0 ** -127)
+    exponent = torch.ceil(torch.log2(value)).clamp(-127, 127)
+    # log2 can round a value just above a power of two to the integer exponent.
+    exponent = exponent + (torch.exp2(exponent) < value)
+    return (exponent.clamp_max(127) + 127).to(torch.uint8)
 
 
 def _decode_e8m0(codes: "torch.Tensor") -> "torch.Tensor":

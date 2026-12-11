@@ -570,3 +570,20 @@ class ExpertTensorLoRAExecutorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_single_expert_cast_owns_only_one_matrix():
+    owner = _Experts()
+    _attach(owner, "w1")
+    executor = ExpertTensorLoRAExecutor()
+    x = torch.randn(4, 5, requires_grad=True)
+    weight, a, b, scale = executor._parts(owner, "w1", x, 2)
+    assert weight.untyped_storage().nbytes() == 7 * 5 * x.element_size()
+    dense = owner.parametrizations.w1.original.float()
+    expected = x @ dense[2].T + ((x @ a[2].T) @ b[2].T) * scale
+    actual = executor.linear(owner, "w1", x, 2)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    adapter = owner.parametrizations.w1[0]
+    targets = (x, adapter.lora_a, adapter.lora_b)
+    gradients = [torch.autograd.grad(result.square().sum(), targets) for result in (actual, expected)]
+    torch.testing.assert_close(*gradients, rtol=0, atol=0)

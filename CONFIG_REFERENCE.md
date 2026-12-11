@@ -492,6 +492,11 @@ the graph owner and paged arena are released before the separate refiner
 checkpoint is loaded, and the refiner executes eagerly outside CUDA graph
 capture.
 
+MAGI-2 `model.params.family_params.refiner_strict_parity` is a boolean
+(default `false`). At refiner CFG scale 1, the conditional prediction is used
+directly. Set this option to `true` for bitwise replay of the two-branch
+subtraction and addition, including their floating-point rounding.
+
 The separate experimental MAGI-2 `refiner_cuda_graph` family parameter accepts
 `"off"` (default), `"resident"`, or `"staged"`. Both graph modes require
 CUDA and `refiner_weight_quantization = "none"`, and reject refiner block
@@ -3117,22 +3122,26 @@ The experimental `*_grad` modes approximate per-microbatch parameter gradients. 
 backward, gradients are quantized with stochastic E2M1 rounding in 32-element
 MXFP4 or 16-element NVFP4 blocks and accumulated in a separate FP32 buffer.
 Reconstruction and accumulation use bounded block-aligned chunks; the NVFP4
-global scale covers the whole parameter gradient. A full padded random draw
-preserves the reference stream and element order. The buffer is converted once
+global scale covers the whole parameter gradient. Philox4x32-10 generates
+uniforms from the step seed, parameter index, microbatch index and absolute
+row-major element offset. Tile boundaries do not affect the draw. Each
+microbatch updates the training window in place. The buffer is converted once
 to the parameter dtype when handed to the optimizer. Non-finite inputs, FP32
 accumulation overflow, or overflow at that final conversion discard the window
 and follow `non_finite_grad_policy`.
 Only whole optimizer-step checkpoints are supported; the configured seed,
 completed step and skipped-step count determine the named per-parameter random
-streams on resume without consuming the model's RNG stream.
+streams on resume without consuming the model's RNG stream. All FP4 recipes
+require integer `rng_version = 2` in the checkpoint. Missing, version 1 and
+unknown RNG versions require a new run.
 
 For supported native LRMoE selected-expert projections, the accumulator
 assembles row-major dW tiles into bounded, block-aligned chunks across tile
 boundaries. The trusted production MXFP4 path computes each 32-value E8M0 scale
-and quantizes its chunk in one pass; the global named random draw retains the
-reference shape and stream, with its counter committed only after finite tile
-production completes. Raw non-finite tiles and producer failures do not advance
-that counter; overflow after FP32 accumulation retains the completed draw.
+and quantizes its chunk in one pass. Each named draw advances only after
+finite accumulation. Producer failures and overflow discard the training
+window. Standalone retryable accumulators keep a rollback copy when updating
+an existing buffer.
 NVFP4 retains its first pass for the tensorwise global scale and a second pass
 that recomputes and checks block maxima. Generic replayable producers keep the
 two-pass replay-divergence contract. Both paths update the FP32 buffer without
@@ -3253,11 +3262,20 @@ The CUDA grouped path bounds explicit scoring, selected-index, packed-operand,
 cast/gather and matrix-product staging to 64 MiB per projection. Scoring ranks
 rows in bounded chunks when a full score sort does not fit, preserving stable
 score order across chunks. Its limit does not include saved activations, the
-dense parameter-gradient result, other
+parameter-gradient result, other
 autograd tensors, the CUDA allocator, or PyTorch sort and GEMM workspace. A
 single unsupported scoring geometry is rejected rather than exceeding the
 staging limit. Grouped backward supports first-order gradients only. Saved
 activations and dense gradients can still dominate peak memory.
+
+For a single microbatch and one use per native bank, selected-expert AdamW
+and Muon (including their low-bit or adaptive variants) store only
+`[selected, out, in]` gradient rows. Clipping and norm telemetry include
+unselected rows via a Gram trace for short FP32/FP64 routes and bounded
+matrix tiles for longer routes or rounded low-precision products. Reduction
+order can change the last bits of the norm. Reused projections, multiple
+microbatches, active training policies and other optimizers retain dense
+gradients. FP4 recipes use their own accumulator.
 
 `lrmoe` requires `model.params.moe_expert_backend="loop"`,
 `memory.moe_expert_autograd="standard"`, `memory.moe_routed_gemm="disabled"`,

@@ -856,34 +856,42 @@ class LightVAEDecoder(nn.Module):
             param = self.conv2.weight
             mean = self.latent_mean.to(device=param.device, dtype=torch.float32)
             std = self.latent_std.to(device=param.device, dtype=torch.float32)
-            z = (latents.to(device=param.device, dtype=torch.float32) * std + mean).to(param.dtype)
-            x = self.conv2(z)
+            if expected_frames is not None and expected_frames <= 0:
+                raise ValueError("expected_frames must be positive.")
+            limit = min(t_full, expected_frames or t_full)
+            # Conv3d may change reduction order if its temporal extent changes.
+            # Keep the projected latent sequence on the host during decoding.
+            z = latents.to(device=param.device, dtype=torch.float32)
+            projected = self.conv2((z * std + mean).to(param.dtype)).cpu()
+            del z
             feat_cache: list[Any] = [None] * _count_causal_conv3d(self.decoder)
-            decoded_chunks: list[torch.Tensor] = []
+            video = None
+            written = 0
             for i in range(t_lat):
-                feat_idx = [0]
-                decoded_chunks.append(
-                    self.decoder(
-                        x[:, :, i : i + 1],
-                        feat_cache=feat_cache,
-                        feat_idx=feat_idx,
-                        first_chunk=(i == 0),
+                x = projected[:, :, i:i + 1].to(param.device)
+                chunk = self.decoder(x, feat_cache=feat_cache, feat_idx=[0], first_chunk=i == 0)
+                chunk = _unpatchify_2x2(chunk[:, :, :limit - written]).float().clamp_(-1, 1)
+                b, c, t, h, w = chunk.shape
+                if ((target_height is not None and h != h_full)
+                        or (target_width is not None and w != w_full)):
+                    chunk = F.interpolate(
+                        chunk.transpose(1, 2).reshape(b * t, c, h, w),
+                        size=(h_full, w_full), mode="bilinear", align_corners=False,
+                    ).reshape(b, t, c, h_full, w_full).transpose(1, 2)
+                if video is None:
+                    video = torch.empty(
+                        (b, c, limit, *chunk.shape[-2:]), dtype=chunk.dtype,
+                        device="cpu", pin_memory=chunk.is_cuda,
                     )
-                )
-            video = _unpatchify_2x2(torch.cat(decoded_chunks, dim=2)).float().clamp(-1.0, 1.0)
-            if (target_height is not None and int(video.shape[-2]) != h_full) or (
-                target_width is not None and int(video.shape[-1]) != w_full
-            ):
-                b, c, t, _, _ = video.shape
-                resized = F.interpolate(
-                    video.transpose(1, 2).reshape(b * t, c, video.shape[-2], video.shape[-1]),
-                    size=(h_full, w_full),
-                    mode="bilinear",
-                    align_corners=False,
-                )
-                video = resized.reshape(b, t, c, h_full, w_full).transpose(1, 2).contiguous()
-            if expected_frames is not None:
-                video = trim_video_frames(video, expected_frames)
+                video[:, :, written:written + t].copy_(chunk, non_blocking=chunk.is_cuda)
+                written += t
+                del chunk, x
+                if written == limit:
+                    break
+            if video is None or written != limit:
+                raise ValueError("LightVAE output does not match the temporal stride.")
+            if param.is_cuda:
+                torch.cuda.current_stream(param.device).synchronize()
             return video
 
         assert self.in_proj is not None and self.out_conv is not None

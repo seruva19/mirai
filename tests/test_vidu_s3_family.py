@@ -667,3 +667,105 @@ def test_real_session_constructor_surviving_trainer_guard_and_review_regressions
     out_with_ctx = pipe.refine_inference_latent(base_latent=lr, request=req, seed=42, device="cpu")
     out_direct = pipe.refine_inference_latent(base_latent=lr, request=req, seed=42, device="cpu")
     torch.testing.assert_close(out_with_ctx, out_direct, rtol=0, atol=0)
+
+
+def test_cached_values_own_compact_storage():
+    model = ViduS3MoEBackbone(_toy_backbone_cfg(gemm_backend="bf16", tp_size=1),
+                              dtype=torch.float32).eval()
+    frame = torch.randn(1, 4, 1, 2, 2)
+    cache = model.prefill_editing([frame], torch.randn(1, 1, 64))
+    first = model.forward_chunk(frame, frame, 1., cache=cache, frame_index=0)
+    values = [pair[1] for pair in cache._source_kv + cache.caption_kv + cache.reference_kv]
+    repeated = model.forward_chunk(frame, frame, 1., cache=cache, frame_index=0, commit_kv=True)
+    torch.testing.assert_close(first, repeated, rtol=0, atol=0)
+    values.extend(history[0][1] for history in cache.history)
+    for value in values:
+        assert value.is_contiguous()
+        assert value.untyped_storage().nbytes() == value.numel() * value.element_size()
+
+
+def test_loaded_smoothing_shares_row_quantization(monkeypatch):
+    from mirai.core.models.vidu_s3 import ops
+    from mirai.core.models.vidu_s3.checkpoints import _validate_and_assign_state
+
+    linear = ops.TP4EmulatedW4A8Linear(32, 16)
+    grouped = ops.TP4EmulatedGroupedW4A8MLP(32, 64, 3)
+    for model in (linear, grouped):
+        state = {k: t.clone() for k, t in model.state_dict().items()}
+        _validate_and_assign_state(model, state)
+        model._apply(lambda t: t.clone())
+        parts = model._smooth_projections()
+        assert len({part.inv_smooth.data_ptr() for part in parts}) == 1
+    x = torch.randn(4, 32)
+    reference = linear.forward_reference(x)
+    calls = []
+    quantize = ops.dynamic_quantize_activation_int8
+
+    def counted(*args):
+        calls.append(True)
+        return quantize(*args)
+
+    monkeypatch.setattr(ops, "dynamic_quantize_activation_int8", counted)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(torch, "equal", lambda *_: pytest.fail("unexpected equality check"))
+        result = linear(x)
+        grouped._quantize_shared_fc1(x, torch.tensor([0, 1, 1, 2]))
+    assert len(calls) == 2
+    torch.testing.assert_close(reference, result, rtol=0, atol=0)
+    state = {k: t.clone() for k, t in linear.state_dict().items()}
+    state["shards.3.inv_smooth"].mul_(2)
+    _validate_and_assign_state(linear, state)
+    calls.clear()
+    linear(x)
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize("batch,frames", [(1, 8), (2, 7)])
+@torch.no_grad()
+def test_lightvae_streams_causal_chunks_and_trims_padding(batch, frames):
+    from mirai.core.models.vidu_s3 import vae
+
+    torch.manual_seed(112)
+    model = LightVAEDecoder(latent_channels=4)
+    model._uses_full_lightvae = True
+    model.conv2 = vae._CausalConv3d(4, 4, 1)
+    model.decoder = vae._WanDecoder3d(dim=4, z_dim=4, num_res_blocks=1)
+    model.eval()
+    latent = torch.randn(batch, 4, 4, 2, 3)
+    x = model.conv2(latent * model.latent_std + model.latent_mean)
+    cache = [None] * vae._count_causal_conv3d(model.decoder)
+    chunks = [model.decoder(row, feat_cache=cache, feat_idx=[0], first_chunk=i == 0)
+              for i, row in enumerate(x.split(1, dim=2))]
+    dense = vae._unpatchify_2x2(torch.cat(chunks, 2)).float().clamp(-1, 1)
+    resized = torch.nn.functional.interpolate(
+        dense.transpose(1, 2).reshape(-1, 3, 32, 48), (27, 39), mode="bilinear", align_corners=False,
+    ).reshape(batch, -1, 3, 27, 39).transpose(1, 2)
+    result = model.decode(latent, expected_frames=frames, target_height=27, target_width=39)
+    assert result.device.type == "cpu" and result.is_contiguous()
+    torch.testing.assert_close(result, resized[:, :, :frames], rtol=0, atol=0)
+    torch.testing.assert_close(model.decode(latent), dense, rtol=0, atol=0)
+
+
+def test_staged_encoder_offload_follows_last_reference(monkeypatch):
+    pipe = ViduS3Pipeline(model_path=".", dtype=torch.float32)
+    _attach_toy_assets(pipe)
+    events = []
+    encoder = pipe.assets.video_encoder
+    encode = encoder.encode_reference_image
+
+    def reference(image):
+        events.append("reference")
+        return encode(image)
+
+    monkeypatch.setattr(encoder, "encode_reference_image", reference)
+    monkeypatch.setattr(pipe.assets, "offload_video_encoder", lambda: events.append("offload"))
+    request = InferenceConditioningRequest(
+        task=VIDEO_TO_VIDEO, input_video=torch.rand(1, 3, 9, 16, 16),
+        reference_images=(torch.rand(1, 3, 16, 16),) * 2,
+        denoising_strength=1., frame_count=9, height=16, width=16,
+    ).validate()
+    resident = pipe.prepare_inference_conditioning(request)
+    pipe.release_base_transformer()
+    staged = pipe.prepare_inference_conditioning(request)
+    assert events == ["reference"] * 4 + ["offload"]
+    torch.testing.assert_close(resident.source_latent, staged.source_latent, rtol=0, atol=0)

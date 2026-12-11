@@ -174,12 +174,12 @@ class AgnesRhymeFlowEvaluator:
         per_frame = (int(video.shape[3]) // 2) * (int(video.shape[4]) // 2)
         video_count = int(video.shape[2]) * per_frame
         video_indices = [frame * per_frame + offset for frame in frames for offset in range(per_frame)]
-        indices = torch.tensor(video_indices + list(range(video_count, len(packed.tokens))),
+        indices = torch.tensor(video_indices + list(range(video_count, len(packed.modalities))),
                                device=video.device, dtype=torch.long)
         active_modality = packed.modalities.index_select(0, indices)
         full_dispatcher = ModalityDispatcher(packed.modalities)
         dispatcher = ModalityDispatcher(active_modality)
-        all_hidden, rope = model.adapter(packed.tokens, packed.coordinates, packed.modalities)
+        all_hidden, rope = model.adapter(packed.native_tokens, packed.coordinates, packed.modalities)
         all_hidden = all_hidden.to(model.config.params_dtype)
         x = all_hidden.index_select(0, indices)[dispatcher.permute_mapping]
         previous = self.cache.get(branch)

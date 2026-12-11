@@ -19,6 +19,7 @@ from safetensors.torch import load_file, save_file
 
 from .backbone import ViduS3BackboneConfig, ViduS3MoEBackbone
 from .ops import (
+    _SharedSmoothing,
     deshard_tp4_column,
     deshard_tp4_expert_fc1,
     deshard_tp4_expert_fc2,
@@ -290,11 +291,8 @@ def _validate_and_assign_state(
             if rank is not None:
                 if source.ndim == len(target.shape) + 1 and rank < source.shape[0]:
                     source = source[rank]
-                elif pub_key.endswith(".inv_smooth") and tuple(source.shape) == tuple(target.shape):
-                    # Published column-split W4A8 projections share unsharded inv_smooth across TP ranks.
-                    if not preserve_mmap:
-                        source = source.clone()
-                else:
+                # Published column-split projections can share one unsharded inv_smooth.
+                elif not (pub_key.endswith(".inv_smooth") and source.shape == target.shape):
                     raise ViduS3CheckpointError(
                         f"Published TP tensor '{pub_key}' shape {tuple(source.shape)} "
                         f"cannot supply rank {rank} for '{full_key}' ({tuple(target.shape)})."
@@ -347,7 +345,19 @@ def _validate_and_assign_state(
         raise ViduS3CheckpointError(
             f"Checkpoint is missing {len(missing)} required tensor(s) (first: {sample})."
         )
+    _intern_smoothing(module)
     return loaded
+
+
+def _intern_smoothing(module: torch.nn.Module) -> None:
+    for child in module.modules():
+        if isinstance(child, _SharedSmoothing):
+            child.intern_smoothing()
+
+
+def _export_tensor(name: str, tensor: torch.Tensor) -> torch.Tensor:
+    # Safetensors requires disjoint storage for separately named rank buffers.
+    return tensor.detach().to(device="cpu", copy=name.endswith("inv_smooth")).contiguous()
 
 
 def _load_keys_from_spec(
@@ -433,8 +443,8 @@ def materialize_block_to_disk_shard(
     shard_path.parent.mkdir(parents=True, exist_ok=True)
     entries = _iter_residency_tensors(block)
     payload = {
-        f"tensor_{index:06d}": tensor.detach().to(device="cpu").contiguous()
-        for index, (_, _, _, tensor) in enumerate(entries)
+        f"tensor_{index:06d}": _export_tensor(name, tensor)
+        for index, (_, name, _, tensor) in enumerate(entries)
     }
     tmp_path = shard_path.with_name(f".{shard_path.name}.tmp-{os.getpid()}")
     try:
@@ -452,6 +462,7 @@ def materialize_block_to_disk_shard(
             owner._parameters[name] = torch.nn.Parameter(tensor, requires_grad=False)
         else:
             owner._buffers[name] = tensor
+    _intern_smoothing(block)
     gc.collect()
     return shard_path
 
@@ -531,6 +542,7 @@ def load_vidu_s3_backbone(
                             owner._parameters[name] = torch.nn.Parameter(tensor, requires_grad=False)
                         else:
                             owner._buffers[name] = tensor
+                    _intern_smoothing(block)
                     continue
             block_keys = [f"{prefix}{rel}" for rel in block.state_dict().keys()]
             block_tensors = _load_keys_from_spec(spec, block_keys, shard_stack=shard_stack, shard_handles=shard_handles)
@@ -589,7 +601,7 @@ def save_vidu_s3_checkpoint(
         encoding="utf-8",
     )
 
-    state = {k: v.detach().to(device="cpu").contiguous() for k, v in model.state_dict().items()}
+    state = {k: _export_tensor(k, v) for k, v in model.state_dict().items()}
     if not sharded:
         save_file(state, str(root / "model.safetensors"))
         return root

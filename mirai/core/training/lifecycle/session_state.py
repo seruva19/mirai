@@ -192,6 +192,10 @@ def build_checkpoint_payload(
             "model_component_id": str(model_component_id),
         },
     }
+    if getattr(config.training, "fp4_training_recipe", "off") != "off":
+        from mirai.core.training.objectives.fp4_training_recipe import RNG_VERSION
+
+        payload["rng_version"] = RNG_VERSION
     if optimizer_result is not None:
         from mirai.core.training.lifecycle.resume_validation import (
             optimizer_implementation_identity,

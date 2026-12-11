@@ -136,6 +136,7 @@ class ViduS3Pipeline(NativeVideoPipeline):
             text_quantization=str(self.options.get("text_encoder_weight_quantization", "none")),
         )
 
+        self._base_released = False
         self._residency_strategy: str = "disabled"
         self._stream_disk_direct_shards: bool = False
         self._blocks_to_swap: int = 0
@@ -905,11 +906,13 @@ class ViduS3Pipeline(NativeVideoPipeline):
         self._clear_block_swap_hooks()
         if self.transformer is not None:
             self.transformer.to(device="cpu")
+        self._base_released = True
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def restore_base_transformer(self, device: Any | None = None) -> None:
         """Restore base transformer placement after refinement or staged conditioning."""
+        self._base_released = False
         if self.transformer is None:
             return
         target = torch.device(device) if device is not None else self._last_device
@@ -1046,24 +1049,28 @@ class ViduS3Pipeline(NativeVideoPipeline):
             raise ValueError(f"Vidu-S3 Editing-Pro accepts at most 2 reference_images; got {len(refs)}.")
 
         encoder = self.assets.load_video_encoder(device=device)
-        source_video = self._normalize_media_tensor(
-            request.input_video,
-            is_video=True,
-            height=int(request.height),
-            width=int(request.width),
-            frame_count=int(request.frame_count),
-        )
-        source_latent, expected_frames = encoder.encode_video(source_video, pad_to_min_frames=True)
-        ref_latents: list[torch.Tensor] = []
-        for ref_item in refs:
-            ref_tensor = self._normalize_media_tensor(
-                ref_item,
-                is_video=False,
+        try:
+            source_video = self._normalize_media_tensor(
+                request.input_video,
+                is_video=True,
                 height=int(request.height),
                 width=int(request.width),
-                frame_count=1,
+                frame_count=int(request.frame_count),
             )
-            ref_latents.append(encoder.encode_reference_image(ref_tensor).cpu())
+            source_latent, expected_frames = encoder.encode_video(source_video, pad_to_min_frames=True)
+            ref_latents: list[torch.Tensor] = []
+            for ref_item in refs:
+                ref_tensor = self._normalize_media_tensor(
+                    ref_item,
+                    is_video=False,
+                    height=int(request.height),
+                    width=int(request.width),
+                    frame_count=1,
+                )
+                ref_latents.append(encoder.encode_reference_image(ref_tensor).cpu())
+        finally:
+            if self._base_released or self._residency_strategy != "disabled":
+                self.assets.offload_video_encoder()
 
         self._last_expected_frames = int(expected_frames)
         self._last_output_size = (int(request.height), int(request.width))

@@ -44,7 +44,7 @@ class ExpertTensorLoRAExecutor:
 
     @staticmethod
     def _parts(
-        owner: Any, key: str, like: torch.Tensor
+        owner: Any, key: str, like: torch.Tensor, index: int | None = None
     ) -> tuple[Any, Any, Any, float]:
         parametrizations = getattr(owner, "parametrizations", None)
         if parametrizations is None or not hasattr(parametrizations, key):
@@ -54,7 +54,8 @@ class ExpertTensorLoRAExecutor:
             raise RuntimeError(
                 f"Expert tensor {key!r} does not expose the activation-space LoRA contract."
             )
-        original = chain.original.to(device=like.device, dtype=like.dtype)
+        weight = chain.original if index is None else chain.original[index]
+        original = weight.to(device=like.device, dtype=like.dtype)
         a, b, scale = chain[0].activation_factors(like)
         return original, a, b, float(scale)
 
@@ -99,9 +100,9 @@ class ExpertTensorLoRAExecutor:
         *,
         route_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        original, a, b, scale = self._parts(owner, key, tokens)
         index = int(expert_index)
-        base = F.linear(tokens, original[index])
+        original, a, b, scale = self._parts(owner, key, tokens, index)
+        base = F.linear(tokens, original)
         from mirai.core.training.objectives.backward_compaction import compacted_linear
 
         delta = compacted_linear(compacted_linear(tokens, a[index]), b[index])

@@ -1223,3 +1223,100 @@ def test_grouped_native_tile_producer_validates_operands():
             (torch.randn(2, 3),), (torch.randn(2, 5),), (0,), .5,
             (1, 5, 4), torch.float32, torch.device("cpu"),
         )
+
+
+@pytest.mark.parametrize("algorithm", ["adamw", "muon"])
+@pytest.mark.parametrize("fraction", [0., .5, 1.])
+def test_compact_expert_storage_clipping_and_update(algorithm, fraction):
+    from mirai.core.training.optim.gradients import clip_grad_norm_with_offload, has_non_finite_gradients
+    from mirai.core.training.optim.selected_expert_muon import SelectedExpertMuon
+    from mirai.core.training.optim.selected_expert_plan import compact_gradient
+
+    def execute(compact):
+        block, optimizer = _native_block(enabled=True, selected_ids=(0, 2))
+        weights = tuple(getattr(block.experts, name) for name in ("w1", "w2", "w3"))
+        if algorithm == "muon":
+            optimizer = SelectedExpertMuon(weights, expert_ids=(0, 2))
+            bank = NativeExpertBank(weights, (0, 2))
+            executor = bind_native_expert_compaction(optimizer, {"experts": bank})["experts"]
+            block.experts.set_linear_extension(executor)
+        x = torch.linspace(-.9, .8, 36).reshape(9, 4).requires_grad_()
+        with active_backward_compaction(BackwardCompaction("lrmoe", fraction, compact_selected=compact)):
+            output = block.experts.linear_extension().run_for_loop(
+                block.experts, x, torch.tensor([2, 4, 3]),
+            )
+            output.square().sum().backward()
+        assert not has_non_finite_gradients(weights)
+        gradients = []
+        for weight in weights:
+            if compact:
+                assert weight.grad is None
+                values = compact_gradient(weight).values
+                assert values.untyped_storage().nbytes() * 3 == weight.nbytes * 2
+            else:
+                values = weight.grad[[0, 2]]
+            gradients.append(values.clone())
+        norm = clip_grad_norm_with_offload(weights, max_norm=.1)
+        optimizer.step()
+        if compact:
+            compact_gradient(weights[0]).other_squared.fill_(float("inf"))
+            assert has_non_finite_gradients(weights)
+        optimizer.zero_grad()
+        assert all(compact_gradient(w) is None for w in weights)
+        return output, x.grad, gradients, norm, weights
+
+    reference = execute(False)
+    actual = execute(True)
+    for left, right in zip(reference[:3], actual[:3]):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    assert actual[3] == pytest.approx(reference[3], rel=2e-7)
+    torch.testing.assert_close(actual[4], reference[4], rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("rows", [1, 64, 65, 143])
+def test_unselected_gram_and_tiled_norm(rows):
+    from mirai.core.training.objectives.backward_compaction import _unselected_squared_norm
+
+    rng = torch.Generator().manual_seed(7)
+    x = torch.randn(rows, 527, dtype=torch.float64, generator=rng)
+    dy = torch.randn(rows, 529, dtype=torch.float64, generator=rng)
+    expected = (dy.T @ x).square().sum()
+    torch.testing.assert_close(_unselected_squared_norm(x, dy, x.dtype), expected, rtol=1e-12, atol=0)
+
+
+def test_compact_gradient_reset_and_reused_bank_cross_terms():
+    from mirai.core.training.data.batches import named_grad_norms
+    from mirai.core.training.optim.gradients import compute_grad_norm_with_offload
+    from mirai.core.training.optim.selected_expert_plan import compact_gradient
+
+    block, optimizer = _native_block(enabled=True)
+    owner = block.experts
+    weights = (owner.w1, owner.w2, owner.w3)
+    x = torch.linspace(-1, 1, 32).view(8, 4)
+    counts = torch.tensor([3, 2, 3])
+
+    def run(compact, repeated):
+        with active_backward_compaction(BackwardCompaction("lrmoe", 1., compact_selected=compact)):
+            project = owner.linear_extension().run_for_loop
+            y = project(owner, x, counts)
+            if repeated:
+                y = y + project(owner, x * .25, counts)
+            y.sum().backward()
+        return compute_grad_norm_with_offload(weights)
+
+    expected = run(False, False)
+    named = named_grad_norms([("w1", owner.w1)])
+    optimizer.zero_grad()
+    assert run(True, False) == pytest.approx(expected, rel=2e-7)
+    assert named_grad_norms([("w1", owner.w1)]) == pytest.approx(named, rel=2e-7)
+    optimizer.zero_grad(set_to_none=False)
+    assert compute_grad_norm_with_offload(weights) == 0
+    assert run(True, False) == pytest.approx(expected, rel=2e-7)
+    optimizer.zero_grad()
+    expected = run(False, True)
+    dense = [w.grad.clone() for w in weights]
+    optimizer.zero_grad()
+    assert run(True, True) == expected
+    for weight, reference in zip(weights, dense):
+        assert compact_gradient(weight) is None
+        torch.testing.assert_close(weight.grad, reference, rtol=0, atol=0)

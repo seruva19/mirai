@@ -22,6 +22,7 @@ from mirai.core.training.training_policy import TrainingPolicySet
 
 try:
     import torch
+    from mirai.core.training.optim.selected_expert_plan import compact_gradient
 except ModuleNotFoundError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
 
@@ -323,7 +324,9 @@ def sample_batch_bucketed(
 def grad_norm(params: list[torch.nn.Parameter]) -> float:
     grad_sq_sum = 0.0
     for param in params:
-        if param.grad is not None:
+        if (compact := compact_gradient(param)) is not None:
+            grad_sq_sum += float(compact.norm().item()) ** 2
+        elif param.grad is not None:
             grad_sq_sum += float((param.grad.detach().float() ** 2).sum().item())
     return math.sqrt(grad_sq_sum)
 
@@ -354,6 +357,8 @@ def named_grad_norms(named_params: list[tuple[str, torch.nn.Parameter]], *, grad
     for name, param in named_params:
         buffered = gradient_buffer is not None and gradient_buffer.owns(param)
         raw_norm = gradient_buffer.raw_norm(param) if buffered else None
+        if (compact := compact_gradient(param)) is not None:
+            buffered, raw_norm = True, compact.norm()
         if (buffered and raw_norm is None) or (not buffered and param.grad is None):
             out[f"grad_norm_{name}"] = 0.0
             dead_layers += 1

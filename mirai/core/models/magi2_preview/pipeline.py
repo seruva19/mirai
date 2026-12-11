@@ -234,6 +234,7 @@ class Magi2RuntimeOptions:
     refiner_subfolder: str = MAGI2_REFINER_SUBFOLDER
     refiner_attention_backend: str = MAGI2_REFINER_ATTENTION_BACKEND_DEFAULT
     refiner_query_chunk_size: int = 0
+    refiner_strict_parity: bool = False
     refiner_weight_quantization: str = "none"
     refiner_cuda_graph: Magi2RefinerGraphMode = Magi2RefinerGraphMode.OFF
     refiner_block_swap_mode: str = "sync"
@@ -675,6 +676,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 family.get("refiner_attention_backend")
             ),
             refiner_query_chunk_size=int(family.get("refiner_query_chunk_size", 0)),
+            refiner_strict_parity=family.get("refiner_strict_parity", False),
             refiner_weight_quantization=str(family.get("refiner_weight_quantization", "none")).strip().lower(),
             refiner_cuda_graph=parse_refiner_cuda_graph_mode(
                 family.get("refiner_cuda_graph", "off")
@@ -3541,6 +3543,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "refiner_subfolder",
         "refiner_attention_backend",
         "refiner_query_chunk_size",
+        "refiner_strict_parity",
         "refiner_weight_quantization",
         "refiner_cuda_graph",
         "refiner_block_swap_mode",
@@ -3755,6 +3758,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
                 errors.append(f"MAGI-2 family_params.{name} must be a string.")
         attention = params.get("refiner_attention_backend")
         chunk = params.get("refiner_query_chunk_size", 0)
+        if type(params.get("refiner_strict_parity", False)) is not bool:
+            errors.append("MAGI-2 family_params.refiner_strict_parity must be a boolean.")
         quantization = params.get("refiner_weight_quantization", "none")
         if not isinstance(quantization, str) or quantization.strip().lower() not in {"none", "fp8", "nf4"}:
             errors.append("MAGI-2 family_params.refiner_weight_quantization must be 'none', 'fp8', or 'nf4'.")

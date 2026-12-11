@@ -192,6 +192,11 @@ def _run_pre_postprocessed_training_step(
             mode=mode,
             fraction=float(config.training.backward_compaction_fraction),
             warmup_steps=int(config.training.backward_compaction_warmup_steps),
+            compact_selected=(
+                mode == "lrmoe" and int(session.grad_accum) == 1
+                and getattr(config.training, "fp4_training_recipe", "off") == "off"
+                and not getattr(getattr(trainer, "training_policies", None), "active_names", ())
+            ),
             step=int(run_state.global_step),
         ))
     fp4_seed = None

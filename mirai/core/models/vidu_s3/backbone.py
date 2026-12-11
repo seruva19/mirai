@@ -130,7 +130,7 @@ class ViduS3KVCache:
         frames = self.history[layer_idx]
         indices = self._frame_ids[layer_idx]
         k_stored = k.detach().contiguous() if detach else k.contiguous()
-        v_stored = v.detach().contiguous() if detach else v.contiguous()
+        v_stored = (v.detach() if detach else v).clone(memory_format=torch.contiguous_format)
         frames.append((k_stored, v_stored))
         indices.append(index)
         if len(frames) > self.cache_frames:
@@ -454,14 +454,14 @@ class _ViduBlock(nn.Module):
 
     def _prefill(self, refs, caption, condition, rope, segment, *, update_context, table_index):
         cq, ck, cv, cm = self._project(caption, condition, caption=True, table_index=table_index)
-        caption_kv = (ck, cv)
+        caption_kv = (ck, cv.clone(memory_format=torch.contiguous_format))
         if refs is None:
-            reference_kv = (ck[:, :0], cv[:, :0])
+            reference_kv = (ck[:, :0], cv[:, :0].clone(memory_format=torch.contiguous_format))
         else:
             rq, rk, rv, rm = self._project(refs, condition, table_index=table_index)
             rq = apply_rotary_emb_3d(apply_rotary_emb_3d(rq, rope), segment, low_precision=True)
             rk = apply_rotary_emb_3d(apply_rotary_emb_3d(rk, rope), segment, low_precision=True)
-            reference_kv = (rk, rv)
+            reference_kv = (rk, rv.clone(memory_format=torch.contiguous_format))
             if update_context:
                 refs = self._finish(refs, self._attention(rq, [reference_kv, caption_kv]), rm)
         if update_context:
@@ -506,7 +506,7 @@ class _ViduBlock(nn.Module):
             sk = apply_rotary_emb_3d(
                 apply_rotary_emb_3d(sk, rope), source_segment, low_precision=True
             )
-            source_kv = (sk, sv)
+            source_kv = (sk, sv.clone(memory_format=torch.contiguous_format))
             source = self._finish(source, self._attention(sq, [source_kv], self_attention=True), sm)
         q, normalized_k, v, modulation = self._project(x, condition, table_index=table_index)
         q = apply_rotary_emb_3d(q, rope)

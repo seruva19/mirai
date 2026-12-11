@@ -641,7 +641,7 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
             text = torch.nn.utils.rnn.pad_sequence(texts, batch_first=True)
         packed = pack_inputs(video, audio, text, audio_lengths=kwargs.get("audio_lengths"),
                              text_lengths=None if mask is None else mask.sum(dim=-1))
-        prediction = self.transformer(packed.tokens, packed.coordinates, packed.modalities, packed.cu_seqlens)
+        prediction = self.transformer(packed.native_tokens, packed.coordinates, packed.modalities, packed.cu_seqlens)
         predicted_video, predicted_audio = packed.unpack(prediction)
         if predicted_audio.shape[1] < audio.shape[1]:
             predicted_audio = torch.nn.functional.pad(predicted_audio, (0, 0, 0, audio.shape[1]-predicted_audio.shape[1]))

@@ -13,7 +13,7 @@ from mirai.core.training.optim.low_bit_state import (
 )
 from mirai.core.training.optim.selected_expert_plan import (
     SelectedExpertPlanBinding,
-    SelectedExpertRegionMixin,
+    CompactExpertRegionMixin,
 )
 from mirai.core.training.optim.stochastic_rounding import (
     stochastic_ema_bfloat16_,
@@ -26,7 +26,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover
     raise RuntimeError(f"SelectedExpertAdamW requires torch: {exc}")
 
 
-class SelectedExpertAdamW(SelectedExpertRegionMixin, torch.optim.Optimizer):
+class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
     """Update selected expert rows while storing moments only for those rows.
 
     Parameters must have expert id on axis zero.  The checkpoint stores selected
@@ -199,11 +199,11 @@ class SelectedExpertAdamW(SelectedExpertRegionMixin, torch.optim.Optimizer):
         """Apply this optimizer's selected-row update to one whole tensor."""
         if indices is None:
             indices = {}
-        if param.grad is None:
+        index = self._binding.index_for(param, indices)
+        grad = self.selected_gradient(param, index)
+        if grad is None:
             return
         beta1, beta2 = group["betas"]
-        index = self._binding.index_for(param, indices)
-        grad = param.grad.index_select(0, index)
         state = self.state[param]
         if not state:
             state["step"] = torch.tensor(0, dtype=torch.int64)

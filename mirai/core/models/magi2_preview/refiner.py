@@ -1243,6 +1243,7 @@ def run_refine(
             residency=pipeline.refiner_residency_request(),
         )
         scale = float(settings.cfg_scale)
+        strict = getattr(getattr(pipeline, "options", None), "refiner_strict_parity", False)
         # CUDA-graph inputs and staged source validation require versioned
         # non-inference tensors. The graph path therefore uses plain no-grad;
         # it performs no RNG operation and keeps the solver outside capture.
@@ -1259,6 +1260,8 @@ def run_refine(
                 # asserts batch size 1.
                 if scale <= 0.0:
                     velocity = pipeline.refiner_forward(latents, context_null)
+                elif scale == 1.0 and not strict:
+                    velocity = pipeline.refiner_forward(latents, context)
                 else:
                     paired_forward = getattr(pipeline, "refiner_cfg_forward", None)
                     if callable(paired_forward):

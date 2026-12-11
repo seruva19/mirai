@@ -116,6 +116,11 @@ def validate_resume_checkpoint_compatibility(
     warnings: list[str] = []
     metadata = payload.get("metadata")
     metadata_dict = metadata if isinstance(metadata, dict) else {}
+    if _config_dict(config).get("training", {}).get("fp4_training_recipe", "off") != "off":
+        from mirai.core.training.objectives.fp4_training_recipe import RNG_VERSION
+
+        if type(payload.get("rng_version")) is not int or payload["rng_version"] != RNG_VERSION:
+            errors.append("FP4 requires Philox rng_version=2. Start a new run for legacy checkpoints.")
     lineage_verified = True
     schema_version = int(metadata_dict.get("schema_version", 1) or 1)
     if schema_version >= 2:

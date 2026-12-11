@@ -8,7 +8,7 @@ from typing import Any
 
 from mirai.core.training.optim.selected_expert_plan import (
     SelectedExpertPlanBinding,
-    SelectedExpertRegionMixin,
+    CompactExpertRegionMixin,
 )
 from mirai.core.training.optim.stochastic_rounding import (
     stochastic_round_bfloat16,
@@ -116,7 +116,7 @@ def adamuon_matrix_direction(
     return adapted * scale
 
 
-class _SelectedExpertMuonBase(SelectedExpertRegionMixin, torch.optim.Optimizer):
+class _SelectedExpertMuonBase(CompactExpertRegionMixin, torch.optim.Optimizer):
     """Compact per-expert state for Muon-family matrix updates."""
 
     _algorithm_id = 0
@@ -325,14 +325,11 @@ class _SelectedExpertMuonBase(SelectedExpertRegionMixin, torch.optim.Optimizer):
         """Apply this optimizer's selected-row update to one whole tensor."""
         if indices is None:
             indices = {}
-        if parameter.grad is None:
-            return
-        if parameter.grad.is_sparse:
-            raise RuntimeError(
-                "Selected-expert Muon does not support sparse gradients."
-            )
         index = self._binding.index_for(parameter, indices)
-        gradient = parameter.grad.index_select(0, index).float()
+        gradient = self.selected_gradient(parameter, index)
+        if gradient is None:
+            return
+        gradient = gradient.float()
         state = self.state[parameter]
         if not state:
             self._initialize_state(parameter, gradient, state)

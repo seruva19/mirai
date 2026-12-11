@@ -148,9 +148,12 @@ class ViduS3Assets:
         self.lightvae_decoder.to(device=device, dtype=self.weight_dtype)
         return self.lightvae_decoder
 
-    def offload_vae(self) -> None:
+    def offload_video_encoder(self) -> None:
         if self.video_encoder is not None:
             self.video_encoder.to("cpu")
+
+    def offload_vae(self) -> None:
+        self.offload_video_encoder()
         if self.lightvae_decoder is not None:
             self.lightvae_decoder.to("cpu")
         if torch.cuda.is_available():

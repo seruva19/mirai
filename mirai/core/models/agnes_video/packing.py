@@ -24,7 +24,7 @@ def coordinates(shape: tuple[int, int, int], reference: tuple[int, int, int],
 
 @dataclass(frozen=True)
 class PackedAgnesInputs:
-    tokens: torch.Tensor
+    native_tokens: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     coordinates: torch.Tensor
     modalities: torch.Tensor
     cu_seqlens: torch.Tensor
@@ -33,6 +33,15 @@ class PackedAgnesInputs:
     text_lengths: tuple[int, ...]
     audio_channels: int
     patch_size: int = 2
+
+    @property
+    def tokens(self) -> torch.Tensor:
+        """Materialize the padded sample-major layout for dense callers."""
+        width = max(part.shape[1] for part in self.native_tokens)
+        result = self.native_tokens[0].new_zeros((len(self.modalities), width))
+        for index, part in enumerate(self.native_tokens):
+            result[self.modalities == index] = F.pad(part, (0, width - part.shape[1]))
+        return result
 
     def unpack(self, prediction: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         batch, channels, frames, height, width = self.video_shape
@@ -78,8 +87,7 @@ def pack_inputs(video: torch.Tensor, audio: torch.Tensor, text: torch.Tensor, *,
     reference = (frames, 32, 32) if max(shape[1:]) > 32 else shape
     for index in range(batch):
         values = (patches[index], audio[index, :alens[index]], text[index, :tlens[index]])
-        width_max = max(value.shape[-1] for value in values)
-        token_parts.append(torch.cat([F.pad(v, (0, width_max-v.shape[-1])) for v in values]))
+        token_parts.append(values)
         coord_parts.append(torch.cat((
             coordinates(shape, reference, like=video),
             coordinates((alens[index], 1, 1), ((alens[index]-1)//4+1, 1, 1), like=video),
@@ -88,7 +96,9 @@ def pack_inputs(video: torch.Tensor, audio: torch.Tensor, text: torch.Tensor, *,
         modality_parts.append(torch.cat([torch.full((v.shape[0],), modality, device=video.device,
                                                   dtype=torch.long) for modality, v in enumerate(values)]))
         boundaries.append(boundaries[-1] + sum(v.shape[0] for v in values))
-    return PackedAgnesInputs(torch.cat(token_parts), torch.cat(coord_parts),
+    dtype = torch.promote_types(video.dtype, torch.promote_types(audio.dtype, text.dtype))
+    native = tuple(torch.cat(parts).to(dtype) for parts in zip(*token_parts))
+    return PackedAgnesInputs(native, torch.cat(coord_parts),
                              torch.cat(modality_parts),
                              torch.tensor(boundaries, device=video.device, dtype=torch.int32),
                              tuple(video.shape), alens, tlens, int(audio.shape[-1]), patch_size)

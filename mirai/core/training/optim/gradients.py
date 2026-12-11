@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import math
 
 from mirai.core.training.optim.gradient_buffer import GradientBuffer
+from mirai.core.training.optim.selected_expert_plan import compact_gradient
 
 from mirai.core.training.residency.activation_compression import training_cuda_copy_streams
 from mirai.core.training.residency.zero_bitpack import pack_zero_bitmap, unpack_zero_bitmap
@@ -18,6 +19,9 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 
 def has_non_finite_gradients(params) -> bool:
     for param in params:
+        compact = compact_gradient(param)
+        if compact is not None and not torch.isfinite(compact.other_squared.sqrt().float()):
+            return True
         grad = _effective_gradient(param)
         if grad is None:
             continue
@@ -27,6 +31,9 @@ def has_non_finite_gradients(params) -> bool:
 
 
 def _effective_gradient(param):
+    compact = compact_gradient(param)
+    if compact is not None:
+        return compact.values
     cpu_grad = getattr(param, "_mirai_cpu_grad", None)
     if isinstance(cpu_grad, torch.Tensor):
         return cpu_grad
@@ -60,14 +67,15 @@ def compute_grad_norm_with_offload(
             if norm is not None:
                 norms.append(norm.to(device="cpu"))
         return float(torch.stack(norms).norm(2).item()) if norms else 0.0
-    offloaded = [
-        _effective_gradient(param)
-        for param in params_list
-        if _effective_gradient(param) is not None
-    ]
-    if not offloaded:
+    norms = []
+    for param in params_list:
+        compact = compact_gradient(param)
+        if compact is not None:
+            norms.append(compact.norm())
+        elif (grad := _effective_gradient(param)) is not None:
+            norms.append(grad.detach().float().norm(2))
+    if not norms:
         return 0.0
-    norms = [grad.detach().float().norm(2) for grad in offloaded]
     total_norm = torch.stack([norm.to(device="cpu") for norm in norms]).norm(2)
     return float(total_norm.item())
 
@@ -78,18 +86,14 @@ def clip_grad_norm_with_offload(params, *, max_norm: float, gradient_buffer: Gra
         if max_norm != math.inf:
             raise ValueError("Prepared gradient buffers do not support gradient clipping.")
         return compute_grad_norm_with_offload(params_list, gradient_buffer=gradient_buffer)
-    offloaded = [
-        _effective_gradient(param)
-        for param in params_list
-        if _effective_gradient(param) is not None
-    ]
-    if not offloaded:
-        return 0.0
     total_norm_value = compute_grad_norm_with_offload(params_list)
     clip_coefficient = float(max_norm) / (total_norm_value + 1e-6)
     if clip_coefficient < 1.0:
-        for grad in offloaded:
-            grad.mul_(clip_coefficient)
+        for param in params_list:
+            if (grad := _effective_gradient(param)) is not None:
+                grad.mul_(clip_coefficient)
+            if (compact := compact_gradient(param)) is not None:
+                compact.other_squared.mul_(clip_coefficient ** 2)
     return total_norm_value
 
 

@@ -788,7 +788,36 @@ def deshard_tp4_expert_fc2(weight: torch.Tensor) -> torch.Tensor:
     return weight.permute(1, 2, 0, 3).flatten(2, 3)
 
 
-class TP4EmulatedW4A8Linear(_FP32ScaleModule):
+class _SharedSmoothing:
+    def _smooth_projections(self):
+        raise NotImplementedError
+
+    def intern_smoothing(self):
+        projections = self._smooth_projections()
+        if not projections:
+            return
+        first = projections[0].inv_smooth
+        if all(torch.equal(first, part.inv_smooth) for part in projections[1:]):
+            for part in projections[1:]:
+                part.inv_smooth = first
+
+    def _apply(self, fn, recurse=True):
+        # Module._apply converts each buffer independently, including aliases.
+        projections = self._smooth_projections()
+        shared = projections and all(
+            part.inv_smooth is projections[0].inv_smooth for part in projections[1:]
+        )
+        super()._apply(fn, recurse=recurse)
+        if shared:
+            for part in projections[1:]:
+                part.inv_smooth = projections[0].inv_smooth
+        return self
+
+
+class TP4EmulatedW4A8Linear(_SharedSmoothing, _FP32ScaleModule):
+    def _smooth_projections(self):
+        return list(self.shards) if self.tp_mode == "column" else []
+
     _fp32_buffers = ()
 
     def __init__(
@@ -1072,7 +1101,10 @@ class _ExpertShard(nn.Module):
         )
 
 
-class TP4EmulatedGroupedW4A8MLP(nn.Module):
+class TP4EmulatedGroupedW4A8MLP(_SharedSmoothing, nn.Module):
+    def _smooth_projections(self):
+        return [shard.fc1 for shard in self.shards]
+
     def __init__(
         self,
         hidden_size,

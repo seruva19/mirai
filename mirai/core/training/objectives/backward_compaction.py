@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Iterator, Mapping
 
@@ -26,6 +26,8 @@ class BackwardCompaction:
     warmup_steps: int = 0
     step: int = 0
     projections: int = 0
+    compact_selected: bool = False
+    bank_uses: dict[int, int] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         if self.mode not in {"off", "lrmoe", "token_hypothesis"}:
@@ -768,6 +770,60 @@ class _NativeGroupedGradient(torch.autograd.Function):
         return (grad_weight, None, None, None, *input_grads)
 
 
+def _unselected_squared_norm(x, dy, weight_dtype):
+    # For short routes tr((D D^T)(X X^T)) avoids an [out, in] product.
+    # A low-precision leaf rounds each product entry before norm reduction.
+    if x.shape[0] <= 64 and x.dtype == dy.dtype == weight_dtype and x.dtype in (
+        torch.float32, torch.float64,
+    ):
+        d, a = dy.double(), x.double()
+        return ((d @ d.T) * (a @ a.T)).sum().clamp_min_(0)
+    total = x.new_zeros((), dtype=torch.float64)
+    for d in dy.split(_GROUPED_MATRIX_TILE, dim=1):
+        for a in x.split(_GROUPED_MATRIX_TILE, dim=1):
+            tile = _full_native_weight_gradient(a, d, weight_dtype)
+            total.add_(tile.double().square().sum())
+    return total
+
+
+def _store_compact_gradient(weight, ids, selected, activations, gradients, fraction):
+    from mirai.core.training.optim.selected_expert_plan import CompactExpertGradient, compact_gradient
+
+    previous = compact_gradient(weight)
+    if weight.grad is not None or (previous is not None and not previous.cleared):
+        raise RuntimeError("Compact expert backward requires an empty gradient slot.")
+    selection = tuple(sorted(selected))
+    slots = {expert: i for i, expert in enumerate(selection)}
+    shape = (len(selection), *weight.shape[1:])
+    other = weight.new_zeros((), dtype=torch.float64)
+    entries = []
+    for expert, x, dy in zip(ids, activations, gradients):
+        if dy is None:
+            continue
+        if expert in slots:
+            entries.append((slots[expert], x, dy))
+        else:
+            other.add_(_unselected_squared_norm(x, dy, weight.dtype))
+    if fraction < 1 and weight.is_cuda and entries:
+        indices, xs, dys = zip(*entries)
+        values = _grouped_native_weight_gradient(
+            xs, dys, indices, fraction, shape, weight.dtype, weight.device,
+        )
+    else:
+        values = weight.new_zeros(shape) if previous is None else previous.values
+        for slot, x, dy in entries:
+            if fraction == 1:
+                if x.dtype == weight.dtype:
+                    torch.mm(dy.T, x, out=values[slot])
+                else:
+                    values[slot].copy_(_full_native_weight_gradient(x, dy, weight.dtype))
+            elif fraction:
+                chosen = _rank_native_rows(x, dy, math.ceil(len(x) * fraction), 0)
+                dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+                values[slot].copy_(dy[chosen].to(dtype).T @ x[chosen].to(dtype))
+    weight._mirai_compact_gradient = CompactExpertGradient(selection, values, other)
+
+
 class _NativeMixedGroupedGradient(torch.autograd.Function):
     @staticmethod
     def forward(ctx, weight, expert_ids, selected_ids, fraction, registry, *operands):
@@ -778,6 +834,7 @@ class _NativeMixedGroupedGradient(torch.autograd.Function):
         ctx.selected_ids = selected_ids
         ctx.fraction = fraction
         ctx.registry = registry
+        ctx.policy = current_backward_compaction() if registry is None else None
         ctx.set_materialize_grads(False)
         return tuple(outputs)
 
@@ -787,9 +844,13 @@ class _NativeMixedGroupedGradient(torch.autograd.Function):
             raise RuntimeError("LRMoE grouped projection supports first-order backward only")
         activations = ctx.saved_tensors
         weight = ctx.weight
-        ticket = ctx.registry.ticket_for(weight)
+        ticket = ctx.registry.ticket_for(weight) if ctx.registry is not None else None
         with torch.autocast(device_type=weight.device.type, enabled=False):
-            if ticket is not None:
+            if ctx.policy is not None and ctx.policy.bank_uses[id(weight)] == 1:
+                _store_compact_gradient(weight, ctx.expert_ids, ctx.selected_ids,
+                                        activations, grad_outputs, ctx.fraction)
+                grad_weight = None
+            elif ticket is not None:
                 if weight.grad is not None:
                     raise RuntimeError("FP4 tiled production requires sole ownership of the weight gradient")
                 producer = _GroupedNativeGradientTileProducer(
@@ -798,6 +859,11 @@ class _NativeMixedGroupedGradient(torch.autograd.Function):
                 )
                 ticket.registry.produce(ticket, producer)
                 grad_weight = None
+            elif ctx.fraction == 1:
+                grad_weight = torch.zeros_like(weight)
+                for expert, x, dy in zip(ctx.expert_ids, activations, grad_outputs):
+                    if dy is not None:
+                        grad_weight[expert].copy_(_full_native_weight_gradient(x, dy, weight.dtype))
             else:
                 selected = [(expert, x, dy) for expert, x, dy in
                             zip(ctx.expert_ids, activations, grad_outputs)
@@ -854,7 +920,8 @@ class NativeExpertCompaction:
     max_routed_rows = 1_048_576
     max_rows_per_expert = 131_072
 
-    def __init__(self, bank: NativeExpertBank) -> None:
+    def __init__(self, bank: NativeExpertBank, *, supports_compact=False) -> None:
+        self.supports_compact = supports_compact
         self.bank = bank
         self._locations = tuple((w.device, w.dtype, _storage_key(w)) for w in bank.weights)
 
@@ -872,7 +939,7 @@ class NativeExpertCompaction:
         return tokens.device.type == "cuda"
 
     @staticmethod
-    def _run_grouped(owner, splits, selected, fraction):
+    def _run_grouped(owner, splits, selected, fraction, *, compact=False):
         active = [(expert, rows) for expert, rows in enumerate(splits) if rows.numel()]
         if not active:
             return splits[0].new_zeros((0, owner.w2.shape[1]))
@@ -884,8 +951,8 @@ class NativeExpertCompaction:
                  and any(expert not in selected for expert, _ in active))
         mixed_weights = {
             id(weight) for weight in (owner.w1, owner.w2, owner.w3)
-            if mixed and registry is not None and registry.ticket_for(weight) is not None
-            and _mixed_native_projection_supported(weight, active)
+            if compact or (mixed and registry is not None and registry.ticket_for(weight) is not None
+                           and _mixed_native_projection_supported(weight, active))
         }
         gates, ups = [], []
         for expert, rows in active:
@@ -959,6 +1026,11 @@ class NativeExpertCompaction:
             if registry is not None:
                 for weight in self.bank.weights:
                     registry.note_projection(weight)
+            elif (training and self.supports_compact and policy.compact_selected
+                  and len(selected) < len(splits)):
+                for weight in self.bank.weights:
+                    policy.bank_uses[id(weight)] = policy.bank_uses.get(id(weight), 0) + 1
+                return self._run_grouped(owner, splits, selected, fraction, compact=True)
         if training and fraction < 1 and self._grouped_cuda(tokens):
             return self._run_grouped(owner, splits, selected, fraction)
 
@@ -984,7 +1056,7 @@ def bind_native_expert_compaction(
 ) -> dict[str, NativeExpertCompaction]:
     """Bind every optimizer expert region to one native bank without aliases."""
     from mirai.core.training.optim.gradient_buffer import optimizer_gradient_buffer
-    from mirai.core.training.optim.selected_expert_plan import SelectedExpertRegionOwner
+    from mirai.core.training.optim.selected_expert_plan import CompactExpertRegionMixin, SelectedExpertRegionOwner
 
     if not isinstance(optimizer, SelectedExpertRegionOwner):
         raise ValueError("LRMoE native experts require a selected-expert optimizer")
@@ -1023,7 +1095,9 @@ def bind_native_expert_compaction(
         w1, w2, w3 = bank.weights
         if w1.shape != w3.shape or tuple(w2.shape) != (w1.shape[0], w1.shape[2], w1.shape[1]):
             raise ValueError("LRMoE native expert projection dimensions do not match")
-        executors[name] = NativeExpertCompaction(bank)
+        executors[name] = NativeExpertCompaction(
+            bank, supports_compact=isinstance(optimizer, CompactExpertRegionMixin),
+        )
     if seen != set(region_map):
         raise ValueError("LRMoE native banks must cover every optimizer expert region")
     return executors

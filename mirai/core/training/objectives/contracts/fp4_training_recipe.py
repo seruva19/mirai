@@ -135,8 +135,7 @@ def exercise_chunked_gradient_accumulation(monkeypatch, format, dtype, *, device
         accumulator.add(part)
         assert torch.equal(accumulator.buffer.view(torch.int32), expected[index].view(torch.int32))
         assert accumulator.count == index + 1 and not accumulator.overflow
-    size = 32 if format == "mxfp4" else 16
-    assert draws == [((first.numel() + size - 1) // size, size)] * len(parts)
+    assert draws == []
     assert decoded_sizes and max(decoded_sizes) <= 64
     assert streams.state_dict() == reference_streams.state_dict()
     assert torch.equal(streams.uniform((7,), device=first.device, stream="other"),
@@ -178,7 +177,7 @@ def exercise_chunked_gradient_failure(monkeypatch, format, *, device):
         accumulator.add(gradient)
     assert torch.equal(accumulator.buffer, saved_buffer)
     assert accumulator.count == 1 and not accumulator.overflow
-    assert streams.counters["p"] == saved_state["counters"]["p"] + 1
+    assert streams.state_dict() == saved_state
 
 
 def test_hadamard_inverse_and_shared_reduction_cancellation():
@@ -733,7 +732,8 @@ def test_triton_gradient_epilogue_mock_matches_trusted_lrmoe_reference(monkeypat
     monkeypatch.setattr(fp4_recipe, "_GRADIENT_CHUNK_ELEMENTS", 64)
     calls = []
 
-    def mocked_epilogue(rows, scale, random, prior, *, valid):
+    def mocked_epilogue(rows, scale, draw, prior, *, valid):
+        random = draw.tile(rows.shape, rows.device)
         calls.append((
             tuple(rows.shape), tuple(scale.shape), tuple(random.shape),
             None if prior is None else prior.clone(), valid,
@@ -871,7 +871,7 @@ def test_fused_mxfp4_multirow_launch_failure_rolls_back_whole_bank(monkeypatch):
     launches = []
 
     def launch(x, dy, scale_lut, random, prior, output):
-        launches.append((random.clone(), prior.clone()))
+        launches.append((random.offset, prior.clone()))
         if len(launches) == 2:
             raise RuntimeError("second expert launch failed")
         output.fill_(123.0)
@@ -992,7 +992,7 @@ def test_trusted_lrmoe_mxfp4_failure_preserves_transaction_and_stream(failure):
     assert streams.state_dict() == saved_state
 
 
-def test_trusted_lrmoe_mxfp4_completed_draw_is_kept_on_accumulator_overflow():
+def test_trusted_lrmoe_mxfp4_overflow_does_not_commit_draw():
     gradient = torch.full((64,), 2.3e38, dtype=torch.float32)
     streams = RandomStreams(823)
     accumulator = FP32GradientAccumulator("mxfp4", streams, "lrmoe")
@@ -1005,7 +1005,7 @@ def test_trusted_lrmoe_mxfp4_completed_draw_is_kept_on_accumulator_overflow():
 
     assert accumulator.buffer is None and accumulator.count == 0 and accumulator.overflow
     assert accumulator.transaction_version == saved_version + 2
-    assert streams.state_dict()["counters"]["lrmoe"] == 1
+    assert streams.state_dict()["counters"] == {}
 
 
 @pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
@@ -1094,7 +1094,7 @@ def test_canonical_chunks_reassemble_fragmented_tiles_and_match_dense(monkeypatc
             assert torch.count_nonzero(chunks[-1][2].reshape(-1)[chunks[-1][1]:]) == 0
         assert len({chunk[3] for chunk in snapshots[start:start + 2 * chunks_per_pass]}) == 1
     assert shapes == [((chunk_rows, size), (chunk_rows, size))] * (2 * chunks_per_pass)
-    assert draws == [(8, size)] * 2
+    assert draws == []
     assert streams.state_dict() == reference_streams.state_dict()
 
 
@@ -1199,10 +1199,8 @@ def test_canonical_late_replay_failure_preserves_transaction(monkeypatch, format
     assert torch.equal(accumulator.buffer.view(torch.int32), saved_values.view(torch.int32))
     assert accumulator.count == 1 and not accumulator.overflow
     assert accumulator.transaction_version == saved_version
-    expected_state = copy.deepcopy(saved_state)
-    expected_state["counters"]["p"] += 1
-    assert streams.state_dict() == expected_state
-    assert draws == [(7, size)]
+    assert streams.state_dict() == saved_state
+    assert draws == []
     assert rounded == ([(2, size)] * 3 + ([(1, size)] if failure == "metadata" else []))
 
 
@@ -1376,3 +1374,79 @@ def test_lrmoe_selected_expert_config_admits_only_fp4_accumulator_modes():
         payload["training"]["fp4_training_recipe"] = mode
         with pytest.raises(ConfigError, match="no competing execution or offload policy"):
             TrainingConfig.from_dict(payload)
+
+
+@pytest.mark.parametrize("power", [-10, -20])
+def test_mxfp4_nextafter_scale_covers_finite_maximum(power):
+    boundary = torch.tensor(6. * 2. ** power)
+    above = torch.nextafter(boundary, torch.tensor(float("inf")))
+    scale = fp4_recipe._gradient_scale_from_maxima(torch.stack([boundary, above]), "mxfp4")
+    assert scale.tolist() == [2. ** power, 2. ** (power + 1)]
+    accumulator = FP32GradientAccumulator("mxfp4", RandomStreams(9), "p")
+    accumulator.add(above.expand(32))
+    assert torch.isfinite(accumulator.buffer).all()
+
+
+@pytest.mark.parametrize("format", ["mxfp4", "nvfp4"])
+def test_philox_resume_offsets_and_in_place_window(monkeypatch, format):
+    from mirai.core.training.optim.philox_adamw import _philox_words
+
+    monkeypatch.setattr(fp4_recipe, "_GRADIENT_CHUNK_ELEMENTS", 64)
+    gradient = torch.linspace(-1, 1, 309)
+    streams = RandomStreams(0x87654321)
+    draw = streams.preview("parameter.7")
+    offsets = torch.arange(2 ** 32 - 3, 2 ** 32 + 5)
+    words, _ = _philox_words(offsets, 0, draw.key)
+    assert torch.equal(draw.at(int(offsets[0])).tile((8,), "cpu"), (words >> 8).float() / 2 ** 24)
+    sizes = []
+    tile = fp4_recipe.PhiloxDraw.tile
+
+    def observe(self, shape, device):
+        sizes.append(math.prod(shape))
+        return tile(self, shape, device)
+
+    monkeypatch.setattr(fp4_recipe.PhiloxDraw, "tile", observe)
+    monkeypatch.setattr(torch, "rand", lambda *a, **k: pytest.fail("unexpected generator draw"))
+    acc = FP32GradientAccumulator(format, streams, "parameter.7")
+    streams.microbatch = 0
+    acc.add(gradient)
+    ptr = acc.buffer.data_ptr()
+    first = acc.buffer.clone()
+    state = streams.state_dict()
+    assert state["rng_version"] == 2
+    resumed = RandomStreams.from_state_dict(state)
+    streams.microbatch = 1
+    acc.add(gradient)
+    assert acc.buffer.data_ptr() == ptr
+    replay = quantize_gradient(gradient, resumed, format=format, stream="parameter.7")
+    assert not torch.equal(replay, first)
+    assert torch.equal(acc.buffer, first + replay)
+    assert streams.state_dict() == resumed.state_dict()
+    assert sizes and max(sizes) == 64
+    for legacy in ({"version": 1, "seed": 3, "counters": {}}, dict(state, rng_version=1)):
+        with pytest.raises(ValueError, match="rng_version=2"):
+            RandomStreams.from_state_dict(legacy)
+
+
+def test_fp4_training_checkpoint_requires_philox_version():
+    import random
+    from mirai.core.training.lifecycle.session_state import build_checkpoint_payload, init_training_run_state
+    from mirai.core.training.lifecycle.resume_validation import validate_resume_checkpoint_compatibility
+
+    config = TrainingConfig.from_dict({"training": {"fp4_training_recipe": "mxfp4_grad"}})
+    trainer = SimpleNamespace(state_dict=dict, strategy=SimpleNamespace(get_checkpoint_metadata=dict))
+    payload = build_checkpoint_payload(
+        step=7, trainer=trainer, optimizer=trainer, scheduler=trainer, rng=random.Random(44),
+        state=init_training_run_state(trainer=trainer, config=config), config=config, manifest_sha256="fixture",
+    )
+    assert payload["rng_version"] == 2
+    payload.update(optimizer_identity={}, runtime_overrides={})
+    kwargs = dict(config=config, resume_path="fixture", dataset_snapshot_id="", cache_snapshot_id="",
+                  model_snapshot_id="")
+    assert validate_resume_checkpoint_compatibility(payload=payload, **kwargs).checkpoint_global_step == 7
+    for version in (1, 3, 2.0, None):
+        with pytest.raises(ValueError, match="rng_version=2"):
+            validate_resume_checkpoint_compatibility(payload=dict(payload, rng_version=version), **kwargs)
+    del payload["rng_version"]
+    with pytest.raises(ValueError, match="rng_version=2"):
+        validate_resume_checkpoint_compatibility(payload=payload, **kwargs)

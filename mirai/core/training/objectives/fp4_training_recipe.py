@@ -35,6 +35,7 @@ from mirai.core.models.compressed_weights.quantization.microscaling_quant import
     dequantize_microscaling,
     quantize_microscaling,
 )
+from mirai.core.training.optim.philox_adamw import _name_key, _philox_words
 from mirai.core.training.optim.selected_expert_plan import (
     SelectedExpertRegion,
     SelectedExpertRegionOwner,
@@ -150,6 +151,26 @@ def dequantize_weight_tiles(value: torch.Tensor, *, format: str = "mxfp4") -> to
     return torch.stack(result).reshape(value.shape)
 
 
+RNG_VERSION = 2
+
+
+@dataclass(frozen=True)
+class PhiloxDraw:
+    """One named FP4 draw, addressed by the global row-major element index."""
+
+    key: tuple[int, int]
+    microbatch: int
+    offset: int = 0
+
+    def at(self, offset: int) -> PhiloxDraw:
+        return PhiloxDraw(self.key, self.microbatch, offset)
+
+    def tile(self, shape, device):
+        indices = torch.arange(self.offset, self.offset + math.prod(shape), device=device, dtype=torch.int64)
+        words, _ = _philox_words(indices, self.microbatch, self.key)
+        return ((words >> 8).float() * (2.0 ** -24)).reshape(shape)
+
+
 class RandomStreams:
     """Named counter streams. Save a snapshot before activation checkpointing."""
 
@@ -157,17 +178,22 @@ class RandomStreams:
         if not 0 <= int(seed) < 2**64:
             raise ValueError("random seed must fit uint64")
         self.seed = int(seed)
+        self.microbatch: int | None = None
         self.counters = dict(counters or {})
-        if any(not isinstance(k, str) or not k or type(v) is not int or v < 0
+        if any(not isinstance(k, str) or not k or type(v) is not int or not 0 <= v < 2**64
                for k, v in self.counters.items()):
             raise ValueError("invalid random stream counters")
 
     def state_dict(self) -> dict[str, Any]:
-        return {"version": 1, "seed": self.seed, "counters": self.counters.copy()}
+        return {"version": 2, "rng_version": RNG_VERSION, "seed": self.seed,
+                "counters": self.counters.copy()}
 
     @classmethod
     def from_state_dict(cls, state: dict[str, Any]) -> RandomStreams:
-        if state.get("version") != 1 or not isinstance(state.get("counters"), dict):
+        if type(state.get("rng_version")) is not int or state["rng_version"] != RNG_VERSION:
+            raise ValueError("FP4 requires Philox rng_version=2. Legacy streams cannot be resumed.")
+        if (state.get("version") != 2 or not isinstance(state.get("counters"), dict)
+                or type(state.get("seed")) is not int):
             raise ValueError("invalid random stream checkpoint")
         return cls(state["seed"], state["counters"])
 
@@ -199,19 +225,21 @@ class RandomStreams:
         payload = f"{self.seed}:{stream}:{counter}".encode("utf-8")
         return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "little")
 
-    def _preview_uniform(
-        self, shape: Sequence[int], *, device: torch.device, stream: str,
-    ) -> tuple[torch.Tensor, int]:
-        """Draw from the current named counter without committing it yet."""
+    def preview(self, stream: str) -> PhiloxDraw:
         if not stream:
             raise ValueError("random stream name is required")
-        counter = self.counters.get(stream, 0)
-        sub_seed = self._seed_for_counter(stream, counter)
-        return self._uniform_from_seed(sub_seed, shape, device=device), counter
+        index = self.counters.get(stream, 0) if self.microbatch is None else self.microbatch
+        if type(index) is not int or not 0 <= index < 2**64 - 1:
+            raise ValueError("invalid FP4 microbatch index")
+        if self.counters.get(stream, 0) > index:
+            raise RuntimeError("FP4 microbatch draw has already been committed")
+        return PhiloxDraw(_name_key(f"{self.seed}:{stream}"), index)
 
     def _commit_preview(self, stream: str, counter: int) -> None:
         """Commit a previewed draw only if its named stream is still current."""
-        if self.counters.get(stream, 0) != counter:
+        if (self.microbatch is None and self.counters.get(stream, 0) != counter) or (
+            self.microbatch is not None and (self.microbatch != counter or self.counters.get(stream, 0) > counter)
+        ):
             raise RuntimeError("random stream changed before pending draw commit")
         self.counters[stream] = counter + 1
 
@@ -259,9 +287,15 @@ def quantize_gradient(value: torch.Tensor, streams: RandomStreams, *, format: st
         scale = _decode_e4m3(local).double() * global_scale.double()
     safe = torch.where(scale > 0, scale, torch.ones_like(scale))
     normalized = (padded / safe[:, None]).float()
-    random = streams.uniform(normalized.shape, device=x.device, stream=stream)
-    codes = stochastic_e2m1(normalized, random)
-    return (_decode_e2m1(codes) * scale[:, None]).reshape(-1)[:flat.numel()].reshape(x.shape).float()
+    draw = streams.preview(stream)
+    codes = torch.empty_like(normalized, dtype=torch.uint8)
+    chunk_rows = max(1, _GRADIENT_CHUNK_ELEMENTS // size)
+    for first in range(0, len(codes), chunk_rows):
+        rows = normalized[first:first + chunk_rows]
+        codes[first:first + len(rows)] = stochastic_e2m1(rows, draw.at(first * size).tile(rows.shape, x.device))
+    result = (_decode_e2m1(codes) * scale[:, None]).reshape(-1)[:flat.numel()].reshape(x.shape).float()
+    streams._commit_preview(stream, draw.microbatch)
+    return result
 
 
 _GRADIENT_CHUNK_ELEMENTS = 65536
@@ -400,10 +434,9 @@ def _mxfp4_bf16_scale_lut(device: torch.device) -> torch.Tensor:
 def _accumulate_canonical_gradient_tiles(
     producer: CanonicalGradientTileProducer,
     previous: torch.Tensor | None,
-    streams: RandomStreams,
+    draw: PhiloxDraw,
     *,
     format: str,
-    stream: str,
 ) -> torch.Tensor | None:
     """Quantize replayed ordered tiles without materializing their full input.
 
@@ -434,11 +467,8 @@ def _accumulate_canonical_gradient_tiles(
     scale = _gradient_scale_from_maxima(maxima, format)
     safe = torch.where(scale > 0, scale, torch.ones_like(scale))
 
-    # One draw preserves the dense reference generator shape, seed and element order.
-    random = streams.uniform((blocks, size), device=device, stream=stream)
-    result = torch.empty(shape, device=device, dtype=torch.float32)
+    result = previous if previous is not None else torch.empty(shape, device=device, dtype=torch.float32)
     output = result.reshape(-1)
-    prior = None if previous is None else previous.reshape(-1)
     produced = 0
     for first, valid, rows in _iter_canonical_chunks(producer, **tile_reader):
         if first != produced:
@@ -448,12 +478,14 @@ def _accumulate_canonical_gradient_tiles(
         if not bool(replay_ok.item()):
             raise RuntimeError("canonical gradient producer replay diverged")
         normalized = (rows / safe[first:last, None]).float()
-        codes = stochastic_e2m1(normalized, random[first:last])
+        codes = stochastic_e2m1(normalized, draw.at(first * size).tile(normalized.shape, normalized.device))
         decoded = (_decode_e2m1(codes) * scale[first:last, None]).reshape(-1)[:valid].float()
         start = first * size
-        output[start:start + valid] = (
-            decoded if prior is None else prior[start:start + valid] + decoded
-        )
+        destination = output[start:start + valid]
+        if previous is None:
+            destination.copy_(decoded)
+        else:
+            destination.add_(decoded)
         produced = last
     if produced != blocks:
         raise RuntimeError("canonical gradient producer replay diverged")
@@ -463,9 +495,8 @@ def _accumulate_canonical_gradient_tiles(
 def _accumulate_trusted_mxfp4_gradient_tiles(
     producer: CanonicalGradientTileProducer,
     previous: torch.Tensor | None,
-    streams: RandomStreams,
+    draw: PhiloxDraw,
     *,
-    stream: str,
     triton_epilogue: bool = False,
 ) -> torch.Tensor | None:
     """Accumulate trusted LRMoE dW tiles in one pass using MXFP4 row scales."""
@@ -505,15 +536,10 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
 
             scale_lut = _mxfp4_bf16_scale_lut(device)
 
-    # Keep the reference's one full-shape named draw while allowing a failed
-    # producer or fused kernel to leave its counter untouched.
-    random, pending_counter = streams._preview_uniform(
-        (blocks, size), device=device, stream=stream,
-    )
-    result = torch.empty(shape, device=device, dtype=torch.float32)
+    result = previous if previous is not None else torch.empty(shape, device=device, dtype=torch.float32)
     output = result.reshape(-1)
-    prior = None if previous is None else previous.reshape(-1)
 
+    prior = None if previous is None else output
     if fused_rows is not None:
         bank_experts = set(range(shape[0]))
         if (fused_epilogue is None or scale_lut is None
@@ -525,7 +551,6 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
             raise RuntimeError("fused MXFP4 dW admission did not cover the whole bank")
         in_features, out_features = shape[2], shape[1]
         expert_elements = out_features * in_features
-        random_flat = random.reshape(-1)
         empty_x = torch.empty((0, in_features), device=device, dtype=torch.bfloat16)
         empty_dy = torch.empty((0, out_features), device=device, dtype=torch.bfloat16)
         for expert in range(shape[0]):
@@ -539,7 +564,7 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
                     x,
                     dy,
                     scale_lut,
-                    random_flat[start:stop],
+                    draw.at(start),
                     prior_slice,
                     output_slice,
                 )
@@ -556,13 +581,12 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
                     dy,
                     selected_id,
                     scale_lut,
-                    random_flat[start:stop],
+                    draw.at(start),
                     prior_slice,
                     output_slice,
                 )
         # Surface asynchronous kernel failures before consuming the preview.
         torch.cuda.current_stream(device).synchronize()
-        streams._commit_preview(stream, pending_counter)
         return result
 
     chunk_rows = min(blocks, max(1, _GRADIENT_CHUNK_ELEMENTS // size))
@@ -599,23 +623,24 @@ def _accumulate_trusted_mxfp4_gradient_tiles(
             output[start:start + valid] = epilogue(
                 rows,
                 scale,
-                random[first:last],
+                draw.at(start),
                 prior_chunk,
                 valid=valid,
             )
         else:
             normalized = (rows / safe[:, None]).float()
-            codes = stochastic_e2m1(normalized, random[first:last])
+            codes = stochastic_e2m1(normalized, draw.at(first * size).tile(normalized.shape, normalized.device))
             decoded = (_decode_e2m1(codes) * scale[:, None]).reshape(-1)[:valid].float()
-            output[start:start + valid] = (
-                decoded if prior is None else prior[start:start + valid] + decoded
-            )
+            destination = output[start:start + valid]
+            if previous is None:
+                destination.copy_(decoded)
+            else:
+                destination.add_(decoded)
         produced = last
     if produced != blocks:
         raise RuntimeError("canonical gradient producer block coverage is inconsistent")
     if nonfinite:
         return None
-    streams._commit_preview(stream, pending_counter)
     return result
 
 
@@ -625,8 +650,8 @@ def _gradient_chunk(flat: torch.Tensor, start: int, end: int, size: int) -> torc
 
 
 def _accumulate_gradient_chunks(gradient: torch.Tensor, previous: torch.Tensor | None,
-                                streams: RandomStreams, *, format: str, stream: str) -> torch.Tensor:
-    """Quantize into a new FP32 buffer without a full decoded gradient tensor."""
+                                draw: PhiloxDraw, *, format: str) -> torch.Tensor:
+    """Quantize into the owned FP32 buffer without a full decoded gradient tensor."""
     flat = gradient.detach().reshape(-1)
     if not flat.numel():
         raise ValueError("gradient format must be mxfp4 or nvfp4 and input nonempty")
@@ -644,20 +669,20 @@ def _accumulate_gradient_chunks(gradient: torch.Tensor, previous: torch.Tensor |
     scale = _gradient_scale_from_maxima(maxima, format)
     safe = torch.where(scale > 0, scale, torch.ones_like(scale))
 
-    # One draw preserves the reference generator shape, seed and element order.
-    random = streams.uniform((blocks, size), device=flat.device, stream=stream)
-    result = torch.empty(gradient.shape, device=flat.device, dtype=torch.float32)
+    result = previous if previous is not None else torch.empty(gradient.shape, device=flat.device, dtype=torch.float32)
     output = result.reshape(-1)
-    prior = None if previous is None else previous.reshape(-1)
     for start in range(0, flat.numel(), chunk_size):
         end = min(start + chunk_size, flat.numel())
         chunk = _gradient_chunk(flat, start, end, size)
         first = start // size
         last = first + chunk.shape[0]
         normalized = (chunk / safe[first:last, None]).float()
-        codes = stochastic_e2m1(normalized, random[first:last])
+        codes = stochastic_e2m1(normalized, draw.at(first * size).tile(normalized.shape, normalized.device))
         decoded = (_decode_e2m1(codes) * scale[first:last, None]).reshape(-1)[:end - start].float()
-        output[start:end] = decoded if prior is None else prior[start:end] + decoded
+        if previous is None:
+            output[start:end].copy_(decoded)
+        else:
+            output[start:end].add_(decoded)
     return result
 
 
@@ -701,14 +726,7 @@ class FP32GradientAccumulator:
             return
         if self.buffer is not None and (self.buffer.shape != gradient.shape or self.buffer.device != gradient.device):
             raise ValueError("microbatch gradient layout changed")
-        result = _accumulate_gradient_chunks(gradient, self.buffer, self.streams,
-                                             format=self.format, stream=self.stream)
-        self.buffer = result
-        self.count += 1
-        self._state_changed()
-        if not bool(torch.isfinite(self.buffer).all().item()):
-            self.buffer, self.count, self.overflow = None, 0, True
-            self._state_changed()
+        self._accumulate(_accumulate_gradient_chunks, gradient, format=self.format)
 
     def add_tiles(self, producer: CanonicalGradientTileProducer) -> None:
         """Accumulate a replayable canonical producer through two bounded passes."""
@@ -717,10 +735,7 @@ class FP32GradientAccumulator:
         shape, device, _dtype, _tile_elements, _numel = _canonical_producer_metadata(producer)
         if self.buffer is not None and (self.buffer.shape != shape or self.buffer.device != device):
             raise ValueError("microbatch gradient layout changed")
-        result = _accumulate_canonical_gradient_tiles(
-            producer, self.buffer, self.streams, format=self.format, stream=self.stream,
-        )
-        self._record_tile_result(result)
+        self._accumulate(_accumulate_canonical_gradient_tiles, producer, format=self.format)
 
     def _add_trusted_mxfp4_tiles(self, producer: CanonicalGradientTileProducer) -> None:
         """Use the single-pass producer path only at the LRMoE owner boundary."""
@@ -732,26 +747,30 @@ class FP32GradientAccumulator:
         shape, device, _dtype, _tile_elements, _numel = _canonical_producer_metadata(producer)
         if self.buffer is not None and (self.buffer.shape != shape or self.buffer.device != device):
             raise ValueError("microbatch gradient layout changed")
-        result = _accumulate_trusted_mxfp4_gradient_tiles(
-            producer,
-            self.buffer,
-            self.streams,
-            stream=self.stream,
-            triton_epilogue=self.triton_epilogue,
-        )
-        self._record_tile_result(result)
+        self._accumulate(_accumulate_trusted_mxfp4_gradient_tiles, producer,
+                         triton_epilogue=self.triton_epilogue)
 
-    def _record_tile_result(self, result: torch.Tensor | None) -> None:
-        if result is None:
-            self.buffer, self.count, self.overflow = None, 0, True
+    def _accumulate(self, operation, source, **kwargs):
+        # The trainer discards the entire window on error. Standalone callers
+        # can retry a failed producer and require the previous bits intact.
+        previous = self.buffer
+        backup = previous.clone() if previous is not None and self.streams.microbatch is None else None
+        draw = self.streams.preview(self.stream)
+        try:
+            result = operation(source, previous, draw, **kwargs)
+            if result is not None and bool(torch.isfinite(result).all().item()):
+                self.streams._commit_preview(self.stream, draw.microbatch)
+                self.buffer = result
+                self.count += 1
+            else:
+                self.buffer, self.count, self.overflow = None, 0, True
+                if result is not None:
+                    self._state_changed()
             self._state_changed()
-            return
-        self.buffer = result
-        self.count += 1
-        self._state_changed()
-        if not bool(torch.isfinite(self.buffer).all().item()):
-            self.buffer, self.count, self.overflow = None, 0, True
-            self._state_changed()
+        except BaseException:
+            if backup is not None:
+                previous.copy_(backup)
+            raise
 
     def commit(self, parameter: torch.nn.Parameter) -> None:
         if self.overflow or self.buffer is None:

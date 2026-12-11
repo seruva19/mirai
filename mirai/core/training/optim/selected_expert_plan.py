@@ -33,6 +33,55 @@ class SelectedExpertRegionMixin:
         return self._binding.regions()
 
 
+@dataclass
+class CompactExpertGradient:
+    """Selected rows and the squared norm of all other physical rows."""
+
+    expert_ids: tuple[int, ...]
+    values: torch.Tensor
+    other_squared: torch.Tensor
+    cleared: bool = False
+
+    def norm(self):
+        return torch.hypot(self.values.float().norm(), self.other_squared.sqrt().float())
+
+
+def compact_gradient(parameter):
+    gradient = getattr(parameter, "_mirai_compact_gradient", None)
+    if gradient is not None and parameter.grad is not None:
+        if gradient.cleared:
+            del parameter._mirai_compact_gradient
+            return None
+        raise RuntimeError("Compact and dense expert gradients cannot share ownership.")
+    return gradient
+
+
+class CompactExpertRegionMixin(SelectedExpertRegionMixin):
+    def zero_grad(self, set_to_none=True):
+        super().zero_grad(set_to_none=set_to_none)
+        for parameter in self._binding.parameters:
+            gradient = compact_gradient(parameter)
+            if gradient is not None:
+                if set_to_none:
+                    del parameter._mirai_compact_gradient
+                else:
+                    gradient.values.zero_()
+                    gradient.other_squared.zero_()
+                    gradient.cleared = True
+
+    def selected_gradient(self, parameter, index):
+        gradient = compact_gradient(parameter)
+        if gradient is not None:
+            if gradient.expert_ids != self._binding.ids_for(parameter):
+                raise RuntimeError("Compact gradient and optimizer selection disagree.")
+            return gradient.values
+        if parameter.grad is None:
+            return None
+        if parameter.grad.is_sparse:
+            raise RuntimeError("Selected-expert updates do not support sparse gradients.")
+        return parameter.grad.index_select(0, index)
+
+
 class SelectedExpertPlanBinding:
     """Bind optimizer parameters to an exact set of expert-axis rows."""
 

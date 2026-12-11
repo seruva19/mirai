@@ -11,7 +11,34 @@ from mirai.core.models.agnes_video.pipeline import AgnesVideoPipeline
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
 
 
+_HOT_CACHE = {
+    "expert_device_cache_policy": "mira_hot_stage",
+    "expert_device_cache_gib": 1.0,
+    "expert_device_cache_cost_profile_path": "cost.json",
+}
+_ROOFLINE = {"expert_cpu_offload_policy": "roofline", "expert_cpu_roofline_profile_path": "cpu.json"}
 _NON_DEFAULT_POLICY_VALUES = {
+    "expert_device_cache_hot_fraction": {**_HOT_CACHE, "expert_device_cache_hot_fraction": .75},
+    "expert_device_cache_cost_profile_path": _HOT_CACHE,
+    "expert_cpu_offload_policy": _ROOFLINE,
+    "expert_cpu_roofline_profile_path": _ROOFLINE,
+    "expert_cpu_fp8_library_path": {**_ROOFLINE, "expert_cpu_fp8_library_path": "fp8.so"},
+    "flashinfer_graph_max_tokens": {"kernel_backend": "flashinfer", "flashinfer_graph_max_tokens": 64},
+    "packed_bitplane_streaming": {"packed_bitplane_streaming": True},
+    "moe_dispatch_counting_sort": {"moe_dispatch_preprocess": "device", "moe_dispatch_counting_sort": True},
+    "sharq_activation_decomp": {"sharq_activation_decomp": True},
+    "sharq_selector": {"sharq_selector": "pair48"},
+    "quant_grid_rotation_mode": {"quant_grid_rotation_mode": "int8_mxfp4_ref"},
+    "moe_fused_gated_mlp": {"moe_fused_gated_mlp": True},
+    "moe_fused_gated_mlp_backend": {"moe_fused_gated_mlp": True, "moe_fused_gated_mlp_backend": "cudnn"},
+    "pact_nvfp4_dataflow": {"pact_nvfp4_dataflow": True},
+    "pact_nvfp4_compiled_backward": {"pact_nvfp4_dataflow": True, "pact_nvfp4_compiled_backward": True},
+    "pytorch_grouped_mm_dw": {"pytorch_grouped_mm_dw": True},
+    "pytorch_scaled_addmm": {"pytorch_scaled_addmm": True},
+    "moe_packed_backward": {"moe_packed_backward": "triton_w4a16_fused"},
+    "moe_activation_quant": {"moe_activation_quant": "fp8_e4m3"},
+    "moe_packed_autotune_warmup": {"moe_packed_autotune_warmup": True},
+    "moe_capture_packed_compute_island": {"moe_capture_packed_compute_island": True},
     "expert_weight_access": {"expert_weight_access": "disabled"},
     "expert_dequant_chunk_size": {"expert_dequant_chunk_size": 8},
     "expert_device_cache_gib": {"expert_device_cache_gib": 1.0},

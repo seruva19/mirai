@@ -634,3 +634,27 @@ def test_cuda_adapter_output_uses_released_autocast_dtype(dtype):
                                   adapter.audio_embedder, adapter.text_embedder))])
     assert output.dtype == dtype
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_native_modality_projection_matches_dense_tokens_and_gradients():
+    from dataclasses import replace
+    from mirai.core.models.agnes_video.packing import pack_inputs
+
+    torch.manual_seed(71)
+    config = replace(small_config(), video_in_channels=192, audio_in_channels=128,
+                     text_in_channels=3584)
+    model = AgnesDiT(config).eval()
+    inputs = [torch.randn(*shape, requires_grad=True) for shape in
+              [(2, 48, 1, 4, 4), (2, 3, 128), (2, 2, 3584)]]
+    packed = pack_inputs(*inputs, audio_lengths=torch.tensor([1, 3]), text_lengths=torch.tensor([2, 1]))
+    assert [tuple(x.shape) for x in packed.native_tokens] == [(8, 192), (4, 128), (3, 3584)]
+    for part in packed.native_tokens:
+        assert part.untyped_storage().nbytes() == part.numel() * part.element_size()
+    args = packed.coordinates, packed.modalities, packed.cu_seqlens
+    dense = model(packed.tokens, *args)
+    native = model(packed.native_tokens, *args)
+    torch.testing.assert_close(native, dense, rtol=0, atol=0)
+    expected = torch.autograd.grad(dense.float().square().sum(), inputs, retain_graph=True)
+    actual = torch.autograd.grad(native.float().square().sum(), inputs)
+    for left, right in zip(actual, expected):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
