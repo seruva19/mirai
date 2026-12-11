@@ -397,6 +397,7 @@ def main() -> int:
             allow_patterns=allow_patterns,
             max_workers=max(1, int(args.max_workers)),
         )
+        _derive_filtered_transformers_snapshot(Path(local_dir), artifact)
     verify_pinned_artifact_files(local_dir, args.variant)
     expected_hashes = {item.path: item.sha256 for item in artifact.expected_files}
     payload = {

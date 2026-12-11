@@ -327,6 +327,21 @@ def _run_infer_subprocess(
         cmd += ["--task", str(arm["task"])]
     if arm.get("input_image"):
         cmd += ["--input-image", _resolve_path(str(arm["input_image"]), base_dir)]
+    if arm.get("refine"):
+        cmd += ["--refine"]
+    for key, flag in (
+        ("refiner_steps", "--refiner-steps"),
+        ("refiner_cfg", "--refiner-cfg"),
+        ("refiner_shift", "--refiner-shift"),
+        ("refiner_t_thresh", "--refiner-t-thresh"),
+        ("refiner_height", "--refiner-height"),
+        ("refiner_width", "--refiner-width"),
+        ("refiner_sigma_tail_steps", "--refiner-sigma-tail-steps"),
+        ("refiner_scheduler", "--refiner-scheduler"),
+    ):
+        val = arm.get(key)
+        if val is not None and str(val).strip() != "":
+            cmd += [flag, str(val)]
 
     t0 = time.perf_counter()
     proc = subprocess.run(
@@ -378,6 +393,7 @@ def _run_row(
         "load_s": timings.get("load_s"),
         "conditioning_s": timings.get("conditioning_s"),
         "denoise_s": timings.get("denoise_s"),
+        "refine_s": timings.get("refine_s"),
         "decode_s": timings.get("decode_s"),
         "wall_s": (result or {}).get("wall_s"),
         "peak_vram_mb": timings.get("peak_vram_mb"),
