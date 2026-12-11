@@ -15,6 +15,17 @@
 > **Preview release.** Validate training and inference artifacts before
 > production use.
 
+## Quickstart
+
+1. **Install Mirai** ([Install](#install)) and optionally run
+   `python scripts/tools/probe_hw.py --path <model-dir>` on Linux to measure
+   storage and PCIe H2D throughput.
+2. **Choose your model** in [Model support](#model-support) — each model page
+   documents its checkpoints, shipped configuration profiles, measured hardware
+   envelopes, and family-specific flags.
+3. **Validate and run** using the generic [Training](#training) or
+   [Inference](#inference) commands below.
+
 ## Install
 
 Requirements: Python 3.10+, a CUDA GPU with compute capability SM80 or newer,
@@ -32,12 +43,29 @@ file selects the CUDA 12.6 Torch wheels and installs the project with that set;
 platform markers select packages such as Triton where a platform-specific wheel
 is required.
 
+> [!TIP]
+> **Choosing a weight residency strategy:** use
+> `memory.weight_residency_strategy = "disabled"` to disable base-weight
+> offload, `"block_swap"` to stream uncompressed BF16 or quantized weights from
+> host RAM, or `"stream_disk"` on supported families to read expert weights
+> from storage (via a configured packed store and streaming backend, or direct
+> read-only shard mmap when `memory.stream_disk_direct_shards = true`). On
+> Linux, run `python scripts/tools/probe_hw.py --path <model-dir>` to generate
+> a hardware-calibrated storage/H2D configuration snippet.
+
 ## Model support
 
-- [LingBot Video](model_support/lingbot_video.md)
-- [MAGI-2 Preview](model_support/magi2_preview.md)
-- [Agnes Video 2.0](model_support/agnes_video.md)
-- [Vidu-S3](model_support/vidu_s3.md) (WIP)
+All model-specific checkpoint layouts, shipped configuration profiles, and
+family options live on the individual model pages (tasks: Text-to-Video `T2V`,
+Image-to-Video `I2V`, Text/Image-to-Video `TI2V`, Text-to-Image `T2I`,
+Video-to-Video `V2V`, Audio-to-Video `A2V`):
+
+| Model | Scale (Total / Active) | Tasks & Optional Stages | Measured Hardware Envelopes | Training |
+|---|---|---|---|---|
+| [LingBot Video](model_support/lingbot_video.md) | `30B / 3B` sparse-MoE | T2V, TI2V, T2I, V2V; optional 1080p Refiner, distilled 4-step LoRA & inference-only DMD 8-step student | `32 GiB` VRAM + `128 GiB` RAM envelope (NF4, H100 `30.88 GiB` cap); `96 GB` Blackwell NF4 train, BF16 resident infer, & Refiner wall time | LoRA / QLoRA (NF4, INT8, experimental W4A8) |
+| [MAGI-2 Preview](model_support/magi2_preview.md) | `114B / 6B` sparse-MoE | T2V, first-frame I2V; optional `1920×1088` Refiner | H100 `80 GB` (native & `39–40%` allocator-capped `128 GiB` host / `32 GiB` device envelope); `96 GB` Blackwell | LoRA (`attn_only`, `attn_router`, `attn_router_routed_experts`); experimental PERFT-E extension & routed-expert ESFT selection |
+| [Agnes Video 2.0](model_support/agnes_video.md) | `28.7B / 15.3B` sparse-MoE | T2V, I2V, V2V, A2V (joint audio/video) | `96 GB` Blackwell resident BF16 (`61,925 MiB` / `~60.47 GiB` VRAM & `60.17 GiB` tracked RSS train; `72,634 MiB` / `~70.93 GiB` VRAM & `54.34 GiB` RSS infer) | LoRA (`BF16`/`FP16`/`FP32`; no frozen-weight quantization) |
+| [Vidu-S3](model_support/vidu_s3.md) (WIP) | `125B / 16B` sparse-MoE + `6B` Refiner | V2V (+ ordered refs, audio remux); optional Refiner | SM120 infer `13.21 / 87.21 GiB` (NVML / VmHWM); A100 `40 GB` / `83 GiB` RAM infer `19.91 / 57.74 GiB` & train `15.90 / 70.63 GiB` | Experimental opt-in QLoRA-W4A8 (fail-closed by default) |
 
 Each model page documents its supported training and inference paths,
 family-specific configuration, and native runtime capabilities.
@@ -48,8 +76,13 @@ Select an example from the supported model’s page, set the model, dataset, and
 output paths, then validate and launch:
 
 ```bash
+# 1. Validate configuration and dry-run setup
 python scripts/train.py --config <training-config.toml> --dry-run
+
+# 2. Launch training
 python scripts/train.py --config <training-config.toml>
+
+# 3. Resume from a saved checkpoint
 python scripts/train.py --config <training-config.toml> \
   --resume <checkpoint-path>
 ```

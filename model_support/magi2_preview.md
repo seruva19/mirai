@@ -1,174 +1,575 @@
 # MAGI-2 Preview
 
-Native single-GPU training and inference support for SandAI's
-[MAGI-2 Preview](https://huggingface.co/sand-ai/MAGI-2-preview) transformer.
-The provider loads vendored modules under `mirai/vendors/magi2_preview`
-directly as plain `torch.nn.Module` graphs; Diffusers is not imported for
-loading or execution.
+Native single-GPU training and inference for
+[sand-ai/MAGI-2-preview](https://huggingface.co/sand-ai/MAGI-2-preview) using
+plain `torch.nn.Module` components in
+[`mirai/vendors/magi2_preview`](../mirai/vendors/magi2_preview) (Diffusers is
+not imported for loading or execution). Mirai overrides upstream distributed
+defaults (`engine_config.cp_size = 8`, `engine_config.ep_size = 8` → `1`),
+stages frozen blocks in host RAM and streams them onto one GPU on demand. Full
+BF16 checkpoints (~228 GB) require large host RAM for uncompressed offload;
+packing the routed expert stack (for example with NF4) reduces both storage and
+host memory by ~4×.
 
-The upstream release targets multi-device execution
-(`engine_config.cp_size = engine_config.ep_size = 8`). Mirai forces both to
-`1`, stages frozen blocks in host RAM, and streams transformer layers onto one
-GPU on demand. Because the BF16 checkpoint is roughly `228 GB`, uncompressed
-offload requires a large-RAM host; packing the routed expert stack (for example
-NF4) shrinks storage and host memory by roughly `4×` — see
-[Expert execution, packing, and streaming](#expert-execution-packing-and-streaming).
+| Property | Value |
+|---|---|
+| **Model type / variant** | `magi2-preview` (`magi2-preview-114b-a6b`) |
+| **Scale** | `114B` total / `6B` active parameters per token |
+| **Backbone** | 40 layers (`hidden_size = 3072`, `head_dim = 128`): 4 dense + 36 multi-head sparse-MoE (`12 × 256` experts, `top-6`) |
+| **Supported tasks** | Text-to-Video (`text_to_video`), First-Frame Image-to-Video (`image_to_video`), optional `1920×1088` Refiner (`--refine`) |
+| **Measured hardware envelopes** | H100 `80 GB` (native & `39–40%` allocator-capped `128 GiB` host / `32 GiB` device envelopes), RTX PRO 6000 Blackwell `96 GB` |
+| **Planned unified hardware tiers** | `32 GiB` VRAM / `96 GiB` RAM, `24 GiB` VRAM / `64 GiB` RAM, `80–96 GiB` VRAM / `160+ GiB` RAM *(pending measurement)* |
+| **Training** | LoRA-only (`adapter.type = "lora"`: `attn_only`, `attn_router`, `attn_router_routed_experts`); experimental PERFT-E extension and routed-expert ESFT selection |
 
-## Architecture
+**On this page:**
+[Install and download](#install-and-download) ·
+[Presets and profiles](#presets-and-profiles) ·
+[Inference](#inference) ·
+[Training](#training) ·
+[Architecture](#architecture) ·
+[Expert execution, packing, and streaming](#expert-execution-packing-and-streaming) ·
+[Model-specific features](#model-specific-features) ·
+[Model-specific configuration](#model-specific-configuration)
 
-Values come from
-[`magi2_preview.json`](../mirai/vendors/magi2_preview/configs/magi2_preview.json)
-(default `model.params.family_params.config_path`):
-
-- **Scale:** `114B` total parameters, `6B` active per token; `40` transformer
-  layers (`hidden_size = 3072`, `head_dim = 128`), with dense multimodal layers
-  `0, 1, 38, 39` and `36` multi-head sparse-MoE layers `2..37`.
-- **Multi-head MoE:** `12` independent routing heads per MoE layer × `256`
-  experts/head (`top-6` per token), flattened onto a `3072`-group
-  `head * num_experts + expert` axis. Expert width is `d_head = 256` and
-  `expert_intermediate_size = 1280` (`W_gate`/`W_up` `[3072, 256, 1280]`,
-  `W_down` `[3072, 1280, 256]`, `swiglu7` gated-product combiner).
-- **Shared experts:** `2` always-on paths (`num_shared_experts = 2`,
-  intermediate size `1280`): global + modality-specific.
-- **Routing:** `sigmoid` logits with a learned per-expert `router.expert_bias`
-  that shifts top-k selection only (aux-loss-free balancing; no balance or
-  z-loss term). Selected probabilities are L1-normalized (`route_norm = true`)
-  and scaled by `route_scale = 4.9`.
-- **Residual stream & attention:** Multi-stream hyper-connections (mHC) with
-  `num_stream = 4`, `alpha_init = 0.01`; attention sinks (`sink_token_num = 1`)
-  and per-head output gating (`attn_gating.enable = true`); softcapping off.
+---
 
 ## Install and download
 
-Standard Mirai installation covers the required runtime stack (`triton` on
-Linux, `tqdm`, `scipy`, `pydantic-settings`, `unfoldNd`, `einops`, pinned
-`transformers`, `bitsandbytes`). Because PyPI Triton is Linux-only, Windows
-hosts need a manual Windows Triton build. `accelerate` is not in
-`pyproject.toml`, so install `accelerate` when enabling Transformers
-device-mapped quantized Qwen3.5 loading
-(`inference.text_encoder_weight_quantization = "int8"` or `"nf4"`).
+### Dependencies
 
-Upstream `MagiAttention`, `MagiCompiler`, and `FlashAttention` packages are
-optional, not required: Preview training uses Mirai's differentiable Torch /
-PyTorch FlexAttention implementation, and the optional Refiner uses
-MagiAttention only when installed while retaining a portable FlexAttention
-fallback. Distributed MagiAttention extensions are never required.
+Standard Mirai requirements cover core MAGI-2 execution (`tqdm`, `scipy`,
+`pydantic-settings`, `unfoldNd`, `einops`, pinned `transformers`,
+`bitsandbytes`). Note the following platform and optional packages:
 
-`scripts/download.py` does not ship a MAGI-2 variant. Download
-[`sand-ai/MAGI-2-preview`](https://huggingface.co/sand-ai/MAGI-2-preview) and
-point `model.path` at the snapshot root (or directly at `preview/`):
+- **Triton:** PyPI Triton is Linux-only; Windows users require a manual Triton
+  build.
+- **`accelerate` (optional):** Not included in `pyproject.toml`; install it for
+  Transformers device-mapped quantized Qwen3.5 loading
+  (`inference.text_encoder_weight_quantization = "int8"` or `"nf4"`).
+- **Attention backends (optional):** Upstream `MagiAttention`, `MagiCompiler`,
+  and `FlashAttention` are optional. Preview training uses differentiable
+  Torch/FlexAttention; Refiner prefers `MagiAttention` if installed and falls
+  back to portable FlexAttention. Distributed `MagiAttention` is never required.
 
-- `preview/` — `model.safetensors.index.json` and shards (validated before run).
-- `text_encoder/` — Qwen3.5 text encoder (inference and training cache).
-- `vae/Wan2.2_VAE.pth` — native Wan2.2 VAE (training cache and I2V reference).
-- `turbo_vae/` — `TurboV3-Wan22-TinyShallow_7_7.json` and `checkpoint.ckpt`.
-- `refiner/` — `model.safetensors.index.json` and shards (optional, validated
-  only when `--refine` is requested; architecture comes from vendored
-  `magi2_refiner.json`).
+### Checkpoint layout
+
+`scripts/download.py` has no MAGI-2 preset. Download the
+[sand-ai/MAGI-2-preview](https://huggingface.co/sand-ai/MAGI-2-preview) snapshot
+locally and set `model.path` to the snapshot root (or directly to `preview/`):
+
+```text
+./models/MAGI-2-preview/
+├── preview/                       # model.safetensors.index.json + shards (~228 GB BF16, validated before run)
+├── text_encoder/                  # Qwen3.5 (used for both inference and training cache)
+├── vae/
+│   └── Wan2.2_VAE.pth             # Wan2.2 48-channel video VAE (training cache and I2V reference)
+├── turbo_vae/
+│   ├── TurboV3-Wan22-TinyShallow_7_7.json
+│   └── checkpoint.ckpt
+└── refiner/                       # Optional: model.safetensors.index.json + shards (validated only on --refine;
+                                   # vendored architecture source: magi2_refiner.json)
+```
+
+---
 
 ## Presets and profiles
 
-Configs with `model.type = "magi2-preview"` merge
-[`defaults/magi2_preview.toml`](../mirai/config/defaults/magi2_preview.toml)
-(`variant = "magi2-preview-114b-a6b"`, `strict_native_assets = true`,
-`flow_shift = 7.0`, `family_params.audio_tokens = -1`), then the shipped preset
-[`magi2_preview_offload.toml`](../mirai/config/presets/magi2_preview_offload.toml)
-(BF16, `gradient_checkpointing = "standard"`, `blocks_to_swap = 40`, `async`,
-prefetch `1`, rank-8 `attn_router` LoRA, `minimum_system_memory_gib = 384.0`,
-`max_pinned_host_gib = 224.0`), then user overrides.
+Setting `model.type = "magi2-preview"` resolves configuration in three layers:
 
-All shipped profiles inherit `preset = "magi2_preview_offload"`:
+1. [`mirai/config/defaults/magi2_preview.toml`](../mirai/config/defaults/magi2_preview.toml)
+   (`variant = "magi2-preview-114b-a6b"`, `strict_native_assets = true`,
+   `flow_shift = 7.0`, `family_params.audio_tokens = -1`).
+2. [`mirai/config/presets/magi2_preview_offload.toml`](../mirai/config/presets/magi2_preview_offload.toml)
+   — inherited by all shipped profiles (BF16, `gradient_checkpointing = "standard"`,
+   `blocks_to_swap = 40`, `block_swap_mode = "async"`, prefetch depth `1`,
+   rank-8 `attn_router` LoRA, `minimum_system_memory_gib = 384.0`,
+   `max_pinned_host_gib = 224.0`).
+3. Your chosen profile and user overrides.
 
-| Profile | Role & key settings |
-|---|---|
-| [`train_offload.toml`](../configs/magi2_preview/train_offload.toml) | Full BF16 host-offload LoRA (`blocks_to_swap = 40`, `min_sys = 384 GiB`, `256×448`, `17f`, preview `121f`). |
-| [`train_nf4.toml`](../configs/magi2_preview/train_nf4.toml) | On-load NF4 routed experts (`blocks_to_swap = 24`, chunk `256`, rank-16 `attn_router`, `min_sys = 12 GiB`, `max_pinned = 16 GiB`). |
-| [`train_offload_32gb.toml`](../configs/magi2_preview/train_offload_32gb.toml) | Measured 128 GiB RAM / 32 GiB VRAM LoRA (`flex`, NF4, `blocks_to_swap = 31`, chunk `512`, `segmented_recompute`, Triton SwiGLU7, `512×512×33`, `max_pinned = 48 GiB`). |
-| [`train_offload_32gb_experimental.toml`](../configs/magi2_preview/train_offload_32gb_experimental.toml) | Adds `block_swap_transfer_strategy = "flat_ring"` and `moe_routed_gemm = "triton"` over `train_offload_32gb.toml`. |
-| [`inference_offload.toml`](../configs/magi2_preview/inference_offload.toml) | Full BF16 T2V offload (`batched` CFG, non-resident text encoder/VAE). |
-| [`inference_nf4.toml`](../configs/magi2_preview/inference_nf4.toml) | On-load NF4 T2V (`chunk = 256`, Triton SwiGLU7, staged NF4 Qwen3.5, `min_sys = 12 GiB`). |
-| [`inference_i2v_nf4.toml`](../configs/magi2_preview/inference_i2v_nf4.toml) | On-load NF4 first-frame I2V (`inference.task = "image_to_video"`, staged NF4 Qwen3.5 + Wan2.2 reference). |
-| [`inference_offload_32gb.toml`](../configs/magi2_preview/inference_offload_32gb.toml) | Measured 128 GiB RAM / 32 GiB VRAM T2V (`flex`, NF4, all `40` blocks swapped, chunk `512`, staged INT8 Qwen3.5, `max_pinned = 48 GiB`). |
-| [`inference_offload_32gb_experimental.toml`](../configs/magi2_preview/inference_offload_32gb_experimental.toml) | Adds `blocks_to_swap = 37` (3 resident blocks), `flat_ring`, `moe_routed_gemm = "triton"`, and `expert_feature_cache = "branch"` (`drift = 0.02`, `span = 1`). |
+### Inference profiles
+
+| Profile | Status / Target Envelope | Quantization & Residency | Key Settings |
+|---|---|---|---|
+| [`inference_offload_32gb.toml`](../configs/magi2_preview/inference_offload_32gb.toml) | **Measured** (`128 GiB` host / `32 GiB` device envelope, `512×512×57`) | On-load NF4, `block_swap` (`blocks_to_swap = 40`, `async`), chunk `512` | `flex`, staged INT8 Qwen3.5, `minimum_system_memory_gib = 12.0` reserve, `max_pinned_host_gib = 48.0` cap |
+| [`inference_offload_32gb_experimental.toml`](../configs/magi2_preview/inference_offload_32gb_experimental.toml) | Experimental (`128 GiB` host / `32 GiB` device target) | On-load NF4, `block_swap` (`blocks_to_swap = 37`, 3 resident) | `block_swap_transfer_strategy = "flat_ring"`, `moe_routed_gemm = "triton"`, `expert_feature_cache = "branch"` (`drift = 0.02`, `span = 1`) |
+| [`inference_nf4.toml`](../configs/magi2_preview/inference_nf4.toml) | Shipped NF4 Text-to-Video example | On-load NF4, `block_swap`, chunk `256` | Triton SwiGLU7, staged NF4 Qwen3.5, `minimum_system_memory_gib = 12.0` reserve |
+| [`inference_i2v_nf4.toml`](../configs/magi2_preview/inference_i2v_nf4.toml) | Shipped NF4 Image-to-Video example | On-load NF4, `block_swap` | `inference.task = "image_to_video"`, staged NF4 Qwen3.5 + Wan2.2 reference conditioning |
+| [`inference_offload.toml`](../configs/magi2_preview/inference_offload.toml) | Shipped full-BF16 Text-to-Video example | BF16, `block_swap` (`blocks_to_swap = 40`) | Batched CFG, non-resident text encoder and VAE, `minimum_system_memory_gib = 384.0` reserve |
+
+### Training profiles
+
+| Profile | Status / Target Envelope | Quantization & Residency | Key Settings |
+|---|---|---|---|
+| [`train_offload_32gb.toml`](../configs/magi2_preview/train_offload_32gb.toml) | **Measured** (`128 GiB` host / `32 GiB` device envelope, `512×512×33`) | On-load NF4, `block_swap` (`blocks_to_swap = 31`), chunk `512` | `flex`, `segmented_recompute`, Triton SwiGLU7, `max_pinned_host_gib = 48.0` cap |
+| [`train_offload_32gb_experimental.toml`](../configs/magi2_preview/train_offload_32gb_experimental.toml) | Experimental extension of `train_offload_32gb.toml` | On-load NF4, `block_swap` (`blocks_to_swap = 31`) | Adds `block_swap_transfer_strategy = "flat_ring"` and `moe_routed_gemm = "triton"` |
+| [`train_nf4.toml`](../configs/magi2_preview/train_nf4.toml) | Shipped NF4 training example | On-load NF4, `block_swap` (`blocks_to_swap = 24`), chunk `256` | Rank-16 `attn_router` LoRA, `minimum_system_memory_gib = 12.0` reserve, `max_pinned_host_gib = 16.0` cap |
+| [`train_offload.toml`](../configs/magi2_preview/train_offload.toml) | Shipped full-BF16 training example | BF16, `block_swap` (`blocks_to_swap = 40`) | `256×448×17` training / `121`-frame preview, `minimum_system_memory_gib = 384.0` reserve |
+
+> [!NOTE]
+> **Planned unified hardware tiers *(pending measurement)*:** Dedicated
+> speed-optimized profiles for `32 GiB` VRAM / `96 GiB` RAM, `24 GiB` VRAM /
+> `64 GiB` RAM, and `80–96 GiB` VRAM / `160+ GiB` RAM will be added after live
+> per-tier VRAM, host RSS, and latency verification.
 
 ### Host-RAM and block-swap planning
 
-`memory.weight_residency_strategy = "block_swap"` keeps immutable frozen blocks
-in host RAM and copies layers on demand (`stream_disk` is an explicit separate
-opt-in, never an automatic fallback). Page-locked staging is capped at
-`min(free_ram - minimum_system_memory_gib, max_pinned_host_gib)`; overflow
-stays in pageable RAM without changing tensor values. `training.gradient_checkpointing`
-accepts `"off"` or `"standard"` only (the vendored block has a single
-whole-block recompute switch; `selective` and `aggressive` are rejected).
+- `memory.weight_residency_strategy = "block_swap"` keeps immutable frozen
+  blocks in host RAM and streams layers onto the GPU on demand; it never
+  silently falls back to `"stream_disk"`.
+- Pinned host memory is capped at
+  `min(free_ram - minimum_system_memory_gib, max_pinned_host_gib)`, with
+  overflow placed in pageable host RAM without changing tensor values.
+- `training.gradient_checkpointing` accepts only `"off"` or `"standard"` (a
+  single whole-block recompute switch; `"selective"` and `"aggressive"` are
+  rejected).
+- Unified-memory hosts such as DGX Spark (`128 GiB` unified) require a custom
+  measured residency budget because the `128/32` profiles assume separate host
+  and device memory pools.
 
-**DGX Spark (128 GiB unified):** The 128/32 profiles assume separate host and
-device memory pools; unified-memory hosts require their own measured residency
-budget.
+---
+
+## Inference
+
+Inference uses the same native denoiser and residency path as training.
+Defaults come from `ModelFamilyProvider.generation_defaults()` (`896×512`,
+`249` frames, `100` Flow-UniPC steps, CFG `5.0`, vendored negative prompt);
+explicit CLI flags override them. Set `model.path` in your chosen profile
+before running.
+
+### Quickstart commands
+
+```bash
+# Default shipped BF16 offload profile (uses generation_defaults)
+python scripts/infer.py \
+  --config configs/magi2_preview/inference_offload.toml \
+  --prompt "A cinematic drone shot over a misty mountain ridge at sunrise." \
+  --out outputs/clip.mp4
+
+# Measured 128 GiB host / 32 GiB device profile (bounded 512x512x57, 5-step measured workload)
+python scripts/infer.py \
+  --config configs/magi2_preview/inference_offload_32gb.toml \
+  --prompt "A cinematic drone shot over a misty mountain ridge at sunrise." \
+  --width 512 --height 512 --frames 57 --steps 5 \
+  --out outputs/magi2_32gb.mp4
+
+# First-frame Image-to-Video (bounded 256x448x57 workload)
+python scripts/infer.py \
+  --config configs/magi2_preview/inference_i2v_nf4.toml \
+  --input-image first.png \
+  --prompt "A red paper boat drifts gently across a pond." \
+  --frames 57 --height 256 --width 448 \
+  --out outputs/boat.mp4
+```
+
+On the `128/32` profile, all 40 blocks stream asynchronously with 1-block
+prefetch (`memory.block_swap_prefetch_depth = 1`), fused Triton SwiGLU7, and
+staged INT8 Qwen3.5 (`inference.stage_text_encoder_before_denoiser = true`,
+incompatible with `inference.keep_text_encoder_resident = true`;
+`inference.keep_vae_resident = false`). On larger GPUs, reduce
+`inference.blocks_to_swap` while retaining `block_swap_mode = "async"`,
+`weight_residency_strategy = "block_swap"`, and
+`memory.block_swap_prefetch_depth = 1`. Quantized Qwen3.5 conditioning is
+explicitly lossy; measured embedding cosine similarity versus BF16 is
+`0.99922` (INT8) and `0.99253` (NF4).
+
+### First-frame I2V
+
+First-frame conditioning (`inference.task = "image_to_video"`, `--input-image`,
+following upstream commit
+[`f68a0f9`](https://github.com/SandAI-org/MAGI-2-preview/commit/f68a0f9bbccbea56e0177a9bd912abc3b18ffe61))
+encodes a local image via `Wan2.2_VAE.pth` (`eager=True`, `ref_image_type`
+`"original"` or `"square"`) plus a pooled Qwen3.5 `<Figure 1>` embedding,
+labels the reference as the first frame in the positive prompt, and passes it
+through the released CFG policy. External audio inputs are rejected.
+
+> [!NOTE]
+> The first decoded frame is **generated by the model**, not copied verbatim
+> from `--input-image`. Both Wan2.2 and NF4 Qwen3.5 are staged before placing
+> the block-swapped transformer; passing `--refine` reuses the sampled video
+> and text embeddings.
+
+For paired Text-to-Video and Image-to-Video benchmarking on one exclusive GPU
+(after setting `model.path` in the NF4 profiles and supplying
+`models/benchmark/first.png`), run:
+
+```bash
+python inference/bench.py \
+  --matrix inference/magi2_preview/benchmark_i2v_a100.toml \
+  --out outputs/bench/a100-40gb
+```
+
+Repeat on an 80 GB GPU with a separate `--out` directory. Each run appends to
+`timings.jsonl` with GPU model, load/conditioning/denoise/decode times, peak
+CUDA allocation and reservation, and peak host RSS.
+
+### Generation length and output frame rate
+
+MAGI-2 uses a 25 fps preview timeline with temporal stride 8
+(`vae_stride = [8, 16, 16]`, `time_pos_fps = 3.125`). Requested preview frame
+counts follow `8 * (T - 1) + 1`, with native horizon `T = 32` (`249` frames,
+~10 s); `T > 32` belongs to refiner space and is rejected on preview. The
+empirical preview generation envelope is `T = 8..32` (`57..249` frames).
+Training caches accept any `8n + 1` length, while `logging.sample_frame_count`
+must stay inside the preview generation envelope. Preview TurboVAE decodes at
+half rate `4 * (T - 1) + 1` frames (`12.5 fps` writer default), while
+`--refine` outputs full `25 fps`:
+
+| Requested `--frames` | Latent `T` | Preview output (`12.5 fps` default) | Duration | Refiner output (`25 fps`) |
+|---:|---:|---:|---:|---:|
+| `57` | `8` | `29` frames | `2.3 s` | `57` frames |
+| `121` | `16` | `61` frames | `4.9 s` | `121` frames |
+| `249` | `32` | `125` frames | `10.0 s` | `249` frames |
+
+### Measured single-GPU inference envelopes
+
+#### H100 80 GB
+
+Measured on PyTorch `2.9.1+cu128` (`pyproject.toml` pins `2.8.0`); numbers are
+hardware- and workload-specific.
+
+| Configuration | Shape & Steps | Denoise Time | Per Step | Peak Allocated VRAM | Peak Host RSS |
+|---|---|---:|---:|---:|---:|
+| Resident, native FA3 | `512×512×57`, 5 steps | `13.23 s` | `2.65 s/step` | `71,362 MiB` | — |
+| 20-block async swap, native FA3 | `896×512×249`, 5 steps | `74.81 s` | `14.96 s/step` | `70,141 MiB` | `112.43 GiB` |
+| 128/32 profile (40-block async, portable FlexAttention, 39% allocator cap) | `512×512×57`, 5 steps | `20.82 s` | `4.16 s/step` | `26,368 MiB` | `112.64 GiB` |
+
+#### NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB, `sm_120`)
+
+Measured via `inference/bench.py` at commit `73854b9` on PyTorch `2.14.1+cu130`,
+Triton `3.8.0`, FlashInfer `0.7.6.post1`, and `bitsandbytes 0.49.2` with
+resident NF4 packed experts and FlexAttention (first-run denoise includes
+compile overhead):
+
+| Workload | Shape & Steps | Denoise Time | Decode Time | Peak Allocated VRAM | Peak Host RSS |
+|---|---|---:|---:|---:|---:|
+| Resident NF4, FlexAttention (Text-to-Video) | `512×512×57`, 5 steps | `29.01 s` | `6.45 s` | `78,904 MiB` | `111.26 GiB` |
+| Resident NF4, FlexAttention + Triton router (Text-to-Video) | `512×512×57`, 5 steps | `27.09 s` | `3.81 s` | `78,904 MiB` | `109.01 GiB` |
+| Resident NF4, FlexAttention (Text-to-Video) | `256×448×57`, 6 steps | `27.67 s` | `6.23 s` | `77,272 MiB` | `109.78 GiB` |
+| Resident NF4, FlexAttention (First-frame I2V) | `256×448×57`, 6 steps | `28.02 s` | `6.32 s` | `77,432 MiB` | `108.15 GiB` |
+
+Also verified end-to-end on the same Blackwell commit and stack: experimental
+BASA + branch cache + Triton router (`256×448×57`, 6 steps, `23 s` denoise),
+30-layer Refiner both eager and `refiner_cuda_graph = "resident"`, and
+experimental RhymeFlow Euler (`0.5`). Full-transformer `sampler_graph = "required"`
+rejects NF4 and targets the fused `fp4`/`gguf`/`int4` families instead.
+
+### Solvers, CFG, attention, and caching
+
+- **Solvers & CFG:** Native Flow-UniPC (`logging.sample_solver = "unipc"` /
+  `--scheduler unipc`). `inference.cfg_mode` supports `"batched"` (`B = 2`) and
+  experimental `"paired"` (two `B = 1` branches per layer sharing one residency
+  pass). `inference.cfg_interval`, `inference.uncond_reuse_stride`, and
+  `"paired"` require `inference.expert_feature_cache = "off"`.
+  `inference.expert_feature_cache` requires `memory.moe_kernel_backend = "grouped"`.
+  `inference.diffusion_cache_threshold > 0` reuses whole branch predictions
+  within the drift bound. Experimental RhymeFlow
+  (`inference.rhymeflow_keyframe_density < 1.0`) uses Euler with
+  `cfg_mode = "batched"` and `sampler_graph = "off"`.
+- **Attention & sparse modes:** `model.attention_backend` supports `auto`
+  (Hopper FA3 with local sink correction when installed, else portable
+  FlexAttention), `flex` (sink-aware trainable backward), experimental `flash4`
+  (packed FA4 with LSE), and experimental low-bit inference backends `vc_fp8*`,
+  `mx_fp4*`, `qk4v8_mpfa*` (rejects `sage`, `sage2`, `open_vc`,
+  `flashinfer_nvfp4_sm120`, and VSQA). Experimental `sparse_attention_mode`
+  (`basa`, `ab_sparse`, `hva`, `spade`) requires `cfg_mode = "batched"`,
+  `attention_backend = "auto"`, and `sampler_graph = "off"`;
+  `sparse_attention_mode = "basa"` rejects `--refine`.
+- **Prompt rewriter & audio ablation:** Structured prompt rewriting
+  (`inference.prompt_rewriter = "magi2_structured"`) calls an OpenAI-compatible
+  chat endpoint configured via `MIRAI_MAGI2_REWRITER_BASE_URL` and
+  `MIRAI_MAGI2_REWRITER_MODEL` (optional: `MIRAI_MAGI2_REWRITER_API_KEY`,
+  `MIRAI_MAGI2_REWRITER_CACHE_DIR`). Compare automatic versus zero Gaussian
+  audio tokens with:
+  ```bash
+  python -m mirai.core.models.magi2_preview.audio_ab \
+    --config configs/magi2_preview/inference_offload.toml \
+    --output audio-ab --prompt "A kite over the sea" --seed 17 --seed 23
+  ```
+
+### Refiner stage
+
+The Refiner (`--refine`, default-off) is a separate 30-layer dense transformer
+(`refiner/`, no routed experts) operating on a finished preview latent at
+`25 fps` (`8 * (T - 1) + 1` output frames, zero audio tokens via the
+`magi2_refiner_audio_noise_scale = -1` sentinel). Both `refiner/` and refiner
+flags are validated before base denoise starts.
+
+**Processing stages:**
+1. Trilinear latent upsampling (`align_corners=True`) from `[48, T, H, W]` to
+   `[48, 2T - 1, H', W']` (default `1920×1088`).
+2. Single variance-preserving corruption `x * sigma + n * sqrt(1 - sigma^2)` at
+   a fixed zero-terminal-SNR index.
+3. Short Flow-UniPC pass with conditional and unconditional branches executed
+   as two `B = 1` forwards sharing each staged layer.
+4. TurboVAE decode (`magi2_refiner_vae_stride = [4, 16, 16]`) with
+   geometry-bounded temporal chunking (`7/7` preview or `2/2` at 1088p;
+   override via `family_params.vae_decode_chunk_size`, plus experimental CPU
+   spatial tiling via `family_params.vae_decode_tile_size` and
+   `family_params.vae_decode_tile_overlap`).
+
+> [!WARNING]
+> **VRAM requirement:** Preview releases off device before the Refiner
+> allocates, yet full `1920×1088` (`63×68×120` latents) exceeds `32 GiB` VRAM
+> (`7.85 GiB` attention output workspace + `19.43 GiB` live tensors). On a
+> `32 GiB` GPU, reduce `--refiner-height` and `--refiner-width` to multiples
+> of `16`. To refine at full `1920×1088`, move the saved preview latent to a
+> GPU with sufficient VRAM (such as an `80 GiB` H100) and run
+> `--decode-latent ... --refine` there.
+
+```bash
+# Single-process Preview + Refiner (requires adequate VRAM for 1920x1088, or lower --refiner-height/--refiner-width)
+python scripts/infer.py --config configs/magi2_preview/inference_offload.toml \
+  --refine --prompt "..." --out outputs/clip.mp4
+
+# Two-process / cross-hardware boundary via saved preview latent
+python scripts/infer.py --config configs/magi2_preview/inference_offload.toml \
+  --prompt "..." --out outputs/preview.mp4
+python scripts/infer.py --config configs/magi2_preview/inference_offload.toml \
+  --decode-latent outputs/preview.pt --refine --prompt "..." --out outputs/refined.mp4
+```
+
+- **Measured H100 `80 GiB` 1088p envelope:** warm paired CFG
+  `55.33–58.94 s/step` (vs `71.47 s` separate), strict-shard validation
+  `71.04 s` (`62,266 MiB` VRAM, `425.71 GiB` RSS), 5-step refine `324.76 s`
+  (`65,315 MiB` VRAM).
+- **Refiner CUDA graph (experimental):** `family_params.refiner_cuda_graph`
+  (`off` / `resident` / `staged`) captures per-branch `B = 1` transformer
+  compute; requires `family_params.refiner_weight_quantization = "none"` and no
+  refiner block swap. Set `MIRAI_MAGI2_REFINER_FIXED_ATTENTION=1` for
+  fixed-range attention capture.
+
+| Refiner CLI flag | Behavior & Defaults |
+|---|---|
+| `--refine` | Enables second-stage Refiner pass after Preview sampling (default-off). |
+| `--refiner-steps`, `--refiner-cfg`, `--refiner-shift` | Use the released Refiner profile when unset (`--refiner-shift` falls back to preview `shift`). |
+| `--refiner-scheduler` | Accepts `unipc` only; other solvers are rejected. |
+| `--refiner-height`, `--refiner-width` | Default `1088` / `1920`; must be multiples of `16`. |
+| `--decode-latent <path>` | Runs Refiner / decode from a saved preview `.pt` latent. |
+
+*`--refiner-t-thresh` and `--refiner-sigma-tail-steps` are rejected because
+Refiner uses single table-index re-noising.*
+
+---
+
+## Training
+
+Choose `train_offload.toml`, `train_nf4.toml`, or `train_offload_32gb.toml`,
+set `model.path`, dataset, and output paths, then validate and launch:
+
+```bash
+# 1. Dry-run validation
+python scripts/train.py --config configs/magi2_preview/train_offload.toml --dry-run
+
+# 2. Launch training
+python scripts/train.py --config configs/magi2_preview/train_offload.toml
+
+# 3. Resume from checkpoint
+python scripts/train.py --config configs/magi2_preview/train_offload.toml \
+  --resume <checkpoint-path>
+
+# Optional (experimental): calibrate clip/timestep routing batches for T2V flow matching,
+# then set training.routing_batch_profile = "routes.json"
+python -m scripts.tools.calibrate_routing_batches \
+  --config train.toml --output routes.json \
+  --max-samples 256 --cache-experts 128 --timestep-bins 8
+```
+
+### Adapters, compilation, and native dataset caching
+
+- **LoRA (`adapter.type = "lora"`, `adapter.rank > 0`):** Base weights stay
+  frozen and only LoRA factors are saved (`rank_dropout` and
+  `lora_parameter_dropout` are rejected).
+  - `attn_only` *(default target)*: `.attention.linear_qkv`,
+    `.attention.linear_proj`.
+  - `attn_router` *(used at rank 8 by the shipped offload preset)*: adds
+    `.mlp.moe_mlp.gate`. Because MAGI-2 has no native balance or z-loss,
+    monitor router training with `model.params.moe_routing_health = true`.
+  - `attn_router_routed_experts`: adds individual expert projections; requires
+    uniform packed experts, `memory.moe_kernel_backend = "grouped"`,
+    `memory.moe_routed_gemm = "disabled"`, `family_params.expert_cpu_max_tokens = 0`,
+    and is compatible with `family_params.expert_int8_checkpoint`. Supports
+    `adapter.expert_selection = "routing_topk"`,
+    `adapter.sparse_expert_export = true`, and
+    `family_params.expert_compact_lora = true` (compacts selected rows before
+    optimizer construction). `"esft_gate"` and `"esft_token"` calibrate
+    flattened head-local expert affinity from downstream samples, support LoRA
+    only for this preset, and are rejected for presets without routed expert
+    targets.
+- **PERFT-E (experimental, default-off):** Parallel low-rank experts configured
+  via `adapter.perft_e_enabled`, `adapter.perft_e_experts`,
+  `adapter.perft_e_top_k`, and `adapter.perft_e_rank`. The adapter-owned router
+  contribution is added at each multi-head MoE boundary, trains with the other
+  LoRA parameters, participates in `set_lora_scale`, is saved in adapter
+  checkpoints, and is independent of target preset and packed/pruned expert
+  host.
+- **Regional compilation & SAGE:** `training.compile = true` with
+  `compile_scope = "regional"` compiles 3 mHC regions per layer while leaving
+  residency hooks, attention, and expert dispatch outside capture. Experimental
+  SAGE CFG alignment (`Magi2SageRuntime`, see
+  [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md)) supports `attn_only`,
+  `attn_router`, and FP8+`bmm` `attn_router_routed_experts`.
+- **Native dataset caching:** Set `dataset.caption_format = "raw"`,
+  `dataset.auto_preprocess_cache = true`, and
+  `dataset.preprocess_raw_media_to_pt = true` for lazy Qwen3.5 prompt encoding
+  and video-latent encoding via `vae/Wan2.2_VAE.pth`. Clips are trimmed to
+  `8n + 1` frames across `dataset.frame_buckets` and spatial multiples of `16`;
+  precomputed `.pt` latents have shape `[48, T, H, W]`.
+
+### Measured single-GPU training envelopes
+
+All measurements below use batch size `1`, rank-16 `attn_router` LoRA, BF16
+compute, NF4 packed experts, and whole-block recomputation (H100 step times
+report synchronized wall time excluding startup; hardware- and
+workload-specific):
+
+| Hardware & Stack | Workload & Residency | Step Time / Loss | Peak Allocated VRAM | Peak Reserved VRAM | Peak Process RSS |
+|---|---|---|---:|---:|---:|
+| **H100 80 GB** | `256×448×17`, 31 swapped blocks, 384-group dequant | `3.80 s` median | `29,421 MiB` | — | `69.84 GiB` |
+| **H100 80 GB** (40% allocator cap) | `512×512×33` (`[48, 9, 32, 32]`), FlexAttention, 31 swap, 512-group dequant, `segmented_recompute`, Triton SwiGLU7 | `7.88 s` late median (steps 2–6) | `30,679 MiB` | — | `69.88 GiB` |
+| **RTX PRO 6000 Blackwell Server Edition (96 GB, `sm_120`)** (`73854b9`, Torch `2.14.1+cu130`, Triton `3.8.0`, FlashInfer `0.7.6.post1`, `bitsandbytes 0.49.2`, `paged_adamw_8bit`) | `256×448×17`, 16 swapped blocks, 384-group dequant, `segmented_recompute`, Triton SwiGLU7, 5 steps (`skipped_steps = 0`) | Loss `0.694 → 0.321` | `45,814 MiB` | `48,284 MiB` | `68.16 GiB` |
+
+*Direct-restore startup on H100 (`model.hash_snapshot_contents = false`; set
+`true` for full bytewise hashing): `57.49 s` startup (`8.20 s` build/restore +
+`2.98 s` adapter attach + `46.32 s` residency staging), `98.38 s` 1-step total.*
+
+### Routing-collapse telemetry
+
+Set `model.params.moe_routing_health = true` (default `false`) to enable
+detached `no_grad` diagnostics across all `36 × 12 = 432` `(layer, head)`
+routing surfaces (5 scalars reduced on device per surface, threshold at `1/5`
+of the `1/256` uniform baseline, following
+[arXiv:2605.19378](https://arxiv.org/abs/2605.19378)). Does not alter forward
+outputs, eval, or inference; sets `emits_router_metrics = true` only when
+enabled. Implementation:
+[`routing_collapse.py`](../mirai/core/models/magi2_preview/routing_collapse.py)
+and [`collapse.py`](../mirai/core/moe/monitoring/collapse.py).
+`moe_expert_output_cossim` is unavailable because the tap observes selected
+top-k indices rather than the full router score matrix; router-update underflow
+uses the shared gradient-breakdown path.
+
+<details>
+<summary>Routing-collapse telemetry metrics lookup table</summary>
+
+| Metric | Meaning |
+|---|---|
+| `moe_minority_expert_share` | Mean share of routed slots held by each router’s least-used expert |
+| `moe_normalized_minority_share` | Share divided by `1 / num_experts`; `1.0` is balanced |
+| `moe_dead_expert_fraction` | Mean fraction of experts receiving zero routed slots |
+| `moe_underused_expert_fraction` | Mean fraction below the health baseline |
+| `moe_collapsed_router_fraction` / `moe_collapsed_router_count` | Routers under baseline this step |
+| `moe_worst_normalized_minority_share` | Worst router’s normalized minority share |
+| `moe_max_collapse_duration` | Longest consecutive collapsed run, in steps |
+| `moe_collapse_rebound_count` | Routers recovering above baseline after sustained collapse |
+| `moe_collapse_plateau_fraction` | Collapsed routers whose share stopped moving over the window |
+| `moe_deadlocked_layer_count*` / `moe_max_deadlock_duration*` | Shared dominant-side deadlock counters, including depth quartiles |
+
+</details>
+
+### Empty-prompt Qwen artifact
+
+Optional standalone artifact storing the unquantized BF16 Qwen3.5 encoder’s
+FP32 output for the literal empty string, along with token IDs, attention mask,
+checksums, and text-encoder tree identity. It does **not** enable SAGE training
+or change native CFG (ordinary unconditioned CFG uses zero text tokens).
+
+<details>
+<summary>Generate and verify the standalone empty-prompt Qwen artifact</summary>
+
+```bash
+python -m mirai.core.models.magi2_preview.empty_conditioning \
+  --model-path /path/to/magi2-snapshot \
+  --output /path/to/empty-qwen.safetensors --device cuda
+
+python -c 'from mirai.core.models.magi2_preview.empty_conditioning import load_magi2_empty_conditioning; c = load_magi2_empty_conditioning("/path/to/empty-qwen.safetensors", model_path="/path/to/magi2-snapshot"); b = c.batch(2); print(b["magi2"].shape, b["text_mask"].shape)'
+```
+
+</details>
+
+---
+
+## Architecture
+
+Default architecture source:
+[`mirai/vendors/magi2_preview/configs/magi2_preview.json`](../mirai/vendors/magi2_preview/configs/magi2_preview.json)
+(override via `model.params.family_params.config_path`).
+
+- **Layers:** 40 blocks (`hidden_size = 3072`, `head_dim = 128`) — dense
+  multimodal blocks at indices `0, 1, 38, 39` and 36 multi-head sparse-MoE
+  blocks at `2..37`.
+- **Multi-head sparse MoE:** `12` independent routing heads × `256` experts per
+  head (`top-6` per token), flattened into a `3072`-group axis
+  (`head * num_experts + expert`). `d_head = 256`,
+  `expert_intermediate_size = 1280` (`W_gate`/`W_up` `[3072, 256, 1280]`,
+  `W_down` `[3072, 1280, 256]`, `swiglu7` gated-product combiner), plus
+  `num_shared_experts = 2` always-on shared experts (global + modality-specific,
+  intermediate `1280`).
+- **Routing & residuals:** `sigmoid` logits with learned per-expert
+  `router.expert_bias` shifting top-k selection only (aux-loss-free; no balance
+  or z-loss); selected probabilities are L1-normalized (`route_norm = true`) ×
+  `route_scale = 4.9`. Multi-stream hyper-connections (mHC: `num_stream = 4`,
+  `alpha_init = 0.01`), `sink_token_num = 1`, per-head output gating
+  (`attn_gating.enable = true`), softcapping disabled.
+
+---
 
 ## Expert execution, packing, and streaming
 
 ### Grouped BF16 and packed execution
 
-Native BF16 training uses the vendored per-expert reference loop by default
-(`memory.moe_kernel_backend = "auto"` or `"torch"`). Setting
-`memory.moe_kernel_backend = "grouped"` flattens every `(head, expert)` pair
-onto the `3072`-group axis, sorts routed tokens once, and evaluates frozen
-`W_gate`/`W_up`/`W_down` via grouped GEMM while routing, SwiGLU7 activation,
-and weighted combine remain in native autograd (custom autograd computes `dX`
-only). Packed experts have no dense `W_gate`/`W_up`/`W_down`, so `auto`
-resolves to `grouped` and explicit `torch` is rejected.
-
-- **Grouped primitives (`memory.moe_gemm_backend`, `memory.moe_gemm_backend_forward`,
-  `memory.moe_gemm_backend_dx`):**
-  MAGI-2 accepts `auto`, `bmm`, and `torch_grouped` (`persistent` and
-  `deepgemm_fp8` are rejected; `moe_gemm_backend_dw` is unused because experts
-  are frozen). `auto` selects `torch.nn.functional.grouped_mm` (SM80+) or
+- **`memory.moe_kernel_backend`:** `"auto"` or `"torch"` (default vendored
+  reference BF16 loop) versus `"grouped"` (sorts routed tokens once, runs
+  grouped GEMM on frozen `W_gate`/`W_up`/`W_down` with custom projection
+  backward computing `dX` while routing, SwiGLU7, and weighted combine use
+  native autograd). Packed experts have no dense projection weights, so `"auto"`
+  resolves to `"grouped"` and explicit `"torch"` is rejected.
+- **Grouped primitive dispatch:** `memory.moe_gemm_backend`,
+  `memory.moe_gemm_backend_forward`, and `memory.moe_gemm_backend_dx` accept
+  `"auto"`, `"bmm"`, or `"torch_grouped"` (`"persistent"` and `"deepgemm_fp8"`
+  are rejected; `memory.moe_gemm_backend_dw` is unused because experts are
+  frozen). `"auto"` selects public `torch.nn.functional.grouped_mm` (SM80+) or
   private `torch._grouped_mm` (SM90+) when every operand stride is a 16-byte
-  multiple (`d_head` and `expert_intermediate_size` multiples of 8 for BF16),
-  checked once on attach with no per-call downgrade; otherwise `bmm`.
-- **Blackwell block-scaled FP4 (`moe_gemm_backend_forward = "scaled_mm_fp4"`):**
-  Experimental forward path for uniform `mxfp4` (widths divisible by 32; uses
-  K-packed Triton block-scaled MMA on consumer Blackwell) and native-layout
-  `nvfp4` (widths divisible by 16). Requires standard expert autograd and
-  `moe_routed_gemm = "disabled"`; backward uses the configured dequantizing
-  backend.
-- **Kernels & autograd:** `memory.moe_activation_backend = "triton"` fuses
-  exact FP32 SwiGLU7 forward/backward on CUDA (`torch` is the reference).
-  `memory.moe_routed_gemm = "triton"` selects routed Triton GEMM;
-  `memory.moe_expert_autograd` supports `"standard"`, `"segmented_recompute"`
-  (rematerializes packed segments in backward), and experimental
-  `"relay_per_expert"`. `model.params.family_params.expert_router_backend = "triton"`
-  enables experimental CUDA inference sigmoid routing (ties broken by lower
-  expert ID).
-- **Dequantization access (`memory.expert_weight_access`, packed experts only):**
-  - `auto`, `disabled`, `full_dequant`: dequantizes the whole 3072-group axis
-    per projection.
-  - `chunked_dequant`: dequantizes `memory.expert_dequant_chunk_size` groups
-    per segment and frees each dense buffer immediately.
-  - `active_group_dequant`: dequantizes only flattened groups hit by current
-    routes.
-  - `active_dequant` and `fused_kernel`: rejected.
-- **Fail-closed policy contract:** Unconsumed shared MoE policy keys (including
-  `memory.expert_device_cache_gib`, since packed MAGI-2 experts are owned by
-  block residency or the paged arena) fail closed when set to non-default
-  values. Frozen weights never enter autograd; backward deterministically
-  re-materializes segments under `torch.no_grad`.
+  multiple and `d_head`/`expert_intermediate_size` are multiples of 8 for BF16
+  (one-time attach check with no per-call downgrade), otherwise `"bmm"`.
+- **Blackwell FP4 forward (experimental, forward-only):**
+  `memory.moe_gemm_backend_forward = "scaled_mm_fp4"` runs K-packed Triton
+  block-scaled MMA on consumer Blackwell for uniform `mxfp4` (widths divisible
+  by 32), and separately supports native-layout `nvfp4` (widths divisible by
+  16), with standard autograd, `memory.moe_routed_gemm = "disabled"`, and
+  backward handled by the configured dequantizing backend.
+- **Activation, routing, autograd & weight access:**
+  - `memory.moe_activation_backend = "triton"` fuses exact FP32 SwiGLU7 forward
+    and backward on CUDA (`"torch"` is the reference).
+  - `memory.moe_routed_gemm = "triton"`; `memory.moe_expert_autograd` accepts
+    `"standard"`, `"segmented_recompute"` (rematerializes packed segments in
+    backward), or experimental `"relay_per_expert"`.
+  - `model.params.family_params.expert_router_backend = "triton"` enables
+    experimental CUDA inference sigmoid routing with ties broken by lower
+    expert ID.
+  - `memory.expert_weight_access` applies only to packed experts: `"auto"` /
+    `"disabled"` / `"full_dequant"` dequantize the whole 3072-group axis per
+    projection; `"chunked_dequant"` uses `memory.expert_dequant_chunk_size`
+    groups and immediately frees each dense buffer; `"active_group_dequant"`
+    touches only flattened groups hit by current routes (`"active_dequant"` and
+    `"fused_kernel"` are rejected). Frozen weights never enter autograd, and
+    backward deterministically rematerializes segments under `torch.no_grad`.
+    Unconsumed shared MoE keys fail closed when set to non-default values
+    (`memory.expert_device_cache_gib` is unconsumed because packed experts are
+    owned by block residency or the paged arena).
 
 ### Packed expert formats, export, and direct restore
 
 `memory.frozen_weight_quantization` packs `moe_mlp.W_gate`, `moe_mlp.W_up`, and
-`moe_mlp.W_down` across the 36 MoE layers using nine uniform formats: `nf4`
-(requires `bitsandbytes` CUDA 4-bit ops; ~4× smaller than BF16), `gguf_iq1`
-(IQ1_M, 1.75 bpw), `gguf_iq2`, `gguf_iq3`, `gguf_iq4`, `fp8`, `nvfp4`, `mxfp4`,
-and `int4` (signed linear INT4, one FP32 scale per 32 weights).
+`moe_mlp.W_down` across all 36 MoE layers in 9 uniform formats: `nf4` (requires
+`bitsandbytes` CUDA 4-bit ops), `gguf_iq1` (`IQ1_M`, `1.75 bpw`), `gguf_iq2`,
+`gguf_iq3`, `gguf_iq4`, `fp8`, `nvfp4`, `mxfp4`, and signed linear `int4` (1
+FP32 scale per 32 weights). `memory.quantize_experts_on_load = true` removes dense expert parameters before
+opening shards and packs one routed tensor at a time from safetensors, avoiding
+the ~228 GB host-memory spike.
 
-- **On-load packing (`memory.quantize_experts_on_load = true`):** Removes dense
-  expert parameters before opening shards and packs one routed tensor at a time
-  from safetensors, avoiding the ~228 GB host-RAM spike.
-- **Export & direct restore (`memory.frozen_weight_packed_state_path`):**
-  Export once and restore layer shards directly (manifest checks variant,
-  subfolder, topology, group count, block size, shapes, dtypes, and buffer
-  inventory; unmaps shards one by one without duplicating the ~53 GB payload):
+Direct restore via `memory.frozen_weight_packed_state_path` validates variant,
+subfolder, topology, group count, block size, shapes, dtypes, and buffer
+inventory, and unmaps layer shards one by one without duplicating the ~53 GB
+payload:
 
 ```bash
 python scripts/tools/export_compressed_weights_packed_state.py \
@@ -176,103 +577,105 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   --output /path/to/magi2-preview-nf4
 ```
 
-  On the measured H100 `256×448×17` probe, one-time export took `210 s`
-  (`56,084,859,648` packed bytes) and direct restore reached step 1 in `330 s`
-  (`29,563 MiB` peak VRAM, `69.42 GiB` peak RSS, `3.67 s/step` late median;
-  hardware- and workload-specific).
-- **Layout flags & artifact versions:**
-  - `family_params.nf4_fuse_gate_up = true` writes v3 interleaved gate/up NF4
-    artifacts with independent scales (v2 separate artifacts remain readable).
-  - `family_params.expert_nvfp4_native_layout = true` writes v9
-    contraction-major NVFP4 artifacts for `scaled_mm_fp4` (`memory.nvfp4_scale_rule`
-    selects block scaling); older v4 artifacts use the dequantizing path.
-  - Fused Triton packed GEMMs (avoiding dense weight materialization for
-    forward and `dX`, requiring FP16/BF16 CUDA activations, standard autograd,
-    `moe_routed_gemm = "disabled"`): `family_params.expert_fused_fp4`
-    (`nvfp4`/`mxfp4`), `expert_fused_gguf` (`gguf_iq2`/`iq3`/`iq4`), and
-    `expert_fused_int4` (`int4`). Add `expert_persistent_packed = true` for a
-    persistent Triton grid skipping empty groups, and
-    `expert_packed_graph_cache_size` (`1..8`) for resident power-of-two CUDA
-    Graph buckets (requires `full_dequant`, persistent packed GEMM, and no
-    block swap).
+*H100 `256×448×17` probe (hardware- and workload-specific): `210 s` export
+(`56,084,859,648` B), `330 s` time to reach step 1 via direct restore,
+`29,563 MiB` peak VRAM, `69.42 GiB` peak RSS, `3.67 s/step` late median.*
+
+- **Artifact layouts & fused kernels:** `family_params.nf4_fuse_gate_up = true`
+  writes v3 interleaved gate/up NF4 with independent scales (v2 separate
+  artifacts remain readable). `family_params.expert_nvfp4_native_layout = true`
+  writes v9 contraction-major artifacts for `scaled_mm_fp4`
+  (`memory.nvfp4_scale_rule` selects block scaling; older v4 uses the
+  dequantizing path). Fused Triton kernels avoid dense materialization in both
+  forward and `dX` (FP16/BF16 CUDA, standard autograd,
+  `memory.moe_routed_gemm = "disabled"`):
+  - `family_params.expert_fused_fp4` → `nvfp4` / `mxfp4`
+  - `family_params.expert_fused_gguf` → `gguf_iq2` / `gguf_iq3` / `gguf_iq4`
+  - `family_params.expert_fused_int4` → `int4`
+- `family_params.expert_persistent_packed = true` runs a persistent Triton grid
+  skipping empty groups; `family_params.expert_packed_graph_cache_size`
+  (`1..8`) configures resident power-of-two CUDA Graph buckets (requires
+  `expert_persistent_packed = true`, `expert_weight_access = "full_dequant"`,
+  and no block swap).
 
 ### Disk streaming, hybrid execution, and runtime optimizations
 
-- **Disk streaming (`memory.weight_residency_strategy = "stream_disk"`):**
-  Streams requested expert groups from `frozen_weight_packed_state_path` via
+- **`memory.weight_residency_strategy = "stream_disk"`:** Streams requested
+  expert groups from `memory.frozen_weight_packed_state_path` via
   `memory.packed_stream_backend`:
-  - `staged` — host-backed range reader (uniform, mixed-precision, shared-basis,
-    and mixture-basis stores).
-  - `direct_io` — Linux `O_DIRECT` aligned (4096 B) reads into host memory.
-  - `io_uring` — aligned reads via `MIRAI_PACKED_IO_URING_LIBRARY` and
-    `MIRAI_PACKED_IO_URING_MODE` (`legacy`, `fixed`, `fixed_sqpoll`, or
-    `fixed_sqpoll_hugepages` requiring a reserved 2 MiB HugeTLB page and SQPOLL
+  - `staged`: host-backed range reader for uniform, mixed-precision,
+    shared-basis, and mixture-basis stores.
+  - `direct_io`: Linux `O_DIRECT` (4096 B aligned) reading into host memory.
+  - `io_uring`: Linux aligned reads (`MIRAI_PACKED_IO_URING_LIBRARY`,
+    `MIRAI_PACKED_IO_URING_MODE` in `legacy`, `fixed`, `fixed_sqpoll`,
+    `fixed_sqpoll_hugepages` — requires reserved 2 MiB HugeTLB page and SQPOLL
     kernel support; unavailable modes fail at startup).
-  - `gds` — GPUDirect Storage via KvikIO `raw_read_async` into bounded aligned
-    CUDA slots bypassing host RAM (`gds_async_read_ops`). Optional
+  - `gds`: GPUDirect Storage (KvikIO `raw_read_async`, `gds_async_read_ops`)
+    into bounded aligned CUDA slots bypassing host RAM; optional
     `MIRAI_PACKED_CUDA_ARENA=raw` backs slots outside the PyTorch caching
     allocator (requires CuPy).
-  - Shared knobs: `memory.packed_stream_cache_gib`,
-    `memory.packed_stream_prefetch_depth`, `memory.expert_transfer_profile_path`,
-    `family_params.expert_pinned_staging_gib` (`0..6`), and experimental
-    `family_params.expert_prefetch_lookahead` (`1` or `2` future layers via
-    sampled residual routing; requires host-backed stream + positive cache).
-- **Synthetic storage probe (Linux, no checkpoint required):**
-
-```bash
-python -m scripts.agent.probe_moe_runtime \
-  --packed-stream-probe-dir ./packed-probe-gen5 \
-  --packed-stream-storage-label gen5-single \
-  --packed-stream-backend direct_io \
-  --packed-stream-prefetch-depth 2
-```
-
-  Also accepts `--packed-stream-backend gds` on CUDA GDS hosts and depth `0`
-  for demand-only comparison.
-- **Hybrid CPU/CUDA packed execution (experimental):** Set
-  `family_params.expert_cpu_max_tokens` (`1..10`) to run low-token groups on
-  CPU, or set `expert_cpu_max_tokens = 0` with
+- **Stream tuning & synthetic probe:** `memory.packed_stream_cache_gib`,
+  `memory.packed_stream_prefetch_depth`, `memory.expert_transfer_profile_path`,
+  `family_params.expert_pinned_staging_gib` (`0..6`), and experimental
+  `family_params.expert_prefetch_lookahead` (`1` or `2` future layers via
+  sampled residual routing; requires host-backed stream + positive cache).
+  Linux synthetic storage probe (no checkpoint required; `--packed-stream-backend gds`
+  requires a CUDA GDS host; depth `0` measures demand-only):
+  ```bash
+  python -m scripts.agent.probe_moe_runtime \
+    --packed-stream-probe-dir ./packed-probe-gen5 \
+    --packed-stream-storage-label gen5-single \
+    --packed-stream-backend direct_io \
+    --packed-stream-prefetch-depth 2
+  ```
+- **Hybrid CPU/CUDA (experimental):** Set
+  `family_params.expert_cpu_max_tokens = 1..10`, or `0` with
   `memory.expert_cpu_offload_policy = "roofline"` and
-  `memory.expert_cpu_roofline_profile_path` (optional inference-only FP8 CPU
-  library). Requires host-backed packed stream, `segmented_recompute`,
-  `moe_routed_gemm = "disabled"`, and BF16/`bmm`. Canonical FP32 slot-order
+  `memory.expert_cpu_roofline_profile_path` (optional FP8 CPU library is
+  inference-only). Requires host-backed packed stream, `segmented_recompute`,
+  `moe_routed_gemm = "disabled"`, and BF16/`bmm`; canonical FP32 slot-order
   accumulation preserves combine ordering.
-- **INT8 expert activation checkpointing (experimental):** With packed experts
-  and `segmented_recompute` (`expert_cpu_max_tokens = 0`),
+- **INT8 activation checkpointing (experimental):** Requires packed experts,
+  `segmented_recompute`, and `expert_cpu_max_tokens = 0`.
   `family_params.expert_int8_checkpoint = true` saves routed activations as
-  INT8 + FP32 scales (approximate `dX`). Add `expert_int8_checkpoint_offload = true`
-  for pinned-host async offload, plus at most one compression mode:
-  `expert_int8_checkpoint_lz4 = true` (CUDA nvCOMP, `>= 64 KiB`) or
-  `expert_int8_checkpoint_bitpack = true`.
-- **Head-local working sets (experimental):** With host-backed packed stream,
-  positive cache, and `active_group_dequant`,
+  INT8 + FP32 scales (approximate `dX`); add
+  `family_params.expert_int8_checkpoint_offload = true` for pinned-host async
+  offload, and at most one of `family_params.expert_int8_checkpoint_lz4 = true`
+  (CUDA nvCOMP, `>= 64 KiB`) or
+  `family_params.expert_int8_checkpoint_bitpack = true`.
+- **Head-local working sets (experimental):** Requires host-backed packed
+  stream, positive cache, and `expert_weight_access = "active_group_dequant"`.
   `family_params.expert_working_set_fraction < 1.0` restricts training
-  candidates per head for `expert_working_set_hold_steps` (default `4`) and
-  optionally anneals over `expert_working_set_anneal_steps`; eval uses the full
-  router.
+  candidates per head for `family_params.expert_working_set_hold_steps`
+  (default `4`), optionally annealed over
+  `family_params.expert_working_set_anneal_steps`. Eval uses the full router.
 
 ### Paged VRAM arena and CUDA graph sampling
 
-- **Paged expert arena (experimental):** Combine persistent packed modes
-  (`expert_persistent_packed = true`, `expert_weight_access = "full_dequant"`,
-  uniform packed fields, no expert adapters/aliases, no base block swap or
-  resident expert graph cache) with `memory.unified_paged_vram_pool = true` and
-  `memory.unified_paged_vram_pool_gib > 0`. Routed experts stay in host RAM and
-  share one bounded VRAM arena released before refinement or on session close.
-  - `memory.unified_paged_vram_direct_fp4 = true` (requires `nvfp4`/`mxfp4` and
-    `sampler_graph = "off"`) reads packed fields directly through device page
-    tables during per-layer graph replay, omitting the gather workspace.
-  - `family_params.paged_graph_input_workspace_pages > 0` reserves contiguous
-    64 KiB pages inside the arena for routed rows, group ends, intermediates,
-    and persistent-kernel tile metadata (default `0` keeps separate tensors).
-- **Full-transformer preview CUDA graph (`sampler_graph = "required"`, experimental):**
-  Captures native batched T2V preview with fixed BF16-source packed layouts
-  (2-branch + conditional-only layouts for scheduled CFG; output proxy, CFG
-  blend, and Flow-UniPC run outside capture). Never falls back to eager.
-  Requires positive `sampler_graph_pinned_gib <= max_pinned_host_gib` (covers
-  one private pinned snapshot above `minimum_system_memory_gib`) and rejects
-  `direct_fp4`, `paired` CFG, RhymeFlow, sparse attention, caches, chunking,
-  swapping, hooks, or already-initialized eager arenas:
+- **Paged VRAM arena (experimental):** Requires
+  `family_params.expert_persistent_packed = true`,
+  `memory.expert_weight_access = "full_dequant"`, uniform packed fields, no
+  expert adapters/aliases, no base block swap, and no resident expert graph
+  cache. Routed experts stay in host RAM and share one bounded VRAM arena
+  (`memory.unified_paged_vram_pool = true`, `memory.unified_paged_vram_pool_gib > 0`),
+  released before refinement or on session close.
+- **Direct FP4 page-table reads (separate from full-transformer capture):**
+  `memory.unified_paged_vram_direct_fp4 = true` requires `nvfp4`/`mxfp4` and
+  **`family_params.sampler_graph = "off"`**; it reads packed fields through
+  device page tables during per-layer graph replay, omitting the gather
+  workspace.
+- **Arena workspace & full-transformer sampler graph (experimental):**
+  `family_params.paged_graph_input_workspace_pages > 0` reserves contiguous
+  64 KiB pages inside the arena for routed rows, group ends, intermediates, and
+  persistent-kernel tile metadata (default `0` keeps separate tensors).
+  `family_params.sampler_graph = "required"` captures native batched
+  Text-to-Video preview with fixed BF16-source packed layouts (two-branch and
+  conditional-only layouts for scheduled CFG; output proxy, CFG blend, and
+  Flow-UniPC run outside capture; never falls back to eager). Requires positive
+  `family_params.sampler_graph_pinned_gib <= max_pinned_host_gib` covering one
+  private pinned snapshot above `minimum_system_memory_gib`, and rejects
+  `unified_paged_vram_direct_fp4`, `paired` CFG, RhymeFlow, sparse attention,
+  caches, chunking, swapping, hooks, and already-initialized eager arenas:
 
 ```toml
 [model.params.family_params]
@@ -299,381 +702,81 @@ blocks_to_swap = 0
 cfg_mode = "batched"
 ```
 
-  Refinement can follow preview: the sampler capture and paged arena release at
-  the preview boundary before the separate refiner loads eagerly (and
-  `inference.refiner_blocks_to_swap` may swap the refiner under
-  `weight_residency_strategy = "block_swap"` without enabling base block swap).
+Both sampler capture and the paged arena release at the preview boundary before
+the separate Refiner loads eagerly. `inference.refiner_blocks_to_swap` can swap
+Refiner blocks under `memory.weight_residency_strategy = "block_swap"` without
+enabling base block swap.
 
 ### Structural compression, pruning, and merging
 
-- **Companion, RMSNorm, and router packing:**
-  - `family_params.companion_weight_quantization = "fp8"|"nf4"` packs
-    attention, shared-expert, and dense MLP projections shard by shard
-    (preserving modality dispatch and attention LoRA).
-  - `family_params.norm_weight_quantization = "int8"` packs RMSNorm weights
-    (FP32 scale per modality/pattern, reconstructed to FP32).
-  - `memory.router_quantization = "int8_per_channel"` packs router weights
-    (reconstructed to FP32; LoRA/bias unaffected; router calibration artifacts
-    unavailable).
-- **Mixed expert precision & Hadamard rotation (experimental):** Supply a
-  version-2 `memory.expert_precision_plan_path` mapping flattened head-major
-  `expert_id` and `w1`/`w2`/`w3` to `bf16`, `nf4`, `gguf_iq1`/`iq2`/`iq3`,
-  `fp8`, or `nvfp4` (with `quantize_experts_on_load = true`; exports v5
-  artifacts restored with `frozen_weight_packed_state_path` and plan path
-  unset). Build plans on a dense checkpoint with
-  `scripts/tools/calibrate_expert_precision.py` using
+- **Non-expert packing:** `family_params.companion_weight_quantization = "fp8" | "nf4"`
+  packs attention, shared experts, and dense MLPs shard by shard while
+  preserving modality dispatch and attention LoRA.
+  `family_params.norm_weight_quantization = "int8"` packs RMSNorm with one FP32
+  scale per modality/pattern (reconstructed to FP32).
+  `memory.router_quantization = "int8_per_channel"` reconstructs to FP32, leaves
+  LoRA and bias unaffected, and router calibration artifacts are unavailable.
+- **Mixed precision & block Hadamard rotation (experimental):** v2 precision
+  plans map flattened head-major `expert_id` and `w1`/`w2`/`w3` to `bf16`,
+  `nf4`, `gguf_iq1`, `gguf_iq2`, `gguf_iq3`, `fp8`, or `nvfp4`. Build plans on
+  a dense checkpoint via `scripts/tools/calibrate_expert_precision.py` with
   `model.params.expert_precision_calibration` in `{"imatrix", "alphaq", "contrast"}`
-  and `--formats gguf_iq1,gguf_iq2,gguf_iq3,nvfp4,fp8,bf16`. Set
-  `family_params.expert_rotation_group_size` (`4`, `16`, `64`, or `256`) for
-  block Hadamard input rotation (v6 artifacts; must match calibration and load).
-- **Shared-basis & mixture-basis experts (experimental):**
-  `family_params.expert_shared_basis_rank > 0` factorizes routed projections
-  on load (reloadable via `frozen_weight_packed_state_path` alongside the
-  original checkpoint). `expert_mixture_basis_rank > 0` fits gate/up mixtures
-  (`expert_mixture_basis_count = 4`, `expert_mixture_basis_steps = 1000`,
-  `expert_mixture_basis_down_format = "fp8"`).
-- **Head-local expert pruning (experimental):** Set
-  `family_params.expert_pruning_plan_path` against the original checkpoint
-  (equal retained count per head preserving top-k; use `attn_only` for
-  training; composable with `quantize_experts_on_load`, mixed precision, and
-  packed export/restore). To run a pruned model's `attn_only` LoRA on the
-  original dense checkpoint, leave `expert_pruning_plan_path` unset and set
+  (for example `--formats gguf_iq1,gguf_iq2,gguf_iq3,nvfp4,fp8,bf16`). Applying
+  `memory.expert_precision_plan_path` requires `memory.quantize_experts_on_load = true`;
+  exported v5 artifacts restore via `memory.frozen_weight_packed_state_path`
+  with `memory.expert_precision_plan_path` unset.
+  `family_params.expert_rotation_group_size` enables block Hadamard expert
+  input rotation when set to `4`, `16`, `64`, or `256` (`0` disables; must
+  match calibration and load for v6 artifacts).
+- **Basis factorization (experimental):** `family_params.expert_shared_basis_rank > 0`
+  factorizes routed projections on load (reloadable via
+  `memory.frozen_weight_packed_state_path` alongside the original checkpoint).
+  `family_params.expert_mixture_basis_rank > 0` fits gate/up mixtures with
+  `family_params.expert_mixture_basis_count = 4`,
+  `family_params.expert_mixture_basis_steps = 1000`, and
+  `family_params.expert_mixture_basis_down_format = "fp8"`.
+
+<details>
+<summary>Head-local pruning (AIMER, REAP, DIET) and hierarchical merging CLIs & Python APIs</summary>
+
+- **Pruning contract (experimental):** `family_params.expert_pruning_plan_path`
+  applies against the original checkpoint with an equal retained count per head
+  preserving `top-k`; supports `attn_only` training and composes with
+  `quantize_experts_on_load`, mixed precision, and packed export/restore. To
+  load a pruned `attn_only` adapter onto the dense checkpoint, leave
+  `family_params.expert_pruning_plan_path` unset and set
   `family_params.expert_pruning_adapter_source_plan_path`.
-  - *AIMER (data-free):* `build_magi2_aimer_pruning_plan(transformer, keep_fraction=...)`
-    or `build_magi2_aimer_pruning_plan_from_shards(transformer, checkpoint_dir, keep_fraction=...)`.
-  - *REAP (dataset):* `python scripts/tools/calibrate_expert_pruning.py --config <config> --output <scores.safetensors> --steps <count>`
-    (`expert_pruning = "prune"`, `expert_pruning_criterion = "reap"`, dense
-    base); pass head-major `scores()` to the plan builder.
-  - *DIET (inference CFG):* `python scripts/tools/calibrate_diet.py --config <config> --manifest <requests.json> --output <scores.safetensors> --samples-per-layer <count>`
-    (`expert_pruning_criterion = "diet"`, dense base) ->
-    `build_magi2_diet_pruning_plan_from_evidence`, or per-head Python helpers
-    `capture_magi2_diet_head` + `select_magi2_diet_pruning_plan`.
-- **Head-local hierarchical expert merging (experimental):** Set
-  `model.params.expert_consolidation = "hierarchical_output"`, run
-  `scripts/tools/calibrate_expert_consolidation.py` on the dense base, convert
+- **AIMER (data-free):** `build_magi2_aimer_pruning_plan(transformer, keep_fraction=...)`
+  and `build_magi2_aimer_pruning_plan_from_shards(transformer, checkpoint_dir, keep_fraction=...)`.
+- **REAP (dataset, dense base):** Set `expert_pruning = "prune"`,
+  `expert_pruning_criterion = "reap"`, calibrate and pass head-major `scores()`
+  to the plan builder:
+  ```bash
+  python scripts/tools/calibrate_expert_pruning.py \
+    --config <config> --output <scores.safetensors> --steps <count>
+  ```
+- **DIET (inference CFG, dense base):** Set `expert_pruning_criterion = "diet"`
+  and convert via `build_magi2_diet_pruning_plan_from_evidence` (or per-head
+  `capture_magi2_diet_head` + `select_magi2_diet_pruning_plan`):
+  ```bash
+  python scripts/tools/calibrate_diet.py \
+    --config <config> --manifest <requests.json> \
+    --output <scores.safetensors> --samples-per-layer <count>
+  ```
+- **Hierarchical merging (experimental, head-local):** Set
+  `model.params.expert_consolidation = "hierarchical_output"`, calibrate on the
+  dense base via `scripts/tools/calibrate_expert_consolidation.py`, and convert
   via `build_magi2_hierarchical_merge_plan_from_evidence` (or per-head
-  `observe_magi2_hierarchical_merge_head` -> `build_magi2_hierarchical_merge_plan`
-  -> `apply_magi2_hierarchical_merge`, saved via `Magi2ExpertConsolidationPlan`),
-  and load with `family_params.expert_consolidation_plan_path` (dense or
-  on-load packed/exported; `attn_only` LoRA; unfused grouped execution reuses
-  outputs when routes alias the same physical expert).
+  `observe_magi2_hierarchical_merge_head` →
+  `build_magi2_hierarchical_merge_plan` → `apply_magi2_hierarchical_merge`,
+  saved via `Magi2ExpertConsolidationPlan`).
+  `family_params.expert_consolidation_plan_path` supports dense or on-load
+  packed/exported loading and `attn_only` LoRA; unfused grouped execution
+  reuses outputs when routes alias the same physical expert.
 
-## Training
+</details>
 
-Validate, train, or resume with [`train_offload.toml`](../configs/magi2_preview/train_offload.toml),
-[`train_nf4.toml`](../configs/magi2_preview/train_nf4.toml), or
-[`train_offload_32gb.toml`](../configs/magi2_preview/train_offload_32gb.toml):
-
-```bash
-python scripts/train.py --config configs/magi2_preview/train_offload.toml --dry-run
-python scripts/train.py --config configs/magi2_preview/train_offload.toml
-python scripts/train.py --config configs/magi2_preview/train_offload.toml --resume <checkpoint-path>
-```
-
-- **Adapters:** LoRA only (`adapter.type = "lora"`, `adapter.rank > 0`;
-  `rank_dropout` and `lora_parameter_dropout` are rejected). Base weights are
-  frozen and only LoRA factors are saved:
-  - `attn_only` (default): `.attention.linear_qkv`, `.attention.linear_proj`.
-  - `attn_router`: adds `.mlp.moe_mlp.gate` (no native balance/z-loss; monitor
-    with `moe_routing_health = true`).
-  - `attn_router_routed_experts`: adds individual expert projections on uniform
-    packed experts (`grouped`, `moe_routed_gemm = "disabled"`,
-    `expert_cpu_max_tokens = 0`; compatible with `expert_int8_checkpoint`).
-    Pair with `adapter.expert_selection = "routing_topk"` or an ESFT mode,
-    `adapter.sparse_expert_export = true`, and
-    `family_params.expert_compact_lora = true` to compact selected rows before
-    optimizer construction. ESFT (`"esft_gate"` or `"esft_token"`) calibrates
-    flattened head-local expert affinity from downstream samples and supports
-    LoRA only for this preset; it remains rejected for presets without routed
-    expert targets.
-  - Experimental PERFT-E-style parallel low-rank experts are default-off
-    (`adapter.perft_e_enabled`) with `adapter.perft_e_experts`,
-    `adapter.perft_e_top_k`, and `adapter.perft_e_rank`. The adapter-owned
-    router contribution is added at each multi-head MoE boundary, trains with
-    the other LoRA parameters, participates in `set_lora_scale`, and is
-    included in adapter checkpoints. It is independent of the target preset
-    and the packed/pruned expert host.
-- **Regional compilation & SAGE:** `training.compile = true` with
-  `compile_scope = "regional"` compiles the three mHC regions per layer
-  (leaving residency hooks, attention, and expert dispatch outside capture).
-  Experimental SAGE CFG alignment (`Magi2SageRuntime`, see
-  [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md)) supports `attn_only`,
-  `attn_router`, and FP8+`bmm` `attn_router_routed_experts`.
-- **Routing-aware batching (experimental):** Profile clip/timestep routes and
-  enable `training.routing_batch_profile = "routes.json"` for T2V flow matching:
-
-```bash
-python -m scripts.tools.calibrate_routing_batches --config train.toml \
-  --output routes.json --max-samples 256 --cache-experts 128 --timestep-bins 8
-```
-
-- **Native cache:** `dataset.caption_format = "raw"`; `dataset.auto_preprocess_cache = true`
-  (and `dataset.preprocess_raw_media_to_pt = true`) encodes prompts lazily via
-  Qwen3.5 and video latents via `vae/Wan2.2_VAE.pth` (trimmed to `8n + 1`
-  frames across `dataset.frame_buckets` and spatial multiples of 16;
-  precomputed `.pt` latents use shape `[48, T, H, W]`).
-
-### Measured H100 training envelopes
-
-Single-H100 80 GB, batch size 1, rank-16 `attn_router` LoRA, BF16 compute, NF4
-packed experts, whole-block recomputation (synchronized wall time excluding
-startup; hardware- and workload-specific):
-
-| Cache workload | Memory policy | Step time | Peak allocated VRAM | Peak process RSS |
-|---|---|---:|---:|---:|
-| `256×448×17` | 31 swapped blocks, 384-group dequant | 3.80 s median | 29,421 MiB | 69.84 GiB |
-| `512×512×33` (`[48, 9, 32, 32]`) | FlexAttention, 31 swapped blocks, 512-group dequant, `segmented_recompute`, Triton SwiGLU7, 40% cap | 7.88 s late median (steps 2–6) | 30,679 MiB | 69.88 GiB |
-
-With a direct packed artifact and `model.hash_snapshot_contents = false`,
-startup through residency staging measured `57.49 s` (`8.20 s` build/restore,
-`2.98 s` adapter attach, `46.32 s` residency staging) and a complete 1-step
-run took `98.38 s` (`hash_snapshot_contents = true` restores full bytewise
-hashing).
-
-### Measured RTX PRO 6000 Blackwell (SM120) training envelope
-
-Measured at commit `73854b9` on one NVIDIA RTX PRO 6000 Blackwell Server
-Edition (96 GB, `sm_120`) under PyTorch `2.14.1+cu130`, Triton `3.8.0`,
-FlashInfer `0.7.6.post1`, and `bitsandbytes 0.49.2` (batch size 1, rank-16
-`attn_router` LoRA, BF16 compute, NF4 packed experts, `paged_adamw_8bit`, 5
-steps, `skipped_steps = 0`, loss `0.694 → 0.321`):
-
-| Cache workload | Memory policy | Peak allocated VRAM | Peak reserved VRAM | Peak process RSS |
-|---|---|---:|---:|---:|
-| `256×448×17` | 16 swapped blocks, 384-group dequant, `segmented_recompute`, Triton SwiGLU7 | 45,814 MiB | 48,284 MiB | 68.16 GiB |
-
-### MAGI-2 routing-collapse telemetry
-
-`model.params.moe_routing_health = true` (default `false`) attaches a detached
-`no_grad` observer across all `36 × 12 = 432` routing surfaces
-([`routing_collapse.py`](../mirai/core/models/magi2_preview/routing_collapse.py),
-[`collapse.py`](../mirai/core/moe/monitoring/collapse.py)) without modifying
-forward outputs or eval/inference paths (`emits_router_metrics = true` only
-when enabled). Each surface reduces to five scalars on device against a
-minority-share baseline of one fifth of uniform `1 / 256`
-([arXiv:2605.19378](https://arxiv.org/abs/2605.19378)):
-
-| Metric | Meaning |
-|---|---|
-| `moe_minority_expert_share` | Mean share of routed slots held by each router's least-used expert |
-| `moe_normalized_minority_share` | Same share divided by uniform `1/num_experts` (`1.0` is balanced) |
-| `moe_dead_expert_fraction` | Mean fraction of experts receiving zero routed slots |
-| `moe_underused_expert_fraction` | Mean fraction of experts below the health baseline |
-| `moe_collapsed_router_fraction` / `moe_collapsed_router_count` | Routers under baseline this step |
-| `moe_worst_normalized_minority_share` | Worst router's normalized minority share |
-| `moe_max_collapse_duration` | Longest consecutive collapsed run (steps) |
-| `moe_collapse_rebound_count` | Routers recovering above baseline after sustained collapse |
-| `moe_collapse_plateau_fraction` | Collapsed routers whose share stopped moving over the window |
-| `moe_deadlocked_layer_count*` / `moe_max_deadlock_duration*` | Shared dominant-side deadlock counters including depth quartiles |
-
-`moe_expert_output_cossim` stays unavailable (the tap sees only selected top-k
-indices, not the full router score matrix); router-update underflow uses the
-shared gradient-breakdown path.
-
-### Empty-prompt Qwen artifact
-
-Optional standalone artifact storing the unquantized BF16 Qwen3.5 encoder's
-FP32 output for the literal empty string plus token IDs, attention mask,
-checksums, and text-encoder tree identity. Does not enable SAGE training or
-change native CFG (native unconditioned CFG uses zero text tokens without this
-artifact):
-
-```bash
-python -m mirai.core.models.magi2_preview.empty_conditioning \
-  --model-path /path/to/magi2-snapshot \
-  --output /path/to/empty-qwen.safetensors --device cuda
-python -c 'from mirai.core.models.magi2_preview.empty_conditioning import load_magi2_empty_conditioning; c = load_magi2_empty_conditioning("/path/to/empty-qwen.safetensors", model_path="/path/to/magi2-snapshot"); b = c.batch(2); print(b["magi2"].shape, b["text_mask"].shape)'
-```
-
-## Inference
-
-Inference uses the same native denoiser and residency path as training,
-supporting `text_to_video` and `image_to_video`. `ModelFamilyProvider.generation_defaults()`
-sets `896×512`, `249` frames, `100` Flow-UniPC steps, CFG `5.0`, and the
-vendored released negative prompt (explicit CLI flags override):
-
-```bash
-python scripts/infer.py \
-  --config configs/magi2_preview/inference_offload.toml \
-  --prompt "..." \
-  --out outputs/clip.mp4
-```
-
-[`inference_offload_32gb.toml`](../configs/magi2_preview/inference_offload_32gb.toml)
-targets a 32 GiB GPU / 128 GiB host by streaming all `40` preview blocks
-asynchronously with 1-block prefetch, NF4 experts, fused Triton SwiGLU7, and
-staged INT8 Qwen3.5 (`stage_text_encoder_before_denoiser = true`; incompatible
-with `keep_text_encoder_resident = true`; `inference.keep_vae_resident = false`).
-On larger GPUs, start from the same profile and reduce `inference.blocks_to_swap`
-while retaining `async`, `block_swap`, and `memory.block_swap_prefetch_depth = 1`.
-
-Measured denoise-loop envelopes on one H100 80 GB (measured under PyTorch
-`2.9.1+cu128`; `pyproject.toml` pins `torch==2.8.0`; 32 GiB row used portable
-FlexAttention with a 39% allocator cap; workload- and hardware-specific):
-
-| Profile | Workload | Denoise time | Time / step | Peak allocated VRAM | Peak process RSS |
-|---|---|---:|---:|---:|---:|
-| H100 resident, native FA3 | `512×512×57`, 5 steps | 13.23 s | 2.65 s | 71,362 MiB | — |
-| H100 20-block async streaming, native FA3 | `896×512×249`, 5 steps | 74.81 s | 14.96 s | 70,141 MiB | 112.43 GiB |
-| 128/32 envelope, all 40 blocks async | `512×512×57`, 5 steps | 20.82 s | 4.16 s | 26,368 MiB | 112.64 GiB |
-
-Quantized Qwen3.5 conditioning is explicitly lossy (measured embedding cosine
-vs BF16: `0.99922` for INT8, `0.99253` for NF4).
-
-Measured `inference/bench.py` envelopes at commit `73854b9` on one NVIDIA RTX
-PRO 6000 Blackwell Server Edition (96 GB, `sm_120`, PyTorch `2.14.1+cu130`,
-Triton `3.8.0`, FlashInfer `0.7.6.post1`, `bitsandbytes 0.49.2`; resident NF4
-packed experts with FlexAttention; first-run denoise includes compile overhead):
-
-| Profile | Workload | Denoise time | Decode time | Peak allocated VRAM | Peak host RSS |
-|---|---|---:|---:|---:|---:|
-| Resident NF4, FlexAttention (T2V) | `512×512×57`, 5 steps | 29.01 s | 6.45 s | 78,904 MiB | 111.26 GiB |
-| Resident NF4, FlexAttention + Triton router (T2V) | `512×512×57`, 5 steps | 27.09 s | 3.81 s | 78,904 MiB | 109.01 GiB |
-| Resident NF4, FlexAttention (T2V) | `256×448×57`, 6 steps | 27.67 s | 6.23 s | 77,272 MiB | 109.78 GiB |
-| Resident NF4, FlexAttention (First-frame I2V) | `256×448×57`, 6 steps | 28.02 s | 6.32 s | 77,432 MiB | 108.15 GiB |
-
-Also verified end to end on RTX PRO 6000 Blackwell at `73854b9`: 30-layer
-refiner (eager and `refiner_cuda_graph = "resident"`), BASA + branch expert
-cache + Triton router (`256×448×57`, 6 steps, `23 s` denoise), and RhymeFlow
-(`0.5`, Euler). Note that `sampler_graph = "required"` requires
-`unified_paged_vram_pool` with a fused packed expert format (`fp4`/`gguf`/`int4`,
-not `nf4`), and `sparse_attention_mode = "basa"` rejects `--refine`.
-
-### First-frame I2V
-
-The Preview checkpoint accepts a Wan2.2 image reference (`eager=True`,
-`ref_image_type` `"original"` or `"square"`) and a pooled Qwen3.5 `<Figure 1>`
-embedding. Mirai labels the reference as the first frame in the positive prompt
-and passes it through the released CFG policy; the first decoded frame is
-generated by the model. Supply a local image with `--input-image` (external
-audio is rejected by the I2V contract):
-
-```bash
-python scripts/infer.py --config configs/magi2_preview/inference_i2v_nf4.toml \
-  --input-image first.png --prompt "A red paper boat drifts gently across a pond." \
-  --frames 57 --height 256 --width 448 --out outputs/boat.mp4
-```
-
-[`inference_i2v_nf4.toml`](../configs/magi2_preview/inference_i2v_nf4.toml)
-stages Wan2.2 and NF4 Qwen3.5 before placing the block-swapped transformer
-(install `accelerate` for Transformers' device-mapped NF4/INT8 Qwen loading).
-`--refine` reuses the sampled video and text embeddings as in the
-[SandAI I2V reference](https://github.com/SandAI-org/MAGI-2-preview/blob/f68a0f9bbccbea56e0177a9bd912abc3b18ffe61/inference/pipeline/inference_engine.py).
-
-For paired T2V/I2V benchmarking on one exclusive GPU, configure model paths in
-the NF4 profiles, place a first frame at `models/benchmark/first.png`, and run:
-
-```bash
-python inference/bench.py --matrix inference/magi2_preview/benchmark_i2v_a100.toml \
-  --out outputs/bench/a100-40gb
-```
-
-Repeat on an 80 GB GPU with a separate `--out` directory; `timings.jsonl`
-records GPU model, load/conditioning/denoise/decode times, peak CUDA allocation
-and reservation, and peak host RSS.
-
-### Generation length and output frame rate
-
-The preview transformer runs on a **25 fps timeline at temporal stride 8**
-(`vae_stride = [8, 16, 16]`, `time_pos_fps = 3.125`): `T` latent frames span
-`8 * (T - 1) + 1` requested frames (`--frames` must satisfy `8n + 1`). Latent
-`T = 32` (`249` frames, ~10 s) is the native preview horizon (`T > 32` is
-refiner space and rejected on preview); the empirical preview envelope is
-**57 to 249 frames** (`T = 8..32`; training cache accepts any `8n + 1` length,
-while `logging.sample_frame_count` must stay inside the generation envelope).
-
-Preview-only TurboVAE decoding is **half-rate** (`4 * (T - 1) + 1` physical
-frames, written at **12.5 fps** by default; `--refine` outputs full **25 fps**):
-
-| `--frames` | Latent `T` | Preview decoded frames | Duration at 12.5 fps |
-|---:|---:|---:|---:|
-| 57 | 8 | 29 | 2.3 s |
-| 121 | 16 | 61 | 4.9 s |
-| 249 | 32 | 125 | 10.0 s |
-
-### Solvers, CFG, attention, and caching
-
-- **Solvers & CFG:** Native sampler uses Flow-UniPC (`--scheduler unipc`;
-  `logging.sample_solver = "unipc"`). `inference.cfg_mode = "batched"` packs
-  both branches into one `B=2` forward; experimental `"paired"` evaluates two
-  `B=1` branches per layer over one residency cycle (requires
-  `expert_feature_cache = "off"`). `inference.cfg_interval` and
-  `inference.uncond_reuse_stride` also require `expert_feature_cache = "off"`.
-  Experimental `inference.rhymeflow_keyframe_density < 1.0` enables RhymeFlow
-  Euler sampling (batched CFG, `sampler_graph = "off"`).
-- **Attention & sparse attention:** Preview `model.attention_backend` accepts
-  `auto` (Hopper FA3 with local sink correction when installed, else portable
-  FlexAttention), `flex` (sink-aware trainable backward), experimental `flash4`
-  (packed FA4 with LSE), and experimental inference low-bit backends (`vc_fp8*`,
-  `mx_fp4*`, `qk4v8_mpfa*`). `sage`, `sage2`, `open_vc`, `flashinfer_nvfp4_sm120`,
-  and VSQA backends are rejected. Experimental sparse attention
-  (`inference.sparse_attention_mode` in `{"basa", "ab_sparse", "hva", "spade"}`)
-  requires batched CFG, `attention_backend = "auto"`, and `sampler_graph = "off"`.
-- **Caching, prompt rewriting & audio ablation:** `inference.expert_feature_cache`
-  requires `memory.moe_kernel_backend = "grouped"`. `inference.diffusion_cache_threshold > 0`
-  reuses whole branch predictions within the drift bound. `inference.prompt_rewriter = "magi2_structured"`
-  calls an OpenAI-compatible chat endpoint (`MIRAI_MAGI2_REWRITER_BASE_URL`,
-  `MIRAI_MAGI2_REWRITER_MODEL`, optional `MIRAI_MAGI2_REWRITER_API_KEY` and
-  `MIRAI_MAGI2_REWRITER_CACHE_DIR`). To compare automatic vs zero Gaussian audio
-  tokens:
-
-```bash
-python -m mirai.core.models.magi2_preview.audio_ab \
-  --config configs/magi2_preview/inference_offload.toml \
-  --output audio-ab --prompt "A kite over the sea" --seed 17 --seed 23
-```
-
-### Refiner stage
-
-The optional, default-off refiner is a separate 30-layer dense transformer
-(`refiner/`, no routed experts) that upsamples a finished preview latent to
-full `25` fps (`8 * (T - 1) + 1` frames) with zero audio tokens
-(`magi2_refiner_audio_noise_scale = -1` sentinel):
-
-1. **Resample:** Trilinearly interpolates `[48, T, H, W]` to
-   `[48, 2T - 1, H', W']` (`align_corners=True`, default `1920×1088`).
-2. **Re-noise:** Applies one variance-preserving corruption
-   `x * sigma + n * sqrt(1 - sigma^2)` at a fixed zero-terminal-SNR index.
-3. **Denoise:** Short Flow-UniPC pass with conditional/unconditional branches
-   run as two `B=1` forwards sharing each staged layer.
-4. **Decode:** TurboVAE (`magi2_refiner_vae_stride = [4, 16, 16]`) decodes to
-   full `25` fps using geometry-bounded temporal chunking (`7/7` at preview,
-   `2/2` at full `1920×1088`, overridable via `vae_decode_chunk_size`, plus
-   experimental CPU spatial tiling via `vae_decode_tile_size` /
-   `vae_decode_tile_overlap`).
-
-- **Memory, graphs & measurements:** Preview releases off device before the
-  refiner allocates. On one 80 GiB H100 (`63×68×120` 1088p latent), warm paired
-  CFG measured `55.33–58.94 s/step` (vs `71.47 s` separate), strict-shard
-  validation `71.04 s` (`62,266 MiB` VRAM, `425.71 GiB` RSS), and full 5-step
-  refinement `324.76 s` (`65,315 MiB` VRAM). Full `1920×1088` exceeds 32 GiB
-  VRAM (`7.85 GiB` attention output workspace + `19.43 GiB` live tensors); use
-  smaller `--refiner-height`/`--refiner-width` on 32 GiB cards. Experimental
-  `family_params.refiner_cuda_graph` (`"off"`, `"resident"`, `"staged"`;
-  requires `refiner_weight_quantization = "none"` and no refiner block swap)
-  captures per-branch `B=1` transformer compute; set
-  `MIRAI_MAGI2_REFINER_FIXED_ATTENTION=1` for fixed-range attention capture.
-
-Single-process or memory-bounded two-process refinement (validates `refiner/`
-and flags before base denoise starts):
-
-```bash
-python scripts/infer.py --config configs/magi2_preview/inference_offload.toml \
-  --refine --prompt "..." --out outputs/clip.mp4
-
-# Two-process boundary via saved preview latent:
-python scripts/infer.py --config configs/magi2_preview/inference_offload.toml \
-  --prompt "..." --out outputs/preview.mp4
-python scripts/infer.py --config configs/magi2_preview/inference_offload.toml \
-  --decode-latent outputs/preview.pt --refine --prompt "..." --out outputs/refined.mp4
-```
-
-| Flag | MAGI-2 behavior when unset |
-|---|---|
-| `--refiner-steps`, `--refiner-cfg`, `--refiner-shift` | Uses released refiner profile (`--refiner-shift` falls back to preview `shift`). |
-| `--refiner-height` / `--refiner-width` | `1088` / `1920` delivery target (multiples of 16). |
-| `--refiner-scheduler` | `unipc` only (other solvers rejected). |
-| `--refiner-t-thresh`, `--refiner-sigma-tail-steps` | **Rejected** (MAGI-2 uses single table-index re-noising). |
+---
 
 ## Model-specific features
 
