@@ -407,6 +407,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         )
         self._closed = False
         self._teardown_complete = False
+        self._close_lock = threading.Lock()
+        self._warmer_closed = False
+        self._prefetch_closed = False
+        self._executor_closed = False
+        self._gds_closed = False
         self._closed_readers: set[int] = set()
         self._stats_lock = threading.Lock()
         self._stream_lock = threading.Lock()
@@ -1521,28 +1526,32 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         )
 
     def close(self) -> None:
-        with self._warm_lock:
-            if self._teardown_complete:
-                return
-            first_close = not self._closed
-            self._closed = True
-            warmer = self._warm_executor if first_close else None
-        if first_close:
-            if warmer is not None:
-                if self._gds is not None and self._gds_device is not None:
-                    self._gds.cancel_lookahead()
-                warmer.shutdown(wait=True, cancel_futures=True)
+        with self._close_lock:
+            with self._warm_lock:
+                if self._teardown_complete:
+                    return
+                self._closed = True
+                warmer = self._warm_executor if not self._warmer_closed else None
+            if not self._warmer_closed:
+                if warmer is not None:
+                    if self._gds is not None and self._gds_device is not None:
+                        self._gds.cancel_lookahead()
+                    warmer.shutdown(wait=True, cancel_futures=True)
+                self._warmer_closed = True
             with self._prefetch_dense_lock:
                 if self._prefetch_dense_arena is not None:
                     self._prefetch_dense_arena.synchronize()
                     self._prefetch_dense_arena = None
-            if self._prefetch is not None:
+            if self._prefetch is not None and not self._prefetch_closed:
                 self._prefetch.close()
+                self._prefetch_closed = True
             with self._prefetch_packed_lock:
                 if self._prefetch_packed_arena is not None:
                     self._prefetch_packed_arena.synchronize()
                     self._prefetch_packed_arena = None
-            self._executor.shutdown(wait=True, cancel_futures=False)
+            if not self._executor_closed:
+                self._executor.shutdown(wait=True, cancel_futures=False)
+                self._executor_closed = True
             with self._staging_lock:
                 if self._staging_arena is not None:
                     self._staging_arena.synchronize()
@@ -1555,23 +1564,24 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     with self._stats_lock:
                         self._pinned_in_flight = 0
             self._cache.clear()
-            if self._gds is not None:
+            if self._gds is not None and not self._gds_closed:
                 self._gds.close()
-        first_error: BaseException | None = None
-        for reader in self._all_shard_readers():
-            rid = id(reader)
-            if rid in self._closed_readers:
-                continue
-            try:
-                reader.close()
-                self._closed_readers.add(rid)
-            except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
-        with self._warm_lock:
-            self._teardown_complete = True
+                self._gds_closed = True
+            first_error: BaseException | None = None
+            for reader in self._all_shard_readers():
+                rid = id(reader)
+                if rid in self._closed_readers:
+                    continue
+                try:
+                    reader.close()
+                    self._closed_readers.add(rid)
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
+            with self._warm_lock:
+                self._teardown_complete = True
 
     def __enter__(self) -> StreamingPackedTensorMapping:
         return self

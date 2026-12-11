@@ -345,6 +345,7 @@ class RollingIoUringMissRing:
         self._fixed_fds: dict[int, int] = {}
         self._fd_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._closed = False
         self._teardown_complete = False
         self._failed: BaseException | None = None
@@ -822,33 +823,36 @@ class RollingIoUringMissRing:
 
     def _run_loop(self) -> None:
         backlog: deque[RollingReadTicket] = deque()
+        pending_queue: deque[RollingReadTicket | _RegisterFilesRequest | None] = deque()
         pending_reg: _RegisterFilesRequest | None = None
         stopping = False
         try:
             while True:
                 self._poll_fenced_slots()
-                # Drain newly submitted work until a register_files barrier or shutdown sentinel.
-                while pending_reg is None and not stopping:
+                # Always drain _pending into pending_queue so cancelled tickets behind a
+                # register_files barrier or shutdown sentinel still settle immediately.
+                while True:
                     try:
-                        if not backlog and self._inflight_count == 0:
+                        if (
+                            not backlog
+                            and not pending_queue
+                            and pending_reg is None
+                            and not stopping
+                            and self._inflight_count == 0
+                        ):
                             item = self._pending.get(timeout=0.05)
                         else:
                             item = self._pending.get_nowait()
                     except queue.Empty:
                         break
-                    if item is None:
-                        stopping = True
-                        break
-                    if isinstance(item, _RegisterFilesRequest):
-                        pending_reg = item
-                        break
-                    if item.cancelled:
+                    if isinstance(item, RollingReadTicket) and item.cancelled:
                         self._cancelled_ops += 1
                         item._mark_settled()
                         continue
-                    backlog.append(item)
+                    pending_queue.append(item)
 
-                # Settle cancelled backlog tickets immediately even when all slots are leased.
+                # Settle cancelled tickets in both backlog and post-barrier pending_queue
+                # immediately, regardless of slot availability or registration barriers.
                 if backlog:
                     kept: deque[RollingReadTicket] = deque()
                     while backlog:
@@ -859,6 +863,31 @@ class RollingIoUringMissRing:
                         else:
                             kept.append(queued)
                     backlog = kept
+                if pending_queue:
+                    kept_pending: deque[RollingReadTicket | _RegisterFilesRequest | None] = deque()
+                    while pending_queue:
+                        queued_item = pending_queue.popleft()
+                        if isinstance(queued_item, RollingReadTicket) and queued_item.cancelled:
+                            self._cancelled_ops += 1
+                            queued_item._mark_settled()
+                        else:
+                            kept_pending.append(queued_item)
+                    pending_queue = kept_pending
+
+                # Advance pending_queue into backlog until the next barrier or shutdown sentinel.
+                while pending_reg is None and not stopping and pending_queue:
+                    next_item = pending_queue.popleft()
+                    if next_item is None:
+                        stopping = True
+                        break
+                    if isinstance(next_item, _RegisterFilesRequest):
+                        pending_reg = next_item
+                        break
+                    if next_item.cancelled:
+                        self._cancelled_ops += 1
+                        next_item._mark_settled()
+                        continue
+                    backlog.append(next_item)
 
                 # Submit as many queued requests as we have free slots (no wave barrier).
                 while backlog:
@@ -886,17 +915,18 @@ class RollingIoUringMissRing:
                 elif stopping and not backlog:
                     self._drain_fenced_slots(timeout=4.0)
                     break
-                elif backlog:
+                elif backlog or pending_reg is not None or pending_queue:
                     # Waiting on GPU consumer release fences for leased slots.
                     threading.Event().wait(0.001)
         except BaseException as exc:
-            self._fail_all_work(exc, backlog, pending_reg)
+            self._fail_all_work(exc, backlog, pending_reg, pending_queue)
 
     def _fail_all_work(
         self,
         error: BaseException,
         backlog: deque[RollingReadTicket],
         pending_reg: _RegisterFilesRequest | None = None,
+        pending_queue: deque[RollingReadTicket | _RegisterFilesRequest | None] | None = None,
     ) -> None:
         tickets_to_fail: list[RollingReadTicket] = []
         regs_to_fail: list[_RegisterFilesRequest] = []
@@ -904,6 +934,13 @@ class RollingIoUringMissRing:
             regs_to_fail.append(pending_reg)
         while backlog:
             tickets_to_fail.append(backlog.popleft())
+        if pending_queue is not None:
+            while pending_queue:
+                queued_item = pending_queue.popleft()
+                if isinstance(queued_item, RollingReadTicket):
+                    tickets_to_fail.append(queued_item)
+                elif isinstance(queued_item, _RegisterFilesRequest):
+                    regs_to_fail.append(queued_item)
         with self._state_lock:
             if self._failed is None:
                 self._failed = error
@@ -964,35 +1001,36 @@ class RollingIoUringMissRing:
         self._pinned_tensor = None
 
     def close(self) -> None:
-        with self._state_lock:
-            if self._teardown_complete:
-                return
-            if not self._closed:
-                self._closed = True
-                self._pending.put(None)
-        if self._worker.is_alive():
-            self._worker.join(timeout=5.0)
-        if self._worker.is_alive():
-            # Quarantine native ring and backing slab rather than risking UAF; retryable later.
-            raise RuntimeError(
-                "Rolling io_uring worker did not stop before close timeout; resources quarantined."
-            )
-        fences_cleared = self._drain_fenced_slots(timeout=4.0)
-        with self._state_lock:
-            active_slots = any(slot.leased or slot.release_fence is not None for slot in self._slots)
-        if not fences_cleared or active_slots:
-            raise RuntimeError(
-                "Rolling io_uring closed with active leased or fenced slots; resources quarantined."
-            )
-        if self._handle is not None:
-            if isinstance(self._bridge, ctypes.CDLL):
-                self._bridge.mirai_uring_close(self._handle)
-            elif hasattr(self._bridge, "close"):
-                self._bridge.close(self._handle)
-            self._handle = None
-        self._release_backing()
-        with self._state_lock:
-            self._teardown_complete = True
+        with self._close_lock:
+            with self._state_lock:
+                if self._teardown_complete:
+                    return
+                if not self._closed:
+                    self._closed = True
+                    self._pending.put(None)
+            if self._worker.is_alive():
+                self._worker.join(timeout=5.0)
+            if self._worker.is_alive():
+                # Quarantine native ring and backing slab rather than risking UAF; retryable later.
+                raise RuntimeError(
+                    "Rolling io_uring worker did not stop before close timeout; resources quarantined."
+                )
+            fences_cleared = self._drain_fenced_slots(timeout=4.0)
+            with self._state_lock:
+                active_slots = any(slot.leased or slot.release_fence is not None for slot in self._slots)
+            if not fences_cleared or active_slots:
+                raise RuntimeError(
+                    "Rolling io_uring closed with active leased or fenced slots; resources quarantined."
+                )
+            if self._handle is not None:
+                if isinstance(self._bridge, ctypes.CDLL):
+                    self._bridge.mirai_uring_close(self._handle)
+                elif hasattr(self._bridge, "close"):
+                    self._bridge.close(self._handle)
+                self._handle = None
+            self._release_backing()
+            with self._state_lock:
+                self._teardown_complete = True
 
 
 class DeviceScopedIoUringPool:
@@ -1006,6 +1044,8 @@ class DeviceScopedIoUringPool:
         self._ring_factory = ring_factory
         self._rings: dict[int, RollingIoUringMissRing] = {}
         self._lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed = False
 
     def ring_for_path(self, path: Path) -> RollingIoUringMissRing:
         dev_id = int(os.stat(path.resolve()).st_dev)
@@ -1014,6 +1054,8 @@ class DeviceScopedIoUringPool:
     def ring_for_device(self, dev_id: int) -> RollingIoUringMissRing:
         key = int(dev_id)
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Device-scoped io_uring pool is closed.")
             ring = self._rings.get(key)
             if ring is None:
                 ring = self._ring_factory(key)
@@ -1035,20 +1077,22 @@ class DeviceScopedIoUringPool:
             }
 
     def close(self) -> None:
-        with self._lock:
-            items = list(self._rings.items())
-        first_error: BaseException | None = None
-        for dev_id, ring in items:
-            try:
-                ring.close()
-                with self._lock:
-                    if self._rings.get(dev_id) is ring:
-                        self._rings.pop(dev_id, None)
-            except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
+        with self._close_lock:
+            with self._lock:
+                self._closed = True
+                items = list(self._rings.items())
+            first_error: BaseException | None = None
+            for dev_id, ring in items:
+                try:
+                    ring.close()
+                    with self._lock:
+                        if self._rings.get(dev_id) is ring:
+                            self._rings.pop(dev_id, None)
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
 
 
 class PackedShardReader:

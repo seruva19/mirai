@@ -1541,7 +1541,7 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
         ring_fence.close()
     assert bridge_fence.closed_count == 0
 
-    # 2. Cancelled backlog ticket settles promptly even with 0 free slots (direct + failed batch).
+    # 2. Cancelled backlog and post-barrier tickets settle promptly even with 0 free slots.
     bridge_batch = _EdgeMockBridge(data)
     ring_batch = RollingIoUringMissRing(bridge=bridge_batch, slot_count=2, slot_bytes=4096, device_id=2)
     lease0 = ring_batch.submit(fd=10, offset=0, read_bytes=4096)
@@ -1554,6 +1554,17 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
     threading.Event().wait(0.02)
     t_backlog.cancel()
     assert t_backlog._wait_settled(timeout=2.0) is True
+    # Live read in backlog + pending register_files barrier + cancelled batch behind the barrier.
+    live_buf = bytearray(4096)
+    t_live = ring_batch.submit(fd=10, offset=0, read_bytes=4096, target=memoryview(live_buf))
+    reg_result: dict[str, object] = {}
+
+    def _run_reg() -> None:
+        reg_result["mapping"] = ring_batch.register_files([10, 11])
+
+    reg_thread = threading.Thread(target=_run_reg, daemon=True)
+    reg_thread.start()
+    threading.Event().wait(0.02)
     with pytest.raises(ValueError, match="must be in 1..4096"):
         ring_batch.read_batch_rolling(
             [
@@ -1561,16 +1572,38 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
                 (10, 0, 8192, 0, memoryview(bytearray(4096))),
             ]
         )
-    # 3. Retryable close(): first close quarantines while leases are held; retry after release closes handle.
+    # Release leases -> live read and registration barrier complete cleanly.
+    lease0.release()
+    lease1.release()
+    assert t_live.wait(timeout=2.0)[1] == 4096
+    assert bytes(live_buf) == data[:4096]
+    reg_thread.join(timeout=2.0)
+    assert not reg_thread.is_alive()
+    assert reg_result["mapping"] == {10: 0, 11: 1}
+    # 3. Retryable and concurrent close(): first close quarantines under lease; concurrent retries close handle once.
+    lease2 = ring_batch.submit(fd=10, offset=0, read_bytes=4096)
+    lease2.wait(timeout=2.0)
     with pytest.raises(RuntimeError, match="quarantined"):
         ring_batch.close()
     assert bridge_batch.closed_count == 0
-    lease0.release()
-    lease1.release()
-    ring_batch.close()
+    lease2.release()
+    close_errors: list[BaseException] = []
+
+    def _close_concurrent() -> None:
+        try:
+            ring_batch.close()
+        except BaseException as exc:
+            close_errors.append(exc)
+
+    closers = [threading.Thread(target=_close_concurrent) for _ in range(4)]
+    for th in closers:
+        th.start()
+    for th in closers:
+        th.join(timeout=2.0)
+    assert close_errors == []
     assert bridge_batch.closed_count == 1
 
-    # 4. DeviceScopedIoUringPool.close() closes sibling rings and stays retryable after quarantine.
+    # 4. DeviceScopedIoUringPool.close() closes sibling rings, retries quarantined rings, and rejects new admissions.
     bridge_p1 = _EdgeMockBridge(data)
     bridge_p2 = _EdgeMockBridge(data)
     pool = DeviceScopedIoUringPool(
@@ -1586,9 +1619,13 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
         pool.close()
     assert bridge_p1.closed_count == 0
     assert bridge_p2.closed_count == 1
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.ring_for_device(3)
     p1_lease.release()
     pool.close()
     assert bridge_p1.closed_count == 1
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.ring_for_device(4)
 
     # 5. Failed register_files replacement clears _fixed_fds so later reads fall back to raw fd.
     bridge_reg = _EdgeMockBridge(data)
@@ -1636,8 +1673,25 @@ def test_rolling_io_uring_hardening_edge_cases(tmp_path) -> None:
             sibling_closed["count"] += 1
 
     mapping._shards = {"s0": _RetryReader(orig_readers[0]), "s1": _SiblingReader()}  # type: ignore[assignment]
+    arena_sync = {"calls": 0}
+
+    class _FlakyArena:
+        def synchronize(self) -> None:
+            arena_sync["calls"] += 1
+            if arena_sync["calls"] == 1:
+                raise RuntimeError("transient arena sync error")
+
+    mapping._prefetch_dense_arena = _FlakyArena()  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="transient arena sync error"):
+        mapping.close()
+    # Pre-reader sync failure must NOT skip executor shutdown or close readers early.
+    assert mapping._executor_closed is False
+    assert sibling_closed["count"] == 0
+    assert mapping._teardown_complete is False
     with pytest.raises(RuntimeError, match="transient close quarantine"):
         mapping.close()
+    assert arena_sync["calls"] == 2
+    assert mapping._executor_closed is True
     assert sibling_closed["count"] == 1
     assert mapping._teardown_complete is False
     mapping.close()
