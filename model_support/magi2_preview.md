@@ -919,9 +919,13 @@ Storage bytes include reported alignment overhead. They count reader I/O,
 which can be served by the OS page cache.
 
 Layerwise calls label forward, checkpoint reconstruction, replay and
-backward in the current Python context. Calls on unrelated threads,
-including separate autograd workers, speculative prefetch and warmup,
-are outside this scope. GDS capture is unsupported. Compare isolated
+backward, including grouped autograd workers carrying this scope. Set
+`include_prefetch=True` to include staged prefetch and host cache warm-up
+under their submission phase. Each executed host read batch has
+`host_warm=True` and lists missing rows only. Merged gaps still count
+towards storage traffic. These records count as prefetches and are excluded
+from demand lifetimes. Drain workers within the capture before summarizing.
+Unrelated threads and GDS are outside this scope. Compare isolated
 demand with reader snapshot deltas before interpreting mixed workloads.
 Each phase reports bytes relative to its distinct requested field rows.
 Decoded bytes count compressed sidecar pages only. Summarize separate

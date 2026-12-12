@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .packed_stream_layout import PackedTensorRegion
-from .packed_trace import _request, _row_observer, _run_read, _traffic, _upload
+from .packed_trace import _request, _row_observer, _run_read, _traffic, _upload, trace_warm_job, trace_warm_read
 from .packed_stream_layout import load_packed_regions
 from .packed_stream_layout import load_packed_shard_replicas
 from .packed_stream_layout import load_replica_io_plan
@@ -1721,9 +1721,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 )
                 self._warm_wave = (key, members, done)
             try:
-                for (start, count), rows in zip(
-                    batch, self._read_slice_run_batch(key, batch, priority=priority), strict=True,
-                ):
+                if priority == "low" and _traffic.get() is not None:
+                    with trace_warm_read(self, key, members):
+                        loaded = self._read_slice_run_batch(key, batch, priority=priority)
+                else:
+                    loaded = self._read_slice_run_batch(key, batch, priority=priority)
+                for (start, count), rows in zip(batch, loaded, strict=True):
                     if priority == "low" and self._closed:
                         return
                     if not self._cache.share_runs:
@@ -1736,6 +1739,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                         for offset in range(count):
                             if start + offset in selected:
                                 yield start + offset, rows[offset:offset + 1].clone()
+                del loaded
             finally:
                 if done is not None:
                     self._warm_wave = None
@@ -2027,7 +2031,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 return False
             if self._warm_executor is None:
                 self._warm_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mirai-packed-warm")
-            self._warm_future = self._warm_executor.submit(job)
+            self._warm_future = self._warm_executor.submit(trace_warm_job(job) if self._gds is None else job)
             self._warm_submitted += 1
             return True
 

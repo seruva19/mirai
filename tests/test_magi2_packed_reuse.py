@@ -89,6 +89,65 @@ def test_packed_traffic_request_attribution(tmp_path, device, cache, pages):
         assert len(trace) == 2
 
 
+@pytest.mark.parametrize("pages", [False, True])
+@pytest.mark.parametrize("include", [False, True])
+def test_host_warm_trace_separates_misses_and_physical_overread(tmp_path, pages, include):
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        capture_packed_traffic, packed_phase, packed_row_lifetimes, summarize_packed_traffic,
+    )
+
+    path = tmp_path / "warm.safetensors"
+    weight = torch.zeros((6, 32), dtype=torch.int32)
+    save_file({"w": weight}, path)
+    if pages:
+        prepare_packed_pages(path, rows_per_page=6)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=4096, cache_expert_slices=True, expert_read_gap_bytes=128, lossless_pages=pages,
+    ) as reader:
+        reader.get_slices_to_device("w", [2], device="cpu")
+        before = reader.snapshot()["storage_read_bytes"]
+        with capture_packed_traffic(max_rows=11, include_prefetch=include) as records:
+            with packed_phase("backward", 5, 3):
+                assert reader.warm_expert_cache({"w": list(range(6))})
+            reader._warm_future.result(timeout=5)
+            with packed_phase("replay", 4, 0), reader.borrow_packed_fields(["w"], range(6), device="cpu") as values:
+                assert torch.equal(values[0], weight)
+        summary = summarize_packed_traffic(records)
+        assert len(packed_row_lifetimes(records)) == 6
+        assert summary["replay"].storage_bytes == 0
+        assert ("backward" in summary) == include
+        if include:
+            warm, demand = records
+            assert warm.prefetch and warm.host_warm and not demand.host_warm
+            assert (warm.layer, warm.microbatch, warm.demand.rows) == (5, 3, (0, 1, 3, 4, 5))
+            assert warm.demand.fields == demand.demand.fields
+            assert warm.storage_bytes == reader.snapshot()["storage_read_bytes"] - before
+            assert summary["backward"].prefetched_storage_bytes == warm.storage_bytes > 0
+            assert warm.decoded_bytes == (768 if pages else 0)
+            assert warm.reads[0].payload_bytes == 768
+            assert warm.h2d_bytes == 0 and warm.ready is None
+
+
+@pytest.mark.parametrize("limit", ["max_rows", "max_reads"])
+def test_host_warm_trace_reports_overflow_and_restores_worker(tmp_path, limit):
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
+
+    path = tmp_path / "warm.safetensors"
+    save_file({"w": torch.arange(16).reshape(4, 4)}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=1024, cache_expert_slices=True) as reader:
+        limits = {"max_rows": 2, "max_reads": 2, "include_prefetch": True}
+        limits[limit] = 1
+        with pytest.raises(OverflowError, match=limit), capture_packed_traffic(**limits):
+            assert reader.warm_expert_cache({"w": [0, 3]})
+            reader._warm_future.result(timeout=5)
+        assert reader._warm_wave is None
+        with capture_packed_traffic(max_rows=2, include_prefetch=True) as fresh:
+            assert reader.warm_expert_cache({"w": [0, 3]})
+            reader._warm_future.result(timeout=5)
+        assert len(fresh) == 1 and fresh[0].storage_bytes == 64
+
+
 def test_packed_traffic_read_limit_restores_worker_and_reader(tmp_path):
     from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic, summarize_packed_traffic
 

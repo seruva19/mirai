@@ -145,6 +145,7 @@ class PackedRequest:
     submitted_ns: int | None = None
     ready: Any = data_field(default=None, repr=False)
     prefetch: bool = False
+    host_warm: bool = False
 
     @property
     def storage_bytes(self):
@@ -183,6 +184,33 @@ def _run_read(request, read, *args):
         _request.reset(token)
 
 
+def trace_warm_job(job):
+    """Pass only the submitting traffic scope and phase to the host worker."""
+    scope = _traffic.get()
+    if scope is None or not scope.include_prefetch:
+        return job
+    origin = _phase.get()
+
+    def run():
+        traffic = _traffic.set(scope)
+        phase = _phase.set(origin)
+        try:
+            return job()
+        finally:
+            _phase.reset(phase)
+            _traffic.reset(traffic)
+
+    return run
+
+
+def trace_warm_read(reader, key, rows):
+    scope = _traffic.get()
+    acquire = scope.callback if scope is not None and scope.include_prefetch else None
+    if acquire is None:
+        return nullcontext()
+    return acquire(reader, (key,), tuple(sorted(rows)), "cpu", origin=_phase.get(), host_warm=True)
+
+
 def trace_prefetch(reader, key, rows, target, loader):
     """Attribute executed transfers to their submission phase, including unused results."""
     scope = _traffic.get()
@@ -217,11 +245,14 @@ def capture_packed_traffic(
     if type(remaining_reads) is not int or remaining_reads <= 0:
         raise ValueError("max_reads must be a positive integer.")
     lock = threading.Lock()
+    overflow = None
 
     def append_read(record, read):
-        nonlocal remaining_reads
+        nonlocal remaining_reads, overflow
         with lock:
             if not remaining_reads:
+                if record.host_warm:
+                    overflow = "max_reads"
                 raise OverflowError("Packed traffic trace exceeds max_reads.")
             remaining_reads -= 1
             record.reads.append(read)
@@ -229,12 +260,14 @@ def capture_packed_traffic(
     records = []
     fields, shards = {}, {}
 
-    def reserve(reader, keys, indices, origin):
-        nonlocal remaining
+    def reserve(reader, keys, indices, origin, host_warm):
+        nonlocal remaining, overflow
 
         if reader._gds is not None:
             raise ValueError("Packed traffic capture requires a staged reader.")
         if len(keys) * len(indices) > remaining:
+            if host_warm:
+                overflow = "max_rows"
             raise OverflowError("Packed traffic trace exceeds max_rows.")
         remaining -= len(keys) * len(indices)
         sizes, local = [], {}
@@ -251,11 +284,12 @@ def capture_packed_traffic(
         return record, local
 
     @contextmanager
-    def acquire(reader, keys, indices, device, *, origin=None):
+    def acquire(reader, keys, indices, device, *, origin=None, host_warm=False):
         import torch
 
         with lock:
-            record, local = reserve(reader, keys, indices, origin)
+            record, local = reserve(reader, keys, indices, origin, host_warm)
+            record.host_warm = host_warm
         token = _request.set(_Capture(record, local, append_read))
         try:
             yield record
@@ -268,6 +302,10 @@ def capture_packed_traffic(
 
     with _capture_scope(_traffic, acquire, include_prefetch=include_prefetch):
         yield records
+    # Speculation absorbs worker failures so demand can retry. A truncated
+    # trace must still fail explicitly when the enclosing capture finishes.
+    if overflow is not None:
+        raise OverflowError(f"Packed traffic trace exceeds {overflow}.")
 
 
 @dataclass(frozen=True)
