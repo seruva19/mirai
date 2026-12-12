@@ -857,6 +857,16 @@ Decoded bytes count compressed sidecar pages only. Summarize separate
 slices for cold and steady steps within the same capture. By default
 `max_reads` equals `max_rows`. Both limits raise on overflow.
 
+Use `packed_row_lifetimes(requests)` on a single step for first and last
+request IDs and reuse across consecutive microbatches in each layer and
+phase. To count top-k assignments during MAGI-2 layerwise forward, wrap
+the same step in `capture_route_histograms(bins=16, max_cells=1_000_000)`.
+The yielded records contain counts by head and logical expert before alias
+mapping. Each head contributes one cell per expert. Timesteps are clamped
+to [0, 1] and binned uniformly. Mixed-bin batches use -1. This optional
+diagnostic copies timesteps to CPU and can synchronize CUDA. Keep it off
+when measuring step time.
+
 Pass the list, a sequence of compute durations in milliseconds (one per
 call) and candidate `ReplayPlan` objects to `choose_replay_plan` with
 `staging_bytes` and an optional `max_pause_ms`. Supply calibrated disk and

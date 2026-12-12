@@ -623,7 +623,7 @@ def test_packed_traffic_identifies_layerwise_phases_and_windows(tmp_path):
     from safetensors.torch import save_file
 
     from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
-    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic, packed_row_lifetimes
 
     path = tmp_path / "weights.safetensors"
     save_file({"field": torch.arange(16).reshape(4, 4)}, path)
@@ -656,6 +656,14 @@ def test_packed_traffic_identifies_layerwise_phases_and_windows(tmp_path):
             layers = [r.layer for r in trace if r.phase == phase and r.microbatch == m]
             assert sorted(layers) == ([0, 2] if phase == "reconstruct" else list(range(4)))
     assert all(r.demand.rows == (r.layer,) for r in trace)
+    rows = packed_row_lifetimes(trace)
+    assert len(rows) == 4
+    for layer in range(4):
+        lifetime = rows[0, layer]
+        assert lifetime.requests == (12 if layer % 2 == 0 else 9)
+        assert lifetime.adjacent_microbatch_hits == (8 if layer % 2 == 0 else 6)
+        assert lifetime.first_request == layer * 2
+        assert lifetime.last_request == max(r.request_id for r in trace if r.layer == layer)
     assert_parameter_gradients_equal(reference, candidate)
 
 

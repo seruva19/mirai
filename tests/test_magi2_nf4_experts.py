@@ -944,6 +944,7 @@ def _reduced_moe(
 @pytest.mark.parametrize("scoped", [False, True])
 def test_layerwise_compact_route_replays_native_output_and_gradients(device, scoped):
     from types import SimpleNamespace
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_route_histograms, packed_phase
     from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
 
     class Layer(torch.nn.Module):
@@ -966,8 +967,22 @@ def test_layerwise_compact_route_replays_native_output_and_gradients(device, sco
     x = torch.randn(13, 256, requires_grad=True, device=device)
     expected, _ = adapter.forward_layer(0, x, cond)
     grads = torch.autograd.grad(expected.square().mean(), (x, layer.projection.weight))
+    cond.timestep_tensor = torch.tensor([0.75], device=device)
     with torch.no_grad():
+        _, untraced = adapter.forward_layer(0, x, cond, record_routing=True)
+    with torch.no_grad(), capture_route_histograms(bins=4, max_cells=4096) as hist, packed_phase("forward", 0, 2):
         _, routing = adapter.forward_layer(0, x, cond, record_routing=True)
+    assert torch.equal(untraced.expert_indices[0], routing.expert_indices[0])
+    assert len(hist) == 1
+    assert (hist[0].layer, hist[0].module, hist[0].microbatch, hist[0].timestep_bin) == (0, 0, 2, 3)
+    for head, ids in enumerate(routing.expert_indices[0]):
+        assert list(hist[0].counts[head]) == torch.bincount(ids.long().flatten(), minlength=layer.moe.num_experts).tolist()
+    cond.timestep_tensor = torch.tensor([0.01, 1.0], device=device)
+    with torch.no_grad(), capture_route_histograms(bins=4, max_cells=4096) as mixed:
+        adapter.forward_layer(0, x, cond, record_routing=True)
+    assert mixed[0].timestep_bin == -1
+    with torch.no_grad(), pytest.raises(OverflowError), capture_route_histograms(bins=4, max_cells=1):
+        adapter.forward_layer(0, x, cond, record_routing=True)
     assert routing.expert_indices[0].dtype == torch.uint8
     assert routing.expert_indices[0].device.type == "cpu"
     actual, _ = adapter.forward_layer(0, x, cond, replay_routing=routing)

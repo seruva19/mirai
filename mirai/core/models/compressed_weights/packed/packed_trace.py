@@ -13,13 +13,14 @@ from typing import Any, Iterator, Sequence
 
 
 _traffic = ContextVar("packed_traffic", default=None)
+_route_counts = ContextVar("packed_route_counts", default=None)
 _request = ContextVar("packed_request", default=None)
 _phase = ContextVar("packed_phase", default=("other", -1, -1))
 
 
 def packed_phase(name: str, layer: int, microbatch: int):
     """Label demand without retaining model inputs or field names."""
-    if _traffic.get() is None:
+    if _traffic.get() is None and _route_counts.get() is None:
         return nullcontext()
     return _set_phase(name, layer, microbatch)
 
@@ -33,6 +34,51 @@ def _set_phase(name, layer, microbatch):
         yield
     finally:
         _phase.reset(token)
+
+
+@dataclass(frozen=True)
+class RouteHistogram:
+    layer: int
+    module: int
+    microbatch: int
+    timestep_bin: int
+    counts: tuple[tuple[int, ...], ...]
+
+
+@contextmanager
+def capture_route_histograms(*, bins: int, max_cells: int) -> Iterator[list[RouteHistogram]]:
+    """Count forward assignments by head and local expert, without retaining token order."""
+    if type(bins) is not int or not 1 <= bins <= 64 or type(max_cells) is not int or max_cells < 1:
+        raise ValueError("Expected 1 to 64 timestep bins and a positive max_cells.")
+    records = []
+    remaining = max_cells
+
+    def observe(layer, module, indices, width, timestep):
+        nonlocal remaining
+        import torch
+
+        cells = indices.shape[0] * width
+        if not cells or cells > remaining:
+            raise OverflowError("Route histograms exceed max_cells.")
+        values = timestep.detach().float().reshape(-1).cpu()
+        if values.numel() == 0 or not torch.isfinite(values).all():
+            raise ValueError("Expected finite timesteps.")
+        buckets = (values.clamp(0, 1) * bins).long().clamp_max_(bins - 1)
+        bucket = int(buckets[0]) if torch.all(buckets == buckets[0]) else -1
+        counts = torch.zeros((indices.shape[0], width), dtype=torch.long, device="cpu")
+        for head, source in enumerate(indices):
+            for chunk in source.reshape(-1).split(65536):
+                counts[head].add_(torch.bincount(chunk.long(), minlength=width))
+        records.append(RouteHistogram(
+            layer, module, _phase.get()[2], bucket, tuple(map(tuple, counts.tolist())),
+        ))
+        remaining -= cells
+
+    token = _route_counts.set(observe)
+    try:
+        yield records
+    finally:
+        _route_counts.reset(token)
 
 
 @dataclass(frozen=True)
@@ -152,6 +198,37 @@ def capture_packed_traffic(*, max_rows: int, max_reads: int | None = None) -> It
         yield records
     finally:
         _traffic.reset(token)
+
+
+@dataclass(frozen=True)
+class RowLifetime:
+    first_request: int
+    last_request: int
+    requests: int
+    adjacent_microbatch_hits: int
+
+
+def packed_row_lifetimes(records: Sequence[PackedRequest]) -> dict[tuple[int, int], RowLifetime]:
+    """Count reuse across consecutive microbatches of the same layer and phase."""
+    result = {}
+    previous = {}
+    for request in records:
+        if request.submitted_ns is None:
+            raise ValueError("Cannot analyze an incomplete packed request.")
+        index = request.request_id
+        rows = set(request.demand.rows)
+        for field_id in dict(request.demand.fields):
+            for row in rows:
+                key = field_id, row
+                context = request.phase, request.layer, key
+                last = previous.get(context)
+                micro = request.microbatch
+                adjacent = int(last is not None and micro > 0 and last == micro - 1)
+                previous[context] = micro
+                prior = result.get(key, RowLifetime(index, index, 0, 0))
+                result[key] = RowLifetime(prior.first_request, index, prior.requests + 1,
+                                          prior.adjacent_microbatch_hits + adjacent)
+    return result
 
 
 @dataclass(frozen=True)

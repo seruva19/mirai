@@ -11,6 +11,7 @@ from typing import Any, Iterator
 
 import torch
 
+from mirai.core.models.compressed_weights.packed.packed_trace import _route_counts
 from mirai.core.training.objectives.engine import compute_training_loss
 from mirai.core.training.objectives.flow_loss import apply_noise_offset
 from mirai.core.training.runtime.layerwise_microbatch import BackwardOraclePlan, RoutingRecord
@@ -412,6 +413,8 @@ class Magi2LayerwiseAdapter:
                         raise RuntimeError(f"No routing decision was captured for MAGI-2 layer {layer_idx}.")
                     continue
                 idx_t, flat_ids = capture.resolve(mod.num_experts)
+                if (observe_counts := _route_counts.get()) is not None:
+                    observe_counts(layer_idx, mod_idx, idx_t, mod.num_experts, cond_state.timestep_tensor)
                 aliases = getattr(mod, "_mirai_expert_alias_indices", None)
                 if aliases is not None:
                     flat_ids = aliases.detach().cpu().index_select(0, flat_ids)
