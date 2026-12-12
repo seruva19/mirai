@@ -17,6 +17,35 @@ import torch.nn.functional as F
 from torch import nn
 
 
+def _coactivation_order(rows, samples):
+    """Two group-to-group walks through shared microbatches without a dense adjacency matrix."""
+    last = 1 << (samples - 1)
+    if samples == 1 or all(row[2].bit_count() == samples for row in rows.values()):
+        return sorted(rows, key=lambda group: (-rows[group][1], group))
+    memberships = {}
+    degrees = [0] * samples
+    for group, (_, _, mask) in rows.items():
+        memberships[group] = links = []
+        while mask:
+            bit = mask & -mask
+            index = bit.bit_length() - 1
+            links.append(index)
+            degrees[index] += 1
+            mask ^= bit
+    scores = {group: float(bool(row[2] & last)) for group, row in rows.items()}
+    for _ in range(2):
+        pooled = [0.0] * samples
+        for group, links in memberships.items():
+            share = scores[group] / len(links)
+            for index in links:
+                pooled[index] += share
+        scores = {
+            group: sum(pooled[i] / degrees[i] for i in links)
+            for group, links in memberships.items()
+        }
+    return sorted(rows, key=lambda group: (-scores[group], -rows[group][1], group))
+
+
 class WindowRouteHistory:
     """Forecast physical group demand from one previous accumulation window."""
 
@@ -43,7 +72,7 @@ class WindowRouteHistory:
             if not mass:
                 continue
             first, total, mask = rows.get(group, (number, 0, 0))
-            if self.policy == "page_value":
+            if self.policy in ("page_value", "coactivation"):
                 mask |= 1 << number
             rows[group] = first, total + mass, mask
             if offered and group in offered:
@@ -59,6 +88,8 @@ class WindowRouteHistory:
             for (layer, fields, epoch), (number, rows) in self._current.items():
                 if self.policy == "page_value":
                     ranked = {group: (row[2], number) for group, row in rows.items()}
+                elif self.policy == "coactivation":
+                    ranked = _coactivation_order(rows, number)
                 elif self.policy == "physical":
                     ranked = list(rows)
                 elif self.policy == "mass":

@@ -2794,7 +2794,7 @@ def test_magi2_lookahead_warms_future_hosts_without_changing_routes(
         reader.close()
 
 
-@pytest.mark.parametrize("policy", ["first_use", "mass", "physical", "page_value"])
+@pytest.mark.parametrize("policy", ["first_use", "mass", "physical", "page_value", "coactivation"])
 def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path, policy):
     from types import SimpleNamespace
 

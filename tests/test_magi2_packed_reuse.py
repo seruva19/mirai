@@ -907,6 +907,24 @@ def test_page_forecast_connects_fields_and_accounts_for_decompression():
     assert sorted(rank_page_bundles(candidates, [100, 10, 0, 0], 30, 2)) == [0, 1, 2]
 
 
+def test_window_coactivation_reaches_second_neighbor_before_disconnected_mass(tmp_path):
+    from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
+
+    path = tmp_path / "predict.safetensors"
+    save_file({"w": torch.arange(16).reshape(4, 4)}, path)
+    with StreamingPackedTensorMapping(path, cache_expert_slices=True, cache_capacity_bytes=256) as reader:
+        history = WindowRouteHistory("coactivation")
+        for ids in ([0] * 10, [1, 2], [2, 3], [3]):
+            history.observe(0, ("w",), reader.prediction_epoch, torch.tensor([[ids]]), 4)
+        history.advance(True)
+        history.offer(0, reader, 96)
+        reader._warm_future.result(timeout=5)
+        assert history.offered == 3
+        for group in (1, 2, 3):
+            assert reader._cache.contains(("slice", "w", (group,)))
+        assert not reader._cache.contains(("slice", "w", (0,)))
+
+
 def test_window_forecast_is_discarded_on_invalidation_before_offer_or_execution(tmp_path, monkeypatch):
     from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
 

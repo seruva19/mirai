@@ -2091,10 +2091,12 @@ class TrainingConfig:
         ):
             raise ConfigError("training.layerwise_window_prefetch_mib requires non-negative integer MiB and layerwise mode.")
         window_policy = training_table.get("layerwise_window_prefetch_policy", "first_use")
-        if not isinstance(window_policy, str) or window_policy not in ("first_use", "mass", "physical", "page_value") or (
+        window_policies = ("first_use", "mass", "physical", "page_value", "coactivation")
+        if not isinstance(window_policy, str) or window_policy not in window_policies or (
             window_policy != "first_use" and not window_prefetch
         ):
-            raise ConfigError("training.layerwise_window_prefetch_policy requires first_use or enabled mass/physical/page_value.")
+            raise ConfigError("training.layerwise_window_prefetch_policy requires first_use or a positive budget "
+                              f"with one of {window_policies}.")
         page_costs = training_table.get("layerwise_window_page_costs", [])
         if not isinstance(page_costs, list) or len(page_costs) != (4 if window_policy == "page_value" else 0) or any(
             type(c) not in (int, float) or not math.isfinite(c) or c < 0 or (i < 2 and c == 0)

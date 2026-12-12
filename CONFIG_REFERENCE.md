@@ -3502,6 +3502,13 @@ primary shard, including reordered lossless pages). All policies consider
 the previous window's active groups. Ranking controls admission under
 the cap. The worker still groups adjacent rows for I/O.
 
+The `"coactivation"` policy starts from groups active in the previous
+window's last microbatch. Twice, split each group's score equally among
+its active microbatches and distribute each microbatch's score equally
+among its groups. This promotes groups connected through shared activity.
+Ties, single-microbatch windows and fully dense activity use assignment
+count. Compare with physical ordering on held-out windows.
+
 The experimental `"page_value"` policy requires lossless pages and the cost
 profile below. Within each bundle, missing rows sharing any primary page
 are admitted together. For each page, estimate reuse probability p as the
