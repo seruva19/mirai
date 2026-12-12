@@ -7187,6 +7187,12 @@ Fraction of the packed-stream host cache capacity available to pinned entries. `
 
 ### `packed_stream_prefetch_depth`
 
+In MAGI-2 layerwise training, speculative backward lookahead leaves one active
+slot and one queue entry for current-layer reads. At depth one only current
+work runs in the ring. A matching current submission promotes a queued future
+read. Unstarted requests are cancelled together when the layer exits. Scoped
+weight borrowing submits the current layer directly and can use the full depth.
+
 MAGI-2 Preview also supports independent host-cache scheduling with
 `family_params.expert_ready_window` (default 0, or 2–32 nonempty segments).
 This can run with depth zero. See the MAGI-2 model guide for scope.

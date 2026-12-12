@@ -1176,17 +1176,17 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if not self._union_covers(key, indices, device):
                 self.prefetch_slices_to_device(key, indices, device=device)
 
-    def prefetch_slices_to_device(self, key, indices, *, device, dtype=None):
+    def prefetch_slices_to_device(self, key, indices, *, device, dtype=None, lookahead=False):
         target = torch.device(device)
         if not self._raw_staging or self._prefetch is None or target.type != "cuda" or dtype is not None:
-            return super().prefetch_slices_to_device(key, indices, device=device, dtype=dtype)
+            return super().prefetch_slices_to_device(key, indices, device=device, dtype=dtype, lookahead=lookahead)
         requested = self._normalize_indices(str(key), indices)
         if not requested:
             raise ValueError("Packed stream prefetch requires at least one expert.")
         region = self._region(str(key))
         nbytes = region.nbytes // region.shape[0] * len(requested)
         if nbytes > _MAX_RANGE_BYTES:
-            return super().prefetch_slices_to_device(key, indices, device=device, dtype=dtype)
+            return super().prefetch_slices_to_device(key, indices, device=device, dtype=dtype, lookahead=lookahead)
         return self._prefetch.submit(
             packed_prefetch_identity(str(key), requested, device=target, dtype=None),
             trace_prefetch(
@@ -1194,6 +1194,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 lambda: self._load_prefetched_slot(str(key), region, requested, target, nbytes),
             ),
             discard=lambda transfer: transfer.release() if transfer is not None else None,
+            lookahead=lookahead,
         )
 
     def _load_prefetched_slot(self, key, region, indices, target, nbytes):

@@ -669,7 +669,9 @@ class Magi2LayerwiseAdapter:
     def prefetch_layer(
         self, layer_idx: int, active_experts: frozenset[int] | None = None
     ) -> None:
-        from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import packed_prefetch_identity
+        from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
+            PackedStreamPrefetchRing, packed_prefetch_identity,
+        )
 
         manager = getattr(self.pipeline, "_block_swap_manager", None)
         if manager is not None:
@@ -684,24 +686,22 @@ class Magi2LayerwiseAdapter:
             if self._scoped_weight_borrow and callable(fits) and not fits(key, len(group_ids)):
                 continue
             ring = getattr(reader, "_prefetch", None)
-            if view.prefetch_slices_to_device(field_name, group_ids, device=device) and ring is not None:
+            # Scoped mode submits the current layer. Otherwise the oracle offers future layers only.
+            future = not self._scoped_weight_borrow and isinstance(ring, PackedStreamPrefetchRing)
+            options = {"lookahead": True} if future else {}
+            if view.prefetch_slices_to_device(field_name, group_ids, device=device, **options) and ring is not None:
                 identity = packed_prefetch_identity(key, group_ids, device=device, dtype=None)
                 self._packed_prefetches[layer_idx].append((ring, identity))
 
-    def _release_packed_prefetches(self, layer_idx: int) -> None:
+    def _release_packed_prefetches(self, layer_idx: int | None = None) -> None:
+        layers = tuple(self._packed_prefetches) if layer_idx is None else (layer_idx,)
+        by_ring = defaultdict(list)
+        for layer in layers:
+            for ring, identity in self._packed_prefetches.pop(layer, ()):
+                by_ring[ring].append(identity)
         with ExitStack() as cleanup:
-            for ring, identity in self._packed_prefetches.pop(layer_idx, ()):
-                cleanup.callback(self._discard_packed_prefetch, ring, identity)
-
-    @staticmethod
-    def _discard_packed_prefetch(ring: Any, identity: Any) -> None:
-        # A union request may not match any one microbatch's read identity.
-        with ring._lock:
-            if identity not in ring._entries:
-                return
-        _, transfer = ring.take(identity)
-        if callable(release := getattr(transfer, "release", None)):
-            release()
+            for ring, identities in by_ring.items():
+                cleanup.callback(ring.discard_many, identities)
 
     def _release_overlap_scopes(self) -> None:
         scopes = getattr(self.pipeline, "_active_overlap_scopes", None)
@@ -726,7 +726,6 @@ class Magi2LayerwiseAdapter:
             cleanup.callback(self._release_overlap_scopes)
             if getattr(self.pipeline, "_block_swap_manager", None) is not None:
                 cleanup.callback(self.pipeline.flush_runtime_offloads)
-            for layer_idx in tuple(self._packed_prefetches):
-                cleanup.callback(self._release_packed_prefetches, layer_idx)
+            cleanup.callback(self._release_packed_prefetches)
         if self._scoped_weight_borrow and sys.exc_info()[0] is None:
             self._assert_no_arena_leaks("layerwise.release_step_leases")

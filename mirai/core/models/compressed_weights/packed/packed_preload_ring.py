@@ -245,11 +245,12 @@ class PrefetchedPreloadedPackedTensorMapping(
         *,
         device: Any,
         dtype: Any | None = None,
+        lookahead: bool = False,
     ) -> bool:
         requested = self._normalize_indices(str(key), indices)
         target = torch.device(device)
         return PackedStreamPrefetchHost.prefetch_slices_to_device(
-            self, str(key), requested, device=target, dtype=dtype
+            self, str(key), requested, device=target, dtype=dtype, lookahead=lookahead
         )
 
     def get_slices_to_device(

@@ -44,6 +44,8 @@ class PackedStreamPrefetchRing:
         self._lock = threading.Lock()
         self._entries: dict[Hashable, _PrefetchEntry] = {}
         self._pending: deque[Hashable] = deque()
+        self._lookahead: deque[Hashable] = deque()
+        self._promoted = self._reserved_rejections = self._cancelled_pending = 0
         self._active = 0
         self._claimed = 0
         self._closed = False
@@ -65,23 +67,69 @@ class PackedStreamPrefetchRing:
 
     def submit(
         self, identity: Hashable, loader: Callable[[], Any], *, discard: Callable[[Any], None] | None = None,
+        lookahead: bool = False,
     ) -> bool:
         with self._lock:
             if self._closed:
                 raise RuntimeError("Packed stream prefetch ring is closed.")
             if identity in self._entries:
                 self._deduplicated += 1
-                return True
-            if len(self._entries) + self._claimed >= self._queue_limit:
+                if not lookahead and self._lookahead and identity in self._lookahead:
+                    self._lookahead.remove(identity)
+                    self._pending.append(identity)
+                    self._promoted += 1
+                    inline = self._fill_slots_locked()
+                else:
+                    return True
+            elif lookahead and (self._depth == 1 or len(self._entries) + self._claimed >= self._queue_limit - 1):
+                self._reserved_rejections += 1
                 self._rejected += 1
                 return False
-            self._entries[identity] = _PrefetchEntry(loader=loader, discard=discard)
-            self._pending.append(identity)
-            self._submitted += 1
-            self._peak_entries = max(self._peak_entries, len(self._entries) + self._claimed)
-            inline = self._fill_slots_locked()
+            elif len(self._entries) + self._claimed >= self._queue_limit:
+                self._rejected += 1
+                return False
+            else:
+                self._entries[identity] = _PrefetchEntry(loader=loader, discard=discard)
+                (self._lookahead if lookahead else self._pending).append(identity)
+                self._submitted += 1
+                self._peak_entries = max(self._peak_entries, len(self._entries) + self._claimed)
+                inline = self._fill_slots_locked()
         self._run_inline(inline)
         return True
+
+    def discard_many(self, identities: Sequence[Hashable]) -> None:
+        """Detach a whole layer before any release can start more of its work."""
+        active = []
+        with self._lock:
+            for identity in identities:
+                entry = self._entries.pop(identity, None)
+                if entry is None:
+                    continue
+                if entry.future is None:
+                    self._remove_pending_locked(identity)
+                    self._cancelled_pending += 1
+                else:
+                    active.append(entry)
+                    self._claimed += 1
+                    self._evicted += 1
+        if not active:
+            return
+        try:
+            with ExitStack() as cleanup:
+                for entry in active:
+                    cleanup.callback(self._discard_active, entry)
+        finally:
+            with self._lock:
+                self._active -= len(active)
+                self._claimed -= len(active)
+                inline = self._fill_slots_locked() if not self._closed else ()
+            self._run_inline(inline)
+
+    @staticmethod
+    def _discard_active(entry: _PrefetchEntry) -> None:
+        value = entry.future.result()
+        if entry.discard is not None:
+            entry.discard(value)
 
     def take(self, identity: Hashable) -> tuple[bool, Any | None]:
         retired = None
@@ -90,6 +138,9 @@ class PackedStreamPrefetchRing:
             if entry is None or entry.future is None:
                 self._misses += 1
                 if entry is not None:
+                    if self._lookahead and identity in self._lookahead:
+                        self._lookahead.remove(identity)
+                        return False, None
                     self._remove_pending_locked(identity)
                 elif len(self._entries) + self._claimed < self._queue_limit:
                     return False, None
@@ -140,6 +191,11 @@ class PackedStreamPrefetchRing:
                 "prefetch_peak_queued": self._peak_entries,
                 "prefetch_wait_seconds": self._wait_seconds,
                 **({
+                    "prefetch_promoted": self._promoted,
+                    "prefetch_reserved_rejections": self._reserved_rejections,
+                    "prefetch_cancelled_pending": self._cancelled_pending,
+                } if self._promoted or self._reserved_rejections or self._cancelled_pending else {}),
+                **({
                     "prefetch_layer_reads": self._layer_reads,
                     "prefetch_layer_reuses": self._layer_reuses,
                     "prefetch_layer_gathers": self._layer_gathers,
@@ -157,6 +213,7 @@ class PackedStreamPrefetchRing:
             self._entries.clear()
             self._active -= len(entries)
             self._pending.clear()
+            self._lookahead.clear()
         for future, _ in entries:
             future.cancel()
         if self._executor is not None:
@@ -168,8 +225,13 @@ class PackedStreamPrefetchRing:
 
     def _fill_slots_locked(self) -> list[_PrefetchEntry]:
         inline = []
-        while self._active < self._depth and self._pending:
-            identity = self._pending.popleft()
+        while self._active < self._depth:
+            if self._pending:
+                identity = self._pending.popleft()
+            elif self._lookahead and self._active < self._depth - 1:
+                identity = self._lookahead.popleft()
+            else:
+                break
             entry = self._entries.get(identity)
             if entry is None:
                 continue
@@ -192,10 +254,10 @@ class PackedStreamPrefetchRing:
                     future.set_exception(exc)
 
     def _remove_pending_locked(self, identity: Hashable) -> None:
-        try:
+        if self._lookahead and identity in self._lookahead:
+            self._lookahead.remove(identity)
+        else:
             self._pending.remove(identity)
-        except ValueError:
-            pass
 
 
 @dataclass(frozen=True)
@@ -440,6 +502,7 @@ class PackedStreamPrefetchHost:
         *,
         device: Any,
         dtype: Any | None = None,
+        lookahead: bool = False,
     ) -> bool:
         if self._prefetch is None:
             return False
@@ -458,6 +521,7 @@ class PackedStreamPrefetchHost:
                 self, str(key), requested, target,
                 lambda: self._get_slices_to_device_now(str(key), requested, device=target, dtype=dtype),
             ),
+            lookahead=lookahead,
         )
 
     def prefetch_expert_tensors(

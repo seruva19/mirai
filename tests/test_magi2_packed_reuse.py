@@ -581,6 +581,116 @@ def test_packed_rows_are_owned_bounded_and_layer_local(tmp_path, device):
         assert adapter.packed_reuse_hits == 2
 
 
+def test_aborted_step_discards_all_layers_even_when_transfer_fails():
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(2, inline=True)
+    adapter, _ = _adapter(None, "cpu")
+    released = []
+
+    def fail():
+        raise RuntimeError("transfer failed")
+
+    try:
+        assert ring.submit("active", lambda: "slot", discard=released.append)
+        assert ring.submit("failed", fail)
+        assert ring.submit("later", lambda: pytest.fail("abandoned read"))
+        adapter._packed_prefetches[2].append((ring, "later"))
+        adapter._packed_prefetches[1].extend([(ring, "active"), (ring, "failed"), (ring, "active")])
+        with pytest.raises(RuntimeError, match="transfer failed"):
+            adapter.release_step_leases()
+        adapter.release_step_leases()
+        assert released == ["slot"]
+        assert ring.snapshot()["prefetch_cancelled_pending"] == 1
+        assert ring.snapshot()["prefetch_active"] == ring.snapshot()["prefetch_queued"] == 0
+        assert ring.submit("next", lambda: 7)
+        assert ring.take("next") == (True, 7)
+    finally:
+        ring.close()
+
+
+def test_preloaded_ring_obeys_lookahead_reservation_without_disk_metadata():
+    from mirai.core.models.compressed_weights.packed.packed_preload_ring import PrefetchedPreloadedPackedTensorMapping
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
+
+    source = torch.arange(64).reshape(8, 8)
+    reader = PrefetchedPreloadedPackedTensorMapping({"w": source}, prefetch_depth=1, pin_budget_bytes=128)
+    try:
+        with capture_packed_traffic(max_rows=4, include_prefetch=True) as trace:
+            assert not reader.prefetch_slices_to_device("w", [0], device="cpu", lookahead=True)
+            assert reader.prefetch_slices_to_device("w", [1], device="cpu")
+            assert torch.equal(reader.get_slices_to_device("w", [1], device="cpu"), source[[1]])
+            assert not trace
+    finally:
+        reader.close()
+
+
+def test_stalled_future_layer_reserves_worker_and_promotes_matching_work():
+    from threading import Event
+
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(2)
+    started, release, urgent = Event(), Event(), Event()
+    calls = []
+
+    def stall():
+        started.set()
+        assert release.wait(5)
+        return "slow"
+
+    def match():
+        calls.append("match")
+        urgent.set()
+        return "ready"
+
+    try:
+        assert ring.submit("slow", stall, lookahead=True)
+        assert started.wait(2)
+        for i in range(5):
+            assert ring.submit(i, lambda i=i: calls.append(i), lookahead=True)
+        assert ring.submit("match", match, lookahead=True)
+        assert not ring.submit("extra", lambda: None, lookahead=True)
+        assert ring.submit("match", lambda: pytest.fail("duplicate"), lookahead=False)
+        assert urgent.wait(2)
+        assert ring.submit("next", lambda: 42)
+        assert ring.take("match") == (True, "ready")
+        assert ring.take("next") == (True, 42)
+        ring.discard_many(range(5))
+        release.set()
+        assert ring.take("slow") == (True, "slow")
+        stats = ring.snapshot()
+        assert stats["prefetch_promoted"] == stats["prefetch_reserved_rejections"] == 1
+        assert stats["prefetch_cancelled_pending"] == 5
+        assert stats["prefetch_active"] == stats["prefetch_queued"] == 0
+        assert calls == ["match"]
+    finally:
+        release.set()
+        ring.close()
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_future_layer_keeps_current_slot_and_drops_unused_queue(tmp_path, depth):
+    path = tmp_path / "fields.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    fields = {f"block.layers.2.{key}_{suffix}": source.clone()
+              for key in ("W_gate", "W_up", "W_down") for suffix in MAGI2_NF4_GROUP_FIELDS}
+    save_file(fields, path)
+    with StreamingPackedTensorMapping(path, prefetch_depth=depth) as reader:
+        adapter, view = _adapter(reader, "cpu")
+        adapter._scoped_weight_borrow = False
+        adapter.prefetch_layer(2, frozenset((0, 1)))
+        assert reader.snapshot()["prefetch_active"] == depth - 1
+        assert view.prefetch_slices_to_device("W_down_nf4", [3], device="cpu")
+        assert reader.snapshot()["prefetch_active"] == depth
+        assert torch.equal(view.get_slices_to_device("W_down_nf4", [3], device="cpu"), source[[3]])
+        adapter.release_step_leases()
+        stats = reader.snapshot()
+        assert stats["prefetch_queued"] == stats["prefetch_active"] == 0
+        assert stats.get("prefetch_cancelled_pending", 0) == (6 if depth == 2 else 0)
+        assert stats["read_bytes"] == (3 if depth == 2 else 1) * 32
+
+
 def _adapter(reader, device):
     view = PackedExpertRangeView(reader, "block.layers.2.")
     store = SimpleNamespace(_packed_range_reader=view, num_groups=8, quant_format="nf4",

@@ -186,7 +186,7 @@ def _run_read(request, read, *args):
 def trace_prefetch(reader, key, rows, target, loader):
     """Attribute executed transfers to their submission phase, including unused results."""
     scope = _traffic.get()
-    if scope is None or not scope.include_prefetch:
+    if scope is None or not scope.include_prefetch or not hasattr(reader, "_region"):
         return loader
     origin = _phase.get()
 
