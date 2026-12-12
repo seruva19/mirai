@@ -249,6 +249,36 @@ def test_lossless_field_bundles_share_row_windows_across_page_splits(tmp_path, m
                     assert torch.equal(reader.get_slices_to_device(name, ids, device="cpu"), tensor[ids])
 
 
+def test_lossless_field_compression_selects_codec_per_page_and_verifies_resume(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_pages import PageCompression, prepare_packed_pages
+
+    path = tmp_path / "policies.safetensors"
+    values = {name: torch.zeros((4, 1024), dtype=dtype) for name, dtype in (
+        ("scale", torch.float32), ("bf16", torch.bfloat16), ("mask", torch.bool), ("codes", torch.uint8),
+    )}
+    values["codes"][2:] = torch.randint(0, 256, (2, 1024), generator=torch.Generator().manual_seed(7),
+                                       dtype=torch.uint8)
+    save_file(values, path)
+    with pytest.raises(ValueError, match="level"):
+        PageCompression(level=10)
+    with pytest.raises(ValueError, match="Unknown"):
+        prepare_packed_pages(path, field_compression={"absent": PageCompression()})
+    policies = {"scale": PageCompression(level=5, rates=(100, 1000)), "bf16": PageCompression(rates=(1000, 100)),
+                "codes": PageCompression(min_saving=0.25)}
+    opts = dict(rows_per_page=2, min_saving=1)
+    output = prepare_packed_pages(path, **opts, field_compression=policies)
+    assert prepare_packed_pages(path, **opts, field_compression=dict(reversed(list(policies.items())))) == output
+    with pytest.raises(ValueError, match="differs"):
+        prepare_packed_pages(path, **opts, field_compression={**policies, "scale": PageCompression(level=6)})
+    with StreamingPackedTensorMapping(path, lossless_pages=True) as reader:
+        physical = reader._shards[path.name]
+        for key, expected in {"scale": [True, True], "bf16": [False, False],
+                              "mask": [False, False], "codes": [True, False]}.items():
+            region = reader._region(key)
+            assert [p[3] < p[2] for p in physical.covering_pages(region.offset, region.nbytes)] == expected
+            assert torch.equal(reader[key], values[key])
+
+
 def test_lossless_pages_resume_after_interrupted_shard_and_gate_by_decode_cost(tmp_path, monkeypatch):
     from mirai.core.models.compressed_weights.packed import packed_pages
 

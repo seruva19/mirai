@@ -818,6 +818,14 @@ field needs multiple pages. Within each window, fields are written in the
 specified order, followed by unbundled pages in name order. Omit shared
 codebooks and other tensors without an expert dimension.
 
+Use `field_compression` to replace the global compression policy for exact
+shard keys. Import `PageCompression` from the same module. For example,
+`field_compression={"codes": PageCompression(min_saving=1), "scale": PageCompression(level=3, min_saving=0.1)}`
+stores codes raw and tries DEFLATE level 3 on scale pages with a 10% savings
+threshold. Each override has independent optional `rates=(disk, decode)`
+in bytes/ms. Supply calibrated rates in the override to enforce a serial
+cost limit. Unlisted fields use the global settings.
+
 Use one writer per artifact. Rerunning verifies completed shards and skips
 re-encoding them. Incomplete temporary files are ignored. A different
 packing policy requires a separate directory. Keep the original shards

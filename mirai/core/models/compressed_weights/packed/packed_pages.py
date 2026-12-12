@@ -11,7 +11,7 @@ import uuid
 import zlib
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -123,6 +123,37 @@ def rank_page_bundles(candidates, costs, budget, samples):
     return selected if total > forecast else []
 
 
+@dataclass(frozen=True)
+class PageCompression:
+    """Offline DEFLATE policy for a field or a set of fields."""
+
+    min_saving: float = 0.05
+    rates: tuple[float, float] | None = None
+    level: int = 1
+
+    def __post_init__(self):
+        if not 0 <= self.min_saving <= 1:
+            raise ValueError("min_saving must be in [0, 1].")
+        if type(self.level) is not int or not 1 <= self.level <= 9:
+            raise ValueError("DEFLATE level must be an integer in [1, 9].")
+        if self.rates is not None:
+            disk, decode = self.rates
+            page_cost(1, 1, disk_bytes_per_ms=disk, decode_bytes_per_ms=decode)
+
+    def encode(self, raw):
+        if self.min_saving == 1:
+            return raw
+        data = zlib.compress(raw, self.level)
+        if len(data) >= len(raw) or len(raw) - len(data) < len(raw) * self.min_saving:
+            return raw
+        if self.rates is not None:
+            disk, decode = self.rates
+            cost = page_cost(len(raw), len(data), disk_bytes_per_ms=disk, decode_bytes_per_ms=decode)
+            if cost.serial_ms >= cost.raw_ms:
+                return raw
+        return data
+
+
 def _layout(source, rows_per_page, order, field_bundles=()):
     if type(rows_per_page) is not int or rows_per_page <= 0:
         raise ValueError("rows_per_page must be a positive integer.")
@@ -158,7 +189,7 @@ def _layout(source, rows_per_page, order, field_bundles=()):
             for start in range(base, end, chunk):
                 if len(groups) >= _MAX_ENTRIES:
                     raise ValueError("Too many packed pages. Increase rows_per_page.")
-                groups[group, priority, start] = (region.offset + start, min(chunk, end - start))
+                groups[group, priority, start] = (name, region.offset + start, min(chunk, end - start))
     if not groups:
         raise ValueError("Cannot pack an empty shard.")
     count = max(key[0] for key in groups) + 1
@@ -174,16 +205,23 @@ def prepare_packed_pages(
     source: Path, *, rows_per_page: int = 8, order: Sequence[int] | None = None,
     min_saving: float = 0.05, rates: tuple[float, float] | None = None,
     field_bundles: Sequence[Sequence[str]] = (),
+    field_compression: Mapping[str, PageCompression] | None = None,
 ) -> Path:
     """Write one bounded shard at a time. Reuse an identical verified sidecar."""
-    if not 0 <= min_saving <= 1:
-        raise ValueError("min_saving must be in [0, 1].")
-    if rates is not None:
-        page_cost(1, 1, disk_bytes_per_ms=rates[0], decode_bytes_per_ms=rates[1])
+    default = PageCompression(min_saving, rates)
     source = Path(source)
     target = _sidecar(source)
     layout = _layout(source, rows_per_page, order, field_bundles)
-    options = hashlib.sha256(repr((layout, float(min_saving), rates)).encode("ascii")).digest()
+    policies = dict(field_compression or {})
+    if policies.keys() - {name for name, _, _ in layout}:
+        raise ValueError("Unknown or empty packed compression field.")
+    if not all(isinstance(value, PageCompression) for value in policies.values()):
+        raise TypeError("Expected PageCompression for each field.")
+    # Preserve the v1 signature for artifacts prepared without overrides.
+    signature = ([(offset, size) for _, offset, size in layout], float(min_saving), rates)
+    if policies:
+        signature += (sorted(policies.items()),)
+    options = hashlib.sha256(ascii(signature).encode("ascii")).digest()
     if target.exists():
         reader = PackedPageReader(source)
         try:
@@ -197,18 +235,12 @@ def prepare_packed_pages(
     temporary = target.with_name(target.name + "." + uuid.uuid4().hex + ".partial")
     index = bytearray()
     with source.open("rb") as src, temporary.open("xb") as out:
-        for logical, size in layout:
+        for name, logical, size in layout:
             src.seek(logical)
             raw = src.read(size)
             if len(raw) != size:
                 raise EOFError("Short source page.")
-            data = zlib.compress(raw, 1) if min_saving < 1 else raw
-            if len(data) >= size or size - len(data) < size * min_saving:
-                data = raw
-            elif rates is not None:
-                cost = page_cost(size, len(data), disk_bytes_per_ms=rates[0], decode_bytes_per_ms=rates[1])
-                if cost.serial_ms >= cost.raw_ms:
-                    data = raw
+            data = policies.get(name, default).encode(raw)
             index.extend(_ENTRY.pack(logical, out.tell(), size, len(data), hashlib.sha256(raw).digest()))
             out.write(data)
         out.write(index)
