@@ -1964,29 +1964,31 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                     )
                 del w_down
                 grad_gate, grad_up = _swiglu7_backward(gate, up, grad_hidden, backend=ctx.activation_backend)
+                del gate, up, grad_hidden
                 if store.has_fused_gate_up:
+                    combined = torch.cat((grad_gate, grad_up), dim=-1)
+                    del grad_gate, grad_up
                     grad_x = _grouped_linear_dx(
-                        torch.cat((grad_gate, grad_up), dim=-1),
+                        combined,
                         w_gate_up,
                         local_offsets,
                         ctx.dx_backend,
                         boundaries=local_boundaries,
                     )
-                    del w_gate_up
+                    del w_gate_up, combined
                 else:
                     grad_x = _grouped_linear_dx(
                         grad_gate, w_gate, local_offsets, ctx.dx_backend, boundaries=local_boundaries
                     )
-                    del w_gate
+                    del w_gate, grad_gate
                     gate_lease.close()
                     grad_x.add_(
                         _grouped_linear_dx(
                             grad_up, w_up, local_offsets, ctx.dx_backend, boundaries=local_boundaries
                         )
                     )
-                    del w_up
+                    del w_up, grad_up
             grad_segments[index] = grad_x
-            del gate, up, grad_hidden, grad_gate, grad_up
         if not grad_segments:
             grad_input = torch.empty_like(x_sorted)
         elif len(grad_segments) == 1:
@@ -2151,19 +2153,22 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
                 grad_gate, grad_up = _swiglu7_backward(
                     gate, up, grad_hidden, backend=ctx.activation_backend
                 )
+                del gate, up, grad_hidden
                 if store.has_fused_gate_up:
+                    combined = torch.cat((grad_gate, grad_up), dim=-1)
+                    del grad_gate, grad_up
                     grad_grouped = _segment_routed_projection(
-                        torch.cat((grad_gate, grad_up), dim=-1),
+                        combined,
                         w_gate_up.transpose(-2, -1), local_offsets,
                         max_group_rows=max_group_rows,
                     )
-                    del w_gate_up
+                    del w_gate_up, combined
                 else:
                     grad_grouped = _segment_routed_projection(
                         grad_gate.contiguous(), w_gate.transpose(-2, -1), local_offsets,
                         max_group_rows=max_group_rows,
                     )
-                    del w_gate
+                    del w_gate, grad_gate
                     gate_lease.close()
                     grad_grouped.add_(
                         _segment_routed_projection(
@@ -2171,9 +2176,9 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
                             max_group_rows=max_group_rows,
                         )
                     )
-                    del w_up
+                    del w_up, grad_up
             grad_input.index_add_(0, local_rows.to(torch.int64), grad_grouped)
-            del gate, up, grad_hidden, grad_gate, grad_up, grad_grouped
+            del grad_grouped
         return (grad_input, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 

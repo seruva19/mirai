@@ -385,12 +385,24 @@ def test_segmented_backward_releases_weights_after_their_last_use(monkeypatch, u
         Store.borrow_segment = borrow_segment
 
     linear_dx = grouped_moe._grouped_linear_dx
+    swiglu_dx = grouped_moe._swiglu7_backward
+    intermediates = {}
+
+    def observe_swiglu(gate, up, grad_hidden, *, backend):
+        intermediates.update(gate=weakref.ref(gate), up=weakref.ref(up), hidden_dx=weakref.ref(grad_hidden))
+        grads = swiglu_dx(gate, up, grad_hidden, backend=backend)
+        intermediates["gate_dx"] = weakref.ref(grads[0])
+        return grads
+
+    monkeypatch.setattr(grouped_moe, "_swiglu7_backward", observe_swiglu)
 
     def check_lifetimes(rows, weight, offsets, backend, boundaries=None):
         if weight is materialized["W_gate"]():
             assert materialized["W_down"]() is None
+            assert all(intermediates[name]() is None for name in ("gate", "up", "hidden_dx"))
         if weight is materialized["W_up"]():
             assert materialized["W_gate"]() is None
+            assert intermediates["gate_dx"]() is None
         return linear_dx(rows, weight, offsets, backend, boundaries=boundaries)
 
     monkeypatch.setattr(grouped_moe, "_grouped_linear_dx", check_lifetimes)
@@ -402,8 +414,10 @@ def test_segmented_backward_releases_weights_after_their_last_use(monkeypatch, u
                 rows = rows.index_select(0, gather_rows)
             elif weight._base is not None and weight._base is materialized["W_gate"]():
                 assert materialized["W_down"]() is None
+                assert all(intermediates[name]() is None for name in ("gate", "up", "hidden_dx"))
             elif weight._base is not None and weight._base is materialized["W_up"]():
                 assert materialized["W_gate"]() is None
+                assert intermediates["gate_dx"]() is None
             return grouped_moe._grouped_linear(rows, weight, offsets, "bmm")
 
         monkeypatch.setattr(grouped_moe, "_segment_routed_projection", project)
