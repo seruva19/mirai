@@ -7253,6 +7253,13 @@ Experimental rolling timestep-bucket warmup derived from MiniMax-AI/MFlashKV §6
 
 Experimental detached low-rank lookahead router probes derived from MiniMax-AI/MFlashKV §5.5. `0` is fully disabled. Positive values allocate rank-limited probe parameters per packed MAGI-2 MoE layer, train them with KL divergence only on detached early activations and detached target router logits, and use their predictions solely for best-effort host-cache warm-up. Probe optimizer updates are isolated from backbone, normalization, target-router, and LoRA parameters; no probe gradient enters the model.
 
+MAGI-2 Preview can enable `family_params.expert_contextual_lookahead = true`
+(default false) with positive rank. During ordinary training forwards the
+probe adds the clip timestep, original modality and normalized grid position
+to sampled residuals. The model's dispatcher aligns samples with target router
+logits. This hook does not run in the separate layerwise loop. Probe loss
+is transferred to the host only when requesting diagnostics.
+
 ### `packed_bitplane_streaming`
 
 - **Type:** bool

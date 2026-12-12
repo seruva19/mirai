@@ -2859,6 +2859,85 @@ def test_magi2_additional_packed_formats_round_trip_and_execute(tmp_path, fmt) -
         load_magi2_nf4_packed_state(artifact, model(), blocksize=64)
 
 
+@pytest.mark.parametrize("heads,contextual", [(1, False), (1, True), (2, True)])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_training_probe_matches_permuted_tokens_without_perturbing_routes(tmp_path, heads, contextual, device):
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.expert_lookahead import attach_magi2_training_prefetch
+    from mirai.vendors.magi2_preview.model.magi2_preview import ModalityDispatcher
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    class Block(torch.nn.Module):
+        def forward(self, hidden, rope, varlen, dispatcher):
+            ordered = dispatcher._permute(hidden)
+            hook = getattr(self, "_mirai_expert_lookahead", None)
+            if hook is not None:
+                hook(0, ordered.flatten(1))
+            return self.layers[1].mlp.moe_mlp._route(ordered.mean(1).reshape(len(ordered), heads, -1))
+
+    def model():
+        root = torch.nn.Module()
+        root.block = Block()
+        root.block.layers = torch.nn.ModuleList([
+            _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32, num_heads=heads))
+            for _ in range(2)
+        ])
+        for layer in root.block.layers:
+            layer.config_mhc = SimpleNamespace(num_stream=2)
+        return root
+
+    source = model()
+    quantize_magi2_experts_in_place(source, quant_format="fp8")
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source)
+    target = model()
+    stores = load_magi2_nf4_packed_state(
+        path, target, blocksize=64, quant_format="fp8", range_read_backend="staged", stream_cache_bytes=16 << 20,
+    )
+    target.to(device)
+    kinds = torch.tensor([3, 0, 1, 0, 2, 0, 1, 2, 2], device=device)
+    dispatcher = ModalityDispatcher(kinds.clamp_max(2), 3)
+    coords = torch.ones((9, 9), device=device)
+    coords[:, 1] = torch.arange(9, device=device)
+    coords[:, 4] = 9
+    times = torch.tensor([0.25, 0.75], device=device)
+    offsets = torch.tensor([0, 4, 8, 9], device=device, dtype=torch.int32)
+    hidden = torch.randn(9, 2, 256, device=device, requires_grad=True)
+
+    def route():
+        scores, ids = target.block(hidden, None, None, dispatcher)
+        grad, = torch.autograd.grad(scores.square().mean(), hidden)
+        return scores, ids, grad
+
+    with stores["block.layers.1.mlp.moe_mlp"]._packed_range_reader.reader as reader:
+        expected = route()
+        state = torch.get_rng_state()
+        runtime = attach_magi2_training_prefetch(target, online_rank=4, contextual=contextual)
+        assert torch.equal(torch.get_rng_state(), state)
+        for _ in range(2):
+            runtime.begin_step(None, metadata=(coords, kinds, times, offsets) if contextual else None)
+            for actual, ref in zip(route(), expected, strict=True):
+                torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+            if contextual:
+                selected, features = runtime._context
+                original = dispatcher.permute_mapping[selected]
+                assert len(selected) <= 32 and (original < 8).all() and not features.requires_grad
+                torch.testing.assert_close(features[:, 0], times[original // 4])
+                assert torch.equal(features[:, 1:5].argmax(1), kinds[original])
+                torch.testing.assert_close(features[:, 6], original.float() / 9)
+            runtime.finish_step(None)
+            assert runtime._context is runtime._metadata is None
+        online = runtime.snapshot()["online"][1]
+        assert online["online_updates"] == 2 and online["online_last_kl"] > 0
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["speculative_warm_submitted"] == 1
+        runtime.detach()
+        assert not target.block._forward_pre_hooks
+        assert hidden.grad is None
+
+
 @pytest.mark.parametrize("storage_backend", ["staged", "io_uring"])
 def test_magi2_lookahead_warms_future_hosts_without_changing_routes(
     tmp_path, monkeypatch, storage_backend,

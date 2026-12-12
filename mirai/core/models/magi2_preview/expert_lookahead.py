@@ -65,13 +65,13 @@ def attach_magi2_expert_lookahead(transformer, *, depth: int, max_experts: int):
     transformer.block._mirai_expert_lookahead = prefetch
 
 
-def _flatten_magi2_expert_ids(experts, indices):
+def _flatten_magi2_expert_ids(experts, indices, *, unique=True):
     heads = torch.arange(indices.shape[0], device=indices.device)[:, None, None]
     groups = (indices + heads * experts.num_experts).flatten()
     aliases = getattr(experts, "_mirai_expert_alias_indices", None)
     if aliases is not None:
         groups = aliases.to(groups.device).index_select(0, groups)
-    return torch.unique(groups, sorted=True)
+    return torch.unique(groups, sorted=True) if unique else groups
 
 
 def _bounded_head_ids(ids: tuple[int, ...], width: int, limit: int) -> tuple[int, ...]:
@@ -99,11 +99,40 @@ def _stream_sample(hidden, streams):
     return sampled.mean(dim=1), stride
 
 
+@torch.no_grad()
+def _sample_context(dispatcher, coords, modalities, timesteps, offsets):
+    """Map a stratified probe sample to native router rows and per-clip coordinates."""
+    perm = dispatcher.permute_mapping
+    if perm.numel() != coords.shape[0] or len(dispatcher.group_size_cpu) != 3:
+        raise ValueError("Contextual lookahead requires the full MAGI-2 token layout.")
+    rows = []
+    start = 0
+    for size, limit in zip(dispatcher.group_size_cpu, (24, 4, 4), strict=True):
+        count = min(limit, size)
+        if count:
+            rows.extend(start + (2 * i + 1) * size // (2 * count) for i in range(count))
+        start += size
+    selected = torch.tensor(rows, device=perm.device, dtype=torch.long)
+    original = perm.index_select(0, selected)
+    ends = offsets[1:timesteps.numel() + 1].long().contiguous()
+    if offsets.numel() > timesteps.numel() + 1:
+        # A trailing alignment sequence has no diffusion timestep. Redirect
+        # those samples to real tokens before gathering either side of the probe.
+        original = original.remainder(ends[-1])
+        selected = dispatcher.inv_permute_mapping.index_select(0, original)
+    clips = torch.bucketize(original, ends, right=True)
+    time = timesteps.flatten().float().index_select(0, clips).unsqueeze(1)
+    grid = coords.index_select(0, original).float()
+    spatial = grid[:, :3] / grid[:, 3:6].clamp_min(1)
+    kinds = modalities.index_select(0, original)[:, None] == torch.arange(4, device=perm.device)
+    return selected, torch.cat((time, kinds.float(), spatial), dim=1)
+
+
 class Magi2TrainingPrefetchRuntime:
     """Family adapter for the model-agnostic packed-stream training prefetchers."""
 
     def __init__(self, transformer, *, oracle_depth: int, timestep_bins: int, online_rank: int,
-                 oracle_bytes: int = 0) -> None:
+                 oracle_bytes: int = 0, contextual: bool = False) -> None:
         from mirai.core.moe.runtime.training_prefetch import (
             BackwardExpertOraclePrefetcher,
             OnlineLookaheadRouterProbe,
@@ -115,6 +144,10 @@ class Magi2TrainingPrefetchRuntime:
         self.oracle_depth = int(oracle_depth)
         self.timestep_bins = int(timestep_bins)
         self.online_rank = int(online_rank)
+        if contextual and not self.online_rank:
+            raise ValueError("Contextual lookahead requires a positive online rank.")
+        self.contextual = contextual
+        self._metadata = self._context = self._context_hook = None
         self.reader = None
         experts_by_layer = []
         for block_index, layer in enumerate(self.layers):
@@ -141,7 +174,7 @@ class Magi2TrainingPrefetchRuntime:
         self.planner = TimestepExpertWarmupPlanner(num_bins=timestep_bins) if timestep_bins else None
         self.probes = {}
         self._captured: dict[str, tuple[int, ...]] = {}
-        self._early_inputs: dict[int, tuple[torch.Tensor, int]] = {}
+        self._early_inputs: dict[int, tuple[torch.Tensor, int | torch.Tensor]] = {}
         self._target_logits = {}
         self._wrapped = []
         self._step_active = False
@@ -150,10 +183,11 @@ class Magi2TrainingPrefetchRuntime:
                 mlp_config = getattr(self.layers[block_index].mlp, "config", None)
                 residual_width = int(getattr(mlp_config, "hidden_size", experts.num_heads * experts.d_head))
                 self.probes[block_index] = OnlineLookaheadRouterProbe(
-                    residual_width,
+                    residual_width + (8 if contextual else 0),
                     experts.num_experts,
                     rank=online_rank,
                     num_heads=experts.num_heads,
+                    generator=torch.Generator().manual_seed(block_index),
                 )
             original_route = experts._route
             had_prev_observer = hasattr(experts, "_mirai_router_logits_observer")
@@ -189,29 +223,48 @@ class Magi2TrainingPrefetchRuntime:
                 self.observe_layer_input(index, hidden)
 
         transformer.block._mirai_expert_lookahead = observe_input
+        if contextual:
+            self._context_hook = transformer.block.register_forward_pre_hook(self._bind_context)
+
+    def _bind_context(self, module, args):
+        if self._step_active and self._metadata is not None:
+            self._context = _sample_context(args[3], *self._metadata)
+            self._metadata = None
 
     def observe_layer_input(self, index: int, hidden) -> None:
         if not self._step_active or not self.online_rank or hidden.shape[0] == 0 or index + 1 >= len(self.layers):
             return
         streams = self.layers[index].config_mhc.num_stream
-        sample, stride = _stream_sample(hidden.detach(), streams)
+        if self.contextual:
+            if self._context is None:
+                return
+            stride, context = self._context
+            residual = hidden.detach().index_select(0, stride).reshape(len(stride), streams, -1).mean(dim=1)
+            sample = torch.cat((residual.float(), context), dim=1)
+        else:
+            sample, stride = _stream_sample(hidden.detach(), streams)
         target_layer = int(index) + 1
         experts = getattr(self.layers[target_layer].mlp, "moe_mlp", None)
         probe = self.probes.get(target_layer)
         if experts is None or probe is None or sample.shape[-1] != probe.d_model:
             return
         self._early_inputs[target_layer] = (sample, stride)
-        if probe.snapshot()["online_updates"] == 0:
+        if not probe.has_updates:
             return
         store = magi2_expert_store(experts)
         view = getattr(store, "_packed_range_reader", None)
         if view is None:
             return
         predicted = probe.predict_top_k(sample, min(8, experts.num_experts))
+        if probe.num_heads == 1:
+            predicted = predicted.unsqueeze(1)
         # _flatten_magi2_expert_ids expects [num_heads, tokens, k], matching CoreMultiHeadMoE._route.
-        groups = _flatten_magi2_expert_ids(experts, predicted.permute(1, 0, 2))
         async_ids = getattr(self.reader, "warm_expert_cache_async_ids", None)
-        if groups.is_cuda and async_ids is not None:
+        # CUDA unique would synchronize to determine the output size. The
+        # reader already deduplicates staged IDs once on its host worker.
+        stage = predicted.is_cuda and async_ids is not None
+        groups = _flatten_magi2_expert_ids(experts, predicted.permute(1, 0, 2), unique=not stage)
+        if stage:
             async_ids(dict.fromkeys(self._requests_for_ids(view, store, ()), groups))
         else:
             self.reader.warm_expert_cache(self._requests_for_ids(view, store, groups.tolist()))
@@ -236,9 +289,12 @@ class Magi2TrainingPrefetchRuntime:
         if target is None or early_pair is None:
             return
         early, stride = early_pair
-        target_rows = target.detach().permute(1, 0, 2)[::stride]
+        target_rows = target.detach().permute(1, 0, 2)
+        target_rows = target_rows.index_select(0, stride) if self.contextual else target_rows[::stride]
+        if probe.num_heads == 1:
+            target_rows = target_rows.squeeze(1)
         if early.shape[0] > 0 and early.shape[0] == target_rows.shape[0]:
-            probe.observe_and_update(early, target_rows)
+            probe.observe_and_update(early, target_rows, defer_loss=True)
 
     @staticmethod
     def _requests_for_ids(view, store, ids):
@@ -249,7 +305,11 @@ class Magi2TrainingPrefetchRuntime:
             )
         return {view.prefix + key: tuple(ids) for key in keys}
 
-    def begin_step(self, timestep_bin: int | None) -> None:
+    def begin_step(self, timestep_bin: int | None, *, metadata=None) -> None:
+        if self.contextual and metadata is None:
+            raise ValueError("Contextual lookahead requires packed training metadata.")
+        self._metadata = metadata
+        self._context = None
         self._step_active = True
         if self.oracle is not None:
             self.oracle.reset()
@@ -261,6 +321,7 @@ class Magi2TrainingPrefetchRuntime:
 
     def finish_step(self, timestep_bin: int | None) -> None:
         self._step_active = False
+        self._metadata = self._context = None
         self._early_inputs.clear()
         self._target_logits.clear()
         if self.planner is not None and timestep_bin is not None and self._captured:
@@ -268,6 +329,10 @@ class Magi2TrainingPrefetchRuntime:
 
     def detach(self) -> None:
         self._step_active = False
+        self._metadata = self._context = None
+        if self._context_hook is not None:
+            self._context_hook.remove()
+            self._context_hook = None
         if self.oracle is not None:
             self.oracle.detach()
         self._captured.clear()
@@ -294,9 +359,10 @@ class Magi2TrainingPrefetchRuntime:
 
 
 def attach_magi2_training_prefetch(
-    transformer, *, oracle_depth: int = 0, timestep_bins: int = 0, online_rank: int = 0, oracle_bytes: int = 0
+    transformer, *, oracle_depth: int = 0, timestep_bins: int = 0, online_rank: int = 0, oracle_bytes: int = 0,
+    contextual: bool = False,
 ) -> Magi2TrainingPrefetchRuntime:
     return Magi2TrainingPrefetchRuntime(
         transformer, oracle_depth=oracle_depth, timestep_bins=timestep_bins, online_rank=online_rank,
-        oracle_bytes=oracle_bytes,
+        oracle_bytes=oracle_bytes, contextual=contextual,
     )

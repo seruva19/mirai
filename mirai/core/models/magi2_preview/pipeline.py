@@ -511,6 +511,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     "MAGI-2 expert lookahead requires a host-backed packed stream and a positive host cache, "
                     "or GDS packed streaming with positive VRAM lookahead slots."
                 )
+        self._expert_contextual_lookahead = family.get("expert_contextual_lookahead", False)
+        if type(self._expert_contextual_lookahead) is not bool or (
+            self._expert_contextual_lookahead and not self._packed_stream_online_lookahead_rank
+        ):
+            raise ValueError("MAGI-2 expert_contextual_lookahead requires a boolean and positive online lookahead rank when enabled.")
         training_prefetch_enabled = any((
             self._packed_stream_backward_oracle_depth,
             self._packed_stream_timestep_warmup_bins,
@@ -1022,6 +1027,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 oracle_bytes=getattr(self, "_packed_backward_bytes", 0),
                 timestep_bins=timestep_warmup_bins,
                 online_rank=online_lookahead_rank,
+                contextual=getattr(self, "_expert_contextual_lookahead", False),
             )
         if getattr(self, "_expert_router_backend", "torch") == "triton":
             from .router_triton import attach_inference_router
@@ -2793,7 +2799,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if prefetch_active and runtime.planner is not None:
             timestep_bin = runtime.planner.bin_for_timestep(float(timestep.detach().float().mean().cpu()), 1.0)
         if prefetch_active:
-            runtime.begin_step(timestep_bin)
+            if getattr(self, "_expert_contextual_lookahead", False):
+                runtime.begin_step(timestep_bin, metadata=(packed[1], packed[2], timestep, packed[3].cu_seqlens_q))
+            else:
+                runtime.begin_step(timestep_bin)
         try:
             with self._inference_decoupled_topk_timestep(timestep):
                 prediction = self.transformer(*packed)
@@ -3550,6 +3559,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_cpu_max_tokens",
         "expert_read_gap_bytes",
         "expert_ready_window",
+        "expert_contextual_lookahead",
         "expert_prefetch_lookahead",
         "expert_router_backend",
         "expert_pinned_staging_gib",
@@ -3755,6 +3765,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         cpu_max = params.get("expert_cpu_max_tokens", 0)
         gap = params.get("expert_read_gap_bytes", 0)
         window = params.get("expert_ready_window", 0)
+        if type(params.get("expert_contextual_lookahead", False)) is not bool:
+            errors.append("MAGI-2 expert_contextual_lookahead must be a boolean.")
         if type(window) is not int or window not in (0, *range(2, 33)):
             errors.append("MAGI-2 expert_ready_window must be 0 or an integer in [2, 32].")
         if type(gap) is not int or not 0 <= gap <= 32 * 1024**2:

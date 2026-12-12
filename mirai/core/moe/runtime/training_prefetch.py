@@ -316,6 +316,7 @@ class OnlineLookaheadRouterProbe(nn.Module):
         lr: float = 1e-2,
         temperature: float = 1.0,
         num_heads: int = 1,
+        generator: torch.Generator | None = None,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -332,11 +333,11 @@ class OnlineLookaheadRouterProbe(nn.Module):
             raise ValueError("temperature must be positive.")
         down_scale = float(self.d_model) ** -0.5
         up_scale = float(self.rank) ** -0.5
-        self.down = nn.Parameter(torch.randn(self.d_model, self.rank) * down_scale)
+        self.down = nn.Parameter(torch.randn(self.d_model, self.rank, generator=generator) * down_scale)
         if self.num_heads == 1:
-            self.up = nn.Parameter(torch.randn(self.rank, self.num_experts) * up_scale)
+            self.up = nn.Parameter(torch.randn(self.rank, self.num_experts, generator=generator) * up_scale)
         else:
-            self.up = nn.Parameter(torch.randn(self.rank, self.num_heads, self.num_experts) * up_scale)
+            self.up = nn.Parameter(torch.randn(self.rank, self.num_heads, self.num_experts, generator=generator) * up_scale)
         self.optimizer = torch.optim.SGD(self.parameters(), lr=self._lr)
         self._updates = 0
         self._last_loss = 0.0
@@ -366,7 +367,13 @@ class OnlineLookaheadRouterProbe(nn.Module):
         with torch.no_grad():
             return torch.topk(self.forward(x), width, dim=-1).indices
 
-    def observe_and_update(self, x_early: torch.Tensor, target_logits: torch.Tensor) -> float:
+    @property
+    def has_updates(self) -> bool:
+        return self._updates > 0
+
+    def observe_and_update(
+        self, x_early: torch.Tensor, target_logits: torch.Tensor, *, defer_loss: bool = False,
+    ) -> float | None:
         x = self._move_for(x_early)
         target = target_logits.detach().to(device=x.device, dtype=x.dtype)
         if target.shape[-1] != self.num_experts or x.shape[-1] != self.d_model:
@@ -392,10 +399,9 @@ class OnlineLookaheadRouterProbe(nn.Module):
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
             self.optimizer.step()
-        value = float(loss.detach().cpu())
         self._updates += 1
-        self._last_loss = value
-        return value
+        self._last_loss = loss.detach()
+        return None if defer_loss else float(self._last_loss)
 
     def snapshot(self) -> dict[str, int | float]:
         return {
