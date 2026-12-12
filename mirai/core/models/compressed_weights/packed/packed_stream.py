@@ -65,11 +65,14 @@ class ExpertReadPlan:
     extra_bytes: int
 
     @classmethod
-    def build(cls, runs: Sequence[tuple[int, int]], row_bytes: int, gap_bytes: int) -> ExpertReadPlan:
+    def build(
+        cls, runs: Sequence[tuple[int, int]], row_bytes: int, gap_bytes: int, *,
+        extra_limit: int = _MAX_RANGE_BYTES,
+    ) -> ExpertReadPlan:
         spans: list[tuple[int, int]] = []
         extra = 0
         # Bound transient overread to 25% of demand and one range per batch.
-        limit = min(_MAX_RANGE_BYTES, sum(count for _, count in runs) * row_bytes // 4)
+        limit = min(extra_limit, _MAX_RANGE_BYTES, sum(count for _, count in runs) * row_bytes // 4)
         # Spend a constrained read budget on the cheapest gaps first.
         gaps = []
         for i in range(1, len(runs)):
@@ -78,9 +81,17 @@ class ExpertReadPlan:
             if 0 < gap <= gap_bytes:
                 gaps.append((gap, i))
         chosen = set()
+        # Track the outer endpoints of each merged interval. An infeasible
+        # join must not consume the budget for a later, feasible join.
+        left = list(range(len(runs)))
+        right = left.copy()
         for gap, i in sorted(gaps):
             if gap > limit:
                 break
+            first, last = left[i - 1], right[i]
+            if (sum(runs[last]) - runs[first][0]) * row_bytes > _MAX_RANGE_BYTES:
+                continue
+            left[last], right[first] = first, last
             chosen.add(i)
             limit -= gap
         for i, (start, count) in enumerate(runs):
@@ -500,6 +511,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 raise ValueError("expert_read_gap_bytes requires host-backed expert slice caching.")
             self._expert_read_gap_bytes = expert_read_gap_bytes
             self._merged_requests = self._merged_extra_bytes = 0
+            self._read_modes = {}
+            self._read_counts = dict(sparse=0, mixed=0, full=0, held=0)
         validate_gds_options(self._backend, gds_batch_depth, gds_vram_lookahead_slots, gds_allow_compat)
         if gds_batch_backend is not None and (self._backend != "gds" or not gds_batch_depth):
             raise ValueError("An injected GDS batch backend requires backend 'gds' and nonzero batch depth.")
@@ -797,6 +810,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         """Discard all cached ranges after an integrity or lineage failure."""
         self._cache_epoch = object()
         self._cache.clear()
+        if hasattr(self, "_read_modes"):
+            with self._stats_lock:
+                self._read_modes.clear()
         if self._prefetch is not None:
             self._prefetch.invalidate()
         if self._gds is not None and self._gds.vram_lookahead_enabled:
@@ -1641,6 +1657,33 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             )
             return tuple(tensors[index] for index in indices)
 
+    def _plan_expert_reads(self, key, runs, row_bytes, gap, priority, extra_limit):
+        epoch = self._cache_epoch
+        plan = ExpertReadPlan.build(runs, row_bytes, gap, extra_limit=extra_limit)
+        mode = "full" if len(plan.runs) == 1 else "mixed" if plan.extra_bytes else "sparse"
+        lane = (key, priority)
+        with self._stats_lock:
+            previous, pending = self._read_modes.get(lane, (None, None))
+        # A marginal saving must recur before switching. Replan from current
+        # misses even during a hold, never replay a previous set of extents.
+        saved = len(runs) - len(plan.runs)
+        hold = (saved and previous in ("sparse", "mixed") and previous != mode
+                and pending != mode and plan.extra_bytes * 8 > saved * gap * 7)
+        if hold:
+            conservative = ExpertReadPlan.build(runs, row_bytes, gap * 7 // 8, extra_limit=extra_limit)
+            actual = "mixed" if conservative.extra_bytes else "sparse"
+            hold = actual == previous
+            if hold:
+                plan = conservative
+        with self._stats_lock:
+            if epoch is self._cache_epoch:
+                self._read_modes[lane] = (previous, mode) if hold else (mode, None)
+            self._read_counts[previous if hold else mode] += 1
+            self._read_counts["held"] += int(hold)
+            self._merged_requests += len(runs) - len(plan.runs)
+            self._merged_extra_bytes += plan.extra_bytes
+        return plan
+
     def _read_expert_rows(self, key, missing, row_bytes, *, priority):
         runs = self._bounded_runs(key, missing)
         if not runs:
@@ -1651,12 +1694,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         gap = getattr(self, "_expert_read_gap_bytes", 0)
         selected = None
         if gap and len(runs) > 1:
-            plan = ExpertReadPlan.build(runs, row_bytes, gap)
-            if plan.extra_bytes and (priority != "low" or len(missing) * row_bytes + plan.extra_bytes <= budget):
+            extra_limit = max(0, budget - len(missing) * row_bytes) if priority == "low" else budget
+            plan = self._plan_expert_reads(key, runs, row_bytes, gap, priority, extra_limit)
+            if plan.extra_bytes:
                 selected = set(missing)
-                with self._stats_lock:
-                    self._merged_requests += len(runs) - len(plan.runs)
-                    self._merged_extra_bytes += plan.extra_bytes
                 runs = plan.runs
         # Keep complete reads intact for shared cache admission.
         if priority != "low" and getattr(self, "_backend", None) == "io_uring":
@@ -2197,6 +2238,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if getattr(self, "_expert_read_gap_bytes", 0):
                 snapshot["merged_read_requests_saved"] = self._merged_requests
                 snapshot["merged_read_extra_bytes"] = self._merged_extra_bytes
+                snapshot.update({f"expert_read_{mode}": count for mode, count in self._read_counts.items()})
             if self._backend in {"direct_io", "io_uring"}:
                 snapshot["direct_io_read_bytes"] = self._direct_io_read_bytes
                 if self._direct_pinned_bytes:

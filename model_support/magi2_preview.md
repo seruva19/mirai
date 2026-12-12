@@ -1071,3 +1071,11 @@ schemas and shared keys live in [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md).
 | `inference.prompt_rewriter` | `none` (default) or `magi2_structured` (`MIRAI_MAGI2_REWRITER_*` env vars). |
 | `inference.refiner_blocks_to_swap` | Independent refiner block-swap count (usable with paged base preview + `weight_residency_strategy = "block_swap"`). |
 | `logging.sample_solver` / `--scheduler` | `unipc` (native Flow-UniPC; experimental RhymeFlow uses Euler). |
+
+For multi-range misses, `expert_read_sparse` counts separate reads,
+`expert_read_mixed` counts partially merged plans and `expert_read_full`
+counts single spans covering all misses, excluding unused outer rows.
+When average gap cost exceeds 87.5% of the saved request price, a switch
+to more merging may wait for a second matching decision (`expert_read_held`).
+Demand and speculative reads maintain separate histories per field. Each
+decision uses current misses and respects the same byte limits.

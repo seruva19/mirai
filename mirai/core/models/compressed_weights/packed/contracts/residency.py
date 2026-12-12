@@ -53,6 +53,42 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "slice caching"):
                 StreamingPackedTensorMapping(path, expert_read_gap_bytes=32)
 
+    def test_read_plans_reprice_changed_coverage_and_keep_lanes_separate(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from safetensors.torch import save_file
+        from mirai.core.models.compressed_weights.packed.packed_stream import ExpertReadPlan, StreamingPackedTensorMapping
+
+        # A first join wider than the per-read cap cannot exhaust the only spare row.
+        plan = ExpertReadPlan.build(((0, 7), (8, 1), (10, 1)), 4 << 20, 4 << 20, extra_limit=4 << 20)
+        self.assertEqual(plan.runs, ((0, 7), (8, 3)))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "experts.safetensors"
+            source = torch.arange(16, dtype=torch.int32).reshape(16, 1)
+            save_file({"w": source}, path)
+            with StreamingPackedTensorMapping(
+                path, cache_capacity_bytes=4096, cache_expert_slices=True, expert_read_gap_bytes=4,
+            ) as reader:
+                def check(ids, lane, ops):
+                    before = reader.snapshot()["read_ops"]
+                    rows = dict(reader._read_expert_rows("w", ids, 4, priority=lane))
+                    self.assertEqual(list(rows), ids)
+                    self.assertTrue(torch.equal(torch.stack(list(rows.values())), source[ids]))
+                    self.assertEqual(reader.snapshot()["read_ops"] - before, ops)
+
+                dense = [i for i in range(16) if i != 4]
+                check([0, 15], "high", 2)
+                check([1, 2, 4, 5], "high", 2)
+                check(dense, "low", 1)
+                check(dense, "high", 1)
+                check([0, 1, 3, 4, 15], "high", 2)
+                check([1, 15], "high", 2)
+                snap = reader.snapshot()
+                self.assertEqual([snap[f"expert_read_{m}"] for m in ("sparse", "mixed", "full", "held")],
+                                 [3, 1, 2, 1])
+                reader.invalidate_cache()
+                check(dense, "high", 1)
+
     def test_preload_close_wakes_waiter_and_drains_late_return(self) -> None:
         from threading import Event, Thread
         from mirai.core.models.compressed_weights.packed.packed_preload_ring import PackedPreloadedHostRing
