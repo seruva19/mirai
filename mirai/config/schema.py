@@ -926,6 +926,7 @@ class MemoryConfig:
     packed_stream_persistent_wave_arena: bool = False
     packed_stream_zero_copy_reads: bool = False
     packed_stream_cache_eviction: str = "lru"
+    packed_stream_lossless_pages: bool = False
     packed_stream_cache_pinned_fraction: float = 0.0
     packed_stream_prefetch_depth: int = 0
     packed_stream_backward_oracle_depth: int = 0
@@ -1045,6 +1046,12 @@ class MemoryConfig:
                 "memory.packed_stream_backend='gds'."
             )
         direct_stream_backends = {"direct_io", "io_uring"}
+        if type(self.packed_stream_lossless_pages) is not bool or (
+            self.packed_stream_lossless_pages and (
+                backend != "staged" or str(self.weight_residency_strategy).strip().lower() != "stream_disk"
+            )
+        ):
+            raise ConfigError("memory.packed_stream_lossless_pages requires a boolean and staged stream_disk when enabled.")
         if self.packed_stream_persistent_wave_arena and backend not in direct_stream_backends:
             raise ConfigError(
                 "memory.packed_stream_persistent_wave_arena requires "
@@ -2424,6 +2431,7 @@ class TrainingConfig:
             "packed_stream_zero_copy_reads",
             "packed_stream_cache_eviction",
             "packed_stream_cache_pinned_fraction",
+            "packed_stream_lossless_pages",
             "moe_device_group_offsets",
             "packed_stream_prefetch_depth",
             "packed_stream_backward_oracle_depth",
@@ -4621,6 +4629,7 @@ class TrainingConfig:
             packed_stream_zero_copy_reads=memory_table.get("packed_stream_zero_copy_reads", False),
             packed_stream_cache_eviction=memory_table.get("packed_stream_cache_eviction", "lru"),
             packed_stream_cache_pinned_fraction=memory_table.get("packed_stream_cache_pinned_fraction", 0.0),
+            packed_stream_lossless_pages=memory_table.get("packed_stream_lossless_pages", False),
             packed_stream_prefetch_depth=int(memory_table.get("packed_stream_prefetch_depth", 0)),
             packed_stream_backward_oracle_depth=memory_table.get(
                 "packed_stream_backward_oracle_depth", 0

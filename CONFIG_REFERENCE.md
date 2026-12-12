@@ -7057,6 +7057,16 @@ request's in-flight result, including rows too large for cache admission.
 Read errors propagate to waiting consumers. Invalidating the cache rejects
 outstanding results from the previous generation.
 
+### `packed_stream_lossless_pages`
+
+Experimental boolean, default `false`. Set `packed_stream_lossless_pages = true`
+under `[memory]` for MAGI-2 Preview with `weight_residency_strategy = "stream_disk"`
+and `packed_stream_backend = "staged"`. Requires a matching versioned
+`.mpages` file next to every safetensors shard and replica. Preserve the
+originals. Opening verifies source bytes, which adds a full tensor payload
+read to startup. The reader verifies each decoded page before use. Missing,
+incompatible or damaged pages raise an error. See the [preparation procedure](model_support/magi2_preview.md).
+
 ### `packed_stream_cache_pinned_fraction`
 
 - **Type:** float

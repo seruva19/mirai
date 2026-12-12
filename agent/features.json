@@ -9058,6 +9058,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "packed_stream_lossless_pages",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_pages.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "PackedPageReader",
+        "prepare_packed_pages"
+      ],
+      "config_keys": [
+        "memory.packed_stream_lossless_pages"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_lossless_pages": false
+      },
+      "contract_paths": [
+        "tests/test_magi2_nf4_experts.py",
+        "tests/test_magi2_packed_reuse.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
+      "readme_claim": "Lossless packed pages",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "packed_stream_cache_eviction",
       "kind": "residency",
       "owner": "mirai/core/models/compressed_weights/packed/packed_stream_cache.py",

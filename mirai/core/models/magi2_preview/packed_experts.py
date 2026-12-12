@@ -359,6 +359,7 @@ def load_magi2_nf4_packed_state(
     stream_cache_eviction: str = "lru",
     expert_read_gap_bytes: int = 0,
     stream_cache_pinned_fraction: float = 0.0,
+    stream_lossless_pages: bool = False,
     stream_gds_batch_depth: int = 0,
     stream_gds_vram_lookahead_slots: int = 0,
     stream_gds_allow_compat: bool = False,
@@ -369,6 +370,9 @@ def load_magi2_nf4_packed_state(
     fused_iq1: bool = False,
 ) -> dict[str, Magi2Nf4ExpertStore]:
     """Restore NF4 stores directly and reject topology or schema mismatches."""
+
+    if stream_lossless_pages and range_read_backend != "staged":
+        raise Magi2PackedExpertStateError("Lossless pages require a staged range reader.")
 
     from safetensors import safe_open
 
@@ -594,6 +598,7 @@ def load_magi2_nf4_packed_state(
             cache_eviction=stream_cache_eviction,
             expert_read_gap_bytes=expert_read_gap_bytes,
             cache_pinned_fraction=stream_cache_pinned_fraction,
+            lossless_pages=stream_lossless_pages,
             gds_batch_depth=stream_gds_batch_depth,
             gds_vram_lookahead_slots=stream_gds_vram_lookahead_slots,
             gds_allow_compat=stream_gds_allow_compat,

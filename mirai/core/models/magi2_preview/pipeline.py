@@ -357,6 +357,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._packed_stream_cache_pinned_fraction = float(
             getattr(memory_config, "packed_stream_cache_pinned_fraction", 0.0)
         )
+        self._packed_lossless_pages = getattr(memory_config, "packed_stream_lossless_pages", False)
         self._moe_device_group_offsets = bool(
             getattr(memory_config, "moe_device_group_offsets", False)
         )
@@ -467,6 +468,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 expert_pinned_staging_gib requires host-backed packed artifact streaming.")
         self._packed_stream_staging_bytes = None if staging_gib is None else int(staging_gib * 1024**3)
         self._expert_read_gap_bytes = family.get("expert_read_gap_bytes", 0)
+        if self._packed_lossless_pages and (
+            not self._stream_expert_artifact or not self._packed_expert_state_path
+            or self._packed_stream_backend != "staged"
+        ):
+            raise ValueError("MAGI-2 packed_stream_lossless_pages requires a staged packed artifact.")
         if type(self._expert_read_gap_bytes) is not int or not 0 <= self._expert_read_gap_bytes <= 32 * 1024**2:
             raise ValueError("MAGI-2 expert_read_gap_bytes must be an integer in [0, 33554432].")
         if self._expert_read_gap_bytes and (
@@ -1465,6 +1471,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             stream_cache_eviction=getattr(self, "_packed_stream_cache_eviction", "lru"),
             expert_read_gap_bytes=getattr(self, "_expert_read_gap_bytes", 0),
             stream_cache_pinned_fraction=getattr(self, "_packed_stream_cache_pinned_fraction", 0.0),
+            stream_lossless_pages=getattr(self, "_packed_lossless_pages", False),
             stream_gds_batch_depth=getattr(self, "_packed_stream_gds_batch_depth", 0),
             stream_gds_vram_lookahead_slots=getattr(self, "_packed_stream_gds_vram_lookahead_slots", 0),
             stream_gds_allow_compat=getattr(self, "_packed_stream_gds_allow_compat", False),

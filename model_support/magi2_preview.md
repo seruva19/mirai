@@ -775,6 +775,47 @@ enabling base block swap.
 
 ---
 
+### Lossless packed pages
+
+For an existing, immutable MAGI-2 Preview packed expert directory, prepare
+each physical shard once in a separate process. Keep enough free space for
+a second copy plus the page index. Example for a directory containing only
+the selected expert shards:
+
+```python
+from pathlib import Path
+from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+
+for shard in sorted(Path("packed").glob("*.safetensors")):
+    prepare_packed_pages(shard, rows_per_page=8)
+```
+
+The MRPage v1 sidecar interleaves field pages by group number. Each page
+holds up to 32 MiB. DEFLATE is used only when it saves at least 5% by
+default. Set `min_saving=1` for raw pages. Optional `rates=(disk, decode)`
+in bytes/ms also requires a lower estimated serial service time.
+`cluster_page_order(group_count, observations)` builds a physical permutation
+from sequences of co-requested page group IDs. Supply it as `order` to
+preparation. Group numbers refer to pages, not individual expert IDs.
+The offset index preserves the original tensor order for forward and backward.
+
+Use one writer per artifact. Rerunning verifies completed shards and skips
+re-encoding them. Incomplete temporary files are ignored. A different
+packing policy requires a separate directory. Keep the original shards
+in place and retain their existing manifest. Enable the prepared copy with
+`packed_stream_lossless_pages = true` under `[memory]` on a staged
+`stream_disk` profile. The default reader ignores sidecars.
+
+Compare against ordinary staged reads with the same cache, routes and
+training configuration. Separate startup verification from steady-state
+traffic. Report physical bytes, decompression cost, host memory, full-step
+latency and numerical parity. Sparse requests may read more bytes per
+expert because an entire page must be decoded.
+The reader reports `page_source_validation_bytes` at startup,
+`page_payload_bytes` before decoding and `page_decoded_bytes` after
+decoding. The latter counts full pages including unused rows. Separate
+`page_compressed_reads` and `page_raw_reads` count successful page loads.
+
 ### Offline packed traffic estimates
 
 The Python API in `mirai.core.models.compressed_weights.packed.packed_trace`

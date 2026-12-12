@@ -1221,6 +1221,10 @@
       ]
     },
     {
+      "path": "mirai/core/models/compressed_weights/packed/packed_pages.py",
+      "checks": ["compressed_weights", "residency", "static"]
+    },
+    {
       "path": "mirai/core/models/compressed_weights/packed/packed_trace.py",
       "checks": ["compressed_weights", "residency", "static"]
     },
@@ -2024,6 +2028,7 @@
         "scripts/agent/probe_moe_runtime.py"
       ],
       "commands": [
+        "python -m pytest tests/test_magi2_packed_reuse.py -k lossless_pages -q",
         "python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_moe.py -q",
         "python -m pytest mirai/core/moe/contracts/expert_svd.py -q",
         "python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_nvfp4_lora.py -q",

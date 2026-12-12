@@ -771,8 +771,9 @@ def test_packed_experts_admit_default_off_routed_fusion_policy() -> None:
 
 @pytest.mark.parametrize("expert_autograd", ["standard", "segmented_recompute"])
 @pytest.mark.parametrize("training", [False, True])
+@pytest.mark.parametrize("lossless_pages", [False, True])
 def test_active_groups_decode_only_routed_weights_and_preserve_backward(
-    monkeypatch, expert_autograd, training, tmp_path
+    monkeypatch, expert_autograd, training, tmp_path, lossless_pages
 ) -> None:
     from mirai.core.models.magi2_preview import packed_experts
 
@@ -843,7 +844,14 @@ def test_active_groups_decode_only_routed_weights_and_preserve_backward(
         torch.testing.assert_close(observed, reference)
 
     path = save_magi2_nf4_packed_state(tmp_path / "packed", model, fuse_gate_up=True)
-    store = load_magi2_nf4_packed_state(path, model, blocksize=64, range_read_backend="staged")["layer"]
+    if lossless_pages:
+        from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+
+        for shard in path.glob("*.safetensors"):
+            prepare_packed_pages(shard, rows_per_page=2)
+    store = load_magi2_nf4_packed_state(
+        path, model, blocksize=64, range_read_backend="staged", stream_lossless_pages=lossless_pages,
+    )["layer"]
     assert store.has_fused_gate_up
     from mirai.core.models.compressed_weights.packed import packed_stream
 
@@ -870,6 +878,7 @@ def test_active_groups_decode_only_routed_weights_and_preserve_backward(
     assert requested[:2] == ["W_gate_up", "W_down"]
     passes = 2 if training else 1
     assert sorted(requested) == ["W_down"] * passes + ["W_gate_up"] * passes
+    store._packed_range_reader.reader.close()
 
 
 def test_store_rejects_access_policies_it_has_no_operand_for() -> None:

@@ -69,6 +69,109 @@ def test_offline_value_policy_prefers_more_saved_requests_per_byte():
     assert estimates[1].late_link_bytes == estimates[1].link_bytes
 
 
+def test_lossless_pages_roundtrip_clustering_and_resume(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_pages import (
+        PackedPageReader, cluster_page_order, page_cost, prepare_packed_pages,
+    )
+
+    path = tmp_path / "pages.safetensors"
+    values = {"codes": torch.randint(0, 256, (8, 1024), dtype=torch.uint8, generator=torch.Generator().manual_seed(7)),
+              "scale": torch.ones((8, 256), dtype=torch.bfloat16)}
+    save_file(values, path)
+    order = cluster_page_order(4, [[3, 0], [3, 0], [1, 2], [3]])
+    assert order == (3, 0, 1, 2)
+    with pytest.raises(FileNotFoundError):
+        StreamingPackedTensorMapping(path, lossless_pages=True)
+    with pytest.raises(ValueError, match="permutation"):
+        prepare_packed_pages(path, rows_per_page=2, order=[0, 0, 1, 2])
+    output = prepare_packed_pages(path, rows_per_page=2, order=order)
+    saved = output.stat().st_mtime_ns
+    assert prepare_packed_pages(path, rows_per_page=2, order=order) == output
+    assert output.stat().st_mtime_ns == saved
+    with pytest.raises(ValueError, match="differs"):
+        prepare_packed_pages(path, rows_per_page=1)
+    with StreamingPackedTensorMapping(
+        path, lossless_pages=True, cache_expert_slices=True, cache_capacity_bytes=8192,
+    ) as reader:
+        physical = reader._shards[path.name]
+        assert isinstance(physical, PackedPageReader)
+        assert sum(stored < raw for _, _, raw, stored, _ in physical.pages) == 4
+        physical_order = [page[0] for page in sorted(physical.pages, key=lambda page: page[1])]
+        assert physical_order == [
+            reader._region(name).offset + group * 2 * tensor[0].numel() * tensor.element_size()
+            for group in order for name, tensor in sorted(values.items())
+        ]
+        ids = [7, 0, 5, 1, 7]
+        for key, tensor in values.items():
+            assert torch.equal(reader.get_slices_to_device(key, ids, device="cpu"), tensor[ids])
+            assert torch.equal(reader[key], tensor)
+        buffers = [memoryview(bytearray(3)), memoryview(bytearray(7))]
+        offset = physical.starts[0]
+        counts = physical.readinto_batch([(buffers[0], offset + 5), (buffers[1], offset + 1)])
+        assert counts == [physical.pages[0][3], 0]
+        assert bytes(buffers[0]) == bytes(buffers[1][4:])
+        stats = reader.snapshot()
+        assert stats["page_source_validation_bytes"] == 8 * (1024 + 512)
+        assert stats["page_compressed_reads"] and stats["page_raw_reads"]
+        assert stats["page_payload_bytes"] < stats["page_decoded_bytes"]
+        assert stats["storage_read_bytes"] == (
+            stats["page_source_validation_bytes"] + stats["page_payload_bytes"] + stats["metadata_read_bytes"]
+        )
+    cost = page_cost(1000, 500, disk_bytes_per_ms=100, decode_bytes_per_ms=250)
+    assert (cost.raw_ms, cost.serial_ms, cost.pipelined_ms) == (10, 9, 5)
+
+
+def test_lossless_pages_resume_after_interrupted_shard_and_gate_by_decode_cost(tmp_path, monkeypatch):
+    from mirai.core.models.compressed_weights.packed import packed_pages
+
+    sources = [tmp_path / f"{index}.safetensors" for index in range(2)]
+    for path in sources:
+        save_file({"w": torch.zeros((6, 1024), dtype=torch.uint8)}, path)
+    options = dict(rows_per_page=2, rates=(1000, 100))
+    first = packed_pages.prepare_packed_pages(sources[0], **options)
+    original = first.stat().st_mtime_ns
+    compress = packed_pages.zlib.compress
+    calls = []
+
+    def interrupt(data, level):
+        calls.append(len(data))
+        if len(calls) == 2:
+            raise OSError("conversion interrupted")
+        return compress(data, level)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(packed_pages.zlib, "compress", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            packed_pages.prepare_packed_pages(sources[1], **options)
+    assert not packed_pages._sidecar(sources[1]).exists()
+    for path in sources:
+        packed_pages.prepare_packed_pages(path, **options)
+        with StreamingPackedTensorMapping(path, lossless_pages=True) as reader:
+            assert reader["w"].count_nonzero() == 0
+            assert reader.snapshot()["page_raw_reads"] == 3
+            assert not reader.snapshot()["page_compressed_reads"]
+    assert first.stat().st_mtime_ns == original
+
+
+@pytest.mark.parametrize("damage", ["source", "payload", "index", "version"])
+def test_lossless_pages_fail_closed_on_damage(tmp_path, damage):
+    from mirai.core.models.compressed_weights.packed.packed_pages import _FOOTER, prepare_packed_pages
+
+    source = tmp_path / "source.safetensors"
+    save_file({"w": torch.zeros((5, 512), dtype=torch.int32)}, source)
+    sidecar = prepare_packed_pages(source)
+    target = source if damage == "source" else sidecar
+    raw = bytearray(target.read_bytes())
+    raw[{"payload": 0, "source": -1, "index": -_FOOTER.size - 1, "version": -_FOOTER.size}[damage]] ^= 1
+    target.write_bytes(raw)
+    with pytest.raises(ValueError, match="checksum|packed page|compressed"):
+        with StreamingPackedTensorMapping(source, lossless_pages=True) as reader:
+            reader.get_slices_to_device("w", [0], device="cpu")
+    if damage != "source":
+        with StreamingPackedTensorMapping(source) as reader:
+            assert reader["w"].count_nonzero() == 0
+
+
 def test_oracle_budget_covers_heads_and_redistributes_spare_capacity():
     ids = _bounded_head_ids(tuple(range(3072)), 256, 64)
     assert len(set(ids)) == 64

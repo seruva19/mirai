@@ -2084,6 +2084,14 @@ class ConfigTests(unittest.TestCase):
         }})
         self.assertEqual(scan.memory.packed_stream_cache_eviction, "scan_resistant")
 
+    def test_lossless_pages_require_staged_stream(self):
+        memory = {"weight_residency_strategy": "stream_disk", "packed_stream_lossless_pages": True}
+        self.assertTrue(TrainingConfig.from_dict({"memory": memory}).memory.packed_stream_lossless_pages)
+        for override in ({"packed_stream_backend": "direct_io"}, {"packed_stream_lossless_pages": 1},
+                         {"weight_residency_strategy": "disabled"}):
+            with self.assertRaisesRegex(ConfigError, "packed_stream_lossless_pages"):
+                TrainingConfig.from_dict({"memory": {**memory, **override}})
+
     def test_backward_budget_requires_active_oracle(self):
         memory = {"weight_residency_strategy": "stream_disk", "packed_stream_cache_gib": 1.0,
                   "packed_stream_backward_oracle_depth": 2, "packed_stream_backward_budget_mib": 64}

@@ -1,0 +1,257 @@
+"""Lossless, seekable sidecars for host-backed packed tensor reads."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import struct
+import uuid
+import zlib
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from .packed_stream_io import PackedShardReader
+from .packed_stream_layout import load_packed_regions
+
+_MAGIC = b"MRPAGE01"
+_ENTRY = struct.Struct("<QQII32s")  # logical offset, physical offset, decoded, stored, digest
+_FOOTER = struct.Struct("<8sI32s32s")
+_LIMIT = 32 << 20
+_MAX_ENTRIES = 1 << 20
+
+
+def _sidecar(source: Path) -> Path:
+    return source.with_name(source.name + ".mpages")
+
+
+def cluster_page_order(groups: int, observations: Iterable[Sequence[int]]) -> tuple[int, ...]:
+    """Place frequently co-requested row groups next to one another."""
+    if type(groups) is not int or groups < 1:
+        raise ValueError("Expected a positive group count.")
+    edges = defaultdict(Counter)
+    counts = Counter()
+    for sample in observations:
+        ids = sorted(set(sample))
+        if ids and (ids[0] < 0 or ids[-1] >= groups):
+            raise ValueError("Observed group index is out of range.")
+        counts.update(ids)
+        if len(ids) == groups:
+            continue
+        for i, current in enumerate(ids):
+            for other in ids[i + 1:]:
+                edges[current][other] += 1
+                edges[other][current] += 1
+    ranked = sorted(range(groups), key=lambda i: (-counts[i], i))
+    available = set(ranked)
+    result = []
+    for first in ranked:
+        current = first
+        while current in available:
+            result.append(current)
+            available.remove(current)
+            candidates = available.intersection(edges[current])
+            if not candidates:
+                break
+            current = min(candidates, key=lambda i: (-edges[current][i], -counts[i], i))
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class PageCost:
+    raw_ms: float
+    serial_ms: float
+    pipelined_ms: float
+
+
+def page_cost(raw: int, stored: int, *, disk_bytes_per_ms: float, decode_bytes_per_ms: float) -> PageCost:
+    """Compare serial and steady-state service time using calibrated rates."""
+    if not 0 < stored <= raw or any(
+        not math.isfinite(rate) or rate <= 0 for rate in (disk_bytes_per_ms, decode_bytes_per_ms)
+    ):
+        raise ValueError("Invalid page sizes or rates.")
+    io = stored / disk_bytes_per_ms
+    decode = raw / decode_bytes_per_ms if stored < raw else 0.0
+    return PageCost(raw / disk_bytes_per_ms, io + decode, max(io, decode))
+
+
+def _layout(source, rows_per_page, order):
+    if type(rows_per_page) is not int or rows_per_page <= 0:
+        raise ValueError("rows_per_page must be a positive integer.")
+    regions, shards = load_packed_regions(source)
+    if len(shards) != 1 or source.name not in shards:
+        raise ValueError("Prepare each physical safetensors shard separately.")
+    groups = {}
+    for name, region in sorted(regions.items()):
+        if not region.nbytes:
+            continue
+        rows = region.shape[0] if region.shape else 1
+        stride = region.nbytes // rows
+        chunk = min(_LIMIT, max(1, min(rows_per_page, _LIMIT // stride)) * stride)
+        for group, start in enumerate(range(0, region.nbytes, chunk)):
+            if len(groups) >= _MAX_ENTRIES:
+                raise ValueError("Too many packed pages. Increase rows_per_page.")
+            groups[group, name] = (region.offset + start, min(chunk, region.nbytes - start))
+    if not groups:
+        raise ValueError("Cannot pack an empty shard.")
+    count = max(group for group, _ in groups) + 1
+    if order is None:
+        order = range(count)
+    if len(order) != count or set(order) != set(range(count)):
+        raise ValueError("Expected a permutation of all physical page groups.")
+    rank = {group: i for i, group in enumerate(order)}
+    return [groups[key] for key in sorted(groups, key=lambda key: (rank[key[0]], key[1]))]
+
+
+def prepare_packed_pages(
+    source: Path, *, rows_per_page: int = 8, order: Sequence[int] | None = None,
+    min_saving: float = 0.05, rates: tuple[float, float] | None = None,
+) -> Path:
+    """Write one bounded shard at a time. Reuse an identical verified sidecar."""
+    if not 0 <= min_saving <= 1:
+        raise ValueError("min_saving must be in [0, 1].")
+    if rates is not None:
+        page_cost(1, 1, disk_bytes_per_ms=rates[0], decode_bytes_per_ms=rates[1])
+    source = Path(source)
+    target = _sidecar(source)
+    layout = _layout(source, rows_per_page, order)
+    options = hashlib.sha256(repr((layout, float(min_saving), rates)).encode("ascii")).digest()
+    if target.exists():
+        reader = PackedPageReader(source)
+        try:
+            if reader.options != options:
+                raise ValueError("Existing packed page layout or compression policy differs.")
+            for page in reader.pages:
+                reader.decode(page)
+        finally:
+            reader.close()
+        return target
+    temporary = target.with_name(target.name + "." + uuid.uuid4().hex + ".partial")
+    index = bytearray()
+    with source.open("rb") as src, temporary.open("xb") as out:
+        for logical, size in layout:
+            src.seek(logical)
+            raw = src.read(size)
+            if len(raw) != size:
+                raise EOFError("Short source page.")
+            data = zlib.compress(raw, 1) if min_saving < 1 else raw
+            if len(data) >= size or size - len(data) < size * min_saving:
+                data = raw
+            elif rates is not None:
+                cost = page_cost(size, len(data), disk_bytes_per_ms=rates[0], decode_bytes_per_ms=rates[1])
+                if cost.serial_ms >= cost.raw_ms:
+                    data = raw
+            index.extend(_ENTRY.pack(logical, out.tell(), size, len(data), hashlib.sha256(raw).digest()))
+            out.write(data)
+        out.write(index)
+        out.write(_FOOTER.pack(_MAGIC, len(layout), options, hashlib.sha256(options + index).digest()))
+        out.flush()
+        os.fsync(out.fileno())
+    if target.exists():
+        raise FileExistsError(target)
+    temporary.rename(target)
+    return target
+
+
+class PackedPageReader(PackedShardReader):
+    """Translate source byte ranges into verified physical pages with bounded decode."""
+
+    def __init__(self, source: Path):
+        super().__init__(_sidecar(source))
+        try:
+            self._open_index(source)
+        except BaseException:
+            self.close()
+            raise
+
+    def _open_index(self, source: Path):
+        size = os.fstat(self.file.fileno()).st_size
+        if size < _FOOTER.size:
+            raise ValueError("Truncated packed page footer.")
+        self.file.seek(size - _FOOTER.size)
+        magic, count, self.options, digest = _FOOTER.unpack(self.file.read(_FOOTER.size))
+        if magic != _MAGIC or not 0 < count <= _MAX_ENTRIES:
+            raise ValueError("Unsupported packed page format.")
+        index_at = size - _FOOTER.size - count * _ENTRY.size
+        if index_at < 0:
+            raise ValueError("Truncated packed page index.")
+        self.file.seek(index_at)
+        index = self.file.read(count * _ENTRY.size)
+        if hashlib.sha256(self.options + index).digest() != digest:
+            raise ValueError("Packed page index checksum mismatch.")
+        self.metadata_read_bytes = size - index_at
+        self.validation_bytes = 0
+        self.decoded_bytes = 0
+        self.compressed_reads = 0
+        self.raw_reads = 0
+        physical_end = 0
+        for _, physical, raw, stored, _ in _ENTRY.iter_unpack(index):
+            if physical != physical_end or not 0 < stored <= raw <= _LIMIT:
+                raise ValueError("Invalid packed page extent.")
+            physical_end += stored
+        if physical_end != index_at:
+            raise ValueError("Invalid packed page payload size.")
+        self.pages = sorted(_ENTRY.iter_unpack(index))
+        self.starts = [page[0] for page in self.pages]
+        end = 0
+        with source.open("rb") as src:
+            source_size = os.fstat(src.fileno()).st_size
+            for logical, _, raw, _, checksum in self.pages:
+                if logical < end or logical + raw > source_size:
+                    raise ValueError("Invalid packed page source range.")
+                src.seek(logical)
+                if hashlib.sha256(src.read(raw)).digest() != checksum:
+                    raise ValueError("Packed page source checksum mismatch.")
+                self.validation_bytes += raw
+                end = logical + raw
+
+    def decode(self, page):
+        _, physical, raw, stored, checksum = page
+        data = bytearray(stored)
+        super().readinto(memoryview(data), physical)
+        if stored < raw:
+            decoder = zlib.decompressobj()
+            try:
+                data = decoder.decompress(data, raw + 1)
+            except zlib.error as exc:
+                raise ValueError("Invalid compressed packed page.") from exc
+            if not decoder.eof or decoder.unused_data or len(data) != raw:
+                raise ValueError("Invalid packed page decoded length.")
+        if hashlib.sha256(data).digest() != checksum:
+            raise ValueError("Packed page payload checksum mismatch.")
+        with self._count_lock:
+            self.decoded_bytes += raw
+            self.compressed_reads += int(stored < raw)
+            self.raw_reads += int(stored == raw)
+        return data
+
+    def readinto(self, buffer, offset):
+        return self.readinto_batch([(buffer, offset)])[0]
+
+    def readinto_batch(self, requests, *, priority="high"):
+        if priority not in {"low", "high"}:
+            raise ValueError("Invalid packed page priority.")
+        targets = defaultdict(list)
+        counts = [0] * len(requests)
+        for i, (buffer, offset) in enumerate(requests):
+            view = buffer.cast("B")
+            pos = 0
+            while pos < len(view):
+                index = bisect_right(self.starts, offset) - 1
+                if index < 0 or offset >= self.starts[index] + self.pages[index][2]:
+                    raise ValueError("Requested range is outside packed tensor pages.")
+                begin = offset - self.starts[index]
+                take = min(len(view) - pos, self.pages[index][2] - begin)
+                targets[index].append((i, view[pos:pos + take], begin))
+                offset += take
+                pos += take
+        for index in sorted(targets, key=lambda i: self.pages[i][1]):
+            page = self.pages[index]
+            data = memoryview(self.decode(page))
+            counts[targets[index][0][0]] += page[3]
+            for _, destination, begin in targets[index]:
+                destination[:] = data[begin:begin + len(destination)]
+        return counts

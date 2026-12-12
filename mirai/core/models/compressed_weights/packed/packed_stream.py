@@ -431,6 +431,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         cache_eviction: str = "lru",
         cache_pinned_fraction: float = 0.0,
         cache_scan_resistant: bool = False,
+        lossless_pages: bool = False,
         cache_exclusive_vram: bool = False,
         gds_batch_depth: int = 0,
         gds_vram_lookahead_slots: int = 0,
@@ -440,6 +441,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for packed tensor streaming.")
         self._backend = _normalize_backend(backend)
+        if type(lossless_pages) is not bool or (lossless_pages and self._backend != "staged"):
+            raise ValueError("lossless_pages requires staged reads.")
         if type(expert_read_gap_bytes) is not int or not 0 <= expert_read_gap_bytes <= _MAX_RANGE_BYTES:
             raise ValueError("expert_read_gap_bytes must be an integer in [0, 33554432].")
         if expert_read_gap_bytes:
@@ -456,6 +459,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             self._path, tensor_aliases=tensor_aliases, metadata_read=metadata_counts.append,
         )
         self._metadata_read_bytes = sum(metadata_counts)
+        self._lossless_pages = lossless_pages
         self._overlap_telemetry = PackedStreamOverlapTelemetry() if overlap_telemetry else None
         self._report_read_optimizations = persistent_wave_arena or zero_copy_reads
         self._zero_copy_reads = zero_copy_reads and self._backend in {"direct_io", "io_uring"}
@@ -509,6 +513,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 reader = DirectPackedShardReader(
                     target_path, persistent_wave_arena=persistent_wave_arena, zero_copy_reads=zero_copy_reads,
                 )
+            elif lossless_pages:
+                from .packed_pages import PackedPageReader
+
+                reader = PackedPageReader(target_path)
             else:
                 reader = shard_reader(target_path)
             self._metadata_read_bytes += int(getattr(reader, "metadata_read_bytes", 0))
@@ -1851,6 +1859,17 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     int(shard.random_advice) for shard in self._shards.values()
                 ),
             }
+            if self._lossless_pages:
+                readers = self._all_shard_readers()
+                verified = sum(reader.validation_bytes for reader in readers)
+                snapshot["storage_read_bytes"] += verified
+                snapshot.update(
+                    page_source_validation_bytes=verified,
+                    page_payload_bytes=sum(reader.read_bytes for reader in readers),
+                    page_decoded_bytes=sum(reader.decoded_bytes for reader in readers),
+                    page_compressed_reads=sum(reader.compressed_reads for reader in readers),
+                    page_raw_reads=sum(reader.raw_reads for reader in readers),
+                )
             if getattr(self, "_expert_read_gap_bytes", 0):
                 snapshot["merged_read_requests_saved"] = self._merged_requests
                 snapshot["merged_read_extra_bytes"] = self._merged_extra_bytes
