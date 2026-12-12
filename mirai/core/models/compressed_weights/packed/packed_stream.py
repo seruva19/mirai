@@ -6,11 +6,12 @@ import threading
 import time
 import os
 from collections.abc import Iterator, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from .packed_stream_layout import PackedTensorRegion
 from .packed_trace import _request, _run_read, _traffic, _upload
 from .packed_stream_layout import load_packed_regions
 from .packed_stream_layout import load_packed_shard_replicas
+from .packed_stream_layout import load_replica_io_plan
 from .packed_stream_layout import torch_dtype
 from .packed_stream_prefetch import PackedCudaSlotTransfer, PackedCudaTransfer, PackedStreamPrefetchHost
 from .packed_stream_prefetch import PackedStreamPrefetchRing
@@ -501,6 +503,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._shards = {}
         self._replica_readers: list[Any] = []
         self._shard_candidates: dict[str, tuple[tuple[int, Path, Any], ...]] = {}
+        self._profiled_primary = {}
         self._replica_dispatcher: ReplicaAwareDeviceDispatcher | None = None
         shard_reader = {"direct_io": DirectPackedShardReader, "io_uring": IoUringPackedShardReader}.get(
             self._backend, PackedShardReader,
@@ -538,17 +541,37 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             self._metadata_read_bytes += int(getattr(reader, "metadata_read_bytes", 0))
             return dev_id, reader
 
-        raw_replicas = (
-            load_packed_shard_replicas(path)
-            if tensor_aliases is None and path.name.endswith(".index.json")
-            else {}
-        )
+        indexed = tensor_aliases is None and path.name.endswith(".index.json")
+        plan = load_replica_io_plan(path) if self._backend != "gds" and (indexed or tensor_aliases) else None
+        raw_replicas = load_packed_shard_replicas(path, local_only=not indexed) if indexed or plan else {}
+        self._replica_validation_bytes = 0
+        if plan is not None:
+            from mirai.core.lineage import sha256_file
+
+            if not raw_replicas:
+                raise ValueError("replica_io requires shard_replicas.")
+            for name, replicas in raw_replicas.items():
+                if name not in shard_paths or not replicas:
+                    raise ValueError("Invalid replica_io shard.")
+                lanes = {plan.lane_id(shard_paths[name])}
+                original = sha256_file(shard_paths[name])
+                self._replica_validation_bytes += shard_paths[name].stat().st_size
+                for replica in replicas:
+                    lane = plan.lane_id(replica)
+                    if lane in lanes:
+                        raise ValueError("Duplicate replica_io lane for one shard.")
+                    lanes.add(lane)
+                    if sha256_file(replica) != original:
+                        raise ValueError("replica_io requires byte-identical shard replicas.")
+                    self._replica_validation_bytes += replica.stat().st_size
         try:
             for name, shard_path in shard_paths.items():
                 primary_dev, reader = _open_shard_reader(shard_path)
                 if lossless_pages:
                     reader.trace_shard = name
                 self._shards[name] = reader
+                if plan is not None and name in raw_replicas:
+                    primary_dev = plan.lane_id(shard_path)
                 candidates: list[tuple[int, Path, Any]] = [(primary_dev, shard_path, reader)]
                 for replica_path in raw_replicas.get(name, ()):
                     if replica_path.is_file() and replica_path.resolve() != shard_path.resolve():
@@ -556,14 +579,21 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                         if lossless_pages:
                             rep_reader.trace_shard = name
                         self._replica_readers.append(rep_reader)
+                        if plan is not None:
+                            rep_dev = plan.lane_id(replica_path)
                         candidates.append((rep_dev, replica_path, rep_reader))
                 if len(candidates) > 1:
+                    if plan is not None and lossless_pages:
+                        for lane, _, candidate in candidates:
+                            candidate.trace_lane = lane
                     self._shard_candidates[name] = tuple(candidates)
+                elif plan is not None and shard_path.resolve().parent in plan.roots:
+                    self._profiled_primary[name] = ((plan.lane_id(shard_path), shard_path, reader),)
             for rolling_ring, fds in rolling_fds_by_ring.values():
                 if fds:
                     rolling_ring.register_files(fds)
             if self._shard_candidates:
-                self._replica_dispatcher = ReplicaAwareDeviceDispatcher()
+                self._replica_dispatcher = ReplicaAwareDeviceDispatcher(plan=plan)
             self._io_uring_device_queues = len(fixed_readers_by_dev) if self._backend == "io_uring" else 0
         except Exception:
             for rep_reader in self._replica_readers:
@@ -602,6 +632,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 raise
         self._executor = ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="mirai-packed-read"
+        )
+        # A range worker may itself submit stripes. Never wait on its own pool.
+        self._stripe_pool = (
+            ThreadPoolExecutor(max_workers=min(len(plan.lanes), _DEFAULT_READ_WORKERS),
+                               thread_name_prefix="mirai-packed-stripe")
+            if plan is not None and self._replica_dispatcher is not None else None
         )
         self._closed = False
         self._cache_epoch = object()
@@ -1303,15 +1339,21 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
             def read(buffer, relative):
                 started = time.perf_counter()
-                with self._select_shard_reader(region.shard, buffer.nbytes) as shard:
-                    physical = shard.readinto(buffer, offset + relative)
-                if (request := _request.get()) is not None:
-                    request.read(region.shard, offset + relative, buffer.nbytes, physical, started)
+                read_ops = 1
+                if self._stripe_pool is not None and region.shard in self._shard_candidates:
+                    read_ops, physical = self._read_striped(
+                        region.shard, [(buffer.cast("B"), offset + relative)], "high",
+                    )
+                else:
+                    with self._select_shard_reader(region.shard, buffer.nbytes) as shard:
+                        physical = shard.readinto(buffer, offset + relative)
+                    if (request := _request.get()) is not None:
+                        request.read(region.shard, offset + relative, buffer.nbytes, physical, started)
                 elapsed = time.perf_counter() - started
                 if self._overlap_telemetry is not None:
                     self._record_io_wait(key, started)
                 with self._stats_lock:
-                    self._read_ops += 1
+                    self._read_ops += read_ops
                     self._read_bytes += buffer.nbytes
                     self._direct_io_read_bytes += physical
                     self._read_seconds += elapsed
@@ -1929,6 +1971,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     int(shard.random_advice) for shard in self._shards.values()
                 ),
             }
+            if self._replica_validation_bytes:
+                snapshot["replica_validation_bytes"] = self._replica_validation_bytes
+                snapshot["storage_read_bytes"] += self._replica_validation_bytes
             if self._lossless_pages:
                 readers = self._all_shard_readers()
                 verified = sum(reader.validation_bytes for reader in readers)
@@ -2024,7 +2069,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     @contextmanager
     def _select_shard_reader(self, shard_name: str, read_bytes: int) -> Iterator[Any]:
-        candidates = self._shard_candidates.get(shard_name)
+        candidates = self._shard_candidates.get(shard_name) or self._profiled_primary.get(shard_name)
         dispatcher = self._replica_dispatcher
         if not candidates or dispatcher is None:
             yield self._shards[shard_name]
@@ -2033,6 +2078,55 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         dispatch_candidates = [(dev, path) for dev, path, _reader in candidates]
         with dispatcher.dispatch(dispatch_candidates, read_bytes) as (_dev, chosen_path):
             yield by_path[chosen_path]
+
+    def _read_striped(self, name, requests, priority):
+        extent = self._replica_dispatcher.plan.extent_bytes
+        parts = (
+            (buffer[start:start + extent], offset + start)
+            for buffer, offset in requests
+            for start in range(0, buffer.nbytes, extent)
+        )
+        count = storage = 0
+        while wave := list(islice(parts, 256)):
+            storage += self._read_stripe_wave(name, wave, priority)
+            count += len(wave)
+        return count, storage
+
+    def _read_stripe_wave(self, name, wave, priority):
+        dispatcher = self._replica_dispatcher
+        candidates = self._shard_candidates[name]
+        choices = [(dev, path) for dev, path, _ in candidates]
+        readers = {path: (lane, reader) for lane, path, reader in candidates}
+        trace = _request.get()
+        groups = {}
+        with ExitStack() as reservations:
+            for view, offset in wave:
+                _, path = reservations.enter_context(dispatcher.dispatch(choices, view.nbytes))
+                groups.setdefault(path, []).append((view, offset))
+
+            def read_group(path, parts):
+                lane, reader = readers[path]
+                started = time.perf_counter()
+                physical = reader.readinto_batch(parts, priority=priority)
+                if len(physical) != len(parts):
+                    raise EOFError("Incomplete packed replica read.")
+                if trace is not None and not getattr(reader, "traces_pages", False):
+                    for (buf, pos), size in zip(parts, physical, strict=True):
+                        trace.read(name, pos, buf.nbytes, size, started, replica_lane=lane)
+                return sum(physical)
+
+            if len(groups) == 1:
+                path, parts = next(iter(groups.items()))
+                return read_group(path, parts)
+            futures = []
+            try:
+                for path, parts in groups.items():
+                    futures.append(self._stripe_pool.submit(_run_read, trace, read_group, path, parts))
+                return sum(f.result() for f in futures)
+            finally:
+                # Even a failed sibling must finish before the destination buffers
+                # and dispatch reservations can be reused by the next batch.
+                wait(futures)
 
     def evict_file_cache(self) -> bool:
         """Request cold-cache reads where the OS exposes POSIX fadvise."""
@@ -2066,6 +2160,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     self._prefetch_packed_arena = None
             if not self._executor_closed:
                 self._executor.shutdown(wait=True, cancel_futures=False)
+                if self._stripe_pool is not None:
+                    self._stripe_pool.shutdown(wait=True, cancel_futures=False)
                 self._executor_closed = True
             with self._staging_lock:
                 if self._staging_arena is not None:
@@ -2128,13 +2224,17 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     ) -> Any:
         buffer = self._read_buffer(region, nbytes, offset=int(offset))
         started = time.perf_counter()
-        with self._select_shard_reader(region.shard, int(nbytes)) as shard_reader:
-            physical_bytes = shard_reader.readinto(memoryview(buffer.numpy()), int(offset))
-        if (request := _request.get()) is not None and not getattr(shard_reader, "traces_pages", False):
-            request.read(region.shard, offset, nbytes, nbytes if physical_bytes is None else physical_bytes, started)
+        ops = 1
+        if nbytes and self._stripe_pool is not None and region.shard in self._shard_candidates:
+            ops, physical_bytes = self._read_striped(region.shard, [(memoryview(buffer.numpy()), int(offset))], "high")
+        else:
+            with self._select_shard_reader(region.shard, int(nbytes)) as shard_reader:
+                physical_bytes = shard_reader.readinto(memoryview(buffer.numpy()), int(offset))
+            if (request := _request.get()) is not None and not getattr(shard_reader, "traces_pages", False):
+                request.read(region.shard, offset, nbytes, nbytes if physical_bytes is None else physical_bytes, started)
         elapsed = time.perf_counter() - started
         with self._stats_lock:
-            self._read_ops += 1
+            self._read_ops += ops
             self._read_bytes += int(nbytes)
             if self._backend in {"direct_io", "io_uring"}:
                 self._direct_io_read_bytes += int(physical_bytes)
@@ -2180,19 +2280,24 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if not requests:
             return ()
         started = time.perf_counter()
-        with self._select_shard_reader(region.shard, int(payload_bytes)) as shard_reader:
-            physical = shard_reader.readinto_batch(requests, priority=priority)
-        if (request := _request.get()) is not None and not getattr(shard_reader, "traces_pages", False):
-            for (buf, offset), stored in zip(requests, physical, strict=True):
-                request.read(region.shard, offset, buf.nbytes, stored, started)
+        if payload_bytes and self._stripe_pool is not None and region.shard in self._shard_candidates:
+            ops, physical_bytes = self._read_striped(region.shard, requests, priority)
+        else:
+            with self._select_shard_reader(region.shard, int(payload_bytes)) as shard_reader:
+                physical = shard_reader.readinto_batch(requests, priority=priority)
+            ops = len(requests)
+            physical_bytes = sum(physical) if self._backend in {"direct_io", "io_uring"} else 0
+            if (request := _request.get()) is not None and not getattr(shard_reader, "traces_pages", False):
+                for (buf, offset), stored in zip(requests, physical, strict=True):
+                    request.read(region.shard, offset, buf.nbytes, stored, started)
         elapsed = time.perf_counter() - started
         if self._overlap_telemetry is not None:
             self._record_io_wait(key, started)
         with self._stats_lock:
-            self._read_ops += len(requests)
+            self._read_ops += ops
             self._read_bytes += payload_bytes
             if self._backend in {"direct_io", "io_uring"}:
-                self._direct_io_read_bytes += sum(int(count) for count in physical)
+                self._direct_io_read_bytes += physical_bytes
             self._read_seconds += float(elapsed)
         dtype = torch_dtype(region.dtype_name)
         return tuple(

@@ -89,6 +89,7 @@ class PackedRead:
     storage_bytes: int
     elapsed_ns: int
     page: bool = False
+    replica_lane: int | None = None
 
 
 @dataclass
@@ -120,10 +121,10 @@ class _Capture:
     shards: dict
     budget: Any
 
-    def read(self, shard, offset, payload, storage, started, *, page=False):
+    def read(self, shard, offset, payload, storage, started, *, page=False, replica_lane=None):
         self.budget(self.record, PackedRead(
             self.shards[shard], offset, payload, storage,
-            max(0, int((time.perf_counter() - started) * 1e9)), page,
+            max(0, int((time.perf_counter() - started) * 1e9)), page, replica_lane,
         ))
 
 

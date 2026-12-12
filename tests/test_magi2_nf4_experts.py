@@ -2794,7 +2794,8 @@ def test_magi2_lookahead_warms_future_hosts_without_changing_routes(
         reader.close()
 
 
-def test_magi2_staged_layers_share_one_packed_reader(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("replicated", [False, True])
+def test_magi2_staged_layers_share_one_packed_reader(tmp_path, monkeypatch, replicated) -> None:
     def model():
         root = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32))
         root.second = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32))
@@ -2805,6 +2806,23 @@ def test_magi2_staged_layers_share_one_packed_reader(tmp_path, monkeypatch) -> N
         source.second.mlp.moe_mlp.W_gate.mul_(2)
     resident = quantize_magi2_experts_in_place(source, quant_format="fp8")
     artifact = save_magi2_nf4_packed_state(tmp_path / "packed", source)
+    if replicated:
+        import json
+        import shutil
+
+        mirror = artifact / "mirror"
+        mirror.mkdir()
+        replicas = {}
+        for shard in artifact.glob("*.safetensors"):
+            shutil.copyfile(shard, mirror / shard.name)
+            replicas[shard.name] = ["mirror/" + shard.name]
+        profile = {"bandwidth_gbps": 1, "latency_us": 10, "controller": "a", "controller_gbps": 4}
+        (artifact / "manifest.json.local_layout.json").write_text(json.dumps({
+            "shard_replicas": replicas,
+            "replica_io": {"extent_bytes": 65536, "roots": {
+                ".": profile, "mirror": {**profile, "controller": "b", "bandwidth_gbps": 2},
+            }},
+        }), encoding="utf-8")
     ranged = load_magi2_nf4_packed_state(
         artifact, model(), blocksize=64, quant_format="fp8", range_read_backend="staged",
         stream_cache_bytes=1024, stream_prefetch_depth=2,
@@ -2830,6 +2848,9 @@ def test_magi2_staged_layers_share_one_packed_reader(tmp_path, monkeypatch) -> N
         torch.autograd.grad(actual.sum(), x)[0], torch.autograd.grad(expected.sum(), x)[0], rtol=0, atol=0,
     )
     snapshot = active._packed_range_reader.reader.snapshot()
+    if replicated:
+        assert snapshot["replica_validation_bytes"] > 0
+        assert snapshot["replica_redirects"] > 0 and snapshot["replica_inflight_bytes"] == 0
     assert snapshot["prefetch_consumed"] >= 4
     assert snapshot["prefetch_peak_queued"] <= 2
     before = snapshot["prefetch_consumed"]

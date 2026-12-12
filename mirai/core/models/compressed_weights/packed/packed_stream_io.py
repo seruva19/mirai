@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import torch
 
+    from .packed_stream_layout import ReplicaIOPlan
+
 
 def allocate_aligned_uint8_tensor(nbytes: int, alignment: int = 4096) -> torch.Tensor:
     import torch
@@ -1916,17 +1918,26 @@ class ReplicaAwareDeviceDispatcher:
 
     For shards replicated across two or more storage devices (e.g. a 1-5% straggler
     set mirrored between a primary and secondary SSD), selects whichever candidate
-    minimizes ``(inflight_bytes[dev] + read_bytes) / bandwidth_gbps[dev]`` while
-    preserving bit-exact read semantics.
+    minimizes ``(inflight_bytes[dev] + read_bytes) / bandwidth_gbps[dev]``.
+    Optional local profiles also price setup latency and shared controller
+    traffic. Bandwidth uses decimal gigabytes per second.
     """
 
-    def __init__(self, device_bandwidth_gbps: Mapping[int, float] | None = None) -> None:
+    def __init__(
+        self, device_bandwidth_gbps: Mapping[int, float] | None = None, *, plan: ReplicaIOPlan | None = None
+    ) -> None:
         self._lock = threading.Lock()
+        self.plan = plan
+        self._queued_ops: dict[int, int] = {}
+        self._controller_bytes: dict[str, int] = {}
+        self._issued: dict[int, int] = {}
         self._bw: dict[int, float] = {
             int(dev): max(1e-3, float(bw))
             for dev, bw in (device_bandwidth_gbps or {}).items()
         }
         self._inflight_bytes: dict[int, int] = {}
+        if plan is not None:
+            self._bw.update({dev: lane.bandwidth_gbps for dev, lane in plan.lanes.items()})
         self._dispatches = 0
         self._replica_redirects = 0
 
@@ -1944,18 +1955,31 @@ class ReplicaAwareDeviceDispatcher:
         nbytes = max(1, int(read_bytes))
         with self._lock:
             best_idx = 0
-            best_score: tuple[float, float, int] | None = None
+            best_score: tuple[float, float, float, int] | None = None
             for idx, (dev_raw, _path) in enumerate(candidates):
                 dev = int(dev_raw)
                 bw = self._bw.get(dev, 1.0)
                 queued = self._inflight_bytes.get(dev, 0)
                 eta = float(queued + nbytes) / bw
-                score = (eta, -bw, idx)
+                if self.plan is not None:
+                    lane = self.plan.lanes[dev]
+                    bus = self._controller_bytes.get(lane.controller, 0)
+                    # Bytes / decimal GB/s is nanoseconds. Charge setup per queued extent.
+                    service = lane.latency_us * 1000 * (1 + self._queued_ops.get(dev, 0))
+                    eta = max(eta + service, (bus + nbytes) / lane.controller_gbps + lane.latency_us * 1000)
+                # Break ties across waves too, including small alignment tails.
+                served = self._issued.get(dev, 0) / bw if self.plan is not None else 0.0
+                score = (eta, -bw, served, idx)
                 if best_score is None or score < best_score:
                     best_score = score
                     best_idx = idx
             chosen_dev, chosen_path = int(candidates[best_idx][0]), candidates[best_idx][1]
             self._inflight_bytes[chosen_dev] = self._inflight_bytes.get(chosen_dev, 0) + nbytes
+            if self.plan is not None:
+                controller = self.plan.lanes[chosen_dev].controller
+                self._controller_bytes[controller] = self._controller_bytes.get(controller, 0) + nbytes
+                self._queued_ops[chosen_dev] = self._queued_ops.get(chosen_dev, 0) + 1
+                self._issued[chosen_dev] = self._issued.get(chosen_dev, 0) + nbytes
             self._dispatches += 1
             if best_idx > 0:
                 self._replica_redirects += 1
@@ -1966,6 +1990,10 @@ class ReplicaAwareDeviceDispatcher:
         nbytes = max(1, int(read_bytes))
         with self._lock:
             remaining = self._inflight_bytes.get(dev, 0) - nbytes
+            if self.plan is not None:
+                controller = self.plan.lanes[dev].controller
+                self._controller_bytes[controller] -= nbytes
+                self._queued_ops[dev] -= 1
             if remaining > 0:
                 self._inflight_bytes[dev] = remaining
             else:
@@ -1989,4 +2017,5 @@ class ReplicaAwareDeviceDispatcher:
                 "replica_dispatches": int(self._dispatches),
                 "replica_redirects": int(self._replica_redirects),
                 "replica_inflight_bytes": sum(self._inflight_bytes.values()),
+                **{f"replica_lane_{lane}_bytes": size for lane, size in self._issued.items()},
             }

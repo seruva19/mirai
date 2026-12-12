@@ -1313,6 +1313,157 @@ def test_exclusive_vram_scan_resistant_and_lifo_tail_host_cache() -> None:
     assert not cache_tail.contains(k_hot_a)
 
 
+def _striped_source(tmp_path, *, aligned=False):
+    import json
+    import shutil
+
+    weight = torch.arange(8 * 16384, dtype=torch.int32).reshape(8, 16384)
+    shard = tmp_path / "weights.safetensors"
+    if aligned:
+        save_safetensors_with_storage_alignment(save_file, {"w": weight}, shard, metadata=None, alignment_bytes=4096)
+    else:
+        save_file({"w": weight}, shard)
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    shutil.copyfile(shard, mirror / shard.name)
+    index = tmp_path / "model.index.json"
+    index.write_text(json.dumps({"weight_map": {"w": shard.name}}), encoding="utf-8")
+    lane = {"bandwidth_gbps": 1, "latency_us": 0, "controller": "a", "controller_gbps": 4}
+    profile = {"extent_bytes": 65536, "roots": {".": lane, "mirror": {**lane, "controller": "b"}}}
+    sidecar = tmp_path / "model.local_layout.json"
+    sidecar.write_text(json.dumps({
+        "shard_replicas": {shard.name: ["mirror/" + shard.name]}, "replica_io": profile,
+    }), encoding="utf-8")
+    return index, sidecar, weight
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_replica_extents_overlap_and_preserve_order(tmp_path, monkeypatch, cache):
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
+
+    index, _, weight = _striped_source(tmp_path)
+    with StreamingPackedTensorMapping(
+        index, read_workers=1, cache_expert_slices=cache, cache_capacity_bytes=2**20 if cache else 0,
+    ) as reader:
+        barrier = threading.Barrier(2, timeout=5)
+
+        def intercept(shard):
+            original = shard.readinto_batch
+
+            def batch(parts, *, priority):
+                barrier.wait()
+                return original(parts, priority=priority)
+
+            monkeypatch.setattr(shard, "readinto_batch", batch)
+
+        for shard in reader._all_shard_readers():
+            intercept(shard)
+        assert torch.equal(reader["w"], weight)
+        ids = [5, 0, 3, 4, 1, 0, 2]
+        with capture_packed_traffic(max_rows=8) as trace:
+            with reader.borrow_packed_fields(["w"], ids, device="cpu") as fields:
+                assert torch.equal(fields[0], weight[ids])
+        assert len(trace[0].reads) == 6 and trace[0].storage_bytes == 6 * 65536
+        assert {read.replica_lane for read in trace[0].reads} == {0, 1}
+        snap = reader.snapshot()
+        assert snap["replica_lane_0_bytes"] == snap["replica_lane_1_bytes"] == 7 * 65536
+        assert snap["replica_inflight_bytes"] == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not torch.cuda.is_available(), reason="requires Windows CUDA")
+def test_replica_windows_direct_pinned_reads(tmp_path):
+    index, _, weight = _striped_source(tmp_path, aligned=True)
+    with StreamingPackedTensorMapping(
+        index, backend="direct_io", zero_copy_reads=True, staging_capacity_bytes=3 * 524288,
+    ) as reader:
+        result = reader.get_slices_to_device("w", range(8), device="cuda")
+        assert torch.equal(result.cpu(), weight)
+        stats = reader.snapshot()
+        assert stats["direct_pinned_bytes"] == weight.nbytes
+        assert stats["replica_lane_0_bytes"] == stats["replica_lane_1_bytes"] == weight.nbytes // 2
+        assert stats["replica_inflight_bytes"] == 0
+
+
+def test_replica_page_reads_reassemble_independent_physical_layouts(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
+
+    index, _, weight = _striped_source(tmp_path)
+    prepare_packed_pages(tmp_path / "weights.safetensors", rows_per_page=2)
+    prepare_packed_pages(tmp_path / "mirror" / "weights.safetensors", rows_per_page=2, order=[3, 1, 0, 2])
+    with StreamingPackedTensorMapping(index, lossless_pages=True, cache_expert_slices=True,
+                                      cache_capacity_bytes=2**20) as reader:
+        before = reader.snapshot()
+        with capture_packed_traffic(max_rows=8) as trace:
+            with reader.borrow_packed_fields(["w"], range(8), device="cpu") as fields:
+                assert torch.equal(fields[0], weight)
+        assert trace[0].storage_bytes == reader.snapshot()["storage_read_bytes"] - before["storage_read_bytes"]
+        assert all(r.page for r in trace[0].reads)
+        assert {read.replica_lane for read in trace[0].reads} == {0, 1}
+
+
+def test_replica_failures_drain_reservations_and_validate_before_dispatch(tmp_path, monkeypatch):
+    import json
+
+    index, sidecar, weight = _striped_source(tmp_path)
+    with StreamingPackedTensorMapping(index, read_workers=1) as reader:
+        with monkeypatch.context() as patch:
+            def fail(*args, **kwargs):
+                raise OSError("striped read failed")
+
+            patch.setattr(reader._replica_readers[0], "readinto_batch", fail)
+            with pytest.raises(OSError, match="striped read failed"):
+                reader["w"]
+        assert reader.snapshot()["replica_inflight_bytes"] == 0
+        assert torch.equal(reader["w"], weight)
+    layout = json.loads(sidecar.read_text(encoding="utf-8"))
+    for bad in (0, 65537, True, 2**26):
+        layout["replica_io"]["extent_bytes"] = bad
+        sidecar.write_text(json.dumps(layout), encoding="utf-8")
+        with pytest.raises(ValueError, match="extent_bytes"):
+            StreamingPackedTensorMapping(index)
+    layout["replica_io"]["extent_bytes"] = 65536
+    sidecar.write_text(json.dumps(layout), encoding="utf-8")
+    (tmp_path / "mirror" / "weights.safetensors").write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="byte-identical"):
+        StreamingPackedTensorMapping(index)
+
+
+def test_replica_alignment_tail_balances_across_separate_waves(tmp_path):
+    from contextlib import ExitStack
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import ReplicaAwareDeviceDispatcher
+    from mirai.core.models.compressed_weights.packed.packed_stream_layout import ReplicaIOPlan, ReplicaLane
+
+    lanes = {i: ReplicaLane(1, 0, str(i), 4) for i in range(2)}
+    dispatch = ReplicaAwareDeviceDispatcher(plan=ReplicaIOPlan(65536, {}, lanes))
+    choices = [(i, tmp_path / str(i)) for i in lanes]
+    with ExitStack() as reservations:
+        for size in [65536] * 7 + [61440]:
+            reservations.enter_context(dispatch.dispatch(choices, size))
+    with dispatch.dispatch(choices, 4096) as (lane, _):
+        assert lane == 1
+    stats = dispatch.snapshot()
+    assert stats["replica_lane_0_bytes"] == stats["replica_lane_1_bytes"] == 262144
+
+
+def test_replica_scheduler_prices_setup_and_shared_controller(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import ReplicaAwareDeviceDispatcher
+    from mirai.core.models.compressed_weights.packed.packed_stream_layout import ReplicaIOPlan, ReplicaLane
+
+    lanes = {0: ReplicaLane(8, 40, "chipset", 4), 1: ReplicaLane(4, 5, "chipset", 4),
+             2: ReplicaLane(2, 1, "other", 2)}
+    dispatch = ReplicaAwareDeviceDispatcher(plan=ReplicaIOPlan(65536, {}, lanes))
+    choices = [(1, tmp_path / "fast"), (2, tmp_path / "slow")]
+    with dispatch.dispatch(choices, 1024) as (dev, _):
+        assert dev == 2
+    with dispatch.dispatch(choices, 65536) as (dev, _):
+        assert dev == 1
+    with dispatch.dispatch([(0, tmp_path / "busy")], 2**20):
+        with dispatch.dispatch(choices, 65536) as (dev, _):
+            assert dev == 2
+    assert dispatch.snapshot()["replica_inflight_bytes"] == 0
+
+
 def test_straggler_replica_export_load_and_dynamic_dispatch(tmp_path, monkeypatch) -> None:
     from mirai.core.models.compressed_weights.packed.packed_contract import (
         COMPRESSED_WEIGHT_PACKED_STATE_SCHEMA_VERSION,

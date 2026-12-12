@@ -162,6 +162,7 @@ class PackedPageReader(PackedShardReader):
     """Translate source byte ranges into verified physical pages with bounded decode."""
 
     traces_pages = True
+    trace_lane = None
 
     def __init__(self, source: Path):
         super().__init__(_sidecar(source))
@@ -258,7 +259,8 @@ class PackedPageReader(PackedShardReader):
             started = time.perf_counter() if request is not None else None
             data = memoryview(self.decode(page))
             if request is not None:
-                request.read(self.trace_shard, page[1], page[2], page[3], started, page=True)
+                request.read(self.trace_shard, page[1], page[2], page[3], started,
+                             page=True, replica_lane=self.trace_lane)
             counts[targets[index][0][0]] += page[3]
             for _, destination, begin in targets[index]:
                 destination[:] = data[begin:begin + len(destination)]

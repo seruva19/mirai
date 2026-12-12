@@ -5684,6 +5684,7 @@
       },
       "contract_paths": [
         "mirai/core/models/compressed_weights/packed/contracts/residency.py",
+        "tests/test_packed_gds_batch_and_lookahead.py",
         "tests/test_magi2_packed_reuse.py",
         "tests/test_layerwise_microbatch_contract.py"
       ],

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -167,9 +168,65 @@ def load_local_shard_locations(
     return locations
 
 
-def load_packed_shard_replicas(path: Path) -> dict[str, tuple[Path, ...]]:
+@dataclass(frozen=True)
+class ReplicaLane:
+    bandwidth_gbps: float
+    latency_us: float
+    controller: str
+    controller_gbps: float
+
+
+@dataclass(frozen=True)
+class ReplicaIOPlan:
+    extent_bytes: int
+    roots: dict[Path, int]
+    lanes: dict[int, ReplicaLane]
+
+    def lane_id(self, path: Path) -> int:
+        root = path.resolve().parent
+        if root not in self.roots:
+            raise ValueError("Missing replica_io profile for a shard directory.")
+        return self.roots[root]
+
+
+def load_replica_io_plan(index_path: Path) -> ReplicaIOPlan | None:
+    """Only machine-local sidecars may opt in to profiled striping."""
+    sidecar = local_shard_layout_path(index_path)
+    if not sidecar.is_file():
+        return None
+    layout = json.loads(sidecar.read_text(encoding="utf-8"))
+    if not isinstance(layout, dict) or "replica_io" not in layout:
+        return None
+    profile = layout["replica_io"]
+    if not isinstance(profile, dict) or set(profile) != {"extent_bytes", "roots"}:
+        raise ValueError("replica_io requires extent_bytes and roots.")
+    extent, entries = profile["extent_bytes"], profile["roots"]
+    if type(extent) is not int or not 65536 <= extent <= 32 << 20 or extent % 4096:
+        raise ValueError("replica_io extent_bytes must be 4 KiB aligned between 64 KiB and 32 MiB.")
+    if not isinstance(entries, dict) or len(entries) < 2:
+        raise ValueError("replica_io requires at least two directory profiles.")
+    roots, lanes, controllers = {}, {}, {}
+    for i, (name, entry) in enumerate(entries.items()):
+        root = (index_path.parent / name).resolve()
+        if not name or root in roots or not isinstance(entry, dict) or set(entry) != {
+            "bandwidth_gbps", "latency_us", "controller", "controller_gbps",
+        }:
+            raise ValueError("Invalid or duplicate replica_io root.")
+        lane = ReplicaLane(**entry)
+        if not isinstance(lane.controller, str) or not lane.controller.strip() or any(
+            type(x) not in (int, float) or not math.isfinite(x) or x < 0
+            for x in (lane.bandwidth_gbps, lane.latency_us, lane.controller_gbps)
+        ) or not lane.bandwidth_gbps or not lane.controller_gbps:
+            raise ValueError("Invalid replica_io bandwidth, controller or latency.")
+        if controllers.setdefault(lane.controller, lane.controller_gbps) != lane.controller_gbps:
+            raise ValueError("Inconsistent replica_io controller bandwidth.")
+        roots[root], lanes[i] = i, lane
+    return ReplicaIOPlan(extent, roots, lanes)
+
+
+def load_packed_shard_replicas(path: Path, *, local_only: bool = False) -> dict[str, tuple[Path, ...]]:
     """Read optional secondary shard replica paths from the local layout sidecar or index."""
-    if not path.is_file() or not path.name.endswith(".index.json"):
+    if not path.is_file() or (not local_only and not path.name.endswith(".index.json")):
         return {}
     raw_replicas: Mapping[str, Any] | None = None
     sidecar = local_shard_layout_path(path)
@@ -177,7 +234,7 @@ def load_packed_shard_replicas(path: Path) -> dict[str, tuple[Path, ...]]:
         sidecar_payload = json.loads(sidecar.read_text(encoding="utf-8"))
         if isinstance(sidecar_payload, Mapping) and isinstance(sidecar_payload.get("shard_replicas"), Mapping):
             raw_replicas = sidecar_payload["shard_replicas"]
-    if raw_replicas is None:
+    if raw_replicas is None and not local_only:
         payload = json.loads(path.read_text(encoding="utf-8"))
         candidate_raw = payload.get("shard_replicas")
         if isinstance(candidate_raw, Mapping):

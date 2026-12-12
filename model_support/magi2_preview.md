@@ -816,6 +816,42 @@ The reader reports `page_source_validation_bytes` at startup,
 decoding. The latter counts full pages including unused rows. Separate
 `page_compressed_reads` and `page_raw_reads` count successful page loads.
 
+### Profiled reads across shard replicas
+
+For host-backed streaming, place an optional `manifest.json.local_layout.json`
+beside the MAGI-2 manifest. For a generic `model.index.json`, use
+`model.local_layout.json`. Merge the following example into the local layout,
+keeping existing shard locations. Each copy must have the original filename.
+
+```json
+{
+  "shard_replicas": {"layer_000.safetensors": ["mirror/layer_000.safetensors"]},
+  "replica_io": {
+    "extent_bytes": 4194304,
+    "roots": {
+      ".": {"bandwidth_gbps": 3, "latency_us": 80, "controller": "a", "controller_gbps": 4},
+      "mirror": {"bandwidth_gbps": 5, "latency_us": 50, "controller": "b", "controller_gbps": 6}
+    }
+  }
+}
+```
+
+Use actual directory paths and measured decimal GB/s and microseconds.
+Assign the same controller ID and bandwidth to roots sharing an uplink.
+Reserve bandwidth for other workloads in the supplied rates. Queue estimates
+cover this reader only. The profile splits requests into 4 KiB aligned
+extent sizes between 64 KiB and 32 MiB, with up to 256 extents per wave.
+The last piece can be shorter. Both primary and replica directories must
+be profiled. GDS bypasses this path.
+
+Startup verifies each replicated shard against the original using SHA-256.
+Keep artifacts immutable while open. Account for `replica_validation_bytes`
+separately. Compare `replica_lane_N_bytes` (issued payload, in roots order),
+total physical reads and step latency against the unprofiled configuration.
+In a traffic trace, `replica_lane` distinguishes physical offsets on different
+copies, including copies with distinct lossless page layouts. The feature
+is experimental. No shard is copied automatically.
+
 ### Offline packed traffic estimates
 
 The Python API in `mirai.core.models.compressed_weights.packed.packed_trace`
