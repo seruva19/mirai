@@ -1028,6 +1028,23 @@ def _adapter(reader, device):
     return adapter, view
 
 
+def test_joint_io_reservation_includes_fixed_buffers_and_rounded_lazy_pool(tmp_path, monkeypatch):
+    from mirai.core.models.compressed_weights.packed import packed_stream
+
+    path = tmp_path / "reserved.safetensors"
+    save_file({"w": torch.zeros(8)}, path)
+    monkeypatch.setattr(packed_stream, "_pin_budget_bytes", lambda: 10_000)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=512, cache_expert_slices=True, staging_capacity_bytes=5000,
+    ) as reader:
+        adapter, _ = _adapter(reader, "cpu")
+        reader._uring_fixed_bytes = 1024
+        assert adapter.reserved_host_io_bytes() == 1024 + 4096
+        assert reader._staging_pool is None
+        reader._staging_unavailable = True
+        assert adapter.reserved_host_io_bytes() == 1024
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
 def test_layer_union_reused_for_subsets_permutations_and_abort(tmp_path, device):

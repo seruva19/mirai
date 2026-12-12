@@ -843,6 +843,11 @@ def execute_layerwise_microbatches(
         m_max = config.resolve_window(g)
         joint_bytes = int(config.joint_host_budget_gib * (1024 ** 3))
         if joint_bytes:
+            reservation = getattr(adapter, "reserved_host_io_bytes", None)
+            io_bytes = reservation() if callable(reservation) else 0
+            if type(io_bytes) is not int or not 0 <= io_bytes < joint_bytes:
+                raise ValueError("Layer-wise host I/O reservation leaves no joint RAM budget.")
+            joint_bytes -= io_bytes
             resolve = getattr(adapter, "weight_cache_budget_setter", None)
             if not callable(resolve):
                 raise ValueError("Layer-wise joint host budgeting requires a resizable packed weight cache.")
@@ -1230,6 +1235,7 @@ def execute_layerwise_microbatches(
         diagnostics["layerwise_peak_boundary_host_bytes"] = metrics.peak_boundary_host_bytes
         if joint_bytes:
             diagnostics["layerwise_peak_replay_host_bytes"] = metrics.peak_replay_host_bytes
+            diagnostics["layerwise_reserved_host_io_bytes"] = io_bytes
         if config.boundary_prefetch:
             diagnostics["layerwise_boundary_prefetch_hits"] = boundary_hits
         diagnostics["layerwise_prologue_replays"] = metrics.prologue_replays

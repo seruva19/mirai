@@ -1211,6 +1211,28 @@ def test_backward_oracle_plan_bitset_lookahead_and_asymmetric_eviction_order() -
     assert metrics_dict["diagnostics"]["backward_oracle_tail_layers"] == 2
 
 
+def test_joint_budget_reserves_host_io_before_cache_and_rejects_exhaustion():
+    _, model = make_model_pair()
+    adapter = SyntheticLayerwiseAdapter(model)
+    history = []
+    adapter.weight_cache_budget_setter = lambda: history.append
+    adapter.reserved_host_io_bytes = lambda: 1024
+
+    def run(limit):
+        return execute_layerwise_microbatches(
+            adapter=adapter, grad_accum=1, build_batch=make_batches(1).__getitem__,
+            params=model.trainable_parameters(), config=LayerwiseMicrobatchConfig(joint_host_budget_gib=limit),
+        )
+
+    with pytest.raises(ValueError, match="I/O reservation"):
+        run(1024 / 1024**3)
+    assert not history
+    result, _, _ = run(1)
+    assert result["diagnostics"]["layerwise_reserved_host_io_bytes"] == 1024
+    assert history[0] == max(history[:-1]) == 1024**3 - 1024
+    assert history[-1] is None
+
+
 def test_joint_budget_counts_replay_routes_and_rng_across_spaced_anchors():
     reference, candidate = make_model_pair()
     batches = make_batches(3)

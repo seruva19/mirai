@@ -2664,18 +2664,31 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             normalized.append(resolved)
         return tuple(normalized)
 
+    def _host_staging_plan(self):
+        requested = self._staging_capacity_bytes
+        budget = min(self._pin_cap_bytes, 3 * _MAX_RANGE_BYTES if requested is None else requested)
+        if budget < 3 or self._staging_unavailable:
+            return 0, 0
+        candidates = (3,) if requested is None else (3, 2)
+        capacity = {slots: slots * (1 << ((budget // slots).bit_length() - 1)) for slots in candidates}
+        slots = max(capacity, key=capacity.get)
+        return capacity[slots], slots
+
+    def reserved_host_io_bytes(self) -> int:
+        """Include fixed io_uring buffers and the lazy pinned pool without allocating it."""
+        with self._staging_lock:
+            pool = self._staging_pool
+            return self._uring_fixed_bytes + (pool.pinned_bytes if pool is not None else self._host_staging_plan()[0])
+
     def _pinned_staging_pool(self):
         from mirai.core.training.residency.tensor_residency import PinnedHostStagingPool
 
-        requested = self._staging_capacity_bytes
-        budget = min(self._pin_cap_bytes, 3 * _MAX_RANGE_BYTES if requested is None else requested)
-        if self._staging_pool is None and budget >= 3 and not self._staging_unavailable:
+        if self._staging_pool is not None:
+            return self._staging_pool
+        budget, slots = self._host_staging_plan()
+        if budget:
             try:
-                if requested is not None:
-                    capacity = {slots: slots * (1 << ((budget // slots).bit_length() - 1)) for slots in (3, 2)}
-                    self._staging_pool = PinnedHostStagingPool(budget, slots=max(capacity, key=capacity.get))
-                else:
-                    self._staging_pool = PinnedHostStagingPool(budget)
+                self._staging_pool = PinnedHostStagingPool(budget, slots=slots)
             except (RuntimeError, MemoryError, OSError):
                 self._staging_unavailable = True
             else:

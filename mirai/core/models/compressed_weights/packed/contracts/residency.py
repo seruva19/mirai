@@ -278,7 +278,10 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
                     "mirai.core.training.residency.tensor_residency.PinnedHostStagingPool", side_effect=pool,
                 ) as create:
                     with packed_stream.StreamingPackedTensorMapping(shard, staging_capacity_bytes=requested * _GIB) as reader:
+                        self.assertEqual(reader.reserved_host_io_bytes(), allocated * _GIB)
+                        create.assert_not_called()
                         reader._pinned_staging_pool()
+                        self.assertEqual(reader.reserved_host_io_bytes(), allocated * _GIB)
                         self.assertEqual(reader.snapshot()["pinned_in_flight_bytes"], allocated * _GIB)
                         if slots:
                             create.assert_called_once_with(min(cap, requested) * _GIB, slots=slots)

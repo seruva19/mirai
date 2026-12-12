@@ -249,7 +249,7 @@ class Magi2LayerwiseAdapter:
         while self._scheduled_caches:
             self._scheduled_caches.pop().set_layer_schedule({})
 
-    def weight_cache_budget_setter(self):
+    def _joint_host_reader(self):
         readers = {}
         for store in self.pipeline._expert_stores.values():
             view = getattr(store, "_packed_range_reader", None)
@@ -260,7 +260,13 @@ class Magi2LayerwiseAdapter:
         setter = getattr(reader, "limit_weight_cache", None)
         if not callable(setter):
             raise ValueError("Joint host budgeting requires a single shared packed expert cache.")
-        return setter
+        return reader
+
+    def weight_cache_budget_setter(self):
+        return self._joint_host_reader().limit_weight_cache
+
+    def reserved_host_io_bytes(self):
+        return self._joint_host_reader().reserved_host_io_bytes()
 
     def has_trainable_prologue(self) -> bool:
         pre = getattr(self.pipeline.transformer, "pre_adapter", None)
