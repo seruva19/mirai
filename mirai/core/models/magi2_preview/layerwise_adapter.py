@@ -487,6 +487,16 @@ class Magi2LayerwiseAdapter:
                     from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
 
                     rows = leases.enter_context(reuse_packed_rows(self._reuse_bytes))
+                if self._scoped_weight_borrow and active_experts is None:
+                    forward_fields = {}
+                    for view, name, _ in self._layer_fields(layer_idx, None):
+                        reader = getattr(view, "reader", view)
+                        protect = getattr(reader, "protect_forward_fields", None)
+                        if callable(protect):
+                            _, names = forward_fields.setdefault(id(reader), (protect, []))
+                            names.append(getattr(view, "prefix", "") + name)
+                    for protect, names in forward_fields.values():
+                        leases.enter_context(protect(names))
                 if self._scoped_weight_borrow and active_experts:
                     from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
                         reuse_layer_prefetches,
@@ -537,13 +547,13 @@ class Magi2LayerwiseAdapter:
             if active_leases is not None and (count := active_leases()):
                 raise RuntimeError(f"{context}: {name} has {count} outstanding CUDA arena leases.")
 
-    def _layer_fields(self, layer_idx: int, active_experts: frozenset[int], *, prefetch: bool = False):
+    def _layer_fields(self, layer_idx: int, active_experts: frozenset[int] | None, *, prefetch: bool = False):
         from mirai.core.models.magi2_preview.quantized_experts import (
             MAGI2_FUSED_GATE_UP, MAGI2_NF4_GROUP_FIELDS, Magi2PackedExpertStore,
         )
 
         layer_prefix = f"block.layers.{layer_idx}."
-        indices = sorted(active_experts)
+        indices = sorted(active_experts) if active_experts else []
         for name, store in getattr(self.pipeline, "_expert_stores", {}).items():
             if not name.startswith(layer_prefix) or (prefetch and not store.packed_prefetch_enabled):
                 continue
@@ -551,7 +561,7 @@ class Magi2LayerwiseAdapter:
             if view is None:
                 continue
             group_ids = [index for index in indices if index < store.num_groups]
-            if not group_ids:
+            if active_experts is not None and not group_ids:
                 continue
             keys = (MAGI2_FUSED_GATE_UP, "W_down") if store.has_fused_gate_up else ("W_gate", "W_up", "W_down")
             if isinstance(store, Magi2PackedExpertStore):

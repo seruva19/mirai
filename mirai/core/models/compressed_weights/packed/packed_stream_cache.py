@@ -93,6 +93,7 @@ class PackedStreamHostCache:
         self._evicted_bytes = 0
         self._oversize_rejections = 0
         self._reservation_skips = 0
+        self._active_fields: Counter[str] = Counter()
         self._reservations: dict[int, tuple[PackedStreamCacheKey, ...]] = {}
         self._reserved_counts: Counter[PackedStreamCacheKey] = Counter()
         self._next_reservation_token = 1
@@ -138,6 +139,21 @@ class PackedStreamHostCache:
                 if max(len(self._victims), len(self._deadlines)) > 2 * len(self._entries) + 64:
                     self._reindex()
             self._capacity_bytes = limit
+
+    @contextmanager
+    def protect_active_fields(self, fields: Sequence[str]) -> Iterator[None]:
+        """Only speculative insertion respects this soft layer reservation."""
+        names = tuple(set(fields))
+        with self._lock:
+            self._active_fields.update(names)
+        try:
+            yield
+        finally:
+            with self._lock:
+                for name in names:
+                    self._active_fields[name] -= 1
+                    if not self._active_fields[name]:
+                        del self._active_fields[name]
 
     def contains(self, key: PackedStreamCacheKey) -> bool:
         with self._lock:
@@ -412,7 +428,21 @@ class PackedStreamHostCache:
             if self._eviction_policy == "pinned_fraction" or (
                 self._eviction_policy == "schedule_opt" and (self._explicit_schedule or self._layer_schedule)
             ):
-                return self._put_with_policy(key, value, nbytes)
+                return self._put_with_policy(key, value, nbytes, speculative=speculative)
+            if speculative and self._active_fields and self._resident_bytes + nbytes > self._capacity_bytes:
+                # Stop at an active victim instead of scanning the whole layer on every offer.
+                needed = self._resident_bytes + nbytes - self._capacity_bytes
+                for candidate, (_, size) in self._entries.items():
+                    if candidate[1] in self._active_fields:
+                        break
+                    if self._reserved_counts.get(candidate) or candidate in self._tail_protected_keys:
+                        continue
+                    needed -= size
+                    if needed <= 0:
+                        break
+                if needed > 0:
+                    self._reservation_skips += 1
+                    return False
             previous = self._entries.pop(key, None)
             if previous is not None:
                 self._resident_bytes -= int(previous[1])
@@ -453,7 +483,7 @@ class PackedStreamHostCache:
         return True
 
     def _put_with_policy(
-        self, key: PackedStreamCacheKey, value: PackedStreamCacheValue, nbytes: int
+        self, key: PackedStreamCacheKey, value: PackedStreamCacheValue, nbytes: int, *, speculative: bool
     ) -> bool:
         previous = self._entries.get(key)
         previous_bytes = previous[1] if previous is not None else 0
@@ -469,6 +499,9 @@ class PackedStreamHostCache:
             new_distance = self._next_use_distance(key) if optimize else 0
             with self._candidates(optimize) as candidates:
                 for victim in candidates:
+                    if speculative and victim[1] in self._active_fields:
+                        self._reservation_skips += 1
+                        return False
                     if victim == key or self._reserved_counts.get(victim):
                         continue
                     if optimize and new_distance >= self._next_use_distance(victim) < float("inf"):

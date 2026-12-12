@@ -214,6 +214,31 @@ def test_backward_schedule_tracks_consumers_instead_of_speculation(tmp_path):
         assert "cache_scheduled_fields" not in reader.snapshot()
 
 
+@pytest.mark.parametrize("policy", ["lru", "schedule_opt", "pinned_fraction"])
+def test_forward_soft_reservation_limits_only_speculation(tmp_path, policy):
+    path = tmp_path / "protected.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    key = "block.layers.2.W_gate_nf4"
+    save_file({key: source, "next": source.clone()}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=64, cache_expert_slices=True, cache_eviction=policy,
+    ) as reader:
+        adapter, _ = _adapter(reader, "cpu")
+        with pytest.raises(RuntimeError, match="abort"):
+            with adapter.enter_layer_residency(2):
+                reader.get_slices_to_device(key, [0, 1], device="cpu")
+                assert reader.warm_expert_cache({"next": (0, 1)})
+                reader._warm_future.result(timeout=5)
+                assert reader.snapshot()["speculative_warm_failed"] == 0
+                assert all(reader._cache.contains(("slice", key, (i,))) for i in (0, 1))
+                if policy != "pinned_fraction":
+                    reader.limit_weight_cache(32)
+                    assert reader.snapshot()["cache_resident_bytes"] == 32
+                assert torch.equal(reader.get_slices_to_device("next", [2], device="cpu"), source[[2]])
+                raise RuntimeError("abort")
+        assert not reader._cache._active_fields
+
+
 def test_host_limit_respects_active_users_and_restores_ceiling():
     keys = [("slice", "w", (i,)) for i in range(3)]
     cache = PackedStreamHostCache(3)

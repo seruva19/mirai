@@ -1426,6 +1426,14 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         return region.nbytes // max(1, region.shape[0]) * count <= _MAX_RANGE_BYTES
 
     @contextmanager
+    def protect_forward_fields(self, fields: Sequence[str]) -> Iterator[None]:
+        if self._cache_expert_slices and self._gds is None:
+            with self._cache.protect_active_fields(fields):
+                yield
+        else:
+            yield
+
+    @contextmanager
     def hold_expert_slices(self, requests: Mapping[str, Sequence[int]]) -> Iterator[None]:
         """Protect the current layer against concurrent speculative cache fills."""
         if not self._cache_expert_slices or not self._cache.enabled:

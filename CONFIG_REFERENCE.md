@@ -3514,6 +3514,10 @@ Experimental scoped lease validation for packed expert weights during layer-wise
 
 On MAGI-2 Preview this scope also permits reuse of accepted packed union reads across microbatches. Requests can select ordered subsets, including duplicate IDs. Oversize streamed fields use the demand path. When the active set fits the host slice cache, the reader reserves its keys for the layer. Reader counters `prefetch_layer_reads`, `prefetch_layer_reuses` and `prefetch_layer_gathers` count served requests, repeated consumers and noncontiguous gathers. The compact routing record stores head-local indices and reconstructs the original order for replay.
 
+During forward, scoped MAGI-2 host slice caches protect current-layer
+fields from speculative eviction until the last microbatch leaves.
+Demand and joint budget reductions take precedence over this protection.
+
 With scoped borrowing, CUDA route capture stages a per-head presence mask
 and ordered IDs in the narrowest supported type. A sentinel column checks
 the original indices for overflow before replay. These transfers share a
