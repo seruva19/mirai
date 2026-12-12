@@ -1,4 +1,4 @@
-"""Explicit model download step (thin-slice)."""
+"""Explicit model download step."""
 
 from __future__ import annotations
 

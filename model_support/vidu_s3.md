@@ -10,7 +10,7 @@ and no Diffusers dependency.
 
 | Property | Value |
 |---|---|
-| **Model type** | `vidu-s3` *(WIP)* |
+| **Model type** | `vidu-s3` |
 | **Scale** | `125B` total / `16B` active sparse-MoE Editing-Pro + `6B` INT8 `refiner/editing` |
 | **Backbone** | 29-layer multimodal DiT (`hidden_size = 4096`, `32` attention heads, `head_dim = 128`, `48` latent channels, `patch_size = (1, 1, 1)`, `24` fps): dense GELU FFN (`24576`) on layer `0` + top-8 routed `256`-expert sparse-MoE layers `1–28` (`expert_hidden_dim = 1920`, padded to `512` per TP4 rank in W4A8), 4-chunk tanh AdaMod with sandwich RMSNorm, per-axis 3D video RoPE `(32, 48, 48)` (base `256.0`) + segment RoPE |
 | **Supported tasks** | `video_to_video` (`0..2` ordered `--reference-image`, `--preserve-input-audio`), optional `--refine` |

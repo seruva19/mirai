@@ -257,7 +257,7 @@ def main() -> int:
     parser.add_argument(
         "--shard-roots",
         default=None,
-        help="Optional comma-separated multi-SSD placement spec, e.g. /mnt/gen5:2,/data/gen4:1.",
+        help="Optional comma-separated multi-SSD placement spec, e.g. /path/to/ssd1:2,/path/to/ssd2:1.",
     )
     parser.add_argument(
         "--straggler-replica-fraction",
