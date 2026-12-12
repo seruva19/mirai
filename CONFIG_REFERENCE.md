@@ -6099,7 +6099,7 @@ Quant block size (nf4) (compressed_weights, [`specs.py`](mirai/core/moe/runtime/
 - **Default:** `"disabled"`
 - **Allowed / range:** `disabled`, `block_swap`, `stream_disk`
 
-Frozen transformer-block residency policy ([`device_placement.py`](mirai/core/training/residency/device_placement.py), [`block_swap.py`](mirai/core/training/residency/block_swap.py)). `block_swap` retains immutable staging tensors in RAM. `stream_disk` atomically writes each non-resident block to a safetensors-backed mapping under the run output directory, defaults to streaming every block when `training.blocks_to_swap=0`, and uses the same bounded forward/backward residency schedule. It requires `block_swap_transfer_strategy="per_tensor"`; trainable adapter tensors are never written into the immutable backing files.
+Frozen transformer-block residency policy ([`device_placement.py`](mirai/core/training/residency/device_placement.py), [`block_swap.py`](mirai/core/training/residency/block_swap.py)). `block_swap` retains immutable staging tensors in RAM. `stream_disk` atomically writes each non-resident block to a safetensors-backed mapping under the run output directory, defaults to streaming every block when `training.blocks_to_swap=0`, and uses the same bounded forward/backward residency schedule. It requires `block_swap_transfer_strategy="per_tensor"`; trainable adapter tensors are never written into the immutable backing files. On Linux, `python scripts/tools/probe_hw.py --path <model-dir>` can measure storage and PCIe H2D throughput and emit a calibrated residency configuration snippet.
 
 ### `stream_disk_direct_shards`
 

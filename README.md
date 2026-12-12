@@ -17,20 +17,17 @@
 
 ## Quickstart
 
-1. **Install Mirai** ([Install](#install)) and optionally run
-   `python scripts/tools/probe_hw.py --path <model-dir>` on Linux to measure
-   storage and PCIe H2D throughput.
-2. **Choose your model** in [Model support](#model-support) — each model page
-   documents its checkpoints, shipped configuration profiles, measured hardware
-   envelopes, and family-specific flags.
-3. **Validate and run** using the generic [Training](#training) or
+1. **Install Mirai** ([Install](#install)).
+2. **Pick a model and config profile** in [Model support](#model-support) — each
+   model page documents its checkpoints, configuration profiles, and
+   model-specific settings.
+3. **Validate and run** using the [Training](#training) or
    [Inference](#inference) commands below.
 
 ## Install
 
 Requirements: Python 3.10+, a CUDA GPU with compute capability SM80 or newer,
-and sufficient host RAM and GPU memory for the selected frozen-weight
-representation and residency policy.
+and sufficient host RAM and GPU memory for your chosen model profile.
 
 ```bash
 git clone https://github.com/seruva19/mirai.git
@@ -43,50 +40,31 @@ file selects the CUDA 12.6 Torch wheels and installs the project with that set;
 platform markers select packages such as Triton where a platform-specific wheel
 is required.
 
-> [!TIP]
-> **Choosing a weight residency strategy:** use
-> `memory.weight_residency_strategy = "disabled"` to disable base-weight
-> offload, `"block_swap"` to stream uncompressed BF16 or quantized weights from
-> host RAM, or `"stream_disk"` on supported families to read expert weights
-> from storage (via a configured packed store and streaming backend, or direct
-> read-only shard mmap when `memory.stream_disk_direct_shards = true`). On
-> Linux, run `python scripts/tools/probe_hw.py --path <model-dir>` to generate
-> a hardware-calibrated storage/H2D configuration snippet.
-
 ## Model support
 
-All model-specific checkpoint layouts, shipped configuration profiles, and
-family options live on the individual model pages (tasks: Text-to-Video `T2V`,
+Each model page documents its checkpoint layout, shipped profiles, measured
+hardware envelopes, and family-specific settings (tasks: Text-to-Video `T2V`,
 Image-to-Video `I2V`, Text/Image-to-Video `TI2V`, Text-to-Image `T2I`,
 Video-to-Video `V2V`, Audio-to-Video `A2V`):
 
-| Model | Scale (Total / Active) | Tasks & Optional Stages | Measured Hardware Envelopes | Training |
-|---|---|---|---|---|
-| [LingBot Video](model_support/lingbot_video.md) | `30B / 3B` sparse-MoE | T2V, TI2V, T2I, V2V; optional 1080p Refiner, distilled 4-step LoRA & inference-only DMD 8-step student | `32 GiB` VRAM + `128 GiB` RAM envelope (NF4, H100 `30.88 GiB` cap); `96 GB` Blackwell NF4 train, BF16 resident infer, & Refiner wall time | LoRA / QLoRA (NF4, INT8, experimental W4A8) |
-| [MAGI-2 Preview](model_support/magi2_preview.md) | `114B / 6B` sparse-MoE | T2V, first-frame I2V; optional `1920×1088` Refiner | H100 `80 GB` (native & `39–40%` allocator-capped `128 GiB` host / `32 GiB` device envelope); `96 GB` Blackwell | LoRA (`attn_only`, `attn_router`, `attn_router_routed_experts`); experimental PERFT-E extension & routed-expert ESFT selection |
-| [Agnes Video 2.0](model_support/agnes_video.md) | `28.7B / 15.3B` sparse-MoE | T2V, I2V, V2V, A2V (joint audio/video) | `96 GB` Blackwell resident BF16 (`61,925 MiB` / `~60.47 GiB` VRAM & `60.17 GiB` tracked RSS train; `72,634 MiB` / `~70.93 GiB` VRAM & `54.34 GiB` RSS infer) | LoRA (`BF16`/`FP16`/`FP32`; no frozen-weight quantization) |
-| [Vidu-S3](model_support/vidu_s3.md) | `125B / 16B` sparse-MoE + `6B` Refiner | V2V (+ ordered refs, audio remux); optional Refiner | SM120 infer `13.21 / 87.21 GiB` (NVML / VmHWM); A100 `40 GB` / `83 GiB` RAM infer `19.91 / 57.74 GiB` & train `15.90 / 70.63 GiB` | Experimental opt-in QLoRA-W4A8 (fail-closed by default) |
-
-Each model page documents its supported training and inference paths,
-family-specific configuration, and native runtime capabilities.
+| Model | Scale (Total / Active) | Tasks & Optional Stages | Training |
+|---|---|---|---|
+| [LingBot Video](model_support/lingbot_video.md) | `30B / 3B` sparse-MoE | T2V, TI2V, T2I, V2V; optional 1080p Refiner, distilled 4-step LoRA & DMD 8-step student | LoRA / QLoRA (NF4, INT8, experimental W4A8) |
+| [MAGI-2 Preview](model_support/magi2_preview.md) | `114B / 6B` sparse-MoE | T2V, first-frame I2V; optional `1920×1088` Refiner | LoRA (`attn_only`, `attn_router`, `attn_router_routed_experts`); PERFT-E & ESFT |
+| [Agnes Video 2.0](model_support/agnes_video.md) | `28.7B / 15.3B` sparse-MoE | T2V, I2V, V2V, A2V (joint audio/video) | LoRA (`BF16`/`FP16`/`FP32`) |
+| [Vidu-S3](model_support/vidu_s3.md) | `125B / 16B` sparse-MoE + `6B` Refiner | V2V (+ ordered refs, audio remux); optional Refiner | Experimental opt-in QLoRA-W4A8 |
 
 ### Hardware profiles
 
-Choose by VRAM / system RAM (GiB). These are starting points for short clips.
-The model pages give measured peaks and workload sizes. A dash means no
-profile is recommended for that column.
+Starting profiles by VRAM / system RAM (GiB). See the individual model pages
+for setup details, workload notes, and additional configs:
 
-| Model | 24 / 64 | 32 / 96 | 80+ / 160+ (resident BF16) |
+| Model | 24 / 64 | 32 / 96 | 80+ / 160+ |
 |---|---|---|---|
-| Agnes Video | [`inference_24gb.toml`](configs/agnes_video/inference_24gb.toml) | [`inference_32gb.toml`](configs/agnes_video/inference_32gb.toml)<br>[`train_32gb.toml`](configs/agnes_video/train_32gb.toml) | [`inference.toml`](configs/agnes_video/inference.toml)<br>[`train_bf16.toml`](configs/agnes_video/train_bf16.toml) |
-| LingBot Video | [`inference_nf4_24gb.toml`](configs/lingbot_video/inference_nf4_24gb.toml) | [`inference_nf4_32gb.toml`](configs/lingbot_video/inference_nf4_32gb.toml) | [`inference_bf16.toml`](configs/lingbot_video/inference_bf16.toml)<br>[`train_bf16.toml`](configs/lingbot_video/train_bf16.toml) |
-| MAGI-2 Preview | — | [`inference_nvfp4_disk_stream_32gb.toml`](configs/magi2_preview/inference_nvfp4_disk_stream_32gb.toml) | — |
-| Vidu-S3 | [`inference_editing_pro_24gb.toml`](configs/vidu_s3/inference_editing_pro_24gb.toml) | [`inference_editing_pro_disk_stream.toml`](configs/vidu_s3/inference_editing_pro_disk_stream.toml)<br>[`train_qlora_w4a8_disk_stream.toml`](configs/vidu_s3/train_qlora_w4a8_disk_stream.toml) | — |
-
-MAGI-2 Preview requires packed NVFP4 weights and Linux `io_uring` for 32 / 96.
-Its NF4 RAM offload profiles target 32 / 128. Vidu-S3 uses direct shard reads
-for both tiers. Its 24 / 64 profile is unmeasured and excludes the Refiner
-from the target workload.
+| [Agnes Video](model_support/agnes_video.md) | [`inference_24gb.toml`](configs/agnes_video/inference_24gb.toml) | [`inference_32gb.toml`](configs/agnes_video/inference_32gb.toml)<br>[`train_32gb.toml`](configs/agnes_video/train_32gb.toml) | [`inference.toml`](configs/agnes_video/inference.toml)<br>[`train_bf16.toml`](configs/agnes_video/train_bf16.toml) |
+| [LingBot Video](model_support/lingbot_video.md) | [`inference_nf4_24gb.toml`](configs/lingbot_video/inference_nf4_24gb.toml) | [`inference_nf4_32gb.toml`](configs/lingbot_video/inference_nf4_32gb.toml) | [`inference_bf16.toml`](configs/lingbot_video/inference_bf16.toml)<br>[`train_bf16.toml`](configs/lingbot_video/train_bf16.toml) |
+| [MAGI-2 Preview](model_support/magi2_preview.md) | — | [`inference_nvfp4_disk_stream_32gb.toml`](configs/magi2_preview/inference_nvfp4_disk_stream_32gb.toml) | — |
+| [Vidu-S3](model_support/vidu_s3.md) | [`inference_editing_pro_24gb.toml`](configs/vidu_s3/inference_editing_pro_24gb.toml) | [`inference_editing_pro_disk_stream.toml`](configs/vidu_s3/inference_editing_pro_disk_stream.toml)<br>[`train_qlora_w4a8_disk_stream.toml`](configs/vidu_s3/train_qlora_w4a8_disk_stream.toml) | — |
 
 ## Training
 
