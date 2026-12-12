@@ -7181,6 +7181,10 @@ Fraction of the packed-stream host cache capacity available to pinned entries. `
 
 ### `packed_stream_prefetch_depth`
 
+MAGI-2 Preview also supports independent host-cache scheduling with
+`family_params.expert_ready_window` (default 0, or 2–32 nonempty segments).
+This can run with depth zero. See the MAGI-2 model guide for scope.
+
 For MAGI-2 Preview with routed expert LoRA, a positive depth also permits
 `family_params.expert_lora_overlap = true` (default false). This overlaps
 independent adapter work with frozen projection reads in the grouped path.

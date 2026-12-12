@@ -60,6 +60,7 @@ from mirai.core.moe.runtime.gemm import (
 from mirai.core.models.magi2_preview.quantized_experts import (
     MAGI2_FUSED_GATE_UP,
     MAGI2_FUSED_GGUF_FORMATS,
+    MAGI2_NF4_GROUP_FIELDS,
     MAGI2_ROUTED_EXPERT_TENSOR_NAMES,
     Magi2Nf4ExpertStore,
     Magi2PackedExpertStore,
@@ -1256,6 +1257,37 @@ class Magi2ExpertBranchPlan:
         return output.view(tokens, num_heads, d_head)
 
 
+def _segment_schedule(segments, store, key=None):
+    """Yield original output slots and execution neighbors in bounded windows."""
+    base = store.store if isinstance(store, _ActiveExpertGroups) else store
+    window = getattr(base, "expert_ready_window", 0)
+    if window and len(segments) > 1:
+        view = getattr(base, "_packed_range_reader", None)
+        if view is None or type(base) not in (Magi2Nf4ExpertStore, Magi2PackedExpertStore):
+            raise Magi2GroupedMoEPolicyError("expert_ready_window requires a uniform packed range reader.")
+        keys = (MAGI2_FUSED_GATE_UP, "W_down") if base.has_fused_gate_up else ("W_gate", "W_up", "W_down")
+        if key is not None:
+            keys = (MAGI2_FUSED_GATE_UP if base.has_fused_gate_up and key in ("W_gate", "W_up") else key,)
+        if isinstance(base, Magi2PackedExpertStore):
+            names = tuple(view.prefix + name for k in keys for name in base._buffer_names(k))
+        else:
+            names = tuple(view.prefix + k + "_" + suffix for k in keys for suffix in MAGI2_NF4_GROUP_FIELDS)
+        ids = store.group_ids.tolist() if isinstance(store, _ActiveExpertGroups) else None
+        for start in range(0, len(segments), window):
+            batch = segments[start:start + window]
+            groups = [
+                range(s.group_start, s.group_stop) if ids is None else ids[s.group_start:s.group_stop]
+                for s in batch
+            ]
+            order = view.reader.ready_segment_order(names, groups)
+            for i, index in enumerate(order):
+                upcoming = batch[order[i + 1]] if i + 1 < len(order) else None
+                yield start + index, batch[index], upcoming
+    else:
+        for i, segment in enumerate(segments):
+            yield i, segment, segments[i + 1] if i + 1 < len(segments) else None
+
+
 def run_segmented_grouped_linear(
     x_sorted: torch.Tensor,
     offsets: torch.Tensor,
@@ -1269,6 +1301,8 @@ def run_segmented_grouped_linear(
     segments: tuple[GroupedMMSegment, ...] | None = None,
     prefetch: Callable[[int, int], None] | None = None,
     borrow: Callable[[int, int], ContextManager[torch.Tensor]] | None = None,
+    schedule_store=None,
+    projection=None,
 ) -> torch.Tensor:
     """Run the sorted-layout grouped matmul one contiguous group range at a time.
 
@@ -1284,28 +1318,24 @@ def run_segmented_grouped_linear(
     transposed weight view; ``columns`` is the output width of the selected role
     and only decides the shape of an all-empty result.
     """
-    outputs: list[torch.Tensor] = []
     if segments is None:
         segments = (
             grouped_mm_segments(boundaries, max_groups=max(1, int(max_groups)))
             if boundaries is not None
             else tuple(segment for segment, _ in _packed_group_segments(offsets, max_groups=max_groups))
         )
-    if prefetch is not None:
-        segments = tuple(segment for segment in segments if segment.row_count)
-    for index, segment in enumerate(segments):
-        if segment.row_count == 0:
-            continue
+    segments = tuple(segment for segment in segments if segment.row_count)
+    outputs = [None] * len(segments)
+    for index, segment, next_segment in _segment_schedule(segments, schedule_store, projection):
         start, stop = segment.group_start, segment.group_stop
         lease = nullcontext(materialize(start, stop)) if borrow is None else borrow(start, stop)
         with lease as weight:
-            if prefetch is not None and index + 1 < len(segments):
-                next_segment = segments[index + 1]
+            if prefetch is not None and next_segment is not None:
                 prefetch(next_segment.group_start, next_segment.group_stop)
             local_offsets = (offsets[start:stop] - segment.row_start).contiguous()
             rows = x_sorted[segment.row_start : segment.row_stop]
             local_boundaries = _segment_boundaries(boundaries, segment)
-            outputs.append(
+            outputs[index] = (
                 _grouped_linear_dx(rows, weight, local_offsets, backend, local_boundaries)
                 if transposed
                 else _grouped_linear(rows, weight, local_offsets, backend, local_boundaries)
@@ -1338,6 +1368,7 @@ def run_segmented_grouped_expert_mlp(
     segments: tuple[GroupedMMSegment, ...] | None = None,
     prefetch: Callable[[str, int, int], None] | None = None,
     borrow: Callable[[str, int, int], ContextManager[torch.Tensor]] | None = None,
+    schedule_store=None,
 ) -> torch.Tensor:
     """Evaluate one frozen SwiGLU7 expert segment end-to-end.
 
@@ -1350,18 +1381,15 @@ def run_segmented_grouped_expert_mlp(
     def weight_lease(key, start, stop):
         return nullcontext(materialize(key, start, stop)) if borrow is None else borrow(key, start, stop)
 
-    outputs: list[torch.Tensor] = []
     if segments is None:
         segments = (
             grouped_mm_segments(boundaries, max_groups=max(1, int(max_groups)))
             if boundaries is not None
             else tuple(segment for segment, _ in _packed_group_segments(offsets, max_groups=max_groups))
         )
-    if prefetch is not None:
-        segments = tuple(segment for segment in segments if segment.row_count)
-    for index, segment in enumerate(segments):
-        if segment.row_count == 0:
-            continue
+    segments = tuple(segment for segment in segments if segment.row_count)
+    outputs = [None] * len(segments)
+    for index, segment, next_segment in _segment_schedule(segments, schedule_store):
         start, stop = segment.group_start, segment.group_stop
         local_offsets = (offsets[start:stop] - segment.row_start).contiguous()
         rows = x_sorted[segment.row_start : segment.row_stop]
@@ -1394,13 +1422,12 @@ def run_segmented_grouped_expert_mlp(
         del gate, up
 
         with weight_lease("W_down", start, stop) as weight:
-            if prefetch is not None and index + 1 < len(segments):
-                next_segment = segments[index + 1]
+            if prefetch is not None and next_segment is not None:
                 prefetch(
                     MAGI2_FUSED_GATE_UP if fused_gate_up else "W_gate",
                     next_segment.group_start, next_segment.group_stop,
                 )
-            outputs.append(_grouped_linear(hidden.to(weight.dtype), weight, local_offsets, backend, local_boundaries))
+            outputs[index] = _grouped_linear(hidden.to(weight.dtype), weight, local_offsets, backend, local_boundaries)
         del hidden, weight
     if not outputs:
         return x_sorted.new_empty((0, int(output_columns)))
@@ -1658,6 +1685,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
             output = run_segmented_grouped_linear(
                 x_sorted,
                 offsets,
+                schedule_store=store, projection=key,
                 segments=segments,
                 boundaries=boundaries[1:] if boundaries is not None else None,
                 materialize=lambda start, stop: store.materialize_segment(
@@ -1704,6 +1732,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
             grad_x = run_segmented_grouped_linear(
                 grad_output,
                 offsets,
+                schedule_store=store, projection=key,
                 segments=ctx.segments,
                 boundaries=ctx.ends,
                 materialize=lambda start, stop: store.materialize_segment(
@@ -1820,6 +1849,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
         output = run_segmented_grouped_expert_mlp(
             x_sorted,
             offsets,
+            schedule_store=store,
             segments=segments,
             boundaries=boundaries[1:] if boundaries is not None else None,
             materialize=lambda key, start, stop: store.materialize_segment(
@@ -1848,13 +1878,11 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor):  # type: ignore[override]
         x_sorted, offsets = ctx.saved_tensors
-        grad_segments: list[torch.Tensor] = []
         store = ctx.store
         prefetch = _expert_projection_prefetch(store, x_sorted)
         segments = tuple(segment for segment in ctx.segments if segment.row_count)
-        for index, segment in enumerate(segments):
-            if segment.row_count == 0:
-                continue
+        grad_segments = [None] * len(segments)
+        for index, segment, next_segment in _segment_schedule(segments, store):
             local_offsets = (
                 offsets[segment.group_start : segment.group_stop] - segment.row_start
             ).contiguous()
@@ -1882,8 +1910,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                         prefetch("W_down", start, stop)
                     up = _grouped_linear(rows, w_up, local_offsets, ctx.forward_backend, local_boundaries)
                 with _expert_weight_lease(store, "W_down", start, stop, rows) as w_down:
-                    if prefetch is not None and index + 1 < len(segments):
-                        next_segment = segments[index + 1]
+                    if prefetch is not None and next_segment is not None:
                         prefetch(
                             MAGI2_FUSED_GATE_UP if store.has_fused_gate_up else "W_gate",
                             next_segment.group_start, next_segment.group_stop,
@@ -1914,7 +1941,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                         )
                     )
                     del w_up
-            grad_segments.append(grad_x)
+            grad_segments[index] = grad_x
             del gate, up, grad_hidden, grad_gate, grad_up
         if not grad_segments:
             grad_input = torch.empty_like(x_sorted)
@@ -2789,6 +2816,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         return run_segmented_grouped_expert_mlp(
             x_sorted,
             offsets,
+            schedule_store=store,
             boundaries=boundaries[1:] if boundaries is not None else None,
             materialize=lambda key, start, stop: store.materialize_segment(
                 key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device

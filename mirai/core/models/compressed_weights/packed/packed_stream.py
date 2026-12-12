@@ -1630,6 +1630,25 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def prediction_epoch(self):
         return self._cache_epoch, self._cache.generation
 
+    def ready_segment_order(self, fields, segments):
+        """Prioritize complete host hits without reserving or touching LRU state."""
+        epoch = self.prediction_epoch
+        ready, waiting = [], []
+        for index, ids in enumerate(segments):
+            cached = all(
+                self._cache.contains(packed_stream_cache_key(field, (group,), access="slice"))
+                for field in fields for group in ids
+            )
+            (ready if cached else waiting).append(index)
+        if ready and waiting and waiting[0] < ready[-1]:
+            # Start the oldest displaced read while the caller works through hits.
+            self.warm_predicted_groups(
+                [(fields, segments[waiting[0]])], budget_bytes=self._cache.capacity_bytes // 2, epoch=epoch
+            )
+            with self._stats_lock:
+                self._ready_bypasses = getattr(self, "_ready_bypasses", 0) + sum(i > waiting[0] for i in ready)
+        return ready + waiting
+
     def warm_predicted_groups(self, bundles, *, budget_bytes: int, epoch, policy="first_use", page_costs=()):
         """Offer complete missing bundles in forecast order, never crossing a reader epoch."""
         if (self._gds is not None or not self._can_warm_expert_cache()
@@ -2054,6 +2073,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     int(shard.random_advice) for shard in self._shards.values()
                 ),
             }
+            if getattr(self, "_ready_bypasses", 0):
+                snapshot["ready_segment_bypasses"] = self._ready_bypasses
             if self._replica_validation_bytes:
                 snapshot["replica_validation_bytes"] = self._replica_validation_bytes
                 snapshot["storage_read_bytes"] += self._replica_validation_bytes

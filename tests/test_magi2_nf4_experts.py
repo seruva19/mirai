@@ -2480,6 +2480,95 @@ def test_magi2_native_fp4_sm120_matches_decoded_operands(fmt) -> None:
     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.025)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
+@pytest.mark.parametrize("fmt,access", [("fp8", "active_group_dequant"), ("nf4", "chunked_dequant")])
+def test_ready_segments_restore_native_output_and_backward_order(tmp_path, monkeypatch, fmt, access, autograd, device):
+    from types import SimpleNamespace
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    source = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32))
+    quantize_magi2_experts_in_place(source, quant_format=fmt)
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source, fuse_gate_up=fmt == "nf4")
+    module = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
+    stores = load_magi2_nf4_packed_state(
+        path, _container(module), blocksize=64, quant_format=fmt, range_read_backend="staged",
+        stream_cache_bytes=16 << 20,
+    )
+    store = stores["mlp.moe_mlp"]
+    view = store._packed_range_reader
+    plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+    backend = Magi2QuantizedGroupedMoEBackend(plan, expert_autograd=autograd)
+    rows = torch.randn(5, 2, module.d_head, device=device, requires_grad=True)
+    scores = torch.rand(2, 5, 2, device=device, requires_grad=True)
+    # Six nonempty groups form three windows. Rows 1 and 6 can each
+    # overtake a cold neighbor despite having unequal token counts.
+    routes = torch.tensor([[[1, 0]] * 4 + [[1, 2]], [[2, 0]] * 4 + [[1, 0]]], device=device)
+    visited = []
+    borrow = store.borrow_segment
+
+    def observe(key, start, stop, **kwargs):
+        ids = kwargs.get("group_ids")
+        visited.append(start if ids is None else int(ids[start]))
+        return borrow(key, start, stop, **kwargs)
+
+    monkeypatch.setattr(store, "borrow_segment", observe)
+    with view.reader as reader:
+        def prime():
+            if reader._warm_future is not None:
+                reader._warm_future.result(timeout=5)
+            reader.invalidate_cache()
+            for key in view:
+                if key.startswith("W_") and not key.endswith(("_code", "_ncode")):
+                    view.get_slices_to_device(key, (1, 6), device="cpu")
+            visited.clear()
+
+        def execute(window):
+            pipeline = SimpleNamespace(
+                _expert_stores=stores, _expert_ready_window=window,
+                _moe_optimization_policy=SimpleNamespace(expert_weight_access=access, expert_dequant_chunk_size=1),
+            )
+            Magi2PreviewPipeline._bind_quantized_expert_runtime_policy(pipeline)
+            prime()
+            result = backend.execute(module, rows, scores, routes)
+            assert visited[0] == (1 if window else 0)
+            prime()
+            loss = result.square().mean()
+            gradients = torch.autograd.grad(loss, (rows, scores))
+            assert visited[0] == (1 if window else 0)
+            return result, loss, *gradients
+
+        expected = execute(0)
+        assert "ready_segment_bypasses" not in reader.snapshot()
+        if device == "cpu":
+            import threading
+
+            pending, completed = threading.Event(), threading.Event()
+            warm = reader._warm_expert_cache
+            linear = grouped_moe._grouped_linear
+
+            def deferred(*args, **kwargs):
+                pending.set()
+                assert completed.wait(5)
+                return warm(*args, **kwargs)
+
+            def first_product(*args, **kwargs):
+                output = linear(*args, **kwargs)
+                if not completed.is_set():
+                    assert pending.wait(5) and visited[0] == 1
+                    completed.set()
+                return output
+
+            monkeypatch.setattr(reader, "_warm_expert_cache", deferred)
+            monkeypatch.setattr(grouped_moe, "_grouped_linear", first_product)
+        for actual, reference in zip(execute(2), expected, strict=True):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        if device == "cpu":
+            assert completed.is_set()
+        assert reader.snapshot()["ready_segment_bypasses"] >= 4
+
+
 @pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, monkeypatch, autograd, device):

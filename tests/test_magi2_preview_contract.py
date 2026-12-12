@@ -514,6 +514,10 @@ def test_magi2_provider_is_native_sparse_moe() -> None:
     assert provider.validate_family_params({"audio_tokens": 1}) == []
     assert provider.validate_family_params({"expert_lora_overlap": True}) == []
     assert provider.validate_family_params({"expert_lora_overlap": 1})
+    for window in (0, 2, 32):
+        assert provider.validate_family_params({"expert_ready_window": window}) == []
+    for window in (True, 1, -1, 33, "4"):
+        assert provider.validate_family_params({"expert_ready_window": window})
     assert provider.validate_family_params({"expert_read_gap_bytes": 65536}) == []
     for gap in (-1, True, 33554433):
         assert provider.validate_family_params({"expert_read_gap_bytes": gap})

@@ -4436,16 +4436,19 @@
         "resolve_magi2_moe_execution"
       ],
       "config_keys": [
+        "model.params.family_params",
         "memory.moe_kernel_backend",
         "memory.moe_gemm_backend",
         "memory.moe_activation_backend"
       ],
       "disabled_config": {
+        "model.params.family_params": {},
         "memory.moe_kernel_backend": "auto",
         "memory.moe_gemm_backend": "auto",
         "memory.moe_activation_backend": "torch"
       },
       "contract_paths": [
+        "tests/test_magi2_nf4_experts.py",
         "tests/test_magi2_preview_contract.py"
       ],
       "default_off": true,

@@ -469,6 +469,15 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 expert_pinned_staging_gib requires host-backed packed artifact streaming.")
         self._packed_stream_staging_bytes = None if staging_gib is None else int(staging_gib * 1024**3)
         self._expert_read_gap_bytes = family.get("expert_read_gap_bytes", 0)
+        self._expert_ready_window = family.get("expert_ready_window", 0)
+        if type(self._expert_ready_window) is not int or self._expert_ready_window not in (0, *range(2, 33)):
+            raise ValueError("MAGI-2 expert_ready_window must be 0 or an integer in [2, 32].")
+        if self._expert_ready_window and (
+            not self._stream_expert_artifact or not self._packed_expert_state_path
+            or self._packed_stream_cache_bytes <= 0
+            or self._packed_stream_backend not in {"staged", "direct_io", "io_uring"}
+        ):
+            raise ValueError("MAGI-2 expert_ready_window requires a cached host-backed packed stream.")
         if self._packed_lossless_pages and (
             not self._stream_expert_artifact or not self._packed_expert_state_path
             or self._packed_stream_backend != "staged"
@@ -1879,6 +1888,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         """Push the configured dequantization granularity onto every store."""
         policy = self._moe_optimization_policy
         for store in self._expert_stores.values():
+            store.expert_ready_window = getattr(self, "_expert_ready_window", 0)
             store.set_expert_weight_access_policy(
                 expert_weight_access=getattr(policy, "expert_weight_access", "auto"),
                 expert_dequant_chunk_size=int(
@@ -3539,6 +3549,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "nf4_fuse_gate_up",
         "expert_cpu_max_tokens",
         "expert_read_gap_bytes",
+        "expert_ready_window",
         "expert_prefetch_lookahead",
         "expert_router_backend",
         "expert_pinned_staging_gib",
@@ -3743,6 +3754,9 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             errors.append("MAGI-2 expert_packed_graph_cache_size requires expert_persistent_packed.")
         cpu_max = params.get("expert_cpu_max_tokens", 0)
         gap = params.get("expert_read_gap_bytes", 0)
+        window = params.get("expert_ready_window", 0)
+        if type(window) is not int or window not in (0, *range(2, 33)):
+            errors.append("MAGI-2 expert_ready_window must be 0 or an integer in [2, 32].")
         if type(gap) is not int or not 0 <= gap <= 32 * 1024**2:
             errors.append("MAGI-2 expert_read_gap_bytes must be an integer in [0, 33554432].")
         if type(cpu_max) is not int or not 0 <= cpu_max <= 10:
