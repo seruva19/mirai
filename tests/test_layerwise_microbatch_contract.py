@@ -523,6 +523,30 @@ def test_frozen_prefix_requires_known_ownership_and_keeps_intermediate_blocks(ex
     assert_parameter_gradients_equal(reference, candidate)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("codec", ["bf16", "int8_block256"])
+def test_boundary_tiers_and_save_stream_replay(codec):
+    with torch.cuda.stream(torch.cuda.Stream()):
+        store = LayerwiseBoundaryStore(num_layers=4, window=1, codec=codec, budget_gib=1,
+                                       vram_tail_layers=1, pinned_boundary_layers=2, overlap_save=True)
+        baseline = LayerwiseBoundaryStore(num_layers=4, window=1, codec=codec, budget_gib=1, vram_tail_layers=1)
+        for i in range(4):
+            value = (torch.arange(1025, device="cuda") + i).bfloat16()
+            store.save(i, 0, value)
+            baseline.save(i, 0, value)
+        assert store._slots[3, 0].in_vram
+        assert store._slots[2, 0].tensor.is_pinned() and store._slots[1, 0].tensor.is_pinned()
+        assert not store._slots[0, 0].tensor.is_pinned()
+        assert store._save_stream is not None and store._save_stream != torch.cuda.current_stream()
+        assert store.current_host_bytes == baseline.current_host_bytes
+        for i in reversed(range(4)):
+            store.prefetch(i, 0)
+            assert torch.equal(store.pop(i, 0), baseline.pop(i, 0))
+        store.save(2, 0, value)
+        store.clear()
+        assert not store._slots and store._last_save is None
+
+
 def test_auto_window_preserves_gradients_and_builds_each_batch_once():
     reference, candidate = make_model_pair()
     batches = make_batches(3)

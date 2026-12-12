@@ -34,6 +34,7 @@ class LayerwiseMicrobatchConfig:
     joint_host_budget_gib: float = 0.0
     boundary_prefetch: bool = False
     auto_window: bool = False
+    pinned_boundary_layers: int = -1
     skip_frozen_prefix: bool = False
 
     def resolve_window(self, grad_accum: int) -> int:
@@ -289,6 +290,8 @@ class LayerwiseBoundaryStore:
         vram_tail_layers: int = 0,
         budget_gib: float = 0.0,
         joint_host_ram_budget_bytes: int = 0,
+        pinned_boundary_layers: int = -1,
+        overlap_save: bool = False,
         on_weight_cache_budget_change: Callable[[int], None] | None = None,
     ) -> None:
         if codec not in ALLOWED_LAYERWISE_BOUNDARY_CODECS:
@@ -298,6 +301,10 @@ class LayerwiseBoundaryStore:
         self.codec = codec
         self.vram_tail_layers = max(0, min(int(vram_tail_layers), self.num_layers))
         self.tail_start = self.num_layers - self.vram_tail_layers
+        self.pinned_start = 0 if pinned_boundary_layers < 0 else max(0, self.tail_start - pinned_boundary_layers)
+        self._overlap_save = overlap_save
+        self._save_stream: torch.cuda.Stream | None = None
+        self._last_save: torch.cuda.Event | None = None
         self.budget_bytes = (
             int(float(budget_gib) * (1024 ** 3))
             if float(budget_gib) > 0.0
@@ -354,6 +361,31 @@ class LayerwiseBoundaryStore:
             )
         return estimated
 
+    def _offload(self, layer_idx: int, *values: torch.Tensor):
+        if layer_idx < self.pinned_start:
+            return tuple(value.cpu() for value in values), None
+        device = values[0].device
+        current = torch.cuda.current_stream(device)
+        stream = current
+        if self._overlap_save:
+            if self._save_stream is None:
+                self._save_stream = torch.cuda.Stream(device=device)
+            stream = self._save_stream
+            if self._last_save is not None:
+                current.wait_event(self._last_save)
+            stream.wait_stream(current)
+        targets = tuple(torch.empty(v.shape, dtype=v.dtype, device="cpu", pin_memory=True) for v in values)
+        with torch.cuda.stream(stream):
+            for value, host in zip(values, targets, strict=True):
+                if stream != current:
+                    value.record_stream(stream)
+                host.copy_(value, non_blocking=True)
+            event = torch.cuda.Event()
+            event.record(stream)
+        if self._overlap_save:
+            self._last_save = event
+        return targets, event
+
     def save(self, layer_idx: int, micro_idx: int, tensor: torch.Tensor) -> None:
         key = (int(layer_idx), int(micro_idx))
         in_vram = int(layer_idx) >= self.tail_start
@@ -374,12 +406,7 @@ class LayerwiseBoundaryStore:
                 if in_vram or device.type != "cuda":
                     stored_t, stored_s = q.clone(), s.clone()
                 else:
-                    stored_t = torch.empty(q.shape, dtype=q.dtype, device="cpu", pin_memory=True)
-                    stored_s = torch.empty(s.shape, dtype=s.dtype, device="cpu", pin_memory=True)
-                    stored_t.copy_(q, non_blocking=True)
-                    stored_s.copy_(s, non_blocking=True)
-                    event = torch.cuda.Event()
-                    event.record(torch.cuda.current_stream(device))
+                    (stored_t, stored_s), event = self._offload(layer_idx, q, s)
                 host_bytes = 0 if in_vram else (stored_t.numel() * stored_t.element_size() + stored_s.numel() * stored_s.element_size())
                 self._slots[key] = _StoredBoundary(
                     tensor=stored_t, scales=stored_s, orig_shape=orig_shape,
@@ -390,10 +417,7 @@ class LayerwiseBoundaryStore:
                 if in_vram or device.type != "cuda":
                     stored_t = src.clone()
                 else:
-                    stored_t = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
-                    stored_t.copy_(src, non_blocking=True)
-                    event = torch.cuda.Event()
-                    event.record(torch.cuda.current_stream(device))
+                    (stored_t,), event = self._offload(layer_idx, src)
                 host_bytes = 0 if in_vram else (stored_t.numel() * stored_t.element_size())
                 self._slots[key] = _StoredBoundary(
                     tensor=stored_t, scales=None, orig_shape=orig_shape,
@@ -467,6 +491,7 @@ class LayerwiseBoundaryStore:
             if entry.event is not None:
                 entry.event.synchronize()
         self._slots.clear()
+        self._last_save = None
         self.current_host_bytes = 0
         self._notify_weight_cache_budget()
 
@@ -755,6 +780,8 @@ def execute_layerwise_microbatches(
                 vram_tail_layers=config.vram_tail_layers,
                 budget_gib=config.boundary_budget_gib,
                 joint_host_ram_budget_bytes=joint_bytes,
+                pinned_boundary_layers=config.pinned_boundary_layers,
+                overlap_save=config.boundary_prefetch,
                 on_weight_cache_budget_change=weight_budget,
             )
 

@@ -3469,12 +3469,25 @@ padding. Allow extra headroom for staging, gathers and allocator rounding.
 
 Experimental shared limit for live host boundary payloads and cached packed expert slices. MAGI-2 Preview reduces the cache ceiling before saving each host boundary and restores space as boundaries are consumed. The original `memory.packed_stream_cache_gib` ceiling remains in force. The separate boundary budget also applies. Reserved entries that prevent shrinking cause an explicit failure. The original cache ceiling is restored on completion or abort. This accounting excludes staging, active transfers, allocator reserves, routing records and other process memory. Leave headroom for them. Zero leaves both budgets independent.
 
+### `layerwise_pinned_boundary_layers`
+
+Default `-1` pins all CUDA boundaries stored on the host. A non-negative
+integer in layerwise mode pins only the last N host layers before the VRAM
+tail. Earlier layers use synchronous pageable offload. Zero selects pageable
+host storage throughout. Both kinds count against the same host budget.
+
 ### `layerwise_boundary_prefetch`
 
 - **Type / default:** bool / `false`
 - **Allowed / range:** `true` only with `grad_accum_schedule="layerwise"`
 
-Experimental one-boundary lookahead during backward. A CUDA side stream restores the next host boundary while the current microbatch recomputes. The consumer waits on its event. This can require one extra restored boundary and codec workspace on the GPU. CPU and already resident boundaries stay on the ordinary path. The selected boundary codec and optimizer update order are unchanged.
+Experimental CUDA transfer overlap. Forward submits pinned saves on a
+separate stream and waits for the previous save before submitting another.
+During backward a side stream restores the next host boundary while the
+current microbatch recomputes. The consumer waits on its event. Allow space
+for an outstanding source, one restored boundary and codec workspace.
+Pageable copies may block the host. CPU and resident boundaries stay on
+the ordinary path. The codec and optimizer update order are unchanged.
 
 ### `layerwise_vram_tail_layers`
 
@@ -3518,6 +3531,7 @@ layerwise_skip_frozen_prefix = true
 layerwise_backward_lookahead = 1
 layerwise_packed_reuse_mib = 256
 layerwise_boundary_prefetch = true
+layerwise_pinned_boundary_layers = 4
 layerwise_scoped_weight_borrow = true
 ```
 

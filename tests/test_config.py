@@ -2323,6 +2323,8 @@ class ConfigTests(unittest.TestCase):
             ({"layerwise_boundary_budget_gib": True}, "layerwise_boundary_budget_gib"),
             ({"layerwise_joint_host_budget_gib": True}, "layerwise_joint_host_budget_gib"),
             ({"layerwise_auto_window": 1}, "layerwise_auto_window"),
+            ({"layerwise_pinned_boundary_layers": -2}, "layerwise_pinned_boundary_layers"),
+            ({"layerwise_pinned_boundary_layers": True}, "layerwise_pinned_boundary_layers"),
             ({"layerwise_skip_frozen_prefix": 1}, "layerwise_skip_frozen_prefix"),
             ({"layerwise_packed_reuse_mib": True}, "layerwise_packed_reuse_mib"),
             ({"layerwise_packed_reuse_mib": -1}, "layerwise_packed_reuse_mib"),
