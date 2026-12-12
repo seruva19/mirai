@@ -20,7 +20,8 @@ from torch import nn
 class WindowRouteHistory:
     """Forecast physical group demand from one previous accumulation window."""
 
-    def __init__(self):
+    def __init__(self, policy="first_use"):
+        self.policy = policy
         self._current = {}
         self._forecast = {}
         self._offered = {}
@@ -53,7 +54,12 @@ class WindowRouteHistory:
         self._offered.clear()
         if has_next:
             for (layer, fields, epoch), (_, rows) in self._current.items():
-                ranked = sorted(rows, key=lambda group: (rows[group][0], -rows[group][1], group))
+                if self.policy == "physical":
+                    ranked = list(rows)
+                elif self.policy == "mass":
+                    ranked = sorted(rows, key=lambda group: (-rows[group][1], group))
+                else:
+                    ranked = sorted(rows, key=lambda group: (rows[group][0], -rows[group][1], group))
                 if ranked:
                     self._forecast.setdefault(layer, {})[fields] = epoch, ranked
         self._current.clear()
@@ -66,7 +72,9 @@ class WindowRouteHistory:
         bundles = [(fields, ranked) for fields, (source, ranked) in forecast.items() if epoch == source]
         if not bundles:
             return
-        selected = reader.warm_predicted_groups(bundles, budget_bytes=budget_bytes, epoch=epoch)
+        selected = reader.warm_predicted_groups(
+            bundles, budget_bytes=budget_bytes, epoch=epoch, policy=self.policy
+        )
         for fields, groups in selected.items():
             self._offered[layer, fields, epoch] = set(groups)
             self.offered += len(groups)

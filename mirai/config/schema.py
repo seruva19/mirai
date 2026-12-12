@@ -552,6 +552,7 @@ class TrainingSection:
     layerwise_packed_reuse_mib: int = 0
     layerwise_prefer_device_rows: bool = False
     layerwise_window_prefetch_mib: int = 0
+    layerwise_window_prefetch_policy: str = "first_use"
     layerwise_backward_lookahead: int = 1
     layerwise_vram_tail_layers: int = 0
     layerwise_rng_mode: str = "strict_rng_free"
@@ -1892,6 +1893,7 @@ class TrainingConfig:
             "layerwise_packed_reuse_mib",
             "layerwise_prefer_device_rows",
             "layerwise_window_prefetch_mib",
+            "layerwise_window_prefetch_policy",
             "layerwise_backward_lookahead",
             "layerwise_vram_tail_layers",
             "layerwise_rng_mode",
@@ -2086,6 +2088,11 @@ class TrainingConfig:
             window_prefetch and grad_accum_schedule != "layerwise"
         ):
             raise ConfigError("training.layerwise_window_prefetch_mib requires non-negative integer MiB and layerwise mode.")
+        window_policy = training_table.get("layerwise_window_prefetch_policy", "first_use")
+        if not isinstance(window_policy, str) or window_policy not in ("first_use", "mass", "physical") or (
+            window_policy != "first_use" and not window_prefetch
+        ):
+            raise ConfigError("training.layerwise_window_prefetch_policy requires first_use or an enabled mass/physical policy.")
         if type(prefer_device) is not bool or (prefer_device and not reuse_mib):
             raise ConfigError("training.layerwise_prefer_device_rows requires a boolean and positive packed reuse.")
         lookahead = training_table.get("layerwise_backward_lookahead", 1)
@@ -3868,6 +3875,7 @@ class TrainingConfig:
             layerwise_packed_reuse_mib=reuse_mib,
             layerwise_prefer_device_rows=prefer_device,
             layerwise_window_prefetch_mib=window_prefetch,
+            layerwise_window_prefetch_policy=window_policy,
             layerwise_backward_lookahead=lookahead,
             layerwise_vram_tail_layers=int(layerwise_vram_tail_raw),
             layerwise_rng_mode=layerwise_rng_mode,

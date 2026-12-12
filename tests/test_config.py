@@ -2304,6 +2304,7 @@ class ConfigTests(unittest.TestCase):
                     "layerwise_packed_reuse_mib": 16,
                     "layerwise_prefer_device_rows": True,
                     "layerwise_window_prefetch_mib": 8,
+                    "layerwise_window_prefetch_policy": "physical",
                     "layerwise_boundary_prefetch": True,
                     "layerwise_vram_tail_layers": 1,
                     "layerwise_rng_mode": " PER_MICROBATCH_FORK ",
@@ -2324,6 +2325,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.training.layerwise_joint_host_budget_gib, 2.5)
         self.assertTrue(cfg.training.layerwise_prefer_device_rows)
         self.assertEqual(cfg.training.layerwise_window_prefetch_mib, 8)
+        self.assertEqual(cfg.training.layerwise_window_prefetch_policy, "physical")
         self.assertTrue(cfg.training.layerwise_boundary_prefetch)
         self.assertEqual(cfg.training.layerwise_vram_tail_layers, 1)
         self.assertEqual(cfg.training.layerwise_rng_mode, "per_microbatch_fork")
@@ -2377,6 +2379,8 @@ class ConfigTests(unittest.TestCase):
             ({"layerwise_packed_reuse_mib": True}, "layerwise_packed_reuse_mib"),
             ({"layerwise_prefer_device_rows": 1}, "layerwise_prefer_device_rows"),
             ({"layerwise_window_prefetch_mib": 1}, "layerwise_window_prefetch_mib"),
+            ({"layerwise_window_prefetch_policy": "mass"}, "layerwise_window_prefetch_policy"),
+            ({"layerwise_window_prefetch_policy": []}, "layerwise_window_prefetch_policy"),
             ({"grad_accum_schedule": "layerwise", "layerwise_window_prefetch_mib": True},
              "layerwise_window_prefetch_mib"),
             ({"grad_accum_schedule": "layerwise", "layerwise_window_prefetch_mib": -1},

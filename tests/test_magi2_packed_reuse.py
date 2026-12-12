@@ -849,6 +849,27 @@ def test_window_prediction_prioritizes_early_mass_and_aliases_under_byte_cap(tmp
         assert history.first_layer() is None
 
 
+@pytest.mark.parametrize("policy,expected", [("first_use", 2), ("mass", 0), ("physical", 5)])
+def test_window_priority_respects_physical_page_permutation(tmp_path, policy, expected):
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+    from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
+
+    path = tmp_path / "predict.safetensors"
+    save_file({"w": torch.arange(24).reshape(6, 4)}, path)
+    prepare_packed_pages(path, rows_per_page=2, order=[2, 0, 1])
+    with StreamingPackedTensorMapping(
+        path, cache_expert_slices=True, cache_capacity_bytes=256, lossless_pages=True
+    ) as reader:
+        history = WindowRouteHistory(policy)
+        for ids in ([2, 2, 5], [0, 0, 0]):
+            history.observe(0, ("w",), reader.prediction_epoch, torch.tensor([[ids]]), 6)
+        history.advance(True)
+        history.offer(0, reader, 32)
+        reader._warm_future.result(timeout=5)
+        assert history.offered == 1
+        assert reader._cache.contains(("slice", "w", (expected,)))
+
+
 def test_window_forecast_is_discarded_on_invalidation_before_offer_or_execution(tmp_path, monkeypatch):
     from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
 

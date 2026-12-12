@@ -1630,7 +1630,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def prediction_epoch(self):
         return self._cache_epoch, self._cache.generation
 
-    def warm_predicted_groups(self, bundles, *, budget_bytes: int, epoch):
+    def warm_predicted_groups(self, bundles, *, budget_bytes: int, epoch, policy="first_use"):
         """Offer complete missing bundles in forecast order, never crossing a reader epoch."""
         if (self._gds is not None or not self._can_warm_expert_cache()
                 or self.prediction_epoch != epoch or budget_bytes <= 0):
@@ -1642,6 +1642,19 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if not regions or any(not r.shape or not r.shape[0] for r in regions.values()):
                 continue
             sizes = {name: r.nbytes // r.shape[0] for name, r in regions.items()}
+            if policy == "physical":
+                first = regions[fields[0]]
+                groups = [g for g in groups if 0 <= g < first.shape[0]]
+                if self._lossless_pages and sizes[fields[0]]:
+                    shard = self._shards[first.shard]
+
+                    def position(group, shard=shard, offset=first.offset, stride=sizes[fields[0]]):
+                        index = shard.page_index(offset + group * stride)
+                        return shard.pages[index][1], group
+
+                    groups.sort(key=position)
+                else:
+                    groups.sort()
             for group in groups:
                 if any(not 0 <= group < r.shape[0] for r in regions.values()):
                     continue

@@ -3493,6 +3493,15 @@ Compare storage traffic and step latency with the option disabled.
 those subsequently selected, and those selected in the first microbatch.
 Matches do not guarantee that the read completed before demand.
 
+### `layerwise_window_prefetch_policy`
+
+Default `"first_use"`. With a positive `layerwise_window_prefetch_mib`,
+compare against `"mass"` (descending previous assignment count) or
+`"physical"` (ascending file position of the first bundle field in the
+primary shard, including reordered lossless pages). All policies consider
+the previous window's active groups. Ranking controls admission under
+the cap. The worker still groups adjacent rows for I/O.
+
 ### `layerwise_prefer_device_rows`
 
 Default `false`. Requires layerwise packed reuse and a positive host cache

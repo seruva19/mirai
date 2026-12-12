@@ -213,6 +213,12 @@ class PackedPageReader(PackedShardReader):
                 self.validation_bytes += raw
                 end = logical + raw
 
+    def page_index(self, offset):
+        index = bisect_right(self.starts, offset) - 1
+        if index < 0 or offset >= self.starts[index] + self.pages[index][2]:
+            raise ValueError("Requested range is outside packed tensor pages.")
+        return index
+
     def decode(self, page):
         _, physical, raw, stored, checksum = page
         data = bytearray(stored)
@@ -245,9 +251,7 @@ class PackedPageReader(PackedShardReader):
             view = buffer.cast("B")
             pos = 0
             while pos < len(view):
-                index = bisect_right(self.starts, offset) - 1
-                if index < 0 or offset >= self.starts[index] + self.pages[index][2]:
-                    raise ValueError("Requested range is outside packed tensor pages.")
+                index = self.page_index(offset)
                 begin = offset - self.starts[index]
                 take = min(len(view) - pos, self.pages[index][2] - begin)
                 targets[index].append((i, view[pos:pos + take], begin))

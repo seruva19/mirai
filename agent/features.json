@@ -9240,6 +9240,7 @@
         "training.layerwise_packed_reuse_mib",
         "training.layerwise_prefer_device_rows",
         "training.layerwise_window_prefetch_mib",
+        "training.layerwise_window_prefetch_policy",
         "training.layerwise_vram_tail_layers",
         "training.layerwise_rng_mode"
       ],
@@ -9259,6 +9260,7 @@
         "training.layerwise_packed_reuse_mib": 0,
         "training.layerwise_prefer_device_rows": false,
         "training.layerwise_window_prefetch_mib": 0,
+        "training.layerwise_window_prefetch_policy": "first_use",
         "training.layerwise_vram_tail_layers": 0,
         "training.layerwise_rng_mode": "strict_rng_free"
       },

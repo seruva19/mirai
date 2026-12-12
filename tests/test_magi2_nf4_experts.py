@@ -2794,7 +2794,8 @@ def test_magi2_lookahead_warms_future_hosts_without_changing_routes(
         reader.close()
 
 
-def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path):
+@pytest.mark.parametrize("policy", ["first_use", "mass", "physical"])
+def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path, policy):
     from types import SimpleNamespace
 
     from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
@@ -2831,6 +2832,7 @@ def test_window_prefetch_uses_native_packed_routes_without_changing_training_mat
     pipeline = SimpleNamespace(transformer=target, _expert_stores=stores)
     trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(
         noise_offset=0, layerwise_window_prefetch_mib=1,
+        layerwise_window_prefetch_policy=policy,
     )))
     adapter = Magi2LayerwiseAdapter(pipeline, trainer)
     cond = SimpleNamespace(rope=None, varlen=None, dispatcher=None, cp_split_sizes=None)
