@@ -150,6 +150,7 @@ class CheckpointSaver:
         policy: CheckpointPolicy | None = None,
         async_checkpoint: bool = False,
         async_checkpoint_max_gib: float = 0.0,
+        async_checkpoint_pinned: bool = False,
     ):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -158,9 +159,14 @@ class CheckpointSaver:
         self.build_payload = build_payload
         self.last_checkpoint_path = ""
         self.on_checkpoint_saved = on_checkpoint_saved
+        limit = int(float(async_checkpoint_max_gib) * 1024**3) if async_checkpoint else 0
+        if async_checkpoint and limit < 1:
+            raise ValueError("Asynchronous checkpoints require a snapshot limit of at least one byte.")
+        if async_checkpoint_pinned and not async_checkpoint:
+            raise ValueError("Pinned snapshots require async_checkpoint.")
         self._async_writer = (
             AsyncCheckpointWriter(
-                max_snapshot_bytes=int(float(async_checkpoint_max_gib) * 1024**3)
+                max_snapshot_bytes=limit, pinned_snapshot=async_checkpoint_pinned
             )
             if bool(async_checkpoint)
             else None
@@ -170,21 +176,21 @@ class CheckpointSaver:
     def _finish_pending(self) -> None:
         if self._async_writer is None or self._pending_notification is None:
             return
-        self._async_writer.wait()
         step, path = self._pending_notification
+        self._pending_notification = None
+        self._async_writer.wait()
         self.last_checkpoint_path = str(path)
         if self.on_checkpoint_saved is not None:
             self.on_checkpoint_saved(step, path)
-        self._pending_notification = None
 
     def on_step(self, *, step: int, metrics: dict[str, Any]) -> None:
         _ = metrics
         if not self.policy.should_save(step):
             return
         path = self.policy.checkpoint_path(self.output_dir, step)
+        self._finish_pending()
         payload = self.build_payload(step)
         if self._async_writer is not None:
-            self._finish_pending()
             self._async_writer.submit(self.policy, path, payload)
             self._pending_notification = (int(step), path)
         else:
@@ -194,6 +200,8 @@ class CheckpointSaver:
                 self.on_checkpoint_saved(int(step), path)
 
     def close(self) -> None:
-        self._finish_pending()
-        if self._async_writer is not None:
-            self._async_writer.close()
+        try:
+            self._finish_pending()
+        finally:
+            if self._async_writer is not None:
+                self._async_writer.close()

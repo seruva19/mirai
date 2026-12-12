@@ -3,12 +3,13 @@ from __future__ import annotations
 import importlib
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from mirai.core.persistence.checkpoints import load_checkpoint
+from mirai.core.persistence.checkpoints import CheckpointPolicy, load_checkpoint
 from mirai.core.training.observability.callbacks import (
     CheckpointSaver,
     TensorBoardCallback,
@@ -111,6 +112,82 @@ class LoggingCallbackContractTests(unittest.TestCase):
                     TensorBoardCallback(Path(tmp) / "tensorboard")
 
     @unittest.skipIf(torch is None, "torch not installed")
+    def test_async_checkpoint_failure_never_advertises_a_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            built, saved = [], []
+            with mock.patch.object(CheckpointPolicy, "save", side_effect=OSError("disk full")):
+                callback = CheckpointSaver(
+                    output_dir=tmp, save_every_n_steps=1, async_checkpoint=True,
+                    async_checkpoint_max_gib=0.001, build_payload=lambda step: built.append(step) or {},
+                    on_checkpoint_saved=lambda step, path: saved.append(step),
+                )
+                callback.on_step(step=1, metrics={})
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    callback.on_step(step=2, metrics={})
+                callback.close()
+                callback.close()
+            self.assertEqual(built, [1])
+            self.assertEqual(saved, [])
+            self.assertEqual(callback.last_checkpoint_path, "")
+
+    def _check_checkpoint_resume(self, device: str, pinned: bool) -> None:
+        def make_optimizer():
+            param = torch.nn.Parameter(torch.arange(12, device=device, dtype=torch.float32).reshape(3, 4))
+            return param, torch.optim.AdamW([param], lr=0.02, foreach=False)
+
+        def advance(param, optimizer):
+            param.grad = param.detach().sin().add(0.5)
+            optimizer.step()
+
+        entered, release = threading.Event(), threading.Event()
+        save = CheckpointPolicy.save
+
+        def blocked_save(policy, path, payload):
+            entered.set()
+            self.assertTrue(release.wait(15))
+            if pinned and device == "cuda":
+                self.assertTrue(payload["trainer_state"]["adapter"].is_pinned())
+            return save(policy, path, payload)
+
+        param, optimizer = make_optimizer()
+        advance(param, optimizer)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(CheckpointPolicy, "save", blocked_save):
+            callback = CheckpointSaver(
+                output_dir=tmp, save_every_n_steps=1, async_checkpoint=True,
+                async_checkpoint_max_gib=0.001, async_checkpoint_pinned=pinned,
+                policy=CheckpointPolicy(shard_threshold_bytes=1, shard_size_bytes=64),
+                build_payload=lambda step: {
+                    "global_step": step, "trainer_state": {"adapter": param.detach().T},
+                    "optimizer_state": optimizer.state_dict(),
+                },
+            )
+            try:
+                callback.on_step(step=1, metrics={})
+                self.assertTrue(entered.wait(15))
+                advance(param, optimizer)
+                self.assertFalse(callback.last_checkpoint_path)
+            finally:
+                release.set()
+                callback.close()
+            payload = load_checkpoint(callback.last_checkpoint_path)
+            restored, resumed = make_optimizer()
+            restored.detach().copy_(payload["trainer_state"]["adapter"].T)
+            resumed.load_state_dict(payload["optimizer_state"])
+            advance(restored, resumed)
+            self.assertTrue(torch.equal(param, restored))
+            for name, value in optimizer.state[param].items():
+                self.assertTrue(torch.equal(value, resumed.state[restored][name]), name)
+
+    def test_cpu_checkpoint_resume_during_next_update(self) -> None:
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                self._check_checkpoint_resume("cpu", pinned)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_checkpoint_resume_on_producer_stream(self) -> None:
+        with torch.cuda.stream(torch.cuda.Stream()):
+            self._check_checkpoint_resume("cuda", True)
+
     def test_async_checkpoint_uses_immutable_bounded_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             source = torch.tensor([1.0])

@@ -829,6 +829,7 @@ class LoggingConfig:
     output_dir: str = "./outputs"
     save_every_n_steps: int = 50
     async_checkpoint: bool = False
+    async_checkpoint_pinned: bool = False
     async_checkpoint_max_gib: float = 0.0
     tensorboard: bool = False
     sample_every_n_steps: int = 0
@@ -2329,6 +2330,7 @@ class TrainingConfig:
             "output_dir",
             "save_every_n_steps",
             "async_checkpoint",
+            "async_checkpoint_pinned",
             "async_checkpoint_max_gib",
             "tensorboard",
             "sample_every_n_steps",
@@ -4463,10 +4465,14 @@ class TrainingConfig:
         sample_seeds_raw = logging_table.get("sample_seeds", [])
         if not isinstance(sample_seeds_raw, list):
             raise ConfigError("Expected array at 'logging.sample_seeds'.")
+        pinned_snapshot = logging_table.get("async_checkpoint_pinned", False)
+        if type(pinned_snapshot) is not bool or (pinned_snapshot and logging_table.get("async_checkpoint") is not True):
+            raise ConfigError("logging.async_checkpoint_pinned requires a boolean and async_checkpoint when enabled.")
         logging_cfg = LoggingConfig(
             output_dir=output_dir,
             save_every_n_steps=int(logging_table.get("save_every_n_steps", 50)),
             async_checkpoint=bool(logging_table.get("async_checkpoint", False)),
+            async_checkpoint_pinned=pinned_snapshot,
             async_checkpoint_max_gib=float(
                 logging_table.get("async_checkpoint_max_gib", 0.0)
             ),

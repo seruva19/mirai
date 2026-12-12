@@ -1742,14 +1742,15 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "logging.save_every_n_steps must be >= 1.",
     )
     _check(
-        float(config.logging.async_checkpoint_max_gib) >= 0.0,
-        "logging.async_checkpoint_max_gib must be >= 0.",
+        math.isfinite(float(config.logging.async_checkpoint_max_gib))
+        and float(config.logging.async_checkpoint_max_gib) >= 0.0,
+        "logging.async_checkpoint_max_gib must be finite and >= 0.",
     )
     _check(
         not bool(config.logging.async_checkpoint)
-        or float(config.logging.async_checkpoint_max_gib) > 0.0,
+        or float(config.logging.async_checkpoint_max_gib) >= 1 / 1024**3,
         "logging.async_checkpoint=true requires "
-        "logging.async_checkpoint_max_gib > 0.",
+        "logging.async_checkpoint_max_gib to allow at least one byte.",
     )
     _check(
         int(config.logging.sample_every_n_steps) >= 0,

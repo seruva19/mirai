@@ -94,6 +94,7 @@ def _checkpoint(ctx: RankCallbackContext) -> list[object]:
             save_every_n_steps=ctx.config.logging.save_every_n_steps,
             async_checkpoint=ctx.config.logging.async_checkpoint,
             async_checkpoint_max_gib=ctx.config.logging.async_checkpoint_max_gib,
+            async_checkpoint_pinned=ctx.config.logging.async_checkpoint_pinned,
             build_payload=ctx.build_ckpt_payload,
             on_checkpoint_saved=ctx.on_checkpoint_saved,
         )

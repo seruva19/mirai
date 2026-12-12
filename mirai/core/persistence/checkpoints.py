@@ -77,25 +77,36 @@ class CheckpointPolicy:
         )
 
 
-def _immutable_cpu_snapshot(value: Any) -> Any:
+def _immutable_cpu_snapshot(value: Any, streams: set[torch.cuda.Stream] | None = None) -> Any:
     if isinstance(value, torch.Tensor):
+        if streams is not None and value.is_cuda and value.layout == torch.strided:
+            # Queue on the producer stream, before subsequent in-place optimizer updates.
+            stream = torch.cuda.current_stream(value.device)
+            streams.add(stream)
+            target = torch.empty(value.shape, dtype=value.dtype, device="cpu", pin_memory=True)
+            target.copy_(value.detach(), non_blocking=True)
+            value.record_stream(stream)
+            return target
         return value.detach().to(device="cpu", copy=True).contiguous()
     if isinstance(value, dict):
-        return {key: _immutable_cpu_snapshot(item) for key, item in value.items()}
+        return {key: _immutable_cpu_snapshot(item, streams) for key, item in value.items()}
     if isinstance(value, list):
-        return [_immutable_cpu_snapshot(item) for item in value]
+        return [_immutable_cpu_snapshot(item, streams) for item in value]
     if isinstance(value, tuple):
-        return tuple(_immutable_cpu_snapshot(item) for item in value)
+        return tuple(_immutable_cpu_snapshot(item, streams) for item in value)
     return deepcopy(value)
 
 
 class AsyncCheckpointWriter:
     """Single-flight checkpoint serialization from an immutable CPU snapshot."""
 
-    def __init__(self, *, max_snapshot_bytes: int = 0) -> None:
+    def __init__(self, *, max_snapshot_bytes: int = 0, pinned_snapshot: bool = False) -> None:
         if int(max_snapshot_bytes) < 0:
             raise ValueError("max_snapshot_bytes must be >= 0.")
         self.max_snapshot_bytes = int(max_snapshot_bytes)
+        if pinned_snapshot and not self.max_snapshot_bytes:
+            raise ValueError("Pinned snapshots require a positive byte limit.")
+        self.pinned_snapshot = pinned_snapshot
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mirai-ckpt")
         self._pending: Future[Path] | None = None
 
@@ -120,8 +131,16 @@ class AsyncCheckpointWriter:
                 f"{tensor_bytes} bytes, exceeding the configured "
                 f"{self.max_snapshot_bytes}-byte bound."
             )
-        snapshot = _immutable_cpu_snapshot(payload)
-        self._pending = self._executor.submit(policy.save, path, snapshot)
+        streams = set() if self.pinned_snapshot else None
+        snapshot = _immutable_cpu_snapshot(payload, streams)
+        ready = [stream.record_event() for stream in streams] if streams else []
+
+        def serialize() -> Path:
+            for event in ready:
+                event.synchronize()
+            return policy.save(path, snapshot)
+
+        self._pending = self._executor.submit(serialize)
 
     def close(self) -> Path | None:
         try:

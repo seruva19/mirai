@@ -2321,6 +2321,16 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.training.layerwise_vram_tail_layers, 1)
         self.assertEqual(cfg.training.layerwise_rng_mode, "per_microbatch_fork")
 
+    def test_pinned_checkpoint_requires_async_writer(self) -> None:
+        for logging in ({"async_checkpoint_pinned": True},
+                        {"async_checkpoint": True, "async_checkpoint_pinned": 1}):
+            with self.assertRaisesRegex(ConfigError, "async_checkpoint_pinned"):
+                TrainingConfig.from_dict({"logging": logging})
+        config = TrainingConfig.from_dict({"logging": {
+            "async_checkpoint": True, "async_checkpoint_pinned": True, "async_checkpoint_max_gib": 1,
+        }})
+        self.assertTrue(config.logging.async_checkpoint_pinned)
+
     def test_layerwise_replay_costs(self) -> None:
         cfg = TrainingConfig.from_dict({"training": {
             "grad_accum_schedule": "layerwise", "layerwise_checkpoint_interval": 2,

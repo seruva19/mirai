@@ -181,6 +181,12 @@ class ResumeEquivalenceTests(unittest.TestCase):
         )
 
     def test_interrupted_resume_matches_uninterrupted(self) -> None:
+        self._compare_interrupted_run(async_snapshot=False)
+
+    def test_async_interrupted_resume_matches_synchronous_run(self) -> None:
+        self._compare_interrupted_run(async_snapshot=True)
+
+    def _compare_interrupted_run(self, *, async_snapshot: bool) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         split_step = 4
         final_step = 24
@@ -219,6 +225,11 @@ class ResumeEquivalenceTests(unittest.TestCase):
                 out_dir=resumed_out,
                 max_steps=final_step,
             )
+            if async_snapshot:
+                for config in (cfg_part, cfg_resume):
+                    with config.open("a", encoding="utf-8") as stream:
+                        stream.write("async_checkpoint = true\nasync_checkpoint_pinned = true\n"
+                                     "async_checkpoint_max_gib = 0.125\n")
 
             self._run(
                 repo_root,

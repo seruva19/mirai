@@ -5855,6 +5855,16 @@ Checkpoint interval ([`callbacks.py`](mirai/core/training/observability/callback
 
 Serialize periodic checkpoints on one background worker from an immutable CPU snapshot; the next save and shutdown surface failures.
 
+### `async_checkpoint_pinned`
+
+Default `false`. Requires `async_checkpoint` and a snapshot budget of at least
+one byte. Queue dense CUDA tensor copies to pinned CPU memory on the current
+stream. The writer waits for the copy events before serialization. Later
+mutations must be ordered on that stream. CPU tensors are cloned immediately.
+Reserve host capacity for the snapshot in addition to streaming buffers.
+This can overlap host work and checkpoint I/O with the next step. It does
+not overlap copies with computation on the same stream.
+
 ### `async_checkpoint_max_gib`
 
 - **Type:** float

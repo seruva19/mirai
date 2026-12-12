@@ -490,13 +490,16 @@
       ],
       "config_keys": [
         "logging.async_checkpoint",
+        "logging.async_checkpoint_pinned",
         "logging.async_checkpoint_max_gib"
       ],
       "disabled_config": {
-        "logging.async_checkpoint": false
+        "logging.async_checkpoint": false,
+        "logging.async_checkpoint_pinned": false
       },
       "contract_paths": [
-        "tests/test_logging_callbacks_contract.py"
+        "tests/test_logging_callbacks_contract.py",
+        "tests/test_resume_equivalence.py"
       ],
       "default_off": true,
       "stateful": true,
