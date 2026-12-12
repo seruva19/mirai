@@ -378,6 +378,27 @@ def test_async_warm_stages_shared_ids_once(tmp_path, monkeypatch):
         assert len(streams) == 1
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_owned_slab_combines_fields_and_accounts_for_alignment(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
+
+    path = tmp_path / "slab.safetensors"
+    fields = {"w": torch.arange(20, dtype=torch.uint8).view(4, 5),
+              "scale": torch.arange(8, dtype=torch.float32).view(4, 2)}
+    save_file(fields, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=512, cache_expert_slices=True, staging_capacity_bytes=4096,
+    ) as reader, torch.cuda.stream(torch.cuda.Stream()), reuse_packed_rows(40) as cache:
+        for ids in ([3, 0, 3], [0, 3]):
+            with reader.borrow_packed_fields(tuple(fields), ids, device="cuda") as values:
+                assert values[0].untyped_storage().data_ptr() == values[1].untyped_storage().data_ptr()
+                for actual, expected in zip(values, fields.values(), strict=True):
+                    assert torch.equal(actual.cpu(), expected[ids])
+        assert cache.hits == 1 and cache.remaining == 0
+        assert reader.snapshot()["h2d_ops"] == 1
+        assert reader.snapshot()["h2d_bytes"] == 40
+
+
 def test_backward_byte_limit_prices_variable_fields_and_prioritizes_nearest(tmp_path):
     from mirai.core.moe.runtime.training_prefetch import BackwardExpertOraclePrefetcher
 

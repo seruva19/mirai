@@ -323,6 +323,15 @@ class _LayerPackedRows:
             self.saved_bytes += sum(t.numel() * t.element_size() for t in values)
             yield values
             return
+        if stream is not None and len(keys) > 1:
+            batch = reader._stage_owned_fields(keys, rows, target, stream, self.remaining)
+            if batch is not None:
+                owned, size = batch
+                positions = {row: i for i, row in enumerate(rows)}
+                self.batches.setdefault(key, []).append((rows, positions, owned))
+                self.remaining -= size
+                yield owned
+                return
         with reader._borrow_fields_uncached(keys, rows, device=target) as values:
             size = sum(t.numel() * t.element_size() for t in values)
             if 0 < size <= self.remaining:
@@ -910,6 +919,51 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 return
         with self._borrow_fields_uncached(keys, indices, device=device) as values:
             yield values
+
+    def _stage_owned_fields(self, keys, rows, target, stream, remaining):
+        """Assemble cacheable fields directly into one owned device allocation."""
+        if self._gds is not None or self.prefetch_enabled or not self._cache_expert_slices or not self._cache.enabled:
+            return None
+        size = 0
+        layout = []
+        for key in keys:
+            region = self._region(key)
+            if not region.shape or not region.shape[0]:
+                return None
+            row_bytes = region.nbytes // region.shape[0]
+            offset = (size + 15) // 16 * 16
+            size = offset + len(rows) * row_bytes
+            if not row_bytes or size > min(remaining, _MAX_RANGE_BYTES):
+                return None
+            layout.append((key, region, row_bytes, offset))
+        with self._staging_lock:
+            pool = self._pinned_staging_pool()
+            if pool is None:
+                return None
+            sources, offsets = [], []
+            used = 0
+            for key, region, row_bytes, offset in layout:
+                if offset > used:
+                    offsets.append(used)
+                    sources.append(torch.zeros(offset - used, dtype=torch.uint8, device="cpu"))
+                ids = self._normalize_indices(key, rows)
+                unique = tuple(sorted(set(ids)))
+                values = dict(zip(unique, self._host_expert_slice_tensors(key, unique), strict=True))
+                sources.extend(values[idx] for idx in ids)
+                offsets.extend(offset + i * row_bytes for i in range(len(ids)))
+                used = offset + len(ids) * row_bytes
+            flat = torch.empty(size, dtype=torch.uint8, device=target)
+            ops = pool.copy_coalesced_into(sources, flat, offsets, stream=stream, total_bytes=size)
+            with self._stats_lock:
+                self._h2d_ops += ops
+                self._h2d_bytes += size
+        fields = [
+            flat[offset:offset + len(rows) * stride].view(torch_dtype(region.dtype_name)).view(
+                len(rows), *region.shape[1:]
+            )
+            for _, region, stride, offset in layout
+        ]
+        return fields, size
 
     @contextmanager
     def _borrow_fields_uncached(self, keys, indices, *, device):
