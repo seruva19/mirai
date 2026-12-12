@@ -43,6 +43,7 @@ def test_packed_demand_capture_is_bounded_and_replay_prices_both_lanes(tmp_path)
     selected, estimate = choose_replay_plan(trace, times, [cold, fast], staging_bytes=64)
     assert selected == fast and estimate.total_ms == 28 and estimate.disk_bytes == 48
     assert estimate.peak_staging_bytes == 64 and estimate.peak_live_bytes == 48
+    assert estimate.on_time_link_bytes == 48 and estimate.late_link_bytes == 32
     assert choose_replay_plan(trace, times, [cold, fast], staging_bytes=32)[0] == cold
     with pytest.raises(ValueError, match="No replay plan"):
         choose_replay_plan(trace, times, [cold, fast], staging_bytes=64, max_pause_ms=3)
@@ -50,6 +51,22 @@ def test_packed_demand_capture_is_bounded_and_replay_prices_both_lanes(tmp_path)
     assert oracle.disk_bytes == oracle.link_bytes == 48 and oracle.disk_requests == 6
     with pytest.raises(ValueError, match="duration"):
         replay_packed_demand(trace, [0], cold)
+
+
+def test_offline_value_policy_prefers_more_saved_requests_per_byte():
+    from mirai.core.models.compressed_weights.packed.packed_trace import PackedDemand, ReplayPlan, replay_packed_demand
+
+    big = PackedDemand(((0, 16),), (0,))
+    small = PackedDemand(((1, 4),), (0,))
+    trace = [big, small, big, small, small]
+    estimates = [
+        replay_packed_demand(trace, [0] * len(trace), ReplayPlan(16, 0, 16, 16, policy=policy, disk_request_ms=2))
+        for policy in ("next_use", "value")
+    ]
+    assert estimates[0].disk_bytes == 24
+    assert estimates[1].disk_bytes == 36
+    assert estimates[1].disk_requests == 3
+    assert estimates[1].late_link_bytes == estimates[1].link_bytes
 
 
 def test_oracle_budget_covers_heads_and_redistributes_spare_capacity():

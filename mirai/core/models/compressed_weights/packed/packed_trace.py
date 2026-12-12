@@ -62,8 +62,8 @@ class ReplayPlan:
         for value in (self.host_bytes, self.device_bytes, self.lookahead, self.segment_bytes):
             if type(value) is not int or value < 0:
                 raise ValueError("Capacities and lookahead must be non-negative integers.")
-        if self.segment_bytes == 0 or self.policy not in {"lru", "next_use"}:
-            raise ValueError("Expected positive segment size and lru or next_use policy.")
+        if self.segment_bytes == 0 or self.policy not in {"lru", "next_use", "value"}:
+            raise ValueError("Expected positive segment size and lru, next_use or value policy.")
         for rate in (self.disk_bytes_per_ms, self.link_bytes_per_ms):
             if not math.isfinite(rate) or rate <= 0:
                 raise ValueError("Transfer rates must be finite and positive.")
@@ -72,11 +72,14 @@ class ReplayPlan:
 
 
 class _Tier:
-    def __init__(self, budget, future, policy):
+    def __init__(self, budget, future, policy, sizes, rate, request_ms=0.0):
         self.free = budget
         self.entries = OrderedDict()
         self.future = future
         self.policy = policy
+        self.sizes = sizes
+        self.rate = rate
+        self.request_ms = request_ms
 
     def hit(self, key):
         if key not in self.entries:
@@ -84,17 +87,22 @@ class _Tier:
         self.entries.move_to_end(key)
         return True
 
-    def next_use(self, key):
+    def eviction_rank(self, key):
         queue = self.future[key]
+        if self.policy == "value":
+            # Approximate saved service time per retained byte. Ranking uses
+            # isolated row costs, while replay bills actual coalesced requests.
+            size = self.sizes[key[0]]
+            return -len(queue) * (self.request_ms / size + 1 / self.rate)
         return queue[0] if queue else math.inf
 
     def admit(self, key, size):
-        if self.policy == "next_use":
+        if self.policy != "lru":
             victims = []
             available = self.free
             if size > available:
-                for victim in sorted(self.entries, key=self.next_use, reverse=True):
-                    if self.next_use(victim) <= self.next_use(key):
+                for victim in sorted(self.entries, key=self.eviction_rank, reverse=True):
+                    if self.eviction_rank(victim) <= self.eviction_rank(key):
                         return
                     victims.append(victim)
                     available += self.entries[victim]
@@ -126,6 +134,8 @@ class ReplayEstimate:
     adjacent_shared_bytes: int
     peak_staging_bytes: int
     peak_live_bytes: int
+    on_time_link_bytes: int
+    late_link_bytes: int
 
 
 def replay_packed_demand(
@@ -167,8 +177,9 @@ def replay_packed_demand(
         peak_live = max(live, peak_live)
     staged = deque()
     staging = peak_staging = 0
-    host = _Tier(plan.host_bytes, future, plan.policy)
-    device = _Tier(plan.device_bytes, future, plan.policy)
+    host = _Tier(plan.host_bytes, future, plan.policy, sizes, plan.disk_bytes_per_ms, plan.disk_request_ms)
+    device = _Tier(plan.device_bytes, future, plan.policy, sizes, plan.link_bytes_per_ms)
+    on_time = 0
     disk_bytes = link_bytes = requests = 0
     disk_end = link_end = stalls = worst = 0.0
     ends = [0.0]
@@ -211,6 +222,8 @@ def replay_packed_demand(
             link_end = max(link_end, ready) + link / plan.link_bytes_per_ms
             ready = link_end
         pause = max(0.0, ready - ends[-1])
+        if not pause:
+            on_time += link
         stalls += pause
         worst = max(worst, pause)
         ends.append(ends[-1] + pause + compute_ms[i])
@@ -218,6 +231,7 @@ def replay_packed_demand(
         requested, sum(sizes[field] for field, _ in future), disk_bytes, link_bytes, requests,
         disk_bytes / plan.disk_bytes_per_ms + requests * plan.disk_request_ms,
         link_bytes / plan.link_bytes_per_ms, stalls, ends[-1], worst, shared, peak_staging, peak_live,
+        on_time, link_bytes - on_time,
     )
 
 

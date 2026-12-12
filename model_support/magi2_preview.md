@@ -793,6 +793,12 @@ calls. The staging limit covers the rolling sum of link payloads. Allocator
 overhead, contention, packing kernels and reader-specific bypasses are
 excluded. These estimates do not change runtime settings.
 
+Use `policy="lru"` for recency, `"next_use"` for future distance or
+`"value"` to rank by remaining uses times estimated service time per byte.
+The latter two require the complete trace. A link batch counts as late
+when its last byte arrives after the preceding compute ends, including
+cold-start stalls. These byte counts refer to modeled demand.
+
 ## Model-specific features
 
 ### Training, residency, and inference core
