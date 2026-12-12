@@ -1820,25 +1820,34 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         for fields in layers[:depth]:
             if not fields:
                 continue
-            row_bytes = 0
+            costs = {}
             groups = next(iter(fields.values()))
             for key, ids in fields.items():
                 if ids != groups:
                     raise ValueError("Backward warm-up requires shared group IDs across packed fields.")
                 region = self._region(key)
-                row_bytes += region.nbytes // max(1, region.shape[0])
-            if self._cache.adaptive_backward:
-                # Retain one complete group as a probe, never exceeding either hard ceiling.
-                if not requests:
-                    remaining = min(ceiling, max(remaining, row_bytes))
-                groups = [
-                    i for i in groups if any(
-                        not self._cache.pending_or_cached(packed_stream_cache_key(key, (i,), access="slice"))
-                        for key in fields
-                    )
-                ]
-                if not groups:
-                    continue
+                costs[key] = region.nbytes // max(1, region.shape[0])
+            if budget_bytes or self._cache.adaptive_backward:
+                smallest = min(costs.values())
+                for i in groups:
+                    if remaining < smallest and (requests or not self._cache.adaptive_backward):
+                        break
+                    missing = [
+                        key for key in fields
+                        if not self._cache.pending_or_cached(packed_stream_cache_key(key, (i,), access="slice"))
+                    ]
+                    if not missing:
+                        continue
+                    cost = sum(costs[key] for key in missing)
+                    if self._cache.adaptive_backward and not requests:
+                        remaining = min(ceiling, max(remaining, cost))
+                    if cost > remaining:
+                        continue
+                    for key in missing:
+                        requests.setdefault(key, []).append(i)
+                    remaining -= cost
+                continue
+            row_bytes = sum(costs.values())
             count = min(len(groups), remaining // max(row_bytes, 1))
             if not count:
                 break

@@ -7256,8 +7256,10 @@ Non-negative integer MiB, default `0`. Requires positive
 positive value replaces the ordinary 64-ID limit with a logical byte cap
 per backward warm-up offer. Both sequential and layerwise paths also limit
 each budgeted offer to half the current host cache. The nearest layers
-consume the budget first in storage order, with all fields of each selected
-group included. A group that cannot fit is left for demand. Read alignment
+consume the budget first. Layerwise replay prioritizes the first microbatch
+using each group, breaking ties in storage order. Only missing fields count
+toward the cap, and all missing fields of a group must fit together. Reads
+within the accepted set can still be coalesced in storage order. Read alignment
 and merged gaps can increase physical bytes. For example, set
 `packed_stream_backward_budget_mib = 64` with
 `packed_stream_backward_oracle_depth = 2` under `[memory]`.

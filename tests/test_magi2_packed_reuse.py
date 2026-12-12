@@ -1181,6 +1181,36 @@ def test_adaptive_oracle_late_demand_expands_next_offer(tmp_path, monkeypatch):
         assert reader.snapshot()["speculative_warm_failed"] == 0
 
 
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_backward_budget_prioritizes_first_microbatch_and_only_missing_fields(tmp_path, adaptive):
+    from mirai.core.training.runtime.layerwise_microbatch import RoutingRecord, build_backward_oracle_plan
+
+    path = tmp_path / "priority.safetensors"
+    fields = {f"block.layers.2.{key}_{suffix}": torch.arange(8, dtype=torch.int32).reshape(8, 1)
+              for key in ("W_gate", "W_up", "W_down") for suffix in MAGI2_NF4_GROUP_FIELDS}
+    save_file(fields, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=4096, cache_expert_slices=True, adaptive_backward=adaptive,
+    ) as reader:
+        adapter, _ = _adapter(reader, "cpu")
+        adapter._oracle_depth = 1
+        records = [RoutingRecord(2, idx, union_experts=frozenset(ids))
+                   for idx, ids in enumerate(((7,), (7, 1), (0,)))]
+        assert not adapter.track_backward_first_use
+        assert not build_backward_oracle_plan([[], [], records], num_layers=3).layer(2).first_use
+        adapter.pipeline._packed_backward_bytes = 4 * (len(fields) - 1)
+        plan = build_backward_oracle_plan(
+            [[], [], records], num_layers=3, track_first_use=adapter.track_backward_first_use,
+        )
+        assert plan.layer(2).first_use == (7, 1, 0)
+        reader.get_slices_to_device(next(iter(fields)), [7, 1, 0], device="cpu")
+        for expected, later in ((7, 1), (1, 0)):
+            adapter.set_backward_oracle_plan(plan)
+            reader._warm_future.result(timeout=5)
+            assert all(reader._cache.contains(("slice", key, (expected,))) for key in fields)
+            assert sum(reader._cache.contains(("slice", key, (later,))) for key in fields) == 1
+
+
 def test_backward_byte_limit_prices_variable_fields_and_prioritizes_nearest(tmp_path):
     from mirai.core.moe.runtime.training_prefetch import BackwardExpertOraclePrefetcher
 

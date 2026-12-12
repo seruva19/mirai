@@ -89,6 +89,7 @@ class BackwardLayerOracle:
     active_bitset: int
     microbatch_count: int
     is_tail_layer: bool = False
+    first_use: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -161,6 +162,7 @@ def build_backward_oracle_plan(
     *,
     num_layers: int,
     vram_tail_layers: int = 0,
+    track_first_use: bool = False,
 ) -> BackwardOraclePlan:
     """Build a deterministic reverse-order Phase B oracle from Phase F routing records."""
     layers_count = int(num_layers)
@@ -169,9 +171,13 @@ def build_backward_oracle_plan(
     reverse_entries: list[BackwardLayerOracle] = []
     for layer_idx in range(layers_count - 1, -1, -1):
         merged: set[int] = set()
+        first_use = []
         records = routing_table[layer_idx] if layer_idx < len(routing_table) else ()
         for rec in records:
             if rec is not None and rec.union_experts:
+                if track_first_use:
+                    # Replay visits microbatches in forward order within each reversed layer.
+                    first_use.extend(sorted(rec.union_experts.difference(merged)))
                 merged.update(int(e) for e in rec.union_experts)
         frozen = frozenset(merged)
         reverse_entries.append(
@@ -181,6 +187,7 @@ def build_backward_oracle_plan(
                 active_bitset=experts_to_bitset(frozen),
                 microbatch_count=len(records),
                 is_tail_layer=layer_idx in tail_layers,
+                first_use=tuple(first_use),
             )
         )
     return BackwardOraclePlan(
@@ -953,6 +960,7 @@ def execute_layerwise_microbatches(
                 routing_table,
                 num_layers=num_layers,
                 vram_tail_layers=config.vram_tail_layers,
+                track_first_use=getattr(adapter, "track_backward_first_use", False),
             )
             metrics.backward_oracle_active_expert_reads += sum(
                 len(layer_oracle.active_experts) for layer_oracle in backward_oracle.layers

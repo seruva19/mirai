@@ -220,6 +220,10 @@ class Magi2LayerwiseAdapter:
             "window_prefetch_first_microbatch_groups": self._history.first_hits,
         }
 
+    @property
+    def track_backward_first_use(self) -> bool:
+        return bool(self._oracle_depth and getattr(self.pipeline, "_packed_backward_bytes", 0))
+
     def _warm_upcoming(self, layer_idx: int) -> None:
         if self._oracle_plan is None:
             return
@@ -228,7 +232,8 @@ class Magi2LayerwiseAdapter:
             if not layer.active_experts:
                 continue
             bundles = {}
-            for view, field_name, ids in self._layer_fields(layer.layer_idx, layer.active_experts):
+            order = layer.first_use if self.track_backward_first_use else ()
+            for view, field_name, ids in self._layer_fields(layer.layer_idx, layer.active_experts, order=order):
                 reader = getattr(view, "reader", view)
                 warm = getattr(reader, "warm_backward_layers", None)
                 if callable(warm):
@@ -640,13 +645,16 @@ class Magi2LayerwiseAdapter:
             if active_leases is not None and (count := active_leases()):
                 raise RuntimeError(f"{context}: {name} has {count} outstanding CUDA arena leases.")
 
-    def _layer_fields(self, layer_idx: int, active_experts: frozenset[int] | None, *, prefetch: bool = False):
+    def _layer_fields(
+        self, layer_idx: int, active_experts: frozenset[int] | None, *,
+        prefetch: bool = False, order: tuple[int, ...] = (),
+    ):
         from mirai.core.models.magi2_preview.quantized_experts import (
             MAGI2_FUSED_GATE_UP, MAGI2_NF4_GROUP_FIELDS, Magi2PackedExpertStore,
         )
 
         layer_prefix = f"block.layers.{layer_idx}."
-        indices = sorted(active_experts) if active_experts else []
+        indices = order or sorted(active_experts or ())
         for name, store in getattr(self.pipeline, "_expert_stores", {}).items():
             if not name.startswith(layer_prefix) or (prefetch and not store.packed_prefetch_enabled):
                 continue
