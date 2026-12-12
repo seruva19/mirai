@@ -179,6 +179,14 @@ class PackedExpertRangeView:
     def cuda_weight_slot_bytes(self) -> int:
         return getattr(self.reader, "cuda_weight_slot_bytes", 0)
 
+    def prefetch_packed_fields(self, keys, indices, *, device):
+        prefetch = getattr(self.reader, "prefetch_packed_fields", None)
+        if prefetch is not None:
+            prefetch(tuple(self.prefix + key for key in keys), indices, device=device)
+        else:
+            for key in keys:
+                self.prefetch_slices_to_device(key, indices, device=device)
+
     def prefetch_slices_to_device(self, key, indices, **kwargs):
         return self.reader.prefetch_slices_to_device(self.prefix + key, indices, **kwargs)
 
@@ -677,8 +685,12 @@ class Magi2Nf4ExpertStore(nn.Module):
             return
         storage_key = MAGI2_FUSED_GATE_UP if self.has_fused_gate_up and key in {"W_gate", "W_up"} else key
         ids = range(start, stop) if group_ids is None else group_ids[start:stop].tolist()
-        for suffix in MAGI2_NF4_GROUP_FIELDS:
-            reader.prefetch_slices_to_device(f"{storage_key}_{suffix}", ids, device=device)
+        keys = tuple(f"{storage_key}_{suffix}" for suffix in MAGI2_NF4_GROUP_FIELDS)
+        if isinstance(reader, PackedExpertRangeView):
+            reader.prefetch_packed_fields(keys, ids, device=device)
+        else:
+            for name in keys:
+                reader.prefetch_slices_to_device(name, ids, device=device)
 
     @property
     def packed_prefetch_enabled(self) -> bool:
@@ -1303,8 +1315,12 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         if reader is None:
             return
         ids = range(start, stop) if group_ids is None else group_ids[start:stop].tolist()
-        for name in self._buffer_names(key):
-            reader.prefetch_slices_to_device(name, ids, device=device)
+        keys = self._buffer_names(key)
+        if isinstance(reader, PackedExpertRangeView):
+            reader.prefetch_packed_fields(keys, ids, device=device)
+        else:
+            for name in keys:
+                reader.prefetch_slices_to_device(name, ids, device=device)
 
 
 

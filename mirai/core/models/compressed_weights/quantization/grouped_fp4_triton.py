@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 import torch
 
+from ..packed.packed_stream_prefetch import save_packed_reuse, with_packed_reuse
 from .blockwise_fp8 import BlockwiseFP8Meta, _validate_blockwise_fp8_layout
 from .blockwise_fp8_triton import _decode_e4m3_value
 from .gguf_quant import GGUF_TYPE_SIZE, _table, gguf_num_superblocks
@@ -708,11 +709,13 @@ def grouped_int4_projection(
 class _PackedGroupedLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, key, project_fn, forward_fn):
+        save_packed_reuse(ctx)
         ctx.key = key
         ctx.project_fn = project_fn
         return forward_fn(x, key)
 
     @staticmethod
+    @with_packed_reuse
     def backward(ctx, grad_output):
         return ctx.project_fn(grad_output, ctx.key, transposed=True), None, None, None
 
@@ -735,6 +738,7 @@ class PackedGroupedSwiGLU(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, offsets, project_fn, gate_up_key, activation, activation_backward, recompute, forward_fn):
+        save_packed_reuse(ctx)
         ctx.project_fn = project_fn
         ctx.gate_up_key = gate_up_key
         ctx.activation = activation
@@ -756,6 +760,7 @@ class PackedGroupedSwiGLU(torch.autograd.Function):
         return project(x, "W_gate"), project(x, "W_up")
 
     @staticmethod
+    @with_packed_reuse
     def backward(ctx, grad_output):
         def transpose(value, key):
             return ctx.project_fn(value, key, transposed=True)

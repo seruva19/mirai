@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any, Hashable
 
 
@@ -280,6 +281,64 @@ class _LayerField:
         return gathered, False
 
 
+class _ReuseBinding:
+    """A revocable capability for one layer's cache on an autograd worker."""
+
+    def __init__(self, variable, value):
+        self.variable = variable
+        self.value = value
+        self.lock = threading.RLock()
+
+
+_reuse_binding: ContextVar[_ReuseBinding | None] = ContextVar("packed_reuse_binding", default=None)
+
+
+@contextmanager
+def bind_packed_reuse(variable, value):
+    binding = _ReuseBinding(variable, value)
+    token = variable.set(value)
+    current = _reuse_binding.set(binding)
+    try:
+        yield
+    finally:
+        _reuse_binding.reset(current)
+        variable.reset(token)
+        # A retained graph must never resurrect rows or released CUDA leases.
+        with binding.lock:
+            binding.value = None
+
+
+def save_packed_reuse(ctx):
+    binding = _reuse_binding.get()
+    if binding is not None:
+        ctx.packed_reuse = binding
+
+
+def with_packed_reuse(backward):
+    """Restore only the originating layer cache, never unrelated context variables."""
+    @wraps(backward)
+    def run(ctx, *args):
+        binding = getattr(ctx, "packed_reuse", None)
+        if binding is None or _reuse_binding.get() is not None:
+            return backward(ctx, *args)
+        if not binding.lock.acquire(blocking=False):
+            return backward(ctx, *args)
+        try:
+            if binding.value is None:
+                return backward(ctx, *args)
+            token = binding.variable.set(binding.value)
+            current = _reuse_binding.set(binding)
+            try:
+                return backward(ctx, *args)
+            finally:
+                _reuse_binding.reset(current)
+                binding.variable.reset(token)
+        finally:
+            binding.lock.release()
+
+    return run
+
+
 _layer_fields: ContextVar[dict | None] = ContextVar("packed_layer_fields", default=None)
 
 
@@ -291,11 +350,10 @@ def reuse_layer_prefetches(requests):
         for ring, identity in requests:
             key, _, device, dtype = identity
             fields[ring, key, device, dtype] = _LayerField(ring, identity, leases)
-        token = _layer_fields.set(fields)
         try:
-            yield
+            with bind_packed_reuse(_layer_fields, fields):
+                yield
         finally:
-            _layer_fields.reset(token)
             fields.clear()
 
 
@@ -303,6 +361,19 @@ class PackedStreamPrefetchHost:
     """Request-consumption contract mixed into the packed stream mapping."""
 
     _prefetch: PackedStreamPrefetchRing | None
+
+    def _union_covers(self, key, indices, device):
+        fields = _layer_fields.get()
+        if not fields:
+            return False
+        import torch
+
+        field = fields.get((self._prefetch, key, str(device), str(None)))
+        return (
+            field is not None and (not field.attempted or field.tensor is not None)
+            and (field.stream is None or torch.cuda.current_stream(field.tensor.device) == field.stream)
+            and all(i in field.positions for i in indices)
+        )
 
     def get_slices_to_device(
         self,

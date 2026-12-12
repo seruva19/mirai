@@ -3545,6 +3545,9 @@ when no union prefetch was submitted. Subsets and permutations reuse the
 same storage on the same stream. When a batch spans several retained groups,
 only missing rows are fetched and a gather restores request order, including
 duplicate IDs. The cap covers retained payload only.
+Segment prefetch skips retained rows and submits only the missing subset.
+Grouped autograd workers may reuse the same stream's rows during the layer
+scope. A retained graph executed after scope exit fetches weights again.
 With a host slice cache, pinned staging and no prefetch ring, batches up to
 32 MiB can share a single aligned device allocation. The cap then includes
 padding. Allow extra headroom for staging, gathers and allocator rounding.
@@ -3591,6 +3594,9 @@ Number of trailing transformer layers whose boundary activations remain on the c
 RNG contract for layer-wise execution. `strict_rng_free` requires every captured layer forward to leave the CPU/CUDA RNG state unchanged and raises if stochastic work is detected. `per_microbatch_fork` records the RNG state before each microbatch layer forward and restores it during recompute, then restores the caller state after that microbatch replay. Providers must still replay identical routing decisions. The key is inert when layer-wise accumulation is disabled.
 
 ### `layerwise_scoped_weight_borrow`
+
+Grouped expert backward can consume the same union on a CUDA autograd
+worker. Leaving the layer revokes access before releasing the union.
 
 - **Type / default:** bool / `False`
 - **Allowed / range:** `False` with `grad_accum_schedule="sequential"`; `True` only with `grad_accum_schedule="layerwise"`

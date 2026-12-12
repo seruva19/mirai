@@ -57,6 +57,7 @@ from mirai.core.moe.runtime.gemm import (
     run_grouped_dx,
     run_grouped_mm,
 )
+from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import save_packed_reuse, with_packed_reuse
 from mirai.core.models.magi2_preview.quantized_experts import (
     MAGI2_FUSED_GATE_UP,
     MAGI2_FUSED_GGUF_FORMATS,
@@ -1704,6 +1705,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 columns=int(cols),
             )
         ctx.save_for_backward(offsets)
+        save_packed_reuse(ctx)
         ctx.store = store
         ctx.key = str(key)
         ctx.dx_backend = dx_backend
@@ -1717,6 +1719,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         return output
 
     @staticmethod
+    @with_packed_reuse
     def backward(ctx: Any, grad_output: torch.Tensor):  # type: ignore[override]
         (offsets,) = ctx.saved_tensors
         grad_x = None
@@ -1879,6 +1882,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
             ),
         )
         ctx.save_for_backward(x_sorted, offsets)
+        save_packed_reuse(ctx)
         ctx.store = store
         ctx.forward_backend = forward_backend
         ctx.dx_backend = dx_backend
@@ -1888,6 +1892,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
         return output
 
     @staticmethod
+    @with_packed_reuse
     def backward(ctx: Any, grad_output: torch.Tensor):  # type: ignore[override]
         x_sorted, offsets = ctx.saved_tensors
         store = ctx.store
@@ -2061,12 +2066,14 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
         else:
             output = torch.cat(outputs, dim=0)
         ctx.save_for_backward(x_rows, offsets, sorted_rows)
+        save_packed_reuse(ctx)
         ctx.store = store
         ctx.activation_backend = str(activation_backend)
         ctx.segments = segments
         return output
 
     @staticmethod
+    @with_packed_reuse
     def backward(ctx: Any, grad_output: torch.Tensor):  # type: ignore[override]
         x_rows, offsets, sorted_rows = ctx.saved_tensors
         grad_input = torch.zeros_like(x_rows)

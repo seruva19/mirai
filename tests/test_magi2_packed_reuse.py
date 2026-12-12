@@ -599,6 +599,69 @@ def test_layer_union_reused_for_subsets_permutations_and_abort(tmp_path, device)
         assert torch.equal(view.get_slices_to_device("W_gate_nf4", [1], device=device).cpu(), source[[1]])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_autograd_worker_reuses_union_only_until_scope_exit(tmp_path):
+    pytest.importorskip("triton")
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
+        packed_prefetch_identity, reuse_layer_prefetches,
+    )
+    from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import packed_grouped_linear
+
+    path = tmp_path / "fields.safetensors"
+    source = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+    save_file({"w": source}, path)
+    device = torch.device("cuda:0")
+    with StreamingPackedTensorMapping(path, prefetch_depth=2) as reader:
+        def project(x, key, *, transposed):
+            with reader.borrow_packed_fields((key,), (4, 2), device=device) as (weight,):
+                return x @ (weight.T if transposed else weight)
+
+        ids = (2, 4, 6)
+        assert reader.prefetch_slices_to_device("w", ids, device=device)
+        identity = packed_prefetch_identity("w", ids, device=device, dtype=None)
+        rows = torch.ones((3, 2), device=device, requires_grad=True)
+        with reuse_layer_prefetches([(reader._prefetch, identity)]):
+            reader.prefetch_packed_fields(("w",), (4, 2), device=device)
+            result = packed_grouped_linear(rows, "w", project)
+            grad, = torch.autograd.grad(result.sum(), rows, retain_graph=True)
+            stats = reader.snapshot()
+            assert stats["prefetch_submitted"] == 1
+            assert stats["prefetch_layer_reads"] == 2 and stats["prefetch_layer_reuses"] == 1
+            assert stats["prefetch_misses"] == 0
+        later, = torch.autograd.grad(result.sum(), rows)
+        torch.testing.assert_close(grad, source[[4, 2]].sum(1).expand(3, -1).to(device), rtol=0, atol=0)
+        torch.testing.assert_close(later, grad, rtol=0, atol=0)
+        assert reader.snapshot()["prefetch_layer_reads"] == 2
+        assert reader.snapshot()["prefetch_misses"] == 1
+        assert not reader.active_cuda_arena_leases()
+
+
+def test_scoped_prefetch_submits_only_unique_missing_rows(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
+
+    path = tmp_path / "fields.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    keys = ("weights", "scales")
+    save_file({keys[0]: source, keys[1]: source + 1}, path)
+    with StreamingPackedTensorMapping(path, prefetch_depth=2) as reader, reuse_packed_rows(4096):
+        with reader.borrow_packed_fields(keys, (2, 4), device="cpu"):
+            pass
+        ids = (4, 1, 2, 1, -1)
+        reader.prefetch_packed_fields(keys, ids, device="cpu")
+        with reader.borrow_packed_fields(keys, ids, device="cpu") as fields:
+            for i, tensor in enumerate(fields):
+                assert torch.equal(tensor, source[list(ids)] + i)
+        assert reader.snapshot()["prefetch_consumed"] == 2
+        reader.prefetch_packed_fields(keys, ids, device="cpu")
+        assert reader.snapshot()["prefetch_submitted"] == 2
+        reader.invalidate_cache()
+        reader.prefetch_packed_fields(keys, ids, device="cpu")
+        assert reader.snapshot()["prefetch_submitted"] == 4
+        with reader.borrow_packed_fields(keys, ids, device="cpu") as fields:
+            assert torch.equal(fields[0], source[list(ids)])
+        assert reader.snapshot()["prefetch_consumed"] == 4
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows unbuffered I/O")
 def test_windows_packed_direct_reads_and_shared_workers(tmp_path):
     from concurrent.futures import ThreadPoolExecutor

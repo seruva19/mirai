@@ -23,6 +23,7 @@ from .packed_stream_layout import load_replica_io_plan
 from .packed_stream_layout import torch_dtype
 from .packed_stream_prefetch import PackedCudaSlotTransfer, PackedCudaTransfer, PackedStreamPrefetchHost
 from .packed_stream_prefetch import PackedStreamPrefetchRing
+from .packed_stream_prefetch import bind_packed_reuse
 from .packed_stream_prefetch import packed_prefetch_identity
 from .packed_stream_cache import PackedStreamCacheKey, PackedStreamHostCache
 from .packed_stream_cache import packed_stream_cache_key
@@ -411,11 +412,10 @@ _row_observer: ContextVar[Any] = ContextVar("packed_row_observer", default=None)
 @contextmanager
 def reuse_packed_rows(capacity_bytes: int, *, prefer_device: bool = False):
     cache = _LayerPackedRows(capacity_bytes, prefer_device=prefer_device)
-    token = _layer_rows.set(cache)
     try:
-        yield cache
+        with bind_packed_reuse(_layer_rows, cache):
+            yield cache
     finally:
-        _layer_rows.reset(token)
         if cache.device_leases is not None:
             cache.device_leases.close()
         cache.batches.clear()
@@ -1155,6 +1155,23 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     raise RuntimeError("Packed stream mapping is closed.")
                 return super().get_slices_to_device(key, indices, device=device, dtype=dtype)
         return super().get_slices_to_device(key, indices, device=device, dtype=dtype)
+
+    def prefetch_packed_fields(self, keys, indices, *, device):
+        """Match the exact residual request that scoped borrow will consume."""
+        cache = _layer_rows.get()
+        if cache is not None and keys:
+            target = torch.device(device)
+            stream = torch.cuda.current_stream(target) if target.type == "cuda" else None
+            owners = cache.owners.get((self._cache_epoch, tuple(keys), target, stream))
+            if owners:
+                rows = self._normalize_indices(keys[0], indices)
+                if any(row in owners for row in rows):
+                    indices = tuple(dict.fromkeys(row for row in rows if row not in owners))
+                    if not indices:
+                        return
+        for key in keys:
+            if not self._union_covers(key, indices, device):
+                self.prefetch_slices_to_device(key, indices, device=device)
 
     def prefetch_slices_to_device(self, key, indices, *, device, dtype=None):
         target = torch.device(device)

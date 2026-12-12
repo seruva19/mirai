@@ -4247,6 +4247,50 @@ def test_streamed_training_never_materializes_dense_weights(tmp_path, monkeypatc
             torch.testing.assert_close(actual, ref, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not _CUDA, reason="requires CUDA")
+@pytest.mark.parametrize("fmt", ["fp8", "nf4"])
+def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
+    pytest.importorskip("triton")
+    from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
+
+    def model():
+        return _container(_reduced_moe(device=torch.device("cuda"), dtype=torch.bfloat16))
+
+    source = model()
+    quantize_magi2_experts_in_place(source, quant_format=fmt)
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source, fuse_gate_up=fmt == "nf4")
+    target = model()
+    store = load_magi2_nf4_packed_state(
+        path, target, blocksize=64, quant_format=fmt, range_read_backend="staged",
+        stream_cache_bytes=16 << 20, stream_prefetch_depth=4,
+    )["mlp.moe_mlp"]
+    store.set_expert_weight_access_policy(expert_weight_access="active_group_dequant", expert_dequant_chunk_size=1)
+    backend = Magi2QuantizedGroupedMoEBackend(
+        Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"), fused_fp8=fmt == "fp8", fused_nf4=fmt == "nf4",
+    )
+    module = target.mlp.moe_mlp
+    with store._packed_range_reader.reader as reader:
+        rows = torch.randn(5, 2, module.d_head, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        scores = torch.full((2, 5, 2), 0.5, device="cuda", requires_grad=True)
+        routes = torch.tensor([[[1, 0]] * 5, [[2, 0]] * 5], device="cuda")
+
+        def execute():
+            y = backend.execute(module, rows, scores, routes)
+            return y, *torch.autograd.grad(y.float().square().sum(), (rows, scores))
+
+        with reuse_packed_rows(16 << 20) as cache:
+            expected = execute()
+            before = reader.snapshot()
+            for value, reference in zip(execute(), expected, strict=True):
+                torch.testing.assert_close(value, reference, rtol=0, atol=0)
+            after = reader.snapshot()
+            assert cache.hits and cache.saved_bytes
+            assert after["prefetch_submitted"] == before["prefetch_submitted"] > 0
+            assert after["prefetch_queued"] == 0
+            assert after["h2d_bytes"] == before["h2d_bytes"]
+        assert not reader.active_cuda_arena_leases()
+
+
 def test_packed_mlp_graph_cache_validates_capacity() -> None:
     from mirai.core.models.magi2_preview.packed_mlp_graph import PackedMlpGraphCache
 
