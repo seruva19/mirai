@@ -321,6 +321,60 @@ def capture_packed_traffic(
 
 
 @dataclass(frozen=True)
+class DiskReadComparison:
+    """System-wide device reads and packed reader bytes over the same interval."""
+
+    device_bytes: dict[str, int]
+    reader_bytes: int
+
+    @property
+    def difference_bytes(self) -> int:
+        return sum(self.device_bytes.values()) - self.reader_bytes
+
+
+@dataclass
+class PackedDiskCapture:
+    records: list[PackedRequest]
+    comparison: DiskReadComparison | None = None
+
+
+@contextmanager
+def capture_packed_disk_traffic(
+    *, disks: Sequence[str], max_rows: int, max_reads: int | None = None,
+) -> Iterator[PackedDiskCapture]:
+    """Compare completed packed I/O with explicit OS disks. Drain workers before exiting."""
+    import psutil
+
+    if isinstance(disks, str):
+        raise ValueError("Provide a sequence of disk names.")
+    names = tuple(disks)
+    if (not names or not all(isinstance(name, str) and name for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("Expected distinct nonempty disk names.")
+
+    def sample():
+        counters = psutil.disk_io_counters(perdisk=True, nowrap=False)
+        if not counters or any(name not in counters for name in names):
+            raise RuntimeError("Requested disk read counters are unavailable.")
+        values = {name: counters[name].read_bytes for name in names}
+        if any(value < 0 for value in values.values()):
+            raise RuntimeError("Invalid disk read counter.")
+        return values
+
+    with capture_packed_traffic(max_rows=max_rows, max_reads=max_reads, include_prefetch=True) as records:
+        capture = PackedDiskCapture(records)
+        before = sample()
+        yield capture
+    after = sample()
+    delta = {name: after[name] - before[name] for name in names}
+    if any(size < 0 for size in delta.values()):
+        raise RuntimeError("Disk read counter reset during capture.")
+    if any(record.submitted_ns is None for record in records):
+        raise ValueError("Cannot compare incomplete packed requests.")
+    capture.comparison = DiskReadComparison(delta, sum(record.storage_bytes for record in records))
+
+
+@dataclass(frozen=True)
 class RowLifetime:
     first_request: int
     last_request: int

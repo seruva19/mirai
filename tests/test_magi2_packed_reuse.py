@@ -148,6 +148,54 @@ def test_host_warm_trace_reports_overflow_and_restores_worker(tmp_path, limit):
         assert len(fresh) == 1 and fresh[0].storage_bytes == 64
 
 
+@pytest.mark.parametrize("delta", [0, 2048])
+def test_disk_comparison_includes_prefetch_and_preserves_signed_difference(tmp_path, monkeypatch, delta):
+    import psutil
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_disk_traffic
+
+    path = tmp_path / "weights.safetensors"
+    weight = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    save_file({"w": weight}, path)
+    samples = iter((0, delta))
+
+    def counters(*, perdisk, nowrap):
+        assert perdisk and not nowrap
+        current = next(samples)
+        return {name: SimpleNamespace(read_bytes=size) for name, size in (
+            ("a", 16 + current), ("b", 32 + current // 2), ("unrelated", 100 * current),
+        )}
+
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=1024, cache_expert_slices=True) as reader:
+        monkeypatch.setattr(psutil, "disk_io_counters", counters)
+        with capture_packed_disk_traffic(disks=["a", "b"], max_rows=3) as sample:
+            assert sample.comparison is None
+            assert reader.warm_expert_cache({"w": [1]})
+            reader._warm_future.result(timeout=5)
+            with reader.borrow_packed_fields(["w"], [1, 2], device="cpu") as fields:
+                assert torch.equal(fields[0], weight[[1, 2]])
+        assert len(sample.records) == 2
+        assert sample.comparison.device_bytes == {"a": delta, "b": delta // 2}
+        assert sample.comparison.reader_bytes == 64
+        assert sample.comparison.difference_bytes == delta + delta // 2 - 64
+
+
+def test_disk_comparison_rejects_duplicate_missing_or_reset_devices(monkeypatch):
+    import psutil
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_disk_traffic
+
+    for names in ([], ["x", "x"], "xy", [""]):
+        with pytest.raises(ValueError), capture_packed_disk_traffic(disks=names, max_rows=1):
+            pytest.fail("Invalid disk selection")
+    for final in ({}, {"x": SimpleNamespace(read_bytes=3)}):
+        samples = iter(({"x": SimpleNamespace(read_bytes=4)}, final))
+        monkeypatch.setattr(psutil, "disk_io_counters", lambda samples=samples, **kwargs: next(samples))
+        with pytest.raises(RuntimeError, match="unavailable|reset"), capture_packed_disk_traffic(
+            disks=["x"], max_rows=1,
+        ) as sample:
+            pass
+        assert sample.comparison is None
+
+
 def test_packed_traffic_read_limit_restores_worker_and_reader(tmp_path):
     from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic, summarize_packed_traffic
 

@@ -940,6 +940,24 @@ Decoded bytes count compressed sidecar pages only. Summarize separate
 slices for cold and steady steps within the same capture. By default
 `max_reads` equals `max_rows`. Both limits raise on overflow.
 
+To compare reader traffic with OS disk counters, select distinct physical
+devices from `psutil.disk_io_counters(perdisk=True, nowrap=False)`. Include
+all replicas and avoid counting both a volume and its backing disks.
+
+```python
+from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_disk_traffic
+
+with capture_packed_disk_traffic(disks=device_names, max_rows=100_000, max_reads=200_000) as sample:
+    run_step()  # include worker completion in the measured interval
+print(sample.comparison.device_bytes, sample.comparison.reader_bytes, sample.comparison.difference_bytes)
+```
+
+This includes executed prefetches. The difference is system-wide disk bytes
+minus traced bytes. OS caching can make it negative. Read-ahead, metadata,
+dataset traffic and other processes can make it positive. Capture isolated
+intervals with stable device names. Missing or decreasing counters invalidate
+the comparison. This diagnostic adds two counter queries and no CUDA waits.
+
 Use `packed_row_lifetimes(requests)` on a single step for first and last
 request IDs and reuse across consecutive microbatches in each layer and
 phase. To count top-k assignments during MAGI-2 layerwise forward, wrap
