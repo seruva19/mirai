@@ -24,6 +24,7 @@ from mirai.core.models.compressed_weights.packed.packed_storage_alignment import
 from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedCudaTransfer
 
 from .fixed_cuda_arena import ArenaGenerationMismatchError, ArenaSlotLease, FixedCudaArena
+from .packed_trace import PackedTraceOverflow, _request
 
 
 _GDS_OPEN_LOCK = threading.Lock()
@@ -746,6 +747,8 @@ class KvikioGdsReader:
                     raise EOFError(
                         f"GPUDirect Storage read returned {count} of {window.read_bytes} aligned bytes."
                     )
+                if (trace := _request.get()) is not None:
+                    trace.read(shard, window.file_offset, window.payload_bytes, count, started)
                 view = buffer[window.payload_offset:window.payload_offset + window.payload_bytes]
                 try:
                     if writable is None:
@@ -988,6 +991,12 @@ class KvikioGdsReader:
                     self._batch_stats["ops"] += len(subwave)
                 self._poll_batch(backend, subwave, cancelled)
                 submitted = False
+            # Record each aligned range once, after all of its DMA chunks
+            # completed and before publishing any borrowed views.
+            if (trace := _request.get()) is not None:
+                names = {self._batch_file_slots[name]: name for name in trace.shards}
+                for file_slot, window, _ in wave:
+                    trace.read(names[file_slot], window.file_offset, window.payload_bytes, window.read_bytes, started)
             for (_, slot), (_, window, destination) in zip(slots, wave, strict=True):
                 if borrow_views and destination is None:
                     view = slot.buffer[window.payload_offset:window.payload_offset + window.payload_bytes]
@@ -1035,7 +1044,7 @@ class KvikioGdsReader:
                 for _, slot in slots:
                     if slot.stream is not None:
                         slot.stream.synchronize()
-            if isinstance(exc, (OSError, EOFError, GdsUnavailableError)) or not isinstance(exc, Exception):
+            if isinstance(exc, (OSError, EOFError, GdsUnavailableError, PackedTraceOverflow)) or not isinstance(exc, Exception):
                 raise
             raise GdsUnavailableError("Batched GPUDirect Storage read failed.") from exc
         with self._stats_lock:

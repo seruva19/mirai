@@ -896,7 +896,7 @@ retain the yielded list. The limit counts field-row pairs and raises
 `OverflowError` on overflow. Records contain opaque field IDs, sizes and
 group indices. Treat routing information as private.
 
-For demand-side accounting with host-backed reads, use the same module:
+For demand-side accounting with host-backed or GDS reads, use the same module:
 
 ```python
 from mirai.core.models.compressed_weights.packed.packed_trace import (
@@ -925,7 +925,13 @@ under their submission phase. Each executed host read batch has
 `host_warm=True` and lists missing rows only. Merged gaps still count
 towards storage traffic. These records count as prefetches and are excluded
 from demand lifetimes. Drain workers within the capture before summarizing.
-Unrelated threads and GDS are outside this scope. Compare isolated
+For GDS, `gds=True` marks direct requests. Each completed aligned window
+records its file offset, payload and storage size once, including windows
+split into multiple DMA operations. VRAM lookahead uses the same prefetch
+flag. GDS traffic does not count towards host-to-device copies. Exclude
+failed or cancelled waves from comparisons with reader counters, which
+can include partial completions. Unrelated threads are outside this scope.
+Compare isolated
 demand with reader snapshot deltas before interpreting mixed workloads.
 Each phase reports bytes relative to its distinct requested field rows.
 Decoded bytes count compressed sidecar pages only. Summarize separate

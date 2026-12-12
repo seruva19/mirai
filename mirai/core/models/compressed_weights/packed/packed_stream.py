@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from .packed_stream_layout import PackedTensorRegion
-from .packed_trace import _request, _row_observer, _run_read, _traffic, _upload, trace_warm_job, trace_warm_read
+from .packed_trace import (
+    _request, _row_observer, _run_read, _traffic, _upload, trace_prefetch, trace_warm_job, trace_warm_read,
+)
 from .packed_stream_layout import load_packed_regions
 from .packed_stream_layout import load_packed_shard_replicas
 from .packed_stream_layout import load_replica_io_plan
@@ -859,8 +861,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 elif self._gds_batch_depth:
                     transfers = self._read_gds_run_batch(str(key), runs, target)
                 else:
+                    read = self._read_slice_run_to_device
+                    if (request := _request.get()) is not None:
+                        read = partial(_run_read, request, read)
                     futures = [
-                        self._executor.submit(self._read_slice_run_to_device, str(key), start, count, target)
+                        self._executor.submit(read, str(key), start, count, target)
                         for start, count in runs
                     ]
                     transfers = [future.result() for future in futures]
@@ -2031,7 +2036,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 return False
             if self._warm_executor is None:
                 self._warm_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mirai-packed-warm")
-            self._warm_future = self._warm_executor.submit(trace_warm_job(job) if self._gds is None else job)
+            self._warm_future = self._warm_executor.submit(trace_warm_job(job))
             self._warm_submitted += 1
             return True
 
@@ -2138,10 +2143,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if nbytes > self._gds.slot_bytes:
                 continue
             try:
+                loader = partial(self._load_gds_lookahead, key, indices, target, stream, nbytes, generation=generation)
                 cache.submit_lookahead(
-                    (key, indices), load_into=partial(
-                        self._load_gds_lookahead, key, indices, target, stream, nbytes, generation=generation,
-                    ),
+                    (key, indices), load_into=trace_prefetch(self, key, indices, target, loader),
                 )
             except _SpeculationCancelled:
                 return

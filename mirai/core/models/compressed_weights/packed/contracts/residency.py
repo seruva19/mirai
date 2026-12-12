@@ -654,6 +654,7 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
         import threading
 
         from mirai.core.models.compressed_weights.packed.packed_stream_gds import KvikioGdsReader, _GdsSlot
+        from mirai.core.models.compressed_weights.packed.packed_trace import _run_read
 
         reader = KvikioGdsReader.__new__(KvikioGdsReader)
         reader._closed = False
@@ -699,10 +700,12 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
         ), mock.patch("torch.empty", side_effect=lambda size, **_: empty(size, dtype=torch.uint8)) as allocate, mock.patch(
             "torch.cuda.Event", return_value=ready,
         ), mock.patch("torch.cuda.current_stream", return_value=consumer):
-            result = reader.read_device("shard", offset=4093, nbytes=12, device="cuda:0")
+            trace = mock.Mock()
+            result = _run_read(trace, lambda: reader.read_device("shard", offset=4093, nbytes=12, device="cuda:0"))
             second = reader.read_device("shard", offset=4093, nbytes=12, device="cuda:0")
             borrowed = reader.read_device("shard", offset=4093, nbytes=12, device="cuda:0", destination=destination)
             allocate.assert_called_once()
+            trace.read.assert_called_once_with("shard", 0, 12, 8192, mock.ANY)
         torch.testing.assert_close(result.tensor, torch.arange(4093, 4105).to(torch.uint8))
         torch.testing.assert_close(second.tensor, torch.arange(4100, 4112).to(torch.uint8))
         self.assertEqual(pointers[0], pointers[1])

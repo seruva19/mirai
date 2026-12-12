@@ -19,6 +19,10 @@ _request = ContextVar("packed_request", default=None)
 _phase = ContextVar("packed_phase", default=("other", -1, -1))
 
 
+class PackedTraceOverflow(OverflowError):
+    """A diagnostic limit was reached during a packed read."""
+
+
 @dataclass
 class _TraceScope:
     callback: Any
@@ -146,6 +150,7 @@ class PackedRequest:
     ready: Any = data_field(default=None, repr=False)
     prefetch: bool = False
     host_warm: bool = False
+    gds: bool = False
 
     @property
     def storage_bytes(self):
@@ -218,12 +223,12 @@ def trace_prefetch(reader, key, rows, target, loader):
         return loader
     origin = _phase.get()
 
-    def run():
+    def run(*args):
         acquire = scope.callback
         if acquire is None:
-            return loader()
+            return loader(*args)
         with acquire(reader, (key,), rows, target, origin=origin) as record:
-            result = loader()
+            result = loader(*args)
             record.ready = getattr(result, "ready", None)
             return result
 
@@ -251,9 +256,9 @@ def capture_packed_traffic(
         nonlocal remaining_reads, overflow
         with lock:
             if not remaining_reads:
-                if record.host_warm:
+                if record.host_warm or (record.gds and record.prefetch):
                     overflow = "max_reads"
-                raise OverflowError("Packed traffic trace exceeds max_reads.")
+                raise PackedTraceOverflow("Packed traffic trace exceeds max_reads.")
             remaining_reads -= 1
             record.reads.append(read)
 
@@ -263,10 +268,8 @@ def capture_packed_traffic(
     def reserve(reader, keys, indices, origin, host_warm):
         nonlocal remaining, overflow
 
-        if reader._gds is not None:
-            raise ValueError("Packed traffic capture requires a staged reader.")
         if len(keys) * len(indices) > remaining:
-            if host_warm:
+            if host_warm or (reader._gds is not None and origin is not None):
                 overflow = "max_rows"
             raise OverflowError("Packed traffic trace exceeds max_rows.")
         remaining -= len(keys) * len(indices)
@@ -279,6 +282,7 @@ def capture_packed_traffic(
         demand = PackedDemand(tuple(sizes), reader._normalize_indices(keys[0], indices))
         record = PackedRequest(
             len(records), *(origin or _phase.get()), demand, time.perf_counter_ns(), prefetch=origin is not None,
+            gds=reader._gds is not None,
         )
         records.append(record)
         return record, local

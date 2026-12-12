@@ -138,6 +138,63 @@ def _mapping(
     return mapping, backend, tensor
 
 
+@pytest.mark.parametrize("include", [False, True])
+def test_gds_trace_accounts_aligned_waves_and_lookahead_hits(tmp_path, include):
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        capture_packed_traffic, packed_phase, summarize_packed_traffic,
+    )
+
+    reader, backend, source = _mapping(tmp_path, batch_depth=2, lookahead_slots=2)
+    with reader:
+        before = reader.snapshot()
+        with capture_packed_traffic(max_rows=8, include_prefetch=include) as records:
+            with packed_phase("forward", 1, 0), reader.borrow_packed_fields(
+                ["experts"], [4, 0, 2, 4], device="cpu",
+            ) as fields:
+                assert torch.equal(fields[0], source[[4, 0, 2, 4]])
+            with packed_phase("replay", 2, 1):
+                assert reader.warm_expert_cache({"experts": [3, 1]})
+            reader._warm_future.result(timeout=5)
+            with packed_phase("backward", 1, 1), reader.borrow_packed_fields(
+                ["experts"], [1, 3], device="cpu",
+            ) as fields:
+                assert torch.equal(fields[0], source[[1, 3]])
+        after = reader.snapshot()
+        totals = summarize_packed_traffic(records)
+        assert all(r.gds and not r.host_warm and r.h2d_bytes == 0 for r in records)
+        assert len(records[0].reads) == 3 and not records[-1].reads
+        assert totals["backward"].storage_bytes == 0
+        assert after["gds_vram_lookahead_hits"] == 1
+        assert ("replay" in totals) == include
+        ops = [op for wave in backend.submissions for op in wave]
+        reads = [read for record in records for read in record.reads]
+        assert [(r.offset, r.storage_bytes) for r in reads] == [(o.file_offset, o.size) for o in ops[:len(reads)]]
+        if include:
+            assert totals["replay"].prefetches == 1 and totals["replay"].prefetched_storage_bytes > 0
+            assert sum(r.storage_bytes for r in reads) == after["storage_read_bytes"] - before["storage_read_bytes"]
+            assert sum(r.payload_bytes for r in reads) == after["gds_requested_bytes"]
+            assert sum(r.storage_bytes - r.payload_bytes for r in reads) == after["gds_overread_bytes"] > 0
+
+
+def test_gds_trace_overflow_releases_completed_slots(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
+
+    reader, backend, source = _mapping(tmp_path, batch_depth=2, lookahead_slots=1)
+    with reader:
+        with pytest.raises(OverflowError, match="max_reads"), capture_packed_traffic(max_rows=2, max_reads=1):
+            with reader.borrow_packed_fields(["experts"], [0, 2], device="cpu"):
+                pass
+        with pytest.raises(OverflowError, match="max_reads"), capture_packed_traffic(
+            max_rows=2, max_reads=1, include_prefetch=True,
+        ):
+            assert reader.warm_expert_cache({"experts": [0, 2]})
+            reader._warm_future.result(timeout=5)
+        assert not backend._pending
+        assert all(not slot.busy for slot in reader._gds._slots)
+        with reader.borrow_packed_fields(["experts"], [0, 2], device="cpu") as fields:
+            assert torch.equal(fields[0], source[[0, 2]])
+
+
 def test_batched_gds_reads_split_waves_and_match_exact_payloads(tmp_path) -> None:
     mapping, backend, source = _mapping(tmp_path, batch_depth=2)
     try:
