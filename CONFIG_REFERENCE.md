@@ -7111,6 +7111,12 @@ Without a valid library, or on a host whose cuFile driver cannot open the requir
 
 Experimental cross-block device-memory lookahead for explicit GDS packed streaming. `0` is fully disabled, allocates no lookahead slots, and makes cache warm-up offers inert. Positive values bound speculative device transfers in generation-checked slots. Demand reads take priority, stale leases fail explicitly, pending speculative work is cancellable, and shutdown drains the cache without transferring ownership to callers. Lookahead is advisory: misses use the ordinary demand read and tensor values are unchanged.
 
+With lookahead enabled, a demand for the same field and sorted unique expert
+IDs can wait up to 10 ms for a pending transfer to publish its readiness event.
+Unrelated misses bypass this wait. A failed or late prediction falls back to the
+ordinary demand path. The snapshot reports successful joins and timeouts in
+`gds_vram_lookahead_joins` and `gds_vram_lookahead_timeouts`.
+
 ### `packed_stream_gds_allow_compat`
 
 - **Type:** bool

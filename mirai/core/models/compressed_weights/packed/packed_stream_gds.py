@@ -27,6 +27,8 @@ from .fixed_cuda_arena import ArenaGenerationMismatchError, ArenaSlotLease, Fixe
 
 
 _GDS_OPEN_LOCK = threading.Lock()
+_DEMAND_JOIN_SECONDS = 0.010
+_LOOKAHEAD_COUNTERS = ("hits", "misses", "evictions", "cancels", "dropped_busy", "joins", "timeouts")
 # A reader can be collected while cuFile still owns its destination pointers.
 _GDS_DMA_QUARANTINE: list[tuple[Any, ...]] = []
 _NATIVE_REQUIRED = (
@@ -244,6 +246,7 @@ class _LookaheadEntry:
     transfer: PackedCudaTransfer | None = None
     demand_lease: GdsLookaheadLease | None = None
     pending_consumer: Any | None = None
+    waiters: int = 0
 
 
 class GdsVramLookaheadCache:
@@ -262,7 +265,7 @@ class GdsVramLookaheadCache:
         self._closed = False
         self._clearing = False
         self._demand = 0
-        self._stats = dict.fromkeys(("hits", "misses", "evictions", "cancels", "dropped_busy"), 0)
+        self._stats = dict.fromkeys(_LOOKAHEAD_COUNTERS, 0)
 
     def _remove(self, key: Hashable) -> None:
         entry = self._entries.pop(key)
@@ -271,9 +274,9 @@ class GdsVramLookaheadCache:
         finally:
             self._drained.notify_all()
 
-    def _evict_idle(self) -> bool:
+    def _evict_idle(self, *, preserve_waiters: bool = True) -> bool:
         for key, entry in self._entries.items():
-            if entry.state == "ready":
+            if entry.state == "ready" and not (preserve_waiters and entry.waiters):
                 self._remove(key)
                 self._stats["evictions"] += 1
                 return True
@@ -321,12 +324,34 @@ class GdsVramLookaheadCache:
                 else:
                     entry.transfer = transfer
                     entry.state = "ready"
+                    self._drained.notify_all()
         return transfer is not None and not entry.cancelled.is_set()
 
     def acquire_demand(self, key: Hashable) -> tuple[Any, Any, GdsLookaheadLease] | None:
-        with self._lock:
+        with self._drained:
             entry = self._entries.get(key)
-            if self._closed or self._clearing or entry is None or entry.state != "ready":
+            if self._closed or self._clearing or entry is None or entry.cancelled.is_set():
+                self._stats["misses"] += 1
+                return None
+            joining = entry.state == "pending"
+            if joining:
+                # Only wait on the exact producer already holding a slot. The condition
+                # releases the cache lock while the producer submits and publishes.
+                entry.waiters += 1
+                try:
+                    completed = self._drained.wait_for(
+                        lambda: self._closed or self._clearing or entry.cancelled.is_set()
+                        or self._entries.get(key) is not entry or entry.state not in ("pending", "pinned"),
+                        timeout=_DEMAND_JOIN_SECONDS,
+                    )
+                finally:
+                    entry.waiters -= 1
+                if not completed:
+                    self._stats["timeouts"] += 1
+                    if not entry.waiters and entry.state == "pending":
+                        self._cancel(entry)
+            if (self._closed or self._clearing or entry.cancelled.is_set()
+                    or self._entries.get(key) is not entry or entry.state != "ready"):
                 self._stats["misses"] += 1
                 return None
             if entry.arena_lease is not None:
@@ -336,6 +361,7 @@ class GdsVramLookaheadCache:
             entry.state = "pinned"
             self._entries[key] = self._entries.pop(key)
             self._stats["hits"] += 1
+            self._stats["joins"] += int(joining)
             return entry.transfer.tensor, entry.transfer.ready, lease
 
     def release_slot(self, slot_lease: GdsLookaheadLease, *, quarantine: Any | None = None) -> None:
@@ -357,16 +383,23 @@ class GdsVramLookaheadCache:
             for entry in self._entries.values():
                 if entry.state == "pinned":
                     entry.cancelled.set()
+            self._drained.notify_all()
 
-    def reclaim_for_demand(self, count: int = 1) -> None:
+    def _cancel(self, entry):
+        entry.cancelled.set()
+        self._stats["cancels"] += 1
+        self._stats["evictions"] += 1
+        self._drained.notify_all()
+
+    def reclaim_for_demand(self, count: int = 1, *, preserve_waiters: bool = False) -> None:
         with self._lock:
             for entry in self._entries.values():
+                if preserve_waiters and entry.waiters:
+                    continue
                 if entry.state == "pending" and not entry.cancelled.is_set():
-                    entry.cancelled.set()
-                    self._stats["cancels"] += 1
-                    self._stats["evictions"] += 1
+                    self._cancel(entry)
             for _ in range(count):
-                if not self._evict_idle():
+                if not self._evict_idle(preserve_waiters=preserve_waiters):
                     break
 
     def note_busy(self) -> None:
@@ -377,7 +410,7 @@ class GdsVramLookaheadCache:
     def prioritize_demand(self):
         with self._lock:
             self._demand += 1
-            self.reclaim_for_demand(count=0)
+            self.reclaim_for_demand(count=0, preserve_waiters=True)
         try:
             yield
         finally:
@@ -1141,7 +1174,7 @@ class KvikioGdsReader:
         lookahead = self._lookahead
         lookahead_stats = lookahead.snapshot() if lookahead is not None else {
             f"gds_vram_lookahead_{name}": self._lookahead_slots if name == "slots" else 0
-            for name in ("slots", "hits", "misses", "evictions", "cancels", "dropped_busy", "active_slots")
+            for name in ("slots", *_LOOKAHEAD_COUNTERS, "active_slots")
         }
         with self._stats_lock:
             return {

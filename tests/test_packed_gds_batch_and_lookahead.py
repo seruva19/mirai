@@ -478,6 +478,50 @@ def test_gds_vram_lookahead_warm_hit_and_clean_close(tmp_path) -> None:
         mapping.close()
 
 
+@pytest.mark.parametrize("outcome", ["join", "failure", "timeout"])
+def test_gds_demand_joins_matching_pending_transfer_or_retries(tmp_path, monkeypatch, outcome):
+    mapping, backend, source = _mapping(tmp_path, batch_depth=2, lookahead_slots=1)
+    with mapping:
+        mapping.get_slices_to_device("experts", [0], device="cpu")
+        cache = mapping._gds.lookahead_cache(torch.device("cpu"), None)
+        before = len(backend.submissions)
+        started, resume = threading.Event(), threading.Event()
+        original = mapping._load_gds_lookahead
+        wait = cache._drained.wait
+
+        def delayed(*args, **kwargs):
+            started.set()
+            assert resume.wait(3)
+            if outcome == "failure":
+                raise OSError("speculative transfer failed")
+            return original(*args, **kwargs)
+
+        def release_producer(timeout=None):
+            if outcome != "timeout":
+                resume.set()
+            return wait(timeout)
+
+        if outcome != "timeout":
+            monkeypatch.setattr(packed_stream_gds, "_DEMAND_JOIN_SECONDS", 2.0, raising=False)
+        monkeypatch.setattr(cache._drained, "wait", release_producer)
+        monkeypatch.setattr(mapping, "_load_gds_lookahead", delayed)
+        assert mapping.warm_expert_cache({"experts": [3, 1]})
+        try:
+            assert started.wait(3)
+            actual = mapping.get_slices_to_device("experts", [3, 1, 3], device="cpu")
+            torch.testing.assert_close(actual, source[[3, 1, 3]], rtol=0, atol=0)
+        finally:
+            resume.set()
+        mapping._warm_future.result(timeout=5)
+        stats = mapping.snapshot()
+        assert len(backend.submissions) == before + 1
+        assert stats["gds_vram_lookahead_hits"] == int(outcome == "join")
+        assert stats["gds_vram_lookahead_joins"] == int(outcome == "join")
+        assert stats["gds_vram_lookahead_timeouts"] == int(outcome == "timeout")
+        assert stats["speculative_warm_failed"] == int(outcome == "failure")
+        assert stats["gds_vram_lookahead_cancels"] == int(outcome == "timeout")
+
+
 def test_gds_invalidation_cancels_running_lookahead(tmp_path, monkeypatch):
     import threading
 
@@ -578,6 +622,67 @@ def test_lookahead_cache_generation_lru_busy_and_close_contracts() -> None:
     with cache.prioritize_demand():
         assert cache.submit_lookahead("busy", lambda: PackedCudaTransfer(torch.tensor([3], dtype=torch.uint8), None)) is False
     assert cache.snapshot()["gds_vram_lookahead_dropped_busy"] >= 1
+    cache.close()
+    assert cache.snapshot()["gds_vram_lookahead_active_slots"] == 0
+
+
+@pytest.mark.parametrize("action", ["unrelated", "invalidate_pending", "invalidate_ready"])
+def test_gds_join_protects_only_live_generation(monkeypatch, action):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache = GdsVramLookaheadCache(1)
+    started, waiting, resume = threading.Event(), threading.Event(), threading.Event()
+    wait = cache._drained.wait
+    monkeypatch.setattr(packed_stream_gds, "_DEMAND_JOIN_SECONDS", 3.0)
+
+    def observe(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    def producer():
+        started.set()
+        assert resume.wait(5)
+        return PackedCudaTransfer("old", None)
+
+    monkeypatch.setattr(cache._drained, "wait", observe)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            offered = pool.submit(cache.submit_lookahead, "w", producer)
+            assert started.wait(2)
+            demand = pool.submit(cache.acquire_demand, "w")
+            assert waiting.wait(2)
+            if action == "invalidate_pending":
+                cache.invalidate()
+                assert demand.result(timeout=2) is None
+                resume.set()
+                assert not offered.result(timeout=2)
+            else:
+                with cache.prioritize_demand():
+                    assert cache.snapshot()["gds_vram_lookahead_cancels"] == 0
+                # Interleave eviction with publication before the waiter can reacquire the lock.
+                notify = cache._drained.notify_all
+
+                def interleave():
+                    monkeypatch.setattr(cache._drained, "notify_all", notify)
+                    notify()
+                    assert not cache.submit_lookahead("other", lambda: PackedCudaTransfer("other", None))
+                    if action == "invalidate_ready":
+                        cache.invalidate()
+                        assert cache.submit_lookahead("w", lambda: PackedCudaTransfer("replacement", None))
+
+                monkeypatch.setattr(cache._drained, "notify_all", interleave)
+                resume.set()
+                assert offered.result(timeout=2)
+                hit = demand.result(timeout=2)
+                if action == "invalidate_ready":
+                    assert hit is None
+                    hit = cache.acquire_demand("w")
+                    assert hit[0] == "replacement"
+                else:
+                    assert hit[0] == "old"
+                cache.release_slot(hit[2])
+        finally:
+            resume.set()
     cache.close()
     assert cache.snapshot()["gds_vram_lookahead_active_slots"] == 0
 
