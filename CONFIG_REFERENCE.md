@@ -3457,7 +3457,9 @@ the current layer only and requires the default value.
 Integer MiB, default `0` (disabled). In layerwise `stream_disk` mode, keep
 immutable packed field batches on the consumer device for the current layer
 when no union prefetch was submitted. Subsets and permutations reuse the
-same storage on the same stream. The cap covers retained payload only.
+same storage on the same stream. When a batch spans several retained groups,
+only missing rows are fetched and a gather restores request order, including
+duplicate IDs. The cap covers retained payload only.
 With a host slice cache, pinned staging and no prefetch ring, batches up to
 32 MiB can share a single aligned device allocation. The cap then includes
 padding. Allow extra headroom for staging, gathers and allocator rounding.

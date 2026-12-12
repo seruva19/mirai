@@ -297,7 +297,15 @@ class _LayerPackedRows:
     def __init__(self, budget):
         self.remaining = budget
         self.batches = {}
+        self.owners = {}
         self.hits = self.saved_bytes = 0
+
+    def _remember(self, key, rows, owned, size):
+        batches = self.batches.setdefault(key, [])
+        positions = {row: i for i, row in enumerate(rows)}
+        self.owners.setdefault(key, {}).update(dict.fromkeys(positions, len(batches)))
+        batches.append((rows, positions, owned))
+        self.remaining -= size
 
     @contextmanager
     def borrow(self, reader, keys, indices, device):
@@ -305,9 +313,11 @@ class _LayerPackedRows:
         stream = torch.cuda.current_stream(target) if target.type == "cuda" else None
         key = (reader._cache_epoch, keys, target, stream)
         rows = reader._normalize_indices(keys[0], indices)
-        for original, positions, tensors in self.batches.get(key, ()):
-            if not all(i in positions for i in rows):
-                continue
+        batches = self.batches.get(key, ())
+        owners = self.owners.get(key, {})
+        owner = owners.get(rows[0])
+        if owner is not None and all(owners.get(i) == owner for i in rows):
+            original, positions, tensors = batches[owner]
             if rows == original:
                 values = tensors
             else:
@@ -323,13 +333,56 @@ class _LayerPackedRows:
             self.saved_bytes += sum(t.numel() * t.element_size() for t in values)
             yield values
             return
+        if batches:
+            missing = {}
+            parts = []
+            grouped = {}
+            for j, row in enumerate(rows):
+                group = owners.get(row)
+                if group is None:
+                    missing.setdefault(row, len(missing))
+                else:
+                    grouped.setdefault(group, []).append(j)
+            for group, matched in grouped.items():
+                _, positions, tensors = batches[group]
+                parts.append((matched, [positions[rows[j]] for j in matched], tensors))
+            if parts:
+                with ExitStack() as stack:
+                    reused = sum(len(dst) for dst, _, _ in parts)
+                    if missing:
+                        fresh = stack.enter_context(self._miss(reader, key, tuple(missing), stream, target, keys))
+                        dst = [j for j, row in enumerate(rows) if row in missing]
+                        parts.append((dst, [missing[rows[j]] for j in dst], fresh))
+                    values = self._assemble(parts, len(rows), target)
+                    self.hits += 1
+                    self.saved_bytes += sum(t.numel() * t.element_size() // len(rows) for t in values) * reused
+                yield values
+                return
+        with self._miss(reader, key, rows, stream, target, keys) as values:
+            yield values
+
+    @staticmethod
+    def _assemble(parts, count, target):
+        outputs = [
+            torch.empty((count, *t.shape[1:]), dtype=t.dtype, device=target)
+            for t in parts[0][2]
+        ]
+        for dst, src, fields in parts:
+            indices = torch.tensor([dst, src], dtype=torch.long, device="cpu", pin_memory=target.type == "cuda")
+            write, read = indices.to(target, non_blocking=True).unbind()
+            for out, tensor in zip(outputs, fields, strict=True):
+                # Byte copies also support packed dtypes without arithmetic kernels.
+                source = tensor.contiguous().reshape(len(tensor), -1).view(torch.uint8)
+                out.reshape(count, -1).view(torch.uint8).index_copy_(0, write, source.index_select(0, read))
+        return outputs
+
+    @contextmanager
+    def _miss(self, reader, key, rows, stream, target, keys):
         if stream is not None and len(keys) > 1:
             batch = reader._stage_owned_fields(keys, rows, target, stream, self.remaining)
             if batch is not None:
                 owned, size = batch
-                positions = {row: i for i, row in enumerate(rows)}
-                self.batches.setdefault(key, []).append((rows, positions, owned))
-                self.remaining -= size
+                self._remember(key, rows, owned, size)
                 yield owned
                 return
         with reader._borrow_fields_uncached(keys, rows, device=target) as values:
@@ -337,9 +390,7 @@ class _LayerPackedRows:
             if 0 < size <= self.remaining:
                 # Arena views expire as soon as the source lease exits.
                 owned = [t.detach().clone(memory_format=torch.contiguous_format) for t in values]
-                positions = {row: i for i, row in enumerate(rows)}
-                self.batches.setdefault(key, []).append((rows, positions, owned))
-                self.remaining -= size
+                self._remember(key, rows, owned, size)
             yield values
 
 
@@ -356,6 +407,7 @@ def reuse_packed_rows(capacity_bytes: int):
     finally:
         _layer_rows.reset(token)
         cache.batches.clear()
+        cache.owners.clear()
 
 
 class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):

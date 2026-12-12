@@ -399,6 +399,34 @@ def test_owned_slab_combines_fields_and_accounts_for_alignment(tmp_path):
         assert reader.snapshot()["h2d_bytes"] == 40
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_partial_hits_read_only_new_rows_and_reassemble_across_batches(tmp_path, device, monkeypatch):
+    from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
+
+    path = tmp_path / "overlap.safetensors"
+    fields = {"w": torch.arange(24, dtype=torch.uint8).view(6, 4), "scale": torch.arange(6).float()}
+    save_file(fields, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=512, cache_expert_slices=True, staging_capacity_bytes=4096,
+    ) as reader, reuse_packed_rows(256) as cache:
+        reads = []
+        original = reader._host_expert_slice_tensors
+
+        def capture(key, ids):
+            reads.append((key, tuple(ids)))
+            return original(key, ids)
+
+        monkeypatch.setattr(reader, "_host_expert_slice_tensors", capture)
+        for ids in ([0, 3], [3, 5, 5, 0], [5, 0, 2, 3], [2, 5, 0, 2]):
+            with reader.borrow_packed_fields(tuple(fields), ids, device=device) as values:
+                for actual, expected in zip(values, fields.values(), strict=True):
+                    assert torch.equal(actual.cpu(), expected[ids])
+        assert cache.hits == 3 and cache.saved_bytes == 9 * 8
+        for field in fields:
+            assert [ids for key, ids in reads if key == field] == [(0, 3), (5,), (2,)]
+
+
 def test_backward_byte_limit_prices_variable_fields_and_prioritizes_nearest(tmp_path):
     from mirai.core.moe.runtime.training_prefetch import BackwardExpertOraclePrefetcher
 
