@@ -598,6 +598,28 @@ class PackedDemand:
 
 
 @contextmanager
+def capture_unique_packed_bytes(totals: list[int], layer: int):
+    """Count distinct logical packed rows during one no-grad forward layer."""
+    parent = _row_observer.get()
+    seen = defaultdict(set)
+
+    def observe(reader, keys, indices):
+        if parent is not None and parent.callback is not None:
+            parent.callback(reader, keys, indices)
+        rows = reader._normalize_indices(keys[0], indices)
+        for key in keys:
+            known = seen[reader._cache_epoch, key]
+            before = len(known)
+            known.update(rows)
+            if len(known) != before:
+                region = reader._region(key)
+                totals[layer] += (len(known) - before) * (region.nbytes // region.shape[0])
+
+    with _capture_scope(_row_observer, observe):
+        yield
+
+
+@contextmanager
 def capture_packed_demand(*, max_rows: int) -> Iterator[list[PackedDemand]]:
     """Capture logical borrows, including grouped autograd workers, without tensor contents."""
 

@@ -3186,7 +3186,9 @@ def test_contextual_layerwise_probe_keeps_microbatches_separate_and_skips_replay
     ("first_use", True),
 ])
 def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path, policy, head):
-    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic, packed_phase
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        capture_packed_traffic, capture_unique_packed_bytes, packed_phase, summarize_packed_traffic,
+    )
     from types import SimpleNamespace
 
     from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
@@ -3252,7 +3254,8 @@ def test_window_prefetch_uses_native_packed_routes_without_changing_training_mat
         with adapter.enter_layer_residency(0), capture_packed_traffic(max_rows=8192) as events:
             reader._warm_future.result(timeout=5)
             assert reader.snapshot()["speculative_warm_submitted"] == 2
-            with torch.no_grad(), packed_phase("forward", 0, 0):
+            packed_bytes = [0, 0]
+            with torch.no_grad(), packed_phase("forward", 0, 0), capture_unique_packed_bytes(packed_bytes, 0):
                 actual, route = adapter.forward_layer(0, rows, cond, record_routing=True)
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
             with packed_phase("replay", 0, 0):
@@ -3265,6 +3268,8 @@ def test_window_prefetch_uses_native_packed_routes_without_changing_training_mat
         assert len(route.trace_route_ids) == 1
         assert {event.route_id for event in events} == set(route.trace_route_ids)
         assert {event.phase for event in events} == {"forward", "replay", "backward"}
+        assert packed_bytes == [summarize_packed_traffic(events)["forward"].unique_bytes, 0]
+        assert packed_bytes[0] > 0
         stats = adapter.window_prefetch_metrics()
         assert 0 < stats["window_prefetch_matched_groups"] == stats["window_prefetch_first_microbatch_groups"]
         adapter.finish_window_forward(False)

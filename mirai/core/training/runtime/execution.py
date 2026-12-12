@@ -162,6 +162,7 @@ def accumulate_training_gradients(
         adapter = build_adapter(trainer) if callable(build_adapter) else None
         if adapter is None:
             raise ValueError("The active model family does not support training.grad_accum_schedule='layerwise'.")
+        read_cost = getattr(config_training, "layerwise_replay_read_ms_per_mib", 0.0)
 
         def check_diagnostics(diagnostics: Any) -> dict[str, Any]:
             guard = enforce_expert_touch_guard(
@@ -191,6 +192,7 @@ def accumulate_training_gradients(
                             auto_window=bool(getattr(config_training, "layerwise_auto_window", False)),
                             checkpoint_interval=int(getattr(config_training, "layerwise_checkpoint_interval", 1)),
                             replay_costs_ms=tuple(getattr(config_training, "layerwise_replay_costs_ms", ())),
+                            replay_read_ms_per_mib=read_cost,
                             pinned_boundary_layers=int(getattr(config_training, "layerwise_pinned_boundary_layers", -1)),
                             skip_frozen_prefix=bool(getattr(config_training, "layerwise_skip_frozen_prefix", False)),
                             backward_oracle_lookahead=int(getattr(config_training, "layerwise_backward_lookahead", 1)),
@@ -198,6 +200,7 @@ def accumulate_training_gradients(
                             rng_mode=str(getattr(config_training, "layerwise_rng_mode", "strict_rng_free")),
                             scoped_weight_borrow=bool(getattr(config_training, "layerwise_scoped_weight_borrow", False)),
                         ),
+                        previous_replay_bytes=getattr(pipeline, "_layerwise_replay_bytes", ()) if read_cost else (),
                         on_forward_started=on_forward_started,
                         on_forward_completed=on_forward_completed,
                         on_backward_started=on_backward_started,
@@ -220,6 +223,8 @@ def accumulate_training_gradients(
             for parameter in params:
                 parameter.grad = None
             raise
+        if read_cost and not non_finite_loss:
+            pipeline._layerwise_replay_bytes = tuple(last_metrics["diagnostics"]["layerwise_replay_packed_bytes"])
         return GradientAccumulationResult(last_metrics, 0, non_finite_loss=non_finite_loss)
 
     with training_paged_pool.step_scope() if training_paged_pool is not None else nullcontext():

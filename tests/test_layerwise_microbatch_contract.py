@@ -619,6 +619,87 @@ def test_layerwise_replay_avoids_expensive_layer():
     assert_parameter_gradients_equal(reference, candidate)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_replay_replans_distinct_packed_reads_across_windows_and_steps(tmp_path, device):
+    from safetensors.torch import save_file
+
+    from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_demand
+
+    path = tmp_path / "weights.safetensors"
+    save_file({"field": torch.arange(8 * 256, dtype=torch.float32).reshape(8, 256)}, path)
+    reference, candidate = make_model_pair(stochastic=True)
+    batches = [{k: v.to(device) for k, v in b.items()} for b in make_batches(4)]
+
+    class PackedAdapter(SyntheticLayerwiseAdapter):
+        def begin_window_forward(self, has_next):
+            self.expensive = 0 if has_next else 2
+
+        def forward_layer(self, layer, *args, **kwargs):
+            if kwargs.get("record_routing"):
+                ids = [*range(8), -1] if layer == self.expensive else [0]
+                with reader.borrow_packed_fields(["field"], ids, device="cpu"):
+                    pass
+            return super().forward_layer(layer, *args, **kwargs)
+
+    def trainer_for(model, rate):
+        cfg = TrainingConfig.from_dict({
+            "training": {
+                "grad_accum_schedule": "layerwise", "gradient_accumulation": 4,
+                "layerwise_microbatch_window": 2, "layerwise_checkpoint_interval": 2,
+                "layerwise_rng_mode": "per_microbatch_fork", "layerwise_replay_costs_ms": [1] * 4,
+                "layerwise_replay_read_ms_per_mib": rate,
+            },
+            "memory": {
+                "weight_residency_strategy": "stream_disk", "packed_state_preload": "off",
+                "frozen_weight_packed_state_path": "./weights",
+            },
+        })
+
+        def build(_):
+            adapter = PackedAdapter(model.to(device))
+            adapter.prologue_device = torch.device(device)
+            return adapter
+
+        return make_execution_trainer(cfg, SimpleNamespace(build_layerwise_microbatch_adapter=build))
+
+    def run(trainer, model):
+        zero_grads(model)
+        torch.manual_seed(123)
+        with capture_packed_demand(max_rows=48) as demands:
+            result = accumulate_training_gradients(
+                trainer=trainer, grad_accum=4, build_batch=batches.__getitem__,
+                params=model.trainable_parameters(), gradient_cpu_offload=False,
+            )
+        assert not result.non_finite_loss and len(demands) == 16
+        return result.last_metrics, torch.rand(8, device=device)
+
+    baseline = trainer_for(reference, 0)
+    adaptive = trainer_for(candidate, 1024)
+    with StreamingPackedTensorMapping(path) as reader:
+        for first in ([0, 2], [0, 3]):
+            expected, rng = run(baseline, reference)
+            actual, observed = run(adaptive, candidate)
+            assert torch.equal(rng, observed)
+            assert expected["loss_values"] == actual["loss_values"]
+            assert_parameter_gradients_equal(reference, candidate)
+            stats = actual["diagnostics"]
+            assert stats["layerwise_window_checkpoints"] == [first, [0, 1]]
+            assert stats["layerwise_replay_packed_bytes"] == [1024, 1024, 8192, 1024]
+            assert stats["layerwise_peak_boundary_host_bytes"] == expected["diagnostics"]["layerwise_peak_boundary_host_bytes"]
+            assert "layerwise_window_checkpoints" not in expected["diagnostics"]
+            assert not hasattr(baseline.pipeline, "_layerwise_replay_bytes")
+        previous = adaptive.pipeline._layerwise_replay_bytes
+        batches[0]["x"].fill_(float("nan"))
+        failed = accumulate_training_gradients(
+            trainer=adaptive, grad_accum=4, build_batch=batches.__getitem__,
+            params=candidate.trainable_parameters(), gradient_cpu_offload=False,
+        )
+        assert failed.non_finite_loss and adaptive.pipeline._layerwise_replay_bytes is previous
+        assert all(p.grad is None for p in candidate.trainable_parameters())
+
+
 def test_packed_traffic_identifies_layerwise_phases_and_windows(tmp_path):
     from safetensors.torch import save_file
 

@@ -3467,6 +3467,23 @@ costs. Individual gaps may exceed the interval. This assumes additive costs
 and equal boundary sizes. Inspect `layerwise_host_checkpoints` for the chosen
 zero-based layer indices.
 
+### `layerwise_replay_read_ms_per_mib`
+
+Default `0.0` keeps the supplied replay costs fixed. A positive finite
+value requires `stream_disk` and populated `layerwise_replay_costs_ms`.
+Use compute-only costs in that list when enabling this option. Set the
+coefficient to the estimated exposed read time in milliseconds per MiB
+of distinct packed expert rows consumed by one forward window.
+
+The planner adds this cost using the previous window's demand for each
+eligible host layer. It uses only base costs for the first window on a new
+pipeline and carries the last successful step's byte counts into the next.
+Cache hits count toward logical demand. Physical storage traffic, overlap
+and compression depend on the backend, so calibrate the coefficient for
+the chosen cache and window size. The number of checkpoints stays fixed.
+Inspect `layerwise_window_checkpoints` for each window and
+`layerwise_replay_packed_bytes` for the final estimate in layer order.
+
 ### `layerwise_backward_lookahead`
 
 Positive integer, default `1`. Number of upcoming backward layers to offer

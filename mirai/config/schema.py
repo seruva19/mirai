@@ -547,6 +547,7 @@ class TrainingSection:
     layerwise_auto_window: bool = False
     layerwise_checkpoint_interval: int = 1
     layerwise_replay_costs_ms: list[float] = field(default_factory=list)
+    layerwise_replay_read_ms_per_mib: float = 0.0
     layerwise_pinned_boundary_layers: int = -1
     layerwise_skip_frozen_prefix: bool = False
     layerwise_packed_reuse_mib: int = 0
@@ -1900,6 +1901,7 @@ class TrainingConfig:
             "layerwise_auto_window",
             "layerwise_checkpoint_interval",
             "layerwise_replay_costs_ms",
+            "layerwise_replay_read_ms_per_mib",
             "layerwise_pinned_boundary_layers",
             "layerwise_skip_frozen_prefix",
             "layerwise_packed_reuse_mib",
@@ -2088,6 +2090,13 @@ class TrainingConfig:
         ):
             raise ConfigError("training.layerwise_replay_costs_ms requires a list of finite non-negative "
                               "numbers and a checkpoint interval above one when populated.")
+        replay_read = training_table.get("layerwise_replay_read_ms_per_mib", 0.0)
+        if (
+            type(replay_read) not in (int, float) or not math.isfinite(replay_read) or replay_read < 0
+            or (replay_read and not replay_costs)
+        ):
+            raise ConfigError("training.layerwise_replay_read_ms_per_mib requires a finite non-negative cost "
+                              "and populated layerwise_replay_costs_ms when enabled.")
         if type(pinned_layers) is not int or pinned_layers < -1 or (
             pinned_layers != -1 and grad_accum_schedule != "layerwise"
         ):
@@ -3897,6 +3906,7 @@ class TrainingConfig:
             layerwise_auto_window=auto_window,
             layerwise_checkpoint_interval=interval,
             layerwise_replay_costs_ms=[float(c) for c in replay_costs],
+            layerwise_replay_read_ms_per_mib=float(replay_read),
             layerwise_pinned_boundary_layers=pinned_layers,
             layerwise_skip_frozen_prefix=skip_prefix,
             layerwise_packed_reuse_mib=reuse_mib,
@@ -4876,6 +4886,8 @@ class TrainingConfig:
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
         if training.grad_accum_schedule == "layerwise":
+            if training.layerwise_replay_read_ms_per_mib and memory_cfg.weight_residency_strategy != "stream_disk":
+                raise ConfigError("training.layerwise_replay_read_ms_per_mib requires stream_disk.")
             if training.layerwise_window_prefetch_mib and (
                 memory_cfg.weight_residency_strategy != "stream_disk"
                 or not math.isfinite(memory_cfg.packed_stream_cache_gib)
