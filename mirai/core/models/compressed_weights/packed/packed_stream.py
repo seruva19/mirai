@@ -1597,21 +1597,21 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         runs = self._bounded_runs(key, missing)
         if not runs:
             return
+        budget = _MAX_RANGE_BYTES
+        if priority == "low":
+            budget = min(budget, max(self._cache.capacity_bytes // 2, 1))
         gap = getattr(self, "_expert_read_gap_bytes", 0)
         selected = None
         if gap and len(runs) > 1:
             plan = ExpertReadPlan.build(runs, row_bytes, gap)
-            if plan.extra_bytes:
+            if plan.extra_bytes and (priority != "low" or len(missing) * row_bytes + plan.extra_bytes <= budget):
                 selected = set(missing)
                 with self._stats_lock:
                     self._merged_requests += len(runs) - len(plan.runs)
                     self._merged_extra_bytes += plan.extra_bytes
                 runs = plan.runs
         # Limit the lifetime of the backing buffers while cloning independent cache rows.
-        budget = _MAX_RANGE_BYTES
-        if priority == "low":
-            budget = min(budget, max(self._cache.capacity_bytes // 2, 1))
-        elif getattr(self, "_backend", None) == "io_uring":
+        if priority != "low" and getattr(self, "_backend", None) == "io_uring":
             budget = sum(count for _, count in runs) * row_bytes
         begin = 0
         while begin < len(runs):
@@ -1808,6 +1808,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         """Offer one bounded, best-effort batch of speculative reads."""
         if not self._can_warm_expert_cache():
             return False
+        generation = self._cache.generation
         normalized = {
             key: tuple(sorted(set(self._normalize_indices(key, ids))))
             for key, ids in requests.items() if ids
@@ -1820,11 +1821,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             return False
         try:
             if track_sizes is None:
-                return self._offer_warm_job(lambda: self._warm_expert_cache(normalized))
+                return self._offer_warm_job(lambda: self._warm_expert_cache(normalized, generation=generation))
 
             def tracked():
                 with self._cache.track_backward_reads(track_sizes):
-                    self._warm_expert_cache(normalized)
+                    self._warm_expert_cache(normalized, generation=generation)
 
             return self._offer_warm_job(tracked)
         finally:
@@ -1847,7 +1848,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def _stage_warm_ids(self, key_to_device_ids: Mapping[str, Any]) -> bool:
         host_requests: dict[str, tuple[int, ...]] = {}
         device_copies: dict[int, tuple[Any, Any, Any, list[str]]] = {}
-        cuda_checked = False
+        generation = None
         for key, value in key_to_device_ids.items():
             if torch.is_tensor(value):
                 # All packed fields of a routed group can share one D2H copy.
@@ -1861,7 +1862,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 if ids.numel() == 0:
                     continue
                 if ids.device.type == "cuda":
-                    if not cuda_checked:
+                    if generation is None:
                         if not self._can_warm_expert_cache():
                             return False
                         with self._warm_lock:
@@ -1870,7 +1871,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                             if self._warm_future is not None and not self._warm_future.done():
                                 self._warm_dropped += 1
                                 return False
-                        cuda_checked = True
+                        generation = self._cache.generation
                     device = ids.device
                     compute_stream = torch.cuda.current_stream(device=device)
                     ready_on_compute = torch.cuda.Event()
@@ -1903,7 +1904,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     for key in keys:
                         requests[key] = tuple(sorted(set(self._normalize_indices(key, copied))))
             if requests:
-                self._warm_expert_cache(requests)
+                self._warm_expert_cache(requests, generation=generation)
 
         return self._offer_warm_job(load)
 
@@ -1953,19 +1954,27 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if generation is None:
                 generation = self._cache.generation
             for key, indices in requests.items():
-                if self._closed or not self._cache.enabled or generation != self._cache.generation:
-                    return
-                missing = tuple(
-                    index for index in indices
-                    if not self._cache.pending_or_cached(packed_stream_cache_key(key, (index,), access="slice"))
-                )
-                if not missing:
-                    continue
                 region = self._region(key)
                 row_bytes = max(region.nbytes // max(int(region.shape[0]), 1), 1)
-                for index, tensor in self._read_expert_rows(key, missing, row_bytes, priority="low"):
-                    cache_key = packed_stream_cache_key(key, (index,), access="slice")
-                    self._cache.put(cache_key, (tensor,), speculative=True, generation=generation)
+                # Bound even a single contiguous run. Recheck demand after each physical wave.
+                cursor = 0
+                while cursor < len(indices):
+                    capacity = self._cache.capacity_bytes
+                    if self._closed or not capacity or generation != self._cache.generation:
+                        return
+                    if row_bytes > capacity:
+                        break
+                    limit = max(1, min(_MAX_RANGE_BYTES, capacity // 2) // row_bytes)
+                    missing = tuple(
+                        index for index in indices[cursor:cursor + limit]
+                        if not self._cache.pending_or_cached(packed_stream_cache_key(key, (index,), access="slice"))
+                    )
+                    cursor += limit
+                    if not missing:
+                        continue
+                    for index, tensor in self._read_expert_rows(key, missing, row_bytes, priority="low"):
+                        cache_key = packed_stream_cache_key(key, (index,), access="slice")
+                        self._cache.put(cache_key, (tensor,), speculative=True, generation=generation)
         except Exception:
             # The demand path retries the read and owns error reporting for required weights.
             with self._warm_lock:

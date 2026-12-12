@@ -857,7 +857,11 @@ def test_async_warm_stages_shared_ids_once(tmp_path, monkeypatch):
             return original(device)
 
         monkeypatch.setattr(reader, "_warm_id_stream", stream)
-        monkeypatch.setattr(reader, "_warm_expert_cache", offered.append)
+        def capture(requests, *, generation):
+            assert generation == reader._cache.generation
+            offered.append(requests)
+
+        monkeypatch.setattr(reader, "_warm_expert_cache", capture)
         assert reader.warm_expert_cache_async_ids({"a": ids, "b": ids})
         reader._warm_future.result(timeout=5)
         assert len(streams) == 1
@@ -1212,6 +1216,80 @@ def test_demand_joins_only_current_disk_wave_and_retries_failed_reads(tmp_path, 
         assert reader.snapshot()["speculative_warm_joins"] == 1
         assert reader.snapshot()["speculative_warm_failed"] == int(fail)
         assert reader._warm_wave is None
+
+
+def test_queued_warm_job_cannot_repopulate_invalidated_cache(tmp_path):
+    import threading
+
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "queued.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=256, cache_expert_slices=True) as reader:
+        resume = threading.Event()
+        assert reader._offer_warm_job(lambda: None)
+        reader._warm_future.result(timeout=5)
+        blocker = reader._warm_executor.submit(resume.wait, 5)
+        try:
+            assert reader.warm_expert_cache({"w": [0, 1]})
+            reader.invalidate_cache()
+        finally:
+            resume.set()
+        assert blocker.result(timeout=5)
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["read_bytes"] == reader.snapshot()["cache_entries"] == 0
+        assert reader.snapshot()["speculative_warm_failed"] == 0
+        assert reader.warm_expert_cache({"w": [0, 1]})
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["read_bytes"] == 64
+        assert reader.snapshot()["cache_entries"] == 2
+
+
+@pytest.mark.parametrize("action", ["demand", "invalidate", "contiguous"])
+def test_warm_reads_recheck_demand_and_generation_between_waves(tmp_path, monkeypatch, action):
+    import threading
+
+    from mirai.core.models.compressed_weights.packed import packed_stream
+
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "waves.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=256, cache_expert_slices=True) as reader:
+        if action != "contiguous":
+            monkeypatch.setattr(packed_stream, "_MAX_RANGE_BYTES", 128)
+        started, resume = threading.Event(), threading.Event()
+        read = reader._read_slice_run_batch
+        waves = []
+
+        def delayed(key, batch, *, priority):
+            if priority == "low":
+                waves.append(tuple(batch))
+                started.set()
+                assert resume.wait(timeout=5)
+            return read(key, batch, priority=priority)
+
+        monkeypatch.setattr(reader, "_read_slice_run_batch", delayed)
+        assert reader.warm_expert_cache({"w": tuple(range(8))})
+        try:
+            assert started.wait(timeout=5)
+            if action == "invalidate":
+                reader.invalidate_cache()
+            elif action == "demand":
+                assert torch.equal(reader.get_slices_to_device("w", [4, 5], device="cpu"), source[[4, 5]])
+        finally:
+            resume.set()
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["speculative_warm_failed"] == 0
+        assert waves == {
+            "demand": [((0, 4),), ((6, 2),)],
+            "invalidate": [((0, 4),)],
+            "contiguous": [((0, 4),), ((4, 4),)],
+        }[action]
+        assert reader.snapshot()["read_bytes"] == (128 if action == "invalidate" else 256)
+        if action == "invalidate":
+            assert not reader.snapshot()["cache_entries"]
+        else:
+            assert torch.equal(reader.get_slices_to_device("w", list(range(8)), device="cpu"), source)
+            assert reader.snapshot()["read_bytes"] == 256
 
 
 def test_joint_budget_can_reclaim_warm_rows_during_read(tmp_path, monkeypatch):
