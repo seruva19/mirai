@@ -918,6 +918,15 @@ ranges for ordinary reads and physical sidecar pages for lossless reads.
 Storage bytes include reported alignment overhead. They count reader I/O,
 which can be served by the OS page cache.
 
+For MAGI-2 grouped execution, `route_id` identifies one top-k decision
+across token chunks, associated prefetches and grouped backward reads.
+During layerwise capture, `RoutingRecord.trace_route_ids` follows the
+order of `expert_indices`. Replaying that record during reconstruction
+or gradient computation preserves the IDs. IDs are local to the process.
+Reads outside a grouped decision, including forecasts for future layers,
+can have `route_id=None`. A new grouped call without a traced routing
+record receives a fresh ID.
+
 Layerwise calls label forward, checkpoint reconstruction, replay and
 backward, including grouped autograd workers carrying this scope. Set
 `include_prefetch=True` to include staged prefetch and host cache warm-up

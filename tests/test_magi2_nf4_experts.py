@@ -973,6 +973,7 @@ def test_layerwise_compact_route_replays_native_output_and_gradients(device, sco
     with torch.no_grad(), capture_route_histograms(bins=4, max_cells=4096) as hist, packed_phase("forward", 0, 2):
         _, routing = adapter.forward_layer(0, x, cond, record_routing=True)
     assert torch.equal(untraced.expert_indices[0], routing.expert_indices[0])
+    assert not untraced.trace_route_ids and not routing.trace_route_ids
     assert len(hist) == 1
     assert (hist[0].layer, hist[0].module, hist[0].microbatch, hist[0].timestep_bin) == (0, 0, 2, 3)
     for head, ids in enumerate(routing.expert_indices[0]):
@@ -3182,6 +3183,7 @@ def test_contextual_layerwise_probe_keeps_microbatches_separate_and_skips_replay
 
 @pytest.mark.parametrize("policy", ["first_use", "mass", "physical", "page_value", "coactivation"])
 def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path, policy):
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic, packed_phase
     from types import SimpleNamespace
 
     from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
@@ -3242,21 +3244,34 @@ def test_window_prefetch_uses_native_packed_routes_without_changing_training_mat
         adapter.prefetch_next_window()
         reader._warm_future.result(timeout=5)
         adapter.begin_window_forward(False)
-        with adapter.enter_layer_residency(0):
+        with adapter.enter_layer_residency(0), capture_packed_traffic(max_rows=8192) as events:
             reader._warm_future.result(timeout=5)
             assert reader.snapshot()["speculative_warm_submitted"] == 2
-            with torch.no_grad():
+            with torch.no_grad(), packed_phase("forward", 0, 0):
                 actual, route = adapter.forward_layer(0, rows, cond, record_routing=True)
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-            replay, _ = adapter.forward_layer(0, rows, cond, replay_routing=route)
+            with packed_phase("replay", 0, 0):
+                replay, _ = adapter.forward_layer(0, rows, cond, replay_routing=route)
             torch.testing.assert_close(replay, expected, atol=0, rtol=0)
             torch.testing.assert_close(
                 torch.autograd.grad(replay.square().mean(), rows)[0],
                 torch.autograd.grad(expected.square().mean(), rows)[0], atol=0, rtol=0,
             )
+        assert len(route.trace_route_ids) == 1
+        assert {event.route_id for event in events} == set(route.trace_route_ids)
+        assert {event.phase for event in events} == {"forward", "replay", "backward"}
         stats = adapter.window_prefetch_metrics()
         assert 0 < stats["window_prefetch_matched_groups"] == stats["window_prefetch_first_microbatch_groups"]
         adapter.finish_window_forward(False)
+        with torch.no_grad(), capture_packed_traffic(max_rows=8192) as repeated:
+            with packed_phase("forward", 0, 0):
+                _, another = adapter.forward_layer(0, rows, cond, record_routing=True)
+            with packed_phase("reconstruct", 0, 0):
+                rebuilt, _ = adapter.forward_layer(0, rows, cond, replay_routing=route)
+        assert another.trace_route_ids != route.trace_route_ids
+        assert {r.route_id for r in repeated if r.phase == "forward"} == set(another.trace_route_ids)
+        assert {r.route_id for r in repeated if r.phase == "reconstruct"} == set(route.trace_route_ids)
+        torch.testing.assert_close(rebuilt, expected, atol=0, rtol=0)
         adapter.release_step_leases()
         assert not reader.snapshot()["speculative_warm_failed"]
 
@@ -4372,6 +4387,7 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
                 loss = backend.execute(module, rows, scores, routes).float().square().sum()
             torch.autograd.grad(loss, (rows, scores), retain_graph=True)
         assert {event.phase for event in events} == {"replay", "backward"}
+        assert len({event.route_id for event in events}) == 1 and events[0].route_id is not None
         end = reader.snapshot()
         summary = summarize_packed_traffic(events)
         assert [event.demand for event in events if not event.prefetch] == demands

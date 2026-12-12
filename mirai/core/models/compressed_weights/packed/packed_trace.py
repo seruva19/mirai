@@ -9,6 +9,7 @@ from collections import OrderedDict, defaultdict, deque
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field as data_field
+from itertools import count
 from typing import Any, Iterator, Sequence
 
 
@@ -16,7 +17,42 @@ _traffic = ContextVar("packed_traffic", default=None)
 _row_observer = ContextVar("packed_row_observer", default=None)
 _route_counts = ContextVar("packed_route_counts", default=None)
 _request = ContextVar("packed_request", default=None)
-_phase = ContextVar("packed_phase", default=("other", -1, -1))
+_phase = ContextVar("packed_phase", default=("other", -1, -1, None))
+_routes = ContextVar("packed_routes", default=None)
+_route_ids = count(1)
+
+
+def layer_route_ids():
+    """Create a transient module-to-decision map only during traffic capture."""
+    if _traffic.get() is None:
+        return nullcontext(None)
+    return _bind_routes()
+
+
+@contextmanager
+def _bind_routes():
+    routes = {}
+    token = _routes.set(routes)
+    try:
+        yield routes
+    finally:
+        _routes.reset(token)
+
+
+def new_route_id():
+    return next(_route_ids)
+
+
+@contextmanager
+def packed_route(module):
+    """Bind one top-k decision across token chunks, transfers and grouped autograd."""
+    routes = _routes.get()
+    decision = routes.get(module) if routes is not None else None
+    token = _phase.set((*_phase.get()[:3], decision if decision is not None else new_route_id()))
+    try:
+        yield
+    finally:
+        _phase.reset(token)
 
 
 class PackedTraceOverflow(OverflowError):
@@ -72,7 +108,7 @@ def packed_phase(name: str, layer: int, microbatch: int):
 def _set_phase(name, layer, microbatch):
     if name not in {"forward", "reconstruct", "replay", "backward"}:
         raise ValueError("Invalid packed traffic phase.")
-    token = _phase.set((name, int(layer), int(microbatch)))
+    token = _phase.set((name, int(layer), int(microbatch), None))
     try:
         yield
     finally:
@@ -152,6 +188,7 @@ class PackedRequest:
     host_warm: bool = False
     gds: bool = False
     cancelled: bool = False
+    route_id: int | None = None
 
     @property
     def storage_bytes(self):
@@ -288,9 +325,10 @@ def capture_packed_traffic(
             local[region.shard] = shards.setdefault((epoch, region.shard), len(shards))
             sizes.append((fields.setdefault((epoch, key), len(fields)), region.nbytes // max(1, region.shape[0])))
         demand = PackedDemand(tuple(sizes), reader._normalize_indices(keys[0], indices))
+        phase, layer, microbatch, route_id = origin or _phase.get()
         record = PackedRequest(
-            len(records), *(origin or _phase.get()), demand, time.perf_counter_ns(), prefetch=origin is not None,
-            gds=reader._gds is not None,
+            len(records), phase, layer, microbatch, demand, time.perf_counter_ns(), prefetch=origin is not None,
+            gds=reader._gds is not None, route_id=route_id,
         )
         records.append(record)
         return record, local

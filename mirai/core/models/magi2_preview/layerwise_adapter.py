@@ -11,7 +11,7 @@ from typing import Any, Iterator
 
 import torch
 
-from mirai.core.models.compressed_weights.packed.packed_trace import _route_counts
+from mirai.core.models.compressed_weights.packed.packed_trace import _route_counts, layer_route_ids, new_route_id
 from mirai.core.training.objectives.engine import compute_training_loss
 from mirai.core.training.objectives.flow_loss import apply_noise_offset
 from mirai.core.training.runtime.layerwise_microbatch import BackwardOraclePlan, RoutingRecord
@@ -435,6 +435,8 @@ class Magi2LayerwiseAdapter:
                         if module in captured:
                             raise RuntimeError("Layer-wise MAGI-2 requires one routing decision per MoE module.")
                         captured[module] = _RouteCapture.stage(indices, module.num_experts, self._scoped_weight_borrow)
+                        if decisions is not None:
+                            decisions[module] = new_route_id()
                         if _prev is not None:
                             _prev(indices)
 
@@ -450,7 +452,10 @@ class Magi2LayerwiseAdapter:
                     mod._mirai_expert_selection_observer = None
                     mod._mirai_router_logits_observer = None
 
-            with layerwise_training_math():
+            with layerwise_training_math(), layer_route_ids() as decisions:
+                if decisions is not None and replay_routing is not None and replay_routing.trace_route_ids:
+                    for idx, decision in zip(replay_routing.aux, replay_routing.trace_route_ids, strict=True):
+                        decisions[moe_modules[idx]] = decision
                 out = layer(
                     hidden,
                     cond_state.rope,
@@ -509,6 +514,7 @@ class Magi2LayerwiseAdapter:
                 expert_indices=tuple(indices),
                 union_experts=frozenset(experts),
                 aux=tuple(module_indices),
+                trace_route_ids=tuple(decisions[moe_modules[i]] for i in module_indices) if decisions is not None else (),
             )
             return out, rec
         return out, None

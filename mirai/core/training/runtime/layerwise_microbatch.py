@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -67,6 +67,7 @@ class RoutingRecord:
     expert_indices: tuple[torch.Tensor, ...] = ()
     union_experts: frozenset[int] = frozenset()
     aux: Any = None
+    trace_route_ids: tuple[int, ...] = field(default=(), compare=False, repr=False)
 
 
 def experts_to_bitset(experts: Sequence[int] | frozenset[int]) -> int:

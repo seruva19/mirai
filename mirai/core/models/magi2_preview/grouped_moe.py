@@ -58,6 +58,7 @@ from mirai.core.moe.runtime.gemm import (
     run_grouped_mm,
 )
 from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import save_packed_reuse, with_packed_reuse
+from mirai.core.models.compressed_weights.packed.packed_trace import _traffic, packed_route
 from mirai.core.models.magi2_preview.quantized_experts import (
     MAGI2_FUSED_GATE_UP,
     MAGI2_FUSED_GGUF_FORMATS,
@@ -904,6 +905,12 @@ class Magi2GroupedMoEBackend:
         topk_probs: torch.Tensor,
         topk_indices: torch.Tensor,
     ) -> torch.Tensor:
+        if _traffic.get() is not None:
+            with packed_route(module):
+                return self._execute_groups(module, x_heads, topk_probs, topk_indices)
+        return self._execute_groups(module, x_heads, topk_probs, topk_indices)
+
+    def _execute_groups(self, module, x_heads, topk_probs, topk_indices):
         tokens = int(x_heads.shape[0])
         chunk_size = self.token_chunk_size
         if chunk_size <= 0 or tokens <= chunk_size:
