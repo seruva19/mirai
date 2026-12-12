@@ -2145,7 +2145,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             try:
                 loader = partial(self._load_gds_lookahead, key, indices, target, stream, nbytes, generation=generation)
                 cache.submit_lookahead(
-                    (key, indices), load_into=trace_prefetch(self, key, indices, target, loader),
+                    (key, indices), load_into=trace_prefetch(
+                        self, key, indices, target, loader, cancellation=_SpeculationCancelled,
+                    ),
                 )
             except _SpeculationCancelled:
                 return

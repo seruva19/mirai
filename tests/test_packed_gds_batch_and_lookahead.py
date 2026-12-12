@@ -176,6 +176,59 @@ def test_gds_trace_accounts_aligned_waves_and_lookahead_hits(tmp_path, include):
             assert sum(r.storage_bytes - r.payload_bytes for r in reads) == after["gds_overread_bytes"] > 0
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_gds_cancelled_trace_keeps_only_acknowledged_reads(tmp_path, monkeypatch, reverse):
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic, summarize_packed_traffic
+
+    reader, backend, source = _mapping(tmp_path, batch_depth=2, lookahead_slots=1)
+    with reader:
+        reader.get_slices_to_device("experts", [0], device="cpu")
+        before = reader.snapshot()["gds_read_bytes"]
+        poll = backend.get_status
+
+        def cancel_after_one(*args):
+            if reverse:
+                backend._pending.reverse()
+            events = poll(*args)
+            reader._gds.invalidate_lookahead()
+            return events
+
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "get_status", cancel_after_one)
+            with capture_packed_traffic(max_rows=2, include_prefetch=True) as records:
+                assert reader.warm_expert_cache({"experts": [1, 3]})
+                reader._warm_future.result(timeout=5)
+        record, = records
+        read, = record.reads
+        op = backend.submissions[-1][int(reverse)]
+        assert record.cancelled and record.prefetch and record.ready is None
+        assert (read.offset, read.storage_bytes, read.payload_bytes) == (op.file_offset, op.size, source.shape[1])
+        assert summarize_packed_traffic(records)["other"].storage_bytes == reader.snapshot()["gds_read_bytes"] - before
+        assert backend.cancel_calls == 1 and not backend._pending
+        assert reader.snapshot()["gds_vram_lookahead_active_slots"] == 0
+        assert torch.equal(reader.get_slices_to_device("experts", [1, 3], device="cpu"), source[[1, 3]])
+
+
+@pytest.mark.parametrize("returned", [100, 4200])
+def test_gds_trace_short_completion_excludes_alignment_prefix(tmp_path, returned):
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic, summarize_packed_traffic
+
+    reader, backend, _ = _mapping(tmp_path)
+    with reader:
+        backend.ret_override = returned
+        with pytest.raises(EOFError), capture_packed_traffic(max_rows=1) as records:
+            with reader.borrow_packed_fields(["experts"], [1], device="cpu"):
+                pass
+        record, = records
+        read, = record.reads
+        assert read.storage_bytes == reader.snapshot()["gds_read_bytes"] == returned
+        prefix = reader._region("experts").offset + 4100 - read.offset
+        assert read.payload_bytes == max(0, returned - prefix)
+        assert not record.cancelled
+        with pytest.raises(ValueError, match="incomplete"):
+            summarize_packed_traffic(records)
+
+
 def test_gds_trace_overflow_releases_completed_slots(tmp_path):
     from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
 

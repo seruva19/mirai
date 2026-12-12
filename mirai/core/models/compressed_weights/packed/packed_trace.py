@@ -151,6 +151,7 @@ class PackedRequest:
     prefetch: bool = False
     host_warm: bool = False
     gds: bool = False
+    cancelled: bool = False
 
     @property
     def storage_bytes(self):
@@ -216,7 +217,7 @@ def trace_warm_read(reader, key, rows):
     return acquire(reader, (key,), tuple(sorted(rows)), "cpu", origin=_phase.get(), host_warm=True)
 
 
-def trace_prefetch(reader, key, rows, target, loader):
+def trace_prefetch(reader, key, rows, target, loader, *, cancellation=()):
     """Attribute executed transfers to their submission phase, including unused results."""
     scope = _traffic.get()
     if scope is None or not scope.include_prefetch or not hasattr(reader, "_region"):
@@ -228,7 +229,14 @@ def trace_prefetch(reader, key, rows, target, loader):
         if acquire is None:
             return loader(*args)
         with acquire(reader, (key,), rows, target, origin=origin) as record:
-            result = loader(*args)
+            try:
+                result = loader(*args)
+            except cancellation:
+                record.cancelled = True
+                record.submitted_ns = time.perf_counter_ns()
+                raise
+            if cancellation and result is None:
+                record.cancelled = True
             record.ready = getattr(result, "ready", None)
             return result
 

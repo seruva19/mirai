@@ -744,6 +744,9 @@ class KvikioGdsReader:
                     stream.synchronize()
                     raise
                 if count != window.read_bytes:
+                    if count > 0 and (trace := _request.get()) is not None:
+                        useful = min(window.payload_bytes, max(0, count - window.payload_offset))
+                        trace.read(shard, window.file_offset, useful, count, started)
                     raise EOFError(
                         f"GPUDirect Storage read returned {count} of {window.read_bytes} aligned bytes."
                     )
@@ -957,6 +960,11 @@ class KvikioGdsReader:
         started = time.perf_counter()
         submitted = False
         transfers = []
+        trace = _request.get()
+        completed = [] if trace is not None else None
+        if trace is not None:
+            names = {self._batch_file_slots[name]: name for name in trace.shards}
+            windows = []
         try:
             ops = []
             for (index, slot), (file_slot, window, _) in zip(slots, wave, strict=True):
@@ -976,6 +984,8 @@ class KvikioGdsReader:
                 limit = backend.max_op_bytes if isinstance(backend, CtypesCuFileBatchBackend) else 0
                 chunk = limit or window.read_bytes
                 for offset in range(0, window.read_bytes, chunk):
+                    if trace is not None:
+                        windows.append(window)
                     ops.append(GdsBatchOp(
                         file_slot, 0, slot.buffer.data_ptr(), window.file_offset + offset, offset,
                         min(chunk, window.read_bytes - offset),
@@ -989,12 +999,12 @@ class KvikioGdsReader:
                 with self._stats_lock:
                     self._batch_stats["submits"] += 1
                     self._batch_stats["ops"] += len(subwave)
-                self._poll_batch(backend, subwave, cancelled)
+                self._poll_batch(backend, subwave, cancelled, completed, start)
                 submitted = False
             # Record each aligned range once, after all of its DMA chunks
             # completed and before publishing any borrowed views.
-            if (trace := _request.get()) is not None:
-                names = {self._batch_file_slots[name]: name for name in trace.shards}
+            if trace is not None:
+                completed = None
                 for file_slot, window, _ in wave:
                     trace.read(names[file_slot], window.file_offset, window.payload_bytes, window.read_bytes, started)
             for (_, slot), (_, window, destination) in zip(slots, wave, strict=True):
@@ -1044,6 +1054,19 @@ class KvikioGdsReader:
                 for _, slot in slots:
                     if slot.stream is not None:
                         slot.stream.synchronize()
+            if completed:
+                # Only operations acknowledged before cancellation contribute
+                # to the reader counter. Intersect each with its useful bytes.
+                for index, count in completed:
+                    op, window = ops[index], windows[index]
+                    start = max(op.devptr_offset, window.payload_offset)
+                    end = min(op.devptr_offset + count, window.payload_offset + window.payload_bytes)
+                    try:
+                        trace.read(names[op.file_slot], op.file_offset, max(0, end - start), count, started)
+                    except PackedTraceOverflow:
+                        # Preserve the I/O error. Background overflow is also
+                        # reported when the enclosing capture is closed.
+                        break
             if isinstance(exc, (OSError, EOFError, GdsUnavailableError, PackedTraceOverflow)) or not isinstance(exc, Exception):
                 raise
             raise GdsUnavailableError("Batched GPUDirect Storage read failed.") from exc
@@ -1069,7 +1092,7 @@ class KvikioGdsReader:
             self._batch_backend, self._batch_fds, self._slots, self._arena, self._quarantined_buffers,
         ))
 
-    def _poll_batch(self, backend, ops, cancelled) -> None:
+    def _poll_batch(self, backend, ops, cancelled, completed, base) -> None:
         pending = set(range(len(ops)))
         deadline = time.monotonic() + 60
         while pending:
@@ -1087,6 +1110,8 @@ class KvikioGdsReader:
                 size = ops[event.op_index].size
                 with self._stats_lock:
                     self._read_bytes += max(event.ret, 0)
+                if completed is not None and event.ret > 0:
+                    completed.append((base + event.op_index, event.ret))
                 if event.ret != size:
                     raise EOFError(f"Batched GPUDirect Storage read returned {event.ret} of {size} aligned bytes.")
                 pending.remove(event.op_index)

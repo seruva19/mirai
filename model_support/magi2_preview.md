@@ -928,9 +928,11 @@ from demand lifetimes. Drain workers within the capture before summarizing.
 For GDS, `gds=True` marks direct requests. Each completed aligned window
 records its file offset, payload and storage size once, including windows
 split into multiple DMA operations. VRAM lookahead uses the same prefetch
-flag. GDS traffic does not count towards host-to-device copies. Exclude
-failed or cancelled waves from comparisons with reader counters, which
-can include partial completions. Unrelated threads are outside this scope.
+flag. GDS traffic does not count towards host-to-device copies. Cancelled
+lookahead records carry `cancelled=True` and include the acknowledged bytes
+of individual operations before cancellation. Their payload counts only
+the overlap with requested bytes. Short reads leave an incomplete trace
+for diagnosis and prevent summarization. Unrelated threads are outside this scope.
 Compare isolated
 demand with reader snapshot deltas before interpreting mixed workloads.
 Each phase reports bytes relative to its distinct requested field rows.
