@@ -1240,6 +1240,15 @@ def test_joint_budget_reserves_host_io_before_cache_and_rejects_exhaustion():
     assert result["diagnostics"]["layerwise_pending_snapshot_bytes"] == 4096
     assert history[0] == max(history[:-1]) == 1024**3 - 5120
     assert history[-1] is None
+    history.clear()
+    adapter.reserved_host_warm_bytes = lambda: 2048
+    with pytest.raises(ValueError, match="warm-up buffers"):
+        run(3072 / 1024**3)
+    assert not history
+    result, _, _ = run(1)
+    assert result["diagnostics"]["layerwise_reserved_host_warm_bytes"] == 2048
+    assert history[0] == max(history[:-1]) == 1024**3 - 7168
+    assert history[-1] is None
 
 
 def test_joint_budget_counts_train_and_validation_storage_without_loading_indexed_records():

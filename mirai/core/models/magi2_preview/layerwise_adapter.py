@@ -269,6 +269,14 @@ class Magi2LayerwiseAdapter:
     def reserved_host_io_bytes(self):
         return self._joint_host_reader().reserved_host_io_bytes()
 
+    def reserved_host_warm_bytes(self):
+        if self._oracle_depth or self._window_budget or any(getattr(self.pipeline, key, 0) for key in (
+            "_packed_stream_timestep_warmup_bins", "_packed_stream_online_lookahead_rank",
+            "_expert_prefetch_lookahead", "_expert_ready_window",
+        )):
+            return self._joint_host_reader().reserved_warm_bytes()
+        return 0
+
     def pending_snapshot_bytes(self):
         return self._joint_host_reader().pending_snapshot_bytes()
 
@@ -276,6 +284,7 @@ class Magi2LayerwiseAdapter:
         budget = int(self.trainer.config.training.layerwise_joint_host_budget_gib * 1024**3)
         if self.layerwise_dataset_storage is not None:
             budget -= self.layerwise_dataset_storage.size
+        budget -= self.reserved_host_warm_bytes()
         return self._joint_host_reader().reserve_snapshot(size, budget)
 
     def has_trainable_prologue(self) -> bool:

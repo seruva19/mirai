@@ -712,6 +712,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._warm_executor: ThreadPoolExecutor | None = None
         self._warm_future: Future[None] | None = None
         self._warm_submitted = 0
+        self._warm_reserve = None
+        self._warm_capacity = int(cache_capacity_bytes)
         self._warm_dropped = 0
         self._warm_failed = 0
         self._prefetch: Any | None = None
@@ -1774,13 +1776,14 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                         for offset, row in enumerate(rows):
                             if selected is None or start + offset in selected:
                                 yield start + offset, row if count == 1 else row.clone()
+                        del row
                     elif selected is None:
                         yield start, rows
                     else:
                         for offset in range(count):
                             if start + offset in selected:
                                 yield start + offset, rows[offset:offset + 1].clone()
-                del loaded
+                del loaded, rows
             finally:
                 if done is not None:
                     self._warm_wave = None
@@ -2158,10 +2161,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                         if not self._cache.share_runs:
                             cache_key = packed_stream_cache_key(key, (start,), access="slice")
                             self._cache.put(cache_key, (rows,), speculative=True, generation=generation)
+                            del rows
                             continue
                         keys = tuple(packed_stream_cache_key(key, (i,), access="slice")
                                      for i in range(start, start + len(rows)))
                         self._cache.admit_run(keys, rows, speculative=True, generation=generation)
+                        del rows
         except Exception:
             # The demand path retries the read and owns error reporting for required weights.
             with self._warm_lock:
@@ -2709,6 +2714,45 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         capacity = {slots: slots * (1 << ((budget // slots).bit_length() - 1)) for slots in candidates}
         slots = max(capacity, key=capacity.get)
         return capacity[slots], slots
+
+    def reserved_warm_bytes(self) -> int:
+        """Bound payloads of the single speculative host reader and its replica lanes."""
+        if self._warm_reserve is not None:
+            return self._warm_reserve
+        # A wave may exceed half the cache only for one indivisible row.
+        capacity = self._warm_capacity
+        wave = min(_MAX_RANGE_BYTES, capacity // 2)
+        payload = 0
+        for region in self._regions.values():
+            if region.shape and region.shape[0]:
+                row = region.nbytes // region.shape[0]
+                if 0 < row <= capacity:
+                    payload = max(payload, min(region.nbytes, max(row, wave)))
+        if not payload:
+            return 0
+        readers = (*self._shards.values(), *self._replica_readers)
+        lanes = 1
+        if self._stripe_pool is not None:
+            lanes = min(_DEFAULT_READ_WORKERS, max(map(len, self._shard_candidates.values()), default=1))
+        scratch = 0
+        if self._lossless_pages:
+            # One encoded and one decoded page per concurrent stripe.
+            scratch = lanes * max(
+                stored + (raw if stored < raw else 0)
+                for reader in readers for _, _, raw, stored, _ in reader.pages
+            )
+        elif self._backend in {"direct_io", "io_uring"}:
+            alignment = max(reader.alignment.alignment_bytes for reader in readers)
+            # io_uring issues at most 16 windows per lane. Each can have
+            # both leading and trailing alignment padding.
+            windows = 16 if self._backend == "io_uring" else 1
+            scratch = payload + 2 * alignment * windows * lanes
+            if self._zero_copy_reads:
+                # Each aligned output owns less than one extra alignment unit.
+                scratch += payload
+        # Cloning cache rows can briefly duplicate a full wave after I/O.
+        self._warm_reserve = payload + max(payload, scratch)
+        return self._warm_reserve
 
     def reserved_host_io_bytes(self) -> int:
         """Include fixed io_uring buffers and the lazy pinned pool without allocating it."""

@@ -380,4 +380,5 @@ class PackedPageReader(PackedShardReader):
             counts[targets[index][0][0]] += page[3]
             for _, destination, begin in targets[index]:
                 destination[:] = data[begin:begin + len(destination)]
+            del data
         return counts

@@ -1108,6 +1108,48 @@ def test_async_snapshot_cannot_displace_resident_dataset(tmp_path):
         assert reader._cache.capacity_bytes == 512
 
 
+@pytest.mark.parametrize("pages", [False, True])
+def test_joint_warm_reservation_covers_live_wave_and_page_decode(tmp_path, pages):
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+
+    path = tmp_path / "weights.safetensors"
+    source = torch.zeros((8, 32), dtype=torch.int32)
+    save_file({"w": source}, path)
+    if pages:
+        prepare_packed_pages(path, rows_per_page=8)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=512, cache_expert_slices=True, staging_capacity_bytes=0, lossless_pages=pages,
+    ) as reader:
+        adapter, _ = _adapter(reader, "cpu")
+        assert adapter.reserved_host_warm_bytes() == 0
+        adapter._oracle_depth = 1
+        expected = 512
+        if pages:
+            page, = reader._shards[path.name].pages
+            assert page[3] < page[2]
+            expected = 256 + page[2] + page[3]
+        assert adapter.reserved_host_warm_bytes() == expected
+        adapter.trainer.config.training.layerwise_joint_host_budget_gib = (expected + 384) / 1024**3
+        release = adapter.reserve_checkpoint_snapshot(128)
+        assert reader._cache.capacity_bytes == 256
+        assert reader.warm_expert_cache({"w": [0, 1]})
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["cache_resident_bytes"] == 256
+        assert adapter.reserved_host_warm_bytes() == expected
+        release()
+        assert reader._cache.capacity_bytes == 512
+
+
+def test_warm_reservation_includes_indivisible_rows_and_excludes_oversized_fields(tmp_path):
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": torch.zeros((3, 96)), "oversized": torch.zeros((3, 256))}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=512, cache_expert_slices=True) as reader:
+        assert reader.reserved_warm_bytes() == 2 * 384
+        assert reader.warm_expert_cache({"oversized": [0], "w": [1]})
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["cache_resident_bytes"] == 384
+
+
 def test_joint_io_reservation_includes_fixed_buffers_and_rounded_lazy_pool(tmp_path, monkeypatch):
     from mirai.core.models.compressed_weights.packed import packed_stream
 

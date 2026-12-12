@@ -3570,6 +3570,12 @@ so shared views may be counted more than once. Diagnostics report
 `layerwise_peak_replay_host_bytes` separately from the boundary peak.
 `layerwise_reserved_host_io_bytes` includes the planned pool capacity
 even before its first allocation.
+`layerwise_reserved_host_warm_bytes` reserves a wave of background host
+reads when warm-up is enabled, including row copies, aligned read buffers
+or simultaneous encoded and decoded page payloads on replica lanes.
+The reserve applies during checkpoint snapshots too. It uses the original
+cache ceiling so a shrinking cache can reclaim space without waiting for
+an in-flight wave. It excludes allocator overhead and decoder internals.
 `layerwise_peak_input_host_bytes` counts backing storage of dense CPU
 tensors in nested batch mappings, lists, tuples and dataclasses after the
 prologue. Views of the same storage count once per window. Automatic window

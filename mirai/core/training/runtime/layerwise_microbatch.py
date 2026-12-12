@@ -908,6 +908,11 @@ def execute_layerwise_microbatches(
             if type(io_bytes) is not int or not 0 <= io_bytes < joint_bytes:
                 raise ValueError("Layer-wise host I/O reservation leaves no joint RAM budget.")
             joint_bytes -= io_bytes
+            warm_reservation = getattr(adapter, "reserved_host_warm_bytes", None)
+            warm_bytes = warm_reservation() if callable(warm_reservation) else 0
+            if type(warm_bytes) is not int or not 0 <= warm_bytes < joint_bytes:
+                raise ValueError("Host warm-up buffers leave no joint RAM budget.")
+            joint_bytes -= warm_bytes
             dataset = getattr(adapter, "layerwise_dataset_storage", None)
             dataset_bytes = dataset.size if dataset is not None else 0
             if not 0 <= dataset_bytes < joint_bytes:
@@ -1317,6 +1322,7 @@ def execute_layerwise_microbatches(
         if joint_bytes:
             diagnostics["layerwise_peak_replay_host_bytes"] = metrics.peak_replay_host_bytes
             diagnostics["layerwise_reserved_host_io_bytes"] = io_bytes
+            diagnostics["layerwise_reserved_host_warm_bytes"] = warm_bytes
             diagnostics["layerwise_pending_snapshot_bytes"] = snapshot_bytes
             diagnostics["layerwise_dataset_host_bytes"] = dataset_bytes
             diagnostics["layerwise_peak_input_host_bytes"] = metrics.peak_input_host_bytes
