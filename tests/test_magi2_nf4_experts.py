@@ -1355,6 +1355,7 @@ def test_magi2_mixture_basis_preserves_packed_down_and_selected_group_order(tmp_
             restored.materialize_segment(key, 0, 3, **options), rtol=0, atol=0,
         )
     assert streamed_restore._packed_range_reader.snapshot()["prefetch_consumed"] == 6
+    _check_scoped_basis_reuse(streamed_restore, "W_gate")
     x = torch.randn(3, 1, 16, requires_grad=True)
     backend = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"))
     output = backend.execute(layer, x, *layer._route(x))
@@ -1363,6 +1364,20 @@ def test_magi2_mixture_basis_preserves_packed_down_and_selected_group_order(tmp_
     )
     assert torch.isfinite(output).all()
     assert torch.isfinite(torch.autograd.grad(output.sum(), x)[0]).all()
+
+
+def _check_scoped_basis_reuse(store, key):
+    from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
+
+    options = dict(device="cpu", dtype=torch.float64, group_ids=torch.tensor([1, 0]))
+    expected = store.materialize_segment(key, 0, 2, **options)
+    with reuse_packed_rows(1 << 20) as cache:
+        for _ in range(2):
+            actual = store.materialize_segment(key, 0, 2, **options)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert len(cache.shared) == 1 and cache.hits == 1
+        assert cache.saved_bytes == (1 << 20) - cache.remaining
+    assert not cache.shared
 
 
 def test_magi2_shared_basis_reconstructs_selected_native_groups(tmp_path) -> None:
@@ -1447,6 +1462,7 @@ def test_magi2_shared_basis_reconstructs_selected_native_groups(tmp_path) -> Non
         loaded.materialize_segment("W_up", 0, 3, **options), rtol=0, atol=0,
     )
     assert ranged._packed_range_reader.snapshot()["prefetch_consumed"] == 1
+    _check_scoped_basis_reuse(ranged, "W_up")
     pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.transformer = transformer
@@ -4370,6 +4386,8 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
                 torch.testing.assert_close(value, reference, rtol=0, atol=0)
             after = reader.snapshot()
             assert cache.hits and cache.saved_bytes
+            if fmt == "nf4":
+                assert len(cache.shared) == 4  # Paired gate/up and down, each with two codebooks.
             assert after["prefetch_submitted"] == before["prefetch_submitted"] > 0
             assert after["prefetch_queued"] == 0
             assert after["h2d_bytes"] == before["h2d_bytes"]

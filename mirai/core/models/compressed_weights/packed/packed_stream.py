@@ -303,6 +303,7 @@ class _LayerPackedRows:
         self.device_leases = ExitStack() if prefer_device else None
         self.batches = {}
         self.owners = {}
+        self.shared = {}
         self.hits = self.saved_bytes = 0
 
     def _remember(self, reader, key, rows, owned, size):
@@ -408,6 +409,32 @@ class _LayerPackedRows:
 _layer_rows: ContextVar[_LayerPackedRows | None] = ContextVar("packed_layer_rows", default=None)
 
 
+def layer_shared_tensor(source, *, device, dtype=None, reader=None):
+    """Reuse a frozen projection constant under the same byte and stream limits as packed rows."""
+    cache = _layer_rows.get()
+    if cache is None or source.requires_grad or source.is_inference():
+        return source.to(device=device, dtype=dtype)
+    target = torch.device(device)
+    stream = torch.cuda.current_stream(target) if target.type == "cuda" else None
+    if stream is not None:
+        target = stream.device
+    dtype = source.dtype if dtype is None else dtype
+    if source.device == target and source.dtype == dtype:
+        return source
+    key = (getattr(reader, "_cache_epoch", None), source, source._version, target, dtype, stream)
+    retained = cache.shared.get(key)
+    if retained is not None:
+        cache.hits += 1
+        cache.saved_bytes += retained.numel() * retained.element_size()
+        return retained
+    value = source.to(device=target, dtype=dtype)
+    size = value.untyped_storage().nbytes()
+    if 0 < size <= cache.remaining:
+        cache.shared[key] = value
+        cache.remaining -= size
+    return value
+
+
 @contextmanager
 def reuse_packed_rows(capacity_bytes: int, *, prefer_device: bool = False):
     cache = _LayerPackedRows(capacity_bytes, prefer_device=prefer_device)
@@ -419,6 +446,7 @@ def reuse_packed_rows(capacity_bytes: int, *, prefer_device: bool = False):
             cache.device_leases.close()
         cache.batches.clear()
         cache.owners.clear()
+        cache.shared.clear()
 
 
 class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):

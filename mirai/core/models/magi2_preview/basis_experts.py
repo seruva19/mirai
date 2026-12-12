@@ -89,7 +89,7 @@ class Magi2SharedBasisExpertStore(Magi2Nf4ExpertStore):
         selected = self._select_group_buffer(
             f"{key}_coefficients", group_start, group_stop, device=device, dtype=dtype, group_ids=group_ids,
         )
-        basis = getattr(self, f"{key}_basis").to(device=device, dtype=dtype)
+        basis = self._shared_buffer(f"{key}_basis", device=device, dtype=dtype)
         dense = selected @ basis if self._axes[key] == "right" else basis @ selected
         return dense.transpose(-1, -2).contiguous()
 
@@ -259,7 +259,7 @@ class Magi2MixtureBasisExpertStore(Magi2Nf4ExpertStore):
             f"{key}_coefficients", group_start, group_stop, device=device, dtype=torch.float32, group_ids=group_ids,
         )
         coefficients = coefficients / coefficients.sum(dim=1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
-        bases = getattr(self, f"{key}_bases").to(device=device, dtype=dtype)
+        bases = self._shared_buffer(f"{key}_bases", device=device, dtype=dtype)
         mixed = torch.einsum("gk,kri->gri", coefficients.to(dtype), bases)
         dense = transforms @ _activate(mixed, self._activations[key])
         return dense.transpose(-1, -2).contiguous()

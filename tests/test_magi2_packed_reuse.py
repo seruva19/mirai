@@ -912,6 +912,51 @@ def test_autograd_worker_reuses_union_only_until_scope_exit(tmp_path):
         assert not reader.active_cuda_arena_leases()
 
 
+def test_shared_constants_obey_layer_budget_epoch_and_source_version():
+    from mirai.core.models.compressed_weights.packed.packed_stream import layer_shared_tensor, reuse_packed_rows
+
+    source = torch.arange(8, dtype=torch.float32)
+    reader = SimpleNamespace(_cache_epoch=object())
+
+    def copy():
+        return layer_shared_tensor(source, device="cpu", dtype=torch.float64, reader=reader)
+
+    with reuse_packed_rows(128) as cache:
+        assert layer_shared_tensor(source, device="cpu") is source
+        first = copy()
+        assert copy() is first and cache.remaining == 64
+        source.add_(1)
+        second = copy()
+        assert second is not first and torch.equal(second, source.double())
+        assert copy() is second and cache.remaining == 0
+        reader._cache_epoch = object()
+        assert copy() is not second
+        assert cache.hits == 2 and cache.saved_bytes == 128
+    assert not cache.shared and copy() is not second
+    with reuse_packed_rows(1024) as cache:
+        source.requires_grad_()
+        assert copy().requires_grad
+        assert not cache.shared
+        with torch.inference_mode():
+            source = torch.arange(8)
+            assert torch.equal(copy(), source.double()) and not cache.shared
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_shared_constants_are_scoped_to_consumer_stream():
+    from mirai.core.models.compressed_weights.packed.packed_stream import layer_shared_tensor, reuse_packed_rows
+
+    source = torch.arange(8, dtype=torch.float32)
+    with reuse_packed_rows(64) as cache:
+        first = layer_shared_tensor(source, device="cuda")
+        with torch.cuda.stream(torch.cuda.Stream()):
+            second = layer_shared_tensor(source, device="cuda")
+            assert second is not first and torch.equal(second.cpu(), source)
+            assert layer_shared_tensor(source, device=second.device) is second
+        assert layer_shared_tensor(source, device=first.device) is first
+        assert cache.hits == 2 and cache.remaining == 0
+
+
 def test_scoped_prefetch_submits_only_unique_missing_rows(tmp_path):
     from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
 

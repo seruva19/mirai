@@ -3544,7 +3544,10 @@ immutable packed field batches on the consumer device for the current layer
 when no union prefetch was submitted. Subsets and permutations reuse the
 same storage on the same stream. When a batch spans several retained groups,
 only missing rows are fetched and a gather restores request order, including
-duplicate IDs. The cap covers retained payload only.
+duplicate IDs. Frozen NF4 codebooks and shared or mixture basis matrices
+can reuse converted copies within the same budget. Reuse requires the same
+source tensor version, reader generation, target dtype and stream. The cap
+covers retained payload only.
 Segment prefetch skips retained rows and submits only the missing subset.
 Grouped autograd workers may reuse the same stream's rows during the layer
 scope. A retained graph executed after scope exit fetches weights again.

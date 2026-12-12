@@ -668,6 +668,12 @@ class Magi2Nf4ExpertStore(nn.Module):
             ):
                 delattr(self, name)
 
+    def _shared_buffer(self, name, *, device, dtype=None):
+        from mirai.core.models.compressed_weights.packed.packed_stream import layer_shared_tensor
+
+        view = getattr(self, "_packed_range_reader", None)
+        return layer_shared_tensor(getattr(self, name), device=device, dtype=dtype, reader=getattr(view, "reader", view))
+
     def _select_group_buffer(self, name, start, stop, *, device, dtype, group_ids):
         reader = getattr(self, "_packed_range_reader", None)
         if reader is not None:
@@ -849,6 +855,8 @@ class Magi2Nf4ExpertStore(nn.Module):
             reader = getattr(self, "_packed_range_reader", None)
             ids = range(start, stop) if indices is None else (indices.tolist() if reader is not None else ())
             suffixes = ("", "_absmax", "_nabsmax", "_offset")
+            code = self._shared_buffer(f"{storage_key}_nf4_code", device=target)
+            nested_code = self._shared_buffer(f"{storage_key}_nf4_ncode", device=target)
             if reader is not None:
                 names = tuple(f"{storage_key}_nf4{suffix}" for suffix in suffixes)
                 streamed = dict(zip(suffixes, leases.enter_context(
@@ -879,8 +887,6 @@ class Magi2Nf4ExpertStore(nn.Module):
             absmax = select("_absmax")
             nested = select("_nabsmax")
             offsets = select("_offset")
-            code = getattr(self, f"{storage_key}_nf4_code").to(device=target)
-            nested_code = getattr(self, f"{storage_key}_nf4_ncode").to(device=target)
             yield packed, absmax, nested, offsets, code, nested_code
 
     def fused_nf4_projection(self, key, start, stop, x, ends, *, group_ids, max_group_rows, transposed):
