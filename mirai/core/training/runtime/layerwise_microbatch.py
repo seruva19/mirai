@@ -34,6 +34,7 @@ class LayerwiseMicrobatchConfig:
     joint_host_budget_gib: float = 0.0
     boundary_prefetch: bool = False
     auto_window: bool = False
+    skip_frozen_prefix: bool = False
 
     def resolve_window(self, grad_accum: int) -> int:
         g = int(grad_accum)
@@ -337,8 +338,8 @@ class LayerwiseBoundaryStore:
             return numel * 2
         return numel * sample.element_size()
 
-    def check_budget(self, sample: torch.Tensor) -> int:
-        host_layers = max(0, self.num_layers - self.vram_tail_layers)
+    def check_budget(self, sample: torch.Tensor, *, first_layer: int = 0) -> int:
+        host_layers = max(0, self.tail_start - first_layer)
         estimated = self.window * host_layers * self.estimate_host_bytes_per_boundary(sample)
         cap_bytes = self.effective_budget_bytes
         if estimated > cap_bytes:
@@ -733,6 +734,13 @@ def execute_layerwise_microbatches(
         if config.rng_mode not in ALLOWED_LAYERWISE_RNG_MODES:
             raise ValueError(f"Unsupported layerwise RNG mode {config.rng_mode!r}.")
         trainable_prologue = adapter.has_trainable_prologue()
+        first_layer = 0
+        if config.skip_frozen_prefix and not trainable_prologue:
+            resolve_prefix = getattr(adapter, "first_backward_layer", None)
+            if callable(resolve_prefix):
+                first_layer = resolve_prefix(params)
+                if type(first_layer) is not int or not 0 <= first_layer < num_layers:
+                    raise ValueError("Invalid first backward layer.")
         params_device = next((p.device for p in params if isinstance(p, torch.Tensor)), torch.device("cpu"))
         prologue_device = torch.device(getattr(adapter, "prologue_device", params_device))
         window_start = 0
@@ -772,13 +780,13 @@ def execute_layerwise_microbatches(
                 hidden_states.append(h0.detach())
                 cond_states.append(cond)
                 if config.auto_window and local_m == 0:
-                    cost = store.tail_start * store.estimate_host_bytes_per_boundary(h0)
+                    cost = max(0, store.tail_start - first_layer) * store.estimate_host_bytes_per_boundary(h0)
                     if cost:
                         window_size = min(window_size, max(1, store.effective_budget_bytes // cost))
                         store.window = window_size
                 if local_m + 1 == window_size:
                     break
-            store.check_budget(max(hidden_states, key=store.estimate_host_bytes_per_boundary))
+            store.check_budget(max(hidden_states, key=store.estimate_host_bytes_per_boundary), first_layer=first_layer)
 
             # Phase F: no_grad layer-by-layer forward, 1 residency per layer for all M microbatches.
             routing_table: list[list[RoutingRecord | None]] = [
@@ -797,9 +805,10 @@ def execute_layerwise_microbatches(
                             device = h_in.device
                             version_before = getattr(h_in, "_version", None)
                             rng_before = _capture_rng_state(device)
-                            if config.rng_mode == "per_microbatch_fork":
+                            if layer_idx >= first_layer and config.rng_mode == "per_microbatch_fork":
                                 rng_table[layer_idx][local_m] = rng_before
-                            store.save(layer_idx, local_m, h_in)
+                            if layer_idx >= first_layer:
+                                store.save(layer_idx, local_m, h_in)
                             h_out, routing_rec = adapter.forward_layer(
                                 layer_idx,
                                 h_in,
@@ -821,7 +830,8 @@ def execute_layerwise_microbatches(
                                         "training.layerwise_rng_mode='strict_rng_free'. Use "
                                         "training.layerwise_rng_mode='per_microbatch_fork' for stochastic layers."
                                     )
-                            routing_table[layer_idx][local_m] = routing_rec
+                            if layer_idx >= first_layer:
+                                routing_table[layer_idx][local_m] = routing_rec
                             hidden_states[local_m] = h_out.detach()
 
             metrics.peak_boundary_host_bytes = max(
@@ -909,12 +919,14 @@ def execute_layerwise_microbatches(
 
             lookahead_depth = max(1, int(config.backward_oracle_lookahead))
             prefetched_layers: set[int] = set()
-            for layer_idx in range(num_layers - 1, -1, -1):
+            for layer_idx in range(num_layers - 1, first_layer - 1, -1):
                 active_for_layer = backward_oracle.active_experts_for(layer_idx)
                 if config.scoped_weight_borrow:
                     adapter.prefetch_layer(layer_idx, active_for_layer)
                 else:
                     for upcoming in backward_oracle.lookahead_layers(layer_idx, lookahead_depth):
+                        if upcoming.layer_idx < first_layer:
+                            break
                         if upcoming.layer_idx not in prefetched_layers:
                             prefetched_layers.add(upcoming.layer_idx)
                             adapter.prefetch_layer(upcoming.layer_idx, upcoming.active_experts)
@@ -928,7 +940,7 @@ def execute_layerwise_microbatches(
                                 if config.boundary_prefetch:
                                     if local_m + 1 < window_size:
                                         store.prefetch(layer_idx, local_m + 1)
-                                    elif layer_idx > 0:
+                                    elif layer_idx > first_layer:
                                         store.prefetch(layer_idx - 1, 0)
                                 grad_out = grad_hidden[local_m]
                                 if grad_out is None:
@@ -1005,6 +1017,8 @@ def execute_layerwise_microbatches(
 
         diagnostics = dict(last_metrics.get("diagnostics") or {})
         diagnostics["layerwise_microbatch_windows"] = metrics.windows
+        if config.skip_frozen_prefix:
+            diagnostics["layerwise_skipped_prefix_layers"] = first_layer
         if getattr(adapter, "packed_reuse_hits", 0):
             diagnostics["layerwise_packed_reuse_hits"] = adapter.packed_reuse_hits
             diagnostics["layerwise_packed_reuse_bytes"] = adapter.packed_reuse_bytes

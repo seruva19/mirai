@@ -3429,6 +3429,15 @@ Storage codec for host-resident layer-boundary activations. `bf16` stores the ex
 
 Host-memory budget in GiB for one layer-wise boundary window. `0` derives a conservative budget from the cgroup memory limit when available, otherwise from the built-in host-memory ceiling. Phase P estimates the window requirement before capture and fails closed when the estimate exceeds the budget. The key is inert when layer-wise accumulation is disabled.
 
+### `layerwise_skip_frozen_prefix`
+
+Default `false`. In layerwise mode, omit boundary storage and recomputation
+before the first trainable block when the adapter verifies parameter ownership.
+MAGI-2 Preview requires a frozen prologue and every trainable optimizer tensor
+to be registered in the transformer blocks. Unknown ownership, a trainable
+prologue or a missing provider hook keeps full replay. Frozen blocks between
+trainable layers always participate in backward.
+
 ### `layerwise_auto_window`
 
 Default `false`. In layerwise mode, cap each window after the first prologue
@@ -3498,6 +3507,7 @@ layerwise_microbatch_window = 2
 layerwise_boundary_budget_gib = 24.0
 layerwise_joint_host_budget_gib = 48.0
 layerwise_auto_window = true
+layerwise_skip_frozen_prefix = true
 layerwise_backward_lookahead = 1
 layerwise_packed_reuse_mib = 256
 layerwise_boundary_prefetch = true

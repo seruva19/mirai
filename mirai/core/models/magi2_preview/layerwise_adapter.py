@@ -69,6 +69,7 @@ class Magi2LayerwiseAdapter:
         self._oracle_depth = int(getattr(pipeline, "_packed_stream_backward_oracle_depth", 0))
         self._reuse_bytes = int(getattr(getattr(trainer.config, "training", None), "layerwise_packed_reuse_mib", 0)) << 20
         self.packed_reuse_hits = self.packed_reuse_bytes = 0
+        self._first_replay_layer = 0
         self._oracle_plan: BackwardOraclePlan | None = None
         self.prologue_device = next(pipeline.transformer.pre_adapter.parameters(), torch.empty(0)).device
         self._loss_config = trainer.config
@@ -79,6 +80,23 @@ class Magi2LayerwiseAdapter:
 
     def num_layers(self) -> int:
         return len(self.pipeline.transformer.block.layers)
+
+    def first_backward_layer(self, params) -> int:
+        """Only prune a prefix if every trainable tensor is owned by a block."""
+        self._first_replay_layer = 0
+        pending = {id(p) for p in params if getattr(p, "requires_grad", False)}
+        if not pending or self.has_trainable_prologue():
+            return 0
+        first = None
+        for index, layer in enumerate(self.pipeline.transformer.block.layers):
+            for param in layer.parameters():
+                if param.requires_grad:
+                    if first is None:
+                        first = index
+                    pending.discard(id(param))
+        if not pending and first is not None:
+            self._first_replay_layer = first
+        return self._first_replay_layer
 
     def set_backward_oracle_plan(self, plan: BackwardOraclePlan) -> None:
         if getattr(self.pipeline, "_packed_stream_cache_eviction", "lru") == "schedule_opt":
@@ -444,13 +462,13 @@ class Magi2LayerwiseAdapter:
                 self._release_packed_prefetches(layer_idx)
             finally:
                 self._release_overlap_scopes()
-        if layer_idx == 0:
+        if layer_idx == self._first_replay_layer:
             self._oracle_plan = None
         if self._scheduled_caches:
             rank = self.num_layers() - 1 - layer_idx
             for cache in self._scheduled_caches:
                 cache.finish_layer(rank)
-            if layer_idx == 0:
+            if layer_idx == self._first_replay_layer:
                 self._clear_layer_schedules()
         if self._scoped_weight_borrow:
             self._assert_no_arena_leaks(f"layerwise.layer_{layer_idx}")
@@ -531,6 +549,7 @@ class Magi2LayerwiseAdapter:
             scopes.pop().__exit__(None, None, None)
 
     def release_step_leases(self) -> None:
+        self._first_replay_layer = 0
         self._oracle_plan = None
         self._clear_layer_schedules()
         self._prologue_states.clear()

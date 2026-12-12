@@ -545,6 +545,7 @@ class TrainingSection:
     layerwise_joint_host_budget_gib: float = 0.0
     layerwise_boundary_prefetch: bool = False
     layerwise_auto_window: bool = False
+    layerwise_skip_frozen_prefix: bool = False
     layerwise_packed_reuse_mib: int = 0
     layerwise_backward_lookahead: int = 1
     layerwise_vram_tail_layers: int = 0
@@ -1860,6 +1861,7 @@ class TrainingConfig:
             "layerwise_joint_host_budget_gib",
             "layerwise_boundary_prefetch",
             "layerwise_auto_window",
+            "layerwise_skip_frozen_prefix",
             "layerwise_packed_reuse_mib",
             "layerwise_backward_lookahead",
             "layerwise_vram_tail_layers",
@@ -2028,6 +2030,9 @@ class TrainingConfig:
             raise ConfigError("training.layerwise_joint_host_budget_gib must be zero or a positive byte budget below 8 EiB.")
         boundary_prefetch = training_table.get("layerwise_boundary_prefetch", False)
         auto_window = training_table.get("layerwise_auto_window", False)
+        skip_prefix = training_table.get("layerwise_skip_frozen_prefix", False)
+        if type(skip_prefix) is not bool or (skip_prefix and grad_accum_schedule != "layerwise"):
+            raise ConfigError("training.layerwise_skip_frozen_prefix requires a boolean and layerwise accumulation.")
         reuse_mib = training_table.get("layerwise_packed_reuse_mib", 0)
         lookahead = training_table.get("layerwise_backward_lookahead", 1)
         if type(auto_window) is not bool or (auto_window and grad_accum_schedule != "layerwise"):
@@ -3798,6 +3803,7 @@ class TrainingConfig:
             layerwise_joint_host_budget_gib=float(joint),
             layerwise_boundary_prefetch=boundary_prefetch,
             layerwise_auto_window=auto_window,
+            layerwise_skip_frozen_prefix=skip_prefix,
             layerwise_packed_reuse_mib=reuse_mib,
             layerwise_backward_lookahead=lookahead,
             layerwise_vram_tail_layers=int(layerwise_vram_tail_raw),

@@ -491,6 +491,38 @@ def test_layerwise_execution_incompatible_combinations_fail_closed() -> None:
             run_accumulate_fail_closed(trainer)
 
 
+@pytest.mark.parametrize("external", [False, True])
+def test_frozen_prefix_requires_known_ownership_and_keeps_intermediate_blocks(external):
+    from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
+
+    reference, candidate = make_model_pair()
+    for model in (reference, candidate):
+        model.requires_grad_(False)
+        model.head_weight.requires_grad_(external)
+        for i in (1, 3):
+            model.blocks[i].lora_a.requires_grad_(True)
+            model.blocks[i].lora_b.requires_grad_(True)
+    batches = make_batches(3)
+    run_sequential(reference, batches)
+    adapter = SyntheticLayerwiseAdapter(candidate)
+    transformer = SimpleNamespace(block=SimpleNamespace(layers=candidate.blocks), pre_adapter=nn.Identity())
+    config = SimpleNamespace(training=SimpleNamespace(noise_offset=0))
+    owner = Magi2LayerwiseAdapter(SimpleNamespace(transformer=transformer), SimpleNamespace(config=config))
+    adapter.has_trainable_prologue = owner.has_trainable_prologue
+    adapter.first_backward_layer = owner.first_backward_layer
+    first = 0 if external else 1
+    cap = (4 - first) * 2 * batches[0]["x"].numel() * 4
+    result, aborted, metrics = execute_layerwise_microbatches(
+        adapter=adapter, grad_accum=3, build_batch=batches.__getitem__, params=candidate.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(skip_frozen_prefix=True, boundary_prefetch=True,
+                                         auto_window=True, boundary_budget_gib=cap / 2**30),
+    )
+    assert not aborted and result["diagnostics"]["layerwise_skipped_prefix_layers"] == first
+    assert metrics.peak_boundary_host_bytes == cap
+    assert adapter.entries == ([0, 1, 2, 3] + list(range(3, first - 1, -1))) * 2
+    assert_parameter_gradients_equal(reference, candidate)
+
+
 def test_auto_window_preserves_gradients_and_builds_each_batch_once():
     reference, candidate = make_model_pair()
     batches = make_batches(3)
