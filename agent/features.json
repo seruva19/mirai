@@ -9741,6 +9741,146 @@
       "provenance": "",
       "promotion_evidence": "",
       "status": "experimental"
+    },
+    {
+      "name": "adaptive_prediction_cache",
+      "kind": "inference",
+      "owner": "mirai/core/inference/diffusion_cache.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "AdaptivePredictionCache"
+      ],
+      "config_keys": [
+        "inference.diffusion_cache_stable_threshold",
+        "inference.diffusion_cache_stability_delta",
+        "inference.diffusion_cache_linear_forecast"
+      ],
+      "disabled_config": {
+        "inference.diffusion_cache_stable_threshold": 0.0,
+        "inference.diffusion_cache_stability_delta": 0.0,
+        "inference.diffusion_cache_linear_forecast": false
+      },
+      "contract_paths": [
+        "tests/test_cfg_batching.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Adaptive prediction caching",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2503.06923",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "distribution_routed_gemm",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/moe/runtime/routed_gemm_triton.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "distribution_tile_ends"
+      ],
+      "config_keys": [
+        "memory.moe_routed_gemm_architecture"
+      ],
+      "disabled_config": {
+        "memory.moe_routed_gemm_architecture": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/routed_gemm.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/routed_gemm.py",
+      "readme_claim": "Distribution-aware routed GEMM",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2607.23099",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "magi2_expert_read_merging",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ExpertReadPlan"
+      ],
+      "config_keys": [
+        "model.params.family_params"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {}
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Packed expert read merging",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2509.07379",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "tape_sac_dependency_search",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/tape_sac.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "TapeSACController"
+      ],
+      "config_keys": [
+        "memory.tape_sac_dependency_search"
+      ],
+      "disabled_config": {
+        "memory.tape_sac_dependency_search": false
+      },
+      "contract_paths": [
+        "mirai/core/training/residency/contracts/tape_sac.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/residency/selective_checkpoint.py",
+      "readme_claim": "TapeSAC dependency search",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2307.01236",
+      "promotion_evidence": ""
     }
   ]
 }

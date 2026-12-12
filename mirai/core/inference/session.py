@@ -1126,10 +1126,21 @@ class InferenceSession:
                 raise ValueError("Diffusion caching requires native inference.")
             if cfg_schedule.enabled or self._expert_feature_cache is not None:
                 raise ValueError("Diffusion caching requires default CFG scheduling and expert-feature caching off.")
-            diffusion_cache = DiffusionPredictionCache(
-                threshold=cache_threshold,
-                max_reuse=self.cfg.inference.diffusion_cache_max_reuse,
-            )
+            high = getattr(self.cfg.inference, "diffusion_cache_stable_threshold", 0.0)
+            forecast = getattr(self.cfg.inference, "diffusion_cache_linear_forecast", False)
+            if high or forecast:
+                from mirai.core.inference.diffusion_cache import AdaptivePredictionCache
+
+                diffusion_cache = AdaptivePredictionCache(
+                    threshold=cache_threshold, max_reuse=self.cfg.inference.diffusion_cache_max_reuse,
+                    steps=steps, stable_threshold=high, linear_forecast=forecast,
+                    stability_delta=getattr(self.cfg.inference, "diffusion_cache_stability_delta", 0.0),
+                )
+            else:
+                diffusion_cache = DiffusionPredictionCache(
+                    threshold=cache_threshold,
+                    max_reuse=self.cfg.inference.diffusion_cache_max_reuse,
+                )
             schedule_kwargs["diffusion_cache"] = diffusion_cache
         coupling_mode = getattr(self.cfg.inference, "sparse_cache_coupling", "off")
         if coupling_mode != "off" and not decode_latent_path:

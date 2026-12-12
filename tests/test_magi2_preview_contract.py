@@ -512,6 +512,9 @@ def test_magi2_provider_is_native_sparse_moe() -> None:
     assert provider.supports_batched_cfg_inference()
     assert provider.require_pipeline_type().__name__ == "Magi2PreviewPipeline"
     assert provider.validate_family_params({"audio_tokens": 1}) == []
+    assert provider.validate_family_params({"expert_read_gap_bytes": 65536}) == []
+    for gap in (-1, True, 33554433):
+        assert provider.validate_family_params({"expert_read_gap_bytes": gap})
     assert provider.validate_family_params({"norm_weight_quantization": "int8"}) == []
     assert provider.validate_family_params({"norm_weight_quantization": "nf4"})
     assert provider.validate_family_params({"unknown": True})
@@ -1980,6 +1983,25 @@ def test_magi2_diffusion_cache_skips_whole_prediction_and_refreshes_on_time_drif
     batch.t.fill_(0.25)
     torch.testing.assert_close(predict(batch)[0], torch.full_like(latent, 1.25))
     assert cache.snapshot() == {"computed": 2, "reused": 2, "invalidated": 1}
+
+
+def test_magi2_linear_forecast_preserves_audio_and_video_branches() -> None:
+    from mirai.core.inference.diffusion_cache import AdaptivePredictionCache
+    from mirai.vendors.magi2_preview.pipeline.preview_data_proxy import ModelInput
+
+    latent = torch.tensor([[2.], [7.]])
+    batch = ModelInput(latent, latent, [1, 1], latent, [1, 1], torch.ones(2))
+    cache = AdaptivePredictionCache(threshold=1., max_reuse=2, steps=4, linear_forecast=True)
+
+    def forward(data):
+        return data.x_t + data.t[:, None], data.audio_x_t - data.t[:, None]
+
+    predict = _bare_pipeline()._cached_preview_prediction(cache, forward)
+    for time in (1., .75, .625, .5):
+        batch.t.fill_(time)
+        torch.testing.assert_close(predict(batch), forward(batch), rtol=0, atol=0)
+    assert cache.snapshot()["forecasted"] == 1
+    assert cache.snapshot()["computed"] == 3
 
 
 def test_magi2_scheduled_prediction_preserves_branch_order_and_refreshes() -> None:

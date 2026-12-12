@@ -420,6 +420,9 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     tape_policy = str(config.memory.activation_checkpointing_policy).strip().lower()
     tape_budget = float(config.memory.tape_sac_budget_gib)
     tape_recompute_moe_act = getattr(config.memory, "tape_sac_recompute_moe_act", False)
+    dependency_search = getattr(config.memory, "tape_sac_dependency_search", False)
+    _check(type(dependency_search) is bool and (not dependency_search or tape_policy == "tape_sac"),
+           "memory.tape_sac_dependency_search must be boolean and requires the tape_sac policy when enabled.")
     _check(tape_policy in {"none", "tape_sac"},
            "memory.activation_checkpointing_policy must be none or tape_sac.")
     _check(type(tape_recompute_moe_act) is bool,

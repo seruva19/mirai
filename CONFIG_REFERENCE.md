@@ -2445,6 +2445,36 @@ timestep against the last computed anchor. A hit skips the denoiser for that
 step and reuses its prediction. Requires a compatible single-denoiser path,
 default CFG scheduling, and expert-feature caching off.
 
+### `diffusion_cache_stable_threshold`
+
+- **Type:** nonnegative float
+- **Default:** `0.0`
+
+Experimental. Set above a positive `diffusion_cache_threshold` to accumulate
+relative input and time changes between adjacent steps since the last full
+evaluation. Stable steps use this higher limit, others use the base limit.
+Zero keeps the original distance to the last computed input.
+
+### `diffusion_cache_stability_delta`
+
+- **Type:** nonnegative float
+- **Default:** `0.0`
+
+Maximum absolute difference between consecutive drift measurements for a
+stable step. A positive value requires the stable threshold to be enabled.
+
+### `diffusion_cache_linear_forecast`
+
+- **Type:** bool
+- **Default:** `false`
+
+Experimental. Extrapolate from two full predictions by at most one previous
+solver interval in the same direction. Requires positive base threshold and
+holds one extra prediction. Both adaptive modes require scalar time, exclude
+sparse cache coupling, respect the reuse limit and recompute the final step.
+Compare fixed-seed video and audio, compute counts, latency and peak memory
+against caching disabled. Both modes can change the output.
+
 ### `diffusion_cache_max_reuse`
 
 - **Type:** positive integer
@@ -5896,6 +5926,18 @@ checkpoints fail. GPU peak and gradient behavior can be checked with the
 Enabling or disabling TapeSAC when resuming an existing training checkpoint is
 a policy mismatch and is rejected before loading model state.
 
+### `tape_sac_dependency_search`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** boolean, requires `memory.activation_checkpointing_policy = "tape_sac"`
+
+Experimental. Score all subsets of up to ten optional storage groups by
+replay cost under the existing budget. For larger sets, also score individual
+shared producers alongside the normal frontier. Match this setting on resume.
+Compare plan construction time, peak memory, backward time and adapter
+gradients at the same budget.
+
 ### `tape_sac_recompute_moe_act`
 
 - **Type:** bool
@@ -7461,7 +7503,13 @@ A corrupt automatic-mode cache is quarantined and treated as cold state.
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `indexed`, `tma_regular`
+- **Allowed / range:** `auto`, `indexed`, `tma_regular`, `distribution`
+
+Experimental `distribution` requires explicit `triton` routed GEMM with tuning
+off. It uses expert tile prefixes and 16- or 64-row tiles for projections and
+input gradients. Weight gradients retain the indexed path. Compare against
+`indexed` for uniform and skewed routes, including latency, peak memory,
+outputs and gradients. Prefix construction adds overhead on small inputs.
 
 Selects the routed-kernel architecture sub-capability. `indexed` uses pointer
 loads and stores for routing indirection. `tma_regular` is an explicit profiling

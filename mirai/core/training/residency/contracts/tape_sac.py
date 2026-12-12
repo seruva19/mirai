@@ -25,6 +25,48 @@ def _forward(controller, x):
 
 
 class TapeSACContracts(unittest.TestCase):
+    def test_dependency_search_keeps_shared_ancestor_under_tight_budget(self):
+        for groups in (3, 11):
+            controller = TapeSACController(128, dependency_search=True)
+            tape = _Tape(controller, (), None, None)
+            for index in range(groups):
+                edges = () if index == 0 else (_Edge(0, 0),)
+                tape.nodes.append(_Node(func=None, args=(), kwargs={}, dependencies=(), edges=edges,
+                                        safe=True, signatures=(), storages=(("cpu", index),),
+                                        sizes=(64,), time_ns=50 if not index else 1))
+                tape.slots.append(_Slot(_Edge(index, 0), (), ("cpu", index), 64, 0, lambda: None))
+            plan = tape._solve("a" * 64, [True] * groups, list(range(groups)))
+            self.assertEqual(plan.recompute_slots, tuple(range(1, groups)))
+            self.assertEqual(plan.estimated_replay_ns, groups - 1)
+            self.assertEqual(plan.retained_bytes + plan.transient_bytes, 128)
+
+    def test_dependency_search_checkpoint_and_gradients(self):
+        from mirai.config.schema import TrainingConfig
+        from mirai.core.training.residency.selective_checkpoint import make_tape_sac_policy
+
+        with self.assertRaisesRegex(ValueError, "dependency_search"):
+            TrainingConfig.from_dict({"memory": {"tape_sac_dependency_search": True}})
+        memory = TrainingConfig.from_dict({"memory": {
+            "activation_checkpointing_policy": "tape_sac", "tape_sac_dependency_search": True,
+            "tape_sac_budget_gib": 2048 / 1024**3,
+        }}).memory
+        controller = make_tape_sac_policy(memory.tape_sac_budget_gib, dependency_search=memory.tape_sac_dependency_search)
+        x = torch.linspace(-1, 1, 256, requires_grad=True)
+        expected = torch.sin(x) * torch.cos(x)
+        expected.sum().backward()
+        _forward(controller, x.detach().clone().requires_grad_())
+        state = controller.state_dict()
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            TapeSACController(2048).load_state_dict(state)
+        restored = TapeSACController(2048, dependency_search=True)
+        restored.load_state_dict(state)
+        sample = x.detach().clone().requires_grad_()
+        actual, tape = _forward(restored, sample)
+        actual.sum().backward()
+        self.assertTrue(tape.plan.recompute_slots)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(sample.grad, x.grad, rtol=0, atol=0)
+
     def test_graph_cost_frontier_prefers_expensive_producer(self):
         controller = TapeSACController(128)
         tape = _Tape(controller, (), None, None)
@@ -41,6 +83,11 @@ class TapeSACContracts(unittest.TestCase):
         self.assertEqual(first.estimated_replay_ns, 11)
 
     def test_reference_output_and_input_and_adapter_gradients(self):
+        for search in (False, True):
+            with self.subTest(dependency_search=search):
+                self._check_adapter_gradients(search)
+
+    def _check_adapter_gradients(self, search):
         class Adapter(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -58,7 +105,7 @@ class TapeSACContracts(unittest.TestCase):
         expected = reference(baseline_x)
         expected.square().sum().backward()
         tensor_bytes = actual_x.numel() * actual_x.element_size()
-        controller = TapeSACController(5 * tensor_bytes)
+        controller = TapeSACController(5 * tensor_bytes, dependency_search=search)
         with controller.context((actual_x,), candidate) as tape:
             warm = candidate(actual_x)
             tape.set_output(warm)

@@ -17,6 +17,59 @@ from mirai.core.moe.runtime.routed_gemm import (
 )
 
 
+def test_distribution_tiles_bound_skew_and_require_explicit_triton() -> None:
+    from mirai.core.moe.runtime.routed_gemm_triton import distribution_tile_ends
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
+
+    for options in ({}, {"moe_routed_gemm": "triton", "moe_routed_gemm_tuning": "online"}):
+        with pytest.raises(ValueError, match="Distribution routing"):
+            MoEOptimizationPolicy(moe_routed_gemm_architecture="distribution", **options)
+    MoEOptimizationPolicy(moe_routed_gemm="triton", moe_routed_gemm_architecture="distribution")
+    for counts in ([0, 1, 0, 129, 1], [1, 16, 17, 64, 65, 0], [1, 0] * 256, [0], [1247]):
+        ends = torch.tensor(counts, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        prefix = distribution_tile_ends(ends)
+        assert prefix.tolist() == torch.tensor([(n + 63) // 64 for n in counts]).cumsum(0).tolist()
+        assert prefix[-1] <= min(sum(counts), (sum(counts) - 1) // 64 + len(counts))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+                    reason="requires SM80+")
+@pytest.mark.parametrize("mapping", ("gather", "scatter"))
+@pytest.mark.parametrize("groups", (8, 127))
+def test_distribution_projection_and_gradients(mapping: str, groups: int) -> None:
+    pytest.importorskip("triton")
+    from mirai.core.moe.runtime.routed_gemm_triton import distribution_tile_ends, routed_projection
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
+
+    counts = [0, 1, 16, 17, 0, 129, 65, 0] + [0, 1, 16, 17, 0, 64, 65] * ((groups - 8) // 7)
+    rows = sum(counts)
+    gen = torch.Generator(device="cuda").manual_seed(971)
+    args = {"device": "cuda", "dtype": torch.bfloat16, "generator": gen}
+    x = torch.randn(rows, 73, **args).requires_grad_()
+    w = torch.randn(len(counts), 73, 79, **args).requires_grad_()
+    ends = torch.tensor(counts, device="cuda").cumsum(0, dtype=torch.int32 if groups > 32 else torch.int64)
+    torch.testing.assert_close(distribution_tile_ends(ends).cpu(), distribution_tile_ends(ends.cpu()))
+    order = torch.randperm(rows, generator=gen, device="cuda")
+    kwargs = {"scatter_rows": order} if mapping == "scatter" else {"gather_rows": order % 97}
+    upstream = torch.randn(rows, 79, **args)
+    results = []
+    # Repeated gather indices otherwise accumulate BF16 dX in arbitrary atomic order.
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        for architecture in ("indexed", "distribution"):
+            policy = MoEOptimizationPolicy(moe_routed_gemm="triton", moe_routed_gemm_architecture=architecture)
+            with active_moe_optimization_policy(policy):
+                out = routed_projection(x, w, ends, **kwargs)
+                loss = (out.float() * upstream).sum()
+                results.append((out, loss, *torch.autograd.grad(loss, (x, w))))
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+    for actual, expected in zip(results[1], results[0], strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
 def _layout() -> RoutedGroupLayout:
     return RoutedGroupLayout(
         boundaries=torch.tensor([1, 1, 4], dtype=torch.int32),

@@ -362,8 +362,10 @@ class MoEOptimizationPolicy:
             raise ValueError("memory.moe_routed_gemm_tuning must be one of: off, online, warmup_only.")
         routed_cache_path = str(self.moe_routed_gemm_cache_path).strip()
         routed_architecture = str(self.moe_routed_gemm_architecture).strip().lower()
-        if routed_architecture not in {"auto", "indexed", "tma_regular"}:
-            raise ValueError("memory.moe_routed_gemm_architecture must be one of: auto, indexed, tma_regular.")
+        if routed_architecture not in {"auto", "indexed", "distribution", "tma_regular"}:
+            raise ValueError("memory.moe_routed_gemm_architecture must be auto, indexed, distribution, or tma_regular.")
+        if routed_architecture == "distribution" and (routed_gemm != "triton" or routed_tuning != "off" or routed_cache_path):
+            raise ValueError("Distribution routing requires moe_routed_gemm='triton', tuning off and no tuning cache.")
         if routed_tuning == "warmup_only" and not routed_cache_path:
             raise ValueError("memory.moe_routed_gemm_tuning='warmup_only' requires memory.moe_routed_gemm_cache_path.")
         chunk = int(self.expert_dequant_chunk_size)

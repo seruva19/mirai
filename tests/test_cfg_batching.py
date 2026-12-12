@@ -14,6 +14,60 @@ from mirai.core.inference.cfg_batching import (
 
 
 class CfgBatchingContractTests(unittest.TestCase):
+    def test_adaptive_prediction_config_and_trajectory(self) -> None:
+        from mirai.core.inference.diffusion_cache import AdaptivePredictionCache
+
+        base = {"diffusion_cache_threshold": 0.05, "diffusion_cache_stable_threshold": 0.21,
+                "diffusion_cache_stability_delta": 0.01}
+        cfg = TrainingConfig.from_dict({"inference": base}).inference
+        self.assertEqual(cfg.diffusion_cache_stable_threshold, 0.21)
+        for invalid in (
+            {"diffusion_cache_stable_threshold": 0.2},
+            {"diffusion_cache_linear_forecast": True},
+            {"diffusion_cache_stability_delta": 0.1},
+            {**base, "diffusion_cache_stable_threshold": 0.03},
+            {**base, "diffusion_cache_stability_delta": float("nan")},
+            {**base, "diffusion_cache_linear_forecast": 1},
+        ):
+            with self.assertRaises((ConfigError, ValueError)):
+                TrainingConfig.from_dict({"inference": invalid})
+        cache = AdaptivePredictionCache(threshold=.05, stable_threshold=.21, stability_delta=.01,
+                                        steps=6, max_reuse=4)
+        hits = []
+        for i in range(6):
+            inputs = (torch.ones(2), torch.tensor([.9**i]))
+            prediction = cache.lookup(inputs)
+            hits.append(prediction is not None)
+            if prediction is None:
+                cache.store(inputs, (torch.tensor([i]),))
+            else:
+                self.assertEqual(prediction[0].item(), 1)
+                prediction[0].zero_()
+        self.assertEqual(hits, [False, False, True, True, False, False])
+        self.assertEqual(cache.snapshot()["stable_steps"], 3)
+
+    def test_linear_forecast_uses_only_real_anchors_and_solver_intervals(self) -> None:
+        from mirai.core.inference.diffusion_cache import AdaptivePredictionCache
+
+        cache = AdaptivePredictionCache(threshold=10., max_reuse=3, steps=8, linear_forecast=True)
+        def inputs(t):
+            return (torch.ones(2), torch.empty(0), torch.tensor([t]))
+
+        for t in (10., 6.):
+            self.assertIsNone(cache.lookup(inputs(t)))
+            cache.store(inputs(t), (torch.tensor([2*t+1]), torch.empty(0)))
+        for t in (5., 3.):
+            video, audio = cache.lookup(inputs(t))
+            self.assertEqual(video.item(), 2*t+1)
+            self.assertEqual(audio.numel(), 0)
+            video.zero_()
+        self.assertIsNone(cache.lookup(inputs(1.)))
+        cache.store(inputs(1.), (torch.tensor([3.]), torch.empty(0)))
+        self.assertIsNone(cache.lookup(inputs(2.)))
+        cache.invalidate()
+        self.assertIsNone(cache.lookup(inputs(.9)))
+        self.assertEqual(cache.snapshot()["forecasted"], 2)
+
     def test_variable_length_contexts_are_padded_with_prefix_masks(self) -> None:
         sample = torch.randn(1, 2, 3)
         timestep = torch.tensor([500.0])
@@ -193,6 +247,12 @@ class CfgBatchingContractTests(unittest.TestCase):
         run_native_denoise_loop(cfg_mode="batched", diffusion_cache=cache, **kwargs)
         self.assertEqual(cache.snapshot(), {"reused": 2, "computed": 3, "invalidated": 2})
         self.assertEqual(batch_sizes, [2, 2, 2])
+        from mirai.core.inference.diffusion_cache import AdaptivePredictionCache
+        batch_sizes.clear()
+        adaptive = AdaptivePredictionCache(threshold=10., stable_threshold=11., steps=5, max_reuse=3)
+        run_native_denoise_loop(cfg_mode="batched", diffusion_cache=adaptive, **kwargs)
+        self.assertEqual(batch_sizes, [2, 2])
+        self.assertEqual(adaptive.snapshot()["reused"], 3)
         batch_sizes.clear()
         run_native_denoise_loop(cfg_mode="batched", cfg_schedule=policy, **kwargs)
         self.assertEqual(batch_sizes, [1, 2, 1, 2, 1])

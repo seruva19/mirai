@@ -882,6 +882,7 @@ schemas and shared keys live in [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md).
 | `family_params.paged_graph_input_workspace_pages` | Optional 64 KiB pages reserved inside the paged arena for contiguous graph inputs/intermediates (`0` default). |
 | `family_params.expert_router_backend` | `torch` (default) or experimental `triton` for CUDA inference sigmoid routing. |
 | `family_params.expert_pinned_staging_gib` / `expert_prefetch_lookahead` | Host-backed stream staging ring (`0..6` GiB) and lookahead depth (`0`, `1`, or `2`). |
+| `family_params.expert_read_gap_bytes` | Experimental maximum gap per merged demand read, integer `0..33554432` (default `0`, off). Requires host-backed packed `stream_disk` with a positive cache. Extra data is discarded and capped per batch at 25% of missing bytes or 32 MiB, whichever is smaller. Start with request latency times sustained bytes/s. Compare `merged_read_requests_saved`, `merged_read_extra_bytes`, peak RAM and step time on the same route trace. |
 | `family_params.expert_cpu_max_tokens` | Static token threshold (`0..10`) for hybrid CPU/CUDA packed execution (`0` disables; required for `roofline`). |
 | `family_params.expert_int8_checkpoint*` | `expert_int8_checkpoint`, `_offload`, `_lz4`, `_bitpack` for INT8 segmented-recompute activation compression. |
 | `family_params.expert_working_set_*` | `fraction`, `hold_steps` (`4`), `anneal_steps` (`0`) for head-local packed-stream training subsets. |

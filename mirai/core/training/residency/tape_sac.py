@@ -484,6 +484,11 @@ class _Tape(TorchDispatchMode):
             size = self.slots[by_group[group][0]].nbytes
             expanded = frontier + [(size + b, v + benefit[group], (*selected, group))
                                    for b, v, selected in frontier]
+            # Checkmate/Rockmate (arXiv:1910.02653, 2307.01236): a shared
+            # ancestor can dominate several individually expensive descendants.
+            if self.controller.dependency_search and len(optional) <= 10:
+                frontier = expanded
+                continue
             expanded.sort(key=lambda item: (item[0], -item[1], item[2]))
             frontier = []
             best = -1
@@ -494,6 +499,17 @@ class _Tape(TorchDispatchMode):
             if len(frontier) > _MAX_FRONTIER:
                 frontier = [frontier[(i * (len(frontier) - 1)) // (_MAX_FRONTIER - 1)]
                             for i in range(_MAX_FRONTIER)]
+        if self.controller.dependency_search and len(optional) > 10:
+            # Keep the bounded frontier and also evaluate shared producer anchors.
+            uses: dict[int, int] = {}
+            for closure in closures.values():
+                for node in closure:
+                    uses[node] = uses.get(node, 0) + 1
+            existing = {selected for _, _, selected in frontier}
+            for group in optional:
+                edge = self.slots[by_group[group][0]].edge
+                if edge is not None and uses.get(edge.node, 0) > 1 and (group,) not in existing:
+                    frontier.append((0, 0, (group,)))
         root_sizes = {r.storage: r.nbytes for r in self._roots.values() if r.strong}
         group_sizes = {g: self.slots[slots[0]].nbytes for g, slots in by_group.items()}
         fixed_groups = set(by_group) - set(optional)
@@ -579,11 +595,14 @@ class _Tape(TorchDispatchMode):
 class TapeSACController:
     """One profiled plan per tensor shape, dtype and device bucket."""
 
-    def __init__(self, budget_bytes: int, recompute_moe_act: bool = False):
+    def __init__(self, budget_bytes: int, recompute_moe_act: bool = False, *, dependency_search: bool = False):
         if type(budget_bytes) is not int or not 0 < budget_bytes <= _MAX_BUDGET_BYTES:
             raise ValueError("TapeSAC requires a positive, bounded byte budget.")
         self.budget_bytes = budget_bytes
         self.recompute_moe_act = recompute_moe_act
+        if type(dependency_search) is not bool:
+            raise ValueError("TapeSAC dependency_search must be boolean.")
+        self.dependency_search = dependency_search
         self.plans: dict[str, TapeSACPlan] = {}
 
     @contextmanager
@@ -613,18 +632,21 @@ class TapeSACController:
         }
         if self.recompute_moe_act:
             payload["recompute_moe_act"] = True
+        if self.dependency_search:
+            payload["dependency_search"] = True
         return payload
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         if not isinstance(state, dict):
             raise ValueError("TapeSAC checkpoint policy or budget mismatch.")
-        allowed_keys = {"version", "budget_bytes", "plans", "recompute_moe_act"}
+        allowed_keys = {"version", "budget_bytes", "plans", "recompute_moe_act", "dependency_search"}
         required_keys = {"version", "budget_bytes", "plans"}
         if (
             not required_keys.issubset(state)
             or not set(state).issubset(allowed_keys)
             or state["version"] != 1
             or state["budget_bytes"] != self.budget_bytes
+            or state.get("dependency_search", False) is not self.dependency_search
             or not isinstance(state["plans"], dict)
         ):
             raise ValueError("TapeSAC checkpoint policy or budget mismatch.")
@@ -642,8 +664,12 @@ class TapeSACController:
         self.plans = plans
 
 
-def make_tape_sac_controller(budget_gib: float, recompute_moe_act: bool = False) -> TapeSACController:
+def make_tape_sac_controller(
+    budget_gib: float, recompute_moe_act: bool = False, *, dependency_search: bool = False,
+) -> TapeSACController:
     budget = float(budget_gib)
     if not math.isfinite(budget) or not 0 < budget <= _MAX_BUDGET_BYTES / 1024**3:
         raise ValueError("memory.tape_sac_budget_gib must be finite, positive, and within the supported byte range.")
-    return TapeSACController(int(budget * 1024**3), recompute_moe_act=recompute_moe_act)
+    return TapeSACController(
+        int(budget * 1024**3), recompute_moe_act=recompute_moe_act, dependency_search=dependency_search
+    )

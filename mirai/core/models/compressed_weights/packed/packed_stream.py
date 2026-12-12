@@ -49,6 +49,36 @@ _CUDA_STAGING_SLOTS = 4
 _CUDA_PREFETCH_DENSE_SLOTS = 3
 
 
+@dataclass(frozen=True)
+class ExpertReadPlan:
+    """Choose adjacent spans for dense misses, retaining sparse reads elsewhere.
+
+    Adapted from MoE-CORE and DuoServe-MoE (arXiv:2610.01950, 2509.07379).
+    The gap budget prices one saved request in bytes at the measured storage rate.
+    """
+
+    runs: tuple[tuple[int, int], ...]
+    extra_bytes: int
+
+    @classmethod
+    def build(cls, runs: Sequence[tuple[int, int]], row_bytes: int, gap_bytes: int) -> ExpertReadPlan:
+        spans: list[tuple[int, int]] = []
+        extra = 0
+        # Bound transient overread to 25% of demand and one range per batch.
+        limit = min(_MAX_RANGE_BYTES, sum(count for _, count in runs) * row_bytes // 4)
+        for start, count in runs:
+            if spans:
+                first, length = spans[-1]
+                gap = (start - first - length) * row_bytes
+                extent = start + count - first
+                if 0 < gap <= min(gap_bytes, limit - extra) and extent * row_bytes <= _MAX_RANGE_BYTES:
+                    spans[-1] = (first, extent)
+                    extra += gap
+                    continue
+            spans.append((start, count))
+        return cls(tuple(spans), extra)
+
+
 @dataclass
 class _OverlapBlock:
     wait_ms: float = 0.0
@@ -262,6 +292,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         prefetch_depth: int = 0,
         tensor_aliases: Mapping[str, tuple[str, str]] | None = None,
         cache_expert_slices: bool = False,
+        expert_read_gap_bytes: int = 0,
         overlap_telemetry: bool = False,
         persistent_wave_arena: bool = False,
         zero_copy_reads: bool = False,
@@ -277,6 +308,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for packed tensor streaming.")
         self._backend = _normalize_backend(backend)
+        if type(expert_read_gap_bytes) is not int or not 0 <= expert_read_gap_bytes <= _MAX_RANGE_BYTES:
+            raise ValueError("expert_read_gap_bytes must be an integer in [0, 33554432].")
+        if expert_read_gap_bytes:
+            if not cache_expert_slices or cache_capacity_bytes <= 0 or self._backend == "gds":
+                raise ValueError("expert_read_gap_bytes requires host-backed expert slice caching.")
+            self._expert_read_gap_bytes = expert_read_gap_bytes
+            self._merged_requests = self._merged_extra_bytes = 0
         validate_gds_options(self._backend, gds_batch_depth, gds_vram_lookahead_slots, gds_allow_compat)
         if gds_batch_backend is not None and (self._backend != "gds" or not gds_batch_depth):
             raise ValueError("An injected GDS batch backend requires backend 'gds' and nonzero batch depth.")
@@ -1134,6 +1172,16 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             }
             missing = tuple(index for index in indices if tensors[index] is None)
             runs = self._bounded_runs(key, missing)
+            gap = getattr(self, "_expert_read_gap_bytes", 0)
+            selected = None
+            if gap and len(runs) > 1:
+                plan = ExpertReadPlan.build(runs, slice_nbytes, gap)
+                if plan.extra_bytes:
+                    selected = set(missing)
+                    with self._stats_lock:
+                        self._merged_requests += len(runs) - len(plan.runs)
+                        self._merged_extra_bytes += plan.extra_bytes
+                    runs = plan.runs
             for (start, count), run_tensor in zip(
                 runs, self._read_slice_run_batch(key, runs, priority="high"), strict=True,
             ):
@@ -1145,6 +1193,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 else:
                     for offset, tensor in enumerate(run_tensor):
                         index = start + offset
+                        if selected is not None and index not in selected:
+                            continue
                         # Multi-slice runs share one backing buffer, so isolate each slice
                         # for exact per-slice cache byte accounting on eviction.
                         entry = (tensor.clone(),)
@@ -1443,6 +1493,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     int(shard.random_advice) for shard in self._shards.values()
                 ),
             }
+            if getattr(self, "_expert_read_gap_bytes", 0):
+                snapshot["merged_read_requests_saved"] = self._merged_requests
+                snapshot["merged_read_extra_bytes"] = self._merged_extra_bytes
             if self._backend in {"direct_io", "io_uring"}:
                 snapshot["direct_io_read_bytes"] = self._direct_io_read_bytes
                 snapshot["direct_io_overread_bytes"] = self._direct_io_read_bytes - self._read_bytes

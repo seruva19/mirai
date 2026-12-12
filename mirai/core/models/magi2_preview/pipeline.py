@@ -465,6 +465,15 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         ):
             raise ValueError("MAGI-2 expert_pinned_staging_gib requires host-backed packed artifact streaming.")
         self._packed_stream_staging_bytes = None if staging_gib is None else int(staging_gib * 1024**3)
+        self._expert_read_gap_bytes = family.get("expert_read_gap_bytes", 0)
+        if type(self._expert_read_gap_bytes) is not int or not 0 <= self._expert_read_gap_bytes <= 32 * 1024**2:
+            raise ValueError("MAGI-2 expert_read_gap_bytes must be an integer in [0, 33554432].")
+        if self._expert_read_gap_bytes and (
+            not self._stream_expert_artifact or not self._packed_expert_state_path
+            or self._packed_stream_cache_bytes <= 0
+            or self._packed_stream_backend not in {"staged", "direct_io", "io_uring"}
+        ):
+            raise ValueError("MAGI-2 expert_read_gap_bytes requires a cached host-backed packed stream.")
         self._expert_prefetch_lookahead = family.get("expert_prefetch_lookahead", 0)
         if type(self._expert_prefetch_lookahead) is not int or self._expert_prefetch_lookahead not in (0, 1, 2):
             raise ValueError("MAGI-2 expert_prefetch_lookahead must be 0, 1, or 2.")
@@ -1449,6 +1458,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             stream_persistent_wave_arena=getattr(self, "_packed_stream_persistent_wave_arena", False),
             stream_zero_copy_reads=getattr(self, "_packed_stream_zero_copy_reads", False),
             stream_cache_eviction=getattr(self, "_packed_stream_cache_eviction", "lru"),
+            expert_read_gap_bytes=getattr(self, "_expert_read_gap_bytes", 0),
             stream_cache_pinned_fraction=getattr(self, "_packed_stream_cache_pinned_fraction", 0.0),
             stream_gds_batch_depth=getattr(self, "_packed_stream_gds_batch_depth", 0),
             stream_gds_vram_lookahead_slots=getattr(self, "_packed_stream_gds_vram_lookahead_slots", 0),
@@ -3506,6 +3516,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
     _ALLOWED_FAMILY_PARAMS = {
         "nf4_fuse_gate_up",
         "expert_cpu_max_tokens",
+        "expert_read_gap_bytes",
         "expert_prefetch_lookahead",
         "expert_router_backend",
         "expert_pinned_staging_gib",
@@ -3706,6 +3717,9 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         elif graph_size and params.get("expert_persistent_packed") is not True:
             errors.append("MAGI-2 expert_packed_graph_cache_size requires expert_persistent_packed.")
         cpu_max = params.get("expert_cpu_max_tokens", 0)
+        gap = params.get("expert_read_gap_bytes", 0)
+        if type(gap) is not int or not 0 <= gap <= 32 * 1024**2:
+            errors.append("MAGI-2 expert_read_gap_bytes must be an integer in [0, 33554432].")
         if type(cpu_max) is not int or not 0 <= cpu_max <= 10:
             errors.append("MAGI-2 expert_cpu_max_tokens must be an integer in [0, 10].")
         if type(params.get("expert_nvfp4_native_layout", False)) is not bool:

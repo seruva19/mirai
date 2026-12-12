@@ -241,6 +241,78 @@ def _tiled_indexed_kernel():
 
 
 @cache
+def _distribution_kernel():
+    """Device-side load-dependent tile selection inspired by DA-MoE (arXiv:2607.23099)."""
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def project(x, w, row_map, out_map, y, first, stop, group,
+                WG: tl.constexpr, WK: tl.constexpr, WN: tl.constexpr,
+                K: tl.constexpr, N: tl.constexpr, GATHER: tl.constexpr, SCATTER: tl.constexpr,
+                M: tl.constexpr, BN: tl.constexpr):
+        rows = first + tl.arange(0, M)
+        mask = rows < stop
+        src = tl.load(row_map + rows, mask=mask, other=0) if GATHER else rows
+        dst = tl.load(out_map + rows, mask=mask, other=0) if SCATTER else rows
+        cols = tl.program_id(1) * BN + tl.arange(0, BN)
+        acc = tl.zeros((M, BN), tl.float32)
+        for k in range(0, K, 32):
+            ks = k + tl.arange(0, 32)
+            a = tl.load(x + src.to(tl.int64)[:, None] * K + ks[None, :],
+                        mask=mask[:, None] & (ks[None, :] < K), other=0.)
+            b = tl.load(w + group.to(tl.int64) * WG + ks[:, None] * WK + cols[None, :] * WN,
+                        mask=(ks[:, None] < K) & (cols[None, :] < N), other=0.)
+            acc += tl.dot(a, b)
+        tl.store(y + dst.to(tl.int64)[:, None] * N + cols[None, :], acc,
+                 mask=mask[:, None] & (cols[None, :] < N))
+
+    @triton.jit
+    def compact(x, w, ends, tiles, row_map, out_map, y,
+                WG: tl.constexpr, WK: tl.constexpr, WN: tl.constexpr,
+                K: tl.constexpr, N: tl.constexpr, GATHER: tl.constexpr, SCATTER: tl.constexpr,
+                GROUPS: tl.constexpr, SEARCH: tl.constexpr, BN: tl.constexpr):
+        tile = tl.program_id(0)
+        if tile < tl.load(tiles + GROUPS - 1):
+            lo = tl.zeros((), tl.int32)
+            hi = tl.full((), GROUPS, tl.int32)
+            for _ in range(SEARCH):
+                mid = (lo + hi) // 2
+                left = tile < tl.load(tiles + mid)
+                hi = tl.where(left, mid, hi)
+                lo = tl.where(left, lo, mid + 1)
+            base = tl.load(ends + lo - 1, mask=lo > 0, other=0)
+            previous = tl.load(tiles + lo - 1, mask=lo > 0, other=0)
+            first = base + (tile - previous) * 64
+            stop = tl.load(ends + lo)
+            if stop - first <= 16:
+                project(x, w, row_map, out_map, y, first, stop, lo, WG, WK, WN, K, N, GATHER, SCATTER, 16, BN)
+            else:
+                project(x, w, row_map, out_map, y, first, stop, lo, WG, WK, WN, K, N, GATHER, SCATTER, 64, BN)
+
+    @triton.jit
+    def prefix(ends, tiles, GROUPS: tl.constexpr, BLOCK: tl.constexpr):
+        i = tl.arange(0, BLOCK)
+        end = tl.load(ends + i, mask=i < GROUPS, other=0).to(tl.int64)
+        start = tl.load(ends + i - 1, mask=(i > 0) & (i < GROUPS), other=0)
+        tl.store(tiles + i, tl.cumsum((end - start + 63) // 64, axis=0), mask=i < GROUPS)
+
+    return compact, prefix, triton
+
+
+def distribution_tile_ends(boundaries: torch.Tensor) -> torch.Tensor:
+    """Inclusive tile prefix, including repeated ends for empty experts."""
+    groups = boundaries.numel()
+    if boundaries.is_cuda and boundaries.is_contiguous() and 0 < groups <= 4096:
+        _, prefix, triton = _distribution_kernel()
+        tiles = torch.empty_like(boundaries, dtype=torch.int64)
+        prefix[(1,)](boundaries, tiles, groups, triton.next_power_of_2(groups))
+        return tiles
+    counts = boundaries.to(torch.int64).diff(prepend=boundaries.new_zeros(1, dtype=torch.int64))
+    return ((counts + 63) // 64).cumsum(0)
+
+
+@cache
 def _tma_kernel():
     import triton
     import triton.language as tl
@@ -681,6 +753,19 @@ def triton_routed_grouped_mm(
     out_map = scatter_rows.contiguous() if scatter else empty
     from .specs import get_active_moe_optimization_policy
     policy = get_active_moe_optimization_policy()
+    if policy.moe_routed_gemm_architecture == "distribution":
+        kernel, _, triton = _distribution_kernel()
+        tiles = distribution_tile_ends(boundaries)
+        output = activation.new_empty((rows, n_size))
+        # Sum of ceilings is bounded without reading the final prefix back to the host.
+        programs = min(rows, (rows - 1) // 64 + groups)
+        block_n = min(128, max(32, triton.next_power_of_2(n_size)))
+        kernel[(programs, triton.cdiv(n_size, block_n))](
+            activation, weight, boundaries, tiles, row_map, out_map, output,
+            *weight.stride(), k_size, n_size, gather, scatter, groups, groups.bit_length(), block_n,
+            num_warps=4, num_stages=3,
+        )
+        return output
     tma_supported, tma_reason = _regular_tma_support(
         activation, weight, gather=gather, scatter=scatter, role=role
     )

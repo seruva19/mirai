@@ -26,7 +26,7 @@ except ModuleNotFoundError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
 from mirai.core.inference.cfg_schedule import CfgSchedule
-from mirai.core.inference.diffusion_cache import DiffusionPredictionCache
+from mirai.core.inference.diffusion_cache import AdaptivePredictionCache, DiffusionPredictionCache
 
 try:
     import torch
@@ -687,6 +687,9 @@ def run_native_denoise_loop(
                     sparse_cache_coupling.needs_anchor(branch) for branch in branches
                 ):
                     diffusion_cache.invalidate()
+            if isinstance(diffusion_cache, AdaptivePredictionCache) and idx + 1 == len(solver.timesteps):
+                # Conditioned runs may truncate the requested schedule.
+                diffusion_cache.invalidate()
             reused = diffusion_cache.lookup(cache_inputs) if diffusion_cache is not None else None
             if reused is not None:
                 v_out = reused[0]

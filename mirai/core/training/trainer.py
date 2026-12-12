@@ -148,6 +148,7 @@ class Trainer:
             self._tape_sac_controller = make_tape_sac_policy(
                 config.memory.tape_sac_budget_gib,
                 recompute_moe_act=bool(config.memory.tape_sac_recompute_moe_act),
+                dependency_search=config.memory.tape_sac_dependency_search,
             )
         self.loss_spike_detector = None
         loss_spike_mode = str(getattr(config.training, "loss_spike_detection", "off")).strip().lower()

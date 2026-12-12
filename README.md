@@ -174,6 +174,9 @@ configuration and compatibility rules are documented in
 - **RhymeFlow Euler reference** — Asynchronous selected-frame Euler sampling for video and joint audio/video providers using full-context approximations (experimental). [(paper)](https://arxiv.org/abs/2606.06309)
 - **CFG scheduling and unconditional reuse** — Active guidance interval and unconditional prediction refresh cadence controls (experimental).
 - **Diffusion timestep caching** — Whole-prediction reuse for compatible native denoisers within a configurable drift bound (experimental).
+- **Adaptive prediction caching** — Optional accumulated drift thresholds and first-order forecasts for scalar solver times (experimental). [ACID](https://arxiv.org/abs/2607.12358) · [TaylorSeer](https://arxiv.org/abs/2503.06923)
+- **Packed expert read merging** — Coalesces nearby host-backed demand reads within a byte budget (experimental). [MoE-CORE](https://arxiv.org/abs/2610.01950) · [DuoServe-MoE](https://arxiv.org/abs/2509.07379)
+- **Distribution-aware routed GEMM** — Schedules Triton projection tiles from device-side expert counts (experimental). [DA-MoE](https://arxiv.org/abs/2607.23099)
 - **LoSA and RECAP attention caching** — Retained-mass attention and prediction refinement for sequential inference on supported providers (experimental). [(LoSA)](https://arxiv.org/abs/2608.12032) [(RECAP)](https://arxiv.org/abs/2610.26244)
 - **ESEA error-aware sparse expert allocation** — Calibration and timestep/layer schedules for inference on supported providers (experimental). [(paper)](https://arxiv.org/abs/2611.36930)
 - **Video warmup expert pruning** — Retains a request-specific expert subset after two denoising steps and drops excluded routed contributions (experimental). [(paper)](https://arxiv.org/abs/2608.24938) [(paper)](https://arxiv.org/abs/2611.36547) [(paper)](https://arxiv.org/abs/2608.21240) [(paper)](https://arxiv.org/abs/2609.18063) [(paper)](https://arxiv.org/abs/2611.31869)
@@ -196,6 +199,7 @@ configuration and compatibility rules are documented in
 - **Operational runtime controls** — Synthetic-step dry-run diagnostics, structured metrics/events, resource telemetry, and GPU leases.
 - **Interactive training controls** — Learning-rate finder, file/SQLite live control, and dataset compliance gates.
 - **TapeSAC activation checkpointing** — Eager producer-tape rematerialization with per-shape plans (experimental). [(paper)](https://arxiv.org/abs/2611.04897)
+- **TapeSAC dependency search** — Evaluates alternative saved activations accounting for shared producers (experimental). [Checkmate](https://arxiv.org/abs/1910.02653) · [Rockmate](https://arxiv.org/abs/2307.01236)
 - **TapeSAC MoE activation recompute** — Opt-in extension of the TapeSAC replay-safe operator allowlist to pure normalization and gated-MLP activation primitives (experimental).
 - **Per-expert relay recomputation** — Routed expert replay for supported packed training paths (experimental). [(paper)](https://arxiv.org/abs/2610.07333)
 - **Heterogeneous expert balancing** — Profile-guided CPU/GPU partitioning for packed expert streams (experimental). [(paper)](https://arxiv.org/abs/2611.40668) [(paper)](https://arxiv.org/abs/2606.10493) [(paper)](https://arxiv.org/abs/2611.27604)

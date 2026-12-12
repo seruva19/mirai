@@ -422,6 +422,9 @@ class InferenceConfig:
     uncond_reuse_stride: int = 1
     diffusion_cache_threshold: float = 0.0
     diffusion_cache_max_reuse: int = 1
+    diffusion_cache_stable_threshold: float = 0.0
+    diffusion_cache_stability_delta: float = 0.0
+    diffusion_cache_linear_forecast: bool = False
     sparse_attention_mode: str = "dense"
     hva_anchor_backend: str = "torch"
     sparse_attention_density: float = 0.5
@@ -476,6 +479,22 @@ class InferenceConfig:
     refiner_block_swap_mode: str = "sync"
 
     def __post_init__(self) -> None:
+        high = self.diffusion_cache_stable_threshold
+        delta = self.diffusion_cache_stability_delta
+        for key, value in (("stable_threshold", high), ("stability_delta", delta)):
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ConfigError(f"inference.diffusion_cache_{key} must be finite and nonnegative.")
+        if type(self.diffusion_cache_linear_forecast) is not bool:
+            raise ConfigError("inference.diffusion_cache_linear_forecast must be a boolean.")
+        if delta and not high:
+            raise ConfigError("diffusion_cache_stability_delta requires diffusion_cache_stable_threshold.")
+        if high and high <= self.diffusion_cache_threshold:
+            raise ConfigError("diffusion_cache_stable_threshold must exceed diffusion_cache_threshold.")
+        if high or self.diffusion_cache_linear_forecast:
+            if not self.diffusion_cache_threshold:
+                raise ConfigError("Adaptive caching and forecasting require positive diffusion_cache_threshold.")
+            if self.sparse_cache_coupling != "off":
+                raise ConfigError("Adaptive caching and forecasting require sparse_cache_coupling='off'.")
         if type(self.preserve_input_audio) is not bool:
             raise ConfigError("inference.preserve_input_audio must be a boolean.")
         reference_images = self.reference_images
@@ -832,6 +851,7 @@ class MemoryConfig:
     activation_checkpointing_policy: str = "none"
     tape_sac_budget_gib: float = 0.0
     tape_sac_recompute_moe_act: bool = False
+    tape_sac_dependency_search: bool = False
     frozen_weight_quantization: str = "none"
     nvfp4_scale_rule: str = "standard"
     frozen_weight_quantization_strategy: str = "disabled"
@@ -932,7 +952,7 @@ class MemoryConfig:
     moe_routed_gemm: str = "disabled"  # disabled|auto|triton
     moe_routed_gemm_tuning: str = "off"  # off|online|warmup_only
     moe_routed_gemm_cache_path: str = ""
-    moe_routed_gemm_architecture: str = "auto"  # auto|indexed|tma_regular
+    moe_routed_gemm_architecture: str = "auto"  # auto|indexed|distribution|tma_regular
     moe_batched_dequant: bool = True
     moe_pair_dequant: bool = True
     moe_batched_gather: bool = False
@@ -954,6 +974,10 @@ class MemoryConfig:
     def __post_init__(self) -> None:
         if type(self.tape_sac_recompute_moe_act) is not bool:
             raise ConfigError("memory.tape_sac_recompute_moe_act must be a boolean.")
+        if type(self.tape_sac_dependency_search) is not bool:
+            raise ConfigError("memory.tape_sac_dependency_search must be a boolean.")
+        if self.tape_sac_dependency_search and self.activation_checkpointing_policy != "tape_sac":
+            raise ConfigError("memory.tape_sac_dependency_search requires activation_checkpointing_policy='tape_sac'.")
         if type(self.stream_disk_direct_shards) is not bool:
             raise ConfigError("memory.stream_disk_direct_shards must be a boolean.")
         if (
@@ -1190,6 +1214,9 @@ class TrainingConfig:
                 "uncond_reuse_stride",
                 "diffusion_cache_threshold",
                 "diffusion_cache_max_reuse",
+                "diffusion_cache_stable_threshold",
+                "diffusion_cache_stability_delta",
+                "diffusion_cache_linear_forecast",
                 "sparse_attention_mode",
                 "hva_anchor_backend",
                 "sparse_attention_density",
@@ -2294,6 +2321,7 @@ class TrainingConfig:
             "activation_checkpointing_policy",
             "tape_sac_budget_gib",
             "tape_sac_recompute_moe_act",
+            "tape_sac_dependency_search",
             "frozen_weight_quantization",
             "nvfp4_scale_rule",
             "frozen_weight_quantization_strategy",
@@ -4430,6 +4458,7 @@ class TrainingConfig:
             activation_checkpointing_policy=str(memory_table.get("activation_checkpointing_policy", "none")).strip().lower(),
             tape_sac_budget_gib=float(memory_table.get("tape_sac_budget_gib", 0.0)),
             tape_sac_recompute_moe_act=tape_sac_recompute_moe_act,
+            tape_sac_dependency_search=memory_table.get("tape_sac_dependency_search", False),
             frozen_weight_quantization=_fwq_raw,
             nvfp4_scale_rule=_nvfp4_scale_rule,
             frozen_weight_quantization_strategy=_fwq_strategy,
@@ -5082,6 +5111,9 @@ class TrainingConfig:
                 uncond_reuse_stride=reuse_stride,
                 diffusion_cache_threshold=float(diffusion_threshold),
                 diffusion_cache_max_reuse=diffusion_max_reuse,
+                diffusion_cache_stable_threshold=inference_table.get("diffusion_cache_stable_threshold", 0.0),
+                diffusion_cache_stability_delta=inference_table.get("diffusion_cache_stability_delta", 0.0),
+                diffusion_cache_linear_forecast=inference_table.get("diffusion_cache_linear_forecast", False),
                 sparse_attention_mode=sparse_mode,
                 hva_anchor_backend=hva_anchor_backend,
                 sparse_attention_density=float(sparse_density),

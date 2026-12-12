@@ -22,6 +22,37 @@ _GIB = 1024**3
 
 
 class PackedStateResidencyPolicyTests(unittest.TestCase):
+    def test_gap_reads_preserve_misses_hits_and_request_order(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from safetensors.torch import save_file
+        from mirai.core.models.compressed_weights.packed.packed_stream import ExpertReadPlan, StreamingPackedTensorMapping
+
+        self.assertEqual(ExpertReadPlan.build(((0, 1), (2, 1)), 4, 4).extra_bytes, 0)
+        self.assertEqual(ExpertReadPlan.build(((0, 4), (5, 4)), 4, 3).extra_bytes, 0)
+        self.assertEqual(ExpertReadPlan.build(((0, 4), (5, 4)), 4 << 20, 4 << 20).extra_bytes, 0)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "experts.safetensors"
+            source = torch.arange(80, dtype=torch.int32).reshape(10, 8)
+            save_file({"w": source}, path)
+            for gap in (0, 32):
+                with StreamingPackedTensorMapping(
+                    path, cache_capacity_bytes=4096, cache_expert_slices=True, expert_read_gap_bytes=gap
+                ) as reader:
+                    ids = [8, 0, 2, 3, 5, 6, 7, 1, 0]
+                    result = reader.get_slices_to_device("w", ids, device="cpu")
+                    torch.testing.assert_close(result, source[ids], atol=0, rtol=0)
+                    snap = reader.snapshot()
+                    self.assertEqual(snap["read_ops"], 1 if gap else 2)
+                    self.assertEqual(snap["cache_resident_bytes"], 256)
+                    self.assertEqual(snap.get("merged_read_extra_bytes", 0), gap)
+                    self.assertEqual(snap.get("merged_read_requests_saved", 0), int(bool(gap)))
+                    result = reader.get_slices_to_device("w", [4, 8, 4], device="cpu")
+                    torch.testing.assert_close(result, source[[4, 8, 4]], atol=0, rtol=0)
+                    self.assertEqual(reader.snapshot()["read_ops"], snap["read_ops"] + 1)
+            with self.assertRaisesRegex(ValueError, "slice caching"):
+                StreamingPackedTensorMapping(path, expert_read_gap_bytes=32)
+
     def test_preload_close_wakes_waiter_and_drains_late_return(self) -> None:
         from threading import Event, Thread
         from mirai.core.models.compressed_weights.packed.packed_preload_ring import PackedPreloadedHostRing
