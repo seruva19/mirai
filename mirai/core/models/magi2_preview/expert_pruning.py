@@ -57,6 +57,26 @@ def _dense_pruning_layers(transformer: nn.Module) -> dict[str, nn.Module]:
     return layers
 
 
+def _pruning_calibration_layers(transformer: nn.Module) -> dict[str, nn.Module]:
+    layers = dict(iter_magi2_moe_layers(transformer))
+    for layer in layers.values():
+        has_dense = all(layer._parameters.get(key) is not None for key in _PARAMETERS)
+        has_packed = (
+            layer._parameters.get("gate") is not None
+            and getattr(layer, MAGI2_NF4_STORE_ATTR, None) is not None
+        )
+        if (
+            layer.ep_size != 1
+            or getattr(layer, "_mirai_experts_pruned", False)
+            or getattr(layer, "_mirai_expert_aliases", None) is not None
+            or not (has_dense or has_packed)
+        ):
+            raise ValueError(
+                "MAGI-2 pruning calibration requires single-device dense or packed experts."
+            )
+    return layers
+
+
 def build_magi2_pruning_calibration_targets(
     transformer: nn.Module,
 ) -> dict[str, ExpertPruningCalibrationTarget]:
@@ -64,7 +84,7 @@ def build_magi2_pruning_calibration_targets(
         name: ExpertPruningCalibrationTarget(
             name, layer, layer.num_heads * layer.num_experts,
         )
-        for name, layer in _dense_pruning_layers(transformer).items()
+        for name, layer in _pruning_calibration_layers(transformer).items()
     }
 
 

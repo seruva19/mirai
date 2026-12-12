@@ -585,3 +585,192 @@ def test_magi2_rms_norm_and_fp8_activation_compression_under_non_reentrant_check
         out.float().pow(2).mean().backward()
         assert x.grad is not None and torch.isfinite(x.grad).all()
         assert proj.weight.grad is not None and torch.isfinite(proj.weight.grad).all()
+
+
+def test_magi2_checkpoint_recompute_replays_routes_under_fp8_activation_compression() -> None:
+    from torch import nn
+
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+    from mirai.core.moe.adaptation.perft_e import PerftEAdapter
+    from mirai.core.training.residency.activation_compression import (
+        Fp8E4M3BlockActivationCompression,
+        activation_compression_context,
+    )
+    from mirai.vendors.magi2_preview.model.magi2_preview import (
+        CoreMultiHeadMoE,
+        TransformerBlock,
+    )
+
+    torch.manual_seed(11)
+    moe = _reduced_moe().to(torch.bfloat16)
+    moe.gate.requires_grad_(True)
+    moe._mirai_perft_e = PerftEAdapter(
+        hidden_size=moe.num_heads * moe.d_head,
+        num_experts=4,
+        top_k=1,
+        rank=4,
+        alpha=4.0,
+        dtype=torch.bfloat16,
+    )
+    # Construct near-tied router weights so FP8 quantization of the checkpoint
+    # boundary input demonstrably flips both routers without route replay.
+    x_leaf = torch.randn(32, moe.num_heads * moe.d_head, dtype=torch.bfloat16, requires_grad=True)
+    x_in = x_leaf * 1.0  # non-leaf so Fp8E4M3BlockActivationCompression packs it
+    codec = Fp8E4M3BlockActivationCompression(min_bytes=0, block_size=64)
+    x_fp8 = codec._unpack(codec._pack(x_in))
+    with torch.no_grad():
+        gate_view = moe.gate.view(moe.num_heads, moe.num_experts, moe.d_head)
+        base_g = gate_view[:, :1, :].clone()
+        gate_view.copy_(base_g + (torch.randn_like(gate_view.float()) * 1e-3).to(gate_view.dtype))
+        # Align PERFT-E experts 0 and 1 along the quantization residual (x_fp8 - x_in)
+        # so FP8 rounding deterministically flips the winning expert on token 0.
+        x0 = x_in[0].detach().float()
+        delta = (x_fp8[0].float() - x0).detach()
+        w0 = x0 / x0.norm().clamp_min(1e-12)
+        orth = delta - (delta @ x0) / (x0 @ x0).clamp_min(1e-12) * x0
+        moe._mirai_perft_e.router_weight[0].copy_(w0.to(torch.bfloat16))
+        moe._mirai_perft_e.router_weight[1].copy_((w0 + orth * 5.0 - x0 * 1e-3).to(torch.bfloat16))
+        moe._mirai_perft_e.router_weight[2:].copy_((-w0).to(torch.bfloat16).unsqueeze(0))
+    with torch.no_grad():
+        _, moe_idx_orig = moe._route(x_in.view(-1, moe.num_heads, moe.d_head), observe=False)
+        _, moe_idx_fp8 = moe._route(x_fp8.view(-1, moe.num_heads, moe.d_head), observe=False)
+        pe_idx_orig = torch.topk(
+            torch.softmax(x_in.float() @ moe._mirai_perft_e.router_weight.float().t(), dim=-1), k=1, dim=-1
+        ).indices
+        pe_idx_fp8 = torch.topk(
+            torch.softmax(x_fp8.float() @ moe._mirai_perft_e.router_weight.float().t(), dim=-1), k=1, dim=-1
+        ).indices
+    assert not torch.equal(moe_idx_orig, moe_idx_fp8), "fixture must flip MoE routes under FP8"
+    assert not torch.equal(pe_idx_orig, pe_idx_fp8), "fixture must flip PERFT-E routes under FP8"
+
+    # Record actual routes executed on forward and every recompute pass.
+    moe_calls: list[torch.Tensor] = []
+    pe_calls: list[torch.Tensor] = []
+    orig_moe_route = moe._route
+    orig_pe_select = moe._mirai_perft_e._select_indices
+
+    def _spy_moe_route(x_heads, *args, **kwargs):
+        probs, indices = orig_moe_route(x_heads, *args, **kwargs)
+        moe_calls.append(indices.detach().clone())
+        return probs, indices
+
+    def _spy_pe_select(probs, checkpoint_route):
+        indices = orig_pe_select(probs, checkpoint_route)
+        pe_calls.append(indices.detach().clone())
+        return indices
+
+    moe._route = _spy_moe_route
+    moe._mirai_perft_e._select_indices = _spy_pe_select
+
+    class _MiniLayer(nn.Module):
+        def __init__(self, inner_moe: CoreMultiHeadMoE) -> None:
+            super().__init__()
+            self.mlp = inner_moe
+
+        def forward(self, value, rope, varlen_handler, modality_dispatcher, cp_split_sizes):
+            return self.mlp(value)
+
+    class _IdentityDispatcher:
+        def _permute(self, value):
+            return value
+
+        def _inv_permute(self, value):
+            return value
+
+    # Add a second distinct checkpointed layer to prove each layer replays its
+    # own forward indices rather than sharing or shadowing a loop-captured cache.
+    moe2 = _reduced_moe().to(torch.bfloat16)
+    moe2.gate.requires_grad_(True)
+    moe2_calls: list[torch.Tensor] = []
+    orig_moe2_route = moe2._route
+
+    def _spy_moe2_route(x_heads, *args, **kwargs):
+        probs, indices = orig_moe2_route(x_heads, *args, **kwargs)
+        moe2_calls.append(indices.detach().clone())
+        return probs, indices
+
+    moe2._route = _spy_moe2_route
+
+    block = TransformerBlock.__new__(TransformerBlock)
+    nn.Module.__init__(block)
+    block.layers = nn.ModuleList([_MiniLayer(moe), _MiniLayer(moe2)])
+    block.gradient_checkpointing = True
+    block.checkpoint_route_replay = False
+
+    class TinyPipeline(Magi2PreviewPipeline):
+        def __init__(self, *args, **kwargs):
+            nn.Module.__init__(self)
+            self.transformer = SimpleNamespace(block=block)
+
+    config = SimpleNamespace(model=None, memory=None, inference=None, training=SimpleNamespace(seed=11))
+    TinyPipeline.from_training_config(config)
+    assert not block.checkpoint_route_replay
+    config.training.activation_compression = True
+    TinyPipeline.from_training_config(config)
+    assert block.checkpoint_route_replay
+
+    with activation_compression_context(
+        enabled=True,
+        rank=8,
+        min_bytes=0,
+        codec="fp8_e4m3_block",
+        block_size=64,
+    ):
+        out = block(x_in, None, None, _IdentityDispatcher(), None)
+    loss = out.float().pow(2).mean()
+    # Exercise two backward passes (retain_graph=True) to prove fresh replay cursors.
+    loss.backward(retain_graph=True)
+    loss.backward()
+
+    assert len(moe_calls) == 3, f"expected 1 forward + 2 recomputes, got {len(moe_calls)}"
+    assert torch.equal(moe_calls[0], moe_idx_orig)
+    assert torch.equal(moe_calls[1], moe_calls[0])
+    assert torch.equal(moe_calls[2], moe_calls[0])
+    assert len(moe2_calls) == 3, f"expected 1 forward + 2 recomputes for layer 1, got {len(moe2_calls)}"
+    assert torch.equal(moe2_calls[1], moe2_calls[0])
+    assert torch.equal(moe2_calls[2], moe2_calls[0])
+    assert len(pe_calls) == 3, f"expected 1 forward + 2 recomputes, got {len(pe_calls)}"
+    assert torch.equal(pe_calls[0], pe_idx_orig)
+    assert torch.equal(pe_calls[1], pe_calls[0])
+    assert torch.equal(pe_calls[2], pe_calls[0])
+    assert x_leaf.grad is not None and torch.isfinite(x_leaf.grad).all()
+    assert moe.gate.grad is not None and torch.isfinite(moe.gate.grad).all()
+    assert moe2.gate.grad is not None and torch.isfinite(moe2.gate.grad).all()
+    assert moe._mirai_perft_e.router_weight.grad is not None
+    assert torch.isfinite(moe._mirai_perft_e.router_weight.grad).all()
+    assert moe._mirai_perft_e.lora_b.grad is not None
+    assert torch.isfinite(moe._mirai_perft_e.lora_b.grad).all()
+
+
+def test_save_checkpoint_detaches_mixed_dtype_flat_ring_storage_aliases(tmp_path) -> None:
+    from mirai.core.persistence.checkpoints import load_checkpoint, save_checkpoint
+
+    # Mirror FlatRingResidencyPool packing int64 + float32 PerftEAdapter buffers
+    # into a single large uint8 UntypedStorage.
+    backing = torch.zeros(16 * 1024 * 1024, dtype=torch.uint8)
+    top_k_view = backing.narrow(0, 0, 8).view(torch.int64).view(())
+    top_k_view.fill_(2)
+    alpha_view = backing.narrow(0, 8, 4).view(torch.float32).view(())
+    alpha_view.fill_(16.0)
+    weight_view = backing.narrow(0, 64, 32).view(torch.float32).view(2, 4)
+    weight_view.copy_(torch.arange(8, dtype=torch.float32).view(2, 4))
+
+    ckpt_path = tmp_path / "step_1.pt"
+    payload = {
+        "global_step": 1,
+        "trainer_state": {
+            "pipeline": {
+                "layer.0._mirai_perft_e.perft_e_top_k": top_k_view,
+                "layer.0._mirai_perft_e.perft_e_alpha": alpha_view,
+                "layer.0._mirai_perft_e.router_weight": weight_view,
+            }
+        },
+    }
+    save_checkpoint(ckpt_path, payload)
+    # File must not serialize the 16 MiB backing pool buffer.
+    assert ckpt_path.stat().st_size < 128 * 1024
+    loaded = load_checkpoint(ckpt_path)
+    pipe = loaded["trainer_state"]["pipeline"]
+    assert int(pipe["layer.0._mirai_perft_e.perft_e_top_k"].item()) == 2
+    assert float(pipe["layer.0._mirai_perft_e.perft_e_alpha"].item()) == pytest.approx(16.0)
+    assert torch.equal(pipe["layer.0._mirai_perft_e.router_weight"], weight_view)

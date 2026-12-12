@@ -59,10 +59,11 @@ def _compute_topk_probs_and_indices_torch_impl(
 
     # ── Aux-free bias for topk selection (not for actual probs) ──
 
-    topk_scores = router_scores
+    # Only the gathered scores need gradients. Replay skips the discrete selection.
+    topk_scores = router_scores.detach()
     if expert_bias is not None:
         bias = expert_bias.view(H, 1, E)  # [H, E] -> [H, 1, E]
-        topk_scores = topk_scores + bias
+        topk_scores = topk_scores + bias.detach()
 
     # ── TopK per head per token (with optional virtual group filtering) ──
 

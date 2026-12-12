@@ -76,6 +76,38 @@ logger = logging.getLogger(__name__)
 _LAYERWISE_TRAINING_MATH = ContextVar("magi2_layerwise_training_math", default=False)
 
 
+_CHECKPOINT_ROUTES = ContextVar("magi2_checkpoint_routes", default=None)
+
+
+def _with_checkpoint_routes(run):
+    """Keep discrete decisions per checkpoint, with a fresh cursor for every backward."""
+    saved = []
+    recording = True
+
+    def wrapped(value):
+        nonlocal recording
+        replay = None if recording else iter(saved)
+        recording = False
+
+        def route(module, indices=None):
+            if replay is None:
+                if indices is not None:
+                    saved.append((id(module), indices.detach()))
+                return None
+            entry = next(replay, None)
+            if entry is None or entry[0] != id(module):
+                raise RuntimeError("MAGI-2 checkpoint route order changed during recomputation.")
+            return entry[1]
+
+        token = _CHECKPOINT_ROUTES.set(route)
+        try:
+            return run(value)
+        finally:
+            _CHECKPOINT_ROUTES.reset(token)
+
+    return wrapped
+
+
 @contextmanager
 def layerwise_training_math():
     """Keep training kernels selected during graph-free boundary capture."""
@@ -2850,6 +2882,9 @@ class CoreMultiHeadMoE(nn.Module):
             candidates = candidates[:, None, :].expand(-1, router_logits.size(1), -1)
             router_logits = router_logits.gather(2, candidates)
         replay_override = getattr(self, "_mirai_routing_replay_override", None)
+        route = _CHECKPOINT_ROUTES.get()
+        if replay_override is None and topk_override is None and route is not None:
+            replay_override = route(self)
         if replay_override is not None and topk_override is None:
             topk_indices = replay_override.to(device=router_logits.device, dtype=torch.long)
             if self.config.score_func == "softmax":
@@ -2887,6 +2922,8 @@ class CoreMultiHeadMoE(nn.Module):
                 )
             if candidates is not None:
                 topk_indices = candidates.gather(2, topk_indices)
+            if route is not None and topk_override is None:
+                route(self, topk_indices)
         if observe and topk_override is not None:
             topk_observer = getattr(self, "_mirai_inference_topk_observer", None)
             if topk_observer is not None:
@@ -3000,7 +3037,12 @@ class CoreMultiHeadMoE(nn.Module):
                     pruning_observer.begin_routes(
                         num_tokens=flat_ids.shape[0], top_k=top_k, device=x.device,
                     )
-                    out = self._torch_forward(x_heads, topk_probs, topk_indices)
+                    if kernel_backend is not None and any(
+                        self._parameters.get(key) is None for key in ("W_gate", "W_up", "W_down")
+                    ):
+                        out = kernel_backend.execute(self, x_heads, topk_probs, topk_indices)
+                    else:
+                        out = self._torch_forward(x_heads, topk_probs, topk_indices)
                     pruning_observer.end_routes()
                 finally:
                     pruning_observer.abort_capture()
@@ -3048,7 +3090,8 @@ class CoreMultiHeadMoE(nn.Module):
         out = magi2_mh_moe(x, self._moe_key)
         perft_e = getattr(self, "_mirai_perft_e", None)
         if perft_e is not None:
-            out = out + perft_e(x)
+            route = _CHECKPOINT_ROUTES.get()
+            out = out + (perft_e(x) if route is None else perft_e(x, checkpoint_route=route))
         return out
 
 
@@ -3561,6 +3604,7 @@ class TransformerBlock(nn.Module):
             for i in range(model_config.num_layers)
         )
         self.gradient_checkpointing = False
+        self.checkpoint_route_replay = False
 
     def forward(
         self,
@@ -3580,17 +3624,12 @@ class TransformerBlock(nn.Module):
                 # Non-reentrant checkpointing supports the non-Tensor native
                 # routing helpers captured by this closure and recomputes each
                 # resident layer during backward before its swap hook releases it.
-                x = checkpoint(
-                    lambda value, active_layer=layer: active_layer(
-                        value,
-                        rope,
-                        varlen_handler,
-                        modality_dispatcher,
-                        cp_split_sizes,
-                    ),
-                    x,
-                    use_reentrant=False,
-                )
+                def run(value, active_layer=layer):
+                    return active_layer(value, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+
+                if getattr(self, "checkpoint_route_replay", False):
+                    run = _with_checkpoint_routes(run)
+                x = checkpoint(run, x, use_reentrant=False)
             else:
                 x = layer(x, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
         x = modality_dispatcher._inv_permute(x)

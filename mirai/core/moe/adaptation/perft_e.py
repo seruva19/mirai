@@ -86,7 +86,15 @@ class PerftEAdapter(nn.Module):
     def trainable_parameter_count(self) -> int:
         return sum(parameter.numel() for parameter in self.parameters() if parameter.requires_grad)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _select_indices(self, probs, checkpoint_route):
+        indices = checkpoint_route(self) if checkpoint_route is not None else None
+        if indices is None:
+            indices = torch.topk(probs.detach(), k=self.top_k, dim=-1).indices
+            if checkpoint_route is not None:
+                checkpoint_route(self, indices)
+        return indices
+
+    def forward(self, hidden_states: torch.Tensor, *, checkpoint_route=None) -> torch.Tensor:
         if hidden_states.ndim == 0 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError(f"Expected hidden states with a final dimension of {self.hidden_size}.")
         if hidden_states.numel() == 0 or self.runtime_scale == 0.0:
@@ -95,7 +103,11 @@ class PerftEAdapter(nn.Module):
         with torch.autocast(device_type=x_flat.device.type, enabled=False):
             logits = F.linear(x_flat.float(), self.router_weight.to(device=x_flat.device, dtype=torch.float32))
             probs = torch.softmax(logits, dim=-1)
-            topk_weights, topk_indices = torch.topk(probs, k=self.top_k, dim=-1)
+            if checkpoint_route is None:
+                topk_weights, topk_indices = torch.topk(probs, k=self.top_k, dim=-1)
+            else:
+                topk_indices = self._select_indices(probs, checkpoint_route)
+                topk_weights = probs.gather(-1, topk_indices)
         # A single selected expert keeps its full-router probability and gradient.
         if self.top_k > 1:
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-9)

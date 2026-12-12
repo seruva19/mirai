@@ -789,12 +789,15 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     @classmethod
     def from_training_config(cls, config: Any) -> "Magi2PreviewPipeline":
-        return cls(
+        pipeline = cls(
             config.model,
             config.memory,
             seed=int(config.training.seed),
             inference_config=config.inference,
         )
+        if getattr(config.training, "activation_compression", False):
+            pipeline.transformer.block.checkpoint_route_replay = True
+        return pipeline
 
     def _build_model(self) -> tuple[Any, nn.Module, Any]:
         try:

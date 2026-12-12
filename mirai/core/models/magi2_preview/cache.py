@@ -45,18 +45,25 @@ class Magi2PreviewNativeCacheEncoder:
         if self.root.name == "preview":
             self.root = self.root.parent
         self.max_frames = max(1, int(config.max_frames))
+        self._text_quantization = str(
+            getattr(config, "text_encoder_weight_quantization", "none") or "none"
+        ).strip().lower()
         self.latent_channels = 48
         self._text: Any | None = None
         self._vae: Any | None = None
 
     def status(self) -> NativeCacheStatus:
+        quant = self._text_quantization
+        text_mode = (
+            "qwen35_hidden_state" if quant == "none" else f"qwen35_hidden_state:{quant}"
+        )
         return NativeCacheStatus(
             enabled=bool(self.config.enabled),
             vae_loaded=self._vae is not None,
             text_loaded=self._text is not None,
             clip_loaded=False,
             vae_mode="native_wan22_vae",
-            text_mode="qwen35_hidden_state",
+            text_mode=text_mode,
             clip_mode="none",
         )
 
@@ -68,7 +75,9 @@ class Magi2PreviewNativeCacheEncoder:
             if not path.is_dir():
                 raise FileNotFoundError(f"MAGI-2 text encoder assets are missing at {path}.")
             self._text = Qwen35TextEncoder(
-                str(path), device="cuda" if torch.cuda.is_available() else "cpu"
+                str(path),
+                device="cuda" if torch.cuda.is_available() else "cpu",
+                weight_quantization=self._text_quantization,
             )
         return self._text
 

@@ -912,7 +912,12 @@ class Magi2GroupedMoEBackend:
         outputs: list[torch.Tensor] = []
         for start in range(0, tokens, chunk_size):
             stop = min(start + chunk_size, tokens)
-            options = {"chunk_tables": tables[start]} if tables else {}
+            options: dict[str, Any] = {
+                "token_offset": start,
+                "total_tokens": tokens,
+            }
+            if tables:
+                options["chunk_tables"] = tables[start]
             outputs.append(
                 self._execute_routed_chunk(
                     module,
@@ -958,11 +963,19 @@ class Magi2GroupedMoEBackend:
         x_heads: torch.Tensor,
         topk_probs: torch.Tensor,
         topk_indices: torch.Tensor,
-        *, chunk_tables: tuple[DeviceGroupOffsetTable, DeviceGroupOffsetTable | None] | None = None,
+        *,
+        chunk_tables: tuple[DeviceGroupOffsetTable, DeviceGroupOffsetTable | None] | None = None,
+        token_offset: int = 0,
+        total_tokens: int | None = None,
     ) -> torch.Tensor:
         """Execute already-computed routes for one contiguous token range."""
 
-        if self.expert_autograd == "relay_per_expert":
+        pruning_observer = (
+            module.get_expert_output_observer()
+            if hasattr(module, "get_expert_output_observer")
+            else None
+        )
+        if self.expert_autograd == "relay_per_expert" and pruning_observer is None:
             return self._relay_dense_routed_chunk(module, x_heads, topk_probs, topk_indices)
 
         forward_backend, dx_backend = self._resolve(x_heads.device, module)
@@ -989,7 +1002,7 @@ class Magi2GroupedMoEBackend:
             offset_table = build_device_group_offsets(flat_experts, groups)
         offsets = offset_table.offsets if offset_table is not None else self._grouped_offsets(flat_experts, groups)
 
-        if self.plan.routed_gemm != "disabled" and hasattr(module, "W_gate"):
+        if self.plan.routed_gemm != "disabled" and hasattr(module, "W_gate") and pruning_observer is None:
             from mirai.core.moe.runtime.routed_gemm import (
                 RoutedFusionSpec,
                 RoutedGroupLayout,
@@ -1073,6 +1086,15 @@ class Magi2GroupedMoEBackend:
             expert_output = self._grouped_branch_features(*args)
         else:
             expert_output = self._grouped_branch_features(*args, offset_table=compact_table or offset_table)
+        if pruning_observer is not None and order.numel():
+            top_k = int(topk_indices.shape[-1])
+            if total_tokens is None or (token_offset == 0 and total_tokens == tokens):
+                positions = order
+            else:
+                # Restore the full [head, token, slot] stride and chunk origin.
+                head_idx = torch.div(order, tokens * top_k, rounding_mode="floor")
+                positions = order + (head_idx * (total_tokens - tokens) + token_offset) * top_k
+            pruning_observer.capture_routes(expert_output, positions)
         if torch.are_deterministic_algorithms_enabled() or getattr(self, "cpu_roofline_profile", None) is not None:
             # Each slot has one grouped row. Accumulate in canonical slot
             # order without having multiple routes write to the same row.
@@ -2436,15 +2458,23 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         x_heads: torch.Tensor,
         topk_probs: torch.Tensor,
         topk_indices: torch.Tensor,
-        *, chunk_tables: tuple[DeviceGroupOffsetTable, DeviceGroupOffsetTable | None] | None = None,
+        *,
+        chunk_tables: tuple[DeviceGroupOffsetTable, DeviceGroupOffsetTable | None] | None = None,
+        token_offset: int = 0,
+        total_tokens: int | None = None,
     ) -> torch.Tensor:
-        if self.expert_autograd == "relay_per_expert":
+        pruning_observer = (
+            module.get_expert_output_observer()
+            if hasattr(module, "get_expert_output_observer")
+            else None
+        )
+        if self.expert_autograd == "relay_per_expert" and pruning_observer is None:
             return self._relay_routed_chunk(module, x_heads, topk_probs, topk_indices)
         if getattr(module, "_mirai_expert_lora", None) is not None and (
             self.plan.routed_gemm != "disabled" or self.cpu_expert_max_tokens or self.cpu_roofline_profile is not None
         ):
             raise Magi2GroupedMoEPolicyError("MAGI-2 expert LoRA requires the grouped device execution path.")
-        if self.plan.routed_gemm != "disabled" and not torch.is_grad_enabled():
+        if self.plan.routed_gemm != "disabled" and not torch.is_grad_enabled() and pruning_observer is None:
             supported = (
                 x_heads.device.type == "cuda"
                 and x_heads.dtype == torch.bfloat16
@@ -2460,7 +2490,12 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                     "memory.moe_routed_gemm='triton' with packed experts requires "
                     "BF16 CUDA activations and the routed Triton backend."
                 )
-        options = {"chunk_tables": chunk_tables} if chunk_tables is not None else {}
+        options: dict[str, Any] = {
+            "token_offset": token_offset,
+            "total_tokens": total_tokens,
+        }
+        if chunk_tables is not None:
+            options["chunk_tables"] = chunk_tables
         return super()._execute_routed_chunk(module, x_heads, topk_probs, topk_indices, **options)
 
     def _relay_routed_chunk(self, module, x_heads, topk_probs, topk_indices):

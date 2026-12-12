@@ -146,6 +146,10 @@ def _kernel():
     import triton
     import triton.language as tl
 
+    # Triton 3.4 (Torch 2.8) requires at least 16 rows for a CUDA dot.
+    # Newer compilers can pad a single row internally.
+    single_row_dot = tuple(map(int, triton.__version__.split(".")[:2])) >= (3, 7)
+
     @triton.jit
     def routed_grouped_mm(
         x, w, boundaries, row_map, out_map, y,
@@ -153,6 +157,7 @@ def _kernel():
         rows: tl.constexpr, groups: tl.constexpr, k_size: tl.constexpr,
         n_size: tl.constexpr, gather: tl.constexpr, scatter: tl.constexpr,
         SEARCH_STEPS: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+        SINGLE_ROW_DOT: tl.constexpr,
     ):
         row = tl.program_id(0)
         block_n = tl.program_id(1)
@@ -177,10 +182,13 @@ def _kernel():
                 w + group.to(tl.int64) * stride_wg + ks[:, None] * stride_wk + ns[None, :] * stride_wn,
                 mask=(ks[:, None] < k_size) & (ns[None, :] < n_size), other=0.0,
             )
-            acc += tl.reshape(tl.dot(xv[None, :], wv), (BLOCK_N,))
+            if SINGLE_ROW_DOT:
+                acc += tl.reshape(tl.dot(xv[None, :], wv), (BLOCK_N,))
+            else:
+                acc += tl.sum(xv.to(tl.float32)[:, None] * wv.to(tl.float32), axis=0)
         tl.store(y + destination * n_size + ns, acc, mask=ns < n_size)
 
-    return routed_grouped_mm, triton
+    return routed_grouped_mm, triton, single_row_dot
 
 
 @cache
@@ -876,7 +884,7 @@ def _launch_routed_grouped_mm(
             num_warps=8, num_stages=3,
         )
         return output
-    kernel, triton = _kernel()
+    kernel, triton, single_row_dot = _kernel()
     block_n = min(config.block_n, max(32, triton.next_power_of_2(n_size)))
     kernel[(rows, triton.cdiv(n_size, block_n))](
         activation, weight, boundaries, row_map, out_map, output,
@@ -885,6 +893,7 @@ def _launch_routed_grouped_mm(
         rows=rows, groups=groups, k_size=k_size, n_size=n_size,
         gather=gather, scatter=scatter, SEARCH_STEPS=max(1, groups.bit_length()),
         BLOCK_N=block_n, BLOCK_K=config.block_k,
+        SINGLE_ROW_DOT=single_row_dot,
         num_warps=config.num_warps, num_stages=config.num_stages,
     )
     return output

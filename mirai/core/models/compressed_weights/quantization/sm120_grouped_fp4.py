@@ -20,6 +20,9 @@ from .microscaling_quant import (
     MicroscalingMeta,
     _decode_e4m3,
     _decode_e8m0,
+    _encode_e2m1,
+    _encode_e4m3,
+    _pack_nibbles,
     dequantize_microscaling,
     normalize_nvfp4_scale_rule,
     quantize_microscaling,
@@ -455,40 +458,122 @@ def _flashinfer_forward(inputs, codes, scales, meta, ends):
     ])
 
 
-def _flashinfer_nvfp4_inputs(inputs, codes, scales, global_scales, meta, ends):
-    """Prepare active groups for the FlashInfer 0.7.6 NVFP4 scale ABI."""
+def _flashinfer_nvfp4_inputs_with_unpad(inputs, codes, scales, global_scales, meta, ends):
+    """Vectorized preparation of active groups for the FlashInfer 0.7.6 NVFP4 scale ABI."""
     k, n = int(meta.shape[1]), int(meta.shape[0])
     columns = k // 16
+    device = inputs.device
     active = [(g, a, b) for g, (a, b) in enumerate(zip((0, *ends[:-1]), ends)) if b > a]
     boundaries = [0]
     for _, start, stop in active:
         boundaries.append(boundaries[-1] + (stop - start + 3) // 4 * 4)
     if boundaries[-1] > 2**31 - 1:
         raise RuntimeError("FlashInfer grouped NVFP4 boundaries exceed int32")
-    x_parts, x_atoms, alpha = [], [], []
-    scale_rows = 0
-    for i, (group, start, stop) in enumerate(active):
-        length = boundaries[i + 1] - boundaries[i]
-        # The provider computes this physical offset from the padded CSR.
-        offset = (boundaries[i] + i * 127) // 128 * 128
-        if offset > scale_rows:
-            x_atoms.append(scales.new_zeros((offset - scale_rows) * columns))
-        rows = torch.nn.functional.pad(inputs[start:stop], (0, 0, 0, length - (stop - start)))
-        x_codes, x_scales, x_global, _ = quantize_microscaling("nvfp4", rows, validate_finite=False)
-        atoms, _ = grouped_scale_atoms((x_scales.reshape(length, columns),))
-        x_parts.append(x_codes.reshape(length, k // 2))
-        x_atoms.append(atoms)
-        alpha.append(x_global * global_scales[group])
-        scale_rows = offset + (length + 127) // 128 * 128
+    num_active = len(active)
     padded_n = (n + 31) // 32 * 32
-    weights = torch.stack([codes[g].reshape(n, k // 2) for g, _, _ in active])
-    weights = torch.nn.functional.pad(weights, (0, 0, 0, padded_n - n)).contiguous()
-    weight_atoms = _weight_scale_atoms(scales, n, columns, tuple(g for g, _, _ in active))
-    return (
-        torch.cat(x_parts), weights, torch.cat(x_atoms).view(scale_rows, columns),
-        weight_atoms.view(len(active), (padded_n + 127) // 128 * 128, columns),
-        torch.tensor(boundaries, dtype=torch.int32, device=inputs.device), torch.stack(alpha), active, boundaries,
+    padded_n_scales = (padded_n + 127) // 128 * 128
+    padded_cols = (columns + 3) // 4 * 4
+    if num_active == 0:
+        return (
+            codes.new_empty((0, k // 2)),
+            codes.new_empty((0, padded_n, k // 2)),
+            scales.new_empty((0, padded_cols)),
+            scales.new_empty((0, padded_n_scales, padded_cols)),
+            torch.tensor(boundaries, dtype=torch.int32, device=device),
+            global_scales.new_empty((0,)),
+            active,
+            boundaries,
+            None,
+        )
+
+    counts = [stop - start for _, start, stop in active]
+    orig_starts = [start for _, start, _ in active]
+    lengths = [boundaries[i + 1] - boundaries[i] for i in range(num_active)]
+    scale_offsets = [(boundaries[i] + i * 127) // 128 * 128 for i in range(num_active)]
+    total_padded = boundaries[-1]
+    total_scale_rows = scale_offsets[-1] + (lengths[-1] + 127) // 128 * 128
+
+    group_arange = torch.arange(num_active, dtype=torch.int64, device=device)
+    # Transfer the small host layout once for all active experts.
+    counts_t, orig_starts_t, padded_starts_t, lengths_t, scale_offsets_t, active_idx = torch.tensor(
+        [counts, orig_starts, boundaries[:-1], lengths, scale_offsets, [g for g, _, _ in active]],
+        dtype=torch.int64, device=device,
+    ).unbind()
+
+    row_group = torch.repeat_interleave(
+        group_arange, counts_t, output_size=int(inputs.shape[0])
     )
+    row_amax = inputs.detach().abs().amax(dim=-1).float()
+    group_amax = row_amax.new_zeros((num_active,))
+    group_amax.scatter_reduce_(0, row_group, row_amax, reduce="amax", include_self=True)
+    x_global = (group_amax / (448.0 * 6.0)).clamp(min=1e-30)
+
+    dst_rows = None
+    if total_padded != inputs.shape[0]:
+        row_idx = torch.arange(inputs.shape[0], device=device)
+        dst_rows = padded_starts_t[row_group] + row_idx - orig_starts_t[row_group]
+
+    # Quantize real rows only. Scatter compressed bytes into padded storage
+    # to avoid materializing a second, full FP32 activation matrix.
+    x_scales = scales.new_zeros((total_padded, columns))
+    x_codes = codes.new_zeros((total_padded, k // 2))
+    row_tile = max(1, (1024 * 1024) // k)
+    for start in range(0, inputs.shape[0], row_tile):
+        tile = slice(start, start + row_tile)
+        blocks = inputs[tile].detach().float().reshape(-1, columns, 16)
+        tile_global = x_global[row_group[tile]].unsqueeze(-1)
+        tile_scales = _encode_e4m3((blocks.abs().amax(dim=-1) / 6.0) / tile_global)
+        decoded = _decode_e4m3(tile_scales) * tile_global
+        values = blocks / decoded.clamp_min(1e-30).unsqueeze(-1)
+        target = tile if dst_rows is None else dst_rows[tile]
+        x_scales[target] = tile_scales
+        x_codes[target] = _pack_nibbles(_encode_e2m1(values)).reshape(-1, k // 2)
+
+    padded_row_group = torch.repeat_interleave(group_arange, lengths_t, output_size=total_padded)
+    padded_row_idx = torch.arange(total_padded, dtype=torch.int64, device=device)
+    scale_dst_rows = scale_offsets_t[padded_row_group] + (
+        padded_row_idx - padded_starts_t[padded_row_group]
+    )
+    scale_grid = x_scales.new_zeros((total_scale_rows, padded_cols))
+    if padded_cols == columns:
+        scale_grid.index_copy_(0, scale_dst_rows, x_scales)
+    else:
+        scale_grid.index_copy_(
+            0, scale_dst_rows, torch.nn.functional.pad(x_scales, (0, padded_cols - columns))
+        )
+    x_atoms = (
+        scale_grid.reshape(total_scale_rows // 128, 4, 32, padded_cols // 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .view(total_scale_rows, padded_cols)
+    )
+
+    weights = codes.reshape(-1, n, k // 2).index_select(0, active_idx)
+    if padded_n > n:
+        weights = torch.nn.functional.pad(weights, (0, 0, 0, padded_n - n))
+    weights = weights.contiguous()
+    weight_atoms = _weight_scale_atoms(scales, n, columns, tuple(g for g, _, _ in active))
+    weight_atoms = weight_atoms.view(num_active, padded_n_scales, padded_cols)
+    alpha = x_global * global_scales.index_select(0, active_idx)
+    indptr = torch.tensor(boundaries, dtype=torch.int32, device=device)
+    return (
+        x_codes,
+        weights,
+        x_atoms,
+        weight_atoms,
+        indptr,
+        alpha,
+        active,
+        boundaries,
+        dst_rows,
+    )
+
+
+def _flashinfer_nvfp4_inputs(inputs, codes, scales, global_scales, meta, ends):
+    """Prepare active groups for the FlashInfer 0.7.6 NVFP4 scale ABI."""
+    return _flashinfer_nvfp4_inputs_with_unpad(
+        inputs, codes, scales, global_scales, meta, ends
+    )[:8]
 
 
 def _flashinfer_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
@@ -508,15 +593,16 @@ def _flashinfer_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
         raise RuntimeError("FlashInfer 0.7.6 grouped NVFP4 is required")
     if not inputs.shape[0]:
         return inputs.new_empty((0, meta.shape[0]))
-    x, w, xs, ws, indptr, alpha, active, boundaries = _flashinfer_nvfp4_inputs(
+    x, w, xs, ws, indptr, alpha, _, boundaries, dst_rows = _flashinfer_nvfp4_inputs_with_unpad(
         inputs, codes, scales, global_scales, meta, ends,
     )
     output = group_gemm_nvfp4_nt_groupwise(x, w, xs, ws, indptr, alpha, out_dtype=inputs.dtype)
     if output.shape != (boundaries[-1], w.shape[1]) or output.dtype != inputs.dtype or output.device != inputs.device:
         raise RuntimeError("FlashInfer grouped NVFP4 returned an incompatible output")
     n = meta.shape[0]
-    return torch.cat([output[boundaries[i]:boundaries[i] + stop - start, :n]
-                      for i, (_, start, stop) in enumerate(active)])
+    if dst_rows is None:
+        return output[:, :n].contiguous()
+    return output.index_select(0, dst_rows)[:, :n].contiguous()
 
 
 class _GroupedFP8FP4Reference(torch.autograd.Function):

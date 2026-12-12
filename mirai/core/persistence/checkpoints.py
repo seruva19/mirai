@@ -146,7 +146,25 @@ def save_checkpoint(
             shard_size_bytes=max(1, int(shard_size_bytes)),
         )
     tmp_path = ckpt_path.with_name(ckpt_path.name + ".tmp")
-    torch.save(payload, tmp_path)
+    # Flat residency pools can share one backing allocation across dtypes.
+    # Isolate views without duplicating already owned async CPU snapshots.
+    storage_types = {}
+
+    def isolate_views(value):
+        if isinstance(value, torch.Tensor) and value.layout == torch.strided:
+            storage = value.untyped_storage()
+            if (storage.nbytes() != value.numel() * value.element_size()
+                    or storage_types.setdefault(storage, value.dtype) != value.dtype):
+                return value.detach().to(device="cpu", copy=True).contiguous()
+        if isinstance(value, dict):
+            return {key: isolate_views(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [isolate_views(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(isolate_views(item) for item in value)
+        return value
+
+    torch.save(isolate_views(payload), tmp_path)
     os.replace(tmp_path, ckpt_path)
     digest = _sha256_file(ckpt_path)
     _checksum_path(ckpt_path).write_text(digest + "\n", encoding="utf-8")

@@ -2519,7 +2519,8 @@ Releases the native denoiser from the compute device after the sampling loop and
 Optional weight-only INT8 or NF4 storage for a native text encoder whose
 provider implements it. The encoder is released after producing FP32
 conditioning, so the denoiser does not inherit its storage type. Both
-quantized modes are explicit lossy inference policies and require
+quantized modes are explicit lossy policies, apply during inference and
+native dataset cache encoding (`scripts/cache.py`), and require
 `stage_text_encoder_before_denoiser=true`; the
 unquantized encoder remains the reference path ([`native_video.py`](mirai/core/models/native_video.py),
 provider-owned text encoder).

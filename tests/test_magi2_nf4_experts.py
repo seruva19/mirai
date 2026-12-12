@@ -3806,3 +3806,78 @@ def test_persistent_tile_ends_reuse_caller_scratch(dtype) -> None:
     assert output.tolist() == [0, 1, 1, 3]
     with pytest.raises(ValueError, match="overlap"):
         prepare_persistent_tile_ends(ends, ends, output)
+
+
+@pytest.mark.parametrize("expert_autograd", ["standard", "relay_per_expert"])
+def test_pruning_calibration_supports_packed_nvfp4_experts_and_matches_dense(
+    expert_autograd: str,
+) -> None:
+    from mirai.core.models.magi2_preview.expert_pruning import (
+        build_magi2_pruning_calibration_targets,
+    )
+    from mirai.core.models.magi2_preview.grouped_moe import (
+        Magi2GroupedMoEPlan,
+        Magi2QuantizedGroupedMoEBackend,
+    )
+    from mirai.core.models.magi2_preview.quantized_experts import (
+        MAGI2_NF4_STORE_ATTR,
+        MAGI2_ROUTED_EXPERT_TENSOR_NAMES,
+        Magi2PackedExpertStore,
+    )
+    from mirai.core.moe.calibration.pruning import (
+        ExpertPruningRoutedOutputObserver,
+        ExpertPruningSaliencyAccumulator,
+    )
+
+    torch.manual_seed(17)
+    dense_layer = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
+    packed_layer = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
+    packed_layer.load_state_dict(dense_layer.state_dict())
+
+    store = Magi2PackedExpertStore(
+        num_groups=packed_layer.num_heads * packed_layer.num_experts,
+        quant_format="nvfp4",
+    )
+    for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+        store.quantize_dense(key, packed_layer._parameters[key].detach())
+        del packed_layer._parameters[key]
+        # Compare with the dense observer on the same quantized weights.
+        weight = dense_layer._parameters[key]
+        with torch.no_grad():
+            weight.copy_(store.materialize_segment(
+                key, 0, store.num_groups, dtype=weight.dtype, device=weight.device,
+            ).reshape_as(weight))
+    setattr(packed_layer, MAGI2_NF4_STORE_ATTR, store)
+
+    targets = build_magi2_pruning_calibration_targets(packed_layer)
+    assert len(targets) == 1
+    target = next(iter(targets.values()))
+    x = torch.randn(7, dense_layer.num_heads * dense_layer.d_head, dtype=torch.float32)
+    reference = ExpertPruningSaliencyAccumulator(target.num_experts, criterion="reap")
+    dense_layer.set_expert_output_observer(ExpertPruningRoutedOutputObserver(reference))
+    with torch.no_grad():
+        expected = dense_layer(x)
+
+    scores_by_chunk: dict[int, torch.Tensor] = {}
+    outputs_by_chunk: dict[int, torch.Tensor] = {}
+    for chunk_size in (0, 3):
+        packed_layer._mirai_moe_kernel_backend = Magi2QuantizedGroupedMoEBackend(
+            Magi2GroupedMoEPlan(
+                forward_backend="bmm",
+                dx_backend="bmm",
+            ),
+            token_chunk_size=chunk_size,
+            expert_autograd=expert_autograd,
+        )
+        acc = ExpertPruningSaliencyAccumulator(target.num_experts, criterion="reap")
+        target.host.set_expert_output_observer(ExpertPruningRoutedOutputObserver(acc))
+        with torch.no_grad():
+            outputs_by_chunk[chunk_size] = packed_layer(x)
+        scores_by_chunk[chunk_size] = acc.evidence().scores()
+
+    torch.testing.assert_close(outputs_by_chunk[3], outputs_by_chunk[0], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(outputs_by_chunk[0], expected, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(scores_by_chunk[0], reference.evidence().scores(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(scores_by_chunk[3], scores_by_chunk[0], rtol=1e-5, atol=1e-5)
+    assert torch.isfinite(scores_by_chunk[0]).all()
+    assert (scores_by_chunk[0] > 0).any()

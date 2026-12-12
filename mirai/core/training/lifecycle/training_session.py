@@ -56,6 +56,9 @@ def _native_cache_config_for_training(config: Any) -> NativeCacheEncoderConfig:
         model_path=str(config.model.path), dtype_name=str(config.model.dtype), max_frames=1,
         strict_assets=bool(getattr(config.model.params, "strict_native_assets", True)),
         text_encoder_path=str(getattr(config.model.params, "text_encoder_path", "")),
+        text_encoder_weight_quantization=str(
+            getattr(getattr(config, "inference", None), "text_encoder_weight_quantization", "none")
+        ),
         family_params=dict(getattr(config.model.params, "family_params", {}) or {}),
     )
 

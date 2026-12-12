@@ -313,6 +313,9 @@ def build_cache_from_config(cfg: Any) -> dict[str, Any]:
         native_max_frames=native_max_frames,
         strict_native_assets=bool(cfg.model.params.strict_native_assets),
         text_encoder_path=str(getattr(cfg.model.params, "text_encoder_path", "")),
+        text_encoder_weight_quantization=str(
+            getattr(getattr(cfg, "inference", None), "text_encoder_weight_quantization", "none")
+        ),
         family_params=dict(getattr(cfg.model.params, "family_params", {}) or {}),
         enable_bucketing=enable_bucketing,
         resolution_buckets=resolution_buckets,
@@ -762,6 +765,7 @@ def build_cache(
     native_max_frames: int = 33,
     strict_native_assets: bool = False,
     text_encoder_path: str = "",
+    text_encoder_weight_quantization: str = "none",
     family_params: dict[str, Any] | None = None,
     registration_path: str | Path | None = None,
     routing_domain_metadata_key: str = "",
@@ -821,6 +825,9 @@ def build_cache(
             denoiser_subfolder=str(model_denoiser_subfolder or "transformer"),
             strict_assets=bool(strict_native_assets),
             text_encoder_path=str(text_encoder_path),
+            text_encoder_weight_quantization=str(
+                text_encoder_weight_quantization or "none"
+            ),
             enable_bucketing=bool(enable_bucketing),
             resolution_buckets=list(resolution_buckets) if resolution_buckets else None,
             frame_buckets=list(frame_buckets) if frame_buckets else None,

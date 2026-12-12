@@ -3982,3 +3982,86 @@ def test_unit_refiner_guidance_conditional_and_strict_paths():
         ))
         assert calls == ([1., 0.] if strict else [1.]) * 2
     torch.testing.assert_close(*results, rtol=0, atol=0)
+
+
+def test_runtime_policy_allows_inference_decoupled_topk_under_shared_constructor() -> None:
+    from mirai.config.runtime_policy import (
+        shared_inference_model_constructor,
+        validate_runtime_compatibility,
+    )
+    from mirai.config.schema import TrainingConfig
+    from mirai.core.builtins import register_builtin_components
+
+    register_builtin_components()
+    cfg = TrainingConfig.from_dict(
+        {
+            "model": {"type": "magi2-preview", "path": "models/magi2"},
+            "inference": {
+                "moe_inference_topk": 3,
+                "moe_inference_norm_topk": 6,
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="inference-only"):
+        validate_runtime_compatibility(cfg, entrypoint="trainer")
+    with shared_inference_model_constructor(entrypoint="infer"):
+        validate_runtime_compatibility(cfg, entrypoint="trainer")
+
+
+def test_magi2_native_cache_forwards_text_encoder_weight_quantization(tmp_path, monkeypatch) -> None:
+    import sys
+    import types
+
+    from mirai.core.dataset import cache as dataset_cache
+    from mirai.core.models.magi2_preview.cache import Magi2PreviewNativeCacheEncoder
+    from mirai.core.models.providers import NativeCacheEncoderConfig
+    from mirai.core.training.lifecycle.training_session import _native_cache_config_for_training
+
+    training = load_config("configs/magi2_preview/train_offload.toml")
+    training = dataclasses.replace(training, inference=dataclasses.replace(
+        training.inference, text_encoder_weight_quantization="int8", stage_text_encoder_before_denoiser=True,
+    ))
+    assert _native_cache_config_for_training(training).text_encoder_weight_quantization == "int8"
+    monkeypatch.setattr(dataset_cache, "build_cache", lambda *args, **kwargs: kwargs)
+    assert dataset_cache.build_cache_from_config(training)["text_encoder_weight_quantization"] == "int8"
+
+    te_dir = tmp_path / "text_encoder"
+    te_dir.mkdir(parents=True)
+    captured: dict[str, object] = {}
+
+    class _FakeQwen:
+        def __init__(self, model_path: str, *, device: str, weight_quantization: str = "none") -> None:
+            captured["model_path"] = model_path
+            captured["device"] = device
+            captured["weight_quantization"] = weight_quantization
+
+        def encode(self, caption: str) -> torch.Tensor:
+            return torch.zeros(1, 2, 4, dtype=torch.float32)
+
+    fake_mod = types.ModuleType("mirai.vendors.magi2_preview.model.qwen35")
+    fake_mod.Qwen35TextEncoder = _FakeQwen
+    monkeypatch.setitem(sys.modules, "mirai.vendors.magi2_preview.model.qwen35", fake_mod)
+    cfg = NativeCacheEncoderConfig(
+        enabled=True,
+        model_type="magi2-preview",
+        variant="",
+        model_path=str(tmp_path),
+        dtype_name="bf16",
+        max_frames=17,
+        text_encoder_weight_quantization="int8",
+    )
+    encoder = Magi2PreviewNativeCacheEncoder(cfg)
+    assert encoder.status().text_mode == "qwen35_hidden_state:int8"
+    out = encoder.encode_text("hello")
+    assert out.shape == (2, 4)
+    assert captured["weight_quantization"] == "int8"
+
+    default_cfg = NativeCacheEncoderConfig(
+        enabled=True,
+        model_type="magi2-preview",
+        variant="",
+        model_path=str(tmp_path),
+        dtype_name="bf16",
+        max_frames=17,
+    )
+    assert Magi2PreviewNativeCacheEncoder(default_cfg).status().text_mode == "qwen35_hidden_state"

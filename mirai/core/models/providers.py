@@ -46,6 +46,7 @@ class NativeCacheEncoderConfig:
     frame_buckets: list[int] | None = None
     bucket_resize_mode: str = "resize_crop"
     family_params: dict[str, Any] = field(default_factory=dict)
+    text_encoder_weight_quantization: str = "none"
 
 
 @dataclass(frozen=True)

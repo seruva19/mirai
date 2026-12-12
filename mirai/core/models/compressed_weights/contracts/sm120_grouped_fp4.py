@@ -307,3 +307,95 @@ def test_frozen_atoms_follow_storage_version_and_activation_quantization_avoids_
     changed = prepare(payload.scales, (0, 2, 5))[3]
     expected, _ = grouped_scale_atoms(tuple(payload.scales[g].reshape(33, 8) for g in (1, 2)))
     assert torch.equal(changed.flatten(), expected)
+
+
+def test_vectorized_flashinfer_nvfp4_inputs_matches_scalar_reference_and_unpad() -> None:
+    from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import (
+        _flashinfer_nvfp4_inputs_with_unpad,
+    )
+
+    torch.manual_seed(23)
+    k, n = 256, 40
+    # Mix empty, jagged (not mult-of-4), and aligned groups across 6 experts.
+    ends = (0, 5, 5, 13, 145, 149)
+    total_rows = ends[-1]
+    groups = len(ends)
+    weight = torch.randn(groups, n, k, dtype=torch.float32) * 0.25
+    codes, scales, globals_ = [], [], []
+    meta = None
+    for g in range(groups):
+        c, s, gs, meta = quantize_microscaling("nvfp4", weight[g])
+        codes.append(c)
+        scales.append(s)
+        globals_.append(gs)
+    payload = GroupedFP4Payload(
+        torch.stack(codes),
+        torch.stack(scales),
+        torch.stack(globals_),
+        meta,
+    )
+    payload.validate()
+
+    x = torch.randn(total_rows, k, dtype=torch.float32)
+    a, b, sa, sb, indptr, alpha, active, padded, dst_rows = _flashinfer_nvfp4_inputs_with_unpad(
+        x, payload.codes, payload.scales, payload.global_scales, payload.meta, ends,
+    )
+    assert active == [(1, 0, 5), (3, 5, 13), (4, 13, 145), (5, 145, 149)]
+    assert padded == indptr.tolist() == [0, 8, 16, 148, 152]
+    assert dst_rows is not None
+    # Verify bit-exact parity with per-group scalar quantize_microscaling + grouped_scale_atoms.
+    columns = k // 16
+    for i, (g, start, stop) in enumerate(active):
+        length = padded[i + 1] - padded[i]
+        rows = torch.nn.functional.pad(x[start:stop], (0, 0, 0, length - (stop - start)))
+        ref_codes, ref_scales, ref_global, _ = quantize_microscaling("nvfp4", rows)
+        ref_atoms, _ = grouped_scale_atoms((ref_scales.reshape(length, columns),))
+        offset = (padded[i] + i * 127) // 128 * 128
+        assert torch.equal(a[padded[i]:padded[i + 1]], ref_codes.reshape(length, k // 2))
+        assert torch.equal(sa[offset:].reshape(-1)[:ref_atoms.numel()], ref_atoms)
+        assert torch.equal(alpha[i], ref_global * payload.global_scales[g])
+        ref_w_atoms, _ = grouped_scale_atoms((payload.scales[g].reshape(n, columns),))
+        assert torch.equal(sb[i].reshape(-1), ref_w_atoms)
+    # Validate structural checks before any native dispatch.
+    bad_payload = GroupedFP4Payload(
+        payload.codes.to(torch.int16),
+        payload.scales,
+        payload.global_scales,
+        meta,
+    )
+    with pytest.raises(ValueError, match="uint8"):
+        bad_payload.validate()
+
+    # Verify bounded row-tiled E2M1 path matches scalar reference (k=4096 -> tile_rows=256).
+    k_wide, n_wide = 4096, 32
+    ends_wide = (130, 300)
+    w_wide = torch.randn(2, n_wide, k_wide, dtype=torch.float32) * 0.25
+    c_w, s_w, gs_w = [], [], []
+    meta_w = None
+    for g in range(2):
+        c, s, gs, meta_w = quantize_microscaling("nvfp4", w_wide[g])
+        c_w.append(c)
+        s_w.append(s)
+        gs_w.append(gs)
+    x_wide = torch.randn(300, k_wide, dtype=torch.float32)
+    a_w, _, sa_w, _, _, alpha_w, act_w, pad_w, _ = _flashinfer_nvfp4_inputs_with_unpad(
+        x_wide, torch.stack(c_w), torch.stack(s_w), torch.stack(gs_w), meta_w, ends_wide,
+    )
+    for i, (g, start, stop) in enumerate(act_w):
+        length = pad_w[i + 1] - pad_w[i]
+        rows = torch.nn.functional.pad(x_wide[start:stop], (0, 0, 0, length - (stop - start)))
+        ref_c, ref_s, ref_g, _ = quantize_microscaling("nvfp4", rows)
+        ref_a, _ = grouped_scale_atoms((ref_s.reshape(length, k_wide // 16),))
+        offset = (pad_w[i] + i * 127) // 128 * 128
+        assert torch.equal(a_w[pad_w[i]:pad_w[i + 1]], ref_c.reshape(length, k_wide // 2))
+        assert torch.equal(sa_w[offset:].reshape(-1)[:ref_a.numel()], ref_a)
+        assert torch.equal(alpha_w[i], ref_g * gs_w[g])
+
+    # Verify unpad roundtrip via dst_rows matches original row order.
+    fake_out = torch.arange(padded[-1] * n, dtype=torch.float32).view(padded[-1], n)
+    unpadded_vec = fake_out.index_select(0, dst_rows)[:, :n]
+    unpadded_ref = torch.cat([
+        fake_out[padded[i]:padded[i] + (stop - start), :n]
+        for i, (_, start, stop) in enumerate(active)
+    ])
+    assert torch.equal(unpadded_vec, unpadded_ref)
