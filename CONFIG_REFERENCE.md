@@ -7058,6 +7058,19 @@ Packed-state residency mode. RAM-primary: `pinned` (page-locked, async H2D) degr
 
 Byte-bounded host LRU for expert-slice and canonical active-expert-set requests in explicit disk mode ([`packed_stream_cache.py`](mirai/core/models/compressed_weights/packed/packed_stream_cache.py)). `0` preserves direct streaming with no cache allocation or cache lookup telemetry. Positive values retain immutable host ranges across repeated forward/backward requests, evict least-recent entries before crossing the ceiling, reject individually oversized requests, and expose hit/miss/byte/eviction/residency telemetry. Slice and batch namespaces are distinct; batch permutations share one sorted-set entry and caller order is restored after transfer. The cache does not change tensor values or H2D ordering and remains subject to `minimum_system_memory_gib` runtime safety checks.
 
+### `packed_stream_share_host_runs`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** requires `weight_residency_strategy="stream_disk"`, a positive `packed_stream_cache_gib` and a host-backed packed stream.
+
+Experimental MAGI-2 Preview expert cache option. Retain complete contiguous reads
+as immutable row views when the full allocation fits. Partial eviction copies
+survivors into independent allocations before releasing the parent. Allow
+temporary space for these copies. Sparse overreads and runs that cannot be
+admitted together use independent rows. Compare cumulative `cache_shared_run_bytes`
+with `cache_compacted_bytes` and monitor the live count `cache_shared_rows`.
+
 ### `packed_stream_backend`
 
 - **Type:** str

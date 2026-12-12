@@ -6,7 +6,7 @@ import heapq
 import threading
 import time
 from bisect import bisect_right
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
@@ -109,6 +109,7 @@ class PackedStreamHostCache:
         exclusive_vram: bool = False,
         ghost_capacity: int = 4096,
         adaptive_backward: bool = False,
+        share_runs: bool = False,
     ) -> None:
         capacity = int(capacity_bytes)
         if capacity < 0:
@@ -142,6 +143,9 @@ class PackedStreamHostCache:
         self._entries: OrderedDict[
             PackedStreamCacheKey, tuple[PackedStreamCacheValue, int]
         ] = OrderedDict()
+        self.share_runs = share_runs
+        self._slabs: dict[PackedStreamCacheKey, tuple[PackedStreamCacheKey, ...]] | None = {} if share_runs else None
+        self._shared_bytes = self._compacted_bytes = 0
         self._unpinned: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
         self._clock = -1
         self._serial = 0
@@ -284,6 +288,7 @@ class PackedStreamHostCache:
                             break
                 if deficit > 0:
                     raise RuntimeError("Reserved packed weights exceed the available joint host budget.")
+                self._compact_slabs(victims)
                 for key in victims:
                     self._record_displacement(key, self._entries[key][1])
                     _, size = self._entries.pop(key)
@@ -331,6 +336,8 @@ class PackedStreamHostCache:
             return False
         if self._reserved_counts.get(key, 0) > 0:
             return False
+        if self._slabs and key in self._slabs:
+            self._compact_slabs((key,))
         entry = self._entries.pop(key, None)
         if entry is None:
             return False
@@ -355,6 +362,11 @@ class PackedStreamHostCache:
                     self._reserved_counts[key] = remaining
                 else:
                     del self._reserved_counts[key]
+            if self._exclusive_vram:
+                if self._slabs:
+                    self._compact_slabs([key for key in keys if key not in self._reserved_counts
+                                         and key in self._vram_resident_keys])
+                for key in keys:
                     self._evict_for_vram_exclusivity_locked(key)
 
     @contextmanager
@@ -402,6 +414,8 @@ class PackedStreamHostCache:
         """Mark keys as VRAM-resident and evict duplicate host copies when exclusive."""
         evicted = 0
         with self._lock:
+            if self._exclusive_vram and self._slabs:
+                self._compact_slabs([key for key in keys if not self._reserved_counts.get(key)])
             for key in keys:
                 self._vram_resident_keys.add(key)
                 if self._evict_for_vram_exclusivity_locked(key):
@@ -519,6 +533,54 @@ class PackedStreamHostCache:
         with self._lock:
             return key in self._loading or key in self._entries
 
+    def _compact_slabs(self, victims):
+        """Detach only surviving rows before removing any part of a shared allocation."""
+        if not self._slabs:
+            return
+        removed = set(victims)
+        groups = {id(group): group for key in removed if (group := self._slabs.get(key)) is not None}
+        # A failed allocation must not leave the original parent charged as a single row.
+        survivors = {}
+        for group in groups.values():
+            for key in group:
+                if key not in removed:
+                    (row,), size = self._entries[key]
+                    survivors[key] = ((row.clone(),), size)
+        for group in groups.values():
+            for key in group:
+                del self._slabs[key]
+        for key, entry in survivors.items():
+            self._entries[key] = entry
+            self._compacted_bytes += entry[1]
+
+    def admit_run(self, keys, rows, *, speculative, generation):
+        """Charge exact, complete contiguous runs by row while keeping one CPU allocation."""
+        if self._slabs is None or not keys or len(keys) != len(rows) or len(set(keys)) != len(keys):
+            raise ValueError("Shared packed reads require one distinct cache key per row.")
+        values = rows.unbind(0)
+        size = _tensor_nbytes(values[0])
+        total = len(keys) * size
+        with self._lock:
+            if self._generation != generation:
+                return values
+            shared = (
+                len(keys) > 1 and self._resident_bytes + total <= self._capacity_bytes
+                and rows.is_contiguous() and rows.untyped_storage().nbytes() == total
+                and all(key not in self._entries and not (self._exclusive_vram and key in self._vram_resident_keys)
+                        for key in keys)
+            )
+            if shared:
+                for key, row in zip(keys, values, strict=True):
+                    self._slabs[key] = keys
+                    self._put(key, (row,), size, speculative=speculative, generation=generation)
+                self._shared_bytes += total
+            else:
+                if len(keys) > 1:
+                    values = tuple(row.clone() for row in values)
+                for key, row in zip(keys, values, strict=True):
+                    self.put(key, (row,), speculative=speculative, generation=generation)
+        return values
+
     def load_rows(
         self, keys: Mapping[int, PackedStreamCacheKey], row_bytes: int,
         read: Callable[[tuple[int, ...]], Iterator[tuple[int, Any]]],
@@ -548,14 +610,28 @@ class PackedStreamHostCache:
 
         if owned:
             try:
-                fetched = dict(read(tuple(owned)))
-                if fetched.keys() != set(owned):
-                    raise OSError("Incomplete packed expert row read.")
+                if self.share_runs:
+                    runs = deque(read(tuple(owned)))
+                    fetched = {}
+                    if [start + i for start, rows in runs for i in range(len(rows))] != owned:
+                        raise OSError("Incomplete packed expert row read.")
+                else:
+                    fetched = dict(read(tuple(owned)))
+                    if fetched.keys() != set(owned):
+                        raise OSError("Incomplete packed expert row read.")
                 with self._lock:
                     if generation != self._generation:
                         raise RuntimeError("Packed cache invalidated during row read.")
-                    for index, tensor in fetched.items():
-                        self.put(keys[index], (tensor,))
+                    if self.share_runs:
+                        while runs:
+                            start, rows = runs.popleft()
+                            indices = range(start, start + len(rows))
+                            group = tuple(keys[index] for index in indices)
+                            values = self.admit_run(group, rows, speculative=False, generation=generation)
+                            fetched.update(zip(indices, values, strict=True))
+                    else:
+                        for index, tensor in fetched.items():
+                            self.put(keys[index], (tensor,))
                     flight.set_result(fetched)
                 ready.update(fetched)
             except BaseException as exc:
@@ -619,6 +695,9 @@ class PackedStreamHostCache:
             return False
         value = tuple(tensors)
         nbytes = _tensors_retained_bytes(value)
+        return self._put(key, value, nbytes, speculative=speculative, generation=generation)
+
+    def _put(self, key, value, nbytes, *, speculative, generation):
         with self._lock:
             if generation is not None and generation != self._generation:
                 return False
@@ -681,6 +760,8 @@ class PackedStreamHostCache:
                 if needed > 0:
                     self._reservation_skips += 1
                     return False
+            if self._slabs and key in self._entries and key in self._slabs:
+                self._compact_slabs((key,))
             previous = self._entries.pop(key, None)
             if previous is not None:
                 self._resident_bytes -= int(previous[1])
@@ -709,6 +790,8 @@ class PackedStreamHostCache:
                         self._resident_bytes += int(previous[1])
                     self._reservation_skips += 1
                     return False
+                if self._slabs and victim in self._slabs:
+                    self._compact_slabs((victim,))
                 self._record_displacement(victim, self._entries[victim][1])
                 evicted_bytes = int(self._entries.pop(victim)[1])
                 if self._feedback is not None:
@@ -765,6 +848,8 @@ class PackedStreamHostCache:
                 else:
                     self._pinned_skips += 1
                 return False
+        if self._slabs and (victims or previous is not None):
+            self._compact_slabs([*victims, key] if previous is not None else victims)
         for victim in victims:
             self._record_displacement(victim, self._entries[victim][1])
             evicted_bytes = self._entries.pop(victim)[1]
@@ -825,6 +910,8 @@ class PackedStreamHostCache:
                     flight.set_exception(RuntimeError("Packed cache invalidated during row read."))
             self._loading.clear()
             self._entries.clear()
+            if self._slabs:
+                self._slabs.clear()
             self._unpinned.clear()
             self._resident_bytes = 0
             self._pinned_keys.clear()
@@ -882,6 +969,11 @@ class PackedStreamHostCache:
                 "cache_resident_bytes": int(self._resident_bytes),
                 "cache_peak_bytes": int(self._peak_bytes),
                 "cache_entries": len(self._entries),
+                **({
+                    "cache_shared_run_bytes": self._shared_bytes,
+                    "cache_compacted_bytes": self._compacted_bytes,
+                    "cache_shared_rows": len(self._slabs),
+                } if self.share_runs else {}),
                 "cache_hits": int(self._hits),
                 "cache_misses": int(self._misses),
                 "cache_hit_bytes": int(self._hit_bytes),

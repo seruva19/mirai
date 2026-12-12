@@ -2099,6 +2099,16 @@ class ConfigTests(unittest.TestCase):
         }})
         self.assertEqual(scan.memory.packed_stream_cache_eviction, "scan_resistant")
 
+    def test_shared_runs_require_a_host_disk_cache(self):
+        memory = {"weight_residency_strategy": "stream_disk", "packed_stream_cache_gib": 1.0,
+                  "packed_stream_share_host_runs": True}
+        self.assertFalse(TrainingConfig.from_dict({}).memory.packed_stream_share_host_runs)
+        self.assertTrue(TrainingConfig.from_dict({"memory": memory}).memory.packed_stream_share_host_runs)
+        for override in ({"packed_stream_backend": "gds"}, {"packed_stream_share_host_runs": 1},
+                         {"weight_residency_strategy": "disabled"}, {"packed_stream_cache_gib": 0}):
+            with self.assertRaisesRegex(ConfigError, "packed_stream_share_host_runs"):
+                TrainingConfig.from_dict({"memory": {**memory, **override}})
+
     def test_lossless_pages_require_staged_stream(self):
         memory = {"weight_residency_strategy": "stream_disk", "packed_stream_lossless_pages": True}
         self.assertTrue(TrainingConfig.from_dict({"memory": memory}).memory.packed_stream_lossless_pages)

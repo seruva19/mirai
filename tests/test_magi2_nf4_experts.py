@@ -2569,6 +2569,66 @@ def test_ready_segments_restore_native_output_and_backward_order(tmp_path, monke
         assert reader.snapshot()["ready_segment_bypasses"] >= 4
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_shared_host_runs_preserve_expert_training_and_replay(tmp_path, device):
+    from types import SimpleNamespace
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    source = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32))
+    quantize_magi2_experts_in_place(source, quant_format="fp8")
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source)
+
+    def execute(shared):
+        torch.manual_seed(247)
+        module = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
+        pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+        torch.nn.Module.__init__(pipeline)
+        pipeline.transformer = _container(module)
+        pipeline._expert_stores = load_magi2_nf4_packed_state(
+            path, pipeline.transformer, blocksize=64, quant_format="fp8", range_read_backend="staged",
+            stream_cache_bytes=16 << 20, stream_share_host_runs=shared,
+        )
+        store = pipeline._expert_stores["mlp.moe_mlp"]
+        store.set_expert_weight_access_policy(expert_weight_access="active_group_dequant", expert_dequant_chunk_size=8)
+        with store._packed_range_reader.reader as reader:
+            pipeline.set_adapter_config(SimpleNamespace(target_preset="attn_router_routed_experts", rank=2, alpha=2.0))
+            # Routed LoRA consumes one expert at a time from the oracle's contiguous host reads.
+            prefix = store._packed_range_reader.prefix
+            assert reader.warm_expert_cache({
+                prefix + name: (0, 1, 4, 6)
+                for key in ("W_gate", "W_up", "W_down") for name in store._buffer_names(key)
+            })
+            reader._warm_future.result(timeout=5)
+            warmed = reader.snapshot()["read_bytes"]
+            assert warmed > 0
+            adapters = module._mirai_expert_lora.to(device)
+            with torch.no_grad():
+                for adapter in adapters.values():
+                    adapter.lora_b.normal_(std=0.01)
+                    adapter.set_active_experts([1, 6])
+            rows = torch.randn(5, 2, module.d_head, device=device, requires_grad=True)
+            scores = torch.full((2, 5, 2), 0.5, device=device, requires_grad=True)
+            routes = torch.tensor([[[1, 0]] * 5, [[2, 0]] * 5], device=device)
+            inputs = (rows, scores, *(p for a in adapters.values() for p in (a.lora_a, a.lora_b)))
+            backend = Magi2QuantizedGroupedMoEBackend(
+                Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"), expert_autograd="segmented_recompute",
+            )
+            result = backend.execute(module, rows, scores, routes)
+            loss = result.square().mean()
+            gradients = torch.autograd.grad(loss, inputs)
+            assert reader.snapshot()["read_bytes"] == warmed
+            if shared:
+                assert reader.snapshot()["cache_shared_run_bytes"] > 0
+            else:
+                assert reader._cache._slabs is None and "cache_shared_rows" not in reader.snapshot()
+            return result, loss, *gradients
+
+    expected = execute(False)
+    for actual, ref in zip(execute(True), expected, strict=True):
+        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, monkeypatch, autograd, device):

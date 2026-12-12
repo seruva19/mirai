@@ -1432,6 +1432,117 @@ def test_warm_reads_recheck_demand_and_generation_between_waves(tmp_path, monkey
             assert reader.snapshot()["read_bytes"] == 256
 
 
+def _check_host_row_storage(cache, source):
+    sizes = {}
+    for (_, _, (index,)), ((row,), size) in cache._entries.items():
+        storage = row.untyped_storage()
+        sizes[storage.data_ptr()] = storage.nbytes()
+        assert size == source.element_size() * source.shape[1]
+        assert torch.equal(row, source[index])
+    assert sum(sizes.values()) == cache.snapshot()["cache_resident_bytes"] <= cache.capacity_bytes
+    return len(sizes)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("retain", [0, 1, 3])
+def test_shared_host_run_compacts_only_surviving_rows(tmp_path, warm, retain):
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=256, cache_expert_slices=True,
+                                      share_host_runs=True) as reader:
+        if warm:
+            assert reader.warm_expert_cache({"w": [0, 1, 2, 3]})
+            reader._warm_future.result(timeout=5)
+        actual = reader.get_slices_to_device("w", [0, 1, 2, 3], device="cpu")
+        assert torch.equal(actual, source[:4])
+        assert reader.snapshot()["read_bytes"] == 128
+        assert _check_host_row_storage(reader._cache, source) == 1
+        assert reader.snapshot()["cache_shared_run_bytes"] == 128
+        reader.limit_weight_cache(32 * retain)
+        assert _check_host_row_storage(reader._cache, source) == retain
+        assert reader.snapshot()["cache_compacted_bytes"] == 32 * retain
+        assert reader.snapshot()["cache_shared_rows"] == 0
+        reader.limit_weight_cache(None)
+        assert torch.equal(reader.get_slices_to_device("w", [2, 1, 0, 3], device="cpu"), source[[2, 1, 0, 3]])
+        assert reader.snapshot()["read_bytes"] == 256 - 32 * retain
+        reader.invalidate_cache()
+        assert reader.snapshot()["cache_shared_rows"] == reader.snapshot()["cache_resident_bytes"] == 0
+
+
+@pytest.mark.parametrize("policy", ["lru", "schedule_opt", "pinned_fraction", "scan_resistant"])
+def test_shared_host_run_eviction_and_replacement_account_for_storage(tmp_path, policy):
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=128, cache_expert_slices=True,
+                                      cache_eviction=policy, cache_pinned_fraction=0.25, share_host_runs=True) as reader:
+        cache = reader._cache
+        if policy == "schedule_opt":
+            reader.set_cache_access_schedule([("slice", "w", (i,)) for i in range(8)])
+        reader.get_slices_to_device("w", [0, 1, 2, 3], device="cpu")
+        assert _check_host_row_storage(cache, source) == 1
+        for i in (4, 4, 0, 1, 7, 2):
+            assert torch.equal(reader.get_slices_to_device("w", [i], device="cpu"), source[[i]])
+            _check_host_row_storage(cache, source)
+        reader.invalidate_cache()
+        reader.get_slices_to_device("w", [0, 1, 2, 3], device="cpu")
+        assert cache.put(("slice", "w", (2,)), (source[2].clone(),))
+        assert _check_host_row_storage(cache, source) == 4
+        assert cache.snapshot()["cache_shared_rows"] == 0
+
+
+def test_shared_host_compaction_failure_preserves_both_parent_allocations(tmp_path, monkeypatch):
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=256, cache_expert_slices=True,
+                                      cache_exclusive_vram=True, share_host_runs=True) as reader:
+        cache = reader._cache
+        reader.get_slices_to_device("w", [0, 1, 4, 5], device="cpu")
+        promoted = [("slice", "w", (i,)) for i in (0, 4)]
+        clone = torch.Tensor.clone
+        calls = 0
+
+        def fail_second(row):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise MemoryError("compaction")
+            return clone(row)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "clone", fail_second)
+            with pytest.raises(MemoryError, match="compaction"):
+                cache.mark_vram_resident(promoted)
+        assert _check_host_row_storage(cache, source) == 2
+        assert cache.snapshot()["cache_shared_rows"] == 4
+        assert cache.mark_vram_resident(promoted) == 2
+        assert _check_host_row_storage(cache, source) == 2
+        assert cache.snapshot()["cache_compacted_bytes"] == 64
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+def test_shared_host_run_vram_promotion_does_not_copy_evicted_rows(tmp_path, reserved):
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=256, cache_expert_slices=True,
+                                      cache_exclusive_vram=True, share_host_runs=True) as reader:
+        cache = reader._cache
+        reader.get_slices_to_device("w", [0, 1, 2, 3], device="cpu")
+        promoted = [("slice", "w", (i,)) for i in (0, 2, 3)]
+        if reserved:
+            with cache.reservation(promoted):
+                assert cache.mark_vram_resident(promoted) == 0
+                assert _check_host_row_storage(cache, source) == 1
+        else:
+            assert cache.mark_vram_resident(promoted) == 3
+        assert _check_host_row_storage(cache, source) == 1
+        assert cache.snapshot()["cache_compacted_bytes"] == 32
+        assert list(cache._entries) == [("slice", "w", (1,))]
+
+
 def test_joint_budget_can_reclaim_warm_rows_during_read(tmp_path, monkeypatch):
     import threading
 

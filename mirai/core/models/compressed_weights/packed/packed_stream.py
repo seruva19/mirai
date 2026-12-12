@@ -445,6 +445,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         lossless_pages: bool = False,
         adaptive_backward: bool = False,
         cache_exclusive_vram: bool = False,
+        share_host_runs: bool = False,
         gds_batch_depth: int = 0,
         gds_vram_lookahead_slots: int = 0,
         gds_allow_compat: bool = False,
@@ -453,6 +454,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for packed tensor streaming.")
         self._backend = _normalize_backend(backend)
+        if type(share_host_runs) is not bool or (
+            share_host_runs and (not cache_expert_slices or cache_capacity_bytes <= 0 or self._backend == "gds")
+        ):
+            raise ValueError("share_host_runs requires a positive host expert cache.")
         if type(lossless_pages) is not bool or (lossless_pages and self._backend != "staged"):
             raise ValueError("lossless_pages requires staged reads.")
         if type(adaptive_backward) is not bool or (
@@ -485,6 +490,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             pinned_fraction=cache_pinned_fraction,
             scan_resistant=cache_scan_resistant,
             exclusive_vram=cache_exclusive_vram,
+            share_runs=share_host_runs,
             adaptive_backward=adaptive_backward,
         )
         if staging_capacity_bytes is not None and (staging_capacity_bytes < 0 or self._backend == "gds"):
@@ -1620,7 +1626,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     self._merged_requests += len(runs) - len(plan.runs)
                     self._merged_extra_bytes += plan.extra_bytes
                 runs = plan.runs
-        # Limit the lifetime of the backing buffers while cloning independent cache rows.
+        # Keep complete reads intact for shared cache admission.
         if priority != "low" and getattr(self, "_backend", None) == "io_uring":
             budget = sum(count for _, count in runs) * row_bytes
         begin = 0
@@ -1647,10 +1653,16 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 ):
                     if priority == "low" and self._closed:
                         return
-                    for offset, row in enumerate(rows):
-                        index = start + offset
-                        if selected is None or index in selected:
-                            yield index, row if count == 1 else row.clone()
+                    if not self._cache.share_runs:
+                        for offset, row in enumerate(rows):
+                            if selected is None or start + offset in selected:
+                                yield start + offset, row if count == 1 else row.clone()
+                    elif selected is None:
+                        yield start, rows
+                    else:
+                        for offset in range(count):
+                            if start + offset in selected:
+                                yield start + offset, rows[offset:offset + 1].clone()
             finally:
                 if done is not None:
                     self._warm_wave = None
@@ -1982,9 +1994,14 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     cursor += limit
                     if not missing:
                         continue
-                    for index, tensor in self._read_expert_rows(key, missing, row_bytes, priority="low"):
-                        cache_key = packed_stream_cache_key(key, (index,), access="slice")
-                        self._cache.put(cache_key, (tensor,), speculative=True, generation=generation)
+                    for start, rows in self._read_expert_rows(key, missing, row_bytes, priority="low"):
+                        if not self._cache.share_runs:
+                            cache_key = packed_stream_cache_key(key, (start,), access="slice")
+                            self._cache.put(cache_key, (rows,), speculative=True, generation=generation)
+                            continue
+                        keys = tuple(packed_stream_cache_key(key, (i,), access="slice")
+                                     for i in range(start, start + len(rows)))
+                        self._cache.admit_run(keys, rows, speculative=True, generation=generation)
         except Exception:
             # The demand path retries the read and owns error reporting for required weights.
             with self._warm_lock:

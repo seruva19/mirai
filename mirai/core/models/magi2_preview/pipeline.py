@@ -359,6 +359,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         )
         self._packed_lossless_pages = getattr(memory_config, "packed_stream_lossless_pages", False)
         self._packed_adaptive_backward = getattr(memory_config, "packed_stream_adaptive_backward", False)
+        self._packed_share_host_runs = getattr(memory_config, "packed_stream_share_host_runs", False)
         self._moe_device_group_offsets = bool(
             getattr(memory_config, "moe_device_group_offsets", False)
         )
@@ -1504,6 +1505,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             stream_cache_pinned_fraction=getattr(self, "_packed_stream_cache_pinned_fraction", 0.0),
             stream_lossless_pages=getattr(self, "_packed_lossless_pages", False),
             stream_adaptive_backward=getattr(self, "_packed_adaptive_backward", False),
+            stream_share_host_runs=getattr(self, "_packed_share_host_runs", False),
             stream_gds_batch_depth=getattr(self, "_packed_stream_gds_batch_depth", 0),
             stream_gds_vram_lookahead_slots=getattr(self, "_packed_stream_gds_vram_lookahead_slots", 0),
             stream_gds_allow_compat=getattr(self, "_packed_stream_gds_allow_compat", False),

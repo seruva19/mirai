@@ -9159,10 +9159,12 @@
       ],
       "config_keys": [
         "memory.packed_stream_cache_eviction",
+        "memory.packed_stream_share_host_runs",
         "memory.packed_stream_cache_pinned_fraction"
       ],
       "disabled_config": {
         "memory.packed_stream_cache_eviction": "lru",
+        "memory.packed_stream_share_host_runs": false,
         "memory.packed_stream_cache_pinned_fraction": 0.0
       },
       "contract_paths": [

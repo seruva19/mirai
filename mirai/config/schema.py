@@ -933,6 +933,7 @@ class MemoryConfig:
     packed_stream_persistent_wave_arena: bool = False
     packed_stream_zero_copy_reads: bool = False
     packed_stream_cache_eviction: str = "lru"
+    packed_stream_share_host_runs: bool = False
     packed_stream_lossless_pages: bool = False
     packed_stream_cache_pinned_fraction: float = 0.0
     packed_stream_prefetch_depth: int = 0
@@ -1076,6 +1077,13 @@ class MemoryConfig:
                 "memory.packed_stream_cache_eviction must be lru, pinned_fraction, schedule_opt or scan_resistant."
             )
         self.packed_stream_cache_eviction = eviction
+        if type(self.packed_stream_share_host_runs) is not bool or (
+            self.packed_stream_share_host_runs and (
+                backend == "gds" or str(self.weight_residency_strategy).strip().lower() != "stream_disk"
+                or type(self.packed_stream_cache_gib) not in (int, float) or not self.packed_stream_cache_gib > 0
+            )
+        ):
+            raise ConfigError("memory.packed_stream_share_host_runs requires a boolean and a positive host disk cache.")
         raw_fraction = self.packed_stream_cache_pinned_fraction
         if type(raw_fraction) not in {int, float}:
             raise ConfigError("memory.packed_stream_cache_pinned_fraction must be finite and in [0, 1].")
@@ -2483,6 +2491,7 @@ class TrainingConfig:
             "packed_stream_persistent_wave_arena",
             "packed_stream_zero_copy_reads",
             "packed_stream_cache_eviction",
+            "packed_stream_share_host_runs",
             "packed_stream_cache_pinned_fraction",
             "packed_stream_lossless_pages",
             "moe_device_group_offsets",
@@ -4700,6 +4709,7 @@ class TrainingConfig:
             ),
             packed_stream_backward_budget_mib=memory_table.get("packed_stream_backward_budget_mib", 0),
             packed_stream_adaptive_backward=memory_table.get("packed_stream_adaptive_backward", False),
+            packed_stream_share_host_runs=memory_table.get("packed_stream_share_host_runs", False),
             packed_stream_timestep_warmup_bins=memory_table.get(
                 "packed_stream_timestep_warmup_bins", 0
             ),
