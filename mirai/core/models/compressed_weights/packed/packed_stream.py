@@ -291,6 +291,63 @@ class PackedStreamOverlapTelemetry:
             }
 
 
+class _LayerPackedRows:
+    """Owned immutable field batches, scoped to one layer and consumer stream."""
+
+    def __init__(self, budget):
+        self.remaining = budget
+        self.batches = {}
+        self.hits = self.saved_bytes = 0
+
+    @contextmanager
+    def borrow(self, reader, keys, indices, device):
+        target = torch.device(device)
+        stream = torch.cuda.current_stream(target) if target.type == "cuda" else None
+        key = (reader._cache_epoch, keys, target, stream)
+        rows = reader._normalize_indices(keys[0], indices)
+        for original, positions, tensors in self.batches.get(key, ()):
+            if not all(i in positions for i in rows):
+                continue
+            if rows == original:
+                values = tensors
+            else:
+                offsets = [positions[i] for i in rows]
+                start = offsets[0]
+                if all(pos == start + i for i, pos in enumerate(offsets)):
+                    values = [t.narrow(0, start, len(rows)) for t in tensors]
+                else:
+                    index = torch.tensor(offsets, dtype=torch.long, device="cpu", pin_memory=stream is not None)
+                    index = index.to(target, non_blocking=True)
+                    values = [t.index_select(0, index) for t in tensors]
+            self.hits += 1
+            self.saved_bytes += sum(t.numel() * t.element_size() for t in values)
+            yield values
+            return
+        with reader._borrow_fields_uncached(keys, rows, device=target) as values:
+            size = sum(t.numel() * t.element_size() for t in values)
+            if 0 < size <= self.remaining:
+                # Arena views expire as soon as the source lease exits.
+                owned = [t.detach().clone(memory_format=torch.contiguous_format) for t in values]
+                positions = {row: i for i, row in enumerate(rows)}
+                self.batches.setdefault(key, []).append((rows, positions, owned))
+                self.remaining -= size
+            yield values
+
+
+_layer_rows: ContextVar[_LayerPackedRows | None] = ContextVar("packed_layer_rows", default=None)
+
+
+@contextmanager
+def reuse_packed_rows(capacity_bytes: int):
+    cache = _LayerPackedRows(capacity_bytes)
+    token = _layer_rows.set(cache)
+    try:
+        yield cache
+    finally:
+        _layer_rows.reset(token)
+        cache.batches.clear()
+
+
 class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     """Stream expert-aligned safetensors ranges without resident payloads."""
 
@@ -457,6 +514,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             max_workers=workers, thread_name_prefix="mirai-packed-read"
         )
         self._closed = False
+        self._cache_epoch = object()
         self._teardown_complete = False
         self._close_lock = threading.Lock()
         self._warmer_closed = False
@@ -569,6 +627,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     def invalidate_cache(self) -> None:
         """Discard all cached ranges after an integrity or lineage failure."""
+        self._cache_epoch = object()
         self._cache.clear()
 
     @property
@@ -836,6 +895,20 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     @contextmanager
     def borrow_packed_fields(self, keys, indices, *, device):
         """Supply short-lived packed fields on the current CUDA stream."""
+        cache = _layer_rows.get()
+        if cache is not None:
+            keys, indices = tuple(keys), tuple(indices)
+            if self._closed:
+                raise RuntimeError("Packed stream mapping is closed.")
+            if keys and indices:
+                with cache.borrow(self, keys, indices, device) as values:
+                    yield values
+                return
+        with self._borrow_fields_uncached(keys, indices, device=device) as values:
+            yield values
+
+    @contextmanager
+    def _borrow_fields_uncached(self, keys, indices, *, device):
         target = torch.device(device)
         if not self._raw_staging or target.type != "cuda":
             yield [self.get_slices_to_device(key, indices, device=target) for key in keys]

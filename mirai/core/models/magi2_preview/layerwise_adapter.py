@@ -67,6 +67,8 @@ class Magi2LayerwiseAdapter:
         self._packed_prefetches: dict[int, list[tuple[Any, Any]]] = defaultdict(list)
         self._scheduled_caches: list[Any] = []
         self._oracle_depth = int(getattr(pipeline, "_packed_stream_backward_oracle_depth", 0))
+        self._reuse_bytes = int(getattr(getattr(trainer.config, "training", None), "layerwise_packed_reuse_mib", 0)) << 20
+        self.packed_reuse_hits = self.packed_reuse_bytes = 0
         self._oracle_plan: BackwardOraclePlan | None = None
         self.prologue_device = next(pipeline.transformer.pre_adapter.parameters(), torch.empty(0)).device
         self._loss_config = trainer.config
@@ -411,6 +413,11 @@ class Magi2LayerwiseAdapter:
         try:
             with scope, ExitStack() as leases:
                 requests = self._packed_prefetches.get(layer_idx)
+                rows = None
+                if self._reuse_bytes and not requests:
+                    from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
+
+                    rows = leases.enter_context(reuse_packed_rows(self._reuse_bytes))
                 if self._scoped_weight_borrow and active_experts:
                     from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
                         reuse_layer_prefetches,
@@ -429,6 +436,9 @@ class Magi2LayerwiseAdapter:
                 if self._oracle_plan is not None:
                     self._warm_upcoming(layer_idx)
                 yield
+                if rows is not None:
+                    self.packed_reuse_hits += rows.hits
+                    self.packed_reuse_bytes += rows.saved_bytes
         finally:
             try:
                 self._release_packed_prefetches(layer_idx)

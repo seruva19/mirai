@@ -9151,6 +9151,9 @@
         "training.layerwise_boundary_budget_gib",
         "training.layerwise_joint_host_budget_gib",
         "training.layerwise_boundary_prefetch",
+        "training.layerwise_auto_window",
+        "training.layerwise_backward_lookahead",
+        "training.layerwise_packed_reuse_mib",
         "training.layerwise_vram_tail_layers",
         "training.layerwise_rng_mode"
       ],
@@ -9161,6 +9164,9 @@
         "training.layerwise_boundary_budget_gib": 0.0,
         "training.layerwise_joint_host_budget_gib": 0.0,
         "training.layerwise_boundary_prefetch": false,
+        "training.layerwise_auto_window": false,
+        "training.layerwise_backward_lookahead": 1,
+        "training.layerwise_packed_reuse_mib": 0,
         "training.layerwise_vram_tail_layers": 0,
         "training.layerwise_rng_mode": "strict_rng_free"
       },

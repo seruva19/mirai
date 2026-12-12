@@ -144,6 +144,36 @@ def test_pinned_queue_respects_tail_reservations_and_vram():
     assert cache.contains(a)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_packed_rows_are_owned_bounded_and_layer_local(tmp_path, device):
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "rows.safetensors"
+    save_file({"block.layers.2.w": source}, path)
+    with StreamingPackedTensorMapping(path) as reader:
+        adapter, view = _adapter(reader, device)
+        adapter._reuse_bytes = 96
+
+        def check(ids):
+            with view.borrow_packed_fields(["w"], ids, device=device) as values:
+                assert torch.equal(values[0].cpu(), source[ids])
+
+        with adapter.enter_layer_residency(2):
+            check([2, 5, 6])
+            check([7])
+            check([7])
+            check([6, 2, 2])
+            check([5, 6])
+        assert (adapter.packed_reuse_hits, adapter.packed_reuse_bytes) == (2, 160)
+        with pytest.raises(RuntimeError, match="abort"):
+            with adapter.enter_layer_residency(2):
+                check([5])
+                raise RuntimeError("abort")
+        with adapter.enter_layer_residency(2):
+            check([5])
+        assert adapter.packed_reuse_hits == 2
+
+
 def _adapter(reader, device):
     view = PackedExpertRangeView(reader, "block.layers.2.")
     store = SimpleNamespace(_packed_range_reader=view, num_groups=8, quant_format="nf4",

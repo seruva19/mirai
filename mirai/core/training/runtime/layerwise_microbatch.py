@@ -33,6 +33,7 @@ class LayerwiseMicrobatchConfig:
     backward_oracle_lookahead: int = 1
     joint_host_budget_gib: float = 0.0
     boundary_prefetch: bool = False
+    auto_window: bool = False
 
     def resolve_window(self, grad_accum: int) -> int:
         g = int(grad_accum)
@@ -734,10 +735,20 @@ def execute_layerwise_microbatches(
         trainable_prologue = adapter.has_trainable_prologue()
         params_device = next((p.device for p in params if isinstance(p, torch.Tensor)), torch.device("cpu"))
         prologue_device = torch.device(getattr(adapter, "prologue_device", params_device))
-        for window_start in range(0, g, m_max):
+        window_start = 0
+        while window_start < g:
             window_end = min(g, window_start + m_max)
             window_size = window_end - window_start
             metrics.windows += 1
+            store = LayerwiseBoundaryStore(
+                num_layers=num_layers,
+                window=window_size,
+                codec=config.boundary_codec,
+                vram_tail_layers=config.vram_tail_layers,
+                budget_gib=config.boundary_budget_gib,
+                joint_host_ram_budget_bytes=joint_bytes,
+                on_weight_cache_budget_change=weight_budget,
+            )
 
             # Phase P: prepare window batches, prologue, and host boundary budget check.
             batches: list[dict[str, Any]] = []
@@ -760,16 +771,13 @@ def execute_layerwise_microbatches(
                 batches.append(batch)
                 hidden_states.append(h0.detach())
                 cond_states.append(cond)
-
-            store = LayerwiseBoundaryStore(
-                num_layers=num_layers,
-                window=window_size,
-                codec=config.boundary_codec,
-                vram_tail_layers=config.vram_tail_layers,
-                budget_gib=config.boundary_budget_gib,
-                joint_host_ram_budget_bytes=joint_bytes,
-                on_weight_cache_budget_change=weight_budget,
-            )
+                if config.auto_window and local_m == 0:
+                    cost = store.tail_start * store.estimate_host_bytes_per_boundary(h0)
+                    if cost:
+                        window_size = min(window_size, max(1, store.effective_budget_bytes // cost))
+                        store.window = window_size
+                if local_m + 1 == window_size:
+                    break
             store.check_budget(max(hidden_states, key=store.estimate_host_bytes_per_boundary))
 
             # Phase F: no_grad layer-by-layer forward, 1 residency per layer for all M microbatches.
@@ -991,11 +999,15 @@ def execute_layerwise_microbatches(
                     on_microstep_completed(window_start + local_m)
 
             boundary_hits += store.prefetch_hits
+            window_start += window_size
             store.clear()
             store = None
 
         diagnostics = dict(last_metrics.get("diagnostics") or {})
         diagnostics["layerwise_microbatch_windows"] = metrics.windows
+        if getattr(adapter, "packed_reuse_hits", 0):
+            diagnostics["layerwise_packed_reuse_hits"] = adapter.packed_reuse_hits
+            diagnostics["layerwise_packed_reuse_bytes"] = adapter.packed_reuse_bytes
         diagnostics["layerwise_layer_residency_entries"] = metrics.layer_residency_entries
         diagnostics["layerwise_peak_boundary_host_bytes"] = metrics.peak_boundary_host_bytes
         if config.boundary_prefetch:

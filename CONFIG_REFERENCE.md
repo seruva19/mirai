@@ -3429,6 +3429,28 @@ Storage codec for host-resident layer-boundary activations. `bf16` stores the ex
 
 Host-memory budget in GiB for one layer-wise boundary window. `0` derives a conservative budget from the cgroup memory limit when available, otherwise from the built-in host-memory ceiling. Phase P estimates the window requirement before capture and fails closed when the estimate exceeds the budget. The key is inert when layer-wise accumulation is disabled.
 
+### `layerwise_auto_window`
+
+Default `false`. In layerwise mode, cap each window after the first prologue
+using the host boundary budget, codec, layer count and VRAM tail. The configured
+window remains an upper bound. Later larger inputs still undergo the budget
+check and can fail. Window changes can affect stochastic execution order.
+
+### `layerwise_backward_lookahead`
+
+Positive integer, default `1`. Number of upcoming backward layers to offer
+to the adapter in nearest-first order. Deeper queues require layerwise mode.
+Ring admission and field size limits still apply. Scoped borrowing submits
+the current layer only and requires the default value.
+
+### `layerwise_packed_reuse_mib`
+
+Integer MiB, default `0` (disabled). In layerwise `stream_disk` mode, keep
+immutable packed field batches on the consumer device for the current layer
+when no union prefetch was submitted. Subsets and permutations reuse the
+same storage on the same stream. The cap covers retained payload only.
+Allow extra headroom for staging, gathers and allocator rounding.
+
 ### `layerwise_joint_host_budget_gib`
 
 - **Type / default:** float / `0.0`
@@ -3475,6 +3497,9 @@ grad_accum_schedule = "layerwise"
 layerwise_microbatch_window = 2
 layerwise_boundary_budget_gib = 24.0
 layerwise_joint_host_budget_gib = 48.0
+layerwise_auto_window = true
+layerwise_backward_lookahead = 1
+layerwise_packed_reuse_mib = 256
 layerwise_boundary_prefetch = true
 layerwise_scoped_weight_borrow = true
 ```

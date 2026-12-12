@@ -544,6 +544,9 @@ class TrainingSection:
     layerwise_boundary_budget_gib: float = 0.0
     layerwise_joint_host_budget_gib: float = 0.0
     layerwise_boundary_prefetch: bool = False
+    layerwise_auto_window: bool = False
+    layerwise_packed_reuse_mib: int = 0
+    layerwise_backward_lookahead: int = 1
     layerwise_vram_tail_layers: int = 0
     layerwise_rng_mode: str = "strict_rng_free"
     layerwise_scoped_weight_borrow: bool = False
@@ -1856,6 +1859,9 @@ class TrainingConfig:
             "layerwise_boundary_budget_gib",
             "layerwise_joint_host_budget_gib",
             "layerwise_boundary_prefetch",
+            "layerwise_auto_window",
+            "layerwise_packed_reuse_mib",
+            "layerwise_backward_lookahead",
             "layerwise_vram_tail_layers",
             "layerwise_rng_mode",
             "layerwise_scoped_weight_borrow",
@@ -2021,6 +2027,15 @@ class TrainingConfig:
         if type(joint) not in {int, float} or not 0 <= joint < 2**33 or 0 < joint < 2**-30:
             raise ConfigError("training.layerwise_joint_host_budget_gib must be zero or a positive byte budget below 8 EiB.")
         boundary_prefetch = training_table.get("layerwise_boundary_prefetch", False)
+        auto_window = training_table.get("layerwise_auto_window", False)
+        reuse_mib = training_table.get("layerwise_packed_reuse_mib", 0)
+        lookahead = training_table.get("layerwise_backward_lookahead", 1)
+        if type(auto_window) is not bool or (auto_window and grad_accum_schedule != "layerwise"):
+            raise ConfigError("training.layerwise_auto_window requires a boolean and layerwise accumulation when enabled.")
+        if type(reuse_mib) is not int or not 0 <= reuse_mib < 2**43 or (reuse_mib and grad_accum_schedule != "layerwise"):
+            raise ConfigError("training.layerwise_packed_reuse_mib requires non-negative integer MiB and layerwise accumulation.")
+        if type(lookahead) is not int or lookahead < 1 or (lookahead != 1 and grad_accum_schedule != "layerwise"):
+            raise ConfigError("training.layerwise_backward_lookahead requires a positive integer and layerwise accumulation.")
         if type(boundary_prefetch) is not bool:
             raise ConfigError("training.layerwise_boundary_prefetch must be a boolean.")
         if grad_accum_schedule != "layerwise":
@@ -2034,6 +2049,8 @@ class TrainingConfig:
                 "training.layerwise_vram_tail_layers must be a non-negative integer."
             )
         layerwise_scoped_weight_borrow = training_table.get("layerwise_scoped_weight_borrow", False)
+        if layerwise_scoped_weight_borrow and lookahead != 1:
+            raise ConfigError("training.layerwise_backward_lookahead must remain 1 with scoped weight borrowing.")
         if type(layerwise_scoped_weight_borrow) is not bool:
             raise ConfigError("training.layerwise_scoped_weight_borrow must be a boolean.")
         if layerwise_scoped_weight_borrow and grad_accum_schedule != "layerwise":
@@ -3780,6 +3797,9 @@ class TrainingConfig:
             layerwise_boundary_budget_gib=layerwise_boundary_budget_gib,
             layerwise_joint_host_budget_gib=float(joint),
             layerwise_boundary_prefetch=boundary_prefetch,
+            layerwise_auto_window=auto_window,
+            layerwise_packed_reuse_mib=reuse_mib,
+            layerwise_backward_lookahead=lookahead,
             layerwise_vram_tail_layers=int(layerwise_vram_tail_raw),
             layerwise_rng_mode=layerwise_rng_mode,
             layerwise_scoped_weight_borrow=layerwise_scoped_weight_borrow,
@@ -4742,6 +4762,8 @@ class TrainingConfig:
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
         if training.grad_accum_schedule == "layerwise":
+            if training.layerwise_packed_reuse_mib and memory_cfg.weight_residency_strategy != "stream_disk":
+                raise ConfigError("training.layerwise_packed_reuse_mib requires stream_disk.")
             if training.layerwise_joint_host_budget_gib and (
                 memory_cfg.weight_residency_strategy != "stream_disk"
                 or not math.isfinite(memory_cfg.packed_stream_cache_gib)

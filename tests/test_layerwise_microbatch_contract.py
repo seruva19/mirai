@@ -491,6 +491,28 @@ def test_layerwise_execution_incompatible_combinations_fail_closed() -> None:
             run_accumulate_fail_closed(trainer)
 
 
+def test_auto_window_preserves_gradients_and_builds_each_batch_once():
+    reference, candidate = make_model_pair()
+    batches = make_batches(3)
+    adapter = SyntheticLayerwiseAdapter(candidate)
+    h, _ = candidate.prologue(batches[0])
+    budget = 2 * h.numel() * h.element_size() * adapter.num_layers()
+    seen = []
+
+    def build(i):
+        seen.append(i)
+        return batches[i]
+
+    run_sequential(reference, batches)
+    _, aborted, metrics = execute_layerwise_microbatches(
+        adapter=adapter, grad_accum=3, build_batch=build, params=candidate.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(auto_window=True, boundary_budget_gib=budget / 2**30,
+                                         backward_oracle_lookahead=2),
+    )
+    assert not aborted and metrics.windows == 2 and seen == [0, 1, 2]
+    assert_parameter_gradients_equal(reference, candidate)
+
+
 def test_layerwise_uneven_window_g3_m2_parity() -> None:
     torch.manual_seed(77)
     batches = [

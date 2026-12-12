@@ -188,6 +188,8 @@ def accumulate_training_gradients(
                             boundary_budget_gib=float(getattr(config_training, "layerwise_boundary_budget_gib", 0.0)),
                             joint_host_budget_gib=float(getattr(config_training, "layerwise_joint_host_budget_gib", 0.0)),
                             boundary_prefetch=bool(getattr(config_training, "layerwise_boundary_prefetch", False)),
+                            auto_window=bool(getattr(config_training, "layerwise_auto_window", False)),
+                            backward_oracle_lookahead=int(getattr(config_training, "layerwise_backward_lookahead", 1)),
                             vram_tail_layers=int(getattr(config_training, "layerwise_vram_tail_layers", 0)),
                             rng_mode=str(getattr(config_training, "layerwise_rng_mode", "strict_rng_free")),
                             scoped_weight_borrow=bool(getattr(config_training, "layerwise_scoped_weight_borrow", False)),
