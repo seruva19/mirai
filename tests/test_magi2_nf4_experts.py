@@ -2794,6 +2794,78 @@ def test_magi2_lookahead_warms_future_hosts_without_changing_routes(
         reader.close()
 
 
+def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path):
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
+
+    backend = Magi2QuantizedGroupedMoEBackend(
+        Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"), expert_autograd="segmented_recompute",
+    )
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32)).mlp
+
+        def forward(self, rows, *_):
+            mod = self.mlp.moe_mlp
+            scores, groups = mod._route(rows)
+            return backend.execute(mod, rows, scores, groups)
+
+    def model():
+        root = torch.nn.Module()
+        root.pre_adapter = torch.nn.Identity()
+        root.block = torch.nn.Module()
+        root.block.layers = torch.nn.ModuleList([Layer(), Layer()])
+        return root
+
+    source = model()
+    quantize_magi2_experts_in_place(source, quant_format="fp8")
+    artifact = save_magi2_nf4_packed_state(tmp_path / "packed", source)
+    target = model()
+    stores = load_magi2_nf4_packed_state(
+        artifact, target, blocksize=64, quant_format="fp8", range_read_backend="staged",
+        stream_cache_bytes=16 << 20,
+    )
+    pipeline = SimpleNamespace(transformer=target, _expert_stores=stores)
+    trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(
+        noise_offset=0, layerwise_window_prefetch_mib=1,
+    )))
+    adapter = Magi2LayerwiseAdapter(pipeline, trainer)
+    cond = SimpleNamespace(rope=None, varlen=None, dispatcher=None, cp_split_sizes=None)
+    rows = torch.randn(5, 2, 128, requires_grad=True)
+    with next(iter(stores.values()))._packed_range_reader.reader as reader:
+        expected = source.block.layers[0](rows)
+        adapter.begin_window_forward(True)
+        with torch.no_grad():
+            for idx in range(2):
+                adapter.forward_layer(idx, rows, cond, record_routing=True)
+        adapter.finish_window_forward(True)
+        reader.limit_weight_cache(0)
+        reader.limit_weight_cache(None)
+        adapter.prefetch_next_window()
+        reader._warm_future.result(timeout=5)
+        adapter.begin_window_forward(False)
+        with adapter.enter_layer_residency(0):
+            reader._warm_future.result(timeout=5)
+            assert reader.snapshot()["speculative_warm_submitted"] == 2
+            with torch.no_grad():
+                actual, route = adapter.forward_layer(0, rows, cond, record_routing=True)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            replay, _ = adapter.forward_layer(0, rows, cond, replay_routing=route)
+            torch.testing.assert_close(replay, expected, atol=0, rtol=0)
+            torch.testing.assert_close(
+                torch.autograd.grad(replay.square().mean(), rows)[0],
+                torch.autograd.grad(expected.square().mean(), rows)[0], atol=0, rtol=0,
+            )
+        stats = adapter.window_prefetch_metrics()
+        assert 0 < stats["window_prefetch_matched_groups"] == stats["window_prefetch_first_microbatch_groups"]
+        adapter.finish_window_forward(False)
+        adapter.release_step_leases()
+        assert not reader.snapshot()["speculative_warm_failed"]
+
+
 @pytest.mark.parametrize("replicated", [False, True])
 def test_magi2_staged_layers_share_one_packed_reader(tmp_path, monkeypatch, replicated) -> None:
     def model():

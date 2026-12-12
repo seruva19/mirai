@@ -890,6 +890,10 @@ def execute_layerwise_microbatches(
                 if local_m + 1 == window_size:
                     break
             store.check_budget(max(hidden_states, key=store.estimate_host_bytes_per_boundary), first_layer=first_layer)
+            has_next_window = window_start + window_size < g
+            begin_window_forward = getattr(adapter, "begin_window_forward", None)
+            if callable(begin_window_forward):
+                begin_window_forward(has_next_window)
 
             # Phase F: no_grad layer-by-layer forward, 1 residency per layer for all M microbatches.
             routing_table: list[list[RoutingRecord | None]] = [
@@ -942,6 +946,9 @@ def execute_layerwise_microbatches(
                 metrics.peak_boundary_host_bytes, store.peak_host_bytes
             )
 
+            finish_window_forward = getattr(adapter, "finish_window_forward", None)
+            if callable(finish_window_forward):
+                finish_window_forward(has_next_window)
             backward_oracle = build_backward_oracle_plan(
                 routing_table,
                 num_layers=num_layers,
@@ -1065,6 +1072,10 @@ def execute_layerwise_microbatches(
                 with scope as borrow_scope:
                     try:
                         with adapter.enter_layer_residency(layer_idx, active_for_layer):
+                            if has_next_window and layer_idx == first_layer:
+                                prefetch_window = getattr(adapter, "prefetch_next_window", None)
+                                if callable(prefetch_window):
+                                    prefetch_window()
                             for local_m in range(window_size):
                                 boundary = store.pop(layer_idx, local_m) if rebuilt is None else rebuilt.pop()
                                 if config.boundary_prefetch:
@@ -1150,6 +1161,9 @@ def execute_layerwise_microbatches(
 
         diagnostics = dict(last_metrics.get("diagnostics") or {})
         diagnostics["layerwise_microbatch_windows"] = metrics.windows
+        window_metrics = getattr(adapter, "window_prefetch_metrics", None)
+        if callable(window_metrics):
+            diagnostics.update(window_metrics())
         if config.checkpoint_interval > 1:
             diagnostics["layerwise_reconstruction_calls"] = reconstructed_calls
             if planned is not None:

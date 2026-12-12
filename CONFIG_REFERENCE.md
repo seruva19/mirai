@@ -3474,6 +3474,25 @@ to the adapter in nearest-first order. Deeper queues require layerwise mode.
 Ring admission and field size limits still apply. Scoped borrowing submits
 the current layer only and requires the default value.
 
+### `layerwise_window_prefetch_mib`
+
+Non-negative integer MiB per speculative offer, default `0` (off). Requires
+layerwise `stream_disk` with a positive host cache and no GDS. Use multiple
+windows per accumulation step. During the last backward layer of a window,
+offer immutable packed groups for the first routed layer of the next window.
+Later offers run one layer ahead in forward. The previous window predicts
+first use by microbatch and assignment count, with physical IDs breaking ties.
+Each offer covers missing fields of complete groups within half the current
+host cache and the configured payload cap. Alignment, page decompression
+and merged gaps can increase physical I/O. Busy queues drop offers.
+
+The predictor never changes routing and keeps no state across steps.
+Compare storage traffic and step latency with the option disabled.
+`window_prefetch_offered_groups`, `window_prefetch_matched_groups` and
+`window_prefetch_first_microbatch_groups` count accepted predictions,
+those subsequently selected, and those selected in the first microbatch.
+Matches do not guarantee that the read completed before demand.
+
 ### `layerwise_prefer_device_rows`
 
 Default `false`. Requires layerwise packed reuse and a positive host cache

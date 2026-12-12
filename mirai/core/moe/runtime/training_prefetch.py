@@ -17,6 +17,68 @@ import torch.nn.functional as F
 from torch import nn
 
 
+class WindowRouteHistory:
+    """Forecast physical group demand from one previous accumulation window."""
+
+    def __init__(self):
+        self._current = {}
+        self._forecast = {}
+        self._offered = {}
+        self.offered = self.matched = self.first_hits = 0
+
+    def observe(self, layer, fields, epoch, indices, width, aliases=None):
+        """Consume the existing host routing record without keeping its token IDs."""
+        counts = torch.zeros(indices.shape[0] * width, dtype=torch.int64, device="cpu")
+        for head, source in enumerate(indices):
+            for chunk in source.reshape(-1).split(65536):
+                counts[head * width:(head + 1) * width].add_(torch.bincount(chunk.long(), minlength=width))
+        if aliases is not None:
+            counts = torch.zeros_like(counts).scatter_add_(0, aliases.long(), counts)
+        key = (layer, fields, epoch)
+        number, rows = self._current.get(key, (0, {}))
+        offered = self._offered.get(key)
+        for group, mass in enumerate(counts.tolist()):
+            if not mass:
+                continue
+            first, total = rows.get(group, (number, 0))
+            rows[group] = first, total + mass
+            if offered and group in offered:
+                offered.remove(group)
+                self.matched += 1
+                self.first_hits += int(number == 0)
+        self._current[key] = number + 1, rows
+
+    def advance(self, has_next: bool):
+        self._forecast.clear()
+        self._offered.clear()
+        if has_next:
+            for (layer, fields, epoch), (_, rows) in self._current.items():
+                ranked = sorted(rows, key=lambda group: (rows[group][0], -rows[group][1], group))
+                if ranked:
+                    self._forecast.setdefault(layer, {})[fields] = epoch, ranked
+        self._current.clear()
+
+    def offer(self, layer, reader, budget_bytes):
+        forecast = self._forecast.pop(layer, None)
+        if not forecast:
+            return
+        epoch = reader.prediction_epoch
+        bundles = [(fields, ranked) for fields, (source, ranked) in forecast.items() if epoch == source]
+        if not bundles:
+            return
+        selected = reader.warm_predicted_groups(bundles, budget_bytes=budget_bytes, epoch=epoch)
+        for fields, groups in selected.items():
+            self._offered[layer, fields, epoch] = set(groups)
+            self.offered += len(groups)
+
+    def first_layer(self):
+        # Forward capture inserts routed layers in execution order.
+        return next(iter(self._forecast), None)
+
+    def has_offer(self, layer):
+        return any(key[0] == layer and groups for key, groups in self._offered.items())
+
+
 class BackwardExpertOraclePrefetcher:
     """Prefetch exact experts recorded on forward when backward reaches a layer."""
 

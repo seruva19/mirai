@@ -667,6 +667,30 @@ def test_packed_traffic_identifies_layerwise_phases_and_windows(tmp_path):
     assert_parameter_gradients_equal(reference, candidate)
 
 
+def test_window_warmup_runs_inside_final_backward_only_with_another_window():
+    reference, candidate = make_model_pair()
+    batches = make_batches(5)
+    run_sequential(reference, batches)
+    adapter = SyntheticLayerwiseAdapter(candidate)
+    windows, offers = [], []
+    starts = []
+    adapter.begin_window_forward = starts.append
+    adapter.finish_window_forward = windows.append
+
+    def offer():
+        assert len(adapter.entries) == len(adapter.exits) + 1
+        offers.append((len(windows), adapter.entries[-1]))
+
+    adapter.prefetch_next_window = offer
+    _, aborted, _ = execute_layerwise_microbatches(
+        adapter=adapter, grad_accum=5, build_batch=batches.__getitem__, params=candidate.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(window=2, checkpoint_interval=2),
+    )
+    assert not aborted and windows == [True, True, False] and offers == [(1, 0), (2, 0)]
+    assert starts == windows
+    assert_parameter_gradients_equal(reference, candidate)
+
+
 def test_sparse_checkpoint_failure_restores_rng_and_releases_leases():
     model = SyntheticLayerwiseModel(stochastic=True)
     adapter = SyntheticLayerwiseAdapter(model)

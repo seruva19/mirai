@@ -2287,6 +2287,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(defaults.training.layerwise_boundary_budget_gib, 0.0)
         self.assertEqual(defaults.training.layerwise_joint_host_budget_gib, 0.0)
         self.assertFalse(defaults.training.layerwise_prefer_device_rows)
+        self.assertEqual(defaults.training.layerwise_window_prefetch_mib, 0)
         self.assertFalse(defaults.training.layerwise_boundary_prefetch)
         self.assertEqual(defaults.training.layerwise_vram_tail_layers, 0)
         self.assertEqual(defaults.training.layerwise_rng_mode, "strict_rng_free")
@@ -2302,6 +2303,7 @@ class ConfigTests(unittest.TestCase):
                     "layerwise_joint_host_budget_gib": 2.5,
                     "layerwise_packed_reuse_mib": 16,
                     "layerwise_prefer_device_rows": True,
+                    "layerwise_window_prefetch_mib": 8,
                     "layerwise_boundary_prefetch": True,
                     "layerwise_vram_tail_layers": 1,
                     "layerwise_rng_mode": " PER_MICROBATCH_FORK ",
@@ -2321,6 +2323,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.training.layerwise_boundary_budget_gib, 1.0)
         self.assertEqual(cfg.training.layerwise_joint_host_budget_gib, 2.5)
         self.assertTrue(cfg.training.layerwise_prefer_device_rows)
+        self.assertEqual(cfg.training.layerwise_window_prefetch_mib, 8)
         self.assertTrue(cfg.training.layerwise_boundary_prefetch)
         self.assertEqual(cfg.training.layerwise_vram_tail_layers, 1)
         self.assertEqual(cfg.training.layerwise_rng_mode, "per_microbatch_fork")
@@ -2373,6 +2376,13 @@ class ConfigTests(unittest.TestCase):
             ({"layerwise_skip_frozen_prefix": 1}, "layerwise_skip_frozen_prefix"),
             ({"layerwise_packed_reuse_mib": True}, "layerwise_packed_reuse_mib"),
             ({"layerwise_prefer_device_rows": 1}, "layerwise_prefer_device_rows"),
+            ({"layerwise_window_prefetch_mib": 1}, "layerwise_window_prefetch_mib"),
+            ({"grad_accum_schedule": "layerwise", "layerwise_window_prefetch_mib": True},
+             "layerwise_window_prefetch_mib"),
+            ({"grad_accum_schedule": "layerwise", "layerwise_window_prefetch_mib": -1},
+             "layerwise_window_prefetch_mib"),
+            ({"grad_accum_schedule": "layerwise", "layerwise_window_prefetch_mib": 2},
+             "layerwise_window_prefetch_mib"),
             ({"grad_accum_schedule": "layerwise", "layerwise_prefer_device_rows": True}, "layerwise_prefer_device_rows"),
             ({"layerwise_packed_reuse_mib": -1}, "layerwise_packed_reuse_mib"),
             ({"layerwise_backward_lookahead": 0}, "layerwise_backward_lookahead"),

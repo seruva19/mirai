@@ -551,6 +551,7 @@ class TrainingSection:
     layerwise_skip_frozen_prefix: bool = False
     layerwise_packed_reuse_mib: int = 0
     layerwise_prefer_device_rows: bool = False
+    layerwise_window_prefetch_mib: int = 0
     layerwise_backward_lookahead: int = 1
     layerwise_vram_tail_layers: int = 0
     layerwise_rng_mode: str = "strict_rng_free"
@@ -1890,6 +1891,7 @@ class TrainingConfig:
             "layerwise_skip_frozen_prefix",
             "layerwise_packed_reuse_mib",
             "layerwise_prefer_device_rows",
+            "layerwise_window_prefetch_mib",
             "layerwise_backward_lookahead",
             "layerwise_vram_tail_layers",
             "layerwise_rng_mode",
@@ -2079,6 +2081,11 @@ class TrainingConfig:
             raise ConfigError("training.layerwise_skip_frozen_prefix requires a boolean and layerwise accumulation.")
         reuse_mib = training_table.get("layerwise_packed_reuse_mib", 0)
         prefer_device = training_table.get("layerwise_prefer_device_rows", False)
+        window_prefetch = training_table.get("layerwise_window_prefetch_mib", 0)
+        if type(window_prefetch) is not int or not 0 <= window_prefetch < 2**43 or (
+            window_prefetch and grad_accum_schedule != "layerwise"
+        ):
+            raise ConfigError("training.layerwise_window_prefetch_mib requires non-negative integer MiB and layerwise mode.")
         if type(prefer_device) is not bool or (prefer_device and not reuse_mib):
             raise ConfigError("training.layerwise_prefer_device_rows requires a boolean and positive packed reuse.")
         lookahead = training_table.get("layerwise_backward_lookahead", 1)
@@ -3860,6 +3867,7 @@ class TrainingConfig:
             layerwise_skip_frozen_prefix=skip_prefix,
             layerwise_packed_reuse_mib=reuse_mib,
             layerwise_prefer_device_rows=prefer_device,
+            layerwise_window_prefetch_mib=window_prefetch,
             layerwise_backward_lookahead=lookahead,
             layerwise_vram_tail_layers=int(layerwise_vram_tail_raw),
             layerwise_rng_mode=layerwise_rng_mode,
@@ -4830,6 +4838,13 @@ class TrainingConfig:
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
         if training.grad_accum_schedule == "layerwise":
+            if training.layerwise_window_prefetch_mib and (
+                memory_cfg.weight_residency_strategy != "stream_disk"
+                or not math.isfinite(memory_cfg.packed_stream_cache_gib)
+                or memory_cfg.packed_stream_cache_gib < 2**-30
+                or memory_cfg.packed_stream_backend == "gds"
+            ):
+                raise ConfigError("training.layerwise_window_prefetch_mib requires stream_disk with a positive host cache.")
             if training.layerwise_packed_reuse_mib and memory_cfg.weight_residency_strategy != "stream_disk":
                 raise ConfigError("training.layerwise_packed_reuse_mib requires stream_disk.")
             if training.layerwise_prefer_device_rows and (

@@ -817,6 +817,59 @@ def test_backward_byte_limit_prices_variable_fields_and_prioritizes_nearest(tmp_
         assert not reader.warm_backward_layers([{"near": [70], "scale": [70]}], budget_bytes=7)
 
 
+def test_window_prediction_prioritizes_early_mass_and_aliases_under_byte_cap(tmp_path):
+    from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
+
+    path = tmp_path / "predict.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    fields = ("w", "scale")
+    save_file({"w": source, "scale": source.clone()}, path)
+    with StreamingPackedTensorMapping(path, cache_expert_slices=True, cache_capacity_bytes=256) as reader:
+        history = WindowRouteHistory()
+        epoch = reader.prediction_epoch
+        aliases = torch.tensor([0, 1, 2, 3, 4, 5, 6, 6])
+        first = torch.tensor([[[1], [3], [3]], [[2], [3], [3]]], dtype=torch.uint8)
+        history.observe(1, fields, epoch, first, 4, aliases)
+        history.observe(1, fields, epoch, torch.zeros((2, 12, 1), dtype=torch.uint8), 4, aliases)
+        history.advance(True)
+        history.offer(1, reader, 127)
+        reader._warm_future.result(timeout=5)
+        assert history.offered == 1
+        for field in fields:
+            assert reader._cache.contains(("slice", field, (6,)))
+        assert reader.snapshot()["read_bytes"] == 64
+        history.observe(1, fields, epoch, first, 4, aliases)
+        history.observe(1, fields, epoch, first, 4, aliases)
+        assert history.first_hits == history.matched == 1
+        history.advance(True)
+        history.offer(1, reader, 1024)
+        reader._warm_future.result(timeout=5)
+        assert history.offered == 3 and reader.snapshot()["read_bytes"] == 192
+        history.advance(False)
+        assert history.first_layer() is None
+
+
+def test_window_forecast_is_discarded_on_invalidation_before_offer_or_execution(tmp_path, monkeypatch):
+    from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
+
+    path = tmp_path / "predict.safetensors"
+    save_file({"w": torch.arange(16).reshape(4, 4)}, path)
+    with StreamingPackedTensorMapping(path, cache_expert_slices=True, cache_capacity_bytes=256) as reader:
+        jobs = []
+        monkeypatch.setattr(reader, "_offer_warm_job", lambda job: jobs.append(job) or True)
+        history = WindowRouteHistory()
+        for invalidate_early in (True, False):
+            history.observe(0, ("w",), reader.prediction_epoch, torch.tensor([[[1]]]), 4)
+            history.advance(True)
+            if invalidate_early:
+                reader.invalidate_cache()
+            history.offer(0, reader, 256)
+            if not invalidate_early:
+                reader.invalidate_cache()
+                jobs.pop()()
+            assert not jobs and reader.snapshot()["read_bytes"] == 0
+
+
 def test_oracle_warms_complete_bundles_within_cache_share(tmp_path):
     from mirai.core.training.runtime.layerwise_microbatch import RoutingRecord, build_backward_oracle_plan
 

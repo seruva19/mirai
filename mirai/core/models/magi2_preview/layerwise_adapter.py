@@ -116,6 +116,13 @@ class Magi2LayerwiseAdapter:
         self._reuse_bytes = int(getattr(getattr(trainer.config, "training", None), "layerwise_packed_reuse_mib", 0)) << 20
         self._prefer_device = bool(getattr(getattr(trainer.config, "training", None), "layerwise_prefer_device_rows", False))
         self.packed_reuse_hits = self.packed_reuse_bytes = 0
+        self._window_budget = int(getattr(trainer.config.training, "layerwise_window_prefetch_mib", 0)) << 20
+        self._history = None
+        self._collect_window = True
+        if self._window_budget:
+            from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
+
+            self._history = WindowRouteHistory()
         self._first_replay_layer = 0
         self._oracle_plan: BackwardOraclePlan | None = None
         self.prologue_device = next(pipeline.transformer.pre_adapter.parameters(), torch.empty(0)).device
@@ -180,6 +187,33 @@ class Magi2LayerwiseAdapter:
         if self._oracle_depth:
             self._oracle_plan = plan
             self._warm_upcoming(plan.num_layers)
+
+    def begin_window_forward(self, has_next: bool) -> None:
+        self._collect_window = has_next
+
+    def finish_window_forward(self, has_next: bool) -> None:
+        if self._history is not None:
+            self._history.advance(has_next)
+
+    def _offer_window_layer(self, layer_idx: int) -> None:
+        if self._history is None or self._history.first_layer() != layer_idx:
+            return
+        readers = {id(view.reader): view.reader for view, _, _ in self._layer_fields(layer_idx, None)}
+        if len(readers) == 1:
+            self._history.offer(layer_idx, next(iter(readers.values())), self._window_budget)
+
+    def prefetch_next_window(self) -> None:
+        if self._history is not None and (first := self._history.first_layer()) is not None:
+            self._offer_window_layer(first)
+
+    def window_prefetch_metrics(self) -> dict[str, int]:
+        if self._history is None:
+            return {}
+        return {
+            "window_prefetch_offered_groups": self._history.offered,
+            "window_prefetch_matched_groups": self._history.matched,
+            "window_prefetch_first_microbatch_groups": self._history.first_hits,
+        }
 
     def _warm_upcoming(self, layer_idx: int) -> None:
         if self._oracle_plan is None:
@@ -418,7 +452,21 @@ class Magi2LayerwiseAdapter:
                     observe_counts(layer_idx, mod_idx, idx_t, mod.num_experts, cond_state.timestep_tensor)
                 aliases = getattr(mod, "_mirai_expert_alias_indices", None)
                 if aliases is not None:
-                    flat_ids = aliases.detach().cpu().index_select(0, flat_ids)
+                    aliases = aliases.detach().cpu()
+                    flat_ids = aliases.index_select(0, flat_ids)
+                if self._history is not None and (self._collect_window or self._history.has_offer(layer_idx)):
+                    from mirai.core.models.magi2_preview.quantized_experts import magi2_expert_store
+
+                    view = getattr(magi2_expert_store(mod), "_packed_range_reader", None)
+                    if view is not None:
+                        fields = tuple(
+                            view.prefix + name for candidate, name, _ in self._layer_fields(layer_idx, None)
+                            if candidate is view
+                        )
+                        if fields:
+                            self._history.observe(
+                                layer_idx, fields, view.reader.prediction_epoch, idx_t, mod.num_experts, aliases,
+                            )
                 experts.update(flat_ids.tolist())
                 module_indices.append(mod_idx)
                 indices.append(idx_t)
@@ -529,6 +577,8 @@ class Magi2LayerwiseAdapter:
                         leases.enter_context(reader.hold_expert_slices(fields))
                 if self._oracle_plan is not None:
                     self._warm_upcoming(layer_idx)
+                if self._history is not None and active_experts is None:
+                    self._offer_window_layer(layer_idx + 1)
                 yield
                 if rows is not None:
                     self.packed_reuse_hits += rows.hits
@@ -631,6 +681,8 @@ class Magi2LayerwiseAdapter:
             scopes.pop().__exit__(None, None, None)
 
     def release_step_leases(self) -> None:
+        if self._history is not None:
+            self._history.advance(False)
         self._first_replay_layer = 0
         while self._turnaround:
             _, (reader, _) = self._turnaround.popitem()

@@ -1626,6 +1626,52 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def _host_expert_slice_batch(self, key, indices):
         return torch.stack(list(self._host_expert_slice_tensors(key, indices)))
 
+    @property
+    def prediction_epoch(self):
+        return self._cache_epoch, self._cache.generation
+
+    def warm_predicted_groups(self, bundles, *, budget_bytes: int, epoch):
+        """Offer complete missing bundles in forecast order, never crossing a reader epoch."""
+        if (self._gds is not None or not self._can_warm_expert_cache()
+                or self.prediction_epoch != epoch or budget_bytes <= 0):
+            return {}
+        remaining = min(budget_bytes, self._cache.capacity_bytes // 2)
+        requests, selected = {}, {}
+        for fields, groups in bundles:
+            regions = {name: self._region(name) for name in fields}
+            if not regions or any(not r.shape or not r.shape[0] for r in regions.values()):
+                continue
+            sizes = {name: r.nbytes // r.shape[0] for name, r in regions.items()}
+            for group in groups:
+                if any(not 0 <= group < r.shape[0] for r in regions.values()):
+                    continue
+                missing = [
+                    name for name in fields if not self._cache.pending_or_cached(
+                        packed_stream_cache_key(name, (group,), access="slice")
+                    )
+                ]
+                size = sum(sizes[name] for name in missing)
+                if not size or size > remaining:
+                    continue
+                remaining -= size
+                for name in missing:
+                    requests.setdefault(name, []).append(group)
+                selected.setdefault(fields, []).append(group)
+                if not remaining:
+                    break
+            if not remaining:
+                break
+        if not requests or not self._warm_offer_lock.acquire(blocking=False):
+            return {}
+        try:
+            def submit():
+                if self.prediction_epoch == epoch:
+                    self._warm_expert_cache({key: sorted(ids) for key, ids in requests.items()}, generation=epoch[1])
+
+            return selected if self._offer_warm_job(submit) else {}
+        finally:
+            self._warm_offer_lock.release()
+
     def warm_backward_layers(
         self, layers: Sequence[Mapping[str, Sequence[int]]], *, budget_bytes: int = 0, on_accept=None,
     ) -> bool:
@@ -1818,14 +1864,15 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 self._warm_id_streams[key] = stream
             return stream
 
-    def _warm_expert_cache(self, requests: Mapping[str, Sequence[int]]) -> None:
+    def _warm_expert_cache(self, requests: Mapping[str, Sequence[int]], *, generation=None) -> None:
         try:
             if self._gds is not None:
                 self._warm_gds_expert_cache(requests)
                 return
             # Background reads must not block a host-budget reduction or
             # replace rows already delivered by a concurrent demand read.
-            generation = self._cache.generation
+            if generation is None:
+                generation = self._cache.generation
             for key, indices in requests.items():
                 if self._closed or not self._cache.enabled or generation != self._cache.generation:
                     return
