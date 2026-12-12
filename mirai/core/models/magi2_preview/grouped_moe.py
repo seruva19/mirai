@@ -1708,7 +1708,10 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         if persistent and not use_tuned and offsets.numel() <= span:
             metadata = ((GroupedMMSegment(0, offsets.numel(), 0, x_sorted.shape[0]), 0),)
         else:
-            boundaries = [0, local_rows] if local_rows is not None else _projection_boundaries(offset_table, store)
+            boundaries = (
+                [i * local_rows for i in range(offsets.numel() + 1)]
+                if local_rows is not None else _projection_boundaries(offset_table, store)
+            )
             metadata = _packed_group_segments(
                 offsets, max_groups=span, routed=fused_packed and (not persistent or use_tuned), boundaries=boundaries,
             )
@@ -2207,6 +2210,26 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
         return (grad_input, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
+def _lora_runs(boundaries, selected, limit):
+    """Keep token order, skipping empty experts without padding any matrix."""
+    groups = []
+    previous = None
+    for group, (start, stop) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
+        if start == stop:
+            continue
+        if not limit:
+            yield (group,), start, stop
+            continue
+        signature = (stop - start, tuple(group in ids for ids in selected.values()))
+        if groups and (len(groups) >= limit or signature != previous):
+            yield tuple(groups), boundaries[groups[0]], start
+            groups = []
+        groups.append(group)
+        previous = signature
+    if groups:
+        yield tuple(groups), boundaries[groups[0]], boundaries[-1]
+
+
 class _Magi2RelayExecutor:
     def __init__(self, store, adapters, state, forward_backend, dx_backend, activation_backend):
         self.store = store
@@ -2268,6 +2291,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         int8_expert_checkpoint_lz4: bool = False,
         int8_expert_checkpoint_bitpack: bool = False,
         expert_lora_overlap: bool = False,
+        expert_lora_group_size: int = 0,
         fused_fp4: bool = False,
         fused_gguf: bool = False,
         fused_int4: bool = False,
@@ -2303,6 +2327,9 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         self.int8_expert_checkpoint_lz4 = int8_expert_checkpoint_lz4
         self.int8_expert_checkpoint_bitpack = int8_expert_checkpoint_bitpack
         self.expert_lora_overlap = expert_lora_overlap
+        if type(expert_lora_group_size) is not int or expert_lora_group_size not in (0, *range(2, 33)):
+            raise Magi2GroupedMoEPolicyError("expert_lora_group_size must be 0 or an integer in [2, 32].")
+        self.expert_lora_group_size = expert_lora_group_size
         if int8_expert_checkpoint_bitpack and (int8_expert_checkpoint_lz4 or not int8_expert_checkpoint_offload):
             raise Magi2GroupedMoEPolicyError("Bit-packed expert checkpoints require offload without LZ4.")
         if sum((fused_fp4, fused_gguf, fused_int4, fused_fp8, fused_nf4)) > 1:
@@ -2323,6 +2350,13 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             or plan.moe_capture_packed_compute_island or paged_graph_provider is not None
         ):
             raise Magi2GroupedMoEPolicyError("MAGI-2 expert_lora_overlap requires ordinary grouped projections.")
+        if expert_lora_group_size and (
+            self.expert_autograd == "relay_per_expert" or self._packed_autograd or int8_expert_checkpoint
+            or plan.moe_capture_packed_compute_island or paged_graph_provider is not None
+            or plan.forward_backend == "scaled_mm_fp4" or plan.routed_gemm != "disabled"
+            or cpu_expert_max_tokens or cpu_roofline_profile is not None
+        ):
+            raise Magi2GroupedMoEPolicyError("expert_lora_group_size requires ordinary grouped device projections.")
         self._packed_island = None
         if plan.moe_capture_packed_compute_island:
             from .packed_mlp_graph import PackedComputeIslandGraph
@@ -2943,39 +2977,63 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             raise Magi2GroupedMoEPolicyError("MAGI-2 expert_lora_overlap requires packed stream prefetch.")
         rows = x_heads.flatten(0, 1).index_select(0, sorted_rows)
         boundaries = offset_table.host_boundaries() if offset_table is not None else [0, *_grouped_boundaries(offsets)]
-        outputs = []
-        for group, (start, stop) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
-            if start == stop:
-                continue
-            subset = _ActiveExpertGroups(store, torch.tensor([group]))
-            local_offsets = offsets.new_tensor([stop - start])
+        limit = self.expert_lora_group_size
+        if limit:
+            from mirai.core.training.objectives.backward_compaction import current_backward_compaction
 
-            def execute(value, expert=group, active_store=subset, bounds=local_offsets):
+            if current_backward_compaction() is not None or not all(
+                getattr(adapter, "supports_grouped_update", lambda: False)() for adapter in adapters.values()
+            ):
+                limit = 0
+        outputs = []
+        for groups, start, stop in _lora_runs(boundaries, selected, limit):
+            subset = _ActiveExpertGroups(store, torch.tensor(groups, device="cpu"))
+            span = (stop - start) // len(groups)
+            local_offsets = offsets.new_tensor([span]) if len(groups) == 1 else torch.arange(
+                span, stop - start + 1, span, device=offsets.device, dtype=offsets.dtype,
+            )
+
+            def execute(value, experts=groups, active_store=subset, bounds=local_offsets):
+                expert = experts[0]
+                count = len(experts)
+                indices = {} if count > 1 else None
+
                 def project(key, x):
                     delta = None
                     on_start = None
+
+                    def adapter_projection():
+                        if count > 1:
+                            return adapters[key].prepare_grouped_update(x, experts, indices)
+                        return adapters[key](x, expert_idx=expert)
+
                     if self.expert_lora_overlap and expert in selected[key]:
                         # Create the base autograd node first to preserve dX accumulation
                         # order. Build the independent adapter graph during the read,
                         # restoring the caller's grad mode inside custom forward.
-                        active_store.prefetch_segment(key, 0, 1, device=x.device, dtype=x.dtype)
+                        first = min(count, _expert_group_span(active_store, x)) if count > 1 else 1
+                        active_store.prefetch_segment(key, 0, first, device=x.device, dtype=x.dtype)
                         grad_enabled = torch.is_grad_enabled()
 
                         def on_start():
                             nonlocal delta
                             with torch.set_grad_enabled(grad_enabled):
-                                delta = adapters[key](x, expert_idx=expert)
+                                delta = adapter_projection()
 
                     result = _QuantizedGroupedExpertLinear.apply(
                         x, bounds, active_store, key, forward_backend, dx_backend,
-                        None, x.shape[0] if offset_table is not None else None,
+                        None, x.shape[0] // count if count > 1 or offset_table is not None else None,
                         self.plan.moe_packed_autotune_warmup, on_start,
                     )
-                    if delta is not None:
-                        result = result + delta
-                    elif expert in selected[key]:
-                        result = result + adapters[key](x, expert_idx=expert)
-                    return result
+                    if expert not in selected[key]:
+                        return result
+                    if delta is None:
+                        delta = adapter_projection()
+                    if count == 1:
+                        return result + delta
+                    low, right, scale = delta
+                    base = result.view(count, -1, result.shape[-1])
+                    return torch.baddbmm(base, low, right, alpha=scale).view_as(result)
 
                 gate, up = project("W_gate", value), project("W_up", value)
                 hidden = _ConfiguredSwiGlu7.apply(

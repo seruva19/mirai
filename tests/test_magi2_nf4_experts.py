@@ -2808,6 +2808,111 @@ def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, m
         assert stats["prefetch_consumed"] == stats["prefetch_submitted"] >= 12
 
 
+def test_expert_lora_groups_preserve_order_and_split_on_shape_or_mask():
+    selected = {"W_gate": {0, 2, 4, 5, 6}, "W_up": {0, 2, 4, 5}}
+    boundaries = [0, 2, 2, 4, 4, 6, 9, 12, 12]
+    assert list(grouped_moe._lora_runs(boundaries, selected, 2)) == [
+        ((0, 2), 0, 4), ((4,), 4, 6), ((5,), 6, 9), ((6,), 9, 12),
+    ]
+    assert list(grouped_moe._lora_runs(boundaries, selected, 0)) == [
+        ((0,), 0, 2), ((2,), 2, 4), ((4,), 4, 6), ((5,), 6, 9), ((6,), 9, 12),
+    ]
+
+
+@pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("device, fused", [
+    ("cpu", None), ("cuda", None), ("cuda", "nf4"), ("cuda", "fp8"),
+])
+def test_grouped_expert_lora_matches_individual_factors(tmp_path, monkeypatch, autograd, compact, device, fused):
+    from types import SimpleNamespace
+
+    if device == "cuda" and not _CUDA:
+        pytest.skip("CUDA required")
+    if fused:
+        pytest.importorskip("triton")
+    dtype = torch.bfloat16 if fused else torch.float32
+    fmt = fused or "fp8"
+    source = _container(_reduced_moe(device=torch.device(device), dtype=dtype))
+    quantize_magi2_experts_in_place(source, quant_format=fmt)
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source, fuse_gate_up=fmt == "nf4")
+    module = _reduced_moe(device=torch.device(device), dtype=dtype)
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = _container(module)
+    pipeline._expert_stores = load_magi2_nf4_packed_state(
+        path, pipeline.transformer, blocksize=64, quant_format=fmt, range_read_backend="staged", stream_prefetch_depth=2,
+    )
+    store = pipeline._expert_stores["mlp.moe_mlp"]
+    with store._packed_range_reader.reader:
+        pipeline._compact_expert_lora = compact
+        pipeline.set_adapter_config(SimpleNamespace(
+            target_preset="attn_router_routed_experts", rank=4, alpha=3.0, sparse_expert_export=compact,
+            expert_selection="routing_topk",
+        ))
+        adapters = module._mirai_expert_lora
+        with torch.no_grad():
+            for adapter in adapters.values():
+                adapter.lora_b.normal_(std=0.01)
+                adapter.set_active_experts([0, 2, 6])
+        if compact:
+            pipeline.prepare_compact_expert_lora()
+        adapters.to(device)
+        plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+        rows = torch.randn(5, 2, module.d_head, device=device, dtype=dtype, requires_grad=True)
+        scores = torch.rand(2, 5, 2, device=device, requires_grad=True)
+        routes = torch.tensor([[[2, 0]] * 5, [[2, 0]] * 5], device=device)
+        params = (rows, scores, *(p for a in adapters.values() for p in (a.lora_a, a.lora_b)))
+        calls = []
+        baddbmm = torch.baddbmm
+
+        def observe(base, left, right, **options):
+            calls.append(tuple(left.shape))
+            return baddbmm(base, left, right, **options)
+
+        monkeypatch.setattr(torch, "baddbmm", observe)
+
+        use_kernel = autograd == "standard"
+        if fused and not use_kernel:
+            with pytest.raises(grouped_moe.Magi2GroupedMoEPolicyError, match="requires standard autograd"):
+                Magi2QuantizedGroupedMoEBackend(
+                    plan, expert_autograd=autograd, expert_lora_group_size=3,
+                    fused_nf4=fused == "nf4", fused_fp8=fused == "fp8",
+                )
+
+        def run(size, overlap=False):
+            backend = Magi2QuantizedGroupedMoEBackend(
+                plan, expert_autograd=autograd, expert_lora_group_size=size, expert_lora_overlap=overlap,
+                fused_nf4=use_kernel and fused == "nf4", fused_fp8=use_kernel and fused == "fp8",
+            )
+            result = backend.execute(module, rows, scores, routes)
+            loss = result.float().square().mean()
+            return result, loss, *torch.autograd.grad(loss, params)
+
+        reference = run(0)
+        assert not calls
+        for overlap in (False, True):
+            actual = run(3, overlap)
+            assert calls[:3] == [(2, 5, 4)] * 3
+            calls.clear()
+            for value, expected in zip(actual, reference, strict=True):
+                if fused:
+                    assert (value.float() - expected.float()).norm() <= 0.02 * expected.float().norm()
+                else:
+                    torch.testing.assert_close(value, expected, rtol=2e-5, atol=2e-6)
+            for grad in actual[4:]:
+                assert grad.abs().sum() > 0
+                if not compact:
+                    assert not grad[[1, 3, 4, 5, 7]].count_nonzero()
+        adapters["W_gate"].set_rank_dropout(0.1)
+        torch.manual_seed(94)
+        fallback = run(3)
+        assert not calls
+        torch.manual_seed(94)
+        for value, expected in zip(fallback, run(0), strict=True):
+            torch.testing.assert_close(value, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("sparse_export,compact_runtime", [(False, False), (True, False), (True, True)])
 def test_magi2_packed_expert_lora_composes_with_int8_segment_recompute(sparse_export, compact_runtime) -> None:
     from copy import deepcopy

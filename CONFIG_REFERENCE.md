@@ -7296,6 +7296,19 @@ independent adapter work with frozen projection reads in the grouped path.
 Use standard or segmented recompute autograd without relay, packed backward,
 activation quantization, paged graphs or a captured compute island.
 
+For routed MAGI-2 Preview LoRA, experimental `family_params.expert_lora_group_size`
+accepts `0` (default, disabled) or an integer from `2` to `32`. The limit
+counts nonempty experts. Consecutive experts with equal token counts and
+matching projection masks share batched low-rank projections. The second
+projection uses `baddbmm` with the frozen result, which may change rounding.
+Compare loss and gradients before enabling this in long training runs.
+Requires `attn_router_routed_experts` and ordinary grouped device execution
+with standard or segmented recompute autograd. Excludes INT8 activation
+checkpoints, relay, packed backward, activation quantization, native FP4,
+routed GEMM, hybrid CPU execution, paged graphs and captured compute islands.
+Dropout, calibration observers, condensers, LoRA-FA, time-conditioned gates,
+module hooks and active backward compaction use individual projections.
+
 - **Type:** int
 - **Default:** `0`
 - **Allowed / range:** `0..16`
