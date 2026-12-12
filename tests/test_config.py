@@ -2259,6 +2259,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(defaults.training.layerwise_microbatch_window, 0)
         self.assertEqual(defaults.training.layerwise_boundary_codec, "bf16")
         self.assertEqual(defaults.training.layerwise_boundary_budget_gib, 0.0)
+        self.assertEqual(defaults.training.layerwise_joint_host_budget_gib, 0.0)
+        self.assertFalse(defaults.training.layerwise_boundary_prefetch)
         self.assertEqual(defaults.training.layerwise_vram_tail_layers, 0)
         self.assertEqual(defaults.training.layerwise_rng_mode, "strict_rng_free")
 
@@ -2270,8 +2272,17 @@ class ConfigTests(unittest.TestCase):
                     "layerwise_microbatch_window": 2,
                     "layerwise_boundary_codec": " INT8_BLOCK256 ",
                     "layerwise_boundary_budget_gib": 1,
+                    "layerwise_joint_host_budget_gib": 2.5,
+                    "layerwise_boundary_prefetch": True,
                     "layerwise_vram_tail_layers": 1,
                     "layerwise_rng_mode": " PER_MICROBATCH_FORK ",
+                },
+                "memory": {
+                    "weight_residency_strategy": "stream_disk",
+                    "packed_stream_cache_gib": 1,
+                    "packed_stream_cache_eviction": "schedule_opt",
+                    "packed_state_preload": "off",
+                    "frozen_weight_packed_state_path": "./weights",
                 }
             }
         )
@@ -2279,6 +2290,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.training.layerwise_microbatch_window, 2)
         self.assertEqual(cfg.training.layerwise_boundary_codec, "int8_block256")
         self.assertEqual(cfg.training.layerwise_boundary_budget_gib, 1.0)
+        self.assertEqual(cfg.training.layerwise_joint_host_budget_gib, 2.5)
+        self.assertTrue(cfg.training.layerwise_boundary_prefetch)
         self.assertEqual(cfg.training.layerwise_vram_tail_layers, 1)
         self.assertEqual(cfg.training.layerwise_rng_mode, "per_microbatch_fork")
 
@@ -2295,6 +2308,14 @@ class ConfigTests(unittest.TestCase):
             ({"layerwise_boundary_budget_gib": math.inf}, "layerwise_boundary_budget_gib"),
             ({"layerwise_boundary_budget_gib": math.nan}, "layerwise_boundary_budget_gib"),
             ({"layerwise_boundary_budget_gib": True}, "layerwise_boundary_budget_gib"),
+            ({"layerwise_joint_host_budget_gib": True}, "layerwise_joint_host_budget_gib"),
+            ({"layerwise_joint_host_budget_gib": math.inf}, "layerwise_joint_host_budget_gib"),
+            ({"layerwise_joint_host_budget_gib": math.nan}, "layerwise_joint_host_budget_gib"),
+            ({"layerwise_joint_host_budget_gib": -1}, "layerwise_joint_host_budget_gib"),
+            ({"layerwise_boundary_prefetch": 1}, "layerwise_boundary_prefetch"),
+            ({"layerwise_boundary_prefetch": True}, "layerwise_boundary_prefetch"),
+            ({"layerwise_joint_host_budget_gib": 1}, "layerwise_joint_host_budget_gib"),
+            ({"grad_accum_schedule": "layerwise", "layerwise_joint_host_budget_gib": 1}, "joint_host_budget"),
             ({"layerwise_vram_tail_layers": -1}, "layerwise_vram_tail_layers"),
             ({"layerwise_vram_tail_layers": False}, "layerwise_vram_tail_layers"),
             ({"layerwise_vram_tail_layers": 1.0}, "layerwise_vram_tail_layers"),

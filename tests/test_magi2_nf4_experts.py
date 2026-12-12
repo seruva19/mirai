@@ -930,6 +930,40 @@ def _reduced_moe(
     return module if routed_weight_device == "meta" else module.to(device=device)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_layerwise_compact_route_replays_native_output_and_gradients(device):
+    from types import SimpleNamespace
+    from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.moe = _reduced_moe(device=torch.device(device), dtype=torch.float32)
+            self.projection = torch.nn.Linear(256, 256, bias=False, device=device)
+
+        def forward(self, x, *_):
+            return self.moe(self.projection(x))
+
+    layer = Layer()
+    block = SimpleNamespace(layers=[layer])
+    pipeline = SimpleNamespace(transformer=SimpleNamespace(block=block, pre_adapter=torch.nn.Identity()))
+    trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(noise_offset=0)))
+    adapter = Magi2LayerwiseAdapter(pipeline, trainer)
+    cond = SimpleNamespace(rope=None, varlen=None, dispatcher=None, cp_split_sizes=None)
+    x = torch.randn(13, 256, requires_grad=True, device=device)
+    expected, _ = adapter.forward_layer(0, x, cond)
+    grads = torch.autograd.grad(expected.square().mean(), (x, layer.projection.weight))
+    with torch.no_grad():
+        _, routing = adapter.forward_layer(0, x, cond, record_routing=True)
+    assert routing.expert_indices[0].dtype == torch.uint8
+    assert routing.expert_indices[0].device.type == "cpu"
+    actual, _ = adapter.forward_layer(0, x, cond, replay_routing=routing)
+    replay_grads = torch.autograd.grad(actual.square().mean(), (x, layer.projection.weight))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(replay_grads, grads, rtol=0, atol=0)
+
+
 def _container(module: torch.nn.Module) -> torch.nn.Module:
     holder = torch.nn.Module()
     holder.moe_mlp = module

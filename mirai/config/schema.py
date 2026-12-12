@@ -542,6 +542,8 @@ class TrainingSection:
     layerwise_microbatch_window: int = 0
     layerwise_boundary_codec: str = "bf16"
     layerwise_boundary_budget_gib: float = 0.0
+    layerwise_joint_host_budget_gib: float = 0.0
+    layerwise_boundary_prefetch: bool = False
     layerwise_vram_tail_layers: int = 0
     layerwise_rng_mode: str = "strict_rng_free"
     layerwise_scoped_weight_borrow: bool = False
@@ -1852,6 +1854,8 @@ class TrainingConfig:
             "layerwise_microbatch_window",
             "layerwise_boundary_codec",
             "layerwise_boundary_budget_gib",
+            "layerwise_joint_host_budget_gib",
+            "layerwise_boundary_prefetch",
             "layerwise_vram_tail_layers",
             "layerwise_rng_mode",
             "layerwise_scoped_weight_borrow",
@@ -2013,6 +2017,17 @@ class TrainingConfig:
             raise ConfigError(
                 "training.layerwise_boundary_budget_gib must be finite and non-negative."
             )
+        joint = training_table.get("layerwise_joint_host_budget_gib", 0.0)
+        if type(joint) not in {int, float} or not 0 <= joint < 2**33 or 0 < joint < 2**-30:
+            raise ConfigError("training.layerwise_joint_host_budget_gib must be zero or a positive byte budget below 8 EiB.")
+        boundary_prefetch = training_table.get("layerwise_boundary_prefetch", False)
+        if type(boundary_prefetch) is not bool:
+            raise ConfigError("training.layerwise_boundary_prefetch must be a boolean.")
+        if grad_accum_schedule != "layerwise":
+            if joint:
+                raise ConfigError("training.layerwise_joint_host_budget_gib requires layerwise accumulation.")
+            if boundary_prefetch:
+                raise ConfigError("training.layerwise_boundary_prefetch requires layerwise accumulation.")
         layerwise_vram_tail_raw = training_table.get("layerwise_vram_tail_layers", 0)
         if type(layerwise_vram_tail_raw) is not int or layerwise_vram_tail_raw < 0:
             raise ConfigError(
@@ -3763,6 +3778,8 @@ class TrainingConfig:
             layerwise_microbatch_window=int(layerwise_window_raw),
             layerwise_boundary_codec=layerwise_boundary_codec,
             layerwise_boundary_budget_gib=layerwise_boundary_budget_gib,
+            layerwise_joint_host_budget_gib=float(joint),
+            layerwise_boundary_prefetch=boundary_prefetch,
             layerwise_vram_tail_layers=int(layerwise_vram_tail_raw),
             layerwise_rng_mode=layerwise_rng_mode,
             layerwise_scoped_weight_borrow=layerwise_scoped_weight_borrow,
@@ -4725,6 +4742,17 @@ class TrainingConfig:
         if memory_cfg.moe_expert_autograd == "relay_per_expert" and optimizer.in_backward_expert_step:
             raise ConfigError("relay_per_expert is incompatible with in-backward expert optimizer updates.")
         if training.grad_accum_schedule == "layerwise":
+            if training.layerwise_joint_host_budget_gib and (
+                memory_cfg.weight_residency_strategy != "stream_disk"
+                or not math.isfinite(memory_cfg.packed_stream_cache_gib)
+                or memory_cfg.packed_stream_cache_gib < 2**-30
+                or memory_cfg.packed_stream_cache_eviction == "pinned_fraction"
+                or memory_cfg.packed_stream_backend == "gds"
+            ):
+                raise ConfigError(
+                    "training.layerwise_joint_host_budget_gib requires stream_disk with a positive "
+                    "host-backed LRU or schedule_opt packed cache."
+                )
             if training.layerwise_microbatch_window > 0 and not (
                 1 <= training.layerwise_microbatch_window <= training.gradient_accumulation
             ):

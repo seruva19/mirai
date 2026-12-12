@@ -13,7 +13,7 @@ import torch
 
 from mirai.core.training.objectives.engine import compute_training_loss
 from mirai.core.training.objectives.flow_loss import apply_noise_offset
-from mirai.core.training.runtime.layerwise_microbatch import RoutingRecord
+from mirai.core.training.runtime.layerwise_microbatch import BackwardOraclePlan, RoutingRecord
 
 
 @dataclass
@@ -45,6 +45,14 @@ class _PreparedStrategyProxy:
         return getattr(self._strategy, name)
 
 
+def _encode_route(indices: torch.Tensor, num_experts: int) -> tuple[torch.Tensor, torch.Tensor]:
+    # Validate local IDs before narrowing. A head offset must never be added in uint8.
+    present = torch.zeros((indices.shape[0], num_experts), dtype=torch.bool, device="cpu")
+    present.scatter_(1, indices.flatten(1).long(), True)
+    dtype = torch.uint8 if num_experts <= 256 else torch.int16 if num_experts <= 32768 else torch.int32
+    return indices.to(dtype=dtype), present.flatten().nonzero().flatten()
+
+
 class Magi2LayerwiseAdapter:
     """LayerwiseMicrobatchAdapter implementation for Magi2PreviewPipeline."""
 
@@ -57,6 +65,9 @@ class Magi2LayerwiseAdapter:
         self._prologue_states: dict[int, deque[_Magi2PrologueState]] = defaultdict(deque)
         self._layer_devices: dict[int, torch.device] = {}
         self._packed_prefetches: dict[int, list[tuple[Any, Any]]] = defaultdict(list)
+        self._scheduled_caches: list[Any] = []
+        self._oracle_depth = int(getattr(pipeline, "_packed_stream_backward_oracle_depth", 0))
+        self._oracle_plan: BackwardOraclePlan | None = None
         self.prologue_device = next(pipeline.transformer.pre_adapter.parameters(), torch.empty(0)).device
         self._loss_config = trainer.config
         if float(trainer.config.training.noise_offset) != 0.0:
@@ -66,6 +77,62 @@ class Magi2LayerwiseAdapter:
 
     def num_layers(self) -> int:
         return len(self.pipeline.transformer.block.layers)
+
+    def set_backward_oracle_plan(self, plan: BackwardOraclePlan) -> None:
+        if getattr(self.pipeline, "_packed_stream_cache_eviction", "lru") == "schedule_opt":
+            schedules = defaultdict(dict)
+            for rank, layer in enumerate(plan.layers):
+                if not layer.active_experts:
+                    continue
+                for view, field_name, _ in self._layer_fields(layer.layer_idx, layer.active_experts):
+                    reader = getattr(view, "reader", view)
+                    cache = getattr(reader, "layer_schedule_cache", None)
+                    if cache is not None:
+                        name = getattr(view, "prefix", "") + field_name
+                        schedules[cache][name] = (rank, layer.active_experts)
+            for cache, fields in schedules.items():
+                self._scheduled_caches.append(cache)
+                cache.set_layer_schedule(fields)
+        if self._oracle_depth:
+            self._oracle_plan = plan
+            self._warm_upcoming(plan.num_layers)
+
+    def _warm_upcoming(self, layer_idx: int) -> None:
+        if self._oracle_plan is None:
+            return
+        by_reader = {}
+        for layer in self._oracle_plan.lookahead_layers(layer_idx, self._oracle_depth):
+            if not layer.active_experts:
+                continue
+            bundles = {}
+            for view, field_name, ids in self._layer_fields(layer.layer_idx, layer.active_experts):
+                reader = getattr(view, "reader", view)
+                warm = getattr(reader, "warm_backward_layers", None)
+                if callable(warm):
+                    _, layers = by_reader.setdefault(id(reader), (warm, []))
+                    if id(view) not in bundles:
+                        bundles[id(view)] = {}
+                        layers.append(bundles[id(view)])
+                    bundles[id(view)][getattr(view, "prefix", "") + field_name] = ids
+        for warm, layers in by_reader.values():
+            warm(layers)
+
+    def _clear_layer_schedules(self) -> None:
+        while self._scheduled_caches:
+            self._scheduled_caches.pop().set_layer_schedule({})
+
+    def weight_cache_budget_setter(self):
+        readers = {}
+        for store in self.pipeline._expert_stores.values():
+            view = getattr(store, "_packed_range_reader", None)
+            if view is not None:
+                reader = getattr(view, "reader", view)
+                readers[id(reader)] = reader
+        reader = next(iter(readers.values())) if len(readers) == 1 else None
+        setter = getattr(reader, "limit_weight_cache", None)
+        if not callable(setter):
+            raise ValueError("Joint host budgeting requires a single shared packed expert cache.")
+        return setter
 
     def has_trainable_prologue(self) -> bool:
         pre = getattr(self.pipeline.transformer, "pre_adapter", None)
@@ -198,7 +265,7 @@ class Magi2LayerwiseAdapter:
         layer = self.pipeline.transformer.block.layers[layer_idx]
         moe_modules = self._find_moe_submodules(layer)
         self._layer_devices[layer_idx] = hidden.device
-        captured: dict[Any, torch.Tensor] = {}
+        captured: dict[Any, tuple[torch.Tensor, torch.cuda.Event | None]] = {}
         saved_observers: list[tuple[Any, Any]] = []
         saved_replays: list[tuple[Any, Any]] = []
         saved_logits_observers: list[tuple[Any, Any]] = []
@@ -216,7 +283,15 @@ class Magi2LayerwiseAdapter:
                     def _capture(indices: torch.Tensor, _prev: Any = prev_obs, module: Any = mod) -> None:
                         if module in captured:
                             raise RuntimeError("Layer-wise MAGI-2 requires one routing decision per MoE module.")
-                        captured[module] = indices.detach().to(device="cpu", dtype=torch.int32, copy=True)
+                        ready = None
+                        if indices.is_cuda:
+                            staging = torch.empty(indices.shape, dtype=torch.int32, device="cpu", pin_memory=True)
+                            staging.copy_(indices.detach().int(), non_blocking=True)
+                            ready = torch.cuda.Event()
+                            ready.record(torch.cuda.current_stream(indices.device))
+                        else:
+                            staging = indices.detach().to(device="cpu", dtype=torch.int32, copy=True)
+                        captured[module] = (staging, ready)
                         if _prev is not None:
                             _prev(indices)
 
@@ -257,13 +332,15 @@ class Magi2LayerwiseAdapter:
             indices = []
             module_indices = []
             for mod_idx, mod in enumerate(moe_modules):
-                idx_t = captured.get(mod)
-                if idx_t is None:
+                capture = captured.get(mod)
+                if capture is None:
                     if mod.has_real_moe_heads:
                         raise RuntimeError(f"No routing decision was captured for MAGI-2 layer {layer_idx}.")
                     continue
-                head_offsets = torch.arange(idx_t.shape[0], dtype=torch.long) * mod.num_experts
-                flat_ids = (idx_t + head_offsets[:, None, None]).unique()
+                staging, ready = capture
+                if ready is not None:
+                    ready.synchronize()
+                idx_t, flat_ids = _encode_route(staging, mod.num_experts)
                 aliases = getattr(mod, "_mirai_expert_alias_indices", None)
                 if aliases is not None:
                     flat_ids = aliases.detach().cpu().index_select(0, flat_ids)
@@ -332,13 +409,39 @@ class Magi2LayerwiseAdapter:
         manager = getattr(self.pipeline, "_block_swap_manager", None)
         scope = nullcontext() if manager is None else manager.hold_layer_residency(layer_idx)
         try:
-            with scope:
+            with scope, ExitStack() as leases:
+                requests = self._packed_prefetches.get(layer_idx)
+                if self._scoped_weight_borrow and active_experts:
+                    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
+                        reuse_layer_prefetches,
+                    )
+
+                    if requests:
+                        leases.enter_context(reuse_layer_prefetches(requests))
+                    by_reader: dict[int, tuple[Any, dict[str, list[int]]]] = {}
+                    for view, field_name, ids in self._layer_fields(layer_idx, active_experts):
+                        reader = getattr(view, "reader", view)
+                        if callable(getattr(reader, "hold_expert_slices", None)):
+                            _, fields = by_reader.setdefault(id(reader), (reader, {}))
+                            fields[getattr(view, "prefix", "") + field_name] = ids
+                    for reader, fields in by_reader.values():
+                        leases.enter_context(reader.hold_expert_slices(fields))
+                if self._oracle_plan is not None:
+                    self._warm_upcoming(layer_idx)
                 yield
         finally:
             try:
                 self._release_packed_prefetches(layer_idx)
             finally:
                 self._release_overlap_scopes()
+        if layer_idx == 0:
+            self._oracle_plan = None
+        if self._scheduled_caches:
+            rank = self.num_layers() - 1 - layer_idx
+            for cache in self._scheduled_caches:
+                cache.finish_layer(rank)
+            if layer_idx == 0:
+                self._clear_layer_schedules()
         if self._scoped_weight_borrow:
             self._assert_no_arena_leaks(f"layerwise.layer_{layer_idx}")
 
@@ -349,32 +452,22 @@ class Magi2LayerwiseAdapter:
             if active_leases is not None and (count := active_leases()):
                 raise RuntimeError(f"{context}: {name} has {count} outstanding CUDA arena leases.")
 
-    def prefetch_layer(
-        self, layer_idx: int, active_experts: frozenset[int] | None = None
-    ) -> None:
-        from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import packed_prefetch_identity
+    def _layer_fields(self, layer_idx: int, active_experts: frozenset[int], *, prefetch: bool = False):
         from mirai.core.models.magi2_preview.quantized_experts import (
             MAGI2_FUSED_GATE_UP, MAGI2_NF4_GROUP_FIELDS, Magi2PackedExpertStore,
         )
 
-        manager = getattr(self.pipeline, "_block_swap_manager", None)
-        if manager is not None:
-            manager.prefetch_block(layer_idx)
-        if not active_experts:
-            return
         layer_prefix = f"block.layers.{layer_idx}."
-        device = self._layer_devices.get(layer_idx, self.prologue_device)
         indices = sorted(active_experts)
-        for name, store in self.pipeline._expert_stores.items():
-            if not name.startswith(layer_prefix) or not store.packed_prefetch_enabled:
+        for name, store in getattr(self.pipeline, "_expert_stores", {}).items():
+            if not name.startswith(layer_prefix) or (prefetch and not store.packed_prefetch_enabled):
+                continue
+            view = getattr(store, "_packed_range_reader", None)
+            if view is None:
                 continue
             group_ids = [index for index in indices if index < store.num_groups]
             if not group_ids:
                 continue
-            view = store._packed_range_reader
-            reader = getattr(view, "reader", view)
-            prefix = getattr(view, "prefix", "")
-            ring = getattr(reader, "_prefetch", None)
             keys = (MAGI2_FUSED_GATE_UP, "W_down") if store.has_fused_gate_up else ("W_gate", "W_up", "W_down")
             if isinstance(store, Magi2PackedExpertStore):
                 fields = [buf_name for key in keys for buf_name in store._buffer_names(key)]
@@ -383,9 +476,29 @@ class Magi2LayerwiseAdapter:
             else:
                 continue
             for field_name in fields:
-                if view.prefetch_slices_to_device(field_name, group_ids, device=device) and ring is not None:
-                    identity = packed_prefetch_identity(prefix + field_name, group_ids, device=device, dtype=None)
-                    self._packed_prefetches[layer_idx].append((ring, identity))
+                yield view, field_name, group_ids
+
+    def prefetch_layer(
+        self, layer_idx: int, active_experts: frozenset[int] | None = None
+    ) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import packed_prefetch_identity
+
+        manager = getattr(self.pipeline, "_block_swap_manager", None)
+        if manager is not None:
+            manager.prefetch_block(layer_idx)
+        if not active_experts:
+            return
+        device = self._layer_devices.get(layer_idx, self.prologue_device)
+        for view, field_name, group_ids in self._layer_fields(layer_idx, active_experts, prefetch=True):
+            reader = getattr(view, "reader", view)
+            key = getattr(view, "prefix", "") + field_name
+            fits = getattr(reader, "layer_prefetch_fits", None)
+            if self._scoped_weight_borrow and callable(fits) and not fits(key, len(group_ids)):
+                continue
+            ring = getattr(reader, "_prefetch", None)
+            if view.prefetch_slices_to_device(field_name, group_ids, device=device) and ring is not None:
+                identity = packed_prefetch_identity(key, group_ids, device=device, dtype=None)
+                self._packed_prefetches[layer_idx].append((ring, identity))
 
     def _release_packed_prefetches(self, layer_idx: int) -> None:
         with ExitStack() as cleanup:
@@ -408,6 +521,8 @@ class Magi2LayerwiseAdapter:
             scopes.pop().__exit__(None, None, None)
 
     def release_step_leases(self) -> None:
+        self._oracle_plan = None
+        self._clear_layer_schedules()
         self._prologue_states.clear()
         self._layer_devices.clear()
         collapse = getattr(self.pipeline, "_routing_collapse", None)

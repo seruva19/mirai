@@ -31,6 +31,8 @@ class LayerwiseMicrobatchConfig:
     rng_mode: str = "strict_rng_free"
     scoped_weight_borrow: bool = False
     backward_oracle_lookahead: int = 1
+    joint_host_budget_gib: float = 0.0
+    boundary_prefetch: bool = False
 
     def resolve_window(self, grad_accum: int) -> int:
         g = int(grad_accum)
@@ -302,6 +304,9 @@ class LayerwiseBoundaryStore:
         self.joint_host_ram_budget_bytes = max(0, int(joint_host_ram_budget_bytes))
         self._on_weight_cache_budget_change = on_weight_cache_budget_change
         self._slots: dict[tuple[int, int], _StoredBoundary] = {}
+        self._return_stream: torch.cuda.Stream | None = None
+        self.prefetch_hits = 0
+        self._pending_return: tuple[tuple[int, int], torch.Tensor, torch.cuda.Event] | None = None
         self.peak_host_bytes: int = 0
         self.current_host_bytes: int = 0
 
@@ -403,6 +408,20 @@ class LayerwiseBoundaryStore:
         if not in_vram and host_bytes != est_bytes:
             self._notify_weight_cache_budget()
 
+    def prefetch(self, layer_idx: int, micro_idx: int) -> None:
+        """Return at most one future boundary without consuming its host budget early."""
+        key = (layer_idx, micro_idx)
+        entry = self._slots.get(key)
+        if self._pending_return is not None or entry is None or entry.in_vram or entry.device.type != "cuda":
+            return
+        if self._return_stream is None:
+            self._return_stream = torch.cuda.Stream(device=entry.device)
+        with torch.cuda.stream(self._return_stream):
+            output = self._restore(entry)
+            ready = torch.cuda.Event()
+            ready.record(self._return_stream)
+        self._pending_return = key, output, ready
+
     def pop(self, layer_idx: int, micro_idx: int) -> torch.Tensor:
         key = (int(layer_idx), int(micro_idx))
         entry = self._slots.pop(key)
@@ -412,6 +431,18 @@ class LayerwiseBoundaryStore:
                 hb += entry.scales.numel() * entry.scales.element_size()
             self.current_host_bytes = max(0, self.current_host_bytes - hb)
             self._notify_weight_cache_budget()
+        if self._pending_return is not None and self._pending_return[0] == key:
+            _, output, ready = self._pending_return
+            current = torch.cuda.current_stream(entry.device)
+            current.wait_event(ready)
+            output.record_stream(current)
+            self._pending_return = None
+            self.prefetch_hits += 1
+            return output
+        return self._restore(entry)
+
+    @staticmethod
+    def _restore(entry: _StoredBoundary) -> torch.Tensor:
         if entry.event is not None:
             if entry.device.type == "cuda":
                 torch.cuda.current_stream(entry.device).wait_event(entry.event)
@@ -427,6 +458,9 @@ class LayerwiseBoundaryStore:
         return entry.tensor.to(device=entry.device, non_blocking=True)
 
     def clear(self) -> None:
+        if self._pending_return is not None:
+            self._pending_return[2].synchronize()
+            self._pending_return = None
         for entry in self._slots.values():
             if entry.event is not None:
                 entry.event.synchronize()
@@ -669,6 +703,7 @@ def execute_layerwise_microbatches(
         return value.detach().cpu().tolist() if torch.is_tensor(value) else value
 
     metrics = LayerwiseExecutionMetrics()
+    boundary_hits = 0
     last_metrics: dict[str, Any] = {}
     all_step_losses: list[float] = []
     all_step_timesteps: list[float] = []
@@ -676,12 +711,21 @@ def execute_layerwise_microbatches(
     all_step_microbatch_sizes: list[int] = []
     succeeded = False
     store: LayerwiseBoundaryStore | None = None
+    weight_budget = None
 
     try:
         if retain_graph:
             raise ValueError("Layer-wise accumulation does not support retain_graph=True.")
         g = int(grad_accum)
         m_max = config.resolve_window(g)
+        joint_bytes = int(config.joint_host_budget_gib * (1024 ** 3))
+        if joint_bytes:
+            resolve = getattr(adapter, "weight_cache_budget_setter", None)
+            if not callable(resolve):
+                raise ValueError("Layer-wise joint host budgeting requires a resizable packed weight cache.")
+            setter = resolve()
+            setter(joint_bytes)
+            weight_budget = setter
         num_layers = int(adapter.num_layers())
         if num_layers < 1:
             raise ValueError("LayerwiseMicrobatchAdapter must expose at least one transformer layer.")
@@ -723,6 +767,8 @@ def execute_layerwise_microbatches(
                 codec=config.boundary_codec,
                 vram_tail_layers=config.vram_tail_layers,
                 budget_gib=config.boundary_budget_gib,
+                joint_host_ram_budget_bytes=joint_bytes,
+                on_weight_cache_budget_change=weight_budget,
             )
             store.check_budget(max(hidden_states, key=store.estimate_host_bytes_per_boundary))
 
@@ -871,6 +917,11 @@ def execute_layerwise_microbatches(
                         with adapter.enter_layer_residency(layer_idx, active_for_layer):
                             for local_m in range(window_size):
                                 boundary = store.pop(layer_idx, local_m)
+                                if config.boundary_prefetch:
+                                    if local_m + 1 < window_size:
+                                        store.prefetch(layer_idx, local_m + 1)
+                                    elif layer_idx > 0:
+                                        store.prefetch(layer_idx - 1, 0)
                                 grad_out = grad_hidden[local_m]
                                 if grad_out is None:
                                     continue
@@ -939,6 +990,7 @@ def execute_layerwise_microbatches(
                 if callable(on_microstep_completed):
                     on_microstep_completed(window_start + local_m)
 
+            boundary_hits += store.prefetch_hits
             store.clear()
             store = None
 
@@ -946,6 +998,8 @@ def execute_layerwise_microbatches(
         diagnostics["layerwise_microbatch_windows"] = metrics.windows
         diagnostics["layerwise_layer_residency_entries"] = metrics.layer_residency_entries
         diagnostics["layerwise_peak_boundary_host_bytes"] = metrics.peak_boundary_host_bytes
+        if config.boundary_prefetch:
+            diagnostics["layerwise_boundary_prefetch_hits"] = boundary_hits
         diagnostics["layerwise_prologue_replays"] = metrics.prologue_replays
         diagnostics["backward_oracle_active_expert_reads"] = metrics.backward_oracle_active_expert_reads
         diagnostics["backward_oracle_tail_layers"] = metrics.backward_oracle_tail_layers
@@ -971,8 +1025,12 @@ def execute_layerwise_microbatches(
         return last_metrics, False, metrics
     finally:
         try:
-            if store is not None:
-                store.clear()
+            try:
+                if store is not None:
+                    store.clear()
+            finally:
+                if weight_budget is not None:
+                    weight_budget(None)
         finally:
             try:
                 if not succeeded and callable(finish_backward_offloads):

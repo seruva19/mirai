@@ -186,6 +186,8 @@ def accumulate_training_gradients(
                             window=int(getattr(config_training, "layerwise_microbatch_window", 0)),
                             boundary_codec=str(getattr(config_training, "layerwise_boundary_codec", "bf16")),
                             boundary_budget_gib=float(getattr(config_training, "layerwise_boundary_budget_gib", 0.0)),
+                            joint_host_budget_gib=float(getattr(config_training, "layerwise_joint_host_budget_gib", 0.0)),
+                            boundary_prefetch=bool(getattr(config_training, "layerwise_boundary_prefetch", False)),
                             vram_tail_layers=int(getattr(config_training, "layerwise_vram_tail_layers", 0)),
                             rng_mode=str(getattr(config_training, "layerwise_rng_mode", "strict_rng_free")),
                             scoped_weight_borrow=bool(getattr(config_training, "layerwise_scoped_weight_borrow", False)),

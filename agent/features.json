@@ -9149,6 +9149,8 @@
         "training.layerwise_microbatch_window",
         "training.layerwise_boundary_codec",
         "training.layerwise_boundary_budget_gib",
+        "training.layerwise_joint_host_budget_gib",
+        "training.layerwise_boundary_prefetch",
         "training.layerwise_vram_tail_layers",
         "training.layerwise_rng_mode"
       ],
@@ -9157,6 +9159,8 @@
         "training.layerwise_microbatch_window": 0,
         "training.layerwise_boundary_codec": "bf16",
         "training.layerwise_boundary_budget_gib": 0.0,
+        "training.layerwise_joint_host_budget_gib": 0.0,
+        "training.layerwise_boundary_prefetch": false,
         "training.layerwise_vram_tail_layers": 0,
         "training.layerwise_rng_mode": "strict_rng_free"
       },
@@ -9197,7 +9201,8 @@
         "training.layerwise_scoped_weight_borrow": false
       },
       "contract_paths": [
-        "tests/test_scoped_weight_lease_contract.py"
+        "tests/test_scoped_weight_lease_contract.py",
+        "tests/test_magi2_packed_reuse.py"
       ],
       "default_off": true,
       "stateful": false,

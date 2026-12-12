@@ -68,6 +68,38 @@ class PinnedHostStagingPool:
             staged.copy_(source)
         return staged
 
+    def read_aligned_into(self, target, read, *, alignment: int, stream: Any) -> int:
+        """Fill aligned pinned slots in place, fencing each slot before its next write."""
+        capacity = min(
+            (buffer.numel() - (-buffer.data_ptr() % alignment)) // alignment * alignment
+            for buffer in self._buffers
+        )
+        if capacity <= 0 or target.numel() % alignment:
+            return 0
+        transfers = 0
+        for offset in range(0, target.numel(), capacity):
+            slot = self._next_slot
+            buffer = self._buffers[slot]
+            size = min(capacity, target.numel() - offset)
+            host = buffer.narrow(0, -buffer.data_ptr() % alignment, size)
+            event = self._events[slot]
+            if event is not None:
+                event.synchronize()
+            else:
+                event = torch.cuda.Event()
+            read(memoryview(host.numpy()), offset)
+            try:
+                with torch.cuda.stream(stream):
+                    target.narrow(0, offset, size).copy_(host, non_blocking=True)
+                    event.record(stream)
+            except BaseException:
+                stream.synchronize()
+                raise
+            self._events[slot] = event
+            self._next_slot = (slot + 1) % len(self._buffers)
+            transfers += 1
+        return transfers
+
     def _stage_coalesced_chunk(
         self,
         index: int,

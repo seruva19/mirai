@@ -74,6 +74,25 @@ def _flatten_magi2_expert_ids(experts, indices):
     return torch.unique(groups, sorted=True)
 
 
+def _bounded_head_ids(ids: tuple[int, ...], width: int, limit: int) -> tuple[int, ...]:
+    """Share a bounded warm-up across active physical heads in storage order."""
+    if len(ids) <= limit:
+        return ids
+    by_head: dict[int, list[int]] = {}
+    for group in ids:
+        by_head.setdefault(group // width, []).append(group)
+    remaining = limit
+    selected = []
+    for count, groups in enumerate(sorted(by_head.values(), key=len)):
+        heads_left = len(by_head) - count
+        take = min(len(groups), (remaining + heads_left - 1) // heads_left)
+        selected.extend(groups[:take])
+        remaining -= take
+        if not remaining:
+            break
+    return tuple(sorted(selected))
+
+
 def _stream_sample(hidden, streams):
     stride = max(1, (hidden.shape[0] + 31) // 32)
     sampled = hidden[::stride].reshape(-1, streams, hidden.shape[-1] // streams)
@@ -187,18 +206,22 @@ class Magi2TrainingPrefetchRuntime:
         predicted = probe.predict_top_k(sample, min(8, experts.num_experts))
         # _flatten_magi2_expert_ids expects [num_heads, tokens, k], matching CoreMultiHeadMoE._route.
         groups = _flatten_magi2_expert_ids(experts, predicted.permute(1, 0, 2))
-        ids = tuple(int(value) for value in groups.cpu().tolist())
-        requests = self._requests_for_ids(view, store, ids)
-        self.reader.warm_expert_cache(requests)
+        async_ids = getattr(self.reader, "warm_expert_cache_async_ids", None)
+        if groups.is_cuda and async_ids is not None:
+            async_ids(dict.fromkeys(self._requests_for_ids(view, store, ()), groups))
+        else:
+            self.reader.warm_expert_cache(self._requests_for_ids(view, store, groups.tolist()))
 
     def _capture_route(self, block_index, moe_index, experts, view, indices) -> None:
-        groups = _flatten_magi2_expert_ids(experts, indices.detach())
-        ids = tuple(int(value) for value in groups.cpu().tolist())
-        store = magi2_expert_store(experts)
-        requests = self._requests_for_ids(view, store, ids)
-        self._captured.update(requests)
-        if self.oracle is not None:
-            self.oracle.record(moe_index, requests)
+        if self.oracle is not None or self.planner is not None:
+            groups = _flatten_magi2_expert_ids(experts, indices.detach())
+            ids = tuple(groups.tolist())
+            store = magi2_expert_store(experts)
+            if self.planner is not None:
+                self._captured.update(self._requests_for_ids(view, store, ids))
+            if self.oracle is not None:
+                selected = _bounded_head_ids(ids, experts.num_experts, 64)
+                self.oracle.record(moe_index, self._requests_for_ids(view, store, selected))
         probe = self.probes.get(block_index)
         if probe is None or not torch.is_grad_enabled() or not experts.training:
             self._target_logits.pop(block_index, None)

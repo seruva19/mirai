@@ -958,6 +958,56 @@ def test_backward_oracle_plan_bitset_lookahead_and_asymmetric_eviction_order() -
     assert metrics_dict["diagnostics"]["backward_oracle_tail_layers"] == 2
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_joint_budget_restoration_and_gradient_parity(fail):
+    reference, candidate = make_model_pair()
+    batches = make_batches(3)
+    adapter = SyntheticLayerwiseAdapter(candidate)
+    history = []
+    adapter.weight_cache_budget_setter = lambda: history.append
+
+    def run():
+        return execute_layerwise_microbatches(
+            adapter=adapter, grad_accum=3, build_batch=batches.__getitem__,
+            params=candidate.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(window=2, joint_host_budget_gib=1, boundary_prefetch=True),
+        )
+
+    if fail:
+        with mock.patch.object(adapter, "forward_layer", side_effect=RuntimeError("forward aborted")):
+            with pytest.raises(RuntimeError, match="forward aborted"):
+                run()
+    else:
+        run_sequential(reference, batches)
+        run()
+        assert_parameter_gradients_equal(reference, candidate)
+    assert history[0] == 1024**3
+    assert min(history[:-1]) < history[0]
+    assert history[-1] is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("codec", ["bf16", "int8_block256"])
+def test_boundary_return_stream_preserves_values_and_releases_aborted_slot(codec):
+    value = torch.arange(513, dtype=torch.float32, device="cuda").bfloat16()
+    store = LayerwiseBoundaryStore(num_layers=2, window=2, codec=codec, budget_gib=1)
+    store.save(0, 0, value)
+    store.save(0, 1, value)
+    used = store.current_host_bytes
+    store.prefetch(0, 0)
+    store.prefetch(0, 1)
+    assert store._pending_return[0] == (0, 0)
+    assert store.current_host_bytes == used
+    actual = store.pop(0, 0)
+    expected = store.pop(0, 1)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    store.save(1, 0, value)
+    store.prefetch(1, 0)
+    store.clear()
+    assert store._pending_return is None
+    assert store.current_host_bytes == 0
+
+
 def test_joint_host_ram_budget_planner_and_dynamic_boundary_coupling() -> None:
     from mirai.core.training.runtime.layerwise_microbatch import (
         JointHostRamPlan,

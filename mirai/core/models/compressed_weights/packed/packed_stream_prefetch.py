@@ -8,6 +8,7 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Hashable
 
@@ -51,6 +52,13 @@ class PackedStreamPrefetchRing:
         self._evicted = 0
         self._peak_entries = 0
         self._wait_seconds = 0.0
+        self._layer_reads = self._layer_reuses = self._layer_gathers = 0
+
+    def record_layer_read(self, *, reuse: bool, gather: bool) -> None:
+        with self._lock:
+            self._layer_reads += 1
+            self._layer_reuses += int(reuse)
+            self._layer_gathers += int(gather)
 
     def submit(
         self, identity: Hashable, loader: Callable[[], Any], *, discard: Callable[[Any], None] | None = None,
@@ -128,6 +136,11 @@ class PackedStreamPrefetchRing:
                 "prefetch_queued": len(self._entries) + self._claimed,
                 "prefetch_peak_queued": self._peak_entries,
                 "prefetch_wait_seconds": self._wait_seconds,
+                **({
+                    "prefetch_layer_reads": self._layer_reads,
+                    "prefetch_layer_reuses": self._layer_reuses,
+                    "prefetch_layer_gathers": self._layer_gathers,
+                } if self._layer_reads else {}),
             }
 
     def close(self) -> None:
@@ -215,6 +228,77 @@ class PackedCudaSlotTransfer:
             self.release()
 
 
+class _LayerField:
+    """One immutable union request, borrowed only on the first consumer stream."""
+
+    def __init__(self, ring, identity, leases):
+        self.ring = ring
+        self.identity = identity
+        self.leases = leases
+        self.positions = {idx: pos for pos, idx in enumerate(identity[1])}
+        self.tensor = None
+        self.stream = None
+        self.attempted = False
+
+    def select(self, requested):
+        import torch
+
+        if not requested or not all(i in self.positions for i in requested):
+            return None
+        reuse = self.attempted
+        if not self.attempted:
+            self.attempted = True
+            found, value = self.ring.take(self.identity)
+            if not found or value is None:
+                return None
+            if isinstance(value, PackedCudaSlotTransfer):
+                self.tensor = self.leases.enter_context(value.borrow())
+            elif isinstance(value, PackedCudaTransfer):
+                self.tensor = value.tensor
+                current = torch.cuda.current_stream(self.tensor.device)
+                current.wait_event(value.ready)
+                self.tensor.record_stream(current)
+            else:
+                self.tensor = value
+            if self.tensor.is_cuda:
+                self.stream = torch.cuda.current_stream(self.tensor.device)
+        if self.tensor is None or (
+            self.stream is not None and torch.cuda.current_stream(self.tensor.device) != self.stream
+        ):
+            return None
+        if requested == self.identity[1]:
+            self.ring.record_layer_read(reuse=reuse, gather=False)
+            return self.tensor, True
+        offsets = [self.positions[i] for i in requested]
+        start = offsets[0]
+        if all(offset == start + i for i, offset in enumerate(offsets)):
+            self.ring.record_layer_read(reuse=reuse, gather=False)
+            return self.tensor.narrow(0, start, len(offsets)), True
+        index = torch.tensor(offsets, dtype=torch.long, device="cpu", pin_memory=self.tensor.is_cuda)
+        gathered = self.tensor.index_select(0, index.to(self.tensor.device, non_blocking=True))
+        self.ring.record_layer_read(reuse=reuse, gather=True)
+        return gathered, False
+
+
+_layer_fields: ContextVar[dict | None] = ContextVar("packed_layer_fields", default=None)
+
+
+@contextmanager
+def reuse_layer_prefetches(requests):
+    """Keep accepted union transfers alive until all microbatches leave the layer."""
+    with ExitStack() as leases:
+        fields = {}
+        for ring, identity in requests:
+            key, _, device, dtype = identity
+            fields[ring, key, device, dtype] = _LayerField(ring, identity, leases)
+        token = _layer_fields.set(fields)
+        try:
+            yield
+        finally:
+            _layer_fields.reset(token)
+            fields.clear()
+
+
 class PackedStreamPrefetchHost:
     """Request-consumption contract mixed into the packed stream mapping."""
 
@@ -241,6 +325,14 @@ class PackedStreamPrefetchHost:
             identity = packed_prefetch_identity(
                 str(key), requested, device=torch.device(device), dtype=dtype
             )
+            fields = _layer_fields.get()
+            if fields:
+                field = fields.get((self._prefetch, identity[0], identity[2], identity[3]))
+                if field is not None:
+                    selected = field.select(requested)
+                    if selected is not None:
+                        yield selected
+                        return
             found, value = self._prefetch.take(identity)
         if not found or value is None:
             if on_miss is not None:

@@ -61,7 +61,7 @@ class BackwardExpertOraclePrefetcher:
         if self.depth <= 0:
             return
         with self._lock:
-            layers = range(max(0, layer_index - self.depth), layer_index)
+            layers = range(layer_index - 1, max(-1, layer_index - self.depth - 1), -1)
             requests: dict[str, set[int]] = {}
             for target in layers:
                 for key, ids in self._records.get(target, {}).items():
@@ -70,7 +70,7 @@ class BackwardExpertOraclePrefetcher:
         if not requests:
             return
         normalized: dict[str, tuple[int, ...]] = {}
-        for key, ids in sorted(requests.items()):
+        for key, ids in requests.items():
             selected = sorted(ids)
             if self.max_experts_per_layer is not None:
                 selected = selected[: self.max_experts_per_layer]

@@ -3429,6 +3429,20 @@ Storage codec for host-resident layer-boundary activations. `bf16` stores the ex
 
 Host-memory budget in GiB for one layer-wise boundary window. `0` derives a conservative budget from the cgroup memory limit when available, otherwise from the built-in host-memory ceiling. Phase P estimates the window requirement before capture and fails closed when the estimate exceeds the budget. The key is inert when layer-wise accumulation is disabled.
 
+### `layerwise_joint_host_budget_gib`
+
+- **Type / default:** float / `0.0`
+- **Allowed / range:** zero or a finite positive GiB value representing at least one byte and less than 8 EiB. Positive values require `grad_accum_schedule="layerwise"` and one shared, positive-capacity host packed expert cache with `memory.weight_residency_strategy="stream_disk"` and `memory.packed_stream_cache_eviction="lru"` or `"schedule_opt"`.
+
+Experimental shared limit for live host boundary payloads and cached packed expert slices. MAGI-2 Preview reduces the cache ceiling before saving each host boundary and restores space as boundaries are consumed. The original `memory.packed_stream_cache_gib` ceiling remains in force. The separate boundary budget also applies. Reserved entries that prevent shrinking cause an explicit failure. The original cache ceiling is restored on completion or abort. This accounting excludes staging, active transfers, allocator reserves, routing records and other process memory. Leave headroom for them. Zero leaves both budgets independent.
+
+### `layerwise_boundary_prefetch`
+
+- **Type / default:** bool / `false`
+- **Allowed / range:** `true` only with `grad_accum_schedule="layerwise"`
+
+Experimental one-boundary lookahead during backward. A CUDA side stream restores the next host boundary while the current microbatch recomputes. The consumer waits on its event. This can require one extra restored boundary and codec workspace on the GPU. CPU and already resident boundaries stay on the ordinary path. The selected boundary codec and optimizer update order are unchanged.
+
 ### `layerwise_vram_tail_layers`
 
 - **Type / default:** int / `0`
@@ -3449,6 +3463,21 @@ RNG contract for layer-wise execution. `strict_rng_free` requires every captured
 - **Allowed / range:** `False` with `grad_accum_schedule="sequential"`; `True` only with `grad_accum_schedule="layerwise"`
 
 Experimental scoped lease validation for packed expert weights during layer-wise recompute. Supported packed-weight readers borrow CUDA arena slots through generation-checked leases. Lease entry and exit are scoped to each recomputed layer, autograd use of a saved tensor whose slot was released or superseded fails closed, and layer exit fails if a lease remains active. The setting does not change routing decisions, loss, or trainable gradients. It is inert when layer-wise accumulation is disabled and requires the provider's packed-weight reader to implement the lease-aware borrow contract. No quality, latency, or memory advantage is claimed.
+
+On MAGI-2 Preview this scope also permits reuse of accepted packed union reads across microbatches. Requests can select ordered subsets, including duplicate IDs. Oversize streamed fields use the demand path. When the active set fits the host slice cache, the reader reserves its keys for the layer. Reader counters `prefetch_layer_reads`, `prefetch_layer_reuses` and `prefetch_layer_gathers` count served requests, repeated consumers and noncontiguous gathers. The compact routing record stores head-local indices and reconstructs the original order for replay.
+
+For example, the following training keys allocate a shared budget on a compatible MAGI-2 Preview host-backed packed stream with a positive LRU or scheduled cache. Size the window and both budgets for the actual clip shape.
+
+```toml
+[training]
+gradient_accumulation = 4
+grad_accum_schedule = "layerwise"
+layerwise_microbatch_window = 2
+layerwise_boundary_budget_gib = 24.0
+layerwise_joint_host_budget_gib = 48.0
+layerwise_boundary_prefetch = true
+layerwise_scoped_weight_borrow = true
+```
 
 ### `max_steps`
 
@@ -6863,8 +6892,10 @@ Byte-bounded host LRU for expert-slice and canonical active-expert-set requests 
 - **Default:** `"staged"`
 - **Allowed / range:** `staged`, `direct_io`, `io_uring`, `gds`. GDS requires `packed_state_preload="off"` and `packed_stream_cache_gib=0`.
 
-`direct_io` opens 4 KiB-aligned exports with Linux `O_DIRECT` and uses
-`preadv` into aligned host memory. Unsupported platforms, unaligned artifacts,
+`direct_io` opens 4 KiB-aligned exports with Linux `O_DIRECT` and `preadv`
+or Windows `FILE_FLAG_NO_BUFFERING` and positional `ReadFile` on a synchronous
+read-only handle. Packed workers perform the reads into aligned host memory.
+Unsupported platforms, unaligned artifacts,
 and failed direct reads raise an error.
 The reader reports aligned bytes as `direct_io_read_bytes` and bytes read
 beyond the requested tensor range as `direct_io_overread_bytes`.
@@ -6940,6 +6971,8 @@ Experimental reuse of one bounded aligned host arena across read waves for direc
 
 Experimental direct-transport read mode that submits aligned destination buffers without an intermediate copy when the aligned file window exactly matches the payload. Unaligned or partial windows use the ordinary staged copy path and are counted as fallbacks. Tensor values and payload trimming are unchanged.
 
+With `direct_io` and no active host cache, contiguous aligned CUDA requests can read directly into the bounded pinned staging ring. The reader fences each slot before reuse and reports these bytes as `direct_pinned_bytes`. Requests that cannot use a pinned slot retain the ordinary direct transport path.
+
 ### `packed_stream_cache_eviction`
 
 - **Type:** str
@@ -6947,6 +6980,8 @@ Experimental direct-transport read mode that submits aligned destination buffers
 - **Allowed / range:** `lru`, `pinned_fraction`, `schedule_opt`; case-insensitive and normalized to lowercase. Values other than `lru` require `packed_stream_cache_gib > 0` and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
 
 Admission and eviction policy for the positive-capacity host packed-stream cache. `lru` evicts least-recent entries. `pinned_fraction` reserves a bounded fraction of capacity for pinned entries. `schedule_opt` uses next-use distance when an access schedule is available. The policy does not change tensor values or transfer ordering.
+
+For layer-wise MAGI-2 Preview with `schedule_opt`, the backward schedule ranks cached slices by the reverse traversal and the active IDs recorded during forward. Speculative reads do not advance the layer clock. A completed layer loses its priority, and leaving the window removes the schedule. Outside a known schedule, eviction uses LRU.
 
 ### `packed_stream_cache_pinned_fraction`
 
@@ -6971,6 +7006,8 @@ Bounded asynchronous request slots for canonical packed expert weights. `0` pres
 - **Allowed / range:** `0..4`; positive values require `weight_residency_strategy = "stream_disk"`, `packed_stream_cache_gib > 0`, and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
 
 Experimental exact backward oracle warmup for packed expert slices, derived from the split-phase prefetch scheduling in MiniMax-AI/MFlashKV. `0` is fully disabled. Positive values record only host-side expert-ID tuples during MAGI-2 training forward passes and, when backward reaches layer `l`, offer the exact IDs recorded for layers `l-1` through `l-depth` to the packed host cache. No autograd tensors are retained for routing metadata. The offers are bounded best-effort cache warm-up work; routes, tensor values, forward outputs, and gradients remain the demand-path values.
+
+MAGI-2 Preview prioritizes the nearest backward layer and shares its bounded warm-up across active physical heads. The warm-up cap applies only to speculation. All routed experts remain available on demand. In layer-wise mode, recorded unions drive a separate host warm-up over upcoming layers. It selects complete field bundles in storage order, with a logical payload ceiling of half the current host cache capacity per offer. A matching demand may wait up to 10 ms for a running read wave before checking the cache and retrying missing rows. `speculative_warm_joins` and `speculative_warm_timeouts` report waits completed and expired, independent of successful cache admission.
 
 ### `packed_stream_timestep_warmup_bins`
 

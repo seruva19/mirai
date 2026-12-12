@@ -1,0 +1,340 @@
+"""Contracts for MAGI-2 route capture and layer-scoped packed reads."""
+
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+from mirai.core.models.compressed_weights.packed.packed_stream_cache import PackedStreamHostCache
+from mirai.core.models.magi2_preview.expert_lookahead import _bounded_head_ids
+from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter, _encode_route
+from mirai.core.models.magi2_preview.quantized_experts import MAGI2_NF4_GROUP_FIELDS, PackedExpertRangeView
+
+
+def test_oracle_budget_covers_heads_and_redistributes_spare_capacity():
+    ids = _bounded_head_ids(tuple(range(3072)), 256, 64)
+    assert len(set(ids)) == 64
+    assert {i // 256 for i in ids} == set(range(12))
+    assert _bounded_head_ids((1, 4, 5, 6, 7), 4, 4) == (1, 4, 5, 6)
+    assert _bounded_head_ids((1, 7), 4, 4) == (1, 7)
+
+
+@pytest.mark.parametrize("width,dtype", [(256, torch.uint8), (257, torch.int16), (32769, torch.int32)])
+def test_route_storage_preserves_order_duplicates_and_head_offsets(width, dtype):
+    ids = torch.tensor([[[width - 1, 0], [1, 0]], [[0, 0], [width - 1, 0]]])
+    encoded, active = _encode_route(ids, width)
+    assert encoded.dtype == dtype
+    assert torch.equal(encoded.long(), ids)
+    assert active.tolist() == [0, 1, width - 1, width, 2 * width - 1]
+    with pytest.raises(RuntimeError):
+        _encode_route(torch.tensor([[[width]]]), width)
+
+
+def test_schedule_replacement_wrap_and_failed_multi_victim_admission():
+    a, b, c, d = [("slice", "w", (i,)) for i in range(4)]
+    cache = PackedStreamHostCache(3, eviction_policy="schedule_opt")
+    one = (torch.zeros(1, dtype=torch.uint8),)
+    for key in (a, b, c):
+        assert cache.put(key, one)
+    cache.set_access_schedule([a, b, a, d, c])
+    cache.get(a)
+    cache.get(b)
+    with cache.reservation([c]):
+        assert not cache.put(d, (torch.ones(3, dtype=torch.uint8),))
+        assert all(cache.contains(k) for k in (a, b, c))
+    cache.set_access_schedule([a, d, b, d, c])
+    cache.get(a)
+    assert cache.get(d) is None
+    assert cache.put(d, one)
+    assert not cache.contains(a)
+    cache.clear()
+    assert cache.put(c, one)
+    for _ in range(500):
+        assert cache.get(c) is not None
+    assert len(cache._victims) <= 66
+
+
+def test_warmup_uses_smallest_gaps_and_does_not_cache_overread(tmp_path):
+    source = torch.arange(24, dtype=torch.int32).reshape(12, 2)
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=1024, cache_expert_slices=True, expert_read_gap_bytes=16,
+    ) as reader:
+        ids = (0, 1, 4, 5, 7, 8, 10, 11)
+        assert reader.warm_expert_cache({"w": ids})
+        reader._warm_future.result(timeout=5)
+        before = reader.snapshot()
+        assert before["merged_read_requests_saved"] == 2
+        assert before["merged_read_extra_bytes"] == 16
+        assert before["cache_entries"] == len(ids)
+        assert before["read_ops"] == 2
+        actual = reader.get_slices_to_device("w", ids, device="cpu")
+        assert torch.equal(actual, source[list(ids)])
+        assert reader.snapshot()["read_ops"] == 2
+
+
+def test_backward_schedule_tracks_consumers_instead_of_speculation(tmp_path):
+    from mirai.core.training.runtime.layerwise_microbatch import RoutingRecord, build_backward_oracle_plan
+
+    path = tmp_path / "scheduled.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    key = "block.layers.2.W_gate_nf4"
+    save_file({key: source, "cold": source.clone()}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=64, cache_expert_slices=True, cache_eviction="schedule_opt",
+    ) as reader:
+        adapter, _ = _adapter(reader, "cpu")
+        adapter.pipeline._packed_stream_cache_eviction = "schedule_opt"
+        adapter.pipeline.transformer.block = SimpleNamespace(layers=[None] * 3)
+        adapter._scoped_weight_borrow = False
+        record = RoutingRecord(layer_idx=2, microbatch_idx=0, union_experts=frozenset({0, 1}))
+        plan = build_backward_oracle_plan([[], [], [record]], num_layers=3)
+        adapter.set_backward_oracle_plan(plan)
+        assert reader.snapshot()["cache_scheduled_fields"] == 12
+        reader.get_slices_to_device(key, [0, 1], device="cpu")
+        reader.get_slices_to_device("cold", [2], device="cpu")
+        assert reader.snapshot()["cache_opt_skips"] == 1
+        with adapter.enter_layer_residency(2, record.union_experts):
+            assert torch.equal(reader.get_slices_to_device(key, [1, 0], device="cpu"), source[[1, 0]])
+        reader.get_slices_to_device("cold", [2], device="cpu")
+        assert reader.snapshot()["cache_evictions"] == 1
+        adapter.release_step_leases()
+        assert "cache_scheduled_fields" not in reader.snapshot()
+
+
+def test_host_limit_respects_active_users_and_restores_ceiling():
+    keys = [("slice", "w", (i,)) for i in range(3)]
+    cache = PackedStreamHostCache(3)
+    for key in keys:
+        assert cache.put(key, (torch.ones(1, dtype=torch.uint8),))
+    with cache.reservation(keys[:1]):
+        with pytest.raises(RuntimeError, match="Reserved"):
+            cache.limit_capacity(0)
+        assert cache.snapshot()["cache_entries"] == 3
+        cache.limit_capacity(1)
+        assert cache.contains(keys[0])
+        assert cache.snapshot()["cache_resident_bytes"] == 1
+    cache.limit_capacity(0)
+    assert not cache.enabled
+    assert cache.snapshot()["cache_resident_bytes"] == 0
+    cache.limit_capacity(10)
+    assert cache.capacity_bytes == 3
+    cache.limit_capacity(None)
+    assert cache.capacity_bytes == 3
+
+
+def test_pinned_queue_respects_tail_reservations_and_vram():
+    cache = PackedStreamHostCache(3, eviction_policy="pinned_fraction", pinned_fraction=0.4,
+                                  exclusive_vram=True)
+    a, b, c, d = [("slice", "w", (i,)) for i in range(4)]
+    one = (torch.zeros(1, dtype=torch.uint8),)
+    for key in (a, b, c):
+        assert cache.put(key, one)
+    cache.set_tail_protected_keys([b])
+    with cache.reservation([c]):
+        assert cache.put(d, one)
+        assert not cache.contains(b)
+        cache.mark_vram_resident([c])
+    assert not cache.contains(c)
+    assert cache.put(b, one)
+    assert cache.contains(a)
+
+
+def _adapter(reader, device):
+    view = PackedExpertRangeView(reader, "block.layers.2.")
+    store = SimpleNamespace(_packed_range_reader=view, num_groups=8, quant_format="nf4",
+                            has_fused_gate_up=False, packed_prefetch_enabled=True)
+    pipeline = SimpleNamespace(transformer=SimpleNamespace(pre_adapter=torch.nn.Identity()),
+                               _expert_stores={"block.layers.2.moe": store})
+    training = SimpleNamespace(noise_offset=0, layerwise_scoped_weight_borrow=True)
+    adapter = Magi2LayerwiseAdapter(pipeline, SimpleNamespace(config=SimpleNamespace(training=training)))
+    adapter._layer_devices[2] = torch.device(device)
+    return adapter, view
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_layer_union_reused_for_subsets_permutations_and_abort(tmp_path, device):
+    path = tmp_path / "fields.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    fields = {f"block.layers.2.{key}_{suffix}": source.clone()
+              for key in ("W_gate", "W_up", "W_down") for suffix in MAGI2_NF4_GROUP_FIELDS}
+    save_file(fields, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=8192, cache_expert_slices=True,
+                                      prefetch_depth=3) as reader:
+        adapter, view = _adapter(reader, device)
+        union = frozenset((0, 2, 4, 6))
+        adapter.prefetch_layer(2, union)
+        with pytest.raises(RuntimeError, match="abort"):
+            with adapter.enter_layer_residency(2, union):
+                assert reader.snapshot()["cache_reserved_keys"] >= 48
+                for ids in ([0, 2], [6, 4, 2, 0], [2, 2, 0], [0, 2, 4, 6]):
+                    tensor = view.get_slices_to_device("W_gate_nf4", ids, device=device)
+                    assert torch.equal(tensor.cpu(), source[ids])
+                    tensor.zero_()
+                assert reader.snapshot()["prefetch_consumed"] == 1
+                assert reader.snapshot()["prefetch_layer_reads"] == 4
+                assert reader.snapshot()["prefetch_layer_reuses"] == 3
+                assert reader.snapshot()["prefetch_layer_gathers"] == 2
+                assert reader.snapshot()["prefetch_misses"] == 0
+                raise RuntimeError("abort")
+        assert reader.snapshot()["cache_active_reservations"] == 0
+        assert reader.snapshot()["prefetch_queued"] == 0
+        assert reader.active_cuda_arena_leases() == 0
+        assert torch.equal(view.get_slices_to_device("W_gate_nf4", [1], device=device).cpu(), source[[1]])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows unbuffered I/O")
+def test_windows_packed_direct_reads_and_shared_workers(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from mirai.core.models.compressed_weights.packed.packed_storage_alignment import (
+        save_safetensors_with_storage_alignment,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import DirectPackedShardReader
+
+    path = tmp_path / "weights.safetensors"
+    source = torch.arange(24 * 1024, dtype=torch.int32).reshape(24, 1024)
+    save_file({"w": source}, path)
+    with pytest.raises(ValueError, match="aligned"):
+        DirectPackedShardReader(path)
+    save_safetensors_with_storage_alignment(save_file, {"w": source}, path, metadata=None, alignment_bytes=4096)
+    reader = DirectPackedShardReader(path)
+    try:
+        # A logical read crossing two physical sectors must return only the requested bytes.
+        buf = bytearray(32)
+        assert reader.readinto(memoryview(buf), 8192 - 16) == 8192
+        assert bytes(buf) == path.read_bytes()[8192 - 16:8192 + 16]
+    finally:
+        reader.close()
+    with StreamingPackedTensorMapping(
+        path, backend="direct_io", zero_copy_reads=True, staging_capacity_bytes=3 * 16384,
+    ) as mapping:
+        def read(index):
+            ids = [index, 0, index]
+            result = mapping.get_slices_to_device("w", ids, device="cpu")
+            assert torch.equal(result, source[ids])
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(read, range(1, 24)))
+        assert mapping.snapshot()["direct_io_read_bytes"] > 0
+        if torch.cuda.is_available():
+            actual = mapping.get_slices_to_device("w", [9, 2, 6], device="cuda")
+            assert torch.equal(actual.cpu(), source[[9, 2, 6]])
+            assert not mapping.snapshot().get("direct_pinned_bytes")
+            for _ in range(3):
+                whole = mapping.get_slices_to_device("w", range(24), device="cuda")
+                assert torch.equal(whole.cpu(), source)
+            assert mapping.snapshot()["direct_pinned_bytes"] == 3 * source.numel() * source.element_size()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_async_warm_stages_shared_ids_once(tmp_path, monkeypatch):
+    path = tmp_path / "warm.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    save_file({"a": source, "b": source.clone()}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=8192, cache_expert_slices=True) as reader:
+        ids = torch.tensor([2, 1, 2], device="cuda")
+        offered = []
+        streams = []
+        original = reader._warm_id_stream
+
+        def stream(device):
+            streams.append(device)
+            return original(device)
+
+        monkeypatch.setattr(reader, "_warm_id_stream", stream)
+        monkeypatch.setattr(reader, "_warm_expert_cache", offered.append)
+        assert reader.warm_expert_cache_async_ids({"a": ids, "b": ids})
+        reader._warm_future.result(timeout=5)
+        assert len(streams) == 1
+        assert offered == [{"a": (1, 2), "b": (1, 2)}]
+        with reader._warm_offer_lock:
+            assert not reader.warm_expert_cache_async_ids({"a": ids})
+        assert len(streams) == 1
+
+
+def test_oracle_warms_complete_bundles_within_cache_share(tmp_path):
+    from mirai.core.training.runtime.layerwise_microbatch import RoutingRecord, build_backward_oracle_plan
+
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "bundles.safetensors"
+    fields = {f"block.layers.2.{key}_{suffix}": source.clone()
+              for key in ("W_gate", "W_up", "W_down") for suffix in MAGI2_NF4_GROUP_FIELDS}
+    save_file(fields, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=2 * 12 * 32 * 2, cache_expert_slices=True,
+    ) as reader:
+        adapter, _ = _adapter(reader, "cpu")
+        adapter._oracle_depth = 1
+        record = RoutingRecord(layer_idx=2, microbatch_idx=0, union_experts=frozenset({0, 1, 2, 3}))
+        plan = build_backward_oracle_plan([[], [], [record]], num_layers=3)
+        adapter.set_backward_oracle_plan(plan)
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["cache_entries"] == 2 * len(fields)
+        assert reader.snapshot()["speculative_warm_failed"] == 0
+        for key in fields:
+            assert reader._cache.contains(("slice", key, (0,)))
+            assert reader._cache.contains(("slice", key, (1,)))
+            assert not reader._cache.contains(("slice", key, (2,)))
+        adapter.release_step_leases()
+        assert adapter._oracle_plan is None
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_demand_joins_only_current_disk_wave_and_retries_failed_reads(tmp_path, monkeypatch, fail):
+    import threading
+
+    path = tmp_path / "overlap.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=8192, cache_expert_slices=True) as reader:
+        started, resume = threading.Event(), threading.Event()
+        original = reader._read_slice_run_batch
+        calls = []
+
+        def read(key, runs, *, priority):
+            calls.append(priority)
+            if priority == "low":
+                started.set()
+                assert resume.wait(timeout=5)
+                if fail:
+                    raise OSError("short read")
+            return original(key, runs, priority=priority)
+
+        monkeypatch.setattr(reader, "_read_slice_run_batch", read)
+        assert reader.warm_expert_cache({"w": (1, 2)})
+        assert started.wait(timeout=5)
+        event = reader._warm_wave[2]
+        wait = event.wait
+
+        def join(timeout):
+            assert 0 < timeout < 1
+            resume.set()
+            return wait(timeout=5)
+
+        monkeypatch.setattr(event, "wait", join)
+        actual = reader.get_slices_to_device("w", [2, 1], device="cpu")
+        reader._warm_future.result(timeout=5)
+        assert torch.equal(actual, source[[2, 1]])
+        assert calls == (["low", "high"] if fail else ["low"])
+        assert reader.snapshot()["speculative_warm_joins"] == 1
+        assert reader.snapshot()["speculative_warm_failed"] == int(fail)
+        assert reader._warm_wave is None
+
+
+def test_stalled_speculation_cannot_block_demand(tmp_path):
+    import threading
+
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "stalled.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=8192, cache_expert_slices=True) as reader:
+        reader._warm_wave = ("w", frozenset({3}), threading.Event())
+        assert torch.equal(reader.get_slices_to_device("w", [2], device="cpu"), source[[2]])
+        assert reader._warm_timeouts == 0
+        assert torch.equal(reader.get_slices_to_device("w", [3], device="cpu"), source[[3]])
+        assert reader._warm_timeouts == 1

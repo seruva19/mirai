@@ -1214,7 +1214,9 @@ class PackedShardReader:
 
 
 class DirectPackedShardReader:
-    """Linux O_DIRECT reader with aligned destinations and scratch buffers."""
+    """Direct reads with aligned destinations and scratch buffers."""
+
+    _supports_windows = True
 
     noatime = False
     random_advice = False
@@ -1224,11 +1226,18 @@ class DirectPackedShardReader:
     ) -> None:
         from .packed_storage_alignment import read_safetensors_storage_alignment
 
-        if sys.platform != "linux" or not hasattr(os, "O_DIRECT") or not hasattr(os, "preadv"):
-            raise RuntimeError("Packed direct_io requires Linux with O_DIRECT and preadv.")
+        windows = sys.platform == "win32" and self._supports_windows
+        if not windows and (sys.platform != "linux" or not hasattr(os, "O_DIRECT") or not hasattr(os, "preadv")):
+            raise RuntimeError("Packed backend requires Linux with O_DIRECT and preadv or Windows direct_io.")
         self.alignment = read_safetensors_storage_alignment(path)
         self.metadata_read_bytes = self.alignment.metadata_read_bytes
-        self.fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        self._windows_file = None
+        if windows:
+            from .packed_stream_windows import WindowsDirectFile
+
+            self._windows_file = WindowsDirectFile(path)
+        else:
+            self.fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
         self._count_lock = threading.Lock()
         self.read_bytes = 0
         self._persistent_wave_arena = persistent_wave_arena
@@ -1335,18 +1344,24 @@ class DirectPackedShardReader:
         return [int(self.readinto(buffer, offset)) for buffer, offset in requests]
 
     def _read_aligned(self, buffer: memoryview, offset: int) -> int:
+        if getattr(self, "_windows_file", None) is not None:
+            return self._windows_file.read_at(buffer, offset)
         return os.preadv(self.fd, [buffer], offset)
 
     def close(self) -> None:
         if getattr(self, "_wave_arena", None) is not None:
             self._wave_arena.close()
-        os.close(self.fd)
+        if self._windows_file is not None:
+            self._windows_file.close()
+        else:
+            os.close(self.fd)
 
     def evict_file_cache(self) -> bool:
         return False
 
 
 class IoUringPackedShardReader(DirectPackedShardReader):
+    _supports_windows = False
     _FIXED_BYTES = 2 * 1024 * 1024
     _FIXED_MODES = {"fixed", "fixed_sqpoll", "fixed_sqpoll_hugepages"}
     _BATCH_MODES = {"batch", "batch_sqpoll", "batch_sqpoll_hugepages"}
