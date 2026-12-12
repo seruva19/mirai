@@ -167,6 +167,61 @@ class PackedStreamHostCache:
         self._joined_rows = 0
         self._generation = 0
         self._feedback = _BackwardWindow() if adaptive_backward else None
+        self._device_copies: dict[PackedStreamCacheKey, set[object]] = {}
+        self._displaced: OrderedDict[PackedStreamCacheKey, bool] = OrderedDict()
+        self._displaced_bytes = self._reloaded_bytes = 0
+
+    @contextmanager
+    def device_copies(self, keys: Sequence[PackedStreamCacheKey]):
+        """Prefer displacing duplicates only while independent device storage exists."""
+        token = object()
+        with self._lock:
+            owned = tuple(dict.fromkeys(k for k in keys if self._duplicate_candidate(k)))
+            for key in owned:
+                self._device_copies.setdefault(key, set()).add(token)
+        try:
+            yield
+        finally:
+            with self._lock:
+                for key in owned:
+                    leases = self._device_copies.get(key)
+                    if leases is not None:
+                        leases.discard(token)
+                        if not leases:
+                            del self._device_copies[key]
+
+    def _duplicate_candidate(self, key):
+        return (
+            key in self._entries and key not in self._pinned_keys
+            and key not in self._tail_protected_keys and not self._reserved_counts.get(key)
+            and not self._displaced.get(key) and self._next_use_distance(key) == float("inf")
+        )
+
+    def _prefer_device_copies(self, candidates, *, speculative=False):
+        if not self._device_copies:
+            return candidates
+
+        def ranked():
+            first = set()
+            for key in self._device_copies:
+                if speculative and key[1] in self._active_fields:
+                    continue
+                if self._duplicate_candidate(key):
+                    first.add(key)
+                    yield key
+            for key in candidates:
+                if key not in first:
+                    yield key
+
+        return ranked()
+
+    def _record_displacement(self, key, size):
+        if self._device_copies.pop(key, None) and self._duplicate_candidate(key):
+            self._displaced_bytes += size
+            self._displaced[key] = False
+            self._displaced.move_to_end(key)
+            while len(self._displaced) > self._ghost_capacity:
+                self._displaced.popitem(last=False)
 
     @property
     def adaptive_backward(self) -> bool:
@@ -220,7 +275,7 @@ class PackedStreamHostCache:
                 victims = []
                 ranking = self._candidates(True) if self._versions else nullcontext(iter(self._entries))
                 with ranking as candidates:
-                    for key in candidates:
+                    for key in self._prefer_device_copies(candidates):
                         if self._reserved_counts.get(key):
                             continue
                         victims.append(key)
@@ -230,6 +285,7 @@ class PackedStreamHostCache:
                 if deficit > 0:
                     raise RuntimeError("Reserved packed weights exceed the available joint host budget.")
                 for key in victims:
+                    self._record_displacement(key, self._entries[key][1])
                     _, size = self._entries.pop(key)
                     self._forget(key)
                     self._resident_bytes -= size
@@ -566,6 +622,11 @@ class PackedStreamHostCache:
         with self._lock:
             if generation is not None and generation != self._generation:
                 return False
+            if self._displaced and self._displaced.get(key) is False:
+                # Count the first return even if admission fails. Keep the row out
+                # of the preferred victim set until its bounded history expires.
+                self._reloaded_bytes += nbytes
+                self._displaced[key] = True
             if speculative and self._feedback is not None:
                 self._feedback.transferred += nbytes
             if speculative and key in self._entries:
@@ -627,7 +688,7 @@ class PackedStreamHostCache:
                 victim = next(
                     (
                         candidate
-                        for candidate in self._entries
+                        for candidate in self._prefer_device_copies(self._entries, speculative=speculative)
                         if self._reserved_counts.get(candidate, 0) == 0
                         and candidate not in self._tail_protected_keys
                     ),
@@ -648,6 +709,7 @@ class PackedStreamHostCache:
                         self._resident_bytes += int(previous[1])
                     self._reservation_skips += 1
                     return False
+                self._record_displacement(victim, self._entries[victim][1])
                 evicted_bytes = int(self._entries.pop(victim)[1])
                 if self._feedback is not None:
                     self._feedback.discard(victim)
@@ -684,7 +746,7 @@ class PackedStreamHostCache:
             optimize = self._eviction_policy == "schedule_opt"
             new_distance = self._next_use_distance(key) if optimize else 0
             with self._candidates(optimize) as candidates:
-                for victim in candidates:
+                for victim in self._prefer_device_copies(candidates, speculative=speculative):
                     if speculative and victim[1] in self._active_fields:
                         self._reservation_skips += 1
                         return False
@@ -704,6 +766,7 @@ class PackedStreamHostCache:
                     self._pinned_skips += 1
                 return False
         for victim in victims:
+            self._record_displacement(victim, self._entries[victim][1])
             evicted_bytes = self._entries.pop(victim)[1]
             self._forget(victim)
             self._resident_bytes -= evicted_bytes
@@ -768,6 +831,8 @@ class PackedStreamHostCache:
             self._pinned_bytes = 0
             self._ghost_history.clear()
             self._vram_resident_keys.clear()
+            self._device_copies.clear()
+            self._displaced.clear()
             self._tail_protected_keys.clear()
             self._cursor = -1
             self._layer_schedule.clear()
@@ -832,6 +897,12 @@ class PackedStreamHostCache:
             }
             if self._joined_rows:
                 stats["cache_joined_rows"] = self._joined_rows
+            if self._device_copies or self._displaced_bytes:
+                stats.update(
+                    cache_scoped_device_rows=len(self._device_copies),
+                    cache_displaced_host_bytes=self._displaced_bytes,
+                    cache_displaced_reload_bytes=self._reloaded_bytes,
+                )
             if self._feedback is not None:
                 stats.update(self._feedback.snapshot())
             if self._eviction_policy != "lru":

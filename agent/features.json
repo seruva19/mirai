@@ -9237,6 +9237,7 @@
         "training.layerwise_skip_frozen_prefix",
         "training.layerwise_backward_lookahead",
         "training.layerwise_packed_reuse_mib",
+        "training.layerwise_prefer_device_rows",
         "training.layerwise_vram_tail_layers",
         "training.layerwise_rng_mode"
       ],
@@ -9254,6 +9255,7 @@
         "training.layerwise_skip_frozen_prefix": false,
         "training.layerwise_backward_lookahead": 1,
         "training.layerwise_packed_reuse_mib": 0,
+        "training.layerwise_prefer_device_rows": false,
         "training.layerwise_vram_tail_layers": 0,
         "training.layerwise_rng_mode": "strict_rng_free"
       },

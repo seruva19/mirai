@@ -409,6 +409,84 @@ def test_forward_soft_reservation_limits_only_speculation(tmp_path, policy):
         assert not reader._cache._active_fields
 
 
+@pytest.mark.parametrize("policy", ["lru", "schedule_opt", "pinned_fraction"])
+def test_device_copies_displace_only_under_pressure_and_charge_returns(policy):
+    cache = PackedStreamHostCache(8, eviction_policy=policy)
+    a, b, c, d = [("slice", "w", (i,)) for i in range(4)]
+    row = (torch.ones(1),)
+    if policy == "schedule_opt":
+        cache.set_layer_schedule({"next": (1, frozenset({1}))})
+    assert cache.put(a, row) and cache.put(b, row)
+    with cache.device_copies([b, b]):
+        assert cache.contains(a) and cache.contains(b)
+        with cache.device_copies([b]):
+            assert cache.snapshot()["cache_scoped_device_rows"] == 1
+        assert cache.put(c, row) and cache.contains(a) and not cache.contains(b)
+    assert cache.snapshot()["cache_displaced_host_bytes"] == 4
+    assert cache.put(b, row)
+    assert cache.snapshot()["cache_displaced_reload_bytes"] == 4
+    with cache.device_copies([b]):
+        assert cache.put(d, row)
+        assert cache.contains(b) and not cache.contains(c)
+    assert cache.snapshot()["cache_scoped_device_rows"] == 0
+
+
+def test_device_copies_respect_reservations_tail_schedule_and_generation():
+    a, b, c = [("slice", "w", (i,)) for i in range(3)]
+    row = (torch.ones(1),)
+    for mode in ("reserve", "tail", "schedule", "pinned"):
+        policy = {"schedule": "schedule_opt", "pinned": "pinned_fraction"}.get(mode, "lru")
+        cache = PackedStreamHostCache(8, eviction_policy=policy, pinned_fraction=0.5)
+        assert cache.put(a, row) and cache.put(b, row)
+        with cache.device_copies([a]):
+            if mode == "tail":
+                cache.set_tail_protected_keys([a])
+            if mode == "schedule":
+                cache.set_layer_schedule({"w": (1, frozenset({0}))})
+            if mode == "reserve":
+                token = cache.reserve([a])
+            assert cache.put(c, row) and cache.contains(a)
+            if mode == "reserve":
+                cache.release(token)
+    cache = PackedStreamHostCache(8)
+    cache.put(a, row)
+    with cache.device_copies([a]):
+        cache.clear()
+        cache.put(b, row)
+        cache.put(a, row)
+        with cache.device_copies([a]):
+            cache.limit_capacity(4)
+            assert cache.contains(b) and not cache.contains(a)
+    assert cache.snapshot()["cache_scoped_device_rows"] == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_device_copy_pressure_preserves_owned_cuda_data_and_cleans_up(tmp_path):
+    path = tmp_path / "device.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=64, cache_expert_slices=True) as reader:
+        adapter, _ = _adapter(reader, "cuda")
+        adapter._reuse_bytes = 32
+        adapter._prefer_device = True
+        adapter._scoped_weight_borrow = False
+        reader.get_slices_to_device("w", [0], device="cpu")
+        with pytest.raises(RuntimeError, match="abort"), adapter.enter_layer_residency(2):
+            with reader.borrow_packed_fields(["w"], [1], device="cuda") as values:
+                assert torch.equal(values[0].cpu(), source[[1]])
+            assert reader.snapshot()["cache_scoped_device_rows"] == 1
+            reader.get_slices_to_device("w", [2], device="cpu")
+            assert reader._cache.contains(("slice", "w", (0,)))
+            assert not reader._cache.contains(("slice", "w", (1,)))
+            with reader.borrow_packed_fields(["w"], [1], device="cuda") as values:
+                assert torch.equal(values[0].cpu(), source[[1]])
+            assert reader.snapshot()["read_ops"] == 3
+            raise RuntimeError("abort")
+        assert reader.snapshot()["cache_scoped_device_rows"] == 0
+        assert torch.equal(reader.get_slices_to_device("w", [1], device="cpu"), source[[1]])
+        assert reader.snapshot()["cache_displaced_reload_bytes"] == 32
+
+
 def test_host_limit_respects_active_users_and_restores_ceiling():
     keys = [("slice", "w", (i,)) for i in range(3)]
     cache = PackedStreamHostCache(3)

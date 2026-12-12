@@ -550,6 +550,7 @@ class TrainingSection:
     layerwise_pinned_boundary_layers: int = -1
     layerwise_skip_frozen_prefix: bool = False
     layerwise_packed_reuse_mib: int = 0
+    layerwise_prefer_device_rows: bool = False
     layerwise_backward_lookahead: int = 1
     layerwise_vram_tail_layers: int = 0
     layerwise_rng_mode: str = "strict_rng_free"
@@ -1888,6 +1889,7 @@ class TrainingConfig:
             "layerwise_pinned_boundary_layers",
             "layerwise_skip_frozen_prefix",
             "layerwise_packed_reuse_mib",
+            "layerwise_prefer_device_rows",
             "layerwise_backward_lookahead",
             "layerwise_vram_tail_layers",
             "layerwise_rng_mode",
@@ -2076,6 +2078,9 @@ class TrainingConfig:
         if type(skip_prefix) is not bool or (skip_prefix and grad_accum_schedule != "layerwise"):
             raise ConfigError("training.layerwise_skip_frozen_prefix requires a boolean and layerwise accumulation.")
         reuse_mib = training_table.get("layerwise_packed_reuse_mib", 0)
+        prefer_device = training_table.get("layerwise_prefer_device_rows", False)
+        if type(prefer_device) is not bool or (prefer_device and not reuse_mib):
+            raise ConfigError("training.layerwise_prefer_device_rows requires a boolean and positive packed reuse.")
         lookahead = training_table.get("layerwise_backward_lookahead", 1)
         if type(auto_window) is not bool or (auto_window and grad_accum_schedule != "layerwise"):
             raise ConfigError("training.layerwise_auto_window requires a boolean and layerwise accumulation when enabled.")
@@ -3854,6 +3859,7 @@ class TrainingConfig:
             layerwise_pinned_boundary_layers=pinned_layers,
             layerwise_skip_frozen_prefix=skip_prefix,
             layerwise_packed_reuse_mib=reuse_mib,
+            layerwise_prefer_device_rows=prefer_device,
             layerwise_backward_lookahead=lookahead,
             layerwise_vram_tail_layers=int(layerwise_vram_tail_raw),
             layerwise_rng_mode=layerwise_rng_mode,
@@ -4826,6 +4832,12 @@ class TrainingConfig:
         if training.grad_accum_schedule == "layerwise":
             if training.layerwise_packed_reuse_mib and memory_cfg.weight_residency_strategy != "stream_disk":
                 raise ConfigError("training.layerwise_packed_reuse_mib requires stream_disk.")
+            if training.layerwise_prefer_device_rows and (
+                not math.isfinite(memory_cfg.packed_stream_cache_gib)
+                or memory_cfg.packed_stream_cache_gib < 2**-30
+                or memory_cfg.packed_stream_backend == "gds"
+            ):
+                raise ConfigError("training.layerwise_prefer_device_rows requires a positive host cache without GDS.")
             if training.layerwise_joint_host_budget_gib and (
                 memory_cfg.weight_residency_strategy != "stream_disk"
                 or not math.isfinite(memory_cfg.packed_stream_cache_gib)

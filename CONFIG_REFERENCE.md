@@ -3474,6 +3474,17 @@ to the adapter in nearest-first order. Deeper queues require layerwise mode.
 Ring admission and field size limits still apply. Scoped borrowing submits
 the current layer only and requires the default value.
 
+### `layerwise_prefer_device_rows`
+
+Default `false`. Requires layerwise packed reuse and a positive host cache
+without GDS. Under host cache pressure, prefer evicting rows duplicated
+in the current layer's owned CUDA batches. Reserved, pinned, tail-protected
+and scheduled future rows keep their normal priority. A bounded history
+exempts rows fetched again from preferential eviction. Compare
+`cache_displaced_host_bytes` with `cache_displaced_reload_bytes` in the
+reader snapshot. These count tensor storage and the first return observed
+within that history. Measure total storage reads and step time separately.
+
 ### `layerwise_packed_reuse_mib`
 
 Integer MiB, default `0` (disabled). In layerwise `stream_disk` mode, keep

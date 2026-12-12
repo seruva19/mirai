@@ -2286,6 +2286,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(defaults.training.layerwise_boundary_codec, "bf16")
         self.assertEqual(defaults.training.layerwise_boundary_budget_gib, 0.0)
         self.assertEqual(defaults.training.layerwise_joint_host_budget_gib, 0.0)
+        self.assertFalse(defaults.training.layerwise_prefer_device_rows)
         self.assertFalse(defaults.training.layerwise_boundary_prefetch)
         self.assertEqual(defaults.training.layerwise_vram_tail_layers, 0)
         self.assertEqual(defaults.training.layerwise_rng_mode, "strict_rng_free")
@@ -2299,6 +2300,8 @@ class ConfigTests(unittest.TestCase):
                     "layerwise_boundary_codec": " INT8_BLOCK256 ",
                     "layerwise_boundary_budget_gib": 1,
                     "layerwise_joint_host_budget_gib": 2.5,
+                    "layerwise_packed_reuse_mib": 16,
+                    "layerwise_prefer_device_rows": True,
                     "layerwise_boundary_prefetch": True,
                     "layerwise_vram_tail_layers": 1,
                     "layerwise_rng_mode": " PER_MICROBATCH_FORK ",
@@ -2317,6 +2320,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.training.layerwise_boundary_codec, "int8_block256")
         self.assertEqual(cfg.training.layerwise_boundary_budget_gib, 1.0)
         self.assertEqual(cfg.training.layerwise_joint_host_budget_gib, 2.5)
+        self.assertTrue(cfg.training.layerwise_prefer_device_rows)
         self.assertTrue(cfg.training.layerwise_boundary_prefetch)
         self.assertEqual(cfg.training.layerwise_vram_tail_layers, 1)
         self.assertEqual(cfg.training.layerwise_rng_mode, "per_microbatch_fork")
@@ -2368,6 +2372,8 @@ class ConfigTests(unittest.TestCase):
             ({"layerwise_pinned_boundary_layers": True}, "layerwise_pinned_boundary_layers"),
             ({"layerwise_skip_frozen_prefix": 1}, "layerwise_skip_frozen_prefix"),
             ({"layerwise_packed_reuse_mib": True}, "layerwise_packed_reuse_mib"),
+            ({"layerwise_prefer_device_rows": 1}, "layerwise_prefer_device_rows"),
+            ({"grad_accum_schedule": "layerwise", "layerwise_prefer_device_rows": True}, "layerwise_prefer_device_rows"),
             ({"layerwise_packed_reuse_mib": -1}, "layerwise_packed_reuse_mib"),
             ({"layerwise_backward_lookahead": 0}, "layerwise_backward_lookahead"),
             ({"layerwise_joint_host_budget_gib": math.inf}, "layerwise_joint_host_budget_gib"),

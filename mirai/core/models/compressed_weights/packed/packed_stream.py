@@ -295,18 +295,25 @@ class PackedStreamOverlapTelemetry:
 class _LayerPackedRows:
     """Owned immutable field batches, scoped to one layer and consumer stream."""
 
-    def __init__(self, budget):
+    def __init__(self, budget, *, prefer_device=False):
         self.remaining = budget
+        self.device_leases = ExitStack() if prefer_device else None
         self.batches = {}
         self.owners = {}
         self.hits = self.saved_bytes = 0
 
-    def _remember(self, key, rows, owned, size):
+    def _remember(self, reader, key, rows, owned, size):
         batches = self.batches.setdefault(key, [])
         positions = {row: i for i, row in enumerate(rows)}
         self.owners.setdefault(key, {}).update(dict.fromkeys(positions, len(batches)))
         batches.append((rows, positions, owned))
         self.remaining -= size
+        if self.device_leases is not None and key[3] is not None and reader._cache_expert_slices:
+            copies = tuple(
+                packed_stream_cache_key(field_name, (row,), access="slice")
+                for field_name in key[1] for row in positions
+            )
+            self.device_leases.enter_context(reader._cache.device_copies(copies))
 
     @contextmanager
     def borrow(self, reader, keys, indices, device):
@@ -383,7 +390,7 @@ class _LayerPackedRows:
             batch = reader._stage_owned_fields(keys, rows, target, stream, self.remaining)
             if batch is not None:
                 owned, size = batch
-                self._remember(key, rows, owned, size)
+                self._remember(reader, key, rows, owned, size)
                 yield owned
                 return
         with reader._borrow_fields_uncached(keys, rows, device=target) as values:
@@ -391,7 +398,7 @@ class _LayerPackedRows:
             if 0 < size <= self.remaining:
                 # Arena views expire as soon as the source lease exits.
                 owned = [t.detach().clone(memory_format=torch.contiguous_format) for t in values]
-                self._remember(key, rows, owned, size)
+                self._remember(reader, key, rows, owned, size)
             yield values
 
 
@@ -400,13 +407,15 @@ _row_observer: ContextVar[Any] = ContextVar("packed_row_observer", default=None)
 
 
 @contextmanager
-def reuse_packed_rows(capacity_bytes: int):
-    cache = _LayerPackedRows(capacity_bytes)
+def reuse_packed_rows(capacity_bytes: int, *, prefer_device: bool = False):
+    cache = _LayerPackedRows(capacity_bytes, prefer_device=prefer_device)
     token = _layer_rows.set(cache)
     try:
         yield cache
     finally:
         _layer_rows.reset(token)
+        if cache.device_leases is not None:
+            cache.device_leases.close()
         cache.batches.clear()
         cache.owners.clear()
 
