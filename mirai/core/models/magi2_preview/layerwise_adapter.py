@@ -268,6 +268,13 @@ class Magi2LayerwiseAdapter:
     def reserved_host_io_bytes(self):
         return self._joint_host_reader().reserved_host_io_bytes()
 
+    def pending_snapshot_bytes(self):
+        return self._joint_host_reader().pending_snapshot_bytes()
+
+    def reserve_checkpoint_snapshot(self, size: int):
+        budget = int(self.trainer.config.training.layerwise_joint_host_budget_gib * 1024**3)
+        return self._joint_host_reader().reserve_snapshot(size, budget)
+
     def has_trainable_prologue(self) -> bool:
         pre = getattr(self.pipeline.transformer, "pre_adapter", None)
         if pre is None:

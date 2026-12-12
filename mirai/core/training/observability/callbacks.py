@@ -172,6 +172,7 @@ class CheckpointSaver:
             else None
         )
         self._pending_notification: tuple[int, Path] | None = None
+        self.reserve_snapshot: Callable[[int], Callable[[], None]] | None = None
 
     def _finish_pending(self) -> None:
         if self._async_writer is None or self._pending_notification is None:
@@ -191,7 +192,7 @@ class CheckpointSaver:
         self._finish_pending()
         payload = self.build_payload(step)
         if self._async_writer is not None:
-            self._async_writer.submit(self.policy, path, payload)
+            self._async_writer.submit(self.policy, path, payload, reserve_snapshot=self.reserve_snapshot)
             self._pending_notification = (int(step), path)
         else:
             self.policy.save(path, payload)

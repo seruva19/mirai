@@ -1231,6 +1231,15 @@ def test_joint_budget_reserves_host_io_before_cache_and_rejects_exhaustion():
     assert result["diagnostics"]["layerwise_reserved_host_io_bytes"] == 1024
     assert history[0] == max(history[:-1]) == 1024**3 - 1024
     assert history[-1] is None
+    history.clear()
+    adapter.pending_snapshot_bytes = lambda: 4096
+    with pytest.raises(ValueError, match="Pending checkpoint"):
+        run(5120 / 1024**3)
+    assert not history
+    result, _, _ = run(1)
+    assert result["diagnostics"]["layerwise_pending_snapshot_bytes"] == 4096
+    assert history[0] == max(history[:-1]) == 1024**3 - 5120
+    assert history[-1] is None
 
 
 def test_joint_budget_deduplicates_views_and_rechecks_larger_input_batches():

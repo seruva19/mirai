@@ -12,7 +12,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from mirai.core.persistence.migrations import migrate_checkpoint_payload
 
@@ -122,6 +122,8 @@ class AsyncCheckpointWriter:
         policy: CheckpointPolicy,
         path: str | Path,
         payload: dict[str, Any],
+        *,
+        reserve_snapshot: Callable[[int], Callable[[], None]] | None = None,
     ) -> None:
         self.wait()
         tensor_bytes = _payload_tensor_bytes(payload)
@@ -131,16 +133,28 @@ class AsyncCheckpointWriter:
                 f"{tensor_bytes} bytes, exceeding the configured "
                 f"{self.max_snapshot_bytes}-byte bound."
             )
-        streams = set() if self.pinned_snapshot else None
-        snapshot = _immutable_cpu_snapshot(payload, streams)
-        ready = [stream.record_event() for stream in streams] if streams else []
+        release = reserve_snapshot(tensor_bytes) if reserve_snapshot is not None else None
+        try:
+            streams = set() if self.pinned_snapshot else None
+            snapshot = _immutable_cpu_snapshot(payload, streams)
+            ready = [stream.record_event() for stream in streams] if streams else []
 
-        def serialize() -> Path:
-            for event in ready:
-                event.synchronize()
-            return policy.save(path, snapshot)
+            def serialize() -> Path:
+                nonlocal snapshot
+                try:
+                    for event in ready:
+                        event.synchronize()
+                    return policy.save(path, snapshot)
+                finally:
+                    snapshot = None
+                    if release is not None:
+                        release()
 
-        self._pending = self._executor.submit(serialize)
+            self._pending = self._executor.submit(serialize)
+        except BaseException:
+            if release is not None:
+                release()
+            raise
 
     def close(self) -> Path | None:
         try:

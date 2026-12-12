@@ -3574,6 +3574,12 @@ even before its first allocation.
 tensors in nested batch mappings, lists, tuples and dataclasses after the
 prologue. Views of the same storage count once per window. Automatic window
 sizing uses the first batch and checks actual retained sizes as batches arrive.
+With asynchronous checkpointing, the saver reserves the actual snapshot
+tensor bytes before copying and releases the reservation after serialization
+or failure. A step starting during a write reports
+`layerwise_pending_snapshot_bytes` and keeps that space reserved through
+the step. The checkpoint writer's separate maximum still applies. Allow
+additional space for serializer scratch and non-tensor objects.
 The original `memory.packed_stream_cache_gib` ceiling and separate boundary
 budget still apply. Reserved entries that prevent shrinking cause an
 explicit failure. The original cache ceiling is restored on completion or

@@ -388,6 +388,16 @@ def create_training_session(
         run_id=context.run_id,
         build_ckpt_payload=build_ckpt,
     )
+    if config.logging.async_checkpoint and config.training.layerwise_joint_host_budget_gib:
+        from mirai.core.training.observability.callbacks import CheckpointSaver
+
+        def reserve_snapshot(size):
+            adapter = trainer.pipeline.build_layerwise_microbatch_adapter(trainer)
+            return adapter.reserve_checkpoint_snapshot(size)
+
+        for callback in callback_context.callbacks:
+            if isinstance(callback, CheckpointSaver):
+                callback.reserve_snapshot = reserve_snapshot
 
     return TrainingSession(
         config=config,

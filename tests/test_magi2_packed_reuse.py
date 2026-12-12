@@ -1028,6 +1028,69 @@ def _adapter(reader, device):
     return adapter, view
 
 
+@pytest.mark.parametrize("outcome", ["during_step", "between_steps", "write_error", "copy_error", "oversize"])
+def test_joint_checkpoint_reservation_follows_async_write(tmp_path, monkeypatch, outcome):
+    import threading
+    from mirai.core.persistence import checkpoints
+    from mirai.core.training.observability.callbacks import CheckpointSaver
+
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": torch.zeros((16, 8))}, path)
+    entered, finish = threading.Event(), threading.Event()
+    original = checkpoints.CheckpointPolicy.save
+
+    def blocked(policy, path, payload):
+        entered.set()
+        assert finish.wait(timeout=5)
+        if outcome == "write_error":
+            raise OSError("checkpoint failed")
+        return original(policy, path, payload)
+
+    monkeypatch.setattr(checkpoints.CheckpointPolicy, "save", blocked)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=512, cache_expert_slices=True, staging_capacity_bytes=0,
+    ) as reader:
+        adapter, _ = _adapter(reader, "cpu")
+        adapter.trainer.config.training.layerwise_joint_host_budget_gib = 512 / 1024**3
+        reader.get_slices_to_device("w", range(16), device="cpu")
+        payload = {"model": [torch.ones(129 if outcome == "oversize" else 32)]}
+        callback = CheckpointSaver(output_dir=tmp_path, save_every_n_steps=1, build_payload=lambda step: payload,
+                                   async_checkpoint=True, async_checkpoint_max_gib=1)
+        callback.reserve_snapshot = adapter.reserve_checkpoint_snapshot
+        if outcome in ("copy_error", "oversize"):
+            def reject(*args):
+                assert reader._cache.capacity_bytes == 384
+                raise MemoryError("copy failed")
+
+            monkeypatch.setattr(checkpoints, "_immutable_cpu_snapshot", reject)
+            with pytest.raises(MemoryError, match="copy failed" if outcome == "copy_error" else "joint host"):
+                callback.on_step(step=1, metrics={})
+            callback.close()
+            assert not entered.is_set()
+        else:
+            try:
+                callback.on_step(step=1, metrics={})
+                assert entered.wait(timeout=5)
+                assert adapter.pending_snapshot_bytes() == 128
+                assert reader.snapshot()["cache_resident_bytes"] == reader._cache.capacity_bytes == 384
+                reader.limit_weight_cache(160)
+                if outcome != "during_step":
+                    reader.limit_weight_cache(None)
+                    assert reader._cache.capacity_bytes == 384
+            finally:
+                finish.set()
+                if outcome == "write_error":
+                    with pytest.raises(OSError, match="checkpoint failed"):
+                        callback.close()
+                else:
+                    callback.close()
+            if outcome == "during_step":
+                assert reader._cache.capacity_bytes == 160
+                reader.limit_weight_cache(None)
+        assert reader._cache.capacity_bytes == 512
+        assert adapter.pending_snapshot_bytes() == 0
+
+
 def test_joint_io_reservation_includes_fixed_buffers_and_rounded_lazy_pool(tmp_path, monkeypatch):
     from mirai.core.models.compressed_weights.packed import packed_stream
 

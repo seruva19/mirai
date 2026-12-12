@@ -722,6 +722,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         )
         self._pin_cap_bytes = max(0, _pin_budget_bytes() - self._uring_fixed_bytes)
         self._staging_lock = threading.RLock()
+        self._budget_lock = threading.Lock()
+        self._window_limit = None
+        self._snapshot_limit = None
+        self._snapshot_bytes = 0
         self._staging_pool = None
         self._raw_staging = os.environ.get("MIRAI_PACKED_CUDA_ARENA", "") == "raw"
         self._staging_arena = None
@@ -1601,7 +1605,39 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def limit_weight_cache(self, available: int | None) -> None:
         if not self._cache_expert_slices or self._gds is not None:
             raise ValueError("Joint host budgeting requires host-backed expert slice caching.")
-        self._cache.limit_capacity(available)
+        with self._budget_lock:
+            limit = self._snapshot_limit if available is None else available
+            if self._snapshot_limit is not None:
+                limit = min(limit, self._snapshot_limit)
+            self._cache.limit_capacity(limit)
+            self._window_limit = available
+
+    def pending_snapshot_bytes(self) -> int:
+        with self._budget_lock:
+            return self._snapshot_bytes
+
+    def reserve_snapshot(self, size: int, joint_bytes: int):
+        """Reserve a single checkpoint between steps until serialization finishes."""
+        limit = joint_bytes - self.reserved_host_io_bytes() - size
+        if size < 0 or limit < 0:
+            raise MemoryError("Checkpoint snapshot exceeds the joint host RAM budget.")
+        with self._budget_lock:
+            if self._window_limit is not None or self._snapshot_limit is not None:
+                raise RuntimeError("Checkpoint reservation requires an idle layerwise budget.")
+            self._cache.limit_capacity(limit)
+            self._snapshot_limit = limit
+            self._snapshot_bytes = size
+
+        def release():
+            with self._budget_lock:
+                # A concurrent step already subtracted this snapshot from
+                # its window. Never increase its active cache allowance.
+                if self._window_limit is None:
+                    self._cache.limit_capacity(None)
+                self._snapshot_limit = None
+                self._snapshot_bytes = 0
+
+        return release
 
     def layer_prefetch_fits(self, key: str, count: int) -> bool:
         region = self._region(key)
