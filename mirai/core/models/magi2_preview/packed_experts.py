@@ -598,6 +598,10 @@ def load_magi2_nf4_packed_state(
             persistent_wave_arena=stream_persistent_wave_arena,
             zero_copy_reads=stream_zero_copy_reads,
             cache_eviction=stream_cache_eviction,
+            scale_fields=tuple(
+                name for name in tensor_aliases
+                if name.endswith(("_scales", "_global_scale", "_nf4_absmax", "_nf4_nabsmax", "_nf4_offset"))
+            ) if stream_cache_eviction == "hot_scales" else (),
             expert_read_gap_bytes=expert_read_gap_bytes,
             cache_pinned_fraction=stream_cache_pinned_fraction,
             lossless_pages=stream_lossless_pages,

@@ -10,6 +10,8 @@ from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from itertools import chain
 from typing import Any
 
 
@@ -110,16 +112,25 @@ class PackedStreamHostCache:
         ghost_capacity: int = 4096,
         adaptive_backward: bool = False,
         share_runs: bool = False,
+        scale_fields: Sequence[str] = (),
     ) -> None:
         capacity = int(capacity_bytes)
         if capacity < 0:
             raise ValueError("Packed stream cache capacity must be >= 0 bytes.")
-        if eviction_policy not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant"}:
+        if eviction_policy not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant", "hot_scales"}:
             raise ValueError(f"Unknown packed stream cache eviction policy {eviction_policy!r}.")
         self._pinned_fraction = float(pinned_fraction)
         if not 0 <= self._pinned_fraction <= 1:
             raise ValueError("Packed stream cache pinned fraction must be between 0 and 1.")
         self._eviction_policy = eviction_policy
+        self._hot = None
+        if eviction_policy == "hot_scales":
+            if not capacity or not self._pinned_fraction or not scale_fields:
+                raise ValueError("hot_scales requires a positive cache, protected fraction and scale fields.")
+            self._scale_fields = frozenset(scale_fields)
+            self._hot = OrderedDict()
+            self._prefetching = ContextVar("packed_scale_prefetch", default=False)
+            self._promotions = self._demotions = 0
         self._scan_resistant = bool(scan_resistant) or eviction_policy == "scan_resistant"
         self._exclusive_vram = bool(exclusive_vram)
         self._ghost_capacity = max(64, int(ghost_capacity))
@@ -146,7 +157,7 @@ class PackedStreamHostCache:
         self.share_runs = share_runs
         self._slabs: dict[PackedStreamCacheKey, tuple[PackedStreamCacheKey, ...]] | None = {} if share_runs else None
         self._shared_bytes = self._compacted_bytes = 0
-        self._unpinned: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
+        self._unpinned: OrderedDict[PackedStreamCacheKey, bool | None] = OrderedDict()
         self._clock = -1
         self._serial = 0
         self._versions: dict[PackedStreamCacheKey, int] = {}
@@ -197,6 +208,7 @@ class PackedStreamHostCache:
     def _duplicate_candidate(self, key):
         return (
             key in self._entries and key not in self._pinned_keys
+            and (self._hot is None or key not in self._hot)
             and key not in self._tail_protected_keys and not self._reserved_counts.get(key)
             and not self._displaced.get(key) and self._next_use_distance(key) == float("inf")
         )
@@ -278,6 +290,8 @@ class PackedStreamHostCache:
             if deficit > 0:
                 victims = []
                 ranking = self._candidates(True) if self._versions else nullcontext(iter(self._entries))
+                if self._hot is not None:
+                    ranking = self._candidates(False)
                 with ranking as candidates:
                     for key in self._prefer_device_copies(candidates):
                         if self._reserved_counts.get(key):
@@ -299,6 +313,8 @@ class PackedStreamHostCache:
                 if max(len(self._victims), len(self._deadlines)) > 2 * len(self._entries) + 64:
                     self._reindex()
             self._capacity_bytes = limit
+            if self._hot is not None:
+                self._demote_scales(0)
 
     @contextmanager
     def protect_active_fields(self, fields: Sequence[str]) -> Iterator[None]:
@@ -470,6 +486,8 @@ class PackedStreamHostCache:
         return self._schedule_size + positions[0] - self._cursor
 
     def _forget(self, key: PackedStreamCacheKey) -> None:
+        if self._hot is not None:
+            self._pinned_bytes -= self._hot.pop(key, 0)
         if self._feedback is not None:
             self._feedback.discard(key)
         self._unpinned.pop(key, None)
@@ -497,7 +515,50 @@ class PackedStreamHostCache:
         for key in self._entries:
             self._index_deadline(key)
 
-    def _touch(self, key: PackedStreamCacheKey) -> None:
+    def speculative_loader(self, loader):
+        def run():
+            token = self._prefetching.set(True)
+            try:
+                return loader()
+            finally:
+                self._prefetching.reset(token)
+        return run
+
+    def consume_prefetch(self, field, indices):
+        if field in self._scale_fields:
+            with self._lock:
+                for index in dict.fromkeys(indices):
+                    key = packed_stream_cache_key(field, (index,), access="slice")
+                    if key in self._entries:
+                        self._touch(key)
+
+    def _demote_scales(self, incoming):
+        budget = int(self._capacity_bytes * self._pinned_fraction)
+        while self._hot and self._pinned_bytes + incoming > budget:
+            oldest, size = self._hot.popitem(last=False)
+            self._pinned_bytes -= size
+            self._unpinned[oldest] = True
+            self._demotions += 1
+
+    def _touch(self, key: PackedStreamCacheKey, *, demand=True) -> None:
+        if self._hot is not None:
+            # A speculative fill is not a use. Only a second demand earns protection.
+            if key in self._hot:
+                self._hot.move_to_end(key)
+                return
+            seen = self._unpinned.get(key, False)
+            size = self._entries[key][1]
+            if (seen and demand and key[0] == "slice" and key[1] in self._scale_fields
+                    and size <= int(self._capacity_bytes * self._pinned_fraction)):
+                self._demote_scales(size)
+                del self._unpinned[key]
+                self._hot[key] = size
+                self._pinned_bytes += size
+                self._promotions += 1
+            else:
+                self._unpinned[key] = seen or demand
+                self._unpinned.move_to_end(key)
+            return
         if self._eviction_policy == "pinned_fraction":
             if key not in self._pinned_keys:
                 self._unpinned[key] = None
@@ -586,6 +647,7 @@ class PackedStreamHostCache:
         read: Callable[[tuple[int, ...]], Iterator[tuple[int, Any]]],
     ) -> dict[int, Any]:
         """Claim all misses atomically. Complete owned reads before waiting on any peer."""
+        speculative = self._hot is not None and self._prefetching.get()
         ready = {}
         joined = {}
         owned = []
@@ -627,11 +689,11 @@ class PackedStreamHostCache:
                             start, rows = runs.popleft()
                             indices = range(start, start + len(rows))
                             group = tuple(keys[index] for index in indices)
-                            values = self.admit_run(group, rows, speculative=False, generation=generation)
+                            values = self.admit_run(group, rows, speculative=speculative, generation=generation)
                             fetched.update(zip(indices, values, strict=True))
                     else:
                         for index, tensor in fetched.items():
-                            self.put(keys[index], (tensor,))
+                            self.put(keys[index], (tensor,), speculative=speculative)
                     flight.set_result(fetched)
                 ready.update(fetched)
             except BaseException as exc:
@@ -675,7 +737,8 @@ class PackedStreamHostCache:
                 stats["miss_bytes"] += max(0, int(miss_bytes))
                 return None
             self._entries.move_to_end(key)
-            self._touch(key)
+            if self._hot is None or not self._prefetching.get():
+                self._touch(key)
             tensors, nbytes = entry
             self._hits += 1
             self._hit_bytes += int(nbytes)
@@ -739,7 +802,7 @@ class PackedStreamHostCache:
                     self._scan_rejections += 1
                     return False
                 del self._ghost_history[key]
-            if self._eviction_policy == "pinned_fraction" or (
+            if self._eviction_policy in {"pinned_fraction", "hot_scales"} or (
                 self._eviction_policy == "schedule_opt" and (self._explicit_schedule or self._layer_schedule)
             ):
                 admitted = self._put_with_policy(key, value, nbytes, speculative=speculative)
@@ -828,7 +891,7 @@ class PackedStreamHostCache:
         if needed > 0:
             optimize = self._eviction_policy == "schedule_opt"
             new_distance = self._next_use_distance(key) if optimize else 0
-            with self._candidates(optimize) as candidates:
+            with self._candidates(optimize, speculative=speculative) as candidates:
                 for victim in self._prefer_device_copies(candidates, speculative=speculative):
                     if speculative and victim[1] in self._active_fields:
                         self._reservation_skips += 1
@@ -859,6 +922,9 @@ class PackedStreamHostCache:
             self._evicted_bytes += evicted_bytes
             if self._scan_resistant:
                 self._record_ghost(victim)
+        if self._hot is not None and key in self._hot:
+            self._pinned_bytes -= self._hot.pop(key)
+            self._unpinned[key] = True
         if pinned:
             self._pinned_bytes += nbytes - previous_bytes
         elif (
@@ -869,14 +935,22 @@ class PackedStreamHostCache:
             self._pinned_bytes += nbytes
         self._entries[key] = (value, nbytes)
         self._entries.move_to_end(key)
-        self._touch(key)
+        self._touch(key, demand=not speculative)
         self._resident_bytes += nbytes - previous_bytes
         self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
         return True
 
     @contextmanager
-    def _candidates(self, optimize: bool) -> Iterator[Iterator[PackedStreamCacheKey]]:
+    def _candidates(self, optimize: bool, *, speculative=False) -> Iterator[Iterator[PackedStreamCacheKey]]:
         if not optimize:
+            if self._hot is not None:
+                protected = () if speculative else self._hot
+                if not self._tail_protected_keys:
+                    yield chain(self._unpinned, protected)
+                else:
+                    yield (key for tail in (False, True) for key in chain(self._unpinned, protected)
+                           if (key in self._tail_protected_keys) == tail)
+                return
             if not self._tail_protected_keys:
                 yield iter(self._unpinned)
             else:
@@ -913,6 +987,8 @@ class PackedStreamHostCache:
             if self._slabs:
                 self._slabs.clear()
             self._unpinned.clear()
+            if self._hot is not None:
+                self._hot.clear()
             self._resident_bytes = 0
             self._pinned_keys.clear()
             self._pinned_bytes = 0
@@ -998,6 +1074,9 @@ class PackedStreamHostCache:
             if self._feedback is not None:
                 stats.update(self._feedback.snapshot())
             if self._eviction_policy != "lru":
+                if self._hot is not None:
+                    stats.update(cache_hot_scale_rows=len(self._hot), cache_scale_promotions=self._promotions,
+                                 cache_scale_demotions=self._demotions)
                 if self._layer_schedule:
                     stats["cache_scheduled_fields"] = len(self._layer_schedule)
                 stats.update(

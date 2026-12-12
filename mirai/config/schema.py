@@ -1072,9 +1072,9 @@ class MemoryConfig:
                 "packed_stream_backend='direct_io' or 'io_uring'."
             )
         eviction = str(self.packed_stream_cache_eviction).strip().lower()
-        if eviction not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant"}:
+        if eviction not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant", "hot_scales"}:
             raise ConfigError(
-                "memory.packed_stream_cache_eviction must be lru, pinned_fraction, schedule_opt or scan_resistant."
+                "memory.packed_stream_cache_eviction must be lru, pinned_fraction, schedule_opt, hot_scales or scan_resistant."
             )
         self.packed_stream_cache_eviction = eviction
         if type(self.packed_stream_share_host_runs) is not bool or (
@@ -1091,11 +1091,13 @@ class MemoryConfig:
         if not math.isfinite(fraction) or not 0.0 <= fraction <= 1.0:
             raise ConfigError("memory.packed_stream_cache_pinned_fraction must be finite and in [0, 1].")
         self.packed_stream_cache_pinned_fraction = fraction
-        if fraction > 0.0 and eviction != "pinned_fraction":
+        if fraction > 0.0 and eviction not in {"pinned_fraction", "hot_scales"}:
             raise ConfigError(
                 "memory.packed_stream_cache_pinned_fraction requires "
-                "memory.packed_stream_cache_eviction='pinned_fraction'."
+                "memory.packed_stream_cache_eviction='pinned_fraction' or 'hot_scales'."
             )
+        if eviction == "hot_scales" and fraction <= 0.0:
+            raise ConfigError("memory.packed_stream_cache_pinned_fraction must be positive for hot_scales.")
         if eviction == "pinned_fraction" and fraction <= 0.0:
             raise ConfigError(
                 "memory.packed_stream_cache_pinned_fraction must be > 0 when "
@@ -4894,7 +4896,7 @@ class TrainingConfig:
             ):
                 raise ConfigError(
                     "training.layerwise_joint_host_budget_gib requires stream_disk with a positive "
-                    "host-backed LRU, scan_resistant or schedule_opt packed cache."
+                    "host-backed LRU, scan_resistant, hot_scales or schedule_opt packed cache."
                 )
             if training.layerwise_microbatch_window > 0 and not (
                 1 <= training.layerwise_microbatch_window <= training.gradient_accumulation

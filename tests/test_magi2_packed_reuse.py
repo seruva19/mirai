@@ -1477,6 +1477,90 @@ def test_warm_reads_recheck_demand_and_generation_between_waves(tmp_path, monkey
             assert reader.snapshot()["read_bytes"] == 256
 
 
+def test_hot_scales_survive_code_sweeps_and_respect_budget_changes(tmp_path):
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "weights.safetensors"
+    save_file({"codes": source, "scales": source.clone()}, path)
+
+    def execute(policy):
+        with StreamingPackedTensorMapping(
+            path, cache_capacity_bytes=128, cache_expert_slices=True, share_host_runs=True,
+            cache_eviction=policy, cache_pinned_fraction=0.5, scale_fields=("scales",),
+        ) as reader:
+            def demand(key, ids):
+                assert torch.equal(reader.get_slices_to_device(key, ids, device="cpu"), source[ids])
+
+            assert reader.warm_expert_cache({"scales": (0, 1)})
+            reader._warm_future.result(timeout=5)
+            demand("scales", [0, 1])
+            assert reader.snapshot().get("cache_pinned_bytes", 0) == 0
+            demand("scales", [0, 1])
+            for index in range(8):
+                demand("codes", [index])
+                demand("codes", [index])
+            before = reader.snapshot()["read_bytes"]
+            demand("scales", [1, 0])
+            extra = reader.snapshot()["read_bytes"] - before
+            if policy == "hot_scales":
+                stats = reader.snapshot()
+                assert stats["cache_pinned_bytes"] == 64
+                assert stats["cache_hot_scale_rows"] == stats["cache_scale_promotions"] == 2
+                demand("scales", [2])
+                demand("scales", [2])
+                assert reader.snapshot()["cache_scale_demotions"] == 1
+                reader.limit_weight_cache(64)
+                assert reader.snapshot()["cache_pinned_bytes"] == 32
+                assert reader.snapshot()["cache_resident_bytes"] == 64
+                reader.limit_weight_cache(0)
+                assert reader.snapshot()["cache_pinned_bytes"] == reader.snapshot()["cache_hot_scale_rows"] == 0
+                reader.limit_weight_cache(None)
+                demand("scales", [3])
+                demand("scales", [3])
+                assert reader.snapshot()["cache_hot_scale_rows"] == 1
+                reader.invalidate_cache()
+                assert reader.snapshot()["cache_pinned_bytes"] == reader.snapshot()["cache_hot_scale_rows"] == 0
+            return extra
+
+    assert execute("lru") == 64
+    assert execute("hot_scales") == 0
+
+
+def test_unused_ring_prefetch_does_not_promote_scale_rows(tmp_path):
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "weights.safetensors"
+    save_file({"s": source}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=128, cache_expert_slices=True, prefetch_depth=2,
+        cache_eviction="hot_scales", cache_pinned_fraction=0.5, scale_fields=("s",),
+    ) as reader:
+        for _ in range(2):
+            assert reader.prefetch_slices_to_device("s", [0], device="cpu")
+            reader._prefetch.discard_many(tuple(reader._prefetch._entries))
+        assert reader.snapshot()["cache_hot_scale_rows"] == 0
+        for expected in [0, 1]:
+            assert reader.prefetch_slices_to_device("s", [0, 0], device="cpu")
+            assert torch.equal(reader.get_slices_to_device("s", [0, 0], device="cpu"), source[[0, 0]])
+            assert reader.snapshot()["cache_hot_scale_rows"] == expected
+
+
+def test_hot_scale_reservation_yields_to_demand_but_not_speculation():
+    cache = PackedStreamHostCache(64, eviction_policy="hot_scales", pinned_fraction=1, scale_fields=("s",))
+    hot = ("slice", "s", (1,))
+    cold = ("slice", "codes", (0,))
+    row = torch.arange(8, dtype=torch.float32)
+    assert cache.put(hot, (row,))
+    assert cache.get(hot) is not None
+    assert cache.snapshot()["cache_hot_scale_rows"] == 1
+    large = torch.zeros(16, dtype=torch.float32)
+    assert not cache.put(cold, (large,), speculative=True)
+    with cache.reservation((hot,)):
+        assert not cache.put(cold, (large,))
+    assert cache.contains(hot)
+    assert cache.put(cold, (large,))
+    assert not cache.contains(hot)
+    assert cache.snapshot()["cache_pinned_bytes"] == 0
+
+
 def _check_host_row_storage(cache, source):
     sizes = {}
     for (_, _, (index,)), ((row,), size) in cache._entries.items():

@@ -2098,6 +2098,13 @@ class ConfigTests(unittest.TestCase):
             "packed_stream_cache_gib": 1.0, "packed_stream_cache_eviction": "SCAN_RESISTANT",
         }})
         self.assertEqual(scan.memory.packed_stream_cache_eviction, "scan_resistant")
+        hot = {"weight_residency_strategy": "stream_disk", "packed_stream_cache_gib": 1.0,
+               "packed_stream_cache_eviction": "HOT_SCALES", "packed_stream_cache_pinned_fraction": 0.125}
+        self.assertEqual(TrainingConfig.from_dict({"memory": hot}).memory.packed_stream_cache_eviction, "hot_scales")
+        for override in ({"packed_stream_cache_gib": 0}, {"packed_stream_cache_pinned_fraction": 0},
+                         {"packed_stream_backend": "gds"}):
+            with self.assertRaises(ConfigError):
+                TrainingConfig.from_dict({"memory": {**hot, **override}})
 
     def test_shared_runs_require_a_host_disk_cache(self):
         memory = {"weight_residency_strategy": "stream_disk", "packed_stream_cache_gib": 1.0,

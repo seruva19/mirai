@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .packed_stream_layout import PackedTensorRegion
-from .packed_trace import _request, _row_observer, _run_read, _traffic, _upload, trace_prefetch
+from .packed_trace import _request, _row_observer, _run_read, _traffic, _upload
 from .packed_stream_layout import load_packed_regions
 from .packed_stream_layout import load_packed_shard_replicas
 from .packed_stream_layout import load_replica_io_plan
@@ -468,6 +468,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         persistent_wave_arena: bool = False,
         zero_copy_reads: bool = False,
         cache_eviction: str = "lru",
+        scale_fields: Sequence[str] = (),
         cache_pinned_fraction: float = 0.0,
         cache_scan_resistant: bool = False,
         lossless_pages: bool = False,
@@ -515,12 +516,15 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._cache = PackedStreamHostCache(
             cache_capacity_bytes,
             eviction_policy=cache_eviction,
+            scale_fields=scale_fields,
             pinned_fraction=cache_pinned_fraction,
             scan_resistant=cache_scan_resistant,
             exclusive_vram=cache_exclusive_vram,
             share_runs=share_host_runs,
             adaptive_backward=adaptive_backward,
         )
+        if cache_eviction == "hot_scales":
+            self._scale_cache = self._cache
         if staging_capacity_bytes is not None and (staging_capacity_bytes < 0 or self._backend == "gds"):
             raise ValueError("Packed staging capacity requires a nonnegative host-backed buffer budget.")
         self._staging_capacity_bytes = staging_capacity_bytes
@@ -1233,8 +1237,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             return super().prefetch_slices_to_device(key, indices, device=device, dtype=dtype, lookahead=lookahead)
         return self._prefetch.submit(
             packed_prefetch_identity(str(key), requested, device=target, dtype=None),
-            trace_prefetch(
-                self, str(key), requested, target,
+            self._prefetch_loader(
+                str(key), requested, target,
                 lambda: self._load_prefetched_slot(str(key), region, requested, target, nbytes),
             ),
             discard=lambda transfer: transfer.release() if transfer is not None else None,

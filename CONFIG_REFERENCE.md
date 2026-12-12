@@ -7171,7 +7171,15 @@ With `direct_io` and no active host cache, contiguous aligned CUDA requests can 
 
 - **Type:** str
 - **Default:** `"lru"`
-- **Allowed / range:** `lru`, `pinned_fraction`, `schedule_opt`, `scan_resistant`; case-insensitive and normalized to lowercase. Values other than `lru` require `packed_stream_cache_gib > 0` and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+- **Allowed / range:** `lru`, `pinned_fraction`, `schedule_opt`, `scan_resistant`, `hot_scales`; case-insensitive and normalized to lowercase. Values other than `lru` require `packed_stream_cache_gib > 0` and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+
+`hot_scales` protects frequently used MAGI-2 Preview quantization metadata
+against scans of larger weight tensors. It requires separately stored scale
+fields. A second demand for a resident scale or NF4 offset row promotes it.
+A warm-up alone does not count. The protected queue uses LRU within
+`packed_stream_cache_pinned_fraction` of the current cache budget. Required
+reads and budget reductions can reclaim protected entries. Monitor
+`cache_hot_scale_rows`, `cache_scale_promotions` and `cache_scale_demotions`.
 
 `scan_resistant` uses LRU with a bounded history of skipped or evicted keys.
 Under pressure, a new key needs a repeated demand before admission.
@@ -7203,7 +7211,7 @@ incompatible or damaged pages raise an error. See the [preparation procedure](mo
 
 - **Type:** float
 - **Default:** `0.0`
-- **Allowed / range:** finite value in `[0, 1]`; boolean values are rejected. Positive values require `packed_stream_cache_eviction="pinned_fraction"`, and `pinned_fraction` eviction requires a positive value
+- **Allowed / range:** finite value in `[0, 1]`; boolean values are rejected. Set a positive value for `pinned_fraction` or `hot_scales` eviction and zero for other policies.
 
 Fraction of the packed-stream host cache capacity available to pinned entries. `0.0` disables pinned reservation. The limit is cache-internal accounting, not an additional host-memory reservation.
 

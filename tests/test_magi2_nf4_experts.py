@@ -2586,7 +2586,8 @@ def test_ready_segments_restore_native_output_and_backward_order(tmp_path, monke
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_shared_host_runs_preserve_expert_training_and_replay(tmp_path, device):
+@pytest.mark.parametrize("hot_scales", [False, True])
+def test_shared_host_runs_preserve_expert_training_and_replay(tmp_path, device, hot_scales):
     from types import SimpleNamespace
 
     if device == "cuda" and not torch.cuda.is_available():
@@ -2604,6 +2605,8 @@ def test_shared_host_runs_preserve_expert_training_and_replay(tmp_path, device):
         pipeline._expert_stores = load_magi2_nf4_packed_state(
             path, pipeline.transformer, blocksize=64, quant_format="fp8", range_read_backend="staged",
             stream_cache_bytes=16 << 20, stream_share_host_runs=shared,
+            stream_cache_eviction="hot_scales" if shared and hot_scales else "lru",
+            stream_cache_pinned_fraction=0.25 if shared and hot_scales else 0,
         )
         store = pipeline._expert_stores["mlp.moe_mlp"]
         store.set_expert_weight_access_policy(expert_weight_access="active_group_dequant", expert_dequant_chunk_size=8)
@@ -2636,6 +2639,9 @@ def test_shared_host_runs_preserve_expert_training_and_replay(tmp_path, device):
             assert reader.snapshot()["read_bytes"] == warmed
             if shared:
                 assert reader.snapshot()["cache_shared_run_bytes"] > 0
+                if hot_scales:
+                    assert reader.snapshot()["cache_hot_scale_rows"] > 0
+                    assert all(key[1].endswith("_scales") for key in reader._cache._hot)
             else:
                 assert reader._cache._slabs is None and "cache_shared_rows" not in reader.snapshot()
             return result, loss, *gradients

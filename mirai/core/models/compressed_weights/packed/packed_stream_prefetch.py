@@ -481,6 +481,12 @@ class PackedStreamPrefetchHost:
     """Request-consumption contract mixed into the packed stream mapping."""
 
     _prefetch: PackedStreamPrefetchRing | None
+    _scale_cache = None
+
+    def _prefetch_loader(self, key, requested, target, loader):
+        if self._scale_cache is not None:
+            loader = self._scale_cache.speculative_loader(loader)
+        return trace_prefetch(self, key, requested, target, loader)
 
     def _union_covers(self, key, indices, device):
         fields = _layer_fields.get()
@@ -523,9 +529,13 @@ class PackedStreamPrefetchHost:
                 if field is not None:
                     selected = field.select(requested)
                     if selected is not None:
+                        if self._scale_cache is not None:
+                            self._scale_cache.consume_prefetch(str(key), requested)
                         yield selected
                         return
             found, value = self._prefetch.take(identity)
+            if found and value is not None and self._scale_cache is not None:
+                self._scale_cache.consume_prefetch(str(key), requested)
         if not found or value is None:
             if on_miss is not None:
                 yield on_miss(str(key), requested), True
@@ -566,8 +576,8 @@ class PackedStreamPrefetchHost:
         )
         return self._prefetch.submit(
             identity,
-            trace_prefetch(
-                self, str(key), requested, target,
+            self._prefetch_loader(
+                str(key), requested, target,
                 lambda: self._get_slices_to_device_now(str(key), requested, device=target, dtype=dtype),
             ),
             lookahead=lookahead,
