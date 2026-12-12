@@ -30,6 +30,8 @@ class _Magi2PrologueState:
     audio_tensor: torch.Tensor
     timestep_tensor: torch.Tensor
     routing_signatures: dict[str, Any] = field(default_factory=dict)
+    probe_context: tuple[torch.Tensor, torch.Tensor] | None = None
+    probe_samples: dict[int, tuple[torch.Tensor, int | torch.Tensor]] = field(default_factory=dict)
 
 
 class _PreparedStrategyProxy:
@@ -363,6 +365,10 @@ class Magi2LayerwiseAdapter:
             audio_tensor=audio,
             timestep_tensor=timestep,
         )
+        if not requires_grad and getattr(self.pipeline, "_expert_contextual_lookahead", False):
+            from .expert_lookahead import _sample_context
+
+            state.probe_context = _sample_context(dispatcher, packed[1], packed[2], timestep, varlen.cu_seqlens_q)
         if not requires_grad and self.has_trainable_prologue():
             self._prologue_states[id(batch)].append(state)
         return x, state
@@ -396,6 +402,25 @@ class Magi2LayerwiseAdapter:
         if silence:
             observer.set_enabled(False)
         try:
+            if record_routing and getattr(self.pipeline, "_expert_contextual_lookahead", False):
+                runtime = self.pipeline._training_prefetch_runtime
+                samples = cond_state.probe_samples
+                early = samples.pop(layer_idx, None)
+                runtime.forecast(layer_idx, hidden, cond_state.probe_context, samples)
+                if early is not None:
+                    experts = layer.mlp.moe_mlp
+                    prior = getattr(experts, "_mirai_router_logits_observer", None)
+                    saved_logits_observers.append((experts, prior))
+
+                    def observe_probe(logits):
+                        if prior is not None:
+                            prior(logits)
+                        if experts.training:
+                            runtime.update_probe(layer_idx, early, logits)
+
+                    experts._mirai_router_logits_observer = observe_probe
+                if layer_idx + 1 == len(self.pipeline.transformer.block.layers):
+                    cond_state.probe_context = None
             if record_routing and moe_modules:
                 for mod in moe_modules:
                     prev_obs = getattr(mod, "_mirai_expert_selection_observer", None)

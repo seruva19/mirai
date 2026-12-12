@@ -3029,6 +3029,75 @@ def test_magi2_lookahead_warms_future_hosts_without_changing_routes(
         reader.close()
 
 
+def test_contextual_layerwise_probe_keeps_microbatches_separate_and_skips_replay(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.expert_lookahead import attach_magi2_training_prefetch
+    from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config_mhc = SimpleNamespace(num_stream=1)
+            self.mlp = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32)).mlp
+
+        def forward(self, rows, *_):
+            scores, _ = self.mlp.moe_mlp._route(rows)
+            return rows * scores[:, :, 0].T.unsqueeze(2)
+
+    def model():
+        root = torch.nn.Module()
+        root.pre_adapter = torch.nn.Identity()
+        root.block = torch.nn.Module()
+        root.block.layers = torch.nn.ModuleList([Layer(), Layer()])
+        return root
+
+    source = model()
+    quantize_magi2_experts_in_place(source, quant_format="fp8")
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source)
+    target = model()
+    stores = load_magi2_nf4_packed_state(
+        path, target, blocksize=64, quant_format="fp8", range_read_backend="staged", stream_cache_bytes=16 << 20,
+    )
+    with next(iter(stores.values()))._packed_range_reader.reader:
+        runtime = attach_magi2_training_prefetch(target, online_rank=4, contextual=True)
+        pipeline = SimpleNamespace(transformer=target, _expert_stores=stores, _expert_contextual_lookahead=True,
+                                   _training_prefetch_runtime=runtime)
+        trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(noise_offset=0)))
+        adapter = Magi2LayerwiseAdapter(pipeline, trainer)
+        inputs = [torch.randn(n, 2, 128, requires_grad=True) for n in (3, 5)]
+        conditions = [
+            SimpleNamespace(rope=None, varlen=None, dispatcher=None, cp_split_sizes=None, probe_samples={},
+                            probe_context=(torch.arange(len(x)), torch.full((len(x), 8), float(i))))
+            for i, x in enumerate(inputs)
+        ]
+        observed = []
+        update = runtime.update_probe
+
+        def record(index, early, logits):
+            observed.append(early[0])
+            return update(index, early, logits)
+
+        monkeypatch.setattr(runtime, "update_probe", record)
+        with torch.no_grad():
+            for x, condition in zip(inputs, conditions, strict=True):
+                adapter.forward_layer(0, x, condition, record_routing=True)
+        for i in (1, 0):
+            x, condition = inputs[i], conditions[i]
+            with torch.no_grad():
+                actual, route = adapter.forward_layer(1, x, condition, record_routing=True)
+            assert condition.probe_context is None and not condition.probe_samples
+            torch.testing.assert_close(observed[-1][:, :256], x.flatten(1), atol=0, rtol=0)
+            assert not observed[-1].requires_grad and (observed[-1][:, 256:] == i).all()
+            replay, _ = adapter.forward_layer(1, x, condition, replay_routing=route)
+            expected = source.block.layers[1](x)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            torch.testing.assert_close(torch.autograd.grad(replay.sum(), x)[0],
+                                       torch.autograd.grad(expected.sum(), x)[0], atol=0, rtol=0)
+        assert len(observed) == runtime.snapshot()["online"][1]["online_updates"] == 2
+        runtime.detach()
+
+
 @pytest.mark.parametrize("policy", ["first_use", "mass", "physical", "page_value", "coactivation"])
 def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path, policy):
     from types import SimpleNamespace

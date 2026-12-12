@@ -7257,8 +7257,9 @@ MAGI-2 Preview can enable `family_params.expert_contextual_lookahead = true`
 (default false) with positive rank. During ordinary training forwards the
 probe adds the clip timestep, original modality and normalized grid position
 to sampled residuals. The model's dispatcher aligns samples with target router
-logits. This hook does not run in the separate layerwise loop. Probe loss
-is transferred to the host only when requesting diagnostics.
+logits. Layerwise training keeps one detached sample per microbatch and
+updates the probe only on the original forward. Probe loss is transferred
+to the host only when requesting diagnostics.
 
 ### `packed_bitplane_streaming`
 

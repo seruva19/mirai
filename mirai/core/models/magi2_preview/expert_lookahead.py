@@ -232,13 +232,17 @@ class Magi2TrainingPrefetchRuntime:
             self._metadata = None
 
     def observe_layer_input(self, index: int, hidden) -> None:
-        if not self._step_active or not self.online_rank or hidden.shape[0] == 0 or index + 1 >= len(self.layers):
+        if self._step_active:
+            self.forecast(index, hidden, self._context, self._early_inputs)
+
+    def forecast(self, index, hidden, sampled_context, early_inputs):
+        if not self.online_rank or hidden.shape[0] == 0 or index + 1 >= len(self.layers):
             return
         streams = self.layers[index].config_mhc.num_stream
         if self.contextual:
-            if self._context is None:
+            if sampled_context is None:
                 return
-            stride, context = self._context
+            stride, context = sampled_context
             residual = hidden.detach().index_select(0, stride).reshape(len(stride), streams, -1).mean(dim=1)
             sample = torch.cat((residual.float(), context), dim=1)
         else:
@@ -248,7 +252,7 @@ class Magi2TrainingPrefetchRuntime:
         probe = self.probes.get(target_layer)
         if experts is None or probe is None or sample.shape[-1] != probe.d_model:
             return
-        self._early_inputs[target_layer] = (sample, stride)
+        early_inputs[target_layer] = (sample, stride)
         if not probe.has_updates:
             return
         store = magi2_expert_store(experts)
@@ -288,6 +292,10 @@ class Magi2TrainingPrefetchRuntime:
         early_pair = self._early_inputs.pop(block_index, None)
         if target is None or early_pair is None:
             return
+        self.update_probe(block_index, early_pair, target)
+
+    def update_probe(self, block_index, early_pair, target):
+        probe = self.probes[block_index]
         early, stride = early_pair
         target_rows = target.detach().permute(1, 0, 2)
         target_rows = target_rows.index_select(0, stride) if self.contextual else target_rows[::stride]
