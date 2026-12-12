@@ -21,7 +21,7 @@ class BackwardExpertOraclePrefetcher:
     """Prefetch exact experts recorded on forward when backward reaches a layer."""
 
     def __init__(
-        self, reader: Any, *, depth: int = 2, max_experts_per_layer: int | None = None
+        self, reader: Any, *, depth: int = 2, max_experts_per_layer: int | None = None, budget_bytes: int = 0
     ) -> None:
         depth = int(depth)
         if not 0 <= depth <= 4:
@@ -31,6 +31,11 @@ class BackwardExpertOraclePrefetcher:
         self.reader = reader
         self.depth = depth
         self.max_experts_per_layer = max_experts_per_layer
+        if type(budget_bytes) is not int or budget_bytes < 0 or (
+            budget_bytes and (max_experts_per_layer is not None or not callable(getattr(reader, "warm_backward_layers", None)))
+        ):
+            raise ValueError("A byte budget requires a bundled backward reader and no count limit.")
+        self.budget_bytes = budget_bytes
         self._records: dict[int, dict[str, tuple[int, ...]]] = {}
         self._handles: list[Any] = []
         self._prefetches = 0
@@ -62,11 +67,17 @@ class BackwardExpertOraclePrefetcher:
             return
         with self._lock:
             layers = range(layer_index - 1, max(-1, layer_index - self.depth - 1), -1)
+            if self.budget_bytes:
+                bundles = [self._records[i] for i in layers if i in self._records]
             requests: dict[str, set[int]] = {}
-            for target in layers:
+            for target in (() if self.budget_bytes else layers):
                 for key, ids in self._records.get(target, {}).items():
                     ids_set = requests.setdefault(key, set())
                     ids_set.update(ids)
+        if self.budget_bytes:
+            if bundles:
+                self.reader.warm_backward_layers(bundles, budget_bytes=self.budget_bytes, on_accept=self._accepted)
+            return
         if not requests:
             return
         normalized: dict[str, tuple[int, ...]] = {}
@@ -76,9 +87,12 @@ class BackwardExpertOraclePrefetcher:
                 selected = selected[: self.max_experts_per_layer]
             normalized[key] = tuple(selected)
         if self.reader.warm_expert_cache(normalized):
-            with self._lock:
-                self._prefetches += 1
-                self._prefetch_experts += sum(len(ids) for ids in normalized.values())
+            self._accepted(normalized)
+
+    def _accepted(self, requests):
+        with self._lock:
+            self._prefetches += 1
+            self._prefetch_experts += sum(len(ids) for ids in requests.values())
 
     def reset(self) -> None:
         with self._lock:

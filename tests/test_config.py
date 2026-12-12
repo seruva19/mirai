@@ -2084,6 +2084,15 @@ class ConfigTests(unittest.TestCase):
         }})
         self.assertEqual(scan.memory.packed_stream_cache_eviction, "scan_resistant")
 
+    def test_backward_budget_requires_active_oracle(self):
+        memory = {"weight_residency_strategy": "stream_disk", "packed_stream_cache_gib": 1.0,
+                  "packed_stream_backward_oracle_depth": 2, "packed_stream_backward_budget_mib": 64}
+        self.assertEqual(TrainingConfig.from_dict({"memory": memory}).memory.packed_stream_backward_budget_mib, 64)
+        for override in ({"packed_stream_backward_oracle_depth": 0}, {"packed_stream_backward_budget_mib": -1},
+                         {"packed_stream_backward_budget_mib": True}):
+            with self.assertRaisesRegex(ConfigError, "packed_stream_backward_budget_mib"):
+                TrainingConfig.from_dict({"memory": {**memory, **override}})
+
     def test_packed_stream_optional_memory_keys_fail_closed(self) -> None:
         invalid_cases = (
             ({"packed_stream_overlap_telemetry": "true"}, "packed_stream_overlap_telemetry"),

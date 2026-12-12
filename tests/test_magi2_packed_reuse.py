@@ -378,6 +378,30 @@ def test_async_warm_stages_shared_ids_once(tmp_path, monkeypatch):
         assert len(streams) == 1
 
 
+def test_backward_byte_limit_prices_variable_fields_and_prioritizes_nearest(tmp_path):
+    from mirai.core.moe.runtime.training_prefetch import BackwardExpertOraclePrefetcher
+
+    path = tmp_path / "variable.safetensors"
+    save_file({
+        "near": torch.zeros((100, 4), dtype=torch.uint8),
+        "scale": torch.zeros((100, 1), dtype=torch.float32),
+        "far": torch.zeros((100, 1), dtype=torch.uint8),
+    }, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=4096, cache_expert_slices=True) as reader:
+        oracle = BackwardExpertOraclePrefetcher(reader, depth=2, budget_bytes=65 * 8 + 1)
+        oracle.record(0, {"far": [1, 2]})
+        oracle.record(1, {"near": range(100), "scale": range(100)})
+        oracle._prefetch_for_backward(2)
+        reader._warm_future.result(timeout=5)
+        assert oracle.snapshot()["oracle_prefetch_experts"] == 131
+        assert reader.snapshot()["cache_entries"] == 131
+        for field in ("near", "scale"):
+            assert reader._cache.contains(("slice", field, (64,)))
+            assert not reader._cache.contains(("slice", field, (65,)))
+        assert reader._cache.contains(("slice", "far", (1,)))
+        assert not reader.warm_backward_layers([{"near": [70], "scale": [70]}], budget_bytes=7)
+
+
 def test_oracle_warms_complete_bundles_within_cache_share(tmp_path):
     from mirai.core.training.runtime.layerwise_microbatch import RoutingRecord, build_backward_oracle_plan
 

@@ -8931,11 +8931,13 @@
       ],
       "config_keys": [
         "memory.packed_stream_backward_oracle_depth",
+        "memory.packed_stream_backward_budget_mib",
         "memory.packed_stream_timestep_warmup_bins",
         "memory.packed_stream_online_lookahead_rank"
       ],
       "disabled_config": {
         "memory.packed_stream_backward_oracle_depth": 0,
+        "memory.packed_stream_backward_budget_mib": 0,
         "memory.packed_stream_timestep_warmup_bins": 0,
         "memory.packed_stream_online_lookahead_rank": 0
       },

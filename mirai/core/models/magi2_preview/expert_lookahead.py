@@ -102,7 +102,8 @@ def _stream_sample(hidden, streams):
 class Magi2TrainingPrefetchRuntime:
     """Family adapter for the model-agnostic packed-stream training prefetchers."""
 
-    def __init__(self, transformer, *, oracle_depth: int, timestep_bins: int, online_rank: int) -> None:
+    def __init__(self, transformer, *, oracle_depth: int, timestep_bins: int, online_rank: int,
+                 oracle_bytes: int = 0) -> None:
         from mirai.core.moe.runtime.training_prefetch import (
             BackwardExpertOraclePrefetcher,
             OnlineLookaheadRouterProbe,
@@ -131,7 +132,10 @@ class Magi2TrainingPrefetchRuntime:
         if self.reader is None:
             raise ValueError("MAGI-2 training prefetch requires packed range-backed expert stores.")
         self.oracle = (
-            BackwardExpertOraclePrefetcher(self.reader, depth=oracle_depth, max_experts_per_layer=64)
+            BackwardExpertOraclePrefetcher(
+                self.reader, depth=oracle_depth, budget_bytes=oracle_bytes,
+                max_experts_per_layer=None if oracle_bytes else 64,
+            )
             if oracle_depth else None
         )
         self.planner = TimestepExpertWarmupPlanner(num_bins=timestep_bins) if timestep_bins else None
@@ -220,7 +224,7 @@ class Magi2TrainingPrefetchRuntime:
             if self.planner is not None:
                 self._captured.update(self._requests_for_ids(view, store, ids))
             if self.oracle is not None:
-                selected = _bounded_head_ids(ids, experts.num_experts, 64)
+                selected = ids if self.oracle.budget_bytes else _bounded_head_ids(ids, experts.num_experts, 64)
                 self.oracle.record(moe_index, self._requests_for_ids(view, store, selected))
         probe = self.probes.get(block_index)
         if probe is None or not torch.is_grad_enabled() or not experts.training:
@@ -290,8 +294,9 @@ class Magi2TrainingPrefetchRuntime:
 
 
 def attach_magi2_training_prefetch(
-    transformer, *, oracle_depth: int = 0, timestep_bins: int = 0, online_rank: int = 0
+    transformer, *, oracle_depth: int = 0, timestep_bins: int = 0, online_rank: int = 0, oracle_bytes: int = 0
 ) -> Magi2TrainingPrefetchRuntime:
     return Magi2TrainingPrefetchRuntime(
         transformer, oracle_depth=oracle_depth, timestep_bins=timestep_bins, online_rank=online_rank,
+        oracle_bytes=oracle_bytes,
     )

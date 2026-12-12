@@ -928,6 +928,7 @@ class MemoryConfig:
     packed_stream_cache_pinned_fraction: float = 0.0
     packed_stream_prefetch_depth: int = 0
     packed_stream_backward_oracle_depth: int = 0
+    packed_stream_backward_budget_mib: int = 0
     packed_stream_timestep_warmup_bins: int = 0
     packed_stream_online_lookahead_rank: int = 0
     packed_bitplane_streaming: bool = False
@@ -1117,6 +1118,7 @@ class MemoryConfig:
             raise ConfigError("memory.unified_paged_vram_pool requires a positive unified_paged_vram_pool_gib.")
         for field_name in (
             "packed_stream_backward_oracle_depth",
+            "packed_stream_backward_budget_mib",
             "packed_stream_timestep_warmup_bins",
             "packed_stream_online_lookahead_rank",
         ):
@@ -1125,6 +1127,10 @@ class MemoryConfig:
                 raise ConfigError(f"memory.{field_name} must be an integer.")
         if not 0 <= self.packed_stream_backward_oracle_depth <= 4:
             raise ConfigError("memory.packed_stream_backward_oracle_depth must be between 0 and 4.")
+        if not 0 <= self.packed_stream_backward_budget_mib < 2**43 or (
+            self.packed_stream_backward_budget_mib and not self.packed_stream_backward_oracle_depth
+        ):
+            raise ConfigError("memory.packed_stream_backward_budget_mib requires non-negative MiB and an active oracle.")
         if not 0 <= self.packed_stream_timestep_warmup_bins <= 64:
             raise ConfigError("memory.packed_stream_timestep_warmup_bins must be between 0 and 64.")
         rank = self.packed_stream_online_lookahead_rank
@@ -2414,6 +2420,7 @@ class TrainingConfig:
             "moe_device_group_offsets",
             "packed_stream_prefetch_depth",
             "packed_stream_backward_oracle_depth",
+            "packed_stream_backward_budget_mib",
             "packed_stream_timestep_warmup_bins",
             "packed_stream_online_lookahead_rank",
             "packed_bitplane_streaming",
@@ -4610,6 +4617,7 @@ class TrainingConfig:
             packed_stream_backward_oracle_depth=memory_table.get(
                 "packed_stream_backward_oracle_depth", 0
             ),
+            packed_stream_backward_budget_mib=memory_table.get("packed_stream_backward_budget_mib", 0),
             packed_stream_timestep_warmup_bins=memory_table.get(
                 "packed_stream_timestep_warmup_bins", 0
             ),

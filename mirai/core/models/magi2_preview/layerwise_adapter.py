@@ -197,7 +197,7 @@ class Magi2LayerwiseAdapter:
                         layers.append(bundles[id(view)])
                     bundles[id(view)][getattr(view, "prefix", "") + field_name] = ids
         for warm, layers in by_reader.values():
-            warm(layers)
+            warm(layers, budget_bytes=getattr(self.pipeline, "_packed_backward_bytes", 0))
 
     def _clear_layer_schedules(self) -> None:
         while self._scheduled_caches:

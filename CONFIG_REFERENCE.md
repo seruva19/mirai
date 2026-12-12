@@ -7055,6 +7055,19 @@ Experimental exact backward oracle warmup for packed expert slices, derived from
 
 MAGI-2 Preview prioritizes the nearest backward layer and shares its bounded warm-up across active physical heads. The warm-up cap applies only to speculation. All routed experts remain available on demand. In layer-wise mode, recorded unions drive a separate host warm-up over upcoming layers. It selects complete field bundles in storage order, with a logical payload ceiling of half the current host cache capacity per offer. A matching demand may wait up to 10 ms for a running read wave before checking the cache and retrying missing rows. `speculative_warm_joins` and `speculative_warm_timeouts` report waits completed and expired, independent of successful cache admission.
 
+### `packed_stream_backward_budget_mib`
+
+Non-negative integer MiB, default `0`. Requires positive
+`packed_stream_backward_oracle_depth` when enabled. On MAGI-2 Preview a
+positive value replaces the ordinary 64-ID limit with a logical byte cap
+per backward warm-up offer. Both sequential and layerwise paths also limit
+each budgeted offer to half the current host cache. The nearest layers
+consume the budget first in storage order, with all fields of each selected
+group included. A group that cannot fit is left for demand. Read alignment
+and merged gaps can increase physical bytes. For example, set
+`packed_stream_backward_budget_mib = 64` with
+`packed_stream_backward_oracle_depth = 2` under `[memory]`.
+
 ### `packed_stream_timestep_warmup_bins`
 
 - **Type:** int

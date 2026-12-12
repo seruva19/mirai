@@ -335,6 +335,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._packed_stream_backward_oracle_depth = int(
             getattr(memory_config, "packed_stream_backward_oracle_depth", 0)
         )
+        self._packed_backward_bytes = int(getattr(memory_config, "packed_stream_backward_budget_mib", 0)) << 20
         self._packed_stream_timestep_warmup_bins = int(
             getattr(memory_config, "packed_stream_timestep_warmup_bins", 0)
         )
@@ -997,6 +998,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             self._training_prefetch_runtime = attach_magi2_training_prefetch(
                 transformer,
                 oracle_depth=backward_oracle_depth,
+                oracle_bytes=getattr(self, "_packed_backward_bytes", 0),
                 timestep_bins=timestep_warmup_bins,
                 online_rank=online_lookahead_rank,
             )

@@ -1426,11 +1426,15 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def _host_expert_slice_batch(self, key, indices):
         return torch.stack(list(self._host_expert_slice_tensors(key, indices)))
 
-    def warm_backward_layers(self, layers: Sequence[Mapping[str, Sequence[int]]]) -> bool:
+    def warm_backward_layers(
+        self, layers: Sequence[Mapping[str, Sequence[int]]], *, budget_bytes: int = 0, on_accept=None,
+    ) -> bool:
         """Offer complete expert bundles nearest first, leaving half the cache for demand."""
         if not self._cache_expert_slices or not self._cache.enabled or self._gds is not None:
             return False
         remaining = self._cache.capacity_bytes // 2
+        if budget_bytes:
+            remaining = min(remaining, budget_bytes)
         requests = {}
         for fields in layers:
             if not fields:
@@ -1448,7 +1452,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             selected = groups[:count]
             requests.update(dict.fromkeys(fields, selected))
             remaining -= count * row_bytes
-        return bool(requests) and self.warm_expert_cache(requests)
+        accepted = bool(requests) and self.warm_expert_cache(requests)
+        if accepted and on_accept is not None:
+            on_accept(requests)
+        return accepted
 
     def warm_expert_cache(self, requests: Mapping[str, Sequence[int]]) -> bool:
         """Offer one bounded, best-effort batch of speculative reads."""
