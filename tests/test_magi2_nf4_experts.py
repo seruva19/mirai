@@ -3368,7 +3368,8 @@ def test_magi2_staged_layers_share_one_packed_reader(tmp_path, monkeypatch, repl
     events = []
 
     class DummyPool:
-        def __init__(self, budget):
+        def __init__(self, budget, *, slots):
+            assert (budget, slots) == (768, 3)
             events.append("allocate")
             self.pinned_bytes = budget
 
@@ -3391,10 +3392,11 @@ def test_magi2_staged_layers_share_one_packed_reader(tmp_path, monkeypatch, repl
     assert after["cache_peak_bytes"] <= 1024
     torch.testing.assert_close(overlapping[0], overlapping[2])
     reader._pin_cap_bytes = 1024
+    assert reader.reserved_host_io_bytes() == 768
     for _ in range(2):
         output, = reader._copy_staged_to_device([torch.ones(2)], "cpu", torch.float64, None)
         torch.testing.assert_close(output, torch.ones(2, dtype=torch.float64))
-    assert reader.snapshot()["pinned_peak_bytes"] == 1024
+    assert reader.snapshot()["pinned_peak_bytes"] == reader.reserved_host_io_bytes() == 768
     reader.close()
     assert reader.snapshot()["pinned_in_flight_bytes"] == 0
     assert events == ["allocate", "copy", "copy", "close"]
