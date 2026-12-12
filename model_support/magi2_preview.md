@@ -601,6 +601,9 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   segment writes its own row range directly into the final output buffer.
   This avoids a second full output allocation for concatenation in both
   forward and input-gradient projections.
+  For paired gate/up weights, Triton SwiGLU7 reads the two row slices
+  directly. Segmented recompute writes both derivatives into the paired
+  layout consumed by the input-gradient projection.
 - `family_params.expert_persistent_packed = true` runs a persistent Triton grid
   skipping empty groups; `family_params.expert_packed_graph_cache_size`
   (`1..8`) configures resident power-of-two CUDA Graph buckets (requires

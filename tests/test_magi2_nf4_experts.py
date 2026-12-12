@@ -327,6 +327,35 @@ def test_triton_swiglu7_matches_reference_output_and_gradients() -> None:
         torch.testing.assert_close(actual_grad, expected_grad, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("backend", ["torch", pytest.param("triton", marks=pytest.mark.skipif(
+    not _CUDA, reason="requires CUDA"))])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_paired_swiglu_gradient_writes_interleaved_rows(backend, dtype):
+    if backend == "triton":
+        pytest.importorskip("triton")
+    device = "cuda" if backend == "triton" else "cpu"
+    torch.manual_seed(238)
+    with torch.no_grad():
+        for rows, width in ((0, 37), (1, 128), (4113, 37)):
+            pair = torch.randn(rows, 2 * width, device=device, dtype=dtype) * 5
+            gate, up = pair.chunk(2, dim=-1)
+            grad = torch.randn(rows, width, device=device, dtype=dtype)
+            expected = torch.cat(grouped_moe._swiglu7_backward(
+                gate.contiguous(), up.contiguous(), grad, backend=backend,
+            ), dim=-1)
+            actual = grouped_moe._paired_swiglu7_backward(gate, up, grad, backend=backend)
+            assert actual.is_contiguous() and torch.equal(actual, expected)
+            if backend == "triton" and rows:
+                direct = triton_swiglu7(gate, up, output_dtype=dtype)
+                assert torch.equal(direct, triton_swiglu7(gate.contiguous(), up.contiguous(), output_dtype=dtype))
+                assert torch.equal(torch.cat(triton_swiglu7_backward(gate, up, grad), dim=-1), expected)
+                with pytest.raises(ValueError, match="overlap"):
+                    triton_swiglu7_backward(gate, up, grad, paired_out=pair)
+                out = torch.empty_like(pair)
+                triton_swiglu7_backward(gate.contiguous(), up.contiguous(), grad, paired_out=out)
+                assert torch.equal(out, expected)
+
+
 def _sorted_layout(*, groups: int, rows_per_group: list[int], columns: int, dtype: torch.dtype):
     offsets = torch.tensor(list(torch.tensor(rows_per_group).cumsum(0).tolist()), dtype=torch.int32)
     total = int(offsets[-1])
@@ -2608,7 +2637,15 @@ def test_ready_segments_restore_native_output_and_backward_order(tmp_path, monke
             assert visited[0] == (1 if window else 0)
             return result, loss, *gradients
 
-        expected = execute(0)
+        if fmt == "nf4" and autograd == "segmented_recompute":
+            def separate(gate, up, grad, *, backend):
+                return torch.cat(grouped_moe._swiglu7_backward(gate, up, grad, backend=backend), dim=-1)
+
+            with monkeypatch.context() as reference_patch:
+                reference_patch.setattr(grouped_moe, "_paired_swiglu7_backward", separate)
+                expected = execute(0)
+        else:
+            expected = execute(0)
         assert "ready_segment_bypasses" not in reader.snapshot()
         if device == "cpu":
             import threading

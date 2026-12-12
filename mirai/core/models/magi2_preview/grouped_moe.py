@@ -493,9 +493,14 @@ def _memory_bounded_swiglu7_backward(
     gate: torch.Tensor,
     up: torch.Tensor,
     grad_output: torch.Tensor,
+    *,
+    paired_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    grad_gate = torch.empty_like(gate)
-    grad_up = torch.empty_like(up)
+    if paired_out is None:
+        grad_gate = torch.empty_like(gate)
+        grad_up = torch.empty_like(up)
+    else:
+        grad_gate, grad_up = paired_out.chunk(2, dim=-1)
     gate_rows = gate.reshape(-1, int(gate.shape[-1]))
     up_rows = up.reshape_as(gate_rows)
     grad_output_rows = grad_output.reshape_as(gate_rows)
@@ -518,6 +523,14 @@ def _memory_bounded_swiglu7_backward(
     return grad_gate, grad_up
 
 
+def _triton_swiglu_inputs(gate, up):
+    from mirai.core.models.magi2_preview.triton_swiglu import _paired_input
+
+    if _paired_input(gate, up):
+        return gate, up
+    return gate.contiguous(), up.contiguous()
+
+
 def _swiglu7_forward(
     gate: torch.Tensor,
     up: torch.Tensor,
@@ -534,7 +547,7 @@ def _swiglu7_forward(
     if backend == "triton":
         from mirai.core.models.magi2_preview.triton_swiglu import triton_swiglu7
 
-        return triton_swiglu7(gate.contiguous(), up.contiguous(), output_dtype=output_dtype, out=out)
+        return triton_swiglu7(*_triton_swiglu_inputs(gate, up), output_dtype=output_dtype, out=out)
     return _memory_bounded_swiglu7(gate, up, output_dtype=output_dtype, out=out, scratch=scratch)
 
 
@@ -550,8 +563,22 @@ def _swiglu7_backward(
             triton_swiglu7_backward,
         )
 
-        return triton_swiglu7_backward(gate.contiguous(), up.contiguous(), grad_output)
+        return triton_swiglu7_backward(*_triton_swiglu_inputs(gate, up), grad_output)
     return _memory_bounded_swiglu7_backward(gate, up, grad_output)
+
+
+def _paired_swiglu7_backward(gate, up, grad_hidden, *, backend):
+    """Write both derivatives in the row layout consumed by the paired dX projection."""
+    if torch.is_grad_enabled():
+        return torch.cat(_swiglu7_backward(gate, up, grad_hidden, backend=backend), dim=-1)
+    combined = gate.new_empty((gate.shape[0], 2 * gate.shape[1]))
+    if backend == "triton":
+        from mirai.core.models.magi2_preview.triton_swiglu import triton_swiglu7_backward
+
+        triton_swiglu7_backward(*_triton_swiglu_inputs(gate, up), grad_hidden, paired_out=combined)
+    else:
+        _memory_bounded_swiglu7_backward(gate, up, grad_hidden, paired_out=combined)
+    return combined
 
 
 class _MemoryBoundedSwiGlu7(torch.autograd.Function):
@@ -1963,11 +1990,9 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                         grad_rows, w_down, local_offsets, ctx.dx_backend, boundaries=local_boundaries
                     )
                 del w_down
-                grad_gate, grad_up = _swiglu7_backward(gate, up, grad_hidden, backend=ctx.activation_backend)
-                del gate, up, grad_hidden
                 if store.has_fused_gate_up:
-                    combined = torch.cat((grad_gate, grad_up), dim=-1)
-                    del grad_gate, grad_up
+                    combined = _paired_swiglu7_backward(gate, up, grad_hidden, backend=ctx.activation_backend)
+                    del gate, up, grad_hidden
                     grad_x = _grouped_linear_dx(
                         combined,
                         w_gate_up,
@@ -1977,6 +2002,8 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                     )
                     del w_gate_up, combined
                 else:
+                    grad_gate, grad_up = _swiglu7_backward(gate, up, grad_hidden, backend=ctx.activation_backend)
+                    del gate, up, grad_hidden
                     grad_x = _grouped_linear_dx(
                         grad_gate, w_gate, local_offsets, ctx.dx_backend, boundaries=local_boundaries
                     )
@@ -2150,13 +2177,9 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
                         max_group_rows=max_group_rows,
                     )
                 del w_down
-                grad_gate, grad_up = _swiglu7_backward(
-                    gate, up, grad_hidden, backend=ctx.activation_backend
-                )
-                del gate, up, grad_hidden
                 if store.has_fused_gate_up:
-                    combined = torch.cat((grad_gate, grad_up), dim=-1)
-                    del grad_gate, grad_up
+                    combined = _paired_swiglu7_backward(gate, up, grad_hidden, backend=ctx.activation_backend)
+                    del gate, up, grad_hidden
                     grad_grouped = _segment_routed_projection(
                         combined,
                         w_gate_up.transpose(-2, -1), local_offsets,
@@ -2164,6 +2187,8 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
                     )
                     del w_gate_up, combined
                 else:
+                    grad_gate, grad_up = _swiglu7_backward(gate, up, grad_hidden, backend=ctx.activation_backend)
+                    del gate, up, grad_hidden
                     grad_grouped = _segment_routed_projection(
                         grad_gate.contiguous(), w_gate.transpose(-2, -1), local_offsets,
                         max_group_rows=max_group_rows,
