@@ -374,23 +374,45 @@ class LayerwiseBoundaryStore:
         self._pending_return: tuple[tuple[int, int], torch.Tensor, torch.cuda.Event] | None = None
         self.peak_host_bytes: int = 0
         self.current_host_bytes: int = 0
+        self.replay_host_bytes = 0
+        self.peak_replay_host_bytes = 0
+        self._replay_by_layer: dict[int, int] = {}
+
+    def retain_replay(self, layer: int, tensors) -> None:
+        """Charge retained CPU routing and RNG storage before publishing the replay record."""
+        if not self.joint_host_ram_budget_bytes:
+            return
+        size = sum(t.untyped_storage().nbytes() for t in tensors if t is not None and t.device.type == "cpu")
+        if not size:
+            return
+        if size > self.available_weight_cache_bytes():
+            raise ValueError("Layer-wise replay state exceeded the joint host RAM budget.")
+        self._notify_weight_cache_budget(prospective_host_bytes=self.current_host_bytes + size)
+        self._replay_by_layer[layer] = self._replay_by_layer.get(layer, 0) + size
+        self.replay_host_bytes += size
+        self.peak_replay_host_bytes = max(self.peak_replay_host_bytes, self.replay_host_bytes)
+
+    def release_replay(self, layer: int) -> None:
+        if size := self._replay_by_layer.pop(layer, 0):
+            self.replay_host_bytes -= size
+            self._notify_weight_cache_budget()
 
     @property
     def effective_budget_bytes(self) -> int:
         if self.joint_host_ram_budget_bytes > 0:
-            return min(self.budget_bytes, self.joint_host_ram_budget_bytes)
+            return min(self.budget_bytes, self.joint_host_ram_budget_bytes - self.replay_host_bytes)
         return self.budget_bytes
 
     def available_weight_cache_bytes(self) -> int:
         """Return remaining host RAM available for weight caching under the joint cap."""
         if self.joint_host_ram_budget_bytes <= 0:
             return 0
-        return max(0, self.joint_host_ram_budget_bytes - self.current_host_bytes)
+        return max(0, self.joint_host_ram_budget_bytes - self.current_host_bytes - self.replay_host_bytes)
 
     def _notify_weight_cache_budget(self, *, prospective_host_bytes: int | None = None) -> None:
         if self.joint_host_ram_budget_bytes > 0 and callable(self._on_weight_cache_budget_change):
             used = self.current_host_bytes if prospective_host_bytes is None else int(prospective_host_bytes)
-            self._on_weight_cache_budget_change(max(0, self.joint_host_ram_budget_bytes - used))
+            self._on_weight_cache_budget_change(max(0, self.joint_host_ram_budget_bytes - used - self.replay_host_bytes))
 
     def estimate_host_bytes_per_boundary(self, sample: torch.Tensor) -> int:
         numel = sample.numel()
@@ -563,6 +585,8 @@ class LayerwiseBoundaryStore:
         self._slots.clear()
         self._last_save = None
         self.current_host_bytes = 0
+        self._replay_by_layer.clear()
+        self.replay_host_bytes = 0
         self._notify_weight_cache_budget()
 
 
@@ -710,6 +734,7 @@ class LayerwiseExecutionMetrics:
     windows: int = 0
     layer_residency_entries: int = 0
     peak_boundary_host_bytes: int = 0
+    peak_replay_host_bytes: int = 0
     prologue_replays: int = 0
     scoped_weight_borrows: int = 0
     scoped_weight_generation_checks: int = 0
@@ -885,6 +910,8 @@ def execute_layerwise_microbatches(
                     on_forward_started(global_m + 1, g)
                 if trainable_prologue:
                     prologue_rng.append(_capture_rng_state(prologue_device))
+                    if joint_bytes:
+                        store.retain_replay(-1, prologue_rng[-1])
                 with torch.no_grad():
                     h0, cond = adapter.prologue(batch, requires_grad=False)
                 batches.append(batch)
@@ -921,6 +948,8 @@ def execute_layerwise_microbatches(
                             version_before = getattr(h_in, "_version", None)
                             rng_before = _capture_rng_state(device)
                             if layer_idx >= first_layer and config.rng_mode == "per_microbatch_fork":
+                                if joint_bytes:
+                                    store.retain_replay(layer_idx, rng_before)
                                 rng_table[layer_idx][local_m] = rng_before
                             if layer_idx >= first_layer and store.anchor(layer_idx, first_layer) == layer_idx:
                                 store.save(layer_idx, local_m, h_in)
@@ -947,9 +976,14 @@ def execute_layerwise_microbatches(
                                         "training.layerwise_rng_mode='per_microbatch_fork' for stochastic layers."
                                     )
                             if layer_idx >= first_layer:
+                                if joint_bytes and routing_rec is not None:
+                                    store.retain_replay(layer_idx, routing_rec.expert_indices)
                                 routing_table[layer_idx][local_m] = routing_rec
                             hidden_states[local_m] = h_out.detach()
 
+            if joint_bytes:
+                routing_rec = rng_before = None
+                metrics.peak_replay_host_bytes = max(metrics.peak_replay_host_bytes, store.peak_replay_host_bytes)
             metrics.peak_boundary_host_bytes = max(
                 metrics.peak_boundary_host_bytes, store.peak_host_bytes
             )
@@ -1127,6 +1161,13 @@ def execute_layerwise_microbatches(
                                 metrics.scoped_weight_peak_leases, borrow_scope.peak_active_leases
                             )
 
+                if joint_bytes:
+                    # Reconstruction of earlier layers cannot revisit a later layer.
+                    saved_rng = saved = None
+                    routing_table[layer_idx].clear()
+                    rng_table[layer_idx].clear()
+                    store.release_replay(layer_idx)
+
             # Phase P': replay trainable prologue/cond graph and backpropagate grad_hidden[m].
             if trainable_prologue:
                 for local_m, saved_rng in enumerate(prologue_rng):
@@ -1165,6 +1206,9 @@ def execute_layerwise_microbatches(
 
             boundary_hits += store.prefetch_hits
             window_start += window_size
+            if joint_bytes:
+                saved_rng = None
+                prologue_rng.clear()
             store.clear()
             store = None
 
@@ -1184,6 +1228,8 @@ def execute_layerwise_microbatches(
             diagnostics["layerwise_packed_reuse_bytes"] = adapter.packed_reuse_bytes
         diagnostics["layerwise_layer_residency_entries"] = metrics.layer_residency_entries
         diagnostics["layerwise_peak_boundary_host_bytes"] = metrics.peak_boundary_host_bytes
+        if joint_bytes:
+            diagnostics["layerwise_peak_replay_host_bytes"] = metrics.peak_replay_host_bytes
         if config.boundary_prefetch:
             diagnostics["layerwise_boundary_prefetch_hits"] = boundary_hits
         diagnostics["layerwise_prologue_replays"] = metrics.prologue_replays

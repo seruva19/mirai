@@ -3560,7 +3560,19 @@ padding. Allow extra headroom for staging, gathers and allocator rounding.
 - **Type / default:** float / `0.0`
 - **Allowed / range:** zero or a finite positive GiB value representing at least one byte and less than 8 EiB. Positive values require `grad_accum_schedule="layerwise"` and one shared, positive-capacity host packed expert cache with `memory.weight_residency_strategy="stream_disk"` and `memory.packed_stream_cache_eviction` set to `"lru"`, `"scan_resistant"` or `"schedule_opt"`.
 
-Experimental shared limit for live host boundary payloads and cached packed expert slices. MAGI-2 Preview reduces the cache ceiling before saving each host boundary and restores space as boundaries are consumed. The original `memory.packed_stream_cache_gib` ceiling remains in force. The separate boundary budget also applies. Reserved entries that prevent shrinking cause an explicit failure. The original cache ceiling is restored on completion or abort. This accounting excludes staging, active transfers, allocator reserves, routing records and other process memory. Leave headroom for them. Zero leaves both budgets independent.
+Experimental shared limit for live host boundary payloads, retained CPU
+expert indices, saved RNG states and cached packed expert slices. MAGI-2
+Preview reduces the cache ceiling before saving each host boundary and
+when retaining replay tensors. It returns replay space after each layer's
+backward pass. Each retained tensor is charged for its backing storage,
+so shared views may be counted more than once. Diagnostics report
+`layerwise_peak_replay_host_bytes` separately from the boundary peak.
+The original `memory.packed_stream_cache_gib` ceiling and separate boundary
+budget still apply. Reserved entries that prevent shrinking cause an
+explicit failure. The original cache ceiling is restored on completion or
+abort. Leave headroom for temporary routing allocations, staging, active
+transfers, allocator reserves, dataset buffers and other process memory.
+Zero leaves the budgets independent.
 
 ### `layerwise_pinned_boundary_layers`
 

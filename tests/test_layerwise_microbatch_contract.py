@@ -1211,6 +1211,50 @@ def test_backward_oracle_plan_bitset_lookahead_and_asymmetric_eviction_order() -
     assert metrics_dict["diagnostics"]["backward_oracle_tail_layers"] == 2
 
 
+def test_joint_budget_counts_replay_routes_and_rng_across_spaced_anchors():
+    reference, candidate = make_model_pair()
+    batches = make_batches(3)
+    history = []
+
+    class Routed(SyntheticLayerwiseAdapter):
+        def forward_layer(self, layer_idx, *args, **kwargs):
+            output, route = super().forward_layer(layer_idx, *args, **kwargs)
+            if route is not None:
+                # The slice retains the whole CPU allocation.
+                route = RoutingRecord(layer_idx, 0, expert_indices=(torch.arange(16)[:3],))
+            else:
+                assert kwargs["replay_routing"].expert_indices[0].tolist() == [0, 1, 2]
+            return output, route
+
+    adapter = Routed(candidate)
+    adapter.weight_cache_budget_setter = lambda: history.append
+    run_sequential(reference, batches)
+    result, _, metrics = execute_layerwise_microbatches(
+        adapter=adapter, grad_accum=3, build_batch=batches.__getitem__, params=candidate.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(window=2, joint_host_budget_gib=1, checkpoint_interval=2,
+                                        rng_mode="per_microbatch_fork"),
+    )
+    rng_size = torch.get_rng_state().untyped_storage().nbytes()
+    expected = 2 * (rng_size + adapter.num_layers() * (rng_size + 16 * 8))
+    assert result["diagnostics"]["layerwise_peak_replay_host_bytes"] == expected
+    assert min(history[:-1]) == 1024**3 - expected - metrics.peak_boundary_host_bytes
+    assert history[-2:] == [1024**3, None]
+    assert_parameter_gradients_equal(reference, candidate)
+
+
+def test_joint_budget_rejects_replay_overflow_and_restores_cache():
+    _, model = make_model_pair()
+    adapter = SyntheticLayerwiseAdapter(model)
+    history = []
+    adapter.weight_cache_budget_setter = lambda: history.append
+    with pytest.raises(ValueError, match="replay state exceeded"):
+        execute_layerwise_microbatches(
+            adapter=adapter, grad_accum=1, build_batch=make_batches(1).__getitem__,
+            params=model.trainable_parameters(), config=LayerwiseMicrobatchConfig(joint_host_budget_gib=1 / 1024**3),
+        )
+    assert history == [1, 1, None]
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_joint_budget_restoration_and_gradient_parity(fail):
     reference, candidate = make_model_pair()
