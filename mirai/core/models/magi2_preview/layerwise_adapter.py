@@ -115,6 +115,9 @@ class Magi2LayerwiseAdapter:
         self._packed_prefetches: dict[int, list[tuple[Any, Any]]] = defaultdict(list)
         self._scheduled_caches: list[Any] = []
         self._turnaround: dict[int, tuple[Any, dict[int, list]]] = {}
+        self._head_depth = int(getattr(trainer.config.training, "layerwise_host_head_layers", 0))
+        self._head_routes: dict[int, frozenset[int]] = {}
+        self._head_start = -1
         self._oracle_depth = int(getattr(pipeline, "_packed_stream_backward_oracle_depth", 0))
         self._reuse_bytes = int(getattr(getattr(trainer.config, "training", None), "layerwise_packed_reuse_mib", 0)) << 20
         self._prefer_device = bool(getattr(getattr(trainer.config, "training", None), "layerwise_prefer_device_rows", False))
@@ -158,24 +161,32 @@ class Magi2LayerwiseAdapter:
             self._first_replay_layer = first
         return self._first_replay_layer
 
+    def _protect_routes(self, routes: dict[int, frozenset[int]]) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import packed_stream_cache_key
+
+        for index, active in routes.items():
+            for view, field_name, ids in self._layer_fields(index, active):
+                reader = getattr(view, "reader", view)
+                if not callable(getattr(reader, "set_tail_protected_keys", None)):
+                    continue
+                _, layers = self._turnaround.setdefault(id(reader), (reader, defaultdict(list)))
+                name = getattr(view, "prefix", "") + field_name
+                layers[index].extend(packed_stream_cache_key(name, (i,), access="slice") for i in ids)
+        for reader, layers in self._turnaround.values():
+            reader.set_tail_protected_keys([key for group in layers.values() for key in group])
+
     def set_backward_oracle_plan(self, plan: BackwardOraclePlan) -> None:
         if getattr(self.pipeline, "_packed_stream_cache_eviction", "lru") == "scan_resistant":
-            from mirai.core.models.compressed_weights.packed.packed_stream_cache import packed_stream_cache_key
-
-            for layer in plan.layers:
-                if not layer.is_tail_layer or not layer.active_experts:
-                    continue
-                for view, field, ids in self._layer_fields(layer.layer_idx, layer.active_experts):
-                    reader = getattr(view, "reader", view)
-                    if not callable(getattr(reader, "set_tail_protected_keys", None)):
-                        continue
-                    _, layers = self._turnaround.setdefault(id(reader), (reader, defaultdict(list)))
-                    name = getattr(view, "prefix", "") + field
-                    layers[layer.layer_idx].extend(
-                        packed_stream_cache_key(name, (i,), access="slice") for i in ids
-                    )
-            for reader, layers in self._turnaround.values():
-                reader.set_tail_protected_keys([key for group in layers.values() for key in group])
+            self._protect_routes({
+                layer.layer_idx: layer.active_experts for layer in plan.layers
+                if layer.is_tail_layer and layer.layer_idx >= self._first_replay_layer and layer.active_experts
+            })
+            if self._head_depth:
+                self._head_routes = {
+                    layer.layer_idx: layer.active_experts for layer in plan.layers
+                    if self._first_replay_layer <= layer.layer_idx < self._head_depth and layer.active_experts
+                }
+                self._head_start = max(self._head_routes, default=-1)
         if getattr(self.pipeline, "_packed_stream_cache_eviction", "lru") == "schedule_opt":
             schedules = defaultdict(dict)
             for rank, layer in enumerate(plan.layers):
@@ -196,6 +207,14 @@ class Magi2LayerwiseAdapter:
 
     def begin_window_forward(self, has_next: bool) -> None:
         self._collect_window = has_next
+        if self._head_depth:
+            previous = getattr(self.pipeline, "_host_head_routes", None)
+            self.pipeline._host_head_routes = None
+            if previous and not self._turnaround:
+                # A new step has a new adapter. Never retain readers or leases between steps.
+                self._protect_routes({i: ids for i, ids in previous.items() if i < self._head_depth})
+            self._head_routes = {}
+            self._head_start = -1
 
     def finish_window_forward(self, has_next: bool) -> None:
         if self._history is not None:
@@ -608,6 +627,13 @@ class Magi2LayerwiseAdapter:
         scope = nullcontext() if manager is None else manager.hold_layer_residency(layer_idx)
         try:
             with scope, ExitStack() as leases:
+                if layer_idx == self._head_start:
+                    # The tail already covers any overlap. Delay head priority
+                    # until backward reaches it so intervening layers can use RAM.
+                    self._protect_routes({
+                        i: ids for i, ids in self._head_routes.items()
+                        if not any(i in layers for _, layers in self._turnaround.values())
+                    })
                 requests = self._packed_prefetches.get(layer_idx)
                 rows = None
                 if self._reuse_bytes and not requests:
@@ -654,7 +680,11 @@ class Magi2LayerwiseAdapter:
                 self._release_overlap_scopes()
         if layer_idx == self._first_replay_layer:
             self._oracle_plan = None
+            if self._head_routes:
+                self.pipeline._host_head_routes = self._head_routes
         for token, (reader, layers) in tuple(self._turnaround.items()):
+            if layer_idx in self._head_routes:
+                continue
             keys = layers.pop(layer_idx, None)
             if keys is not None:
                 reader.finish_tail_keys(keys)
@@ -748,6 +778,11 @@ class Magi2LayerwiseAdapter:
             scopes.pop().__exit__(None, None, None)
 
     def release_step_leases(self) -> None:
+        if self._head_depth:
+            self._head_routes = {}
+            self._head_start = -1
+            if sys.exc_info()[0] is not None:
+                self.pipeline._host_head_routes = None
         if self._history is not None:
             self._history.advance(False)
         self._first_replay_layer = 0

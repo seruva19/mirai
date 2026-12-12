@@ -2322,6 +2322,16 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(defaults.training.layerwise_window_prefetch_mib, 0)
         self.assertFalse(defaults.training.layerwise_boundary_prefetch)
         self.assertEqual(defaults.training.layerwise_vram_tail_layers, 0)
+        self.assertEqual(defaults.training.layerwise_host_head_layers, 0)
+        head = TrainingConfig.from_dict({
+            "training": {"grad_accum_schedule": "layerwise", "layerwise_host_head_layers": 2},
+            "memory": {
+                "weight_residency_strategy": "stream_disk", "packed_stream_cache_gib": 1,
+                "packed_stream_cache_eviction": "scan_resistant", "packed_state_preload": "off",
+                "frozen_weight_packed_state_path": "./weights",
+            },
+        })
+        self.assertEqual(head.training.layerwise_host_head_layers, 2)
         self.assertEqual(defaults.training.layerwise_rng_mode, "strict_rng_free")
 
         cfg = TrainingConfig.from_dict(
@@ -2430,6 +2440,10 @@ class ConfigTests(unittest.TestCase):
             ({"layerwise_joint_host_budget_gib": 1}, "layerwise_joint_host_budget_gib"),
             ({"grad_accum_schedule": "layerwise", "layerwise_joint_host_budget_gib": 1}, "joint_host_budget"),
             ({"layerwise_vram_tail_layers": -1}, "layerwise_vram_tail_layers"),
+            ({"layerwise_host_head_layers": -1}, "layerwise_host_head_layers"),
+            ({"layerwise_host_head_layers": False}, "layerwise_host_head_layers"),
+            ({"layerwise_host_head_layers": 1}, "layerwise_host_head_layers"),
+            ({"grad_accum_schedule": "layerwise", "layerwise_host_head_layers": 1}, "layerwise_host_head_layers"),
             ({"layerwise_vram_tail_layers": False}, "layerwise_vram_tail_layers"),
             ({"layerwise_vram_tail_layers": 1.0}, "layerwise_vram_tail_layers"),
             ({"layerwise_rng_mode": "capture"}, "layerwise_rng_mode"),

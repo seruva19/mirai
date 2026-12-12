@@ -592,6 +592,62 @@ def test_warmup_uses_smallest_gaps_and_does_not_cache_overread(tmp_path):
         assert reader.snapshot()["read_ops"] == 2
 
 
+@pytest.mark.parametrize("new_step", [False, True])
+@pytest.mark.parametrize("tail", [0, 3])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_host_head_survives_backward_pressure_until_forward(tmp_path, new_step, tail, device):
+    from mirai.core.training.runtime.layerwise_microbatch import RoutingRecord, build_backward_oracle_plan
+
+    path = tmp_path / "head.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    key = "block.layers.2.W_gate_nf4"
+    save_file({key: source, "cold": source.clone()}, path)
+    record = RoutingRecord(layer_idx=2, microbatch_idx=0, union_experts=frozenset({3}))
+    plan = build_backward_oracle_plan([[], [], [record]], num_layers=3, vram_tail_layers=tail)
+
+    def run(policy, depth):
+        with StreamingPackedTensorMapping(
+            path, cache_capacity_bytes=64, cache_expert_slices=True, cache_eviction=policy,
+        ) as reader:
+            fixture, _ = _adapter(reader, "cpu")
+            pipeline, trainer = fixture.pipeline, fixture.trainer
+            pipeline._packed_stream_cache_eviction = policy
+            trainer.config.training.layerwise_host_head_layers = depth
+            trainer.config.training.layerwise_scoped_weight_borrow = False
+            adapter = Magi2LayerwiseAdapter(pipeline, trainer)
+            adapter.begin_window_forward(not new_step)
+            adapter.set_backward_oracle_plan(plan)
+            for layer in (2, 1, 0):
+                with adapter.enter_layer_residency(layer, plan.active_experts_for(layer)):
+                    if layer == 2:
+                        reader.get_slices_to_device(key, [3], device="cpu")
+                    else:
+                        for _ in range(2):
+                            reader.get_slices_to_device("cold", [layer], device="cpu")
+            if new_step:
+                adapter.release_step_leases()
+                assert "cache_tail_protected_keys" not in reader.snapshot()
+                adapter = Magi2LayerwiseAdapter(pipeline, trainer)
+            adapter.begin_window_forward(False)
+            assert bool(reader.snapshot().get("cache_tail_protected_keys")) == bool(depth)
+            before = reader.snapshot()
+            with adapter.enter_layer_residency(2), reader.borrow_packed_fields([key], [3], device=device) as values:
+                assert torch.equal(values[0].cpu(), source[[3]])
+            after = reader.snapshot()
+            delta = after["read_bytes"] - before["read_bytes"]
+            assert after["storage_read_bytes"] - before["storage_read_bytes"] == delta
+            assert after["h2d_bytes"] - before["h2d_bytes"] == (32 if device == "cuda" else 0)
+            assert not adapter._turnaround and "cache_tail_protected_keys" not in reader.snapshot()
+            assert reader.snapshot()["cache_peak_bytes"] <= 64
+            assert torch.equal(reader.get_slices_to_device(key, [7], device="cpu"), source[[7]])
+            adapter.release_step_leases()
+            return delta
+
+    assert run("lru", 0) == run("scan_resistant", 0) == 32
+    assert run("scan_resistant", 3) == 0
+
+
 def test_scan_filter_uses_demand_history_and_releases_backward_tail(tmp_path):
     from mirai.core.training.runtime.layerwise_microbatch import RoutingRecord, build_backward_oracle_plan
 

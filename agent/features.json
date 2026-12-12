@@ -9252,6 +9252,7 @@
         "training.layerwise_window_prefetch_policy",
         "training.layerwise_window_page_costs",
         "training.layerwise_vram_tail_layers",
+        "training.layerwise_host_head_layers",
         "training.layerwise_rng_mode"
       ],
       "disabled_config": {
@@ -9273,6 +9274,7 @@
         "training.layerwise_window_prefetch_policy": "first_use",
         "training.layerwise_window_page_costs": [],
         "training.layerwise_vram_tail_layers": 0,
+        "training.layerwise_host_head_layers": 0,
         "training.layerwise_rng_mode": "strict_rng_free"
       },
       "contract_paths": [

@@ -3619,6 +3619,13 @@ for an outstanding source, one restored boundary and codec workspace.
 Pageable copies may block the host. CPU and resident boundaries stay on
 the ordinary path. The codec and optimizer update order are unchanged.
 
+### `layerwise_host_head_layers`
+
+- **Type / default:** int / `0`
+- **Allowed / range:** integer `>= 0`. Positive values require layerwise accumulation, `stream_disk` and a positive `scan_resistant` host cache.
+
+Give routed expert slices in the first N transformer layers priority in the existing MAGI-2 Preview host cache from backward through their next forward use. Frozen layers skipped by backward are excluded. The next window or step uses the previous routes as hints only. Changed routes still fetch the exact requested weights. Cache pressure can evict preferred rows. No extra weight storage is reserved.
+
 ### `layerwise_vram_tail_layers`
 
 - **Type / default:** int / `0`
@@ -7223,6 +7230,8 @@ Under pressure, a new key needs a repeated demand before admission.
 Speculative misses cannot promote a cold key. In layerwise MAGI-2 Preview,
 active rows from `layerwise_vram_tail_layers` bypass this admission filter
 until their backward layer completes. Host budget reductions can still evict them.
+For the reverse transition, `layerwise_host_head_layers` optionally extends
+this priority to leading layers until the next forward traversal.
 
 Admission and eviction policy for the positive-capacity host packed-stream cache. `lru` evicts least-recent entries. `pinned_fraction` reserves a bounded fraction of capacity for pinned entries. `schedule_opt` uses next-use distance when an access schedule is available. The policy does not change tensor values or transfer ordering.
 

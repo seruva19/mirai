@@ -3181,8 +3181,11 @@ def test_contextual_layerwise_probe_keeps_microbatches_separate_and_skips_replay
         runtime.detach()
 
 
-@pytest.mark.parametrize("policy", ["first_use", "mass", "physical", "page_value", "coactivation"])
-def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path, policy):
+@pytest.mark.parametrize("policy, head", [
+    ("first_use", False), ("mass", False), ("physical", False), ("page_value", False), ("coactivation", False),
+    ("first_use", True),
+])
+def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path, policy, head):
     from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic, packed_phase
     from types import SimpleNamespace
 
@@ -3219,13 +3222,15 @@ def test_window_prefetch_uses_native_packed_routes_without_changing_training_mat
 
         for shard in artifact.glob("*.safetensors"):
             prepare_packed_pages(shard, rows_per_page=2)
+    eviction = "scan_resistant" if head else "lru"
     stores = load_magi2_nf4_packed_state(
         artifact, target, blocksize=64, quant_format="fp8", range_read_backend="staged",
-        stream_cache_bytes=16 << 20, stream_lossless_pages=pages,
+        stream_cache_bytes=16 << 20, stream_lossless_pages=pages, stream_cache_eviction=eviction,
     )
-    pipeline = SimpleNamespace(transformer=target, _expert_stores=stores)
+    pipeline = SimpleNamespace(transformer=target, _expert_stores=stores, _packed_stream_cache_eviction=eviction)
     trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(
         noise_offset=0, layerwise_window_prefetch_mib=1,
+        layerwise_host_head_layers=int(head),
         layerwise_window_prefetch_policy=policy,
         layerwise_window_page_costs=[1000, 1000, 0, 0] if pages else [],
     )))
@@ -3272,6 +3277,30 @@ def test_window_prefetch_uses_native_packed_routes_without_changing_training_mat
         assert {r.route_id for r in repeated if r.phase == "forward"} == set(another.trace_route_ids)
         assert {r.route_id for r in repeated if r.phase == "reconstruct"} == set(route.trace_route_ids)
         torch.testing.assert_close(rebuilt, expected, atol=0, rtol=0)
+        if head:
+            from mirai.core.training.runtime.layerwise_microbatch import build_backward_oracle_plan
+
+            adapter.set_backward_oracle_plan(build_backward_oracle_plan([[route], []], num_layers=2))
+            with adapter.enter_layer_residency(0, route.union_experts):
+                projected, _ = adapter.forward_layer(0, rows, cond, replay_routing=route)
+                torch.testing.assert_close(projected, expected, atol=0, rtol=0)
+            adapter.release_step_leases()
+            adapter = Magi2LayerwiseAdapter(pipeline, trainer)
+            adapter.begin_window_forward(False)
+            changed = (-rows).detach().requires_grad_()
+            reference = source.block.layers[0](changed)
+            with adapter.enter_layer_residency(0):
+                assert reader.snapshot()["cache_tail_protected_keys"] > 0
+                with torch.no_grad():
+                    output, fresh = adapter.forward_layer(0, changed, cond, record_routing=True)
+                assert not torch.equal(fresh.expert_indices[0], route.expert_indices[0])
+                torch.testing.assert_close(output, reference, atol=0, rtol=0)
+            assert "cache_tail_protected_keys" not in reader.snapshot()
+            replayed, _ = adapter.forward_layer(0, changed, cond, replay_routing=fresh)
+            torch.testing.assert_close(
+                torch.autograd.grad(replayed.square().mean(), changed)[0],
+                torch.autograd.grad(reference.square().mean(), changed)[0], rtol=0, atol=0,
+            )
         adapter.release_step_leases()
         assert not reader.snapshot()["speculative_warm_failed"]
 

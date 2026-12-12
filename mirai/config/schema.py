@@ -556,6 +556,7 @@ class TrainingSection:
     layerwise_window_page_costs: list[float] = field(default_factory=list)
     layerwise_backward_lookahead: int = 1
     layerwise_vram_tail_layers: int = 0
+    layerwise_host_head_layers: int = 0
     layerwise_rng_mode: str = "strict_rng_free"
     layerwise_scoped_weight_borrow: bool = False
     fp4_training_recipe: str = "off"
@@ -1908,6 +1909,7 @@ class TrainingConfig:
             "layerwise_window_page_costs",
             "layerwise_backward_lookahead",
             "layerwise_vram_tail_layers",
+            "layerwise_host_head_layers",
             "layerwise_rng_mode",
             "layerwise_scoped_weight_borrow",
             "fp4_training_recipe",
@@ -2131,6 +2133,9 @@ class TrainingConfig:
             if boundary_prefetch:
                 raise ConfigError("training.layerwise_boundary_prefetch requires layerwise accumulation.")
         layerwise_vram_tail_raw = training_table.get("layerwise_vram_tail_layers", 0)
+        host_head = training_table.get("layerwise_host_head_layers", 0)
+        if type(host_head) is not int or host_head < 0 or (host_head and grad_accum_schedule != "layerwise"):
+            raise ConfigError("training.layerwise_host_head_layers requires a non-negative integer and layerwise accumulation.")
         if type(layerwise_vram_tail_raw) is not int or layerwise_vram_tail_raw < 0:
             raise ConfigError(
                 "training.layerwise_vram_tail_layers must be a non-negative integer."
@@ -3901,6 +3906,7 @@ class TrainingConfig:
             layerwise_window_page_costs=[float(c) for c in page_costs],
             layerwise_backward_lookahead=lookahead,
             layerwise_vram_tail_layers=int(layerwise_vram_tail_raw),
+            layerwise_host_head_layers=host_head,
             layerwise_rng_mode=layerwise_rng_mode,
             layerwise_scoped_weight_borrow=layerwise_scoped_weight_borrow,
             fp4_training_recipe=str(training_table.get("fp4_training_recipe", "off")).strip().lower(),
@@ -4881,6 +4887,14 @@ class TrainingConfig:
                 raise ConfigError("training.layerwise_window_prefetch_policy page_value requires packed_stream_lossless_pages.")
             if training.layerwise_packed_reuse_mib and memory_cfg.weight_residency_strategy != "stream_disk":
                 raise ConfigError("training.layerwise_packed_reuse_mib requires stream_disk.")
+            if training.layerwise_host_head_layers and (
+                memory_cfg.weight_residency_strategy != "stream_disk"
+                or memory_cfg.packed_stream_cache_eviction != "scan_resistant"
+                or not math.isfinite(memory_cfg.packed_stream_cache_gib)
+                or memory_cfg.packed_stream_cache_gib < 2**-30
+                or memory_cfg.packed_stream_backend == "gds"
+            ):
+                raise ConfigError("training.layerwise_host_head_layers requires stream_disk with a scan_resistant host cache.")
             if training.layerwise_prefer_device_rows and (
                 not math.isfinite(memory_cfg.packed_stream_cache_gib)
                 or memory_cfg.packed_stream_cache_gib < 2**-30
