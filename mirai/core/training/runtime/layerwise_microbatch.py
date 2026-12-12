@@ -377,6 +377,41 @@ class LayerwiseBoundaryStore:
         self.replay_host_bytes = 0
         self.peak_replay_host_bytes = 0
         self._replay_by_layer: dict[int, int] = {}
+        self.input_host_bytes = 0
+        self._input_allocations: set[int] = set()
+
+    def retain_batch(self, batch) -> None:
+        """Charge distinct CPU storage retained by the window's nested input batches."""
+        if not self.joint_host_ram_budget_bytes:
+            return
+        pending = [batch]
+        seen = set()
+        allocations = {}
+        while pending:
+            item = pending.pop()
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            if isinstance(item, torch.Tensor):
+                if item.device.type == "cpu" and item.layout == torch.strided:
+                    storage = item.untyped_storage()
+                    address = storage.data_ptr()
+                    if address not in self._input_allocations:
+                        allocations[address] = storage.nbytes()
+            elif isinstance(item, Mapping):
+                pending.extend(item.values())
+            elif isinstance(item, (list, tuple)):
+                pending.extend(item)
+            elif is_dataclass(item) and not isinstance(item, type):
+                pending.extend(getattr(item, f.name) for f in fields(item))
+        size = sum(allocations.values())
+        if not size:
+            return
+        if size > self.available_weight_cache_bytes():
+            raise ValueError("Layer-wise input batches exceeded the joint host RAM budget.")
+        self._notify_weight_cache_budget(prospective_host_bytes=self.current_host_bytes + size)
+        self._input_allocations.update(allocations)
+        self.input_host_bytes += size
 
     def retain_replay(self, layer: int, tensors) -> None:
         """Charge retained CPU routing and RNG storage before publishing the replay record."""
@@ -400,19 +435,20 @@ class LayerwiseBoundaryStore:
     @property
     def effective_budget_bytes(self) -> int:
         if self.joint_host_ram_budget_bytes > 0:
-            return min(self.budget_bytes, self.joint_host_ram_budget_bytes - self.replay_host_bytes)
+            return min(self.budget_bytes, self.joint_host_ram_budget_bytes - self.replay_host_bytes - self.input_host_bytes)
         return self.budget_bytes
 
     def available_weight_cache_bytes(self) -> int:
         """Return remaining host RAM available for weight caching under the joint cap."""
         if self.joint_host_ram_budget_bytes <= 0:
             return 0
-        return max(0, self.joint_host_ram_budget_bytes - self.current_host_bytes - self.replay_host_bytes)
+        return max(0, self.joint_host_ram_budget_bytes - self.current_host_bytes - self.replay_host_bytes - self.input_host_bytes)
 
     def _notify_weight_cache_budget(self, *, prospective_host_bytes: int | None = None) -> None:
         if self.joint_host_ram_budget_bytes > 0 and callable(self._on_weight_cache_budget_change):
             used = self.current_host_bytes if prospective_host_bytes is None else int(prospective_host_bytes)
-            self._on_weight_cache_budget_change(max(0, self.joint_host_ram_budget_bytes - used - self.replay_host_bytes))
+            remaining = self.joint_host_ram_budget_bytes - used - self.replay_host_bytes - self.input_host_bytes
+            self._on_weight_cache_budget_change(max(0, remaining))
 
     def estimate_host_bytes_per_boundary(self, sample: torch.Tensor) -> int:
         numel = sample.numel()
@@ -587,6 +623,8 @@ class LayerwiseBoundaryStore:
         self.current_host_bytes = 0
         self._replay_by_layer.clear()
         self.replay_host_bytes = 0
+        self._input_allocations.clear()
+        self.input_host_bytes = 0
         self._notify_weight_cache_budget()
 
 
@@ -735,6 +773,7 @@ class LayerwiseExecutionMetrics:
     layer_residency_entries: int = 0
     peak_boundary_host_bytes: int = 0
     peak_replay_host_bytes: int = 0
+    peak_input_host_bytes: int = 0
     prologue_replays: int = 0
     scoped_weight_borrows: int = 0
     scoped_weight_generation_checks: int = 0
@@ -919,6 +958,9 @@ def execute_layerwise_microbatches(
                         store.retain_replay(-1, prologue_rng[-1])
                 with torch.no_grad():
                     h0, cond = adapter.prologue(batch, requires_grad=False)
+                if joint_bytes:
+                    store.retain_batch(batch)
+                    metrics.peak_input_host_bytes = max(metrics.peak_input_host_bytes, store.input_host_bytes)
                 batches.append(batch)
                 hidden_states.append(h0.detach())
                 cond_states.append(cond)
@@ -926,7 +968,11 @@ def execute_layerwise_microbatches(
                     cost = store.host_layers(first_layer) * store.estimate_host_bytes_per_boundary(h0)
                     if cost:
                         window_size = min(window_size, max(1, store.effective_budget_bytes // cost))
-                        store.window = window_size
+                    if joint_bytes:
+                        per_batch = cost + store.input_host_bytes + store.replay_host_bytes
+                        if per_batch:
+                            window_size = min(window_size, max(1, joint_bytes // per_batch))
+                    store.window = window_size
                 if local_m + 1 == window_size:
                     break
             store.check_budget(max(hidden_states, key=store.estimate_host_bytes_per_boundary), first_layer=first_layer)
@@ -1214,6 +1260,8 @@ def execute_layerwise_microbatches(
             if joint_bytes:
                 saved_rng = None
                 prologue_rng.clear()
+                batch = None
+                batches.clear()
             store.clear()
             store = None
 
@@ -1236,6 +1284,7 @@ def execute_layerwise_microbatches(
         if joint_bytes:
             diagnostics["layerwise_peak_replay_host_bytes"] = metrics.peak_replay_host_bytes
             diagnostics["layerwise_reserved_host_io_bytes"] = io_bytes
+            diagnostics["layerwise_peak_input_host_bytes"] = metrics.peak_input_host_bytes
         if config.boundary_prefetch:
             diagnostics["layerwise_boundary_prefetch_hits"] = boundary_hits
         diagnostics["layerwise_prologue_replays"] = metrics.prologue_replays

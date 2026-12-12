@@ -1233,6 +1233,47 @@ def test_joint_budget_reserves_host_io_before_cache_and_rejects_exhaustion():
     assert history[-1] is None
 
 
+def test_joint_budget_deduplicates_views_and_rechecks_larger_input_batches():
+    from mirai.core.training.runtime.layerwise_microbatch import LayerwiseBoundaryStore
+
+    history = []
+    store = LayerwiseBoundaryStore(num_layers=2, window=2, joint_host_ram_budget_bytes=128,
+                                   on_weight_cache_budget_change=history.append)
+    shared = torch.zeros(16)
+    batch = {"views": [shared[1:], SyntheticCondition(shared[2:])]}
+    batch["cycle"] = batch
+    store.retain_batch(batch)
+    store.retain_batch({"same": (shared[:1],)})
+    assert history == [64] and store.input_host_bytes == 64
+    store.save(0, 0, torch.zeros(16, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="input batches exceeded"):
+        store.retain_batch({"larger": torch.zeros(9)})
+    assert history == [64, 32] and store.available_weight_cache_bytes() == 32
+    store.clear()
+    store.retain_batch(batch)
+    assert history[-2:] == [128, 64]
+
+
+def test_joint_budget_auto_window_includes_inputs_when_all_boundaries_are_in_vram():
+    reference, candidate = make_model_pair()
+    batches = make_batches(3)
+    adapter = SyntheticLayerwiseAdapter(candidate)
+    history = []
+    adapter.weight_cache_budget_setter = lambda: history.append
+    size = sum(t.untyped_storage().nbytes() for t in batches[0].values())
+    cap = size + torch.get_rng_state().untyped_storage().nbytes()
+    run_sequential(reference, batches)
+    result, _, metrics = execute_layerwise_microbatches(
+        adapter=adapter, grad_accum=3, build_batch=batches.__getitem__, params=candidate.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(window=3, auto_window=True, vram_tail_layers=adapter.num_layers(),
+                                        joint_host_budget_gib=cap / 1024**3),
+    )
+    assert metrics.windows == 3 and metrics.peak_boundary_host_bytes == 0
+    assert result["diagnostics"]["layerwise_peak_input_host_bytes"] == size
+    assert min(history[:-1]) == 0 and history[-1] is None
+    assert_parameter_gradients_equal(reference, candidate)
+
+
 def test_joint_budget_counts_replay_routes_and_rng_across_spaced_anchors():
     reference, candidate = make_model_pair()
     batches = make_batches(3)
@@ -1259,7 +1300,9 @@ def test_joint_budget_counts_replay_routes_and_rng_across_spaced_anchors():
     rng_size = torch.get_rng_state().untyped_storage().nbytes()
     expected = 2 * (rng_size + adapter.num_layers() * (rng_size + 16 * 8))
     assert result["diagnostics"]["layerwise_peak_replay_host_bytes"] == expected
-    assert min(history[:-1]) == 1024**3 - expected - metrics.peak_boundary_host_bytes
+    inputs = sum(t.untyped_storage().nbytes() for batch in batches[:2] for t in batch.values())
+    assert result["diagnostics"]["layerwise_peak_input_host_bytes"] == inputs
+    assert min(history[:-1]) == 1024**3 - expected - metrics.peak_boundary_host_bytes - inputs
     assert history[-2:] == [1024**3, None]
     assert_parameter_gradients_equal(reference, candidate)
 

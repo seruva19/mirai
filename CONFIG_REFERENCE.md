@@ -3561,7 +3561,7 @@ padding. Allow extra headroom for staging, gathers and allocator rounding.
 - **Allowed / range:** zero or a finite positive GiB value representing at least one byte and less than 8 EiB. Positive values require `grad_accum_schedule="layerwise"` and one shared, positive-capacity host packed expert cache with `memory.weight_residency_strategy="stream_disk"` and `memory.packed_stream_cache_eviction` set to `"lru"`, `"scan_resistant"` or `"schedule_opt"`.
 
 Experimental shared limit for fixed io_uring buffers, the pinned staging
-pool, live host boundary payloads, retained CPU
+pool, CPU input batches in the current window, live host boundary payloads, retained CPU
 expert indices, saved RNG states and cached packed expert slices. MAGI-2
 Preview reduces the cache ceiling before saving each host boundary and
 when retaining replay tensors. It returns replay space after each layer's
@@ -3570,11 +3570,16 @@ so shared views may be counted more than once. Diagnostics report
 `layerwise_peak_replay_host_bytes` separately from the boundary peak.
 `layerwise_reserved_host_io_bytes` includes the planned pool capacity
 even before its first allocation.
+`layerwise_peak_input_host_bytes` counts backing storage of dense CPU
+tensors in nested batch mappings, lists, tuples and dataclasses after the
+prologue. Views of the same storage count once per window. Automatic window
+sizing uses the first batch and checks actual retained sizes as batches arrive.
 The original `memory.packed_stream_cache_gib` ceiling and separate boundary
 budget still apply. Reserved entries that prevent shrinking cause an
 explicit failure. The original cache ceiling is restored on completion or
 abort. Leave headroom for temporary routing allocations, active
-transfers, allocator reserves, dataset buffers and other process memory.
+transfers, allocator reserves, dataset caches outside the window, loader
+queues and other process memory.
 Zero leaves the budgets independent.
 
 ### `layerwise_pinned_boundary_layers`
