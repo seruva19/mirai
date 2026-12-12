@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any, Hashable
 
-from .packed_trace import backward_trace, save_packed_trace
+from .packed_trace import backward_trace, save_packed_trace, trace_prefetch
 
 
 @dataclass
@@ -454,8 +454,9 @@ class PackedStreamPrefetchHost:
         )
         return self._prefetch.submit(
             identity,
-            lambda: self._get_slices_to_device_now(
-                str(key), requested, device=target, dtype=dtype
+            trace_prefetch(
+                self, str(key), requested, target,
+                lambda: self._get_slices_to_device_now(str(key), requested, device=target, dtype=dtype),
             ),
         )
 

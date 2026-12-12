@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .packed_stream_layout import PackedTensorRegion
-from .packed_trace import _request, _row_observer, _run_read, _traffic, _upload
+from .packed_trace import _request, _row_observer, _run_read, _traffic, _upload, trace_prefetch
 from .packed_stream_layout import load_packed_regions
 from .packed_stream_layout import load_packed_shard_replicas
 from .packed_stream_layout import load_replica_io_plan
@@ -1189,7 +1189,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             return super().prefetch_slices_to_device(key, indices, device=device, dtype=dtype)
         return self._prefetch.submit(
             packed_prefetch_identity(str(key), requested, device=target, dtype=None),
-            lambda: self._load_prefetched_slot(str(key), region, requested, target, nbytes),
+            trace_prefetch(
+                self, str(key), requested, target,
+                lambda: self._load_prefetched_slot(str(key), region, requested, target, nbytes),
+            ),
             discard=lambda transfer: transfer.release() if transfer is not None else None,
         )
 

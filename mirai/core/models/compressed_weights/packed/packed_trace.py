@@ -22,11 +22,12 @@ _phase = ContextVar("packed_phase", default=("other", -1, -1))
 @dataclass
 class _TraceScope:
     callback: Any
+    include_prefetch: bool = False
 
 
 @contextmanager
-def _capture_scope(variable, callback):
-    scope = _TraceScope(callback)
+def _capture_scope(variable, callback, *, include_prefetch=False):
+    scope = _TraceScope(callback, include_prefetch)
     token = variable.set(scope)
     try:
         yield
@@ -143,6 +144,7 @@ class PackedRequest:
     h2d_ops: int = 0
     submitted_ns: int | None = None
     ready: Any = data_field(default=None, repr=False)
+    prefetch: bool = False
 
     @property
     def storage_bytes(self):
@@ -181,9 +183,33 @@ def _run_read(request, read, *args):
         _request.reset(token)
 
 
+def trace_prefetch(reader, key, rows, target, loader):
+    """Attribute executed transfers to their submission phase, including unused results."""
+    scope = _traffic.get()
+    if scope is None or not scope.include_prefetch:
+        return loader
+    origin = _phase.get()
+
+    def run():
+        acquire = scope.callback
+        if acquire is None:
+            return loader()
+        with acquire(reader, (key,), rows, target, origin=origin) as record:
+            result = loader()
+            record.ready = getattr(result, "ready", None)
+            return result
+
+    return run
+
+
 @contextmanager
-def capture_packed_traffic(*, max_rows: int, max_reads: int | None = None) -> Iterator[list[PackedRequest]]:
-    """Trace demand-side transfers. CUDA readiness is queried by the caller, never synchronized here."""
+def capture_packed_traffic(
+    *, max_rows: int, max_reads: int | None = None, include_prefetch: bool = False,
+) -> Iterator[list[PackedRequest]]:
+    """Trace demand and optionally executed prefetches. Drain readers inside the scope for full totals.
+
+    The row budget includes both kinds of request. No CUDA synchronization is introduced.
+    """
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("max_rows must be a positive integer.")
     remaining = max_rows
@@ -203,7 +229,7 @@ def capture_packed_traffic(*, max_rows: int, max_reads: int | None = None) -> It
     records = []
     fields, shards = {}, {}
 
-    def reserve(reader, keys, indices):
+    def reserve(reader, keys, indices, origin):
         nonlocal remaining
 
         if reader._gds is not None:
@@ -218,27 +244,29 @@ def capture_packed_traffic(*, max_rows: int, max_reads: int | None = None) -> It
             local[region.shard] = shards.setdefault((epoch, region.shard), len(shards))
             sizes.append((fields.setdefault((epoch, key), len(fields)), region.nbytes // max(1, region.shape[0])))
         demand = PackedDemand(tuple(sizes), reader._normalize_indices(keys[0], indices))
-        record = PackedRequest(len(records), *_phase.get(), demand, time.perf_counter_ns())
+        record = PackedRequest(
+            len(records), *(origin or _phase.get()), demand, time.perf_counter_ns(), prefetch=origin is not None,
+        )
         records.append(record)
         return record, local
 
     @contextmanager
-    def acquire(reader, keys, indices, device):
+    def acquire(reader, keys, indices, device, *, origin=None):
         import torch
 
         with lock:
-            record, local = reserve(reader, keys, indices)
+            record, local = reserve(reader, keys, indices, origin)
         token = _request.set(_Capture(record, local, append_read))
         try:
-            yield
+            yield record
             target = torch.device(device)
-            if target.type == "cuda":
+            if target.type == "cuda" and not record.prefetch:
                 record.ready = torch.cuda.current_stream(target).record_event()
             record.submitted_ns = time.perf_counter_ns()
         finally:
             _request.reset(token)
 
-    with _capture_scope(_traffic, acquire):
+    with _capture_scope(_traffic, acquire, include_prefetch=include_prefetch):
         yield records
 
 
@@ -257,6 +285,8 @@ def packed_row_lifetimes(records: Sequence[PackedRequest]) -> dict[tuple[int, in
     for request in records:
         if request.submitted_ns is None:
             raise ValueError("Cannot analyze an incomplete packed request.")
+        if request.prefetch:
+            continue
         index = request.request_id
         rows = set(request.demand.rows)
         for field_id in dict(request.demand.fields):
@@ -281,6 +311,9 @@ class PhaseTraffic:
     storage_bytes: int
     h2d_bytes: int
     decoded_bytes: int
+    prefetches: int = 0
+    prefetched_h2d_bytes: int = 0
+    prefetched_storage_bytes: int = 0
 
     @property
     def amplification(self) -> dict[str, float]:
@@ -302,14 +335,19 @@ def summarize_packed_traffic(records: Sequence[PackedRequest]) -> dict[str, Phas
     for phase, group in phases.items():
         sizes = {}
         requested = 0
+        prefetched = []
         for record in group:
+            if record.prefetch:
+                prefetched.append(record)
+                continue
             for key, size in record.demand.fields:
                 requested += size * len(record.demand.rows)
                 for row in record.demand.rows:
                     sizes[key, row] = size
         result[phase] = PhaseTraffic(
-            len(group), sum(sizes.values()), requested,
+            len(group) - len(prefetched), sum(sizes.values()), requested,
             sum(r.storage_bytes for r in group), sum(r.h2d_bytes for r in group), sum(r.decoded_bytes for r in group),
+            len(prefetched), sum(r.h2d_bytes for r in prefetched), sum(r.storage_bytes for r in prefetched),
         )
     return result
 

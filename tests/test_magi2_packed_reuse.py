@@ -14,6 +14,32 @@ from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdap
 from mirai.core.models.magi2_preview.quantized_experts import MAGI2_NF4_GROUP_FIELDS, PackedExpertRangeView
 
 
+@pytest.mark.parametrize("include", [False, True])
+def test_prefetch_trace_preserves_submission_phase_and_demand_counts(tmp_path, include):
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        capture_packed_traffic, packed_phase, packed_row_lifetimes, summarize_packed_traffic,
+    )
+
+    path = tmp_path / "packed.safetensors"
+    weight = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    save_file({"w": weight}, path)
+    with StreamingPackedTensorMapping(path, prefetch_depth=2) as reader:
+        with capture_packed_traffic(max_rows=1 + int(include), include_prefetch=include) as trace:
+            with packed_phase("forward", 8, 0):
+                assert reader.prefetch_slices_to_device("w", [2], device="cpu")
+            with packed_phase("replay", 8, 1), reader.borrow_packed_fields(["w"], [2], device="cpu") as values:
+                assert torch.equal(values[0], weight[[2]])
+        summary = summarize_packed_traffic(trace)
+        assert summary["replay"].requests == 1
+        assert summary["replay"].storage_bytes == 0
+        assert [row.requests for row in packed_row_lifetimes(trace).values()] == [1]
+        assert ("forward" in summary) == include
+        if include:
+            assert summary["forward"].prefetches == 1
+            assert summary["forward"].requests == summary["forward"].requested_bytes == 0
+            assert summary["forward"].prefetched_storage_bytes == summary["forward"].storage_bytes == 32
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
 @pytest.mark.parametrize("cache,pages", [(False, False), (True, False), (True, True), (False, True)])

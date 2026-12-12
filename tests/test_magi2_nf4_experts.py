@@ -4253,7 +4253,7 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
     pytest.importorskip("triton")
     from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
     from mirai.core.models.compressed_weights.packed.packed_trace import (
-        capture_packed_demand, capture_packed_traffic, packed_phase,
+        capture_packed_demand, capture_packed_traffic, packed_phase, summarize_packed_traffic,
     )
 
     def model():
@@ -4281,17 +4281,27 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
             y = backend.execute(module, rows, scores, routes)
             return y, *torch.autograd.grad(y.float().square().sum(), (rows, scores))
 
-        with capture_packed_traffic(max_rows=4096) as events, capture_packed_demand(max_rows=4096) as demands:
+        start = reader.snapshot()
+        with (
+            capture_packed_traffic(max_rows=4096, include_prefetch=True) as events,
+            capture_packed_demand(max_rows=4096) as demands,
+        ):
             with packed_phase("replay", 7, 2):
                 loss = backend.execute(module, rows, scores, routes).float().square().sum()
             torch.autograd.grad(loss, (rows, scores), retain_graph=True)
         assert {event.phase for event in events} == {"replay", "backward"}
-        assert [event.demand for event in events] == demands
+        end = reader.snapshot()
+        summary = summarize_packed_traffic(events)
+        assert [event.demand for event in events if not event.prefetch] == demands
+        assert sum(p.requests for p in summary.values()) == len(demands)
+        assert sum(p.prefetched_h2d_bytes for p in summary.values()) > 0
+        assert sum(p.h2d_bytes for p in summary.values()) == end["h2d_bytes"] - start["h2d_bytes"]
+        assert sum(p.storage_bytes for p in summary.values()) == end["storage_read_bytes"] - start["storage_read_bytes"]
         assert all((event.layer, event.microbatch) == (7, 2) for event in events)
-        assert all(event.ready is not None for event in events)
-        count = len(events)
+        assert all(event.ready is not None for event in events if not event.prefetch or event.h2d_bytes)
+        count = len(events), len(demands)
         torch.autograd.grad(loss, (rows, scores))
-        assert len(events) == len(demands) == count
+        assert (len(events), len(demands)) == count
 
         with reuse_packed_rows(16 << 20) as cache:
             expected = execute()
