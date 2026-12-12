@@ -1,0 +1,36 @@
+# Target: 24 GiB VRAM / 64 GiB RAM.
+preset = "lingbot_video_inference_bf16"
+
+[model]
+path = "./models/lingbot-video-moe-30b-a3b"
+
+[model.params]
+variant = "lingbot-video-moe-30b-a3b"
+strict_native_assets = true
+moe_pad_backend = "vectorized"
+moe_reorder_backend = "triton_pack"
+moe_restore_backend = "triton"
+
+[inference]
+task = "text_to_video"
+denoising_strength = 1.0
+cfg_mode = "sequential"
+prompt_rewriter = "lingbot_json"
+keep_text_encoder_resident = false
+keep_vae_resident = false
+blocks_to_swap = 20
+block_swap_mode = "sync"
+
+[memory]
+frozen_weight_quantization = "nf4"
+frozen_weight_quantization_strategy = "compressed_weights"
+quantize_experts_on_load = true
+expert_weight_access = "chunked_dequant"
+expert_dequant_chunk_size = 16
+weight_residency_strategy = "block_swap"
+max_pinned_host_gib = 8.0
+cuda_memory_fraction = 0.95
+minimum_system_memory_gib = 8.0
+
+[logging]
+output_dir = "./outputs/lingbot_inference_nf4_24gb"

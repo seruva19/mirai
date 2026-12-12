@@ -1,0 +1,37 @@
+# Target: 32 GiB VRAM / 96 GiB RAM.
+[model]
+type = "agnes-video"
+path = "./models/agnes-video"
+
+[training]
+batch_size = 1
+max_steps = 1000
+gradient_checkpointing = "standard"
+blocks_to_swap = 30
+block_swap_mode = "sync"
+
+[adapter]
+type = "lora"
+target_preset = "attn_mlp"
+rank = 16
+alpha = 16.0
+
+[dataset]
+path = "./data/videos"
+auto_preprocess_cache = true
+preprocess_raw_media_to_pt = true
+enable_bucketing = true
+frame_buckets = [17]
+bucket_resolutions = ["256x448"]
+
+[memory]
+frozen_weight_quantization = "none"
+weight_residency_strategy = "block_swap"
+minimum_system_memory_gib = 8.0
+max_pinned_host_gib = 16.0
+
+[logging]
+output_dir = "./outputs/agnes_video_lora_32gb"
+save_every_n_steps = 100
+sample_solver = "unipc"
+sample_frame_count = 17

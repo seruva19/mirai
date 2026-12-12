@@ -1,0 +1,41 @@
+# Target: 32 GiB VRAM / 96 GiB RAM.
+preset = "magi2_preview_offload"
+
+[model]
+path = "./models/MAGI-2-preview"
+attention_backend = "flex"
+hash_snapshot_contents = false
+
+[model.params.family_params]
+refiner_config_path = ""
+refiner_subfolder = "refiner"
+refiner_attention_backend = "auto"
+
+[inference]
+task = "text_to_video"
+cfg_mode = "batched"
+stage_text_encoder_before_denoiser = true
+text_encoder_weight_quantization = "int8"
+keep_text_encoder_resident = false
+keep_vae_resident = false
+blocks_to_swap = 40
+block_swap_mode = "async"
+
+[memory]
+frozen_weight_quantization = "nvfp4"
+frozen_weight_quantization_strategy = "compressed_weights"
+frozen_weight_packed_state_path = "./models/magi2-preview-nvfp4"
+packed_state_preload = "off"
+packed_stream_backend = "io_uring"
+packed_stream_cache_gib = 24.0
+moe_kernel_backend = "grouped"
+expert_weight_access = "chunked_dequant"
+expert_dequant_chunk_size = 512
+moe_activation_backend = "triton"
+weight_residency_strategy = "stream_disk"
+block_swap_prefetch_depth = 1
+minimum_system_memory_gib = 8.0
+max_pinned_host_gib = 16.0
+
+[logging]
+output_dir = "./outputs/magi2_preview_inference_nvfp4_32gb"

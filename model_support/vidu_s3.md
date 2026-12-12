@@ -15,7 +15,7 @@ and no Diffusers dependency.
 | **Backbone** | 29-layer multimodal DiT (`hidden_size = 4096`, `32` attention heads, `head_dim = 128`, `48` latent channels, `patch_size = (1, 1, 1)`, `24` fps): dense GELU FFN (`24576`) on layer `0` + top-8 routed `256`-expert sparse-MoE layers `1–28` (`expert_hidden_dim = 1920`, padded to `512` per TP4 rank in W4A8), 4-chunk tanh AdaMod with sandwich RMSNorm, per-axis 3D video RoPE `(32, 48, 48)` (base `256.0`) + segment RoPE |
 | **Supported tasks** | `video_to_video` (`0..2` ordered `--reference-image`, `--preserve-input-audio`), optional `--refine` |
 | **Measured hardware envelopes** | SM120 (`13.21 GiB` VRAM / `87.21 GiB` VmHWM, `384×384 → 768×768`); A100 `40 GB` / `83 GiB` RAM (`19.91 GiB` VRAM / `57.74 GiB` VmHWM inference `1664×960`, `15.90 GiB` VRAM / `70.63 GiB` VmHWM 29-layer QLoRA) |
-| **Planned unified hardware tiers** | `32 GiB` VRAM / `96 GiB` RAM, `24 GiB` VRAM / `64 GiB` RAM, `80–96 GiB` VRAM / `160+ GiB` RAM *(pending measurement)* |
+| **Target VRAM / RAM (GiB)** | Direct-shard streaming for 32 / 96 and short 24 / 64 inference trials. RAM swap requires a larger host. |
 | **Training** | Fail-closed by default; experimental opt-in QLoRA-W4A8 (`model.params.allow_distilled_training = true`) |
 
 **On this page:**
@@ -72,9 +72,10 @@ Setting `model.type = "vidu-s3"` loads the native Vidu-S3 provider and defaults
 
 | Profile | Mode | Target Hardware | Residency & Precision | Highlights |
 |---|---|---|---|---|
+| [`inference_editing_pro_24gb.toml`](../configs/vidu_s3/inference_editing_pro_24gb.toml) | Inference (V2V) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | Direct-shard `stream_disk`, 29 synchronous swaps | NF4 text encoder, 8 GiB pinned cap. Start with 9 frames without `--refine`. The cap does not limit total RSS. |
 | [`inference_editing_pro_disk_stream.toml`](../configs/vidu_s3/inference_editing_pro_disk_stream.toml) | Inference (V2V) | Target: `16–32 GiB` VRAM, `96 GiB` RAM *(see measured SM120 & A100 runs below)* | `stream_disk` + `stream_disk_direct_shards = true` | Direct-shard NVMe mmap (0 block copies) + NF4 T5Gemma staging |
 | [`inference_editing_pro_offload.toml`](../configs/vidu_s3/inference_editing_pro_offload.toml) | Inference (V2V) | Target: `24–32 GiB` VRAM, `128+ GiB` RAM *(pending measurement)* | RAM `block_swap` | Host-RAM block swapping without disk streaming |
-| [`train_qlora_w4a8_disk_stream.toml`](../configs/vidu_s3/train_qlora_w4a8_disk_stream.toml) | Training (Experimental) | Measured on A100 `40 GB` / `83 GiB` RAM (`15.90 GiB` NVML VRAM, `70.63 GiB` VmHWM) | `stream_disk` + `stream_disk_direct_shards = true` | Opt-in QLoRA-W4A8 (`allow_distilled_training = true`) with standard gradient checkpointing |
+| [`train_qlora_w4a8_disk_stream.toml`](../configs/vidu_s3/train_qlora_w4a8_disk_stream.toml) | Training (Experimental) | Target 32 GiB VRAM / 96 GiB RAM. Measured on A100 `40 GB` / `83 GiB` RAM (`15.90 GiB` NVML VRAM, `70.63 GiB` VmHWM) | `stream_disk` + `stream_disk_direct_shards = true` | Opt-in QLoRA-W4A8 (`allow_distilled_training = true`) with standard gradient checkpointing |
 
 ---
 

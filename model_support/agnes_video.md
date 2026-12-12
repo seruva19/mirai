@@ -13,7 +13,7 @@ loading and execution have no Diffusers dependency.
 | **Backbone** | 40-layer joint audio/video DiT (`hidden_size = 5120`, `40` query heads / `8` KV groups GQA): modality-split layers `0–3`, `36–39` + top-1 3-expert sparse-MoE layers `4–35`; `48`-ch video latents (`[B, 48, T, H, W]`) + `128`-ch audio latents (`[B, L, 128]`), T5Gemma width `3584` (up to `640` tokens), `flow_shift = 5.0`, `fps = 30.0` |
 | **Supported tasks** | `text_to_video`, `image_to_video`, `video_to_video`, `audio_to_video` (joint audio/video) |
 | **Measured hardware envelopes** | RTX PRO 6000 Blackwell `96 GB` resident BF16 (`61,925 MiB` / `~60.47 GiB` VRAM & `60.17 GiB` tracked RSS training; `72,634 MiB` / `~70.93 GiB` VRAM & `54.34 GiB` RSS inference) |
-| **Planned unified hardware tiers** | `80–96 GiB` VRAM / `160+ GiB` RAM (resident BF16); RAM `block_swap` (`32 GiB` VRAM / `96 GiB` RAM) *(pending measurement)* |
+| **Target VRAM / RAM (GiB)** | BF16 RAM swap for 24 / 64 inference and 32 / 96 inference or training. Resident BF16 targets 80+ / 160+. |
 | **Training** | LoRA (`adapter.type = "lora"`, `BF16` / `FP16` / `FP32`); frozen-weight quantization and `stream_disk` are **not** declared capabilities |
 
 **On this page:**
@@ -99,8 +99,11 @@ Setting `model.type = "agnes-video"` loads
 | Profile | Mode | Status / Target | Residency & Precision | Key Settings |
 |---|---|---|---|---|
 | [`train_bf16.toml`](../configs/agnes_video/train_bf16.toml) | Training (T2V) | **Measured** (`96 GB` Blackwell resident BF16) | BF16, `weight_residency_strategy = "disabled"` (`blocks_to_swap = 0`) | `gradient_checkpointing = "standard"`, rank-32 `attn_mlp` LoRA, `256×448`, `frame_buckets = [17, 33]`, `sample_solver = "unipc"`, `sample_frame_count = 121` |
+| [`train_32gb.toml`](../configs/agnes_video/train_32gb.toml) | Training (T2V) | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | BF16, 30 synchronous RAM swaps | Standard checkpointing, rank-16 LoRA, batch 1, 256×448×17 |
 | [`train_block_swap.toml`](../configs/agnes_video/train_block_swap.toml) | Training (T2V) | Shipped RAM offload *(pending measurement)* | BF16, `weight_residency_strategy = "block_swap"` (`blocks_to_swap = 30`, `sync`) | `gradient_checkpointing = "standard"`, rank-32 `attn_mlp` LoRA, `256×448`, `frame_buckets = [17, 33]` |
 | [`train_i2v.toml`](../configs/agnes_video/train_i2v.toml) | Training (I2V) | Shipped resident I2V example | BF16, `weight_residency_strategy = "disabled"` (`blocks_to_swap = 0`) | `strategy.type = "image_to_video"`, `strategy.params.first_frame_conditioning_p = 1.0`, rank-32 `attn_mlp` LoRA |
+| [`inference_24gb.toml`](../configs/agnes_video/inference_24gb.toml) | Inference (T2V) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | BF16, 40 synchronous RAM swaps | Sequential CFG. Start at 256×448×17 and check host RSS before increasing duration. |
+| [`inference_32gb.toml`](../configs/agnes_video/inference_32gb.toml) | Inference (T2V) | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | BF16, 30 synchronous RAM swaps | Sequential CFG. Start at 256×448×17 and check host RSS before increasing duration. |
 | [`inference.toml`](../configs/agnes_video/inference.toml) | Inference (T2V) | **Measured** (`96 GB` Blackwell resident BF16) | BF16, `weight_residency_strategy = "disabled"` | `cfg_mode = "sequential"`, non-resident text encoder and VAE |
 
 ---
@@ -223,10 +226,10 @@ configs or assets report `incomplete`; `native_inference` also requires
 
 ```bash
 python -m mirai.core.models.agnes_video.contracts.native_train_step \
-  --config ./train.toml --output ./validation/train.json
+  --config configs/agnes_video/train_bf16.toml --output ./validation/train.json
 
 python -m mirai.core.models.agnes_video.contracts.native_inference \
-  --config ./inference.toml --output ./validation/inference.json --steps 32 --frames 61
+  --config "$MIRAI_AGNES_INFERENCE_CONFIG" --output ./validation/inference.json --steps 32 --frames 61
 ```
 
 ### Measured RTX PRO 6000 Blackwell (SM120) envelopes

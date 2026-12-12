@@ -18,7 +18,7 @@ host memory by ~4×.
 | **Backbone** | 40 layers (`hidden_size = 3072`, `head_dim = 128`): 4 dense + 36 multi-head sparse-MoE (`12 × 256` experts, `top-6`) |
 | **Supported tasks** | Text-to-Video (`text_to_video`), First-Frame Image-to-Video (`image_to_video`), optional `1920×1088` Refiner (`--refine`) |
 | **Measured hardware envelopes** | H100 `80 GB` (native & `39–40%` allocator-capped `128 GiB` host / `32 GiB` device envelopes), RTX PRO 6000 Blackwell `96 GB` |
-| **Planned unified hardware tiers** | `32 GiB` VRAM / `96 GiB` RAM, `24 GiB` VRAM / `64 GiB` RAM, `80–96 GiB` VRAM / `160+ GiB` RAM *(pending measurement)* |
+| **Target VRAM / RAM (GiB)** | NVFP4 disk streaming for 32 / 96. NF4 RAM swap for 32 / 128. No validated 24 / 64 profile. |
 | **Training** | LoRA-only (`adapter.type = "lora"`: `attn_only`, `attn_router`, `attn_router_routed_experts`); experimental PERFT-E extension and routed-expert ESFT selection |
 
 **On this page:**
@@ -90,6 +90,7 @@ Setting `model.type = "magi2-preview"` resolves configuration in three layers:
 
 | Profile | Status / Target Envelope | Quantization & Residency | Key Settings |
 |---|---|---|---|
+| [`inference_nvfp4_disk_stream_32gb.toml`](../configs/magi2_preview/inference_nvfp4_disk_stream_32gb.toml) | Target 32 GiB VRAM / 96 GiB RAM. SM120 peak 25.82 GiB VRAM / 59.08 GiB host RSS (`448×256`, 12 steps; visual parity with BF16 TE / 64 GiB cache) | Packed NVFP4, `stream_disk`, 40 blocks, 24 GiB cache | Staged INT8 text encoder. Requires Linux [`io_uring`](#disk-streaming-hybrid-execution-and-runtime-optimizations) and a matching NVFP4 artifact at `memory.frozen_weight_packed_state_path`. |
 | [`inference_offload_32gb.toml`](../configs/magi2_preview/inference_offload_32gb.toml) | **Measured** (`128 GiB` host / `32 GiB` device envelope, `512×512×57`) | On-load NF4, `block_swap` (`blocks_to_swap = 40`, `async`), chunk `512` | `flex`, staged INT8 Qwen3.5, `minimum_system_memory_gib = 12.0` reserve, `max_pinned_host_gib = 48.0` cap |
 | [`inference_offload_32gb_experimental.toml`](../configs/magi2_preview/inference_offload_32gb_experimental.toml) | Experimental (`128 GiB` host / `32 GiB` device target) | On-load NF4, `block_swap` (`blocks_to_swap = 37`, 3 resident) | `block_swap_transfer_strategy = "flat_ring"`, `moe_routed_gemm = "triton"`, `expert_feature_cache = "branch"` (`drift = 0.02`, `span = 1`) |
 | [`inference_nf4.toml`](../configs/magi2_preview/inference_nf4.toml) | Shipped NF4 Text-to-Video example | On-load NF4, `block_swap`, chunk `256` | Triton SwiGLU7, staged NF4 Qwen3.5, `minimum_system_memory_gib = 12.0` reserve |
@@ -104,12 +105,6 @@ Setting `model.type = "magi2-preview"` resolves configuration in three layers:
 | [`train_offload_32gb_experimental.toml`](../configs/magi2_preview/train_offload_32gb_experimental.toml) | Experimental extension of `train_offload_32gb.toml` | On-load NF4, `block_swap` (`blocks_to_swap = 31`) | Adds `block_swap_transfer_strategy = "flat_ring"` and `moe_routed_gemm = "triton"` |
 | [`train_nf4.toml`](../configs/magi2_preview/train_nf4.toml) | Shipped NF4 training example | On-load NF4, `block_swap` (`blocks_to_swap = 24`), chunk `256` | Rank-16 `attn_router` LoRA, `minimum_system_memory_gib = 12.0` reserve, `max_pinned_host_gib = 16.0` cap |
 | [`train_offload.toml`](../configs/magi2_preview/train_offload.toml) | Shipped full-BF16 training example | BF16, `block_swap` (`blocks_to_swap = 40`) | `256×448×17` training / `121`-frame preview, `minimum_system_memory_gib = 384.0` reserve |
-
-> [!NOTE]
-> **Planned unified hardware tiers *(pending measurement)*:** Dedicated
-> speed-optimized profiles for `32 GiB` VRAM / `96 GiB` RAM, `24 GiB` VRAM /
-> `64 GiB` RAM, and `80–96 GiB` VRAM / `160+ GiB` RAM will be added after live
-> per-tier VRAM, host RSS, and latency verification.
 
 ### Host-RAM and block-swap planning
 
@@ -370,7 +365,7 @@ python scripts/train.py --config configs/magi2_preview/train_offload.toml \
 # Optional (experimental): calibrate clip/timestep routing batches for T2V flow matching,
 # then set training.routing_batch_profile = "routes.json"
 python -m scripts.tools.calibrate_routing_batches \
-  --config train.toml --output routes.json \
+  --config configs/magi2_preview/train_offload_32gb.toml --output routes.json \
   --max-samples 256 --cache-experts 128 --timestep-bins 8
 ```
 
@@ -643,12 +638,14 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   offload, and at most one of `family_params.expert_int8_checkpoint_lz4 = true`
   (CUDA nvCOMP, `>= 64 KiB`) or
   `family_params.expert_int8_checkpoint_bitpack = true`.
-- **Head-local working sets (experimental):** Requires host-backed packed
+- **Head-local working sets (experimental, training-only):** Requires host-backed packed
   stream, positive cache, and `expert_weight_access = "active_group_dequant"`.
   `family_params.expert_working_set_fraction < 1.0` restricts training
   candidates per head for `family_params.expert_working_set_hold_steps`
   (default `4`), optionally annealed over
-  `family_params.expert_working_set_anneal_steps`. Eval uses the full router.
+  `family_params.expert_working_set_anneal_steps`. Eval and inference always use
+  the full router (use `family_params.expert_pruning_plan_path` or
+  `family_params.expert_consolidation_plan_path` to reduce inference expert sets).
 
 ### Paged VRAM arena and CUDA graph sampling
 
@@ -856,7 +853,7 @@ enabling base block swap.
 - **MAGI-2 first-frame image conditioning** — Uses the released Preview reference-image path (`inference.task = "image_to_video"`).
 - **Packed MAGI-2 grouped SwiGLU** — Experimental packed input gradients, segmented recompute, expert LoRA, native SM120 activation quantization, persistent GEMM warmup, and compute-island capture for supported packs.
 - **Native MAGI-2 transformer graph sampling** — Explicit fixed-layout batched preview mode capturing the full transformer with staged packed experts (experimental).
-- **Inference-decoupled MAGI-2 top-k** — Experimental inference-only execution/normalization top-k split with per-layer and timestep schedules, bounded expert-union telemetry, and fixed-graph rejection.
+- **Inference-decoupled MAGI-2 top-k** — Experimental inference-only execution/normalization top-k split with per-layer and timestep schedules, bounded expert-union telemetry, and fixed-graph rejection. Lowering `inference.moe_inference_topk` (for example `3` with `moe_inference_norm_topk = 6`) speeds up denoising (~1.55×) but noticeably blurs fine details; keep it opt-in rather than default.
 
 ## Model-specific configuration
 
@@ -910,6 +907,7 @@ schemas and shared keys live in [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md).
 | `training.gradient_checkpointing` / `training.routing_batch_profile` | `off` or `standard` (`selective`/`aggressive` rejected); optional clip/timestep routing profile JSON. |
 | `inference.task` | `text_to_video` or `image_to_video` (`--input-image`; external audio rejected). |
 | `inference.cfg_mode` / `cfg_interval` / `uncond_reuse_stride` / `diffusion_cache_threshold` | `batched` (`B=2`) or experimental `paired` (`B=1` per layer); CFG interval/reuse require `expert_feature_cache = "off"`. |
+| `inference.moe_inference_topk` / `moe_inference_norm_topk` | Experimental decoupled inference top-k (`0` keeps checkpoint `top-6`); reducing `moe_inference_topk` (e.g. `3/6`) accelerates denoising (~1.55×) with visible blur, so leave disabled by default. |
 | `inference.stage_text_encoder_before_denoiser` / `text_encoder_weight_quantization` | Sequential Qwen3.5 staging (`none`/`int8`/`nf4`; `int8`/`nf4` require `accelerate`; incompatible with `keep_text_encoder_resident = true`). |
 | `inference.prompt_rewriter` | `none` (default) or `magi2_structured` (`MIRAI_MAGI2_REWRITER_*` env vars). |
 | `inference.refiner_blocks_to_swap` | Independent refiner block-swap count (usable with paged base preview + `weight_residency_strategy = "block_swap"`). |

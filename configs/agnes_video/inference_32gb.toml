@@ -1,0 +1,21 @@
+# Target: 32 GiB VRAM / 96 GiB RAM.
+[model]
+type = "agnes-video"
+path = "./models/agnes-video"
+
+[inference]
+task = "text_to_video"
+cfg_mode = "sequential"
+keep_text_encoder_resident = false
+keep_vae_resident = false
+blocks_to_swap = 30
+block_swap_mode = "sync"
+
+[memory]
+frozen_weight_quantization = "none"
+weight_residency_strategy = "block_swap"
+minimum_system_memory_gib = 8.0
+max_pinned_host_gib = 16.0
+
+[logging]
+output_dir = "./outputs/agnes_video_inference_32gb"

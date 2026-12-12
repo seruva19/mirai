@@ -15,7 +15,7 @@ attributed native modules directly; Diffusers is not a runtime dependency.
 | **Backbone** | 48 layers (`hidden_size = 2048`, `attention_heads = 16`, `latent_channels = 16`, `patch_size = 2`), `128` routed experts (`top-8`) + `1` shared expert (`w1` gate, `w3` up, `w2` down with SiLU gated-product combiner), native BSHD attention & packed sequence metadata ([`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md)) |
 | **Supported tasks** | `t2v` / `text_to_video`, `t2i`, `ti2v`, `v2v`, optional 1080p Refiner (`--refine`), distilled 4-step LoRA & DMD 8-step student |
 | **Measured hardware envelopes** | `32 GiB` VRAM + `128 GiB` RAM envelope (`train_nf4_32gb.toml`, `inference_nf4_refiner_32gb.toml` on H100 `30.88 GiB` cap & RTX PRO 6000 Blackwell `96 GB`); resident BF16 on `96 GB` Blackwell |
-| **Planned unified hardware tiers** | `32 GiB` VRAM / `96 GiB` RAM, `24 GiB` VRAM / `64 GiB` RAM, `80–96 GiB` VRAM / `160+ GiB` RAM *(pending measurement)* |
+| **Target VRAM / RAM (GiB)** | NF4 inference targets 24 / 64 with RAM swap or 32 / 96 resident. Resident BF16 targets 80+ / 160+. |
 | **Training** | LoRA / QLoRA (`nf4`, `int8`, experimental `w4a8`), DoRA, LoRA-FA, sparse delta, adaptive ranks / GoRA, timestep rank masks; `text_to_video`, `image_to_video`, `hybrid_conditioning`, staged `multi_task_video` |
 
 **On this page:**
@@ -110,16 +110,11 @@ presets under `mirai/config/presets/`:
 
 | Profile | Status / Target | Quantization & Residency | Key Settings |
 |---|---|---|---|
-| [`inference_nf4_32gb.toml`](../configs/lingbot_video/inference_nf4_32gb.toml) | Shipped `32 GiB` VRAM resident NF4 example | On-load NF4, `weight_residency_strategy = "disabled"`, chunk `16` | `moe_pad_backend = "vectorized"`, `moe_reorder_backend = "triton_pack"`, `moe_restore_backend = "triton"`, non-resident text encoder and VAE |
+| [`inference_nf4_24gb.toml`](../configs/lingbot_video/inference_nf4_24gb.toml) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | On-load NF4, 20 synchronous RAM swaps, chunk 16 | Sequential CFG, non-resident text encoder and VAE |
+| [`inference_nf4_32gb.toml`](../configs/lingbot_video/inference_nf4_32gb.toml) | Target 32 GiB VRAM / 96 GiB RAM (resident NF4) | On-load NF4, `weight_residency_strategy = "disabled"`, chunk `16` | `moe_pad_backend = "vectorized"`, `moe_reorder_backend = "triton_pack"`, `moe_restore_backend = "triton"`, non-resident text encoder and VAE |
 | [`inference_nf4_refiner_32gb.toml`](../configs/lingbot_video/inference_nf4_refiner_32gb.toml) | **Measured** `32 GiB` base + 1080p Refiner profile | On-load NF4 + `refiner_frozen_weight_quantization = "nf4"` | Triton MoE packing and restoration (`moe_pad_backend = "vectorized"`, `moe_reorder_backend = "triton_pack"`, `moe_restore_backend = "triton"`), `vae_tiling = true`, `vae_tile_size = 480`, `vae_tile_stride = 384` (disabled by default in provider) |
 | [`inference_bf16.toml`](../configs/lingbot_video/inference_bf16.toml) | Shipped resident BF16 example | BF16, `weight_residency_strategy = "disabled"` | `cfg_mode = "batched"`, `prompt_rewriter = "lingbot_json"`, resident text encoder and VAE, `denoising_strength = 1.0` |
 | [`inference_bf16_block_swap.toml`](../configs/lingbot_video/inference_bf16_block_swap.toml) | Shipped BF16 RAM offload example | BF16, `block_swap` (`blocks_to_swap = 40`, `async`, prefetch `1`) | Non-resident text encoder and VAE, `cuda_memory_fraction = 0.95`, `minimum_system_memory_gib = 8.0` |
-
-> [!NOTE]
-> **Planned unified hardware tiers *(pending measurement)*:** Additional
-> speed-optimized configs targeting `32 GiB` VRAM / `96 GiB` RAM, `24 GiB`
-> VRAM / `64 GiB` RAM, and `80–96 GiB` VRAM / `160+ GiB` RAM will be published
-> after live per-tier measurements.
 
 ---
 
@@ -454,7 +449,8 @@ expert_pruning_criterion = "diet"
 expert_weight_access = "active_dequant"
 ```
 
-Point `memory.frozen_weight_packed_state_path` at the packed base and supply a
+Set `DIET_CONFIG` to the edited profile path. Point
+`memory.frozen_weight_packed_state_path` at the packed base and supply a
 JSON calibration manifest (all requests share one finite CFG scale `> 1`):
 
 ```json
@@ -464,8 +460,8 @@ JSON calibration manifest (all requests share one finite CFG scale `> 1`):
 ```
 
 ```bash
-python scripts/tools/calibrate_diet.py --config config.toml --manifest prompts.json --output diet.safetensors --samples-per-layer 32
-python scripts/tools/prune_diet.py --config config.toml --packed-state base.safetensors --calibration diet.safetensors --output diet-base.safetensors --keep-fraction 0.75
+python scripts/tools/calibrate_diet.py --config "$DIET_CONFIG" --manifest prompts.json --output diet.safetensors --samples-per-layer 32
+python scripts/tools/prune_diet.py --config "$DIET_CONFIG" --packed-state base.safetensors --calibration diet.safetensors --output diet-base.safetensors --keep-fraction 0.75
 ```
 
 - `--samples-per-layer` is the total paired-row budget across all requests and

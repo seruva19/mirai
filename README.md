@@ -70,20 +70,38 @@ Video-to-Video `V2V`, Audio-to-Video `A2V`):
 Each model page documents its supported training and inference paths,
 family-specific configuration, and native runtime capabilities.
 
+### Hardware profiles
+
+Choose by VRAM / system RAM (GiB). These are starting points for short clips.
+The model pages give measured peaks and workload sizes. A dash means no
+profile is recommended for that column.
+
+| Model | 24 / 64 | 32 / 96 | 80+ / 160+ (resident BF16) |
+|---|---|---|---|
+| Agnes Video | [`inference_24gb.toml`](configs/agnes_video/inference_24gb.toml) | [`inference_32gb.toml`](configs/agnes_video/inference_32gb.toml)<br>[`train_32gb.toml`](configs/agnes_video/train_32gb.toml) | [`inference.toml`](configs/agnes_video/inference.toml)<br>[`train_bf16.toml`](configs/agnes_video/train_bf16.toml) |
+| LingBot Video | [`inference_nf4_24gb.toml`](configs/lingbot_video/inference_nf4_24gb.toml) | [`inference_nf4_32gb.toml`](configs/lingbot_video/inference_nf4_32gb.toml) | [`inference_bf16.toml`](configs/lingbot_video/inference_bf16.toml)<br>[`train_bf16.toml`](configs/lingbot_video/train_bf16.toml) |
+| MAGI-2 Preview | — | [`inference_nvfp4_disk_stream_32gb.toml`](configs/magi2_preview/inference_nvfp4_disk_stream_32gb.toml) | — |
+| Vidu-S3 | [`inference_editing_pro_24gb.toml`](configs/vidu_s3/inference_editing_pro_24gb.toml) | [`inference_editing_pro_disk_stream.toml`](configs/vidu_s3/inference_editing_pro_disk_stream.toml)<br>[`train_qlora_w4a8_disk_stream.toml`](configs/vidu_s3/train_qlora_w4a8_disk_stream.toml) | — |
+
+MAGI-2 Preview requires packed NVFP4 weights and Linux `io_uring` for 32 / 96.
+Its NF4 RAM offload profiles target 32 / 128. Vidu-S3 uses direct shard reads
+for both tiers. Its 24 / 64 profile is unmeasured and excludes the Refiner
+from the target workload.
+
 ## Training
 
-Select an example from the supported model’s page, set the model, dataset, and
-output paths, then validate and launch:
+Set `TRAIN_CONFIG` to the training profile path. Edit the model, dataset and
+output paths in that file, then validate and launch:
 
 ```bash
 # 1. Validate configuration and dry-run setup
-python scripts/train.py --config <training-config.toml> --dry-run
+python scripts/train.py --config "$TRAIN_CONFIG" --dry-run
 
 # 2. Launch training
-python scripts/train.py --config <training-config.toml>
+python scripts/train.py --config "$TRAIN_CONFIG"
 
 # 3. Resume from a saved checkpoint
-python scripts/train.py --config <training-config.toml> \
+python scripts/train.py --config "$TRAIN_CONFIG" \
   --resume <checkpoint-path>
 ```
 
@@ -92,11 +110,13 @@ Every configuration key is documented in
 
 ## Inference
 
+Set `INFER_CONFIG` to the inference profile path.
+
 Inference is model-provider driven and accepts an optional adapter checkpoint:
 
 ```bash
 python scripts/infer.py \
-  --config <inference-config.toml> \
+  --config "$INFER_CONFIG" \
   --adapter <adapter-path> \
   --prompt "prompt text" \
   --out outputs/clip.mp4
