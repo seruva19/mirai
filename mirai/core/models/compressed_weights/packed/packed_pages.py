@@ -62,11 +62,26 @@ def cluster_page_order(groups: int, observations: Iterable[Sequence[int]]) -> tu
     return tuple(result)
 
 
+def _validate_gemm_times(*durations: float) -> None:
+    for duration in durations:
+        if type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0:
+            raise ValueError("GEMM durations must be finite and non-negative.")
+
+
 @dataclass(frozen=True)
 class PageCost:
     raw_ms: float
     serial_ms: float
     pipelined_ms: float
+
+    def with_gemm(self, *, raw_gemm_ms: float, decode_gemm_ms: float) -> PageCost:
+        """Overlap compute with either serial or pipelined I/O and decode service."""
+        _validate_gemm_times(raw_gemm_ms, decode_gemm_ms)
+        return PageCost(
+            max(self.raw_ms, raw_gemm_ms),
+            max(self.serial_ms, decode_gemm_ms),
+            max(self.pipelined_ms, decode_gemm_ms),
+        )
 
 
 def page_cost(raw: int, stored: int, *, disk_bytes_per_ms: float, decode_bytes_per_ms: float) -> PageCost:
@@ -149,9 +164,39 @@ class PageCompression:
         if self.rates is not None:
             disk, decode = self.rates
             cost = page_cost(len(raw), len(data), disk_bytes_per_ms=disk, decode_bytes_per_ms=decode)
-            if cost.serial_ms >= cost.raw_ms:
+            if not self._prefer_compressed(cost, len(raw)):
                 return raw
         return data
+
+    def _prefer_compressed(self, cost: PageCost, raw_bytes: int) -> bool:
+        return cost.serial_ms < cost.raw_ms
+
+
+@dataclass(frozen=True, kw_only=True)
+class OverlappedPageCompression(PageCompression):
+    """Choose storage using per-MiB GEMM service times measured alongside each path.
+
+    Supply disk and decode rates under load. Enable pipelined only when the
+    reader overlaps decoding one page with reading the next. With serial
+    service GEMM can still overlap the combined read and decode interval.
+    """
+
+    raw_gemm_ms_per_mib: float
+    decode_gemm_ms_per_mib: float
+    pipelined: bool = False
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.rates is None or type(self.pipelined) is not bool:
+            raise ValueError("Overlapped compression requires calibrated rates and a boolean pipelined flag.")
+        _validate_gemm_times(self.raw_gemm_ms_per_mib, self.decode_gemm_ms_per_mib)
+
+    def _prefer_compressed(self, cost: PageCost, raw_bytes: int) -> bool:
+        mib = raw_bytes / (1 << 20)
+        overlapped = cost.with_gemm(
+            raw_gemm_ms=mib * self.raw_gemm_ms_per_mib, decode_gemm_ms=mib * self.decode_gemm_ms_per_mib,
+        )
+        return (overlapped.pipelined_ms if self.pipelined else overlapped.serial_ms) < overlapped.raw_ms
 
 
 def _layout(source, rows_per_page, order, field_bundles=(), bundle_major=False):

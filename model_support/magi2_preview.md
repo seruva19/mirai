@@ -834,6 +834,17 @@ threshold. Each override has independent optional `rates=(disk, decode)`
 in bytes/ms. Supply calibrated rates in the override to enforce a serial
 cost limit. Unlisted fields use the global settings.
 
+For reads overlapping matrix multiplication, use `OverlappedPageCompression`
+as a field override. Supply `rates=(disk, decode)` in bytes/ms under load
+and measure the same GEMM alongside raw reads and alongside compressed reads
+with decoding. Divide each GEMM duration by the corresponding uncompressed
+page size in MiB to obtain `raw_gemm_ms_per_mib` and `decode_gemm_ms_per_mib`.
+The policy compares the longer of compute and page service for each path
+and keeps raw storage on ties. The default adds read and decode time.
+Use `pipelined=True` only for steady-state access with observed overlap
+between reading one page and decoding another. This option changes the
+offline estimate only. It does not start additional runtime workers.
+
 Use one writer per artifact. Rerunning verifies completed shards and skips
 re-encoding them. Incomplete temporary files are ignored. A different
 packing policy requires a separate directory. Keep the original shards

@@ -430,6 +430,48 @@ def test_lossless_warm_reads_scan_modules_in_both_directions(tmp_path, monkeypat
             assert seen == expected
 
 
+def test_page_compression_charges_concurrent_gemm_and_preserves_payload(tmp_path):
+    from dataclasses import replace
+
+    from mirai.core.models.compressed_weights.packed.packed_pages import (
+        OverlappedPageCompression, PageCost, page_cost, prepare_packed_pages,
+    )
+
+    cost = page_cost(1000, 500, disk_bytes_per_ms=100, decode_bytes_per_ms=250)
+    assert cost.with_gemm(raw_gemm_ms=7, decode_gemm_ms=8) == PageCost(10, 9, 8)
+    assert cost.with_gemm(raw_gemm_ms=7, decode_gemm_ms=12) == PageCost(10, 12, 12)
+    policy = OverlappedPageCompression(rates=(1024, 4096), raw_gemm_ms_per_mib=256, decode_gemm_ms_per_mib=512)
+    with pytest.raises(ValueError, match="calibrated"):
+        replace(policy, rates=None)
+    with pytest.raises(ValueError, match="boolean"):
+        replace(policy, pipelined=1)
+    for bad in (-1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="GEMM"):
+            replace(policy, decode_gemm_ms_per_mib=bad)
+
+    path = tmp_path / "overlap.safetensors"
+    # The second half repeats incompressible bytes. Decode alone costs 80%
+    # of raw I/O, so only inter-page overlap can justify compression.
+    half = torch.randint(0, 256, (4096,), dtype=torch.uint8, generator=torch.Generator().manual_seed(7))
+    repeated = half.repeat(2).reshape(1, -1)
+    partial = replace(policy, rates=(1024, 1280))
+    policies = {
+        "normal": policy, "contended": replace(policy, decode_gemm_ms_per_mib=1300),
+        "hidden": replace(policy, raw_gemm_ms_per_mib=1200, decode_gemm_ms_per_mib=1200),
+        "serial": partial, "pipelined": replace(partial, pipelined=True),
+    }
+    save_file({name: repeated.clone() for name in policies}, path)
+    prepare_packed_pages(path, field_compression=policies)
+    with pytest.raises(ValueError, match="differs"):
+        prepare_packed_pages(path, field_compression={**policies, "contended": policy})
+    with StreamingPackedTensorMapping(path, lossless_pages=True) as reader:
+        for name in policies:
+            region = reader._region(name)
+            page, = reader._shards[path.name].covering_pages(region.offset, region.nbytes)
+            assert (page[3] < page[2]) == (name in {"normal", "pipelined"})
+            assert torch.equal(reader[name], repeated)
+
+
 def test_lossless_field_compression_selects_codec_per_page_and_verifies_resume(tmp_path):
     from mirai.core.models.compressed_weights.packed.packed_pages import PageCompression, prepare_packed_pages
 
