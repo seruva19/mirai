@@ -639,6 +639,8 @@ class ReplayPlan:
     policy: str = "lru"
     disk_request_ms: float = 0.0
     segment_bytes: int = 32 << 20
+    staging_capacity: int | None = None
+    link_batch_ms: float = 0.0
 
     def __post_init__(self):
         for value in (self.host_bytes, self.device_bytes, self.lookahead, self.segment_bytes):
@@ -649,8 +651,11 @@ class ReplayPlan:
         for rate in (self.disk_bytes_per_ms, self.link_bytes_per_ms):
             if not math.isfinite(rate) or rate <= 0:
                 raise ValueError("Transfer rates must be finite and positive.")
-        if not math.isfinite(self.disk_request_ms) or self.disk_request_ms < 0:
-            raise ValueError("Request cost must be finite and non-negative.")
+        if self.staging_capacity is not None and (type(self.staging_capacity) is not int or self.staging_capacity < 0):
+            raise ValueError("Staging capacity must be a non-negative integer.")
+        for cost in (self.disk_request_ms, self.link_batch_ms):
+            if not math.isfinite(cost) or cost < 0:
+                raise ValueError("Request cost must be finite and non-negative.")
 
 
 class _Tier:
@@ -718,6 +723,12 @@ class ReplayEstimate:
     peak_live_bytes: int
     on_time_link_bytes: int
     late_link_bytes: int
+    staging_delays: int = 0
+    link_batches: int = 0
+
+
+class _StagingOverflow(ValueError):
+    """A single demand exceeds the modeled staging area."""
 
 
 def replay_packed_demand(
@@ -727,6 +738,8 @@ def replay_packed_demand(
 
     Cache payload budgets exclude staging. Up to lookahead future batches can
     be in flight. All rows of a batch are staged before its compute starts.
+    A finite staging capacity delays admission until earlier compute releases
+    enough space. Each nonempty H2D batch incurs one fixed link setup cost.
     The future-use heuristic sees logical uses, including device hits.
     """
     if len(compute_ms) != len(trace) or any(t < 0 or not math.isfinite(t) for t in compute_ms):
@@ -759,6 +772,7 @@ def replay_packed_demand(
         peak_live = max(live, peak_live)
     staged = deque()
     staging = peak_staging = 0
+    staging_delays = link_batches = 0
     host = _Tier(plan.host_bytes, future, plan.policy, sizes, plan.disk_bytes_per_ms, plan.disk_request_ms)
     device = _Tier(plan.device_bytes, future, plan.policy, sizes, plan.link_bytes_per_ms)
     on_time = 0
@@ -766,7 +780,6 @@ def replay_packed_demand(
     disk_end = link_end = stalls = worst = 0.0
     ends = [0.0]
     for i, record in enumerate(trace):
-        release = ends[max(0, i - plan.lookahead)]
         disk = link = count = 0
         for field, size in dict(record.fields).items():
             last = None
@@ -788,10 +801,18 @@ def replay_packed_demand(
                         host.admit(key, size)
                 if size <= plan.device_bytes:
                     device.admit(key, size)
+        while len(staged) > plan.lookahead:
+            staging -= staged.popleft()
+        if plan.staging_capacity is not None:
+            if link > plan.staging_capacity:
+                raise _StagingOverflow("Single demand exceeds staging capacity.")
+            if staging + link > plan.staging_capacity:
+                staging_delays += 1
+                while staging + link > plan.staging_capacity:
+                    staging -= staged.popleft()
+        release = ends[i - len(staged)]
         staged.append(link)
         staging += link
-        if len(staged) > plan.lookahead + 1:
-            staging -= staged.popleft()
         peak_staging = max(peak_staging, staging)
         disk_bytes += disk
         link_bytes += link
@@ -801,7 +822,8 @@ def replay_packed_demand(
             disk_end = max(disk_end, release) + disk / plan.disk_bytes_per_ms + count * plan.disk_request_ms
             ready = disk_end
         if link:
-            link_end = max(link_end, ready) + link / plan.link_bytes_per_ms
+            link_batches += 1
+            link_end = max(link_end, ready) + link / plan.link_bytes_per_ms + plan.link_batch_ms
             ready = link_end
         pause = max(0.0, ready - ends[-1])
         if not pause:
@@ -812,8 +834,9 @@ def replay_packed_demand(
     return ReplayEstimate(
         requested, sum(sizes[field] for field, _ in future), disk_bytes, link_bytes, requests,
         disk_bytes / plan.disk_bytes_per_ms + requests * plan.disk_request_ms,
-        link_bytes / plan.link_bytes_per_ms, stalls, ends[-1], worst, shared, peak_staging, peak_live,
-        on_time, link_bytes - on_time,
+        link_bytes / plan.link_bytes_per_ms + link_batches * plan.link_batch_ms,
+        stalls, ends[-1], worst, shared, peak_staging, peak_live,
+        on_time, link_bytes - on_time, staging_delays, link_batches,
     )
 
 
@@ -824,7 +847,10 @@ def choose_replay_plan(
     """Minimize modeled step time subject to staging and consumer pause limits."""
     best = None
     for plan in candidates:
-        estimate = replay_packed_demand(trace, compute_ms, plan)
+        try:
+            estimate = replay_packed_demand(trace, compute_ms, plan)
+        except _StagingOverflow:
+            continue
         if estimate.peak_staging_bytes <= staging_bytes and estimate.max_pause_ms <= max_pause_ms:
             score = estimate.total_ms, estimate.peak_staging_bytes, plan.lookahead
             if best is None or score < best[0]:

@@ -253,6 +253,34 @@ def test_packed_demand_capture_is_bounded_and_replay_prices_both_lanes(tmp_path)
         replay_packed_demand(trace, [0], cold)
 
 
+def test_staging_pressure_delays_only_the_batches_that_do_not_fit():
+    from dataclasses import replace
+
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        PackedDemand, ReplayPlan, choose_replay_plan, replay_packed_demand,
+    )
+
+    trace = [PackedDemand(((0, 8),), rows) for rows in [(0, 1), (2, 3), (4,)]]
+    times = [10, 10, 10]
+    plan = ReplayPlan(0, 0, 8, 8, lookahead=2, staging_capacity=24, link_batch_ms=1)
+    result = replay_packed_demand(trace, times, plan)
+    # First batch finishes at 15. The second can start staging only then.
+    # The third fits alongside it and completes before its compute slot.
+    assert (result.total_ms, result.exposed_ms, result.max_pause_ms) == (40, 10, 5)
+    assert (result.link_batches, result.link_ms, result.staging_delays) == (3, 8, 1)
+    assert (result.peak_staging_bytes, result.on_time_link_bytes) == (24, 8)
+    impossible = replace(plan, staging_capacity=15)
+    with pytest.raises(ValueError, match="Single demand"):
+        replay_packed_demand(trace, times, impossible)
+    assert choose_replay_plan(trace, times, [impossible, plan], staging_bytes=24) == (plan, result)
+    cached = replay_packed_demand(trace[:1] * 2, times[:2], replace(plan, device_bytes=16))
+    assert (cached.link_batches, cached.link_ms, cached.staging_delays) == (1, 3, 0)
+    with pytest.raises(ValueError, match="Staging capacity"):
+        replace(plan, staging_capacity=-1)
+    with pytest.raises(ValueError, match="Request cost"):
+        replace(plan, link_batch_ms=float("nan"))
+
+
 def test_offline_value_policy_prefers_more_saved_requests_per_byte():
     from mirai.core.models.compressed_weights.packed.packed_trace import PackedDemand, ReplayPlan, replay_packed_demand
 
