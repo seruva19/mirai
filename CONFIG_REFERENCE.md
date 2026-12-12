@@ -3456,6 +3456,17 @@ segment adds N(N-1)/2 forward calls per microbatch and may reload weights.
 Allow one extra window of hidden states on device during reconstruction.
 Check `layerwise_reconstruction_calls` before increasing N.
 
+### `layerwise_replay_costs_ms`
+
+Default `[]` keeps uniform checkpoints. With an interval above one, supply
+one finite non-negative cost per transformer layer in forward order, including
+frozen layers and the VRAM tail. Estimate the time for one additional pass
+over the window, including exposed weight reads. Dynamic programming places
+the same number of host checkpoints to minimize the sum of repeated layer
+costs. Individual gaps may exceed the interval. This assumes additive costs
+and equal boundary sizes. Inspect `layerwise_host_checkpoints` for the chosen
+zero-based layer indices.
+
 ### `layerwise_backward_lookahead`
 
 Positive integer, default `1`. Number of upcoming backward layers to offer

@@ -586,6 +586,39 @@ def test_sparse_checkpoint_reconstruction(device, interval, tail, stochastic):
         assert torch.equal(a.grad, b.grad)
 
 
+def test_replay_planner_matches_exhaustive_segment_cost():
+    from itertools import combinations
+
+    from mirai.core.training.runtime.layerwise_microbatch import plan_replay_anchors
+
+    costs = (2, 0, 31, 4, 1, 23, 0, 11)
+    for n in range(1, len(costs) + 1):
+        for slots in range(1, n + 1):
+            plan = plan_replay_anchors(costs[:n], slots)
+            assert len(plan) == n and len(set(plan)) == slots
+            assert all(plan[i] == i or (i and plan[i] == plan[i - 1]) for i in range(n))
+            actual = sum(sum(costs[start:i]) for i, start in enumerate(plan))
+            expected = min(
+                sum(sum(costs[max(a for a in (0, *chosen) if a <= i):i]) for i in range(n))
+                for chosen in combinations(range(1, n), slots - 1)
+            )
+            assert actual == expected
+
+
+def test_layerwise_replay_avoids_expensive_layer():
+    reference, candidate = make_model_pair()
+    batches = make_batches(3)
+    run_sequential(reference, batches)
+    result, aborted, _ = execute_layerwise_microbatches(
+        adapter=SyntheticLayerwiseAdapter(candidate), grad_accum=3, build_batch=batches.__getitem__,
+        params=candidate.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(window=2, checkpoint_interval=2, replay_costs_ms=(99, 1, 1, 1)),
+    )
+    assert not aborted and result["diagnostics"]["layerwise_host_checkpoints"] == [0, 1]
+    assert result["diagnostics"]["layerwise_reconstruction_calls"] == 9
+    assert_parameter_gradients_equal(reference, candidate)
+
+
 def test_sparse_checkpoint_failure_restores_rng_and_releases_leases():
     model = SyntheticLayerwiseModel(stochastic=True)
     adapter = SyntheticLayerwiseAdapter(model)

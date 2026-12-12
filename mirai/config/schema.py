@@ -546,6 +546,7 @@ class TrainingSection:
     layerwise_boundary_prefetch: bool = False
     layerwise_auto_window: bool = False
     layerwise_checkpoint_interval: int = 1
+    layerwise_replay_costs_ms: list[float] = field(default_factory=list)
     layerwise_pinned_boundary_layers: int = -1
     layerwise_skip_frozen_prefix: bool = False
     layerwise_packed_reuse_mib: int = 0
@@ -1882,6 +1883,7 @@ class TrainingConfig:
             "layerwise_boundary_prefetch",
             "layerwise_auto_window",
             "layerwise_checkpoint_interval",
+            "layerwise_replay_costs_ms",
             "layerwise_pinned_boundary_layers",
             "layerwise_skip_frozen_prefix",
             "layerwise_packed_reuse_mib",
@@ -2059,6 +2061,12 @@ class TrainingConfig:
             raise ConfigError("training.layerwise_checkpoint_interval requires a positive integer. "
                               "Values above one require layerwise mode and bf16 boundaries.")
         pinned_layers = training_table.get("layerwise_pinned_boundary_layers", -1)
+        replay_costs = training_table.get("layerwise_replay_costs_ms", [])
+        if not isinstance(replay_costs, list) or (replay_costs and interval == 1) or any(
+            type(c) not in (int, float) or not math.isfinite(c) or c < 0 for c in replay_costs
+        ):
+            raise ConfigError("training.layerwise_replay_costs_ms requires a list of finite non-negative "
+                              "numbers and a checkpoint interval above one when populated.")
         if type(pinned_layers) is not int or pinned_layers < -1 or (
             pinned_layers != -1 and grad_accum_schedule != "layerwise"
         ):
@@ -3840,6 +3848,7 @@ class TrainingConfig:
             layerwise_boundary_prefetch=boundary_prefetch,
             layerwise_auto_window=auto_window,
             layerwise_checkpoint_interval=interval,
+            layerwise_replay_costs_ms=[float(c) for c in replay_costs],
             layerwise_pinned_boundary_layers=pinned_layers,
             layerwise_skip_frozen_prefix=skip_prefix,
             layerwise_packed_reuse_mib=reuse_mib,

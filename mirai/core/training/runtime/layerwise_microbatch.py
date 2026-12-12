@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy
@@ -37,6 +38,7 @@ class LayerwiseMicrobatchConfig:
     pinned_boundary_layers: int = -1
     skip_frozen_prefix: bool = False
     checkpoint_interval: int = 1
+    replay_costs_ms: tuple[float, ...] = ()
 
     def resolve_window(self, grad_accum: int) -> int:
         if type(self.checkpoint_interval) is not int or self.checkpoint_interval < 1:
@@ -283,6 +285,42 @@ class _StoredBoundary:
     in_vram: bool = False
 
 
+def plan_replay_anchors(costs: Sequence[float], count: int) -> tuple[int, ...]:
+    """Map each host layer to the cheapest preceding checkpoint under a fixed slot count."""
+    n = len(costs)
+    if not n and count == 0:
+        return ()
+    if not 1 <= count <= n or any(
+        type(c) not in (int, float) or not math.isfinite(c) or c < 0 for c in costs
+    ):
+        raise ValueError("Invalid checkpoint count or replay costs.")
+    # Each new endpoint repeats the path from the previous anchor once.
+    segment = [[0.0] * (n + 1) for _ in range(n)]
+    for start in range(n):
+        path = 0.0
+        for end in range(start + 1, n + 1):
+            segment[start][end] = segment[start][end - 1] + path
+            path += costs[end - 1]
+    best = [math.inf] * (n + 1)
+    best[0] = 0.0
+    parents = []
+    for slots in range(1, count + 1):
+        previous, best = best, [math.inf] * (n + 1)
+        parent = [0] * (n + 1)
+        for end in range(slots, n - count + slots + 1):
+            best[end], parent[end] = min(
+                (previous[start] + segment[start][end], start) for start in range(slots - 1, end)
+            )
+        parents.append(parent)
+    end = n
+    anchors = [0] * n
+    for parent in reversed(parents):
+        start = parent[end]
+        anchors[start:end] = [start] * (end - start)
+        end = start
+    return tuple(anchors)
+
+
 class LayerwiseBoundaryStore:
     """Host/VRAM boundary activation store with cgroup-aware budget checks."""
 
@@ -310,6 +348,7 @@ class LayerwiseBoundaryStore:
         self.pinned_start = 0 if pinned_boundary_layers < 0 else max(0, self.tail_start - pinned_boundary_layers)
         self._overlap_save = overlap_save
         self.checkpoint_interval = checkpoint_interval
+        self.planned_anchors: tuple[int, ...] = ()
         self._save_stream: torch.cuda.Stream | None = None
         self._last_save: torch.cuda.Event | None = None
         self.budget_bytes = (
@@ -359,6 +398,8 @@ class LayerwiseBoundaryStore:
     def anchor(self, layer: int, first_layer: int) -> int:
         if layer >= self.tail_start:
             return layer
+        if self.planned_anchors:
+            return self.planned_anchors[layer - first_layer]
         return layer - (layer - first_layer) % self.checkpoint_interval
 
     def reload_anchor(self, layer: int, micro_idx: int) -> torch.Tensor:
@@ -789,6 +830,10 @@ def execute_layerwise_microbatches(
         params_device = next((p.device for p in params if isinstance(p, torch.Tensor)), torch.device("cpu"))
         prologue_device = torch.device(getattr(adapter, "prologue_device", params_device))
         window_start = 0
+        planned = None
+        if config.replay_costs_ms:
+            if len(config.replay_costs_ms) != num_layers or config.checkpoint_interval <= 1:
+                raise ValueError("Expected one replay cost per layer and a checkpoint interval above one.")
         while window_start < g:
             window_end = min(g, window_start + m_max)
             window_size = window_end - window_start
@@ -805,6 +850,14 @@ def execute_layerwise_microbatches(
                 checkpoint_interval=config.checkpoint_interval,
                 on_weight_cache_budget_change=weight_budget,
             )
+
+            if config.replay_costs_ms:
+                if planned is None:
+                    offsets = plan_replay_anchors(
+                        config.replay_costs_ms[first_layer:store.tail_start], store.host_layers(first_layer)
+                    )
+                    planned = tuple(first_layer + i for i in offsets)
+                store.planned_anchors = planned
 
             # Phase P: prepare window batches, prologue, and host boundary budget check.
             batches: list[dict[str, Any]] = []
@@ -1092,6 +1145,8 @@ def execute_layerwise_microbatches(
         diagnostics["layerwise_microbatch_windows"] = metrics.windows
         if config.checkpoint_interval > 1:
             diagnostics["layerwise_reconstruction_calls"] = reconstructed_calls
+            if planned is not None:
+                diagnostics["layerwise_host_checkpoints"] = sorted(set(planned))
         if config.skip_frozen_prefix:
             diagnostics["layerwise_skipped_prefix_layers"] = first_layer
         if getattr(adapter, "packed_reuse_hits", 0):

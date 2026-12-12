@@ -2321,6 +2321,14 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.training.layerwise_vram_tail_layers, 1)
         self.assertEqual(cfg.training.layerwise_rng_mode, "per_microbatch_fork")
 
+    def test_layerwise_replay_costs(self) -> None:
+        cfg = TrainingConfig.from_dict({"training": {
+            "grad_accum_schedule": "layerwise", "layerwise_checkpoint_interval": 2,
+            "layerwise_replay_costs_ms": [2, 0.1],
+        }})
+        self.assertEqual(cfg.training.layerwise_checkpoint_interval, 2)
+        self.assertEqual(cfg.training.layerwise_replay_costs_ms, [2.0, 0.1])
+
     def test_layerwise_microbatch_config_rejects_invalid_values(self) -> None:
         invalid_cases = (
             ({"grad_accum_schedule": "parallel"}, "grad_accum_schedule"),
@@ -2337,8 +2345,14 @@ class ConfigTests(unittest.TestCase):
             ({"layerwise_joint_host_budget_gib": True}, "layerwise_joint_host_budget_gib"),
             ({"layerwise_auto_window": 1}, "layerwise_auto_window"),
             ({"layerwise_checkpoint_interval": True}, "layerwise_checkpoint_interval"),
+            ({"layerwise_replay_costs_ms": [1]}, "layerwise_replay_costs_ms"),
+            ({"grad_accum_schedule": "layerwise", "layerwise_checkpoint_interval": 2,
+              "layerwise_replay_costs_ms": [False]}, "layerwise_replay_costs_ms"),
+            ({"grad_accum_schedule": "layerwise", "layerwise_checkpoint_interval": 2,
+              "layerwise_replay_costs_ms": [-1]}, "layerwise_replay_costs_ms"),
             ({"layerwise_checkpoint_interval": 0}, "layerwise_checkpoint_interval"),
-            ({"layerwise_checkpoint_interval": 2, "layerwise_boundary_codec": "int8_block256"},
+            ({"grad_accum_schedule": "layerwise", "layerwise_checkpoint_interval": 2,
+              "layerwise_boundary_codec": "int8_block256"},
              "layerwise_checkpoint_interval"),
             ({"layerwise_pinned_boundary_layers": -2}, "layerwise_pinned_boundary_layers"),
             ({"layerwise_pinned_boundary_layers": True}, "layerwise_pinned_boundary_layers"),
