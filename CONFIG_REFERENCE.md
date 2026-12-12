@@ -7833,6 +7833,11 @@ single E4M3 weight layout inside the forward and dX grouped GEMMs.
 Requires CUDA FP16/BF16 inputs, Triton, standard expert autograd and
 disabled routed GEMM. Supports persistent packed warmup.
 
+For double-quantized NF4 use `family_params.expert_fused_nf4` (default
+false) with the same ordinary autograd settings and persistent execution
+disabled. The grouped CUDA kernel reads the existing codes, nested scales
+and offsets directly, including paired gate/up payloads.
+
 ### `moe_activation_quant`
 
 Defaults to `"none"`. Select `"fp8_e4m3"` for native grouped FP8/FP4 or

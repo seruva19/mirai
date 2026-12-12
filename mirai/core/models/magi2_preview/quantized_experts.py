@@ -823,42 +823,14 @@ class Magi2Nf4ExpertStore(nn.Module):
             key, group_start, group_stop, dtype=dtype, device=device, group_ids=group_ids, out=out,
         )
 
-    def _materialize_nf4_segment(self, key, group_start, group_stop, *, dtype, device, group_ids, out=None):
+    @contextmanager
+    def _borrow_nf4_fields(self, key, start, stop, target, group_ids):
         both = key == MAGI2_FUSED_GATE_UP and self.has_fused_gate_up
-        logical_key = "W_gate" if both else key
-        self._require_loaded(logical_key)
-        start = int(group_start)
-        stop = int(group_stop)
-        group_count = self.num_groups if group_ids is None else group_ids.numel()
-        if not 0 <= start < stop <= group_count:
-            raise Magi2QuantizedExpertError(
-                f"MAGI-2 expert segment [{start}, {stop}) lies outside the "
-                f"{group_count}-group axis of '{key}'."
-            )
-        meta = self._meta
-        if meta is None:  # pragma: no cover - set by quantize_dense
-            raise Magi2QuantizedExpertError("MAGI-2 NF4 metadata is missing.")
-        target = torch.device(device)
-        # ``rows``/``cols`` are the two dimensions of one group's weight slice as
-        # the vendored matmul consumes it (``x @ W[group]``); the shared NF4
-        # helpers name the same pair out/in.
-        _groups, rows, cols = self._shapes[logical_key]
-        out_features, in_features = rows, cols
-        count = stop - start
         lane = None
         storage_key = key
         if self.has_fused_gate_up and key in {"W_gate", "W_up"}:
             storage_key = MAGI2_FUSED_GATE_UP
             lane = 0 if key == "W_gate" else 1
-        if both:
-            count *= 2
-
-        def projection_layout(values: torch.Tensor) -> torch.Tensor:
-            if not both:
-                return values
-            return values.reshape(stop - start, 2, rows, cols).transpose(1, 2).reshape(
-                stop - start, rows, 2 * cols
-            )
 
         with torch.no_grad(), ExitStack() as leases:
             indices = None if group_ids is None else group_ids[start:stop]
@@ -897,6 +869,56 @@ class Magi2Nf4ExpertStore(nn.Module):
             offsets = select("_offset")
             code = getattr(self, f"{storage_key}_nf4_code").to(device=target)
             nested_code = getattr(self, f"{storage_key}_nf4_ncode").to(device=target)
+            yield packed, absmax, nested, offsets, code, nested_code
+
+    def fused_nf4_projection(self, key, start, stop, x, ends, *, group_ids, max_group_rows, transposed):
+        from mirai.core.models.compressed_weights.quantization.nf4_w4a16 import grouped_nf4_projection
+
+        both = key == MAGI2_FUSED_GATE_UP and self.has_fused_gate_up
+        _, rows, columns = self.expert_weight_shape("W_gate" if both else key)
+        count = self.num_groups if group_ids is None else group_ids.numel()
+        if self._meta is None or not 0 <= start < stop <= count or ends.numel() != stop - start:
+            raise Magi2QuantizedExpertError("Invalid grouped NF4 expert segment.")
+        with self._borrow_nf4_fields(key, start, stop, x.device, group_ids) as fields:
+            return grouped_nf4_projection(
+                x, fields, ends, shape=(rows, columns), lanes=2 if both else 1, meta=self._meta,
+                max_group_rows=max_group_rows, transposed=transposed,
+            )
+
+    def _materialize_nf4_segment(self, key, group_start, group_stop, *, dtype, device, group_ids, out=None):
+        both = key == MAGI2_FUSED_GATE_UP and self.has_fused_gate_up
+        logical_key = "W_gate" if both else key
+        self._require_loaded(logical_key)
+        start = int(group_start)
+        stop = int(group_stop)
+        group_count = self.num_groups if group_ids is None else group_ids.numel()
+        if not 0 <= start < stop <= group_count:
+            raise Magi2QuantizedExpertError(
+                f"MAGI-2 expert segment [{start}, {stop}) lies outside the "
+                f"{group_count}-group axis of '{key}'."
+            )
+        meta = self._meta
+        if meta is None:  # pragma: no cover - set by quantize_dense
+            raise Magi2QuantizedExpertError("MAGI-2 NF4 metadata is missing.")
+        target = torch.device(device)
+        # ``rows``/``cols`` are the two dimensions of one group's weight slice as
+        # the vendored matmul consumes it (``x @ W[group]``); the shared NF4
+        # helpers name the same pair out/in.
+        _groups, rows, cols = self._shapes[logical_key]
+        out_features, in_features = rows, cols
+        count = stop - start
+        if both:
+            count *= 2
+
+        def projection_layout(values: torch.Tensor) -> torch.Tensor:
+            if not both:
+                return values
+            return values.reshape(stop - start, 2, rows, cols).transpose(1, 2).reshape(
+                stop - start, rows, 2 * cols
+            )
+
+        with self._borrow_nf4_fields(key, start, stop, target, group_ids) as fields:
+            packed, absmax, nested, offsets, code, nested_code = fields
             if (count > 1 or out is not None) and target.type == "cuda" and nf4_stack_dequant_supported(
                 elements=int(out_features) * int(in_features), meta=meta
             ):

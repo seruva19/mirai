@@ -587,6 +587,10 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   - `family_params.expert_fused_fp4` → `nvfp4` / `mxfp4`
   - `family_params.expert_fused_gguf` → `gguf_iq2` / `gguf_iq3` / `gguf_iq4`
   - `family_params.expert_fused_int4` → `int4`
+  - `family_params.expert_fused_nf4` → `nf4` (default false). Double-quantized
+    NF4 uses one codebook pair and independent nested scales per matrix.
+    Supports uniform unrotated weights, separate or paired gate/up, and
+    reference packed backward. Disable persistent grids and graph caching.
   - `family_params.expert_fused_fp8` → `fp8` (default false). One row-major
     E4M3 payload and FP32 scale grid serve both directions. The backward
     kernel transposes each decoded tile in place within the program.
@@ -1026,6 +1030,7 @@ schemas and shared keys live in [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md).
 | `family_params.nf4_fuse_gate_up` | `true` exports v3 interleaved gate/up NF4 artifacts (loader also accepts v2). |
 | `family_params.expert_nvfp4_native_layout` | `true` exports v9 contraction-major NVFP4 artifacts for `scaled_mm_fp4`. |
 | `family_params.expert_fused_fp4` / `expert_fused_gguf` / `expert_fused_int4` | Experimental Triton fused-dequant grouped GEMMs (`nvfp4`/`mxfp4`, `gguf_iq2`/`iq3`/`iq4`, `int4`). |
+| `family_params.expert_fused_nf4` | Experimental Triton grouped NF4 forward and dX with tile-local double dequantization. Requires standard autograd and nonpersistent execution. |
 | `family_params.expert_fused_fp8` | Experimental Triton FP8 weight decoding inside grouped forward and dX projections. Uses FP16/BF16 inputs with FP32 accumulation. |
 | `family_params.expert_persistent_packed` / `expert_packed_graph_cache_size` | Persistent Triton packed grid and resident power-of-two CUDA Graph cache (`0..8`; requires `full_dequant`, no block swap). |
 | `family_params.sampler_graph` / `sampler_graph_pinned_gib` | Full-transformer batched preview CUDA graph (`off` / `required`) and host pinned snapshot budget (`<= max_pinned_host_gib`). |

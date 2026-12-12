@@ -518,6 +518,9 @@ def test_magi2_provider_is_native_sparse_moe() -> None:
     assert provider.validate_family_params({"expert_contextual_lookahead": "true"})
     assert provider.validate_family_params({"expert_fused_fp8": True, "expert_persistent_packed": True}) == []
     assert provider.validate_family_params({"expert_fused_fp8": 1})
+    assert provider.validate_family_params({"expert_fused_nf4": True}) == []
+    assert provider.validate_family_params({"expert_fused_nf4": 1})
+    assert provider.validate_family_params({"expert_fused_nf4": True, "expert_persistent_packed": True})
     for window in (0, 2, 32):
         assert provider.validate_family_params({"expert_ready_window": window}) == []
     for window in (True, 1, -1, 33, "4"):

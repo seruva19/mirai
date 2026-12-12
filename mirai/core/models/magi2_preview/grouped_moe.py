@@ -1754,11 +1754,17 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         return (grad_x,) + (None,) * (len(ctx.needs_input_grad) - 1)
 
 
+def _supports_grouped_projection(store):
+    if type(store) is Magi2Nf4ExpertStore:
+        return store.quant_format == "nf4" and store.rotation_mode == "off"
+    return isinstance(store, Magi2PackedExpertStore) and store.supports_fused_packed_projection(allow_fp8=True)
+
+
 def _fused_packed_grouped_projection(
     x_sorted, offsets, store, key, columns, segments, *, transposed=False, persistent=False, use_tuned=False,
 ):
     physical_store = store.store if isinstance(store, _ActiveExpertGroups) else store
-    if not isinstance(physical_store, Magi2PackedExpertStore) or not physical_store.supports_fused_packed_projection(allow_fp8=True):
+    if not _supports_grouped_projection(physical_store):
         raise Magi2GroupedMoEPolicyError("Fused grouped GEMM requires a supported uniform packed expert format.")
     group_ids = store.group_ids if isinstance(store, _ActiveExpertGroups) else None
     active = [(segment, maximum) for segment, maximum in segments if segment.row_count]
@@ -1768,6 +1774,12 @@ def _fused_packed_grouped_projection(
         if index + 1 < len(active) and store.packed_prefetch_enabled:
             upcoming, _ = active[index + 1]
             store.prefetch_segment(key, upcoming.group_start, upcoming.group_stop, device=x_sorted.device, dtype=x_sorted.dtype)
+        if physical_store.quant_format == "nf4":
+            outputs.append(physical_store.fused_nf4_projection(
+                key, start, stop, x_sorted[segment.row_start:segment.row_stop], offsets[start:stop] - segment.row_start,
+                max_group_rows=maximum, transposed=transposed, group_ids=group_ids,
+            ))
+            continue
         outputs.append(physical_store.fused_packed_projection(
             key, start, stop, x_sorted[segment.row_start:segment.row_stop], offsets[start:stop] - segment.row_start,
             max_group_rows=maximum, transposed=transposed, group_ids=group_ids, persistent=persistent,
@@ -2195,6 +2207,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         fused_gguf: bool = False,
         fused_int4: bool = False,
         fused_fp8: bool = False,
+        fused_nf4: bool = False,
         persistent_packed: bool = False,
         packed_graph_cache_size: int = 0,
         paged_graph_provider: Any | None = None,
@@ -2227,15 +2240,19 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         self.expert_lora_overlap = expert_lora_overlap
         if int8_expert_checkpoint_bitpack and (int8_expert_checkpoint_lz4 or not int8_expert_checkpoint_offload):
             raise Magi2GroupedMoEPolicyError("Bit-packed expert checkpoints require offload without LZ4.")
-        if sum((fused_fp4, fused_gguf, fused_int4, fused_fp8)) > 1:
+        if sum((fused_fp4, fused_gguf, fused_int4, fused_fp8, fused_nf4)) > 1:
             raise Magi2GroupedMoEPolicyError("Select one fused packed expert format family.")
         self.fused_formats = (
             ("nvfp4", "mxfp4") * fused_fp4 + MAGI2_FUSED_GGUF_FORMATS * fused_gguf + ("int4",) * fused_int4
-            + ("fp8",) * fused_fp8
+            + ("fp8",) * fused_fp8 + ("nf4",) * fused_nf4
         )
         self._packed_autograd = plan.moe_packed_backward == "triton_w4a16_fused" or plan.moe_activation_quant != "none"
-        if fused_fp8 and (self._packed_autograd or paged_graph_provider is not None or plan.moe_capture_packed_compute_island):
-            raise Magi2GroupedMoEPolicyError("Fused FP8 requires ordinary grouped autograd without paged graphs.")
+        if (fused_fp8 or fused_nf4) and (
+            self._packed_autograd or paged_graph_provider is not None or plan.moe_capture_packed_compute_island
+        ):
+            raise Magi2GroupedMoEPolicyError("Fused FP8 and NF4 require ordinary grouped autograd without paged graphs.")
+        if fused_nf4 and persistent_packed:
+            raise Magi2GroupedMoEPolicyError("Fused NF4 does not support persistent packed execution.")
         if expert_lora_overlap and (
             self.expert_autograd == "relay_per_expert" or self._packed_autograd
             or plan.moe_capture_packed_compute_island or paged_graph_provider is not None
@@ -2333,8 +2350,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             return self.alignment_violations
         store = self._store(module)
         if self.fused_formats and (
-            not isinstance(store, Magi2PackedExpertStore) or store.quant_format not in self.fused_formats
-            or not store.supports_fused_packed_projection(allow_fp8=True)
+            not _supports_grouped_projection(store) or store.quant_format not in self.fused_formats
         ):
             raise Magi2GroupedMoEPolicyError("Fused grouped GEMM requires a uniform packed expert format matching the selected mode.")
         if self.plan.forward_backend == "scaled_mm_fp4":

@@ -570,6 +570,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 expert_fused_int4 must be a boolean.")
         if self._fused_int4_experts and self._frozen_weight_quantization != "int4":
             raise ValueError("MAGI-2 expert_fused_int4 requires INT4 experts.")
+        self._fused_nf4_experts = family.get("expert_fused_nf4", False)
+        if type(self._fused_nf4_experts) is not bool:
+            raise ValueError("MAGI-2 expert_fused_nf4 must be a boolean.")
+        if self._fused_nf4_experts and self._frozen_weight_quantization != "nf4":
+            raise ValueError("MAGI-2 expert_fused_nf4 requires NF4 experts.")
         self._fused_fp8_experts = family.get("expert_fused_fp8", False)
         if type(self._fused_fp8_experts) is not bool:
             raise ValueError("MAGI-2 expert_fused_fp8 must be a boolean.")
@@ -1827,6 +1832,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 fused_gguf=getattr(self, "_fused_gguf_experts", False),
                 fused_int4=getattr(self, "_fused_int4_experts", False),
                 fused_fp8=getattr(self, "_fused_fp8_experts", False),
+                fused_nf4=getattr(self, "_fused_nf4_experts", False),
                 persistent_packed=getattr(self, "_persistent_packed_experts", False),
                 packed_graph_cache_size=getattr(self, "_packed_graph_cache_size", 0),
                 paged_graph_provider=getattr(self, "_paged_expert_binding", None),
@@ -3581,6 +3587,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_fused_gguf",
         "expert_fused_int4",
         "expert_fused_fp8",
+        "expert_fused_nf4",
         "expert_persistent_packed",
         "expert_packed_graph_cache_size",
         "sampler_graph",
@@ -3758,6 +3765,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             errors.append("MAGI-2 expert_fused_fp4 must be a boolean.")
         if type(params.get("expert_fused_gguf", False)) is not bool:
             errors.append("MAGI-2 expert_fused_gguf must be a boolean.")
+        if type(params.get("expert_fused_nf4", False)) is not bool:
+            errors.append("MAGI-2 expert_fused_nf4 must be a boolean.")
         if type(params.get("expert_fused_fp8", False)) is not bool:
             errors.append("MAGI-2 expert_fused_fp8 must be a boolean.")
         if type(params.get("expert_fused_int4", False)) is not bool:
