@@ -432,6 +432,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         cache_pinned_fraction: float = 0.0,
         cache_scan_resistant: bool = False,
         lossless_pages: bool = False,
+        adaptive_backward: bool = False,
         cache_exclusive_vram: bool = False,
         gds_batch_depth: int = 0,
         gds_vram_lookahead_slots: int = 0,
@@ -443,6 +444,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._backend = _normalize_backend(backend)
         if type(lossless_pages) is not bool or (lossless_pages and self._backend != "staged"):
             raise ValueError("lossless_pages requires staged reads.")
+        if type(adaptive_backward) is not bool or (
+            adaptive_backward and (not cache_expert_slices or cache_capacity_bytes <= 0 or self._backend == "gds")
+        ):
+            raise ValueError("adaptive_backward requires a positive host expert cache.")
         if type(expert_read_gap_bytes) is not int or not 0 <= expert_read_gap_bytes <= _MAX_RANGE_BYTES:
             raise ValueError("expert_read_gap_bytes must be an integer in [0, 33554432].")
         if expert_read_gap_bytes:
@@ -469,6 +474,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             pinned_fraction=cache_pinned_fraction,
             scan_resistant=cache_scan_resistant,
             exclusive_vram=cache_exclusive_vram,
+            adaptive_backward=adaptive_backward,
         )
         if staging_capacity_bytes is not None and (staging_capacity_bytes < 0 or self._backend == "gds"):
             raise ValueError("Packed staging capacity requires a nonnegative host-backed buffer budget.")
@@ -1470,6 +1476,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             # Only join an already issued physical wave. A queued job may depend
             # on the very worker requesting this row. Demand always retries.
             wave = getattr(self, "_warm_wave", None)
+            if wave is not None and self._cache.adaptive_backward:
+                self._cache.mark_demand(cache_keys.values())
             if wave is not None and wave[0] == key and any(
                 idx in wave[1] and not self._cache.contains(cache_key)
                 for idx, cache_key in cache_keys.items()
@@ -1547,13 +1555,15 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self, layers: Sequence[Mapping[str, Sequence[int]]], *, budget_bytes: int = 0, on_accept=None,
     ) -> bool:
         """Offer complete expert bundles nearest first, leaving half the cache for demand."""
-        if not self._cache_expert_slices or not self._cache.enabled or self._gds is not None:
+        if not layers or not self._cache_expert_slices or not self._cache.enabled or self._gds is not None:
             return False
         remaining = self._cache.capacity_bytes // 2
         if budget_bytes:
             remaining = min(remaining, budget_bytes)
+        ceiling = remaining
+        depth, remaining = self._cache.backward_window(ceiling, len(layers))
         requests = {}
-        for fields in layers:
+        for fields in layers[:depth]:
             if not fields:
                 continue
             row_bytes = 0
@@ -1563,18 +1573,38 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     raise ValueError("Backward warm-up requires shared group IDs across packed fields.")
                 region = self._region(key)
                 row_bytes += region.nbytes // max(1, region.shape[0])
+            if self._cache.adaptive_backward:
+                # Retain one complete group as a probe, never exceeding either hard ceiling.
+                if not requests:
+                    remaining = min(ceiling, max(remaining, row_bytes))
+                groups = [
+                    i for i in groups if any(
+                        not self._cache.pending_or_cached(packed_stream_cache_key(key, (i,), access="slice"))
+                        for key in fields
+                    )
+                ]
+                if not groups:
+                    continue
             count = min(len(groups), remaining // max(row_bytes, 1))
             if not count:
                 break
             selected = groups[:count]
             requests.update(dict.fromkeys(fields, selected))
             remaining -= count * row_bytes
-        accepted = bool(requests) and self.warm_expert_cache(requests)
+        if self._cache.adaptive_backward and requests:
+            sizes = {}
+            for key, ids in requests.items():
+                region = self._region(key)
+                size = region.nbytes // max(1, region.shape[0])
+                sizes.update({packed_stream_cache_key(key, (i,), access="slice"): size for i in ids})
+            accepted = self.warm_expert_cache(requests, track_sizes=sizes)
+        else:
+            accepted = bool(requests) and self.warm_expert_cache(requests)
         if accepted and on_accept is not None:
             on_accept(requests)
         return accepted
 
-    def warm_expert_cache(self, requests: Mapping[str, Sequence[int]]) -> bool:
+    def warm_expert_cache(self, requests: Mapping[str, Sequence[int]], *, track_sizes=None) -> bool:
         """Offer one bounded, best-effort batch of speculative reads."""
         if not self._can_warm_expert_cache():
             return False
@@ -1589,7 +1619,14 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 self._warm_dropped += 1
             return False
         try:
-            return self._offer_warm_job(lambda: self._warm_expert_cache(normalized))
+            if track_sizes is None:
+                return self._offer_warm_job(lambda: self._warm_expert_cache(normalized))
+
+            def tracked():
+                with self._cache.track_backward_reads(track_sizes):
+                    self._warm_expert_cache(normalized)
+
+            return self._offer_warm_job(tracked)
         finally:
             self._warm_offer_lock.release()
 

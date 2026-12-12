@@ -931,6 +931,7 @@ class MemoryConfig:
     packed_stream_prefetch_depth: int = 0
     packed_stream_backward_oracle_depth: int = 0
     packed_stream_backward_budget_mib: int = 0
+    packed_stream_adaptive_backward: bool = False
     packed_stream_timestep_warmup_bins: int = 0
     packed_stream_online_lookahead_rank: int = 0
     packed_bitplane_streaming: bool = False
@@ -1135,6 +1136,10 @@ class MemoryConfig:
                 raise ConfigError(f"memory.{field_name} must be an integer.")
         if not 0 <= self.packed_stream_backward_oracle_depth <= 4:
             raise ConfigError("memory.packed_stream_backward_oracle_depth must be between 0 and 4.")
+        if type(self.packed_stream_adaptive_backward) is not bool or (
+            self.packed_stream_adaptive_backward and not self.packed_stream_backward_budget_mib
+        ):
+            raise ConfigError("memory.packed_stream_adaptive_backward requires a boolean and positive backward budget.")
         if not 0 <= self.packed_stream_backward_budget_mib < 2**43 or (
             self.packed_stream_backward_budget_mib and not self.packed_stream_backward_oracle_depth
         ):
@@ -2438,6 +2443,7 @@ class TrainingConfig:
             "packed_stream_backward_budget_mib",
             "packed_stream_timestep_warmup_bins",
             "packed_stream_online_lookahead_rank",
+            "packed_stream_adaptive_backward",
             "packed_bitplane_streaming",
             "moe_dispatch",
             "moe_dispatch_preprocess",
@@ -4635,6 +4641,7 @@ class TrainingConfig:
                 "packed_stream_backward_oracle_depth", 0
             ),
             packed_stream_backward_budget_mib=memory_table.get("packed_stream_backward_budget_mib", 0),
+            packed_stream_adaptive_backward=memory_table.get("packed_stream_adaptive_backward", False),
             packed_stream_timestep_warmup_bins=memory_table.get(
                 "packed_stream_timestep_warmup_bins", 0
             ),

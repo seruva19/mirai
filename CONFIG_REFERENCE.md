@@ -7106,6 +7106,23 @@ and merged gaps can increase physical bytes. For example, set
 `packed_stream_backward_budget_mib = 64` with
 `packed_stream_backward_oracle_depth = 2` under `[memory]`.
 
+### `packed_stream_adaptive_backward`
+
+Experimental boolean, default `false`. Set `packed_stream_adaptive_backward = true`
+under `[memory]` with a positive `packed_stream_backward_budget_mib` and
+`packed_stream_backward_oracle_depth` on a host-backed MAGI-2 stream.
+The host reader starts with one bundle, increases lookahead on late demand,
+and reduces it when unused evictions dominate. Completed payload throughput
+and intervals between offers bound the next byte allowance. One full group
+can be probed within the configured maximum and half-cache limit. Host demand
+is a proxy for the deadline, not a GPU execution timestamp.
+
+Reader counters `backward_warm_useful_bytes`, `backward_warm_late_bytes`
+and `backward_warm_evicted_bytes` count first demand after admission,
+first demand during active warm-up and eviction before use. The current
+limits are `backward_warm_depth` and `backward_warm_budget_bytes`.
+Feedback is local to the reader and resets on invalidation.
+
 ### `packed_stream_timestep_warmup_bins`
 
 - **Type:** int

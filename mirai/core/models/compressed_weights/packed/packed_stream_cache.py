@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import threading
+import time
 from bisect import bisect_right
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -34,6 +35,67 @@ def _tensors_retained_bytes(tensors: Sequence[Any]) -> int:
     return total
 
 
+class _BackwardWindow:
+    """Budget warm reads from host demand cadence and completed read throughput."""
+
+    def __init__(self):
+        self.transferred = 0
+        self.pending = {}
+        self.ready = {}
+        self.useful = self.late = self.evicted = 0
+        self.last = None
+        self.interval = self.rate = 0.0
+        self.depth = 1
+        self.previous = (0, 0, 0)
+        self.budget = 0
+
+    def plan(self, now, cap, depth):
+        if self.last is not None:
+            elapsed = now - self.last
+            if elapsed > 0:
+                if self.interval:
+                    # Do not let an optimizer step expand the steady-state interval.
+                    self.interval = 0.75 * self.interval + 0.25 * min(elapsed, 2 * self.interval)
+                else:
+                    self.interval = elapsed
+        self.last = now
+        useful, late, evicted = (
+            self.useful - self.previous[0], self.late - self.previous[1], self.evicted - self.previous[2],
+        )
+        self.previous = self.useful, self.late, self.evicted
+        if evicted > useful:
+            self.depth = max(1, self.depth - 1)
+        elif late > useful or (self.pending and not useful):
+            self.depth = min(depth, self.depth + 1)
+        self.depth = min(self.depth, depth)
+        self.budget = cap
+        if self.rate and self.interval:
+            self.budget = min(cap, max(1, int(self.rate * self.interval * self.depth)))
+        return self.depth, self.budget
+
+    def complete(self, size, seconds):
+        self.pending.clear()
+        if size > 0 and seconds > 0:
+            rate = size / seconds
+            self.rate = rate if not self.rate else 0.75 * self.rate + 0.25 * rate
+
+    def demand(self, key):
+        self.late += self.pending.pop(key, 0)
+        self.useful += self.ready.pop(key, 0)
+
+    def discard(self, key):
+        self.evicted += self.ready.pop(key, 0)
+
+    def snapshot(self):
+        return {
+            "backward_warm_useful_bytes": self.useful,
+            "backward_warm_late_bytes": self.late,
+            "backward_warm_evicted_bytes": self.evicted,
+            "backward_warm_depth": self.depth,
+            "backward_warm_budget_bytes": self.budget,
+        }
+
+
 class PackedStreamHostCache:
     """Byte-bounded cache over immutable host tensors returned by range reads."""
 
@@ -46,6 +108,7 @@ class PackedStreamHostCache:
         scan_resistant: bool = False,
         exclusive_vram: bool = False,
         ghost_capacity: int = 4096,
+        adaptive_backward: bool = False,
     ) -> None:
         capacity = int(capacity_bytes)
         if capacity < 0:
@@ -103,6 +166,38 @@ class PackedStreamHostCache:
         self._loading: dict[PackedStreamCacheKey, Future] = {}
         self._joined_rows = 0
         self._generation = 0
+        self._feedback = _BackwardWindow() if adaptive_backward else None
+
+    @property
+    def adaptive_backward(self) -> bool:
+        return self._feedback is not None
+
+    def backward_window(self, cap: int, depth: int) -> tuple[int, int]:
+        if self._feedback is None:
+            return depth, cap
+        with self._lock:
+            return self._feedback.plan(time.monotonic(), cap, depth)
+
+    @contextmanager
+    def track_backward_reads(self, sizes: Mapping[PackedStreamCacheKey, int]):
+        with self._lock:
+            feedback = self._feedback
+            feedback.pending = {
+                key: size for key, size in sizes.items() if key not in self._entries and key not in self._loading
+            }
+            feedback.transferred = 0
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            with self._lock:
+                feedback.complete(feedback.transferred, time.monotonic() - started)
+
+    def mark_demand(self, keys) -> None:
+        if self._feedback is not None:
+            with self._lock:
+                for key in keys:
+                    self._feedback.demand(key)
 
     @property
     def enabled(self) -> bool:
@@ -305,6 +400,8 @@ class PackedStreamHostCache:
         return self._schedule_size + positions[0] - self._cursor
 
     def _forget(self, key: PackedStreamCacheKey) -> None:
+        if self._feedback is not None:
+            self._feedback.discard(key)
         self._unpinned.pop(key, None)
         self._versions.pop(key, None)
 
@@ -378,6 +475,8 @@ class PackedStreamHostCache:
             generation = self._generation
             for index, key in keys.items():
                 peer = self._loading.get(key)
+                if self._feedback is not None:
+                    self._feedback.demand(key)
                 hit = self.get(key, miss_bytes=row_bytes, shared=peer is not None)
                 if hit is not None:
                     ready[index] = hit[0]
@@ -467,6 +566,8 @@ class PackedStreamHostCache:
         with self._lock:
             if generation is not None and generation != self._generation:
                 return False
+            if speculative and self._feedback is not None:
+                self._feedback.transferred += nbytes
             if speculative and key in self._entries:
                 return False
             if not speculative and self._eviction_policy == "schedule_opt" and self._explicit_schedule:
@@ -501,7 +602,10 @@ class PackedStreamHostCache:
             if self._eviction_policy == "pinned_fraction" or (
                 self._eviction_policy == "schedule_opt" and (self._explicit_schedule or self._layer_schedule)
             ):
-                return self._put_with_policy(key, value, nbytes, speculative=speculative)
+                admitted = self._put_with_policy(key, value, nbytes, speculative=speculative)
+                if admitted:
+                    self._track_admission(key, speculative)
+                return admitted
             if speculative and self._active_fields and self._resident_bytes + nbytes > self._capacity_bytes:
                 # Stop at an active victim instead of scanning the whole layer on every offer.
                 needed = self._resident_bytes + nbytes - self._capacity_bytes
@@ -545,15 +649,24 @@ class PackedStreamHostCache:
                     self._reservation_skips += 1
                     return False
                 evicted_bytes = int(self._entries.pop(victim)[1])
+                if self._feedback is not None:
+                    self._feedback.discard(victim)
                 self._resident_bytes -= evicted_bytes
                 self._evictions += 1
                 self._evicted_bytes += evicted_bytes
                 if self._scan_resistant:
                     self._record_ghost(victim)
             self._entries[key] = (value, nbytes)
+            self._track_admission(key, speculative)
             self._resident_bytes += nbytes
             self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
         return True
+
+    def _track_admission(self, key, speculative):
+        if self._feedback is not None and speculative:
+            size = self._feedback.pending.pop(key, 0)
+            if size:
+                self._feedback.ready[key] = size
 
     def _put_with_policy(
         self, key: PackedStreamCacheKey, value: PackedStreamCacheValue, nbytes: int, *, speculative: bool
@@ -642,6 +755,8 @@ class PackedStreamHostCache:
     def clear(self) -> None:
         with self._lock:
             self._generation += 1
+            if self._feedback is not None:
+                self._feedback = _BackwardWindow()
             for flight in set(self._loading.values()):
                 if not flight.done():
                     flight.set_exception(RuntimeError("Packed cache invalidated during row read."))
@@ -717,6 +832,8 @@ class PackedStreamHostCache:
             }
             if self._joined_rows:
                 stats["cache_joined_rows"] = self._joined_rows
+            if self._feedback is not None:
+                stats.update(self._feedback.snapshot())
             if self._eviction_policy != "lru":
                 if self._layer_schedule:
                     stats["cache_scheduled_fields"] = len(self._layer_schedule)

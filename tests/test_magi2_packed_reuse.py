@@ -572,6 +572,82 @@ def test_partial_hits_read_only_new_rows_and_reassemble_across_batches(tmp_path,
             assert [ids for key, ids in reads if key == field] == [(0, 3), (5,), (2,)]
 
 
+def test_backward_feedback_bounds_rate_and_depth_without_wall_clock():
+    from mirai.core.models.compressed_weights.packed.packed_stream_cache import _BackwardWindow
+
+    feedback = _BackwardWindow()
+    assert feedback.plan(1.0, 2048, 4) == (1, 2048)
+    feedback.pending["x"] = 512
+    feedback.demand("x")
+    feedback.complete(1024, 2.0)
+    assert feedback.plan(1.5, 2048, 4) == (2, 512)
+    feedback.ready["x"] = 512
+    feedback.discard("x")
+    assert feedback.plan(2.0, 2048, 4) == (1, 256)
+    assert feedback.plan(100.0, 128, 4) == (1, 128)
+
+
+@pytest.mark.parametrize("policy", ["lru", "schedule_opt", "pinned_fraction"])
+def test_adaptive_oracle_records_first_use_and_unused_eviction(tmp_path, policy):
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "feedback.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=128, cache_expert_slices=True, adaptive_backward=True, cache_eviction=policy,
+    ) as reader:
+        assert not reader.warm_backward_layers([])
+        assert reader.warm_backward_layers([{"w": [0, 1, 2]}], budget_bytes=512)
+        reader._warm_future.result(timeout=5)
+        for _ in range(2):
+            assert torch.equal(reader.get_slices_to_device("w", [0], device="cpu"), source[[0]])
+        reader.get_slices_to_device("w", [4, 5, 6, 7], device="cpu")
+        snapshot = reader.snapshot()
+        assert snapshot["backward_warm_useful_bytes"] == 32
+        assert snapshot["backward_warm_evicted_bytes"] == 32
+        assert snapshot["backward_warm_late_bytes"] == 0
+        assert snapshot["backward_warm_budget_bytes"] == 64
+        reader.invalidate_cache()
+        assert reader.snapshot()["backward_warm_useful_bytes"] == 0
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=128, cache_expert_slices=True) as reader:
+        assert reader._cache._feedback is None
+        assert not any(key.startswith("backward_warm_") for key in reader.snapshot())
+
+
+def test_adaptive_oracle_late_demand_expands_next_offer(tmp_path, monkeypatch):
+    import threading
+
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "late.safetensors"
+    save_file({"a": source, "b": source.clone()}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=1024, cache_expert_slices=True, adaptive_backward=True,
+    ) as reader:
+        started, resume = threading.Event(), threading.Event()
+        original = reader._read_slice_run_batch
+
+        def delayed(key, runs, *, priority):
+            if priority == "low":
+                started.set()
+                assert resume.wait(timeout=5)
+            return original(key, runs, priority=priority)
+
+        monkeypatch.setattr(reader, "_read_slice_run_batch", delayed)
+        layers = [{"a": [0]}, {"b": [0]}]
+        assert reader.warm_backward_layers(layers, budget_bytes=128)
+        try:
+            assert started.wait(timeout=5)
+            assert torch.equal(reader.get_slices_to_device("a", [0], device="cpu"), source[[0]])
+        finally:
+            resume.set()
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["backward_warm_late_bytes"] == 32
+        assert reader.warm_backward_layers(layers, budget_bytes=128)
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["backward_warm_depth"] == 2
+        assert reader._cache.contains(("slice", "b", (0,)))
+        assert reader.snapshot()["speculative_warm_failed"] == 0
+
+
 def test_backward_byte_limit_prices_variable_fields_and_prioritizes_nearest(tmp_path):
     from mirai.core.moe.runtime.training_prefetch import BackwardExpertOraclePrefetcher
 

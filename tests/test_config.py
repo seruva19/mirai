@@ -2096,6 +2096,11 @@ class ConfigTests(unittest.TestCase):
         memory = {"weight_residency_strategy": "stream_disk", "packed_stream_cache_gib": 1.0,
                   "packed_stream_backward_oracle_depth": 2, "packed_stream_backward_budget_mib": 64}
         self.assertEqual(TrainingConfig.from_dict({"memory": memory}).memory.packed_stream_backward_budget_mib, 64)
+        adaptive = {**memory, "packed_stream_adaptive_backward": True}
+        self.assertTrue(TrainingConfig.from_dict({"memory": adaptive}).memory.packed_stream_adaptive_backward)
+        for override in ({"packed_stream_backward_budget_mib": 0}, {"packed_stream_adaptive_backward": 1}):
+            with self.assertRaisesRegex(ConfigError, "packed_stream_adaptive_backward"):
+                TrainingConfig.from_dict({"memory": {**adaptive, **override}})
         for override in ({"packed_stream_backward_oracle_depth": 0}, {"packed_stream_backward_budget_mib": -1},
                          {"packed_stream_backward_budget_mib": True}):
             with self.assertRaisesRegex(ConfigError, "packed_stream_backward_budget_mib"):
