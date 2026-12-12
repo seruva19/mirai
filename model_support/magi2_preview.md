@@ -825,6 +825,38 @@ retain the yielded list. The limit counts field-row pairs and raises
 `OverflowError` on overflow. Records contain opaque field IDs, sizes and
 group indices. Treat routing information as private.
 
+For demand-side accounting with host-backed reads, use the same module:
+
+```python
+from mirai.core.models.compressed_weights.packed.packed_trace import (
+    capture_packed_traffic, summarize_packed_traffic,
+)
+
+with capture_packed_traffic(max_rows=100_000, max_reads=200_000) as requests:
+    run_step()  # caller's layerwise training step
+for phase, totals in summarize_packed_traffic(requests).items():
+    print(phase, totals.amplification)
+```
+
+Each request links opaque field and row IDs to shard ranges and an optional
+CUDA event on the consumer stream. Query `ready` after submission. This
+marks data availability, not first use by a kernel. The scope never waits
+on this event. `submitted_ns` is a host timestamp. Batched read latencies
+share a start time and must not be summed. Offsets refer to requested
+ranges for ordinary reads and physical sidecar pages for lossless reads.
+Storage bytes include reported alignment overhead. They count reader I/O,
+which can be served by the OS page cache.
+
+Layerwise calls label forward, checkpoint reconstruction, replay and
+backward in the current Python context. Calls on unrelated threads,
+including separate autograd workers, speculative prefetch and warmup,
+are outside this scope. GDS capture is unsupported. Compare isolated
+demand with reader snapshot deltas before interpreting mixed workloads.
+Each phase reports bytes relative to its distinct requested field rows.
+Decoded bytes count compressed sidecar pages only. Summarize separate
+slices for cold and steady steps within the same capture. By default
+`max_reads` equals `max_rows`. Both limits raise on overflow.
+
 Pass the list, a sequence of compute durations in milliseconds (one per
 call) and candidate `ReplayPlan` objects to `choose_replay_plan` with
 `staging_bytes` and an optional `max_pause_ms`. Supply calibrated disk and

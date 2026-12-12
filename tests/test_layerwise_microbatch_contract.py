@@ -619,6 +619,46 @@ def test_layerwise_replay_avoids_expensive_layer():
     assert_parameter_gradients_equal(reference, candidate)
 
 
+def test_packed_traffic_identifies_layerwise_phases_and_windows(tmp_path):
+    from safetensors.torch import save_file
+
+    from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
+
+    path = tmp_path / "weights.safetensors"
+    save_file({"field": torch.arange(16).reshape(4, 4)}, path)
+    reference, candidate = make_model_pair()
+    batches = make_batches(3)
+    run_sequential(reference, batches)
+    adapter = SyntheticLayerwiseAdapter(candidate)
+    forward = adapter.forward_layer
+
+    def observe(layer, *args, **kwargs):
+        def borrow(grad=None):
+            with reader.borrow_packed_fields(["field"], [layer], device="cpu"):
+                return grad
+
+        borrow()
+        output, routing = forward(layer, *args, **kwargs)
+        if output.requires_grad:
+            output.register_hook(borrow)
+        return output, routing
+
+    adapter.forward_layer = observe
+    with StreamingPackedTensorMapping(path) as reader, capture_packed_traffic(max_rows=42) as trace:
+        execute_layerwise_microbatches(
+            adapter=adapter, grad_accum=3, build_batch=batches.__getitem__, params=candidate.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(window=2, checkpoint_interval=2),
+        )
+    assert len(trace) == 42
+    for m in range(3):
+        for phase in ("forward", "backward", "replay", "reconstruct"):
+            layers = [r.layer for r in trace if r.phase == phase and r.microbatch == m]
+            assert sorted(layers) == ([0, 2] if phase == "reconstruct" else list(range(4)))
+    assert all(r.demand.rows == (r.layer,) for r in trace)
+    assert_parameter_gradients_equal(reference, candidate)
+
+
 def test_sparse_checkpoint_failure_restores_rng_and_releases_leases():
     model = SyntheticLayerwiseModel(stochastic=True)
     adapter = SyntheticLayerwiseAdapter(model)

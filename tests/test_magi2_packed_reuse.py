@@ -14,6 +14,73 @@ from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdap
 from mirai.core.models.magi2_preview.quantized_experts import MAGI2_NF4_GROUP_FIELDS, PackedExpertRangeView
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("cache,pages", [(False, False), (True, False), (True, True), (False, True)])
+def test_packed_traffic_request_attribution(tmp_path, device, cache, pages):
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        capture_packed_demand, capture_packed_traffic, packed_phase, summarize_packed_traffic,
+    )
+
+    path = tmp_path / "secret.safetensors"
+    weight = torch.arange(8, dtype=torch.int32)[:, None].expand(8, 256).contiguous()
+    save_file({"private_field": weight}, path)
+    if pages:
+        prepare_packed_pages(path, rows_per_page=2)
+    with StreamingPackedTensorMapping(
+        path, lossless_pages=pages, cache_expert_slices=cache, cache_capacity_bytes=8192 if cache else 0,
+    ) as reader:
+        before = reader.snapshot()
+        with capture_packed_traffic(max_rows=6) as trace, capture_packed_demand(max_rows=12) as demand:
+            for phase in ("forward", "backward"):
+                with packed_phase(phase, 1, 2):
+                    with reader.borrow_packed_fields(["private_field"], [5, 0, 5], device=device) as values:
+                        assert len(trace) == len(demand)
+                        if device == "cuda":
+                            trace[-1].ready.synchronize()
+                        assert torch.equal(values[0].cpu(), weight[[5, 0, 5]])
+            with pytest.raises(OverflowError), reader.borrow_packed_fields(["private_field"], [1], device=device):
+                pass
+        after = reader.snapshot()
+        assert [r.request_id for r in trace] == [0, 1]
+        assert [r.phase for r in trace] == ["forward", "backward"]
+        assert [r.demand for r in trace] == demand[:2]
+        assert all(r.layer == 1 and r.microbatch == 2 and r.submitted_ns >= r.started_ns for r in trace)
+        assert sum(r.storage_bytes for r in trace) == after["storage_read_bytes"] - before["storage_read_bytes"]
+        assert sum(r.h2d_bytes for r in trace) == after["h2d_bytes"] - before["h2d_bytes"]
+        assert sum(r.h2d_ops for r in trace) == after["h2d_ops"] - before["h2d_ops"]
+        assert bool(trace[0].h2d_bytes) == (device == "cuda")
+        assert len(trace[0].reads) == 2 and bool(trace[1].reads) != cache
+        assert trace[0].decoded_bytes == (4096 if pages else 0)
+        summary = summarize_packed_traffic(trace)
+        assert summary["forward"].amplification["requested"] == 1.5
+        assert summary["forward"].amplification["decoded"] == (2 if pages else 0)
+        assert bool(summary["backward"].amplification["storage"]) != cache
+        assert "private_field" not in repr(trace) and "secret" not in repr(trace)
+        with reader.borrow_packed_fields(["private_field"], [1], device=device):
+            pass
+        assert len(trace) == 2
+
+
+def test_packed_traffic_read_limit_restores_worker_and_reader(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic, summarize_packed_traffic
+
+    path = tmp_path / "source.safetensors"
+    save_file({"field": torch.arange(16).reshape(4, 4)}, path)
+    with StreamingPackedTensorMapping(path, read_workers=1) as reader:
+        with pytest.raises(OverflowError, match="max_reads"), capture_packed_traffic(max_rows=4, max_reads=1) as failed:
+            with reader.borrow_packed_fields(["field"], [0, 3], device="cpu"):
+                pass
+        with pytest.raises(ValueError, match="incomplete"):
+            summarize_packed_traffic(failed)
+        with capture_packed_traffic(max_rows=2) as fresh:
+            with reader.borrow_packed_fields(["field"], [0, 3], device="cpu"):
+                pass
+        assert len(failed[0].reads) == 1
+        assert summarize_packed_traffic(fresh)["other"].storage_bytes == 64
+
+
 def test_packed_demand_capture_is_bounded_and_replay_prices_both_lanes(tmp_path):
     from mirai.core.models.compressed_weights.packed.packed_trace import (
         ReplayPlan, capture_packed_demand, choose_replay_plan, replay_packed_demand,

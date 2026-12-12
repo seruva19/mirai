@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .packed_stream_layout import PackedTensorRegion
+from .packed_trace import _request, _run_read, _traffic, _upload
 from .packed_stream_layout import load_packed_regions
 from .packed_stream_layout import load_packed_shard_replicas
 from .packed_stream_layout import torch_dtype
@@ -536,11 +537,15 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         try:
             for name, shard_path in shard_paths.items():
                 primary_dev, reader = _open_shard_reader(shard_path)
+                if lossless_pages:
+                    reader.trace_shard = name
                 self._shards[name] = reader
                 candidates: list[tuple[int, Path, Any]] = [(primary_dev, shard_path, reader)]
                 for replica_path in raw_replicas.get(name, ()):
                     if replica_path.is_file() and replica_path.resolve() != shard_path.resolve():
                         rep_dev, rep_reader = _open_shard_reader(replica_path)
+                        if lossless_pages:
+                            rep_reader.trace_shard = name
                         self._replica_readers.append(rep_reader)
                         candidates.append((rep_dev, replica_path, rep_reader))
                 if len(candidates) > 1:
@@ -804,6 +809,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 int(tensor.numel()) * int(tensor.element_size())
                 for tensor in ordered_slices
             )
+            _upload(transferred, h2d_ops)
             with self._stats_lock:
                 self._h2d_ops += h2d_ops
                 self._h2d_bytes += transferred
@@ -812,10 +818,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             cache_key = packed_stream_cache_key(str(key), unique_indices)
             host_tensors = self._cache.get(cache_key)
             if host_tensors is None:
-                futures = [
-                    self._executor.submit(self._read_slice_run, str(key), start, count)
-                    for start, count in runs
-                ]
+                trace_request = _request.get()
+                read = self._read_slice_run
+                if trace_request is not None:
+                    read = partial(_run_read, trace_request, read)
+                futures = [self._executor.submit(read, str(key), start, count) for start, count in runs]
                 started = time.perf_counter() if self._overlap_telemetry is not None else None
                 host_tensors = tuple(future.result() for future in futures)
                 if started is not None:
@@ -852,6 +859,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             int(tensor.numel()) * int(tensor.element_size())
             for tensor in host_tensors
         )
+        _upload(transferred, len(host_tensors))
         with self._stats_lock:
             self._h2d_ops += len(host_tensors)
             self._h2d_bytes += transferred
@@ -973,12 +981,22 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         """Supply short-lived packed fields on the current CUDA stream."""
         cache = _layer_rows.get()
         observer = _row_observer.get()
-        if cache is not None or observer is not None:
+        trace = _traffic.get()
+        if cache is not None or observer is not None or trace is not None:
             keys, indices = tuple(keys), tuple(indices)
             if self._closed:
                 raise RuntimeError("Packed stream mapping is closed.")
             if observer is not None and keys and indices:
                 observer(self, keys, indices)
+            if trace is not None and keys and indices:
+                borrow = cache.borrow(self, keys, indices, device) if cache is not None else (
+                    self._borrow_fields_uncached(keys, indices, device=device)
+                )
+                with ExitStack() as leases:
+                    with trace(self, keys, indices, device):
+                        values = leases.enter_context(borrow)
+                    yield values
+                return
             if cache is not None and keys and indices:
                 with cache.borrow(self, keys, indices, device) as values:
                     yield values
@@ -1020,6 +1038,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 used = offset + len(ids) * row_bytes
             flat = torch.empty(size, dtype=torch.uint8, device=target)
             ops = pool.copy_coalesced_into(sources, flat, offsets, stream=stream, total_bytes=size)
+            _upload(size, ops)
             with self._stats_lock:
                 self._h2d_ops += ops
                 self._h2d_bytes += size
@@ -1277,6 +1296,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 started = time.perf_counter()
                 with self._select_shard_reader(region.shard, buffer.nbytes) as shard:
                     physical = shard.readinto(buffer, offset + relative)
+                if (request := _request.get()) is not None:
+                    request.read(region.shard, offset + relative, buffer.nbytes, physical, started)
                 elapsed = time.perf_counter() - started
                 if self._overlap_telemetry is not None:
                     self._record_io_wait(key, started)
@@ -1289,6 +1310,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             ops = pool.read_aligned_into(out, read, alignment=reader.alignment.alignment_bytes, stream=stream)
             if not ops:
                 return None
+        _upload(size, ops)
         with self._stats_lock:
             self._h2d_ops += ops
             self._h2d_bytes += size
@@ -1320,6 +1342,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 len(requested), *ordered[0].shape
             )
             ops = self._upload_packed_slices_to_slot(ordered, slot[:nbytes], target)
+            _upload(nbytes, ops)
             with self._stats_lock:
                 self._h2d_ops += ops
                 self._h2d_bytes += nbytes
@@ -1327,6 +1350,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         source = self._get_slices_to_device_now(key, indices, device="cpu")
         tensor = slot[:nbytes].view(source.dtype).view(source.shape)
         self._upload_packed_slot(source, tensor, target)
+        _upload(nbytes, 1)
         with self._stats_lock:
             self._h2d_ops += 1
             self._h2d_bytes += nbytes
@@ -2097,6 +2121,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         started = time.perf_counter()
         with self._select_shard_reader(region.shard, int(nbytes)) as shard_reader:
             physical_bytes = shard_reader.readinto(memoryview(buffer.numpy()), int(offset))
+        if (request := _request.get()) is not None and not getattr(shard_reader, "traces_pages", False):
+            request.read(region.shard, offset, nbytes, nbytes if physical_bytes is None else physical_bytes, started)
         elapsed = time.perf_counter() - started
         with self._stats_lock:
             self._read_ops += 1
@@ -2147,6 +2173,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         started = time.perf_counter()
         with self._select_shard_reader(region.shard, int(payload_bytes)) as shard_reader:
             physical = shard_reader.readinto_batch(requests, priority=priority)
+        if (request := _request.get()) is not None and not getattr(shard_reader, "traces_pages", False):
+            for (buf, offset), stored in zip(requests, physical, strict=True):
+                request.read(region.shard, offset, buf.nbytes, stored, started)
         elapsed = time.perf_counter() - started
         if self._overlap_telemetry is not None:
             self._record_io_wait(key, started)

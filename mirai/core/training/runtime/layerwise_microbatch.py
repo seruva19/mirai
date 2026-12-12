@@ -12,6 +12,8 @@ from typing import Any, Protocol, runtime_checkable
 
 import torch
 
+from mirai.core.models.compressed_weights.packed.packed_trace import packed_phase
+
 ALLOWED_GRAD_ACCUM_SCHEDULES = frozenset({"sequential", "layerwise"})
 ALLOWED_LAYERWISE_BOUNDARY_CODECS = frozenset({"bf16", "int8_block256"})
 ALLOWED_LAYERWISE_RNG_MODES = frozenset({"strict_rng_free", "per_microbatch_fork"})
@@ -910,13 +912,14 @@ def execute_layerwise_microbatches(
                                 rng_table[layer_idx][local_m] = rng_before
                             if layer_idx >= first_layer and store.anchor(layer_idx, first_layer) == layer_idx:
                                 store.save(layer_idx, local_m, h_in)
-                            h_out, routing_rec = adapter.forward_layer(
-                                layer_idx,
-                                h_in,
-                                cond_states[local_m],
-                                record_routing=True,
-                                replay_routing=None,
-                            )
+                            with packed_phase("forward", layer_idx, window_start + local_m):
+                                h_out, routing_rec = adapter.forward_layer(
+                                    layer_idx,
+                                    h_in,
+                                    cond_states[local_m],
+                                    record_routing=True,
+                                    replay_routing=None,
+                                )
                             version_after = getattr(h_in, "_version", None)
                             if version_before is not None and version_after != version_before:
                                 raise RuntimeError(
@@ -1037,10 +1040,11 @@ def execute_layerwise_microbatches(
                                     try:
                                         if saved is not None:
                                             _restore_rng_state(saved, device)
-                                        rebuilt[m], _ = adapter.forward_layer(
-                                            source, rebuilt[m], cond_states[m], record_routing=False,
-                                            replay_routing=routing_table[source][m],
-                                        )
+                                        with packed_phase("reconstruct", source, window_start + m):
+                                            rebuilt[m], _ = adapter.forward_layer(
+                                                source, rebuilt[m], cond_states[m], record_routing=False,
+                                                replay_routing=routing_table[source][m],
+                                            )
                                         reconstructed_calls += 1
                                     finally:
                                         if caller is not None:
@@ -1079,14 +1083,17 @@ def execute_layerwise_microbatches(
                                     _restore_rng_state(saved_rng, h_in.device)
                                 try:
                                     with torch.enable_grad():
-                                        h_out, _ = adapter.forward_layer(
-                                            layer_idx,
-                                            h_in,
-                                            cond_states[local_m],
-                                            record_routing=False,
-                                            replay_routing=routing_table[layer_idx][local_m],
-                                        )
-                                        torch.autograd.backward(h_out, grad_out)
+                                        micro = window_start + local_m
+                                        with packed_phase("replay", layer_idx, micro):
+                                            h_out, _ = adapter.forward_layer(
+                                                layer_idx,
+                                                h_in,
+                                                cond_states[local_m],
+                                                record_routing=False,
+                                                replay_routing=routing_table[layer_idx][local_m],
+                                            )
+                                        with packed_phase("backward", layer_idx, micro):
+                                            torch.autograd.backward(h_out, grad_out)
                                 finally:
                                     if rng_after_restore is not None:
                                         _restore_rng_state(rng_after_restore, h_in.device)

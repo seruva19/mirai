@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 import struct
+import time
 import uuid
 import zlib
 from bisect import bisect_right
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from .packed_stream_io import PackedShardReader
 from .packed_stream_layout import load_packed_regions
+from .packed_trace import _request
 
 _MAGIC = b"MRPAGE01"
 _ENTRY = struct.Struct("<QQII32s")  # logical offset, physical offset, decoded, stored, digest
@@ -159,6 +161,8 @@ def prepare_packed_pages(
 class PackedPageReader(PackedShardReader):
     """Translate source byte ranges into verified physical pages with bounded decode."""
 
+    traces_pages = True
+
     def __init__(self, source: Path):
         super().__init__(_sidecar(source))
         try:
@@ -250,7 +254,11 @@ class PackedPageReader(PackedShardReader):
                 pos += take
         for index in sorted(targets, key=lambda i: self.pages[i][1]):
             page = self.pages[index]
+            request = _request.get()
+            started = time.perf_counter() if request is not None else None
             data = memoryview(self.decode(page))
+            if request is not None:
+                request.read(self.trace_shard, page[1], page[2], page[3], started, page=True)
             counts[targets[index][0][0]] += page[3]
             for _, destination, begin in targets[index]:
                 destination[:] = data[begin:begin + len(destination)]

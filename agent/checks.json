@@ -2094,6 +2094,7 @@
         "mirai/core/moe/contracts/training_prefetch.py"
       ],
       "commands": [
+        "python -m pytest tests/test_magi2_packed_reuse.py tests/test_layerwise_microbatch_contract.py -k packed_traffic -q",
         "python -m pytest tests/test_block_swap_release.py mirai/core/training/residency/contracts/block_swap.py mirai/core/training/residency/contracts/tape_sac.py mirai/core/training/residency/contracts/tape_sac_gpu.py mirai/core/training/residency/contracts/h2d_ring.py mirai/core/training/residency/contracts/device_residency.py mirai/core/training/residency/contracts/pinned_host_budget.py mirai/core/models/compressed_weights/packed/contracts/residency.py tests/test_packed_gds_batch_and_lookahead.py mirai/core/moe/contracts/training_prefetch.py -q",
         "python -m pytest tests/test_vidu_s3_direct_shards.py -q",
         "python -m pytest tests/test_probe_hw.py -q",

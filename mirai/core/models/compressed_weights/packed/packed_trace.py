@@ -3,12 +3,196 @@
 from __future__ import annotations
 
 import math
+import threading
+import time
 from collections import OrderedDict, defaultdict, deque
-from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, field as data_field
+from typing import Any, Iterator, Sequence
 
-from .packed_stream import _row_observer
+
+_traffic = ContextVar("packed_traffic", default=None)
+_request = ContextVar("packed_request", default=None)
+_phase = ContextVar("packed_phase", default=("other", -1, -1))
+
+
+def packed_phase(name: str, layer: int, microbatch: int):
+    """Label demand without retaining model inputs or field names."""
+    if _traffic.get() is None:
+        return nullcontext()
+    return _set_phase(name, layer, microbatch)
+
+
+@contextmanager
+def _set_phase(name, layer, microbatch):
+    if name not in {"forward", "reconstruct", "replay", "backward"}:
+        raise ValueError("Invalid packed traffic phase.")
+    token = _phase.set((name, int(layer), int(microbatch)))
+    try:
+        yield
+    finally:
+        _phase.reset(token)
+
+
+@dataclass(frozen=True)
+class PackedRead:
+    shard: int
+    offset: int
+    payload_bytes: int
+    storage_bytes: int
+    elapsed_ns: int
+    page: bool = False
+
+
+@dataclass
+class PackedRequest:
+    request_id: int
+    phase: str
+    layer: int
+    microbatch: int
+    demand: PackedDemand
+    started_ns: int
+    reads: list[PackedRead] = data_field(default_factory=list)
+    h2d_bytes: int = 0
+    h2d_ops: int = 0
+    submitted_ns: int | None = None
+    ready: Any = data_field(default=None, repr=False)
+
+    @property
+    def storage_bytes(self):
+        return sum(read.storage_bytes for read in self.reads)
+
+    @property
+    def decoded_bytes(self):
+        return sum(read.payload_bytes for read in self.reads if read.page and read.storage_bytes < read.payload_bytes)
+
+
+@dataclass
+class _Capture:
+    record: PackedRequest
+    shards: dict
+    budget: Any
+
+    def read(self, shard, offset, payload, storage, started, *, page=False):
+        self.budget(self.record, PackedRead(
+            self.shards[shard], offset, payload, storage,
+            max(0, int((time.perf_counter() - started) * 1e9)), page,
+        ))
+
+
+def _upload(size, ops):
+    request = _request.get()
+    if request is not None:
+        request.record.h2d_bytes += size
+        request.record.h2d_ops += ops
+
+
+def _run_read(request, read, *args):
+    token = _request.set(request)
+    try:
+        return read(*args)
+    finally:
+        _request.reset(token)
+
+
+@contextmanager
+def capture_packed_traffic(*, max_rows: int, max_reads: int | None = None) -> Iterator[list[PackedRequest]]:
+    """Trace demand-side transfers. CUDA readiness is queried by the caller, never synchronized here."""
+    if type(max_rows) is not int or max_rows <= 0:
+        raise ValueError("max_rows must be a positive integer.")
+    remaining = max_rows
+    remaining_reads = max_rows if max_reads is None else max_reads
+    if type(remaining_reads) is not int or remaining_reads <= 0:
+        raise ValueError("max_reads must be a positive integer.")
+    lock = threading.Lock()
+
+    def append_read(record, read):
+        nonlocal remaining_reads
+        with lock:
+            if not remaining_reads:
+                raise OverflowError("Packed traffic trace exceeds max_reads.")
+            remaining_reads -= 1
+            record.reads.append(read)
+
+    records = []
+    fields, shards = {}, {}
+
+    @contextmanager
+    def acquire(reader, keys, indices, device):
+        nonlocal remaining
+        import torch
+
+        if reader._gds is not None:
+            raise ValueError("Packed traffic capture requires a staged reader.")
+        if len(keys) * len(indices) > remaining:
+            raise OverflowError("Packed traffic trace exceeds max_rows.")
+        remaining -= len(keys) * len(indices)
+        sizes, local = [], {}
+        for key in keys:
+            region = reader._region(key)
+            epoch = reader._cache_epoch
+            local[region.shard] = shards.setdefault((epoch, region.shard), len(shards))
+            sizes.append((fields.setdefault((epoch, key), len(fields)), region.nbytes // max(1, region.shape[0])))
+        demand = PackedDemand(tuple(sizes), reader._normalize_indices(keys[0], indices))
+        record = PackedRequest(len(records), *_phase.get(), demand, time.perf_counter_ns())
+        records.append(record)
+        token = _request.set(_Capture(record, local, append_read))
+        try:
+            yield
+            target = torch.device(device)
+            if target.type == "cuda":
+                record.ready = torch.cuda.current_stream(target).record_event()
+            record.submitted_ns = time.perf_counter_ns()
+        finally:
+            _request.reset(token)
+
+    token = _traffic.set(acquire)
+    try:
+        yield records
+    finally:
+        _traffic.reset(token)
+
+
+@dataclass(frozen=True)
+class PhaseTraffic:
+    requests: int
+    unique_bytes: int
+    requested_bytes: int
+    storage_bytes: int
+    h2d_bytes: int
+    decoded_bytes: int
+
+    @property
+    def amplification(self) -> dict[str, float]:
+        """Bytes per distinct logical byte requested within this phase."""
+        return {
+            lane: getattr(self, lane + "_bytes") / self.unique_bytes if self.unique_bytes else 0.0
+            for lane in ("requested", "storage", "h2d", "decoded")
+        }
+
+
+def summarize_packed_traffic(records: Sequence[PackedRequest]) -> dict[str, PhaseTraffic]:
+    """Aggregate one trace or a cold/steady slice of it without waiting for CUDA."""
+    phases = defaultdict(list)
+    for record in records:
+        if record.submitted_ns is None:
+            raise ValueError("Cannot summarize an incomplete packed request.")
+        phases[record.phase].append(record)
+    result = {}
+    for phase, group in phases.items():
+        sizes = {}
+        requested = 0
+        for record in group:
+            for key, size in record.demand.fields:
+                requested += size * len(record.demand.rows)
+                for row in record.demand.rows:
+                    sizes[key, row] = size
+        result[phase] = PhaseTraffic(
+            len(group), sum(sizes.values()), requested,
+            sum(r.storage_bytes for r in group), sum(r.h2d_bytes for r in group), sum(r.decoded_bytes for r in group),
+        )
+    return result
 
 
 @dataclass(frozen=True)
@@ -22,6 +206,8 @@ class PackedDemand:
 @contextmanager
 def capture_packed_demand(*, max_rows: int) -> Iterator[list[PackedDemand]]:
     """Capture logical borrows in this context only. Never copy tensor contents."""
+    from .packed_stream import _row_observer
+
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("max_rows must be a positive integer.")
     fields = {}

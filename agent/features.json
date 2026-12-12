@@ -5683,7 +5683,9 @@
         "memory.packed_stream_online_lookahead_rank": 0
       },
       "contract_paths": [
-        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py",
+        "tests/test_magi2_packed_reuse.py",
+        "tests/test_layerwise_microbatch_contract.py"
       ],
       "default_off": true,
       "stateful": false,
