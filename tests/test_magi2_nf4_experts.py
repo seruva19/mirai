@@ -4252,6 +4252,9 @@ def test_streamed_training_never_materializes_dense_weights(tmp_path, monkeypatc
 def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
     pytest.importorskip("triton")
     from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        capture_packed_demand, capture_packed_traffic, packed_phase,
+    )
 
     def model():
         return _container(_reduced_moe(device=torch.device("cuda"), dtype=torch.bfloat16))
@@ -4277,6 +4280,18 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
         def execute():
             y = backend.execute(module, rows, scores, routes)
             return y, *torch.autograd.grad(y.float().square().sum(), (rows, scores))
+
+        with capture_packed_traffic(max_rows=4096) as events, capture_packed_demand(max_rows=4096) as demands:
+            with packed_phase("replay", 7, 2):
+                loss = backend.execute(module, rows, scores, routes).float().square().sum()
+            torch.autograd.grad(loss, (rows, scores), retain_graph=True)
+        assert {event.phase for event in events} == {"replay", "backward"}
+        assert [event.demand for event in events] == demands
+        assert all((event.layer, event.microbatch) == (7, 2) for event in events)
+        assert all(event.ready is not None for event in events)
+        count = len(events)
+        torch.autograd.grad(loss, (rows, scores))
+        assert len(events) == len(demands) == count
 
         with reuse_packed_rows(16 << 20) as cache:
             expected = execute()

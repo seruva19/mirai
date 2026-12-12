@@ -13,9 +13,47 @@ from typing import Any, Iterator, Sequence
 
 
 _traffic = ContextVar("packed_traffic", default=None)
+_row_observer = ContextVar("packed_row_observer", default=None)
 _route_counts = ContextVar("packed_route_counts", default=None)
 _request = ContextVar("packed_request", default=None)
 _phase = ContextVar("packed_phase", default=("other", -1, -1))
+
+
+@dataclass
+class _TraceScope:
+    callback: Any
+
+
+@contextmanager
+def _capture_scope(variable, callback):
+    scope = _TraceScope(callback)
+    token = variable.set(scope)
+    try:
+        yield
+    finally:
+        scope.callback = None  # A retained graph must not own the trace or its CUDA events.
+        variable.reset(token)
+
+
+def save_packed_trace(ctx):
+    traffic, observer = _traffic.get(), _row_observer.get()
+    if traffic is not None or observer is not None:
+        ctx.packed_trace = traffic, observer, _phase.get()[1:]
+
+
+@contextmanager
+def backward_trace(traffic, observer, origin):
+    tokens = []
+    try:
+        for variable, scope in ((_traffic, traffic), (_row_observer, observer)):
+            if scope is not None and scope.callback is not None and variable.get() is None:
+                tokens.append((variable, variable.set(scope)))
+        if traffic is not None and _traffic.get() is traffic:
+            tokens.append((_phase, _phase.set(("backward", *origin))))
+        yield
+    finally:
+        for variable, token in reversed(tokens):
+            variable.reset(token)
 
 
 def packed_phase(name: str, layer: int, microbatch: int):
@@ -165,10 +203,8 @@ def capture_packed_traffic(*, max_rows: int, max_reads: int | None = None) -> It
     records = []
     fields, shards = {}, {}
 
-    @contextmanager
-    def acquire(reader, keys, indices, device):
+    def reserve(reader, keys, indices):
         nonlocal remaining
-        import torch
 
         if reader._gds is not None:
             raise ValueError("Packed traffic capture requires a staged reader.")
@@ -184,6 +220,14 @@ def capture_packed_traffic(*, max_rows: int, max_reads: int | None = None) -> It
         demand = PackedDemand(tuple(sizes), reader._normalize_indices(keys[0], indices))
         record = PackedRequest(len(records), *_phase.get(), demand, time.perf_counter_ns())
         records.append(record)
+        return record, local
+
+    @contextmanager
+    def acquire(reader, keys, indices, device):
+        import torch
+
+        with lock:
+            record, local = reserve(reader, keys, indices)
         token = _request.set(_Capture(record, local, append_read))
         try:
             yield
@@ -194,11 +238,8 @@ def capture_packed_traffic(*, max_rows: int, max_reads: int | None = None) -> It
         finally:
             _request.reset(token)
 
-    token = _traffic.set(acquire)
-    try:
+    with _capture_scope(_traffic, acquire):
         yield records
-    finally:
-        _traffic.reset(token)
 
 
 @dataclass(frozen=True)
@@ -283,8 +324,7 @@ class PackedDemand:
 
 @contextmanager
 def capture_packed_demand(*, max_rows: int) -> Iterator[list[PackedDemand]]:
-    """Capture logical borrows in this context only. Never copy tensor contents."""
-    from .packed_stream import _row_observer
+    """Capture logical borrows, including grouped autograd workers, without tensor contents."""
 
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("max_rows must be a positive integer.")
@@ -292,7 +332,9 @@ def capture_packed_demand(*, max_rows: int) -> Iterator[list[PackedDemand]]:
     records = []
     remaining = max_rows
 
-    def observe(reader, keys, indices):
+    lock = threading.Lock()
+
+    def append(reader, keys, indices):
         nonlocal remaining
         remaining -= len(keys) * len(indices)
         if remaining < 0:
@@ -304,11 +346,12 @@ def capture_packed_demand(*, max_rows: int) -> Iterator[list[PackedDemand]]:
             sizes.append((field, region.nbytes // max(1, region.shape[0])))
         records.append(PackedDemand(tuple(sizes), reader._normalize_indices(keys[0], indices)))
 
-    token = _row_observer.set(observe)
-    try:
+    def observe(reader, keys, indices):
+        with lock:
+            append(reader, keys, indices)
+
+    with _capture_scope(_row_observer, observe):
         yield records
-    finally:
-        _row_observer.reset(token)
 
 
 @dataclass(frozen=True)

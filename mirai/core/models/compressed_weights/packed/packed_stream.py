@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .packed_stream_layout import PackedTensorRegion
-from .packed_trace import _request, _run_read, _traffic, _upload
+from .packed_trace import _request, _row_observer, _run_read, _traffic, _upload
 from .packed_stream_layout import load_packed_regions
 from .packed_stream_layout import load_packed_shard_replicas
 from .packed_stream_layout import load_replica_io_plan
@@ -406,7 +406,6 @@ class _LayerPackedRows:
 
 
 _layer_rows: ContextVar[_LayerPackedRows | None] = ContextVar("packed_layer_rows", default=None)
-_row_observer: ContextVar[Any] = ContextVar("packed_row_observer", default=None)
 
 
 @contextmanager
@@ -1027,6 +1026,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         cache = _layer_rows.get()
         observer = _row_observer.get()
         trace = _traffic.get()
+        if observer is not None:
+            observer = observer.callback
+        if trace is not None:
+            trace = trace.callback
         if cache is not None or observer is not None or trace is not None:
             keys, indices = tuple(keys), tuple(indices)
             if self._closed:

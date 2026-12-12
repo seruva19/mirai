@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any, Hashable
 
+from .packed_trace import backward_trace, save_packed_trace
+
 
 @dataclass
 class _PrefetchEntry:
@@ -309,15 +311,23 @@ def bind_packed_reuse(variable, value):
 
 
 def save_packed_reuse(ctx):
+    save_packed_trace(ctx)
     binding = _reuse_binding.get()
     if binding is not None:
         ctx.packed_reuse = binding
 
 
 def with_packed_reuse(backward):
-    """Restore only the originating layer cache, never unrelated context variables."""
+    """Restore only the originating layer cache and active packed traces."""
     @wraps(backward)
     def run(ctx, *args):
+        trace = getattr(ctx, "packed_trace", None)
+        if trace is None:
+            return invoke(ctx, *args)
+        with backward_trace(*trace):
+            return invoke(ctx, *args)
+
+    def invoke(ctx, *args):
         binding = getattr(ctx, "packed_reuse", None)
         if binding is None or _reuse_binding.get() is not None:
             return backward(ctx, *args)
