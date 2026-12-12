@@ -3574,6 +3574,11 @@ even before its first allocation.
 tensors in nested batch mappings, lists, tuples and dataclasses after the
 prologue. Views of the same storage count once per window. Automatic window
 sizing uses the first batch and checks actual retained sizes as batches arrive.
+For a fully loaded dataset, `layerwise_dataset_host_bytes` counts distinct
+dense CPU storage in training and validation records at session setup.
+Views into this storage are excluded from the input window charge.
+Indexed safetensors records are left lazy. Their loaded batch tensors
+count toward the window, while OS file cache pages remain outside the cap.
 With asynchronous checkpointing, the saver reserves the actual snapshot
 tensor bytes before copying and releases the reservation after serialization
 or failure. A step starting during a write reports
@@ -3584,7 +3589,7 @@ The original `memory.packed_stream_cache_gib` ceiling and separate boundary
 budget still apply. Reserved entries that prevent shrinking cause an
 explicit failure. The original cache ceiling is restored on completion or
 abort. Leave headroom for temporary routing allocations, active
-transfers, allocator reserves, dataset caches outside the window, loader
+transfers, allocator reserves, external dataset caches, loader
 queues and other process memory.
 Zero leaves the budgets independent.
 

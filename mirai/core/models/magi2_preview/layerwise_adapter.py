@@ -106,6 +106,7 @@ class Magi2LayerwiseAdapter:
     def __init__(self, pipeline: Any, trainer: Any) -> None:
         self.pipeline = pipeline
         self.trainer = trainer
+        self.layerwise_dataset_storage = getattr(trainer, "layerwise_dataset_storage", None)
         self._scoped_weight_borrow = bool(
             getattr(getattr(trainer.config, "training", None), "layerwise_scoped_weight_borrow", False)
         )
@@ -273,6 +274,8 @@ class Magi2LayerwiseAdapter:
 
     def reserve_checkpoint_snapshot(self, size: int):
         budget = int(self.trainer.config.training.layerwise_joint_host_budget_gib * 1024**3)
+        if self.layerwise_dataset_storage is not None:
+            budget -= self.layerwise_dataset_storage.size
         return self._joint_host_reader().reserve_snapshot(size, budget)
 
     def has_trainable_prologue(self) -> bool:

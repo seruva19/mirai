@@ -197,6 +197,11 @@ def create_training_session(
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(str(exc))
 
+    if config.training.layerwise_joint_host_budget_gib:
+        from mirai.core.training.runtime.layerwise_microbatch import LayerwiseDatasetStorage
+
+        trainer.layerwise_dataset_storage = LayerwiseDatasetStorage.from_prepared_data(prepared_data)
+
     policy_record_errors = trainer.training_policies.validation_errors(
         prepared_data.train_records
     )

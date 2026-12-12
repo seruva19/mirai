@@ -1091,6 +1091,23 @@ def test_joint_checkpoint_reservation_follows_async_write(tmp_path, monkeypatch,
         assert adapter.pending_snapshot_bytes() == 0
 
 
+def test_async_snapshot_cannot_displace_resident_dataset(tmp_path):
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": torch.zeros((16, 8))}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=512, cache_expert_slices=True, staging_capacity_bytes=0,
+    ) as reader:
+        adapter, _ = _adapter(reader, "cpu")
+        adapter.trainer.config.training.layerwise_joint_host_budget_gib = 512 / 1024**3
+        adapter.layerwise_dataset_storage = SimpleNamespace(size=256)
+        with pytest.raises(MemoryError, match="joint host"):
+            adapter.reserve_checkpoint_snapshot(257)
+        release = adapter.reserve_checkpoint_snapshot(128)
+        assert reader._cache.capacity_bytes == 128
+        release()
+        assert reader._cache.capacity_bytes == 512
+
+
 def test_joint_io_reservation_includes_fixed_buffers_and_rounded_lazy_pool(tmp_path, monkeypatch):
     from mirai.core.models.compressed_weights.packed import packed_stream
 

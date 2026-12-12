@@ -1242,6 +1242,43 @@ def test_joint_budget_reserves_host_io_before_cache_and_rejects_exhaustion():
     assert history[-1] is None
 
 
+def test_joint_budget_counts_train_and_validation_storage_without_loading_indexed_records():
+    from types import SimpleNamespace
+    from mirai.core.training.runtime.layerwise_microbatch import LayerwiseDatasetStorage
+
+    lazy = SimpleNamespace(cache_data_access_mode="indexed_safetensors")
+    assert LayerwiseDatasetStorage.from_prepared_data(lazy).size == 0
+    batches = make_batches(2)
+    shared = batches[0]["x"]
+    extra = torch.zeros(32)
+    dataset = LayerwiseDatasetStorage.from_prepared_data(SimpleNamespace(
+        cache_data_access_mode="full_cache", train_records=[{"view": shared[:1]}],
+        val_records=[{"other": shared[1:], "extra": extra}],
+    ))
+    assert dataset.size == shared.nbytes + extra.nbytes
+    _, model = make_model_pair()
+    adapter = SyntheticLayerwiseAdapter(model)
+    adapter.layerwise_dataset_storage = dataset
+    history = []
+    adapter.weight_cache_budget_setter = lambda: history.append
+
+    def run(limit):
+        return execute_layerwise_microbatches(
+            adapter=adapter, grad_accum=2, build_batch=batches.__getitem__, params=model.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(joint_host_budget_gib=limit / 1024**3),
+        )
+
+    with pytest.raises(ValueError, match="Resident dataset"):
+        run(dataset.size)
+    assert not history
+    result, _, _ = run(1024**3)
+    assert history[0] == 1024**3 - dataset.size
+    assert result["diagnostics"]["layerwise_dataset_host_bytes"] == dataset.size
+    assert result["diagnostics"]["layerwise_peak_input_host_bytes"] == (
+        sum(t.nbytes for batch in batches for t in batch.values()) - shared.nbytes
+    )
+
+
 def test_joint_budget_deduplicates_views_and_rechecks_larger_input_batches():
     from mirai.core.training.runtime.layerwise_microbatch import LayerwiseBoundaryStore
 

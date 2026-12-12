@@ -331,6 +331,45 @@ def plan_replay_anchors(costs: Sequence[float], count: int) -> tuple[int, ...]:
     return tuple(anchors)
 
 
+def _cpu_allocations(batch, *, excluded=(), dataset=()):
+    pending = [batch]
+    seen = set()
+    allocations = {}
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, torch.Tensor):
+            if item.device.type == "cpu" and item.layout == torch.strided:
+                storage = item.untyped_storage()
+                address = storage.data_ptr()
+                if address not in excluded and address not in dataset:
+                    allocations[address] = storage.nbytes()
+        elif isinstance(item, Mapping):
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        elif is_dataclass(item) and not isinstance(item, type):
+            pending.extend(getattr(item, f.name) for f in fields(item))
+    return allocations
+
+
+@dataclass(frozen=True)
+class LayerwiseDatasetStorage:
+    size: int
+    addresses: frozenset[int] = field(repr=False)
+
+    @classmethod
+    def from_prepared_data(cls, data):
+        # Indexed records load tensor values on access. Only the eager
+        # cache owns persistent tensors outside a microbatch window.
+        if data.cache_data_access_mode != "full_cache":
+            return cls(0, frozenset())
+        allocations = _cpu_allocations((data.train_records, data.val_records))
+        return cls(sum(allocations.values()), frozenset(allocations))
+
+
 class LayerwiseBoundaryStore:
     """Host/VRAM boundary activation store with cgroup-aware budget checks."""
 
@@ -379,31 +418,13 @@ class LayerwiseBoundaryStore:
         self._replay_by_layer: dict[int, int] = {}
         self.input_host_bytes = 0
         self._input_allocations: set[int] = set()
+        self.dataset_addresses = frozenset()
 
     def retain_batch(self, batch) -> None:
         """Charge distinct CPU storage retained by the window's nested input batches."""
         if not self.joint_host_ram_budget_bytes:
             return
-        pending = [batch]
-        seen = set()
-        allocations = {}
-        while pending:
-            item = pending.pop()
-            if id(item) in seen:
-                continue
-            seen.add(id(item))
-            if isinstance(item, torch.Tensor):
-                if item.device.type == "cpu" and item.layout == torch.strided:
-                    storage = item.untyped_storage()
-                    address = storage.data_ptr()
-                    if address not in self._input_allocations:
-                        allocations[address] = storage.nbytes()
-            elif isinstance(item, Mapping):
-                pending.extend(item.values())
-            elif isinstance(item, (list, tuple)):
-                pending.extend(item)
-            elif is_dataclass(item) and not isinstance(item, type):
-                pending.extend(getattr(item, f.name) for f in fields(item))
+        allocations = _cpu_allocations(batch, excluded=self._input_allocations, dataset=self.dataset_addresses)
         size = sum(allocations.values())
         if not size:
             return
@@ -887,6 +908,11 @@ def execute_layerwise_microbatches(
             if type(io_bytes) is not int or not 0 <= io_bytes < joint_bytes:
                 raise ValueError("Layer-wise host I/O reservation leaves no joint RAM budget.")
             joint_bytes -= io_bytes
+            dataset = getattr(adapter, "layerwise_dataset_storage", None)
+            dataset_bytes = dataset.size if dataset is not None else 0
+            if not 0 <= dataset_bytes < joint_bytes:
+                raise ValueError("Resident dataset leaves no joint host RAM budget.")
+            joint_bytes -= dataset_bytes
             pending = getattr(adapter, "pending_snapshot_bytes", None)
             snapshot_bytes = pending() if callable(pending) else 0
             if type(snapshot_bytes) is not int or not 0 <= snapshot_bytes < joint_bytes:
@@ -934,6 +960,8 @@ def execute_layerwise_microbatches(
                 checkpoint_interval=config.checkpoint_interval,
                 on_weight_cache_budget_change=weight_budget,
             )
+            if joint_bytes and dataset is not None:
+                store.dataset_addresses = dataset.addresses
 
             if config.replay_costs_ms:
                 if planned is None:
@@ -1290,6 +1318,7 @@ def execute_layerwise_microbatches(
             diagnostics["layerwise_peak_replay_host_bytes"] = metrics.peak_replay_host_bytes
             diagnostics["layerwise_reserved_host_io_bytes"] = io_bytes
             diagnostics["layerwise_pending_snapshot_bytes"] = snapshot_bytes
+            diagnostics["layerwise_dataset_host_bytes"] = dataset_bytes
             diagnostics["layerwise_peak_input_host_bytes"] = metrics.peak_input_host_bytes
         if config.boundary_prefetch:
             diagnostics["layerwise_boundary_prefetch_hits"] = boundary_hits
