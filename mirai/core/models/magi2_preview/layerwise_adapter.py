@@ -45,12 +45,56 @@ class _PreparedStrategyProxy:
         return getattr(self._strategy, name)
 
 
+def _route_dtype(width: int) -> torch.dtype:
+    return torch.uint8 if width <= 256 else torch.int16 if width <= 32768 else torch.int32
+
+
 def _encode_route(indices: torch.Tensor, num_experts: int) -> tuple[torch.Tensor, torch.Tensor]:
     # Validate local IDs before narrowing. A head offset must never be added in uint8.
     present = torch.zeros((indices.shape[0], num_experts), dtype=torch.bool, device="cpu")
     present.scatter_(1, indices.flatten(1).long(), True)
-    dtype = torch.uint8 if num_experts <= 256 else torch.int16 if num_experts <= 32768 else torch.int32
-    return indices.to(dtype=dtype), present.flatten().nonzero().flatten()
+    return indices.to(dtype=_route_dtype(num_experts)), present.flatten().nonzero().flatten()
+
+
+@dataclass
+class _RouteCapture:
+    indices: torch.Tensor
+    ready: torch.cuda.Event | None = None
+    presence: torch.Tensor | None = None
+
+    @classmethod
+    def stage(cls, indices: torch.Tensor, width: int, compact: bool) -> _RouteCapture:
+        ids = indices.detach()
+        if not ids.is_cuda:
+            return cls(ids.clone())
+        dtype = _route_dtype(width) if compact else torch.int32
+        presence = None
+        if compact:
+            # The sentinel column catches invalid IDs before narrowing without
+            # a synchronous GPU scalar read or an invalid scatter.
+            local = ids.flatten(1).long()
+            safe = torch.where((local >= 0) & (local < width), local, width)
+            mask = torch.zeros((ids.shape[0], width + 1), dtype=torch.bool, device=ids.device)
+            mask.scatter_(1, safe, True)
+            presence = torch.empty_like(mask, device="cpu", pin_memory=True)
+            presence.copy_(mask, non_blocking=True)
+        staging = torch.empty(ids.shape, dtype=dtype, device="cpu", pin_memory=True)
+        staging.copy_(ids.to(dtype), non_blocking=True)
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(ids.device))
+        return cls(staging, ready, presence)
+
+    def resolve(self, width: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.ready is not None:
+            self.ready.synchronize()
+        if self.presence is None:
+            return _encode_route(self.indices, width)
+        if self.presence[:, -1].any():
+            raise RuntimeError("Invalid head-local expert ID in layerwise routing.")
+        active = self.presence[:, :-1].reshape(-1).nonzero().flatten()
+        # Return pageable storage so pinned scratch expires after the layer.
+        ordered = torch.empty_like(self.indices, device="cpu", pin_memory=False)
+        return ordered.copy_(self.indices), active
 
 
 class Magi2LayerwiseAdapter:
@@ -303,7 +347,7 @@ class Magi2LayerwiseAdapter:
         layer = self.pipeline.transformer.block.layers[layer_idx]
         moe_modules = self._find_moe_submodules(layer)
         self._layer_devices[layer_idx] = hidden.device
-        captured: dict[Any, tuple[torch.Tensor, torch.cuda.Event | None]] = {}
+        captured: dict[Any, _RouteCapture] = {}
         saved_observers: list[tuple[Any, Any]] = []
         saved_replays: list[tuple[Any, Any]] = []
         saved_logits_observers: list[tuple[Any, Any]] = []
@@ -321,15 +365,7 @@ class Magi2LayerwiseAdapter:
                     def _capture(indices: torch.Tensor, _prev: Any = prev_obs, module: Any = mod) -> None:
                         if module in captured:
                             raise RuntimeError("Layer-wise MAGI-2 requires one routing decision per MoE module.")
-                        ready = None
-                        if indices.is_cuda:
-                            staging = torch.empty(indices.shape, dtype=torch.int32, device="cpu", pin_memory=True)
-                            staging.copy_(indices.detach().int(), non_blocking=True)
-                            ready = torch.cuda.Event()
-                            ready.record(torch.cuda.current_stream(indices.device))
-                        else:
-                            staging = indices.detach().to(device="cpu", dtype=torch.int32, copy=True)
-                        captured[module] = (staging, ready)
+                        captured[module] = _RouteCapture.stage(indices, module.num_experts, self._scoped_weight_borrow)
                         if _prev is not None:
                             _prev(indices)
 
@@ -375,10 +411,7 @@ class Magi2LayerwiseAdapter:
                     if mod.has_real_moe_heads:
                         raise RuntimeError(f"No routing decision was captured for MAGI-2 layer {layer_idx}.")
                     continue
-                staging, ready = capture
-                if ready is not None:
-                    ready.synchronize()
-                idx_t, flat_ids = _encode_route(staging, mod.num_experts)
+                idx_t, flat_ids = capture.resolve(mod.num_experts)
                 aliases = getattr(mod, "_mirai_expert_alias_indices", None)
                 if aliases is not None:
                     flat_ids = aliases.detach().cpu().index_select(0, flat_ids)

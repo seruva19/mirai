@@ -932,7 +932,8 @@ def _reduced_moe(
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
-def test_layerwise_compact_route_replays_native_output_and_gradients(device):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_layerwise_compact_route_replays_native_output_and_gradients(device, scoped):
     from types import SimpleNamespace
     from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
 
@@ -948,7 +949,9 @@ def test_layerwise_compact_route_replays_native_output_and_gradients(device):
     layer = Layer()
     block = SimpleNamespace(layers=[layer])
     pipeline = SimpleNamespace(transformer=SimpleNamespace(block=block, pre_adapter=torch.nn.Identity()))
-    trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(noise_offset=0)))
+    trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(
+        noise_offset=0, layerwise_scoped_weight_borrow=scoped,
+    )))
     adapter = Magi2LayerwiseAdapter(pipeline, trainer)
     cond = SimpleNamespace(rope=None, varlen=None, dispatcher=None, cp_split_sizes=None)
     x = torch.randn(13, 256, requires_grad=True, device=device)

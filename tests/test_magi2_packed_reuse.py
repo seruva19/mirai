@@ -71,6 +71,24 @@ def test_route_storage_preserves_order_duplicates_and_head_offsets(width, dtype)
         _encode_route(torch.tensor([[[width]]]), width)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("width", [256, 257, 32769])
+def test_route_presence_preserves_width_and_rejects_wrapped_ids(width):
+    from mirai.core.models.magi2_preview.layerwise_adapter import _RouteCapture
+
+    ids = torch.tensor([[[width - 1, 0, 0]], [[0, 1, width - 1]]], device="cuda")
+    pending = _RouteCapture.stage(ids, width, True)
+    assert pending.indices.is_pinned() and pending.presence.is_pinned()
+    encoded, active = pending.resolve(width)
+    assert not encoded.is_pinned()
+    assert torch.equal(encoded.long(), ids.cpu())
+    assert active.tolist() == [0, width - 1, width, width + 1, 2 * width - 1]
+    for bad in (-1, width, 2**32):
+        ids[0, 0, 0] = bad
+        with pytest.raises(RuntimeError, match="head-local"):
+            _RouteCapture.stage(ids, width, True).resolve(width)
+
+
 def test_schedule_replacement_wrap_and_failed_multi_victim_admission():
     a, b, c, d = [("slice", "w", (i,)) for i in range(4)]
     cache = PackedStreamHostCache(3, eviction_policy="schedule_opt")
