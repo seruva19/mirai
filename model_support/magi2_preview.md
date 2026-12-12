@@ -938,6 +938,23 @@ Reads outside a grouped decision, including forecasts for future layers,
 can have `route_id=None`. A new grouped call without a traced routing
 record receives a fresh ID.
 
+To correlate grouped training memory with reads, pass empty lists as
+`saves` and `decodes` to `capture_packed_traffic`. Each list has a separate
+`max_rows` limit. `summarize_grouped_saves(saves)` groups explicit tensor
+saves by phase, operation, role and device. It reports logical tensor
+bytes and backing storage bytes, counting views of one allocation once
+within each group. Filter records by layer or route before summarizing
+to compare SwiGLU gate/up retention with segmented MLP input retention.
+The scope records MAGI-2 grouped custom autograd saves before compression
+or offload. It leaves existing saved-tensor hooks in place. These cumulative
+volumes exclude ordinary PyTorch operations and do not measure peak VRAM.
+
+`summarize_expert_decodes(decodes)` reports logical weight bytes for
+materialized and fused projections in each phase. Tile repeats within
+kernels, native FP4 hardware and CUDA graph replay are excluded. Distinct
+bytes and amplification are unknown when IDs are available only on the GPU.
+No device synchronization is requested to resolve them.
+
 Layerwise calls label forward, checkpoint reconstruction, replay and
 backward, including grouped autograd workers carrying this scope. Set
 `include_prefetch=True` to include staged prefetch and host cache warm-up

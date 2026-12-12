@@ -58,7 +58,7 @@ from mirai.core.moe.runtime.gemm import (
     run_grouped_mm,
 )
 from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import save_packed_reuse, with_packed_reuse
-from mirai.core.models.compressed_weights.packed.packed_trace import _traffic, packed_route
+from mirai.core.models.compressed_weights.packed.packed_trace import _traffic, packed_route, trace_grouped_save
 from mirai.core.models.magi2_preview.quantized_experts import (
     MAGI2_FUSED_GATE_UP,
     MAGI2_FUSED_GGUF_FORMATS,
@@ -421,6 +421,7 @@ class _GroupedExpertLinear(torch.autograd.Function):
                 "memory.moe_kernel_backend='auto' for a trainable-expert path."
             )
         ctx.save_for_backward(weight, offsets)
+        trace_grouped_save(ctx, "grouped_linear", ("weight", "routing"), weight, offsets)
         ctx.dx_backend = dx_backend
         ctx.offset_table = offset_table
         boundaries = offset_table.host_boundaries() if offset_table is not None and forward_backend != "torch_grouped" else None
@@ -566,6 +567,7 @@ class _MemoryBoundedSwiGlu7(torch.autograd.Function):
         if gate.shape != up.shape:
             raise ValueError("MAGI-2 SwiGLU7 gate/up shapes must match.")
         ctx.save_for_backward(gate, up)
+        trace_grouped_save(ctx, "swiglu7", ("activation", "activation"), gate, up)
         return _memory_bounded_swiglu7(gate, up, output_dtype=output_dtype)
 
     @staticmethod
@@ -593,6 +595,7 @@ class _ConfiguredSwiGlu7(torch.autograd.Function):
         if gate.shape != up.shape:
             raise ValueError("MAGI-2 SwiGLU7 gate/up shapes must match.")
         ctx.save_for_backward(gate, up)
+        trace_grouped_save(ctx, "swiglu7", ("activation", "activation"), gate, up)
         ctx.backend = str(backend)
         return _swiglu7_forward(
             gate,
@@ -1489,6 +1492,7 @@ class _CpuExpertRecompute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, rows, offsets, store, output):
         ctx.save_for_backward(rows, offsets)
+        trace_grouped_save(ctx, "cpu_recompute", ("activation", "routing"), rows, offsets)
         ctx.store = store
         return output
 
@@ -1712,6 +1716,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 columns=int(cols),
             )
         ctx.save_for_backward(offsets)
+        trace_grouped_save(ctx, "quantized_linear", ("routing",), offsets)
         save_packed_reuse(ctx)
         ctx.store = store
         ctx.key = str(key)
@@ -1889,6 +1894,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
             ),
         )
         ctx.save_for_backward(x_sorted, offsets)
+        trace_grouped_save(ctx, "segmented_mlp", ("activation", "routing"), x_sorted, offsets)
         save_packed_reuse(ctx)
         ctx.store = store
         ctx.forward_backend = forward_backend
@@ -2073,6 +2079,7 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
         else:
             output = torch.cat(outputs, dim=0)
         ctx.save_for_backward(x_rows, offsets, sorted_rows)
+        trace_grouped_save(ctx, "routed_mlp", ("activation", "routing", "routing"), x_rows, offsets, sorted_rows)
         save_packed_reuse(ctx)
         ctx.store = store
         ctx.activation_backend = str(activation_backend)

@@ -257,6 +257,37 @@ def test_triton_expert_router_matches_sigmoid_selection_and_normalization(normal
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not _CUDA, reason="requires CUDA"))])
+def test_grouped_save_trace_deduplicates_views_without_owning_storage(device):
+    import weakref
+
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        PackedTraceOverflow, capture_packed_traffic, packed_phase, packed_route, summarize_grouped_saves,
+    )
+
+    saves = []
+    with capture_packed_traffic(max_rows=4, saves=saves), packed_phase("replay", 3, 5):
+        x = torch.randn(4, 48, device=device, requires_grad=True)
+        storage = weakref.ref(x.untyped_storage())
+        gate, up, _ = x.chunk(3, dim=1)
+        with torch.no_grad(), packed_route(None):
+            _MemoryBoundedSwiGlu7.apply(gate, up, x.dtype)
+        assert not saves
+        with packed_route(None):
+            output = _MemoryBoundedSwiGlu7.apply(gate, up, x.dtype)
+            another = _MemoryBoundedSwiGlu7.apply(gate, up, x.dtype)
+            with pytest.raises(PackedTraceOverflow, match="max_rows"):
+                _MemoryBoundedSwiGlu7.apply(gate, up, x.dtype)
+        assert len(saves) == 4 and len({r.storage_id for r in saves}) == 1
+        assert all((r.phase, r.layer, r.microbatch) == ("replay", 3, 5) for r in saves)
+        volume = summarize_grouped_saves(saves)["replay", "swiglu7", "activation", str(x.device)]
+        assert volume.logical_bytes == 4 * gate.numel() * gate.element_size()
+        assert volume.storage_bytes == x.numel() * x.element_size()
+        (output + another).sum().backward()
+        del gate, up, _, output, another, x
+        assert storage() is None
+
+
 def test_memory_bounded_swiglu7_matches_reference_output_and_gradients() -> None:
     from mirai.vendors.magi2_preview.model.magi2_preview import _swiglu7_clamp
 
@@ -2394,6 +2425,7 @@ def test_int8_checkpoint_bitmap_reduces_sparse_transfer() -> None:
 def test_magi2_int8_checkpoint_saves_only_expert_activations(monkeypatch, block_checkpoint) -> None:
     from torch.utils.checkpoint import checkpoint
 
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
     from mirai.core.training.residency import activation_compression
 
     module = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
@@ -2416,15 +2448,21 @@ def test_magi2_int8_checkpoint_saves_only_expert_activations(monkeypatch, block_
     def execute(backend, inputs):
         return backend.execute(module, inputs, *module._route(inputs))
 
-    if block_checkpoint:
-        expected = checkpoint(lambda inputs: execute(reference, inputs), rows, use_reentrant=False)
-        actual = checkpoint(lambda inputs: execute(compressed, inputs), rows, use_reentrant=False)
-    else:
-        expected = execute(reference, rows)
-        actual = execute(compressed, rows)
+    def run(backend):
+        if block_checkpoint:
+            return checkpoint(lambda inputs: execute(backend, inputs), rows, use_reentrant=False)
+        return execute(backend, rows)
+
+    expected = run(reference)
+    saves = []
+    with capture_packed_traffic(max_rows=32, saves=saves):
+        actual = run(compressed)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert len(observed) == 2
     dtype, original_bytes, packed = observed[0]
+    assert [(s.operation, s.role, s.logical_bytes) for s in saves] == [
+        ("segmented_mlp", "activation", original_bytes), ("segmented_mlp", "routing", observed[1][1]),
+    ]
     assert dtype == rows.dtype
     assert packed.codes.dtype == torch.int8
     assert packed.codes.numel() + 4 * packed.scales.numel() < original_bytes
@@ -4417,9 +4455,9 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
             return y, *torch.autograd.grad(y.float().square().sum(), (rows, scores))
 
         start = reader.snapshot()
-        decodes = []
+        decodes, saves = [], []
         with (
-            capture_packed_traffic(max_rows=4096, include_prefetch=True, decodes=decodes) as events,
+            capture_packed_traffic(max_rows=4096, include_prefetch=True, decodes=decodes, saves=saves) as events,
             capture_packed_demand(max_rows=4096) as demands,
         ):
             with packed_phase("replay", 7, 2):
@@ -4430,6 +4468,9 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
         end = reader.snapshot()
         summary = summarize_packed_traffic(events)
         volumes = summarize_expert_decodes(decodes)
+        assert {s.operation for s in saves} == {"quantized_linear", "swiglu7"}
+        assert {s.role for s in saves} == {"routing", "activation"}
+        assert all((s.phase, s.layer, s.microbatch, s.route_id) == ("replay", 7, 2, events[0].route_id) for s in saves)
         assert volumes.keys() == summary.keys()
         assert all((d.layer, d.microbatch, d.route_id, d.codec) == (7, 2, events[0].route_id, fmt) for d in decodes)
         assert all(d.row_bytes == 2 * math.prod(store.expert_weight_shape(d.key)[1:]) for d in decodes)
@@ -4443,9 +4484,9 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
         assert sum(p.storage_bytes for p in summary.values()) == end["storage_read_bytes"] - start["storage_read_bytes"]
         assert all((event.layer, event.microbatch) == (7, 2) for event in events)
         assert all(event.ready is not None for event in events if not event.prefetch or event.h2d_bytes)
-        count = len(events), len(demands), len(decodes)
+        count = len(events), len(demands), len(decodes), len(saves)
         torch.autograd.grad(loss, (rows, scores))
-        assert (len(events), len(demands), len(decodes)) == count
+        assert (len(events), len(demands), len(decodes), len(saves)) == count
 
         with reuse_packed_rows(16 << 20) as cache:
             expected = execute()

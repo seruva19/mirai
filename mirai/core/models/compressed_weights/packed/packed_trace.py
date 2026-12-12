@@ -20,6 +20,7 @@ _route_counts = ContextVar("packed_route_counts", default=None)
 _request = ContextVar("packed_request", default=None)
 _phase = ContextVar("packed_phase", default=("other", -1, -1, None))
 _routes = ContextVar("packed_routes", default=None)
+_grouped_saves = ContextVar("grouped_saves", default=None)
 _route_ids = count(1)
 
 
@@ -47,13 +48,18 @@ def new_route_id():
 @contextmanager
 def packed_route(module):
     """Bind one top-k decision across token chunks, transfers and grouped autograd."""
+    import torch
+
     routes = _routes.get()
     decision = routes.get(module) if routes is not None else None
+    scope = _traffic.get()
+    save_token = _grouped_saves.set(scope if torch.is_grad_enabled() else None)
     token = _phase.set((*_phase.get()[:3], decision if decision is not None else new_route_id()))
     try:
         yield
     finally:
         _phase.reset(token)
+        _grouped_saves.reset(save_token)
 
 
 class PackedTraceOverflow(OverflowError):
@@ -65,6 +71,7 @@ class _TraceScope:
     callback: Any
     include_prefetch: bool = False
     decode: Any = None
+    saves: Any = None
 
 
 @contextmanager
@@ -76,6 +83,7 @@ def _capture_scope(variable, callback, *, include_prefetch=False):
     finally:
         scope.callback = None  # A retained graph must not own the trace or its CUDA events.
         scope.decode = None
+        scope.saves = None
         variable.reset(token)
 
 
@@ -287,11 +295,14 @@ def trace_prefetch(reader, key, rows, target, loader, *, cancellation=()):
 def capture_packed_traffic(
     *, max_rows: int, max_reads: int | None = None, include_prefetch: bool = False,
     decodes: list[ExpertDecode] | None = None,
+    saves: list[GroupedSave] | None = None,
 ) -> Iterator[list[PackedRequest]]:
     """Trace demand and optionally executed prefetches. Drain readers inside the scope for full totals.
 
     The row budget includes both kinds of request. No CUDA synchronization is introduced.
     Pass an empty list for a separate max_rows budget of logical expert decodes.
+    An empty saves list enables a separate max_rows budget of grouped autograd
+    tensor saves before any compression or offload hooks.
     """
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("max_rows must be a positive integer.")
@@ -360,11 +371,82 @@ def capture_packed_traffic(
             if decodes:
                 raise ValueError("Provide an empty decode trace per capture.")
             scope.decode = _decode_recorder(decodes, max_rows, lock)
+        if saves is not None:
+            if saves:
+                raise ValueError("Provide an empty grouped save trace per capture.")
+            scope.saves = _save_recorder(saves, max_rows, lock)
         yield records
     # Speculation absorbs worker failures so demand can retry. A truncated
     # trace must still fail explicitly when the enclosing capture finishes.
     if overflow is not None:
         raise OverflowError(f"Packed traffic trace exceeds {overflow}.")
+
+
+@dataclass(frozen=True)
+class GroupedSave:
+    """One explicit save in a grouped MoE operation, with anonymous storage identity."""
+
+    phase: str
+    layer: int
+    microbatch: int
+    route_id: int | None
+    operation: str
+    role: str
+    device: str
+    logical_bytes: int
+    storage_id: int
+    storage_bytes: int
+
+
+def _save_recorder(records, remaining, lock):
+    storages = WeakKeyDictionary()
+    ids = count()
+
+    def append(operation, roles, tensors):
+        nonlocal remaining
+        with lock:
+            if len(tensors) > remaining:
+                raise PackedTraceOverflow("Grouped save trace exceeds max_rows.")
+            remaining -= len(tensors)
+            for role, tensor in zip(roles, tensors, strict=True):
+                storage = tensor.untyped_storage()
+                if storage not in storages:
+                    storages[storage] = next(ids)
+                records.append(GroupedSave(
+                    *_phase.get(), operation, role, str(tensor.device), tensor.numel() * tensor.element_size(),
+                    storages[storage], storage.nbytes(),
+                ))
+
+    return append
+
+
+def trace_grouped_save(ctx, operation, roles, *tensors):
+    scope = _grouped_saves.get()
+    if scope is not None and scope.saves is not None and any(ctx.needs_input_grad):
+        scope.saves(operation, roles, tensors)
+
+
+@dataclass(frozen=True)
+class SavedVolume:
+    tensors: int
+    logical_bytes: int
+    storage_bytes: int
+
+
+def summarize_grouped_saves(records: Sequence[GroupedSave]) -> dict[tuple[str, str, str, str], SavedVolume]:
+    """Deduplicate backing storage per phase, operation, role and device.
+
+    This is cumulative volume. Storage shared by different operations appears
+    in each group and the sums do not represent peak live memory.
+    """
+    groups = defaultdict(list)
+    for record in records:
+        groups[record.phase, record.operation, record.role, record.device].append(record)
+    result = {}
+    for key, group in groups.items():
+        storage = {r.storage_id: r.storage_bytes for r in group}
+        result[key] = SavedVolume(len(group), sum(r.logical_bytes for r in group), sum(storage.values()))
+    return result
 
 
 @dataclass(frozen=True)
