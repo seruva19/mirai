@@ -7301,6 +7301,12 @@ accepts `0` (default, disabled) or an integer from `2` to `32`. The limit
 counts nonempty experts. Consecutive experts with equal token counts and
 matching projection masks share batched low-rank projections. The second
 projection uses `baddbmm` with the frozen result, which may change rounding.
+With grouping enabled, `family_params.expert_lora_padding_percent` (integer
+0–100, default 0) allows unequal token counts. Each run may add up to this
+percentage of its actual rows for adapter computation only. For example,
+5 and 4 tokens need one extra row out of 9, so 12 permits batching and 11
+does not. Frozen projections keep their original offsets. Packing and
+gathering require extra activation memory and can outweigh the savings.
 Compare loss and gradients before enabling this in long training runs.
 Requires `attn_router_routed_experts` and ordinary grouped device execution
 with standard or segmented recompute autograd. Excludes INT8 activation

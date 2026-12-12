@@ -514,6 +514,10 @@ def test_magi2_provider_is_native_sparse_moe() -> None:
     assert provider.validate_family_params({"audio_tokens": 1}) == []
     assert provider.validate_family_params({"expert_lora_overlap": True}) == []
     assert provider.validate_family_params({"expert_lora_overlap": 1})
+    assert provider.validate_family_params({"expert_lora_padding_percent": 1})
+    for padding in (0, 12, 100, -1, 101, True, 2.0):
+        errors = provider.validate_family_params({"expert_lora_group_size": 2, "expert_lora_padding_percent": padding})
+        assert bool(errors) == (type(padding) is not int or not 0 <= padding <= 100)
     for size in (0, 2, 32):
         assert provider.validate_family_params({"expert_lora_group_size": size}) == []
     for size in (True, 1, 33, 2.0):

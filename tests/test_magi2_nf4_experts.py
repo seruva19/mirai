@@ -2811,6 +2811,12 @@ def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, m
 def test_expert_lora_groups_preserve_order_and_split_on_shape_or_mask():
     selected = {"W_gate": {0, 2, 4, 5, 6}, "W_up": {0, 2, 4, 5}}
     boundaries = [0, 2, 2, 4, 4, 6, 9, 12, 12]
+    assert list(grouped_moe._lora_runs(boundaries, selected, 4, 34)) == [
+        ((0, 2, 4, 5), 0, 9), ((6,), 9, 12),
+    ]
+    assert list(grouped_moe._lora_runs(boundaries, selected, 4, 33)) == [
+        ((0, 2, 4), 0, 6), ((5,), 6, 9), ((6,), 9, 12),
+    ]
     assert list(grouped_moe._lora_runs(boundaries, selected, 2)) == [
         ((0, 2), 0, 4), ((4,), 4, 6), ((5,), 6, 9), ((6,), 9, 12),
     ]
@@ -2819,12 +2825,13 @@ def test_expert_lora_groups_preserve_order_and_split_on_shape_or_mask():
     ]
 
 
+@pytest.mark.parametrize("padding", [0, 12])
 @pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("device, fused", [
     ("cpu", None), ("cuda", None), ("cuda", "nf4"), ("cuda", "fp8"),
 ])
-def test_grouped_expert_lora_matches_individual_factors(tmp_path, monkeypatch, autograd, compact, device, fused):
+def test_grouped_expert_lora_matches_individual_factors(tmp_path, monkeypatch, autograd, compact, device, fused, padding):
     from types import SimpleNamespace
 
     if device == "cuda" and not _CUDA:
@@ -2862,6 +2869,8 @@ def test_grouped_expert_lora_matches_individual_factors(tmp_path, monkeypatch, a
         rows = torch.randn(5, 2, module.d_head, device=device, dtype=dtype, requires_grad=True)
         scores = torch.rand(2, 5, 2, device=device, requires_grad=True)
         routes = torch.tensor([[[2, 0]] * 5, [[2, 0]] * 5], device=device)
+        if padding:
+            routes[0, -1, 0] = 3
         params = (rows, scores, *(p for a in adapters.values() for p in (a.lora_a, a.lora_b)))
         calls = []
         baddbmm = torch.baddbmm
@@ -2883,6 +2892,7 @@ def test_grouped_expert_lora_matches_individual_factors(tmp_path, monkeypatch, a
         def run(size, overlap=False):
             backend = Magi2QuantizedGroupedMoEBackend(
                 plan, expert_autograd=autograd, expert_lora_group_size=size, expert_lora_overlap=overlap,
+                expert_lora_padding_percent=padding if size else 0,
                 fused_nf4=use_kernel and fused == "nf4", fused_fp8=use_kernel and fused == "fp8",
             )
             result = backend.execute(module, rows, scores, routes)

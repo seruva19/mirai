@@ -1694,7 +1694,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         forward_backend: str,
         dx_backend: str,
         offset_table: DeviceGroupOffsetTable | None = None,
-        local_rows: int | None = None,
+        local_rows: int | tuple[int, ...] | None = None,
         use_tuned: bool = False,
         on_projection_start: Callable[[], None] | None = None,
     ) -> torch.Tensor:
@@ -1708,7 +1708,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         if persistent and not use_tuned and offsets.numel() <= span:
             metadata = ((GroupedMMSegment(0, offsets.numel(), 0, x_sorted.shape[0]), 0),)
         else:
-            boundaries = (
+            boundaries = [0, *local_rows] if isinstance(local_rows, tuple) else (
                 [i * local_rows for i in range(offsets.numel() + 1)]
                 if local_rows is not None else _projection_boundaries(offset_table, store)
             )
@@ -2210,9 +2210,10 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
         return (grad_input, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
-def _lora_runs(boundaries, selected, limit):
-    """Keep token order, skipping empty experts without padding any matrix."""
+def _lora_runs(boundaries, selected, limit, padding_percent=0):
+    """Bound extra adapter rows relative to the real rows in each run."""
     groups = []
+    width = 0
     previous = None
     for group, (start, stop) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
         if start == stop:
@@ -2220,10 +2221,15 @@ def _lora_runs(boundaries, selected, limit):
         if not limit:
             yield (group,), start, stop
             continue
-        signature = (stop - start, tuple(group in ids for ids in selected.values()))
-        if groups and (len(groups) >= limit or signature != previous):
+        signature = tuple(group in ids for ids in selected.values())
+        width = max(width, stop - start)
+        if groups and (
+            len(groups) >= limit or signature != previous
+            or width * (len(groups) + 1) * 100 > (stop - boundaries[groups[0]]) * (100 + padding_percent)
+        ):
             yield tuple(groups), boundaries[groups[0]], start
             groups = []
+            width = stop - start
         groups.append(group)
         previous = signature
     if groups:
@@ -2292,6 +2298,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         int8_expert_checkpoint_bitpack: bool = False,
         expert_lora_overlap: bool = False,
         expert_lora_group_size: int = 0,
+        expert_lora_padding_percent: int = 0,
         fused_fp4: bool = False,
         fused_gguf: bool = False,
         fused_int4: bool = False,
@@ -2330,6 +2337,11 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         if type(expert_lora_group_size) is not int or expert_lora_group_size not in (0, *range(2, 33)):
             raise Magi2GroupedMoEPolicyError("expert_lora_group_size must be 0 or an integer in [2, 32].")
         self.expert_lora_group_size = expert_lora_group_size
+        if type(expert_lora_padding_percent) is not int or not 0 <= expert_lora_padding_percent <= 100:
+            raise Magi2GroupedMoEPolicyError("expert_lora_padding_percent must be an integer in [0, 100].")
+        if expert_lora_padding_percent and not expert_lora_group_size:
+            raise Magi2GroupedMoEPolicyError("expert_lora_padding_percent requires expert_lora_group_size.")
+        self.expert_lora_padding_percent = expert_lora_padding_percent
         if int8_expert_checkpoint_bitpack and (int8_expert_checkpoint_lz4 or not int8_expert_checkpoint_offload):
             raise Magi2GroupedMoEPolicyError("Bit-packed expert checkpoints require offload without LZ4.")
         if sum((fused_fp4, fused_gguf, fused_int4, fused_fp8, fused_nf4)) > 1:
@@ -2986,17 +2998,36 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             ):
                 limit = 0
         outputs = []
-        for groups, start, stop in _lora_runs(boundaries, selected, limit):
+        for groups, start, stop in _lora_runs(boundaries, selected, limit, self.expert_lora_padding_percent):
             subset = _ActiveExpertGroups(store, torch.tensor(groups, device="cpu"))
-            span = (stop - start) // len(groups)
-            local_offsets = offsets.new_tensor([span]) if len(groups) == 1 else torch.arange(
-                span, stop - start + 1, span, device=offsets.device, dtype=offsets.dtype,
-            )
+            width = stop - start if len(groups) == 1 else max(boundaries[g + 1] - boundaries[g] for g in groups)
+            ragged = width * len(groups) != stop - start
+            if ragged:
+                ends = tuple(boundaries[g + 1] - start for g in groups)
+                local_offsets = torch.tensor(ends, device="cpu", dtype=offsets.dtype).to(offsets.device, non_blocking=True)
+                local_rows = ends
+            else:
+                local_offsets = offsets.new_tensor([width]) if len(groups) == 1 else torch.arange(
+                    width, stop - start + 1, width, device=offsets.device, dtype=offsets.dtype,
+                )
+                local_rows = width if len(groups) > 1 or offset_table is not None else None
 
-            def execute(value, experts=groups, active_store=subset, bounds=local_offsets):
+            def execute(value, experts=groups, active_store=subset, bounds=local_offsets, spans=local_rows, stride=width):
                 expert = experts[0]
                 count = len(experts)
                 indices = {} if count > 1 else None
+                positions = None
+                if isinstance(spans, tuple) and any(expert in ids for ids in selected.values()):
+                    # The frozen weights always see the original unpadded routes.
+                    row = torch.arange(value.shape[0], device=value.device)
+                    group = torch.bucketize(row, bounds, right=True)
+                    starts = torch.nn.functional.pad(bounds[:-1], (1, 0))
+                    positions = group * stride + row - starts.index_select(0, group)
+
+                def pack(tensor):
+                    if positions is None:
+                        return tensor
+                    return tensor.new_zeros((count * stride, tensor.shape[-1])).index_copy_(0, positions, tensor)
 
                 def project(key, x):
                     delta = None
@@ -3004,7 +3035,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
 
                     def adapter_projection():
                         if count > 1:
-                            return adapters[key].prepare_grouped_update(x, experts, indices)
+                            return adapters[key].prepare_grouped_update(pack(x), experts, indices)
                         return adapters[key](x, expert_idx=expert)
 
                     if self.expert_lora_overlap and expert in selected[key]:
@@ -3022,7 +3053,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
 
                     result = _QuantizedGroupedExpertLinear.apply(
                         x, bounds, active_store, key, forward_backend, dx_backend,
-                        None, x.shape[0] // count if count > 1 or offset_table is not None else None,
+                        None, spans,
                         self.plan.moe_packed_autotune_warmup, on_start,
                     )
                     if expert not in selected[key]:
@@ -3032,8 +3063,9 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                     if count == 1:
                         return result + delta
                     low, right, scale = delta
-                    base = result.view(count, -1, result.shape[-1])
-                    return torch.baddbmm(base, low, right, alpha=scale).view_as(result)
+                    base = pack(result).view(count, stride, result.shape[-1])
+                    updated = torch.baddbmm(base, low, right, alpha=scale).flatten(0, 1)
+                    return updated if positions is None else updated.index_select(0, positions)
 
                 gate, up = project("W_gate", value), project("W_up", value)
                 hidden = _ConfiguredSwiGlu7.apply(

@@ -533,6 +533,12 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._expert_lora_group_size = family.get("expert_lora_group_size", 0)
         if type(self._expert_lora_group_size) is not int or self._expert_lora_group_size not in (0, *range(2, 33)):
             raise ValueError("MAGI-2 expert_lora_group_size must be 0 or an integer in [2, 32].")
+        padding = family.get("expert_lora_padding_percent", 0)
+        if type(padding) is not int or not 0 <= padding <= 100:
+            raise ValueError("MAGI-2 expert_lora_padding_percent must be an integer in [0, 100].")
+        if padding and not self._expert_lora_group_size:
+            raise ValueError("MAGI-2 expert_lora_padding_percent requires expert_lora_group_size.")
+        self._expert_lora_padding_percent = padding
         if type(self._expert_lora_overlap) is not bool or (
             self._expert_lora_overlap and self._packed_stream_prefetch_depth <= 0
         ):
@@ -1834,6 +1840,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 int8_expert_checkpoint_bitpack=getattr(self, "_int8_expert_checkpoint_bitpack", False),
                 expert_lora_overlap=getattr(self, "_expert_lora_overlap", False),
                 expert_lora_group_size=getattr(self, "_expert_lora_group_size", 0),
+                expert_lora_padding_percent=getattr(self, "_expert_lora_padding_percent", 0),
                 fused_fp4=getattr(self, "_fused_fp4_experts", False),
                 fused_gguf=getattr(self, "_fused_gguf_experts", False),
                 fused_int4=getattr(self, "_fused_int4_experts", False),
@@ -3588,6 +3595,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_compact_lora",
         "expert_lora_overlap",
         "expert_lora_group_size",
+        "expert_lora_padding_percent",
         "expert_int8_checkpoint",
         "expert_int8_checkpoint_offload",
         "expert_int8_checkpoint_lz4",
@@ -3757,6 +3765,11 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         group_size = params.get("expert_lora_group_size", 0)
         if type(group_size) is not int or group_size not in (0, *range(2, 33)):
             errors.append("MAGI-2 expert_lora_group_size must be 0 or an integer in [2, 32].")
+        padding = params.get("expert_lora_padding_percent", 0)
+        if type(padding) is not int or not 0 <= padding <= 100:
+            errors.append("MAGI-2 expert_lora_padding_percent must be an integer in [0, 100].")
+        elif padding and not group_size:
+            errors.append("MAGI-2 expert_lora_padding_percent requires expert_lora_group_size.")
         if type(params.get("expert_int8_checkpoint", False)) is not bool:
             errors.append("MAGI-2 expert_int8_checkpoint must be a boolean.")
         if type(params.get("expert_int8_checkpoint_offload", False)) is not bool:
