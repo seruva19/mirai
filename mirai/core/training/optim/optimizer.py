@@ -415,6 +415,30 @@ def _build_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return OptimizerBuildResult(optimizer=opt, resolved_type="adamw", used_fallback=False)
 
 
+def _grouped_adamw(ctx: _OptimizerBuildContext, *, fused: bool) -> OptimizerBuildResult:
+    if ctx.stochastic_rounding:
+        raise ValueError("Grouped AdamW does not support stochastic rounding.")
+    optimizer = _TORCH_ADAMW(
+        ctx.opt_params,
+        lr=ctx.lr,
+        weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
+        fused=fused,
+        foreach=not fused,
+    )
+    name = "adamw_fused" if fused else "adamw_foreach"
+    return OptimizerBuildResult(optimizer=optimizer, resolved_type=name, used_fallback=False)
+
+
+@register_optimizer("adamw_foreach")
+def _build_foreach_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    return _grouped_adamw(ctx, fused=False)
+
+
+@register_optimizer("adamw_fused")
+def _build_fused_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    return _grouped_adamw(ctx, fused=True)
+
+
 @register_optimizer("adamw_bf16_sr")
 def _build_adamw_bf16_sr(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     from mirai.core.training.optim.philox_adamw import PhiloxAdamW

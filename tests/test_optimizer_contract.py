@@ -88,6 +88,73 @@ except ModuleNotFoundError:  # pragma: no cover
 
 
 class OptimizerConfigurationTests(unittest.TestCase):
+    def test_grouped_adamw_runtime_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            for name in ("adamw_foreach", "adamw_fused"):
+                path.write_text(
+                    'preset = "sparse_moe_test"\n[model]\ntype = "sparse_moe_test"\n'
+                    f'[optimizer]\ntype = "{name}"\n', encoding="utf-8",
+                )
+                cfg = load_config(path)
+                self.assertEqual(cfg.optimizer.type, name)
+                validate_training_runtime_config(cfg)
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_grouped_adamw_preserves_clipped_updates_and_resume(self):
+        for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            for name in ("adamw_foreach", "adamw_fused"):
+                with self.subTest(device=device, optimizer=name):
+                    self._compare_grouped_updates(name, device)
+
+    def _compare_grouped_updates(self, name, device):
+        def make(kind):
+            params = [torch.nn.Parameter(torch.linspace(-1, 1, 16, device=device).reshape(4, 4) + i / 10)
+                      for i in range(8)]
+            named = [(f"layer.{i}.lora_{'a' if i % 2 else 'b'}", p) for i, p in enumerate(params)]
+            result = build_optimizer(params=params, named_params=named, optimizer_type=kind, lr=0.002,
+                                     weight_decay=0.01, loraplus_lr_ratio=2, allow_fallback=False)
+            self.assertEqual(result.resolved_type, kind)
+            self.assertFalse(result.used_fallback)
+            return params, result.optimizer
+
+        reference, baseline = make("adamw")
+        params, opt = make(name)
+        self.assertIsNone(baseline.defaults["foreach"])
+        self.assertIsNone(baseline.defaults["fused"])
+        self.assertEqual(len(opt.param_groups), 2)
+        self.assertTrue(all(g[name.split("_")[1]] for g in opt.param_groups))
+        for step in range(4):
+            if step == 2:
+                previous = params
+                state = copy.deepcopy(opt.state_dict())
+                params, opt = make(name)
+                for new, old in zip(params, previous, strict=True):
+                    new.detach().copy_(old)
+                opt.load_state_dict(state)
+            for tensors, optimizer in ((reference, baseline), (params, opt)):
+                optimizer.zero_grad(set_to_none=True)
+                for micro in range(2):
+                    loss = sum((p * (micro + 1)).square().mean() for i, p in enumerate(tensors) if i != step)
+                    loss.backward()
+                torch.nn.utils.clip_grad_norm_(tensors, 0.1)
+                optimizer.step()
+            for i, (p, ref) in enumerate(zip(params, reference, strict=True)):
+                torch.testing.assert_close(p, ref, rtol=2e-6, atol=1e-7)
+                if ref in baseline.state:
+                    self.assertEqual(opt.state[p]["step"].item(), step + 1 - int(i <= step))
+                    for key in ("exp_avg", "exp_avg_sq"):
+                        torch.testing.assert_close(opt.state[p][key], baseline.state[ref][key], rtol=2e-6, atol=1e-7)
+                else:
+                    self.assertNotIn(p, opt.state)
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_grouped_adamw_rejects_stochastic_rounding(self):
+        for kind in ("adamw_fused", "adamw_foreach"):
+            with self.assertRaisesRegex(ValueError, "stochastic rounding"):
+                build_optimizer(params=[torch.nn.Parameter(torch.ones(2))], optimizer_type=kind,
+                                lr=0.001, weight_decay=0, stochastic_rounding=True, allow_fallback=False)
+
     def test_maop_policy_is_default_off_validated_and_resumable(self) -> None:
         self.assertNotIn(
             "momentum_anchor",

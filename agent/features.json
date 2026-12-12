@@ -3269,6 +3269,40 @@
       "promotion_evidence": ""
     },
     {
+      "name": "grouped_native_adamw",
+      "kind": "generic",
+      "owner": "mirai/core/training/optim/optimizer.py",
+      "check": "training_optim",
+      "invariants": [
+        "owner",
+        "documentation",
+        "default_path",
+        "persistence",
+        "config",
+        "gradients"
+      ],
+      "symbols": [
+        "_grouped_adamw"
+      ],
+      "config_keys": [
+        "optimizer.type"
+      ],
+      "disabled_config": {
+        "optimizer.type": "adamw"
+      },
+      "contract_paths": [
+        "tests/test_optimizer_contract.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/optim/optimizer.py",
+      "readme_claim": "Grouped native AdamW",
+      "readme_claims": [],
+      "provenance": "https://docs.pytorch.org/docs/stable/generated/torch.optim.AdamW.html",
+      "promotion_evidence": ""
+    },
+    {
       "name": "generic_training_math",
       "kind": "generic",
       "owner": "mirai/core/training/objectives/engine.py",
