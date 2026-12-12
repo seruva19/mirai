@@ -2794,7 +2794,7 @@ def test_magi2_lookahead_warms_future_hosts_without_changing_routes(
         reader.close()
 
 
-@pytest.mark.parametrize("policy", ["first_use", "mass", "physical"])
+@pytest.mark.parametrize("policy", ["first_use", "mass", "physical", "page_value"])
 def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path, policy):
     from types import SimpleNamespace
 
@@ -2825,14 +2825,21 @@ def test_window_prefetch_uses_native_packed_routes_without_changing_training_mat
     quantize_magi2_experts_in_place(source, quant_format="fp8")
     artifact = save_magi2_nf4_packed_state(tmp_path / "packed", source)
     target = model()
+    pages = policy == "page_value"
+    if pages:
+        from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+
+        for shard in artifact.glob("*.safetensors"):
+            prepare_packed_pages(shard, rows_per_page=2)
     stores = load_magi2_nf4_packed_state(
         artifact, target, blocksize=64, quant_format="fp8", range_read_backend="staged",
-        stream_cache_bytes=16 << 20,
+        stream_cache_bytes=16 << 20, stream_lossless_pages=pages,
     )
     pipeline = SimpleNamespace(transformer=target, _expert_stores=stores)
     trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(
         noise_offset=0, layerwise_window_prefetch_mib=1,
         layerwise_window_prefetch_policy=policy,
+        layerwise_window_page_costs=[1000, 1000, 0, 0] if pages else [],
     )))
     adapter = Magi2LayerwiseAdapter(pipeline, trainer)
     cond = SimpleNamespace(rope=None, varlen=None, dispatcher=None, cp_split_sizes=None)

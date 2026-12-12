@@ -122,7 +122,10 @@ class Magi2LayerwiseAdapter:
         if self._window_budget:
             from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
 
-            self._history = WindowRouteHistory(getattr(trainer.config.training, "layerwise_window_prefetch_policy", "first_use"))
+            self._history = WindowRouteHistory(
+                getattr(trainer.config.training, "layerwise_window_prefetch_policy", "first_use"),
+                getattr(trainer.config.training, "layerwise_window_page_costs", ()),
+            )
         self._first_replay_layer = 0
         self._oracle_plan: BackwardOraclePlan | None = None
         self.prologue_device = next(pipeline.transformer.pre_adapter.parameters(), torch.empty(0)).device

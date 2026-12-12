@@ -870,6 +870,43 @@ def test_window_priority_respects_physical_page_permutation(tmp_path, policy, ex
         assert reader._cache.contains(("slice", "w", (expected,)))
 
 
+@pytest.mark.parametrize("cap,overhead,expected", [(64, 0, 2), (63, 0, 0), (64, 1.1, 0)])
+def test_window_page_forecast_charges_shared_reads_once(tmp_path, cap, overhead, expected):
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+    from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
+
+    path = tmp_path / "predict.safetensors"
+    save_file({"w": torch.arange(24).reshape(6, 4)}, path)
+    prepare_packed_pages(path, rows_per_page=2)
+    with StreamingPackedTensorMapping(
+        path, cache_expert_slices=True, cache_capacity_bytes=256, lossless_pages=True
+    ) as reader:
+        history = WindowRouteHistory("page_value", [10000, 10000, 1, overhead])
+        for ids in ([0, 2, 2], [1], [0], [1]):
+            history.observe(0, ("w",), reader.prediction_epoch, torch.tensor([[ids]]), 6)
+        history.advance(True)
+        history.offer(0, reader, cap)
+        assert history.offered == expected
+        if expected:
+            reader._warm_future.result(timeout=5)
+            for group in (0, 1):
+                assert reader._cache.contains(("slice", "w", (group,)))
+        assert reader.snapshot()["page_decoded_bytes"] == expected * 32
+
+
+def test_page_forecast_connects_fields_and_accounts_for_decompression():
+    from mirai.core.models.compressed_weights.packed.packed_pages import rank_page_bundles
+
+    raw = ("w", (0, 0, 100, 100))
+    packed = ("w", (100, 100, 100, 20))
+    candidates = [(0, 10, 3, {raw}), (1, 10, 3, {packed})]
+    assert rank_page_bundles(candidates, [100, 1000, 0, 0], 10, 2) == [0]
+    assert rank_page_bundles(candidates, [100, 10, 0, 0], 10, 2) == [1]
+    candidates.append((2, 10, 3, {raw, packed}))
+    assert not rank_page_bundles(candidates, [100, 10, 0, 0], 29, 2)
+    assert sorted(rank_page_bundles(candidates, [100, 10, 0, 0], 30, 2)) == [0, 1, 2]
+
+
 def test_window_forecast_is_discarded_on_invalidation_before_offer_or_execution(tmp_path, monkeypatch):
     from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
 

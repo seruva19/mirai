@@ -20,8 +20,9 @@ from torch import nn
 class WindowRouteHistory:
     """Forecast physical group demand from one previous accumulation window."""
 
-    def __init__(self, policy="first_use"):
+    def __init__(self, policy="first_use", page_costs=()):
         self.policy = policy
+        self.page_costs = tuple(page_costs)
         self._current = {}
         self._forecast = {}
         self._offered = {}
@@ -41,8 +42,10 @@ class WindowRouteHistory:
         for group, mass in enumerate(counts.tolist()):
             if not mass:
                 continue
-            first, total = rows.get(group, (number, 0))
-            rows[group] = first, total + mass
+            first, total, mask = rows.get(group, (number, 0, 0))
+            if self.policy == "page_value":
+                mask |= 1 << number
+            rows[group] = first, total + mass, mask
             if offered and group in offered:
                 offered.remove(group)
                 self.matched += 1
@@ -53,8 +56,10 @@ class WindowRouteHistory:
         self._forecast.clear()
         self._offered.clear()
         if has_next:
-            for (layer, fields, epoch), (_, rows) in self._current.items():
-                if self.policy == "physical":
+            for (layer, fields, epoch), (number, rows) in self._current.items():
+                if self.policy == "page_value":
+                    ranked = {group: (row[2], number) for group, row in rows.items()}
+                elif self.policy == "physical":
                     ranked = list(rows)
                 elif self.policy == "mass":
                     ranked = sorted(rows, key=lambda group: (-rows[group][1], group))
@@ -73,7 +78,7 @@ class WindowRouteHistory:
         if not bundles:
             return
         selected = reader.warm_predicted_groups(
-            bundles, budget_bytes=budget_bytes, epoch=epoch, policy=self.policy
+            bundles, budget_bytes=budget_bytes, epoch=epoch, policy=self.policy, page_costs=self.page_costs
         )
         for fields, groups in selected.items():
             self._offered[layer, fields, epoch] = set(groups)

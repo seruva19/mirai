@@ -80,6 +80,49 @@ def page_cost(raw: int, stored: int, *, disk_bytes_per_ms: float, decode_bytes_p
     return PageCost(raw / disk_bytes_per_ms, io + decode, max(io, decode))
 
 
+def rank_page_bundles(candidates, costs, budget, samples):
+    """Select connected sets of missing rows, charging each shared page once."""
+    disk, decode, latency, forecast = costs
+    owners = {}
+    cohorts = {}
+    for row, size, mask, pages in candidates:
+        # A scale field can connect several disjoint weight pages.
+        linked = {owners[page] for page in pages if page in owners}
+        root = max(linked, key=lambda k: len(cohorts[k][0])) if linked else row
+        rows, uses, payload = cohorts.get(root, ([], {}, 0))
+        for other in linked - {root}:
+            siblings, covered, amount = cohorts.pop(other)
+            rows.extend(siblings)
+            payload += amount
+            for page, hits in covered.items():
+                owners[page] = root
+                uses[page] = hits
+        for page in pages:
+            owners[page] = root
+            uses[page] = uses.get(page, 0) | mask
+        rows.append(row)
+        cohorts[root] = rows, uses, payload + size
+    ranked = []
+    for rows, uses, payload in cohorts.values():
+        if payload > budget:
+            continue
+        gain = 0.0
+        for (_, page), hits in sorted(uses.items()):
+            service = latency + page_cost(
+                page[2], page[3], disk_bytes_per_ms=disk, decode_bytes_per_ms=decode
+            ).serial_ms
+            gain += (2 * hits.bit_count() / samples - 1) * service
+        if gain > 0:
+            ranked.append((-gain / payload, min(rows), gain, payload, rows))
+    selected, total = [], 0.0
+    for _, _, gain, payload, rows in sorted(ranked):
+        if payload <= budget:
+            budget -= payload
+            total += gain
+            selected.extend(rows)
+    return selected if total > forecast else []
+
+
 def _layout(source, rows_per_page, order):
     if type(rows_per_page) is not int or rows_per_page <= 0:
         raise ValueError("rows_per_page must be a positive integer.")
@@ -218,6 +261,13 @@ class PackedPageReader(PackedShardReader):
         if index < 0 or offset >= self.starts[index] + self.pages[index][2]:
             raise ValueError("Requested range is outside packed tensor pages.")
         return index
+
+    def covering_pages(self, offset, length):
+        end = offset + length
+        while offset < end:
+            page = self.pages[self.page_index(offset)]
+            yield page
+            offset = page[0] + page[2]
 
     def decode(self, page):
         _, physical, raw, stored, checksum = page

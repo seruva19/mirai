@@ -1630,7 +1630,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def prediction_epoch(self):
         return self._cache_epoch, self._cache.generation
 
-    def warm_predicted_groups(self, bundles, *, budget_bytes: int, epoch, policy="first_use"):
+    def warm_predicted_groups(self, bundles, *, budget_bytes: int, epoch, policy="first_use", page_costs=()):
         """Offer complete missing bundles in forecast order, never crossing a reader epoch."""
         if (self._gds is not None or not self._can_warm_expert_cache()
                 or self.prediction_epoch != epoch or budget_bytes <= 0):
@@ -1655,6 +1655,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     groups.sort(key=position)
                 else:
                     groups.sort()
+            candidates = []
+            planned = {}
             for group in groups:
                 if any(not 0 <= group < r.shape[0] for r in regions.values()):
                     continue
@@ -1666,12 +1668,33 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 size = sum(sizes[name] for name in missing)
                 if not size or size > remaining:
                     continue
+                if policy == "page_value":
+                    if not self._lossless_pages:
+                        return {}
+                    pages = set()
+                    for name in missing:
+                        region = regions[name]
+                        start = region.offset + group * sizes[name]
+                        for page in self._shards[region.shard].covering_pages(start, sizes[name]):
+                            pages.add((region.shard, page))
+                    candidates.append((group, size, groups[group][0], pages))
+                    planned[group] = missing, size
+                    continue
                 remaining -= size
                 for name in missing:
                     requests.setdefault(name, []).append(group)
                 selected.setdefault(fields, []).append(group)
                 if not remaining:
                     break
+            if candidates:
+                from .packed_pages import rank_page_bundles
+
+                for group in rank_page_bundles(candidates, page_costs, remaining, groups[candidates[0][0]][1]):
+                    missing, size = planned[group]
+                    remaining -= size
+                    for name in missing:
+                        requests.setdefault(name, []).append(group)
+                    selected.setdefault(fields, []).append(group)
             if not remaining:
                 break
         if not requests or not self._warm_offer_lock.acquire(blocking=False):

@@ -553,6 +553,7 @@ class TrainingSection:
     layerwise_prefer_device_rows: bool = False
     layerwise_window_prefetch_mib: int = 0
     layerwise_window_prefetch_policy: str = "first_use"
+    layerwise_window_page_costs: list[float] = field(default_factory=list)
     layerwise_backward_lookahead: int = 1
     layerwise_vram_tail_layers: int = 0
     layerwise_rng_mode: str = "strict_rng_free"
@@ -1894,6 +1895,7 @@ class TrainingConfig:
             "layerwise_prefer_device_rows",
             "layerwise_window_prefetch_mib",
             "layerwise_window_prefetch_policy",
+            "layerwise_window_page_costs",
             "layerwise_backward_lookahead",
             "layerwise_vram_tail_layers",
             "layerwise_rng_mode",
@@ -2089,10 +2091,17 @@ class TrainingConfig:
         ):
             raise ConfigError("training.layerwise_window_prefetch_mib requires non-negative integer MiB and layerwise mode.")
         window_policy = training_table.get("layerwise_window_prefetch_policy", "first_use")
-        if not isinstance(window_policy, str) or window_policy not in ("first_use", "mass", "physical") or (
+        if not isinstance(window_policy, str) or window_policy not in ("first_use", "mass", "physical", "page_value") or (
             window_policy != "first_use" and not window_prefetch
         ):
-            raise ConfigError("training.layerwise_window_prefetch_policy requires first_use or an enabled mass/physical policy.")
+            raise ConfigError("training.layerwise_window_prefetch_policy requires first_use or enabled mass/physical/page_value.")
+        page_costs = training_table.get("layerwise_window_page_costs", [])
+        if not isinstance(page_costs, list) or len(page_costs) != (4 if window_policy == "page_value" else 0) or any(
+            type(c) not in (int, float) or not math.isfinite(c) or c < 0 or (i < 2 and c == 0)
+            for i, c in enumerate(page_costs)
+        ):
+            raise ConfigError("training.layerwise_window_page_costs requires positive disk/decode bytes per ms "
+                              "and non-negative read and forecast ms for page_value only.")
         if type(prefer_device) is not bool or (prefer_device and not reuse_mib):
             raise ConfigError("training.layerwise_prefer_device_rows requires a boolean and positive packed reuse.")
         lookahead = training_table.get("layerwise_backward_lookahead", 1)
@@ -3876,6 +3885,7 @@ class TrainingConfig:
             layerwise_prefer_device_rows=prefer_device,
             layerwise_window_prefetch_mib=window_prefetch,
             layerwise_window_prefetch_policy=window_policy,
+            layerwise_window_page_costs=[float(c) for c in page_costs],
             layerwise_backward_lookahead=lookahead,
             layerwise_vram_tail_layers=int(layerwise_vram_tail_raw),
             layerwise_rng_mode=layerwise_rng_mode,
@@ -4853,6 +4863,8 @@ class TrainingConfig:
                 or memory_cfg.packed_stream_backend == "gds"
             ):
                 raise ConfigError("training.layerwise_window_prefetch_mib requires stream_disk with a positive host cache.")
+            if training.layerwise_window_prefetch_policy == "page_value" and not memory_cfg.packed_stream_lossless_pages:
+                raise ConfigError("training.layerwise_window_prefetch_policy page_value requires packed_stream_lossless_pages.")
             if training.layerwise_packed_reuse_mib and memory_cfg.weight_residency_strategy != "stream_disk":
                 raise ConfigError("training.layerwise_packed_reuse_mib requires stream_disk.")
             if training.layerwise_prefer_device_rows and (

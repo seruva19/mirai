@@ -3502,6 +3502,23 @@ primary shard, including reordered lossless pages). All policies consider
 the previous window's active groups. Ranking controls admission under
 the cap. The worker still groups adjacent rows for I/O.
 
+The experimental `"page_value"` policy requires lossless pages and the cost
+profile below. Within each bundle, missing rows sharing any primary page
+are admitted together. For each page, estimate reuse probability p as the
+fraction of previous microbatches touching it. Score the page once as
+`(2p - 1) * (read latency + transfer time + serial decompression time)`.
+This credits reusable reads and charges false reads. Rank positive sets by
+score per host byte and skip the offer for that bundle if the combined
+score does not cover forecast overhead. Previously inactive rows stay cold.
+This estimate excludes merged gaps, queue contention and replica differences.
+
+### `layerwise_window_page_costs`
+
+Default `[]`. Required only with `"page_value"`. Supply four calibrated
+numbers in order, disk bytes/ms and decoded bytes/ms (both positive),
+fixed ms per page read and forecast ms per field bundle (both non-negative).
+Measure on the target machine. Raw pages incur no decompression cost.
+
 ### `layerwise_prefer_device_rows`
 
 Default `false`. Requires layerwise packed reuse and a positive host cache

@@ -1482,6 +1482,21 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ConfigError, key):
                     load_config(path)
 
+    def test_window_page_costs_require_staged_pages_and_valid_rates(self):
+        memory = dict(weight_residency_strategy="stream_disk", packed_stream_cache_gib=1,
+                      packed_state_preload="off", frozen_weight_packed_state_path="./weights")
+        training = dict(gradient_accumulation=4, grad_accum_schedule="layerwise",
+                        layerwise_window_prefetch_mib=1, layerwise_window_prefetch_policy="page_value",
+                        layerwise_window_page_costs=[100, 500, 0, 0.1])
+        with self.assertRaisesRegex(ConfigError, "lossless_pages"):
+            TrainingConfig.from_dict(dict(training=training, memory=memory))
+        memory["packed_stream_lossless_pages"] = True
+        cfg = TrainingConfig.from_dict(dict(training=training, memory=memory))
+        self.assertEqual(cfg.training.layerwise_window_page_costs, [100, 500, 0, 0.1])
+        for invalid in ([], [0, 1, 0, 0], [1, True, 0, 0], [1, 1, -1, 0], [1, 1, 0, float("nan")]):
+            with self.assertRaisesRegex(ConfigError, "page_costs"):
+                TrainingConfig.from_dict(dict(training=dict(training, layerwise_window_page_costs=invalid), memory=memory))
+
     def test_zero_expert_pool_rejects_expert_choice(self) -> None:
         path = self._write(
             """
