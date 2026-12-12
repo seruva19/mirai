@@ -4842,10 +4842,14 @@
         "_expert_lora_features"
       ],
       "config_keys": [
-        "adapter.target_preset"
+        "adapter.target_preset",
+        "model.params.family_params",
+        "memory.packed_stream_prefetch_depth"
       ],
       "disabled_config": {
-        "adapter.target_preset": "attn_only"
+        "adapter.target_preset": "attn_only",
+        "model.params.family_params": {},
+        "memory.packed_stream_prefetch_depth": 0
       },
       "contract_paths": [
         "tests/test_magi2_nf4_experts.py"

@@ -512,6 +512,8 @@ def test_magi2_provider_is_native_sparse_moe() -> None:
     assert provider.supports_batched_cfg_inference()
     assert provider.require_pipeline_type().__name__ == "Magi2PreviewPipeline"
     assert provider.validate_family_params({"audio_tokens": 1}) == []
+    assert provider.validate_family_params({"expert_lora_overlap": True}) == []
+    assert provider.validate_family_params({"expert_lora_overlap": 1})
     assert provider.validate_family_params({"expert_read_gap_bytes": 65536}) == []
     for gap in (-1, True, 33554433):
         assert provider.validate_family_params({"expert_read_gap_bytes": gap})

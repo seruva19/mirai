@@ -1029,6 +1029,7 @@ schemas and shared keys live in [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md).
 | `family_params.expert_cpu_max_tokens` | Static token threshold (`0..10`) for hybrid CPU/CUDA packed execution (`0` disables; required for `roofline`). |
 | `family_params.expert_int8_checkpoint*` | `expert_int8_checkpoint`, `_offload`, `_lz4`, `_bitpack` for INT8 segmented-recompute activation compression. |
 | `family_params.expert_working_set_*` | `fraction`, `hold_steps` (`4`), `anneal_steps` (`0`) for head-local packed-stream training subsets. |
+| `family_params.expert_lora_overlap` | Default false. With routed expert LoRA, a packed range reader and positive `memory.packed_stream_prefetch_depth`, submit the active expert's frozen projection before computing its LoRA delta. The grouped path adds the delta after the base projection as usual. Compare transfer wait and peak memory with the same depth and this flag off. |
 | `family_params.expert_compact_lora` | Compacts selected routed-expert LoRA rows before optimizer build (with `routing_topk` or ESFT + `sparse_expert_export`). |
 | `family_params.expert_rotation_group_size` | `0` (off), `4`, `16`, `64`, or `256` for block Hadamard expert input rotation (v6 artifacts). |
 | `family_params.expert_shared_basis_rank` / `expert_mixture_basis_*` | Shared-basis rank and mixture-basis (`rank`, `count`, `steps`, `down_format`) expert factorization. |

@@ -1630,8 +1630,11 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         offset_table: DeviceGroupOffsetTable | None = None,
         local_rows: int | None = None,
         use_tuned: bool = False,
+        on_projection_start: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         _groups, rows, cols = store.expert_weight_shape(key)
+        if on_projection_start is not None:
+            on_projection_start()
         span = _expert_group_span(store, x_sorted)
         persistent = forward_backend == "triton_persistent_packed"
         fused_packed = persistent or forward_backend == "triton_grouped_packed"
@@ -1697,7 +1700,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                     grad_output, offsets, store, key, ctx.weight_rows, ctx.fused_packed_metadata,
                     transposed=True, persistent=ctx.persistent_packed, use_tuned=ctx.use_tuned,
                 )
-                return (grad_x, None, None, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
+                return (grad_x,) + (None,) * (len(ctx.needs_input_grad) - 1)
             grad_x = run_segmented_grouped_linear(
                 grad_output,
                 offsets,
@@ -1719,7 +1722,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 columns=ctx.weight_rows,
                 transposed=True,
             )
-        return (grad_x, None, None, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
+        return (grad_x,) + (None,) * (len(ctx.needs_input_grad) - 1)
 
 
 def _fused_packed_grouped_projection(
@@ -2160,6 +2163,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         int8_expert_checkpoint_offload: bool = False,
         int8_expert_checkpoint_lz4: bool = False,
         int8_expert_checkpoint_bitpack: bool = False,
+        expert_lora_overlap: bool = False,
         fused_fp4: bool = False,
         fused_gguf: bool = False,
         fused_int4: bool = False,
@@ -2192,6 +2196,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         self.int8_expert_checkpoint_offload = int8_expert_checkpoint_offload
         self.int8_expert_checkpoint_lz4 = int8_expert_checkpoint_lz4
         self.int8_expert_checkpoint_bitpack = int8_expert_checkpoint_bitpack
+        self.expert_lora_overlap = expert_lora_overlap
         if int8_expert_checkpoint_bitpack and (int8_expert_checkpoint_lz4 or not int8_expert_checkpoint_offload):
             raise Magi2GroupedMoEPolicyError("Bit-packed expert checkpoints require offload without LZ4.")
         if sum((fused_fp4, fused_gguf, fused_int4)) > 1:
@@ -2200,6 +2205,11 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             ("nvfp4", "mxfp4") * fused_fp4 + MAGI2_FUSED_GGUF_FORMATS * fused_gguf + ("int4",) * fused_int4
         )
         self._packed_autograd = plan.moe_packed_backward == "triton_w4a16_fused" or plan.moe_activation_quant != "none"
+        if expert_lora_overlap and (
+            self.expert_autograd == "relay_per_expert" or self._packed_autograd
+            or plan.moe_capture_packed_compute_island or paged_graph_provider is not None
+        ):
+            raise Magi2GroupedMoEPolicyError("MAGI-2 expert_lora_overlap requires ordinary grouped projections.")
         self._packed_island = None
         if plan.moe_capture_packed_compute_island:
             from .packed_mlp_graph import PackedComputeIslandGraph
@@ -2816,6 +2826,8 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             raise Magi2GroupedMoEPolicyError("MAGI-2 expert LoRA requires the grouped device execution path.")
         store = self._store(module)
         selected = {key: set(adapter.active_expert_ids()) for key, adapter in adapters.items()}
+        if self.expert_lora_overlap and not store.packed_prefetch_enabled:
+            raise Magi2GroupedMoEPolicyError("MAGI-2 expert_lora_overlap requires packed stream prefetch.")
         rows = x_heads.flatten(0, 1).index_select(0, sorted_rows)
         boundaries = offset_table.host_boundaries() if offset_table is not None else [0, *_grouped_boundaries(offsets)]
         outputs = []
@@ -2827,12 +2839,28 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
 
             def execute(value, expert=group, active_store=subset, bounds=local_offsets):
                 def project(key, x):
+                    delta = None
+                    on_start = None
+                    if self.expert_lora_overlap and expert in selected[key]:
+                        # Create the base autograd node first to preserve dX accumulation
+                        # order. Build the independent adapter graph during the read,
+                        # restoring the caller's grad mode inside custom forward.
+                        active_store.prefetch_segment(key, 0, 1, device=x.device, dtype=x.dtype)
+                        grad_enabled = torch.is_grad_enabled()
+
+                        def on_start():
+                            nonlocal delta
+                            with torch.set_grad_enabled(grad_enabled):
+                                delta = adapters[key](x, expert_idx=expert)
+
                     result = _QuantizedGroupedExpertLinear.apply(
                         x, bounds, active_store, key, forward_backend, dx_backend,
                         None, x.shape[0] if offset_table is not None else None,
-                        self.plan.moe_packed_autotune_warmup,
+                        self.plan.moe_packed_autotune_warmup, on_start,
                     )
-                    if expert in selected[key]:
+                    if delta is not None:
+                        result = result + delta
+                    elif expert in selected[key]:
                         result = result + adapters[key](x, expert_idx=expert)
                     return result
 

@@ -7181,6 +7181,12 @@ Fraction of the packed-stream host cache capacity available to pinned entries. `
 
 ### `packed_stream_prefetch_depth`
 
+For MAGI-2 Preview with routed expert LoRA, a positive depth also permits
+`family_params.expert_lora_overlap = true` (default false). This overlaps
+independent adapter work with frozen projection reads in the grouped path.
+Use standard or segmented recompute autograd without relay, packed backward,
+activation quantization, paged graphs or a captured compute island.
+
 - **Type:** int
 - **Default:** `0`
 - **Allowed / range:** `0..16`

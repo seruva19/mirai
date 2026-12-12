@@ -2480,6 +2480,73 @@ def test_magi2_native_fp4_sm120_matches_decoded_operands(fmt) -> None:
     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.025)
 
 
+@pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, monkeypatch, autograd, device):
+    import threading
+    from types import SimpleNamespace
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    source = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32))
+    quantize_magi2_experts_in_place(source, quant_format="fp8")
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source)
+    module = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = _container(module)
+    pipeline._expert_stores = load_magi2_nf4_packed_state(
+        path, pipeline.transformer, blocksize=64, quant_format="fp8",
+        range_read_backend="staged", stream_prefetch_depth=2,
+    )
+    with pipeline._expert_stores["mlp.moe_mlp"]._packed_range_reader.reader as reader:
+        pipeline.set_adapter_config(SimpleNamespace(target_preset="attn_router_routed_experts", rank=2, alpha=2.0))
+        adapters = module._mirai_expert_lora
+        adapters.to(device)
+        with torch.no_grad():
+            for adapter in adapters.values():
+                adapter.lora_b.normal_(std=0.01)
+                adapter.set_active_experts([1, 6])
+        plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+        rows = torch.randn(5, 2, module.d_head, device=device, requires_grad=True)
+        scores = torch.full((2, 5, 2), 0.5, device=device, requires_grad=True)
+        routes = torch.tensor([[[1, 0]] * 5, [[2, 0]] * 5], device=device)
+        inputs = (rows, scores, *(p for a in adapters.values() for p in (a.lora_a, a.lora_b)))
+
+        def execute(overlap):
+            backend = Magi2QuantizedGroupedMoEBackend(plan, expert_autograd=autograd, expert_lora_overlap=overlap)
+            output = backend.execute(module, rows, scores, routes)
+            loss = output.square().mean()
+            return output, loss, *torch.autograd.grad(loss, inputs)
+
+        reference = execute(False)
+        assert reader.snapshot()["prefetch_submitted"] == 0
+        if device == "cpu":
+            # A frozen read cannot finish until the independent adapter has run.
+            started, release = threading.Event(), threading.Event()
+            read = reader._get_slices_to_device_now
+
+            def gated_read(key, indices, **kwargs):
+                if key.endswith("W_gate_codes") and tuple(indices) == (1,):
+                    started.set()
+                    assert release.wait(5)
+                return read(key, indices, **kwargs)
+
+            def adapter_complete(*args):
+                assert started.wait(5)
+                release.set()
+
+            monkeypatch.setattr(reader, "_get_slices_to_device_now", gated_read)
+            adapters["W_gate"].register_forward_hook(adapter_complete)
+        actual = execute(True)
+        if device == "cpu":
+            assert release.is_set()
+        for value, expected in zip(actual, reference, strict=True):
+            torch.testing.assert_close(value, expected, atol=0, rtol=0)
+        stats = reader.snapshot()
+        assert stats["prefetch_consumed"] == stats["prefetch_submitted"] >= 12
+
+
 @pytest.mark.parametrize("sparse_export,compact_runtime", [(False, False), (True, False), (True, True)])
 def test_magi2_packed_expert_lora_composes_with_int8_segment_recompute(sparse_export, compact_runtime) -> None:
     from copy import deepcopy
