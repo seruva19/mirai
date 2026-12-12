@@ -941,16 +941,27 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             hit = cache.acquire_demand((key, unique_indices))
             if hit is not None:
                 tensor, ready, lease = hit
-                if ready is not None:
-                    consumer.wait_event(ready)
+                try:
+                    if ready is not None:
+                        consumer.wait_event(ready)
+                except BaseException:
+                    cache.release_slot(lease)
+                    raise
 
                 def _release_lookahead() -> None:
                     try:
                         done = torch.cuda.Event()
                         done.record(consumer)
                         stream.wait_event(done)
-                    finally:
+                    except BaseException:
+                        try:
+                            consumer.synchronize()
+                        except BaseException:
+                            cache.release_slot(lease, quarantine=consumer)
+                            raise
                         cache.release_slot(lease)
+                        raise
+                    cache.release_slot(lease)
 
                 leases.callback(_release_lookahead)
                 return tensor

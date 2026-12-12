@@ -2708,6 +2708,10 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             top_scores = top_scores * pm
             top_scores = top_scores / (top_scores.sum(dim=-1, keepdim=True) + 1e-9)
             top_scores = top_scores * self.router.route_scale
+            if self.training:
+                valid = pm.bool().expand_as(top_indices)
+                active = self.router.last_route_active_mask
+                self.router.last_route_active_mask = valid if active is None else active & valid
 
         drop_slots = bool(self.router._expert_choice_extension is not None)
         expert_tokens = (

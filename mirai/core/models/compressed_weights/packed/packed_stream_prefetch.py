@@ -48,6 +48,7 @@ class PackedStreamPrefetchRing:
         self._consumed = 0
         self._misses = 0
         self._rejected = 0
+        self._evicted = 0
         self._peak_entries = 0
         self._wait_seconds = 0.0
 
@@ -67,33 +68,49 @@ class PackedStreamPrefetchRing:
             self._pending.append(identity)
             self._submitted += 1
             self._peak_entries = max(self._peak_entries, len(self._entries) + self._claimed)
-            self._fill_slots_locked()
-            return True
+            inline = self._fill_slots_locked()
+        self._run_inline(inline)
+        return True
 
     def take(self, identity: Hashable) -> tuple[bool, Any | None]:
+        retired = None
         with self._lock:
             entry = self._entries.pop(identity, None)
-            if entry is None:
+            if entry is None or entry.future is None:
                 self._misses += 1
-                return False, None
-            if entry.future is None:
-                self._remove_pending_locked(identity)
-                self._misses += 1
-                return False, None
-            future = entry.future
+                if entry is not None:
+                    self._remove_pending_locked(identity)
+                elif len(self._entries) + self._claimed < self._queue_limit:
+                    return False, None
+                # Demand overtook the queue. An unused completed request must
+                # not hold a depth slot indefinitely. Claimed entries are absent.
+                for key, candidate in self._entries.items():
+                    if candidate.future is not None and candidate.future.done():
+                        retired = self._entries.pop(key)
+                        self._evicted += 1
+                        break
+                if retired is None:
+                    return False, None
+                future = retired.future
+            else:
+                future = entry.future
             self._claimed += 1
         started = time.perf_counter()
         try:
+            if retired is not None:
+                if retired.discard is not None and not future.cancelled() and future.exception() is None:
+                    retired.discard(future.result())
+                return False, None
             value = future.result()
         finally:
             elapsed = time.perf_counter() - started
             with self._lock:
                 self._active -= 1
                 self._claimed -= 1
-                self._consumed += 1
+                self._consumed += int(retired is None)
                 self._wait_seconds += float(elapsed)
-                if not self._closed:
-                    self._fill_slots_locked()
+                inline = self._fill_slots_locked() if not self._closed else ()
+            self._run_inline(inline)
         return True, value
 
     def snapshot(self) -> dict[str, int | float]:
@@ -106,6 +123,7 @@ class PackedStreamPrefetchRing:
                 "prefetch_consumed": self._consumed,
                 "prefetch_misses": self._misses,
                 "prefetch_rejected": self._rejected,
+                "prefetch_evicted": self._evicted,
                 "prefetch_active": self._active,
                 "prefetch_queued": len(self._entries) + self._claimed,
                 "prefetch_peak_queued": self._peak_entries,
@@ -129,10 +147,11 @@ class PackedStreamPrefetchRing:
             self._executor.shutdown(wait=True, cancel_futures=True)
         with ExitStack() as cleanup:
             for future, discard in entries:
-                if discard is not None and not future.cancelled() and future.exception() is None:
+                if not future.cancelled() and future.exception() is None and discard is not None:
                     cleanup.callback(discard, future.result())
 
-    def _fill_slots_locked(self) -> None:
+    def _fill_slots_locked(self) -> list[_PrefetchEntry]:
+        inline = []
         while self._active < self._depth and self._pending:
             identity = self._pending.popleft()
             entry = self._entries.get(identity)
@@ -140,13 +159,21 @@ class PackedStreamPrefetchRing:
                 continue
             if self._executor is None:
                 entry.future = Future()
-                try:
-                    entry.future.set_result(entry.loader())
-                except BaseException as exc:
-                    entry.future.set_exception(exc)
+                inline.append(entry)
             else:
                 entry.future = self._executor.submit(entry.loader)
             self._active += 1
+        return inline
+
+    @staticmethod
+    def _run_inline(entries: Sequence[_PrefetchEntry]) -> None:
+        for entry in entries:
+            future = entry.future
+            if future is not None and future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(entry.loader())
+                except BaseException as exc:
+                    future.set_exception(exc)
 
     def _remove_pending_locked(self, identity: Hashable) -> None:
         try:

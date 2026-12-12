@@ -6,6 +6,7 @@ from typing import Any
 
 from mirai.core.moe.monitoring.drift import RouterLogitReferenceTracker
 from mirai.core.moe.monitoring.health import DeadlockTracker
+from mirai.core.moe.monitoring.summary import active_assignment_counts
 from mirai.core.moe.monitoring.health import expert_output_cossim
 from mirai.core.moe.monitoring.fisher import summarize_fisher_specialization
 from mirai.core.moe.monitoring.preemptive import summarize_router_mechanisms
@@ -52,9 +53,9 @@ def collect_lingbot_routing_health(
         indices = getattr(module, "last_top_indices", None)
         if indices is None:
             continue
-        counts = torch.bincount(
-            indices.detach().reshape(-1), minlength=int(module.num_experts)
-        ).float()
+        counts = active_assignment_counts(
+            indices, int(module.num_experts), getattr(module, "last_route_active_mask", None)
+        )[0].float()
         monopoly_by_layer[name] = float(
             (counts / counts.sum().clamp_min(1.0)).max().item()
         )

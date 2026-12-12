@@ -17,6 +17,7 @@ from mirai.core.moe.adaptation.specialization_loss import (
     active_expert_orthogonality_loss,
 )
 from mirai.core.moe.monitoring.capture import RoutedExpertTensorCapture
+from mirai.core.moe.monitoring.summary import active_assignment_counts
 from mirai.core.moe.monitoring.gradient_ratio import (
     BalanceGradientProbe,
     RouterProbabilityTarget,
@@ -36,8 +37,9 @@ except ModuleNotFoundError:  # pragma: no cover
     nn = object  # type: ignore[assignment]
 
 
-def _routing_stats(model: nn.Module) -> list[RoutingStats]:
+def _routing_stats(model: nn.Module, *, loads: dict[str, Any] | None = None) -> list[RoutingStats]:
     stats: list[RoutingStats] = []
+    rows = []
     for name, module in model.named_modules():
         if not isinstance(module, LingBotVideoRouter):
             continue
@@ -48,20 +50,28 @@ def _routing_stats(model: nn.Module) -> list[RoutingStats]:
             continue
         num_experts = int(module.num_experts)
         active_mask = getattr(module, "last_route_active_mask", None)
-        selected = (
-            top_indices[active_mask]
-            if active_mask is not None
-            else top_indices.reshape(-1)
-        )
-        counts = torch.bincount(selected, minlength=num_experts).float()
-        selected_tokens = max(1, int(selected.numel()))
-        expert_fraction = tuple((counts / float(selected_tokens)).detach().cpu().tolist())
-        mean_prob = tuple(scores.float().mean(dim=0).detach().cpu().tolist())
+        counts = active_assignment_counts(top_indices, num_experts, active_mask)[0]
+        total = max(1, top_indices.numel()) if active_mask is None else counts.sum().clamp_min(1)
+        fractions = counts.float() / total
+        probabilities = scores.detach().float().mean(dim=0)
+        rows.append((name, int(top_indices.shape[0]), counts, fractions, probabilities))
+    if not rows:
+        return stats
+    # Transfer compact statistics together, retaining exact integer counts for canaries.
+    host_counts = torch.cat([row[2] for row in rows]).cpu().split([row[2].numel() for row in rows])
+    vectors = [vector for row in rows for vector in row[3:]]
+    host_vectors = iter(torch.cat(vectors).cpu().split([vector.numel() for vector in vectors]))
+    for (name, tokens, *_), counts in zip(rows, host_counts, strict=True):
+        if loads is not None:
+            loads[name] = counts
+        selected_tokens = int(counts.sum())
+        expert_fraction = tuple(next(host_vectors).tolist())
+        mean_prob = tuple(next(host_vectors).tolist())
         stats.append(
             RoutingStats(
                 layer=name,
-                tokens=int(top_indices.shape[0]),
-                selected_tokens=int(selected.numel()),
+                tokens=tokens,
+                selected_tokens=selected_tokens,
                 expert_fraction=expert_fraction,
                 mean_router_probability=mean_prob,
                 dead_experts=int((counts == 0).sum().item()),

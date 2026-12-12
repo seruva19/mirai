@@ -243,6 +243,7 @@ class _LookaheadEntry:
     state: str = "pending"
     transfer: PackedCudaTransfer | None = None
     demand_lease: GdsLookaheadLease | None = None
+    pending_consumer: Any | None = None
 
 
 class GdsVramLookaheadCache:
@@ -337,13 +338,14 @@ class GdsVramLookaheadCache:
             self._stats["hits"] += 1
             return entry.transfer.tensor, entry.transfer.ready, lease
 
-    def release_slot(self, slot_lease: GdsLookaheadLease) -> None:
+    def release_slot(self, slot_lease: GdsLookaheadLease, *, quarantine: Any | None = None) -> None:
         with self._lock:
             entry = self._entries.get(slot_lease.key)
             if entry is None or entry.generation != slot_lease.generation or entry.demand_lease is not slot_lease:
                 raise ArenaGenerationMismatchError("GDS lookahead demand lease is stale.")
             entry.demand_lease = None
-            entry.state = "ready"
+            entry.pending_consumer = quarantine
+            entry.state = "ready" if quarantine is None else "quarantined"
             self._drained.notify_all()
 
     def reclaim_for_demand(self, count: int = 1) -> None:
@@ -380,8 +382,13 @@ class GdsVramLookaheadCache:
             self._clearing = True
             try:
                 self.reclaim_for_demand(count=self._slots)
-                self._drained.wait_for(lambda: all(e.state == "ready" for e in self._entries.values()))
+                self._drained.wait_for(
+                    lambda: all(e.state in {"ready", "quarantined"} for e in self._entries.values())
+                )
                 for key in tuple(self._entries):
+                    consumer = self._entries[key].pending_consumer
+                    if consumer is not None:
+                        consumer.synchronize()
                     self._remove(key)
                 if self._arena is not None:
                     self._arena.synchronize()
@@ -392,11 +399,9 @@ class GdsVramLookaheadCache:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            try:
-                self.clear()
-            finally:
-                self._arena = None
-                self._stream = None
+            self.clear()
+            self._arena = None
+            self._stream = None
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:

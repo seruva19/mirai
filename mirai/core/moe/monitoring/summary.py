@@ -61,14 +61,34 @@ def summarize_routing_stats(
     }
 
 
+def active_assignment_counts(indices: Any, num_experts: int, active_mask: Any = None, *, batch_size: int = 1):
+    """Count active slots per sample without materializing a variable-length index vector."""
+    ids = indices.detach().reshape(batch_size, -1).long()
+    if active_mask is None:
+        weights = torch.ones_like(ids)
+    else:
+        mask = active_mask.detach().reshape_as(ids).bool()
+        ids = ids.masked_fill(~mask, 0)
+        weights = mask.long()
+    return ids.new_zeros((batch_size, num_experts)).scatter_add_(1, ids, weights)
+
+
 def summarize_routing_by_diffusion_timestep(
-    router_states: list[tuple[Any, int, int, int]],
+    router_states: list[tuple[Any, int, int, int] | tuple[Any, int, int, int, Any]],
     timesteps: Any,
 ) -> dict[str, Any]:
     """Report routed assignment fractions in fixed denoising-time buckets."""
     if torch is None or not torch.is_tensor(timesteps):
         return {}
     timestep_values = timesteps.detach().float().reshape(-1).cpu()
+    per_layer = []
+    for state in router_states:
+        indices, batch_size, tokens_per_sample, num_experts = state[:4]
+        if int(batch_size) != int(timestep_values.numel()) or not batch_size:
+            continue
+        shaped = indices.detach().reshape(int(batch_size), int(tokens_per_sample), -1)
+        active = state[4] if len(state) == 5 else None
+        per_layer.append(active_assignment_counts(shaped, int(num_experts), active, batch_size=batch_size).cpu())
     boundaries = (0.0, 0.25, 0.5, 0.75, 1.000001)
     bucket_counts: dict[str, Any] = {}
     for bucket_idx in range(4):
@@ -76,17 +96,11 @@ def summarize_routing_by_diffusion_timestep(
         label = f"{low:.2f}-{min(high, 1.0):.2f}"
         total_counts = None
         samples = 0
-        for indices, batch_size, tokens_per_sample, num_experts in router_states:
-            if int(batch_size) != int(timestep_values.numel()):
-                continue
-            shaped = indices.detach().reshape(
-                int(batch_size), int(tokens_per_sample), -1
-            ).cpu()
-            mask = (timestep_values >= low) & (timestep_values < high)
-            if not bool(mask.any()):
-                continue
-            selected = shaped[mask].reshape(-1)
-            counts = torch.bincount(selected, minlength=int(num_experts)).float()
+        mask = (timestep_values >= low) & (timestep_values < high)
+        if not bool(mask.any()):
+            continue
+        for layer_counts in per_layer:
+            counts = layer_counts[mask].sum(dim=0).float()
             total_counts = counts if total_counts is None else total_counts + counts
             samples += int(mask.sum().item())
         if total_counts is not None and float(total_counts.sum().item()) > 0.0:

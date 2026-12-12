@@ -21,6 +21,7 @@ except ModuleNotFoundError:  # pragma: no cover
 class _HostSlot:
     tensor: Any | None = None
     busy: bool = False
+    quarantined: bool = False
     copy_event: Any | None = None
     pinned_bytes: int = 0
 
@@ -52,6 +53,8 @@ class PackedPreloadedHostRing:
             while True:
                 if self._closed:
                     raise RuntimeError("Packed preload host ring is closed.")
+                if all(slot.quarantined for slot in self._slots):
+                    raise RuntimeError("All packed preload host slots are quarantined.")
                 candidates = [
                     offset
                     for offset in range(len(self._slots))
@@ -68,12 +71,23 @@ class PackedPreloadedHostRing:
                 self._condition.wait()
         if event is not None:
             started = time.perf_counter()
-            event.synchronize()
+            try:
+                event.synchronize()
+            except BaseException:
+                self.quarantine(index)
+                raise
             with self._condition:
                 self._waits += 1
                 self._wait_seconds += time.perf_counter() - started
-        resolved_shape = tuple(int(dim) for dim in shape)
+        try:
+            return self._prepare_slot(index, tuple(int(dim) for dim in shape), dtype)
+        except BaseException:
+            self.release(index, copy_event=None)
+            raise
+
+    def _prepare_slot(self, index: int, resolved_shape: tuple[int, ...], dtype: Any) -> tuple[int, Any]:
         with self._condition:
+            slot = self._slots[index]
             tensor = slot.tensor
             if (
                 tensor is not None
@@ -82,51 +96,66 @@ class PackedPreloadedHostRing:
             ):
                 self._reuses += 1
                 return index, tensor
-            self._pinned_bytes -= int(slot.pinned_bytes)
-            slot.pinned_bytes = 0
+            other_pinned = self._pinned_bytes - slot.pinned_bytes
             nbytes = _shape_nbytes(resolved_shape, dtype)
             want_pin = (
                 self._pin_budget_bytes is None
-                or self._pinned_bytes + nbytes <= self._pin_budget_bytes
+                or other_pinned + nbytes <= self._pin_budget_bytes
             )
-            slot.tensor = _allocate_host(resolved_shape, dtype, pin=want_pin)
-            if bool(slot.tensor.is_pinned()):
-                slot.pinned_bytes = nbytes
-                self._pinned_bytes += nbytes
-                self._peak_pinned_bytes = max(
-                    self._peak_pinned_bytes, self._pinned_bytes
-                )
+            replacement = _allocate_host(resolved_shape, dtype, pin=want_pin)
+            slot.pinned_bytes = nbytes if replacement.is_pinned() else 0
+            slot.tensor = replacement
+            self._pinned_bytes = other_pinned + slot.pinned_bytes
+            self._peak_pinned_bytes = max(self._peak_pinned_bytes, self._pinned_bytes)
             self._allocations += 1
             return index, slot.tensor
+
+    def quarantine(self, index: int) -> None:
+        with self._condition:
+            self._slots[index].quarantined = True
+            self._condition.notify_all()
 
     def release(self, index: int, *, copy_event: Any | None) -> None:
         with self._condition:
             slot = self._slots[int(index)]
-            slot.copy_event = copy_event
-            slot.busy = False
-            self._condition.notify()
+            if not self._closed:
+                slot.copy_event = copy_event
+                slot.busy = False
+                self._condition.notify()
+                return
+        # A concurrent close leaves outstanding buffers with their borrowers.
+        if copy_event is not None:
+            try:
+                copy_event.synchronize()
+            except BaseException:
+                self.quarantine(index)
+                raise
+        with self._condition:
+            self._pinned_bytes -= slot.pinned_bytes
+            self._slots[index] = _HostSlot()
 
     def close(self) -> None:
         with self._condition:
             if self._closed:
                 return
             self._closed = True
-            events = tuple(
-                slot.copy_event
-                for slot in self._slots
-                if slot.copy_event is not None
-            )
             self._condition.notify_all()
-        for event in events:
-            event.synchronize()
+            idle = [(i, slot) for i, slot in enumerate(self._slots) if not slot.busy]
+        for _, slot in idle:
+            if slot.copy_event is not None:
+                slot.copy_event.synchronize()
         with self._condition:
-            self._slots.clear()
-            self._pinned_bytes = 0
+            for index, slot in idle:
+                self._pinned_bytes -= slot.pinned_bytes
+                self._slots[index] = _HostSlot()
+            if not any(slot.busy for slot in self._slots):
+                self._slots.clear()
 
     def snapshot(self) -> dict[str, int | float]:
         with self._condition:
             return {
                 "preload_ring_slots": len(self._slots),
+                "preload_quarantined_slots": sum(slot.quarantined for slot in self._slots),
                 "preload_ring_allocations": self._allocations,
                 "preload_ring_reuses": self._reuses,
                 "preload_ring_pinned_bytes": self._pinned_bytes,
@@ -164,7 +193,6 @@ class PrefetchedPreloadedPackedTensorMapping(
         self._fragmented_bypasses = 0
         self._fragmented_coalesced_batches = 0
         self._fragmented_pageable_fallbacks = 0
-        self._quarantined_slots = 0
         self._closed = False
 
     def __getitem__(self, key: str) -> Any:
@@ -285,24 +313,7 @@ class PrefetchedPreloadedPackedTensorMapping(
             with self._stats_lock:
                 self._direct_pinned_batches += 1
         else:
-            shape = (len(requested), *tuple(source.shape[1:]))
-            slot_index, host_batch = self._host_ring.acquire(shape, source.dtype)
-            try:
-                index = torch.as_tensor(requested, dtype=torch.long)
-                torch.index_select(source, 0, index, out=host_batch)
-                with torch.cuda.stream(stream):
-                    result = host_batch.to(
-                        device=target,
-                        dtype=dtype,
-                        non_blocking=bool(host_batch.is_pinned()),
-                    )
-                    event = torch.cuda.Event()
-                    event.record(stream)
-                self._host_ring.release(slot_index, copy_event=event)
-                h2d_ops = 1
-            except Exception:
-                self._host_ring.release(slot_index, copy_event=None)
-                raise
+            return self._copy_staged(source, requested, target, dtype, stream, fragmented=False)
         nbytes = int(source[0].numel()) * int(source.element_size()) * len(requested)
         with self._stats_lock:
             self._h2d_ops += h2d_ops
@@ -331,22 +342,26 @@ class PrefetchedPreloadedPackedTensorMapping(
         stream: Any | None = None,
     ) -> PackedCudaTransfer:
         copy_stream = self._cuda_stream(target) if stream is None else stream
+        return self._copy_staged(source, requested, target, dtype, copy_stream, fragmented=True)
+
+    def _copy_staged(self, source, requested, target, dtype, copy_stream, *, fragmented: bool) -> PackedCudaTransfer:
         shape = (len(requested), *tuple(source.shape[1:]))
         slot_index, host_batch = self._host_ring.acquire(shape, source.dtype)
         slot_released = False
         upload_queued = False
         coalesced = False
         try:
-            if bool(host_batch.is_pinned()):
+            pinned = bool(host_batch.is_pinned())
+            if pinned or not fragmented:
                 index = torch.as_tensor(requested, dtype=torch.long)
                 torch.index_select(source, 0, index, out=host_batch)
                 with torch.cuda.stream(copy_stream):
+                    upload_queued = pinned
                     result = host_batch.to(
                         device=target,
                         dtype=dtype,
-                        non_blocking=True,
+                        non_blocking=pinned,
                     )
-                    upload_queued = True
                     event = torch.cuda.Event()
                     event.record(copy_stream)
                 self._host_ring.release(slot_index, copy_event=event)
@@ -372,8 +387,7 @@ class PrefetchedPreloadedPackedTensorMapping(
                         copy_stream.synchronize()
                     except BaseException:
                         # Quarantine the slot instead of returning it while DMA may still read it.
-                        with self._stats_lock:
-                            self._quarantined_slots += 1
+                        self._host_ring.quarantine(slot_index)
                     else:
                         self._host_ring.release(slot_index, copy_event=None)
                 else:
@@ -383,9 +397,9 @@ class PrefetchedPreloadedPackedTensorMapping(
         with self._stats_lock:
             self._h2d_ops += h2d_ops
             self._h2d_bytes += nbytes
-            if coalesced:
+            if fragmented and coalesced:
                 self._fragmented_coalesced_batches += 1
-            else:
+            elif fragmented:
                 self._fragmented_pageable_fallbacks += 1
         return PackedCudaTransfer(result, event)
 
@@ -399,7 +413,6 @@ class PrefetchedPreloadedPackedTensorMapping(
                 "preload_fragmented_bypasses": self._fragmented_bypasses,
                 "preload_fragmented_coalesced_batches": self._fragmented_coalesced_batches,
                 "preload_fragmented_pageable_fallbacks": self._fragmented_pageable_fallbacks,
-                "preload_quarantined_slots": self._quarantined_slots,
             }
         snapshot.update(self._host_ring.snapshot())
         snapshot.update(self._prefetch.snapshot())

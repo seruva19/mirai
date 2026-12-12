@@ -361,6 +361,58 @@ class SparseMoEContractTests(unittest.TestCase):
         self.assertEqual(decision.stats.tokens, 10)
         self.assertEqual(len(decision.stats.expert_fraction), 3)
 
+    def test_padding_excluded_from_routing_loads_and_preserves_gradients(self) -> None:
+        block = LingBotVideoSparseMoeBlock(
+            hidden_size=8, intermediate_size=16, num_experts=4, top_k=2,
+            moe_intermediate_size=12, score_func="softmax", norm_topk_prob=True,
+            n_group=None, topk_group=None, routed_scaling_factor=1.0, n_shared_experts=0,
+        )
+        with torch.no_grad():
+            for parameter in block.parameters():
+                parameter.normal_(std=0.02)
+        tokens = torch.randn(1, 3, 8, requires_grad=True)
+        output = block(tokens, padding_mask=torch.tensor([1., 0., 1.]))
+        self.assertEqual(_routing_stats(block)[0].selected_tokens, 4)
+        output.sum().backward()
+        self.assertTrue(torch.isfinite(tokens.grad).all())
+        self.assertEqual(tokens.grad[0, 1].count_nonzero().item(), 0)
+        block(tokens.detach())
+        self.assertEqual(_routing_stats(block)[0].selected_tokens, 6)
+
+    def test_routing_stability_excludes_inactive_assignments(self) -> None:
+        from types import SimpleNamespace
+        from mirai.core.models.lingbot_video.pipeline import LingBotVideoPipeline
+        from mirai.core.moe.monitoring.summary import summarize_routing_by_diffusion_timestep
+
+        router = LingBotVideoRouter(
+            hidden_size=4, num_experts=3, top_k=2, score_func="softmax",
+            norm_topk_prob=True, n_group=None, topk_group=None, route_scale=1.0,
+        )
+        router.last_top_indices = torch.tensor([[2, 0], [2, 1]])
+        router.last_top_scores = torch.tensor([[1., 0.], [1., 0.]])
+        router.last_scores = torch.full((2, 3), 1 / 3)
+        router.last_route_active_mask = router.last_top_scores != 0
+        pipeline = SimpleNamespace(
+            transformer=torch.nn.Sequential(router), _routing_step0_snapshot=None,
+            _routing_canaries_enabled=False, _selection_margin_probe=None,
+        )
+        loads = {}
+        stats = _routing_stats(pipeline.transformer, loads=loads)
+        metrics = LingBotVideoPipeline._routing_stability_metrics(pipeline, loads)
+        self.assertEqual(metrics["moe_step_unique_experts"], 1.)
+        self.assertEqual(metrics["moe_top1_monopoly"], 1.)
+        self.assertEqual(metrics["moe_routing_entropy"], stats[0].routing_entropy)
+        summary = summarize_routing_by_diffusion_timestep(
+            [(router.last_top_indices, 2, 1, 3, router.last_route_active_mask)], torch.tensor([.1, .9])
+        )
+        self.assertEqual(summary["0.00-0.25"]["dead_experts"], 2)
+        self.assertEqual(summary["0.75-1.00"]["dead_experts"], 2)
+        router.last_top_indices[:, 1] = 2
+        metrics = LingBotVideoPipeline._routing_stability_metrics(pipeline)
+        self.assertAlmostEqual(metrics["moe_routing_kl_vs_step0"], 0.)
+        router.last_route_active_mask.zero_()
+        self.assertEqual(LingBotVideoPipeline._routing_stability_metrics(pipeline)["moe_step_unique_experts"], 0.)
+
     def test_native_routing_entropy_uses_assignment_distribution(self) -> None:
         router = LingBotVideoRouter(
             hidden_size=4,

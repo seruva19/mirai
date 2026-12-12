@@ -22,6 +22,174 @@ _GIB = 1024**3
 
 
 class PackedStateResidencyPolicyTests(unittest.TestCase):
+    def test_preload_close_wakes_waiter_and_drains_late_return(self) -> None:
+        from threading import Event, Thread
+        from mirai.core.models.compressed_weights.packed.packed_preload_ring import PackedPreloadedHostRing
+
+        ring = PackedPreloadedHostRing(1, pin_budget_bytes=0)
+        index, _ = ring.acquire((1,), torch.float32)
+        waiting, stopped = Event(), Event()
+        original_wait = ring._condition.wait
+
+        def wait():
+            waiting.set()
+            return original_wait(timeout=3)
+
+        def acquire():
+            try:
+                ring.acquire((1,), torch.float32)
+            except RuntimeError as error:
+                if "closed" in str(error):
+                    stopped.set()
+
+        with mock.patch.object(ring._condition, "wait", side_effect=wait):
+            worker = Thread(target=acquire, daemon=True)
+            worker.start()
+            self.assertTrue(waiting.wait(3))
+            ring.close()
+            self.assertTrue(stopped.wait(3))
+        event = mock.Mock()
+        ring.release(index, copy_event=event)
+        event.synchronize.assert_called_once_with()
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+
+    def test_inline_prefetch_runs_outside_queue_lock_and_close_drains_loader(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+        ring = PackedStreamPrefetchRing(1, inline=True)
+        started, release = Event(), Event()
+        discarded = []
+
+        def load():
+            started.set()
+            if not release.wait(3):
+                raise TimeoutError("Inline loader did not receive release.")
+            return 42
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            submit = pool.submit(ring.submit, "first", load, discard=discarded.append)
+            try:
+                self.assertTrue(started.wait(3))
+                snapshot = pool.submit(ring.snapshot).result(timeout=2)
+                self.assertEqual(snapshot["prefetch_active"], 1)
+                close = pool.submit(ring.close)
+            finally:
+                release.set()
+            self.assertTrue(submit.result(timeout=3))
+            close.result(timeout=3)
+        self.assertEqual(discarded, [42])
+
+    def test_preload_failed_resize_rolls_back_and_failed_fence_wakes_waiters(self) -> None:
+        from mirai.core.models.compressed_weights.packed import packed_preload_ring as preload
+
+        ring = preload.PackedPreloadedHostRing(1, pin_budget_bytes=32)
+        with mock.patch.object(preload, "_allocate_host", return_value=torch.zeros(4)), mock.patch.object(
+            torch.Tensor, "is_pinned", return_value=True
+        ):
+            index, original = ring.acquire((4,), torch.float32)
+        ring.release(index, copy_event=None)
+        with mock.patch.object(preload, "_allocate_host", side_effect=MemoryError):
+            with self.assertRaises(MemoryError):
+                ring.acquire((8,), torch.float32)
+        self.assertFalse(ring._slots[index].busy)
+        self.assertEqual(ring.snapshot()["preload_ring_pinned_bytes"], 16)
+        self.assertIs(ring.acquire((4,), torch.float32)[1], original)
+        event = mock.Mock()
+        event.synchronize.side_effect = RuntimeError("failed fence")
+        ring.release(index, copy_event=event)
+        with self.assertRaisesRegex(RuntimeError, "failed fence"):
+            ring.acquire((4,), torch.float32)
+        with mock.patch.object(ring._condition, "wait", side_effect=AssertionError("unbounded wait")):
+            with self.assertRaisesRegex(RuntimeError, "quarantined"):
+                ring.acquire((4,), torch.float32)
+        ring.close()
+
+    def test_pageable_preload_event_failure_fences_pinned_staging(self) -> None:
+        from contextlib import nullcontext
+        from mirai.core.models.compressed_weights.packed import packed_preload_ring as preload
+
+        for failed in (False, True):
+            source = torch.arange(8).view(4, 2)
+            host = torch.empty_like(source[:2])
+            stream = mock.Mock()
+            if failed:
+                stream.synchronize.side_effect = RuntimeError("failed sync")
+            mapping = PrefetchedPreloadedPackedTensorMapping({"w": source}, prefetch_depth=1, pin_budget_bytes=64)
+            with mock.patch.object(preload, "_allocate_host", return_value=host), mock.patch.object(
+                torch.Tensor, "is_pinned", lambda tensor, host=host: tensor is host
+            ), mock.patch.object(mapping, "_cuda_stream", return_value=stream), mock.patch(
+                "torch.cuda.stream", return_value=nullcontext()
+            ), mock.patch.object(torch.Tensor, "to", lambda tensor, **kw: tensor.clone()), mock.patch(
+                "torch.cuda.Event", side_effect=RuntimeError("event failed")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "event failed"):
+                    mapping._get_slices_to_device_now("w", (0, 1), device="cuda")
+            stream.synchronize.assert_called_once_with()
+            self.assertEqual(mapping.snapshot()["preload_quarantined_slots"], int(failed))
+            if not failed:
+                self.assertFalse(mapping._host_ring._slots[0].busy)
+            mapping.close()
+
+    def test_prefetch_abandoned_completion_cannot_starve_later_requests(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+        for inline in (True, False):
+            ring = PackedStreamPrefetchRing(1, inline=inline)
+            discarded = []
+            try:
+                ring.submit("old", lambda: "old", discard=discarded.append)
+                ring._entries["old"].future.result(timeout=3)
+                for i in range(100):
+                    self.assertTrue(ring.submit(i, lambda i=i: i))
+                    found, result = ring.take(i)
+                    if found:
+                        self.assertEqual(result, i)
+                self.assertGreaterEqual(ring.snapshot()["prefetch_consumed"], 99)
+                self.assertEqual(discarded, ["old"])
+            finally:
+                ring.close()
+            self.assertEqual(discarded, ["old"])
+
+    def test_gds_borrow_wait_failure_and_consumer_retirement(self) -> None:
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+        from mirai.core.models.compressed_weights.packed.packed_stream_gds import GdsVramLookaheadCache
+
+        for failure in ("wait", "record", "producer", "drain"):
+            cache = GdsVramLookaheadCache(1)
+            key = ("w", (1,))
+            cache.submit_lookahead(key, lambda: PackedCudaTransfer(object(), object()))
+            consumer, producer, done = mock.Mock(), mock.Mock(), mock.Mock()
+            gds = SimpleNamespace(vram_lookahead_enabled=True, lookahead_cache=mock.Mock(return_value=cache))
+            mapping = SimpleNamespace(_gds=gds, _cuda_stream=mock.Mock(return_value=producer))
+            if failure == "wait":
+                consumer.wait_event.side_effect = RuntimeError("wait")
+            elif failure == "producer":
+                producer.wait_event.side_effect = RuntimeError("producer")
+            else:
+                done.record.side_effect = RuntimeError("record")
+            if failure == "drain":
+                consumer.synchronize.side_effect = RuntimeError("drain")
+            with mock.patch("torch.cuda.current_stream", return_value=consumer), mock.patch(
+                "torch.cuda.Event", return_value=done
+            ), self.assertRaises(RuntimeError), ExitStack() as stack:
+                StreamingPackedTensorMapping._try_borrow_gds_field(mapping, "w", (1,), "cuda", stack)
+            self.assertIsNone(cache._entries[key].demand_lease)
+            if failure != "wait":
+                consumer.synchronize.assert_called_once_with()
+            if failure == "drain":
+                self.assertIsNone(cache.acquire_demand(key))
+                with self.assertRaisesRegex(RuntimeError, "drain"):
+                    cache.close()
+                self.assertEqual(cache.snapshot()["gds_vram_lookahead_active_slots"], 1)
+                consumer.synchronize.side_effect = None
+            cache.close()
+            self.assertEqual(cache.snapshot()["gds_vram_lookahead_active_slots"], 0)
+
     def test_explicit_staging_budget_respects_pinned_cap_and_slot_rounding(self) -> None:
         from pathlib import Path
         from tempfile import TemporaryDirectory

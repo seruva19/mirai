@@ -185,6 +185,7 @@ from mirai.core.moe.routing.lightweight_experts import (
 )
 from mirai.core.moe.routing.routers import route_expert_choice_logits
 from mirai.core.moe.monitoring.summary import (
+    active_assignment_counts,
     summarize_routing_by_diffusion_timestep,
     summarize_routing_stats,
 )
@@ -295,7 +296,6 @@ from mirai.core.moe.monitoring.health import (
     combine_weight_scale_metrics,
     fp32_routing_flip_rate,
     load_max_violation,
-    max_tokens_per_expert,
 )
 from mirai.core.moe.monitoring.agreement import SelectionMarginProbe
 from mirai.core.moe.monitoring.drift import RouterLogitReferenceTracker
@@ -2894,7 +2894,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 self._pending_router_loads[name] = (
                     counts if previous is None else previous + counts
                 )
-        routing = _routing_stats(self.transformer)
+        routing_loads = {}
+        routing = _routing_stats(self.transformer, loads=routing_loads)
         coverage_metrics = _expert_choice_coverage_metrics(
             self.transformer,
             alarm_threshold=self._expert_choice_coverage_alarm_threshold,
@@ -3041,7 +3042,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         # Routing-stability metrics (cheap, detached): entropy / utilization CV /
         # top-1 monopoly / KL vs a step-0 snapshot, plus the subset headline
         # (unique experts touched per layer per step).
-        stability_metrics = self._routing_stability_metrics()
+        stability_metrics = self._routing_stability_metrics(routing_loads)
         if (
             self._router_temperature_controller is not None
             and "moe_routing_entropy" in stability_metrics
@@ -3065,7 +3066,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             tokens_per_sample = int(getattr(module, "training_tokens_per_sample", 0))
             if indices is not None and batch_size > 0 and tokens_per_sample > 0:
                 routing_states.append(
-                    (indices, batch_size, tokens_per_sample, int(module.num_experts))
+                    (indices, batch_size, tokens_per_sample, int(module.num_experts),
+                     getattr(module, "last_route_active_mask", None))
                 )
         routing_summary["diffusion_timestep_buckets"] = (
             summarize_routing_by_diffusion_timestep(routing_states, timestep_tensor)
@@ -3147,7 +3149,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         _clear_router_runtime_state(self.transformer)
         return prediction
 
-    def _routing_stability_metrics(self) -> dict[str, float]:
+    def _routing_stability_metrics(self, loads: dict[str, Any] | None = None) -> dict[str, float]:
         """Per-step routing-stability scalars from already-collected router loads.
 
         Entropy (of the per-expert assignment distribution), utilization CV,
@@ -3176,12 +3178,13 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             indices = getattr(module, "last_top_indices", None)
             if indices is None:
                 continue
-            num_experts = int(module.num_experts)
-            counts = torch.bincount(
-                indices.detach().reshape(-1), minlength=num_experts
-            ).float()
+            counts = loads.get(name) if loads is not None else None
+            if counts is None:
+                counts = active_assignment_counts(
+                    indices, int(module.num_experts), getattr(module, "last_route_active_mask", None)
+                )[0]
             if self._routing_canaries_enabled:
-                canary_peaks.append(max_tokens_per_expert(indices, num_experts))
+                canary_peaks.append(int(counts.max().item()))
                 canary_micro_vios.append(load_max_violation(counts))
                 combine_weights = getattr(module, "last_top_scores", None)
                 if combine_weights is not None:
@@ -3207,16 +3210,15 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                         )
                     except KeyError:
                         pass
+            counts = counts.float()
             total = counts.sum().clamp_min(1.0)
             dist = counts / total
             probs = dist.clamp_min(1e-12)
-            entropies.append(float(-(probs * probs.log()).sum().item()))
+            entropies.append(float(-(dist * probs.log()).sum().item()))
             mean = dist.mean().clamp_min(1e-20)
             cvs.append(float((dist.std(unbiased=False) / mean).item()))
             monopolies.append(float(dist.max().item()))
-            # Actual working set = distinct experts that received tokens (experts
-            # with zero tokens are skipped by the dispatch), i.e. the true PCIe
-            # stream count -- not the subset cap.
+            # Logical assignments can differ from physical transfers on cache hits.
             uniques.append(float(int((counts > 0).sum().item())))
             if capture:
                 snapshot[name] = dist.detach().cpu()
