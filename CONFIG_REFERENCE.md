@@ -3463,7 +3463,7 @@ Allow extra headroom for staging, gathers and allocator rounding.
 ### `layerwise_joint_host_budget_gib`
 
 - **Type / default:** float / `0.0`
-- **Allowed / range:** zero or a finite positive GiB value representing at least one byte and less than 8 EiB. Positive values require `grad_accum_schedule="layerwise"` and one shared, positive-capacity host packed expert cache with `memory.weight_residency_strategy="stream_disk"` and `memory.packed_stream_cache_eviction="lru"` or `"schedule_opt"`.
+- **Allowed / range:** zero or a finite positive GiB value representing at least one byte and less than 8 EiB. Positive values require `grad_accum_schedule="layerwise"` and one shared, positive-capacity host packed expert cache with `memory.weight_residency_strategy="stream_disk"` and `memory.packed_stream_cache_eviction` set to `"lru"`, `"scan_resistant"` or `"schedule_opt"`.
 
 Experimental shared limit for live host boundary payloads and cached packed expert slices. MAGI-2 Preview reduces the cache ceiling before saving each host boundary and restores space as boundaries are consumed. The original `memory.packed_stream_cache_gib` ceiling remains in force. The separate boundary budget also applies. Reserved entries that prevent shrinking cause an explicit failure. The original cache ceiling is restored on completion or abort. This accounting excludes staging, active transfers, allocator reserves, routing records and other process memory. Leave headroom for them. Zero leaves both budgets independent.
 
@@ -7012,7 +7012,13 @@ With `direct_io` and no active host cache, contiguous aligned CUDA requests can 
 
 - **Type:** str
 - **Default:** `"lru"`
-- **Allowed / range:** `lru`, `pinned_fraction`, `schedule_opt`; case-insensitive and normalized to lowercase. Values other than `lru` require `packed_stream_cache_gib > 0` and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+- **Allowed / range:** `lru`, `pinned_fraction`, `schedule_opt`, `scan_resistant`; case-insensitive and normalized to lowercase. Values other than `lru` require `packed_stream_cache_gib > 0` and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+
+`scan_resistant` uses LRU with a bounded history of skipped or evicted keys.
+Under pressure, a new key needs a repeated demand before admission.
+Speculative misses cannot promote a cold key. In layerwise MAGI-2 Preview,
+active rows from `layerwise_vram_tail_layers` bypass this admission filter
+until their backward layer completes. Host budget reductions can still evict them.
 
 Admission and eviction policy for the positive-capacity host packed-stream cache. `lru` evicts least-recent entries. `pinned_fraction` reserves a bounded fraction of capacity for pinned entries. `schedule_opt` uses next-use distance when an access schedule is available. The policy does not change tensor values or transfer ordering.
 

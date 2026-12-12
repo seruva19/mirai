@@ -1054,9 +1054,9 @@ class MemoryConfig:
                 "packed_stream_backend='direct_io' or 'io_uring'."
             )
         eviction = str(self.packed_stream_cache_eviction).strip().lower()
-        if eviction not in {"lru", "pinned_fraction", "schedule_opt"}:
+        if eviction not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant"}:
             raise ConfigError(
-                "memory.packed_stream_cache_eviction must be lru, pinned_fraction, or schedule_opt."
+                "memory.packed_stream_cache_eviction must be lru, pinned_fraction, schedule_opt or scan_resistant."
             )
         self.packed_stream_cache_eviction = eviction
         raw_fraction = self.packed_stream_cache_pinned_fraction
@@ -4779,7 +4779,7 @@ class TrainingConfig:
             ):
                 raise ConfigError(
                     "training.layerwise_joint_host_budget_gib requires stream_disk with a positive "
-                    "host-backed LRU or schedule_opt packed cache."
+                    "host-backed LRU, scan_resistant or schedule_opt packed cache."
                 )
             if training.layerwise_microbatch_window > 0 and not (
                 1 <= training.layerwise_microbatch_window <= training.gradient_accumulation

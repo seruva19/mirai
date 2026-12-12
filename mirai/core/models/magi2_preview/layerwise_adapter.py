@@ -66,6 +66,7 @@ class Magi2LayerwiseAdapter:
         self._layer_devices: dict[int, torch.device] = {}
         self._packed_prefetches: dict[int, list[tuple[Any, Any]]] = defaultdict(list)
         self._scheduled_caches: list[Any] = []
+        self._turnaround: dict[int, tuple[Any, dict[int, list]]] = {}
         self._oracle_depth = int(getattr(pipeline, "_packed_stream_backward_oracle_depth", 0))
         self._reuse_bytes = int(getattr(getattr(trainer.config, "training", None), "layerwise_packed_reuse_mib", 0)) << 20
         self.packed_reuse_hits = self.packed_reuse_bytes = 0
@@ -99,6 +100,23 @@ class Magi2LayerwiseAdapter:
         return self._first_replay_layer
 
     def set_backward_oracle_plan(self, plan: BackwardOraclePlan) -> None:
+        if getattr(self.pipeline, "_packed_stream_cache_eviction", "lru") == "scan_resistant":
+            from mirai.core.models.compressed_weights.packed.packed_stream_cache import packed_stream_cache_key
+
+            for layer in plan.layers:
+                if not layer.is_tail_layer or not layer.active_experts:
+                    continue
+                for view, field, ids in self._layer_fields(layer.layer_idx, layer.active_experts):
+                    reader = getattr(view, "reader", view)
+                    if not callable(getattr(reader, "set_tail_protected_keys", None)):
+                        continue
+                    _, layers = self._turnaround.setdefault(id(reader), (reader, defaultdict(list)))
+                    name = getattr(view, "prefix", "") + field
+                    layers[layer.layer_idx].extend(
+                        packed_stream_cache_key(name, (i,), access="slice") for i in ids
+                    )
+            for reader, layers in self._turnaround.values():
+                reader.set_tail_protected_keys([key for group in layers.values() for key in group])
         if getattr(self.pipeline, "_packed_stream_cache_eviction", "lru") == "schedule_opt":
             schedules = defaultdict(dict)
             for rank, layer in enumerate(plan.layers):
@@ -464,6 +482,12 @@ class Magi2LayerwiseAdapter:
                 self._release_overlap_scopes()
         if layer_idx == self._first_replay_layer:
             self._oracle_plan = None
+        for token, (reader, layers) in tuple(self._turnaround.items()):
+            keys = layers.pop(layer_idx, None)
+            if keys is not None:
+                reader.finish_tail_keys(keys)
+                if not layers:
+                    del self._turnaround[token]
         if self._scheduled_caches:
             rank = self.num_layers() - 1 - layer_idx
             for cache in self._scheduled_caches:
@@ -550,6 +574,9 @@ class Magi2LayerwiseAdapter:
 
     def release_step_leases(self) -> None:
         self._first_replay_layer = 0
+        while self._turnaround:
+            _, (reader, _) = self._turnaround.popitem()
+            reader.clear_tail_protected_keys()
         self._oracle_plan = None
         self._clear_layer_schedules()
         self._prologue_states.clear()

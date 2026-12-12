@@ -2079,6 +2079,10 @@ class ConfigTests(unittest.TestCase):
             }
         )
         self.assertEqual(schedule_cfg.memory.packed_stream_cache_eviction, "schedule_opt")
+        scan = TrainingConfig.from_dict({"memory": {
+            "packed_stream_cache_gib": 1.0, "packed_stream_cache_eviction": "SCAN_RESISTANT",
+        }})
+        self.assertEqual(scan.memory.packed_stream_cache_eviction, "scan_resistant")
 
     def test_packed_stream_optional_memory_keys_fail_closed(self) -> None:
         invalid_cases = (

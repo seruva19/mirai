@@ -115,6 +115,41 @@ def test_warmup_uses_smallest_gaps_and_does_not_cache_overread(tmp_path):
         assert reader.snapshot()["read_ops"] == 2
 
 
+def test_scan_filter_uses_demand_history_and_releases_backward_tail(tmp_path):
+    from mirai.core.training.runtime.layerwise_microbatch import RoutingRecord, build_backward_oracle_plan
+
+    path = tmp_path / "scan.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    key = "block.layers.2.W_gate_nf4"
+    save_file({key: source, "cold": source.clone()}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=32, cache_expert_slices=True, cache_eviction="scan_resistant",
+    ) as reader:
+        adapter, _ = _adapter(reader, "cpu")
+        adapter.pipeline._packed_stream_cache_eviction = "scan_resistant"
+        adapter._scoped_weight_borrow = False
+        reader.get_slices_to_device("cold", [0], device="cpu")
+        for _ in range(2):
+            assert reader.warm_expert_cache({"cold": (1,)})
+            reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["cache_ghost_entries"] == 0
+        reader.get_slices_to_device("cold", [1], device="cpu")
+        assert reader._cache.contains(("slice", "cold", (0,)))
+        reader.get_slices_to_device("cold", [1], device="cpu")
+        assert reader._cache.contains(("slice", "cold", (1,)))
+        record = RoutingRecord(layer_idx=2, microbatch_idx=0, union_experts=frozenset({3}))
+        plan = build_backward_oracle_plan([[], [], [record]], num_layers=3, vram_tail_layers=1)
+        adapter.set_backward_oracle_plan(plan)
+        with adapter.enter_layer_residency(2, record.union_experts):
+            assert reader.snapshot()["cache_tail_protected_keys"] > 0
+            reader.get_slices_to_device(key, [3], device="cpu")
+            assert reader._cache.contains(("slice", key, (3,)))
+        assert not adapter._turnaround and "cache_tail_protected_keys" not in reader.snapshot()
+        adapter.set_backward_oracle_plan(plan)
+        adapter.release_step_leases()
+        assert "cache_tail_protected_keys" not in reader.snapshot()
+
+
 def test_backward_schedule_tracks_consumers_instead_of_speculation(tmp_path):
     from mirai.core.training.runtime.layerwise_microbatch import RoutingRecord, build_backward_oracle_plan
 

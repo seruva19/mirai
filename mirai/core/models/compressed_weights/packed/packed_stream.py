@@ -1702,6 +1702,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def set_tail_protected_keys(self, keys: Sequence[PackedStreamCacheKey]) -> None:
         self._cache.set_tail_protected_keys(keys)
 
+    def finish_tail_keys(self, keys: Sequence[PackedStreamCacheKey]) -> None:
+        self._cache.finish_tail_keys(keys)
+
     def clear_tail_protected_keys(self) -> None:
         self._cache.clear_tail_protected_keys()
 

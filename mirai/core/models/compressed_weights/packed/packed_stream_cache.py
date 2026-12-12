@@ -49,13 +49,13 @@ class PackedStreamHostCache:
         capacity = int(capacity_bytes)
         if capacity < 0:
             raise ValueError("Packed stream cache capacity must be >= 0 bytes.")
-        if eviction_policy not in {"lru", "pinned_fraction", "schedule_opt"}:
+        if eviction_policy not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant"}:
             raise ValueError(f"Unknown packed stream cache eviction policy {eviction_policy!r}.")
         self._pinned_fraction = float(pinned_fraction)
         if not 0 <= self._pinned_fraction <= 1:
             raise ValueError("Packed stream cache pinned fraction must be between 0 and 1.")
         self._eviction_policy = eviction_policy
-        self._scan_resistant = bool(scan_resistant)
+        self._scan_resistant = bool(scan_resistant) or eviction_policy == "scan_resistant"
         self._exclusive_vram = bool(exclusive_vram)
         self._ghost_capacity = max(64, int(ghost_capacity))
         self._ghost_history: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
@@ -111,7 +111,7 @@ class PackedStreamHostCache:
         """Shrink the cache before boundary allocation, or restore its ceiling."""
         with self._lock:
             if self._eviction_policy == "pinned_fraction" or not self._configured_capacity:
-                raise ValueError("Joint host budgeting requires a positive LRU or schedule_opt packed cache.")
+                raise ValueError("Joint host budgeting requires a positive LRU, scan_resistant or schedule_opt cache.")
             limit = self._configured_capacity if available is None else min(
                 self._configured_capacity, max(0, int(available))
             )
@@ -251,6 +251,11 @@ class PackedStreamHostCache:
         """Protect backward LIFO tail keys from eviction ahead of non-tail entries."""
         with self._lock:
             self._tail_protected_keys = set(keys)
+            self._reindex()
+
+    def finish_tail_keys(self, keys: Sequence[PackedStreamCacheKey]) -> None:
+        with self._lock:
+            self._tail_protected_keys.difference_update(keys)
             self._reindex()
 
     def clear_tail_protected_keys(self) -> None:
@@ -396,6 +401,9 @@ class PackedStreamHostCache:
                 and key not in self._tail_protected_keys
                 and self._resident_bytes + nbytes > self._capacity_bytes
             ):
+                if speculative:
+                    self._scan_rejections += 1
+                    return False
                 if key not in self._ghost_history:
                     self._record_ghost(key)
                     self._scan_rejections += 1
