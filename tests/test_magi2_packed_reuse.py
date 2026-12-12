@@ -581,6 +581,113 @@ def test_packed_rows_are_owned_bounded_and_layer_local(tmp_path, device):
         assert adapter.packed_reuse_hits == 2
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_invalidated_disk_read_cannot_repopulate_host_cache(tmp_path, monkeypatch, batch):
+    source = torch.arange(64).reshape(8, 8)
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=1024, cache_expert_slices=False) as reader:
+        original = reader._read_region
+
+        def invalidate(*args, **kwargs):
+            stale = original(*args, **kwargs)
+            reader.invalidate_cache()
+            return stale + 1
+
+        def demand():
+            return reader.get_slices_to_device("w", [0, 1], device="cpu") if batch else reader.get_slice("w", 0)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "_read_region", invalidate)
+            with pytest.raises(RuntimeError, match="invalidated"):
+                demand()
+        assert reader.snapshot()["cache_entries"] == 0
+        assert torch.equal(demand(), source[:2] if batch else source[0])
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_invalidation_retires_inflight_once_without_reusing_live_slot(monkeypatch, claimed):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(1)
+    started, waiting, resume, replacement = Event(), Event(), Event(), Event()
+    released = []
+
+    def blocked():
+        started.set()
+        assert resume.wait(5)
+        return "old"
+
+    def fresh():
+        assert released == ["old"]
+        replacement.set()
+        return "fresh"
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        try:
+            assert ring.submit("w", blocked, discard=released.append)
+            assert started.wait(3)
+            if claimed:
+                transfer = ring._entries["w"].future
+                result = transfer.result
+
+                def observe():
+                    waiting.set()
+                    return result()
+
+                monkeypatch.setattr(transfer, "result", observe)
+                consumer = workers.submit(ring.take, "w")
+                assert waiting.wait(3)
+            assert ring.submit("unused", lambda: pytest.fail("stale queued read"))
+            workers.submit(ring.invalidate).result(timeout=3)
+            assert ring.snapshot()["prefetch_cancelled_pending"] == 1
+            assert ring.submit("w", fresh)
+            assert ring.snapshot()["prefetch_active"] == 1
+            assert not released and not replacement.is_set()
+            resume.set()
+            if claimed:
+                with pytest.raises(RuntimeError, match="invalidated"):
+                    consumer.result(timeout=3)
+            assert replacement.wait(3)
+            assert ring.take("w") == (True, "fresh")
+            assert ring.snapshot()["prefetch_active"] == ring.snapshot()["prefetch_queued"] == 0
+        finally:
+            resume.set()
+            ring.close()
+    assert released == ["old"]
+
+
+@pytest.mark.parametrize("consumed", [False, True])
+def test_invalidation_revokes_ready_and_borrowed_layer_fields(tmp_path, monkeypatch, consumed):
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
+        packed_prefetch_identity, reuse_layer_prefetches,
+    )
+
+    path = tmp_path / "weights.safetensors"
+    source = torch.arange(64).reshape(8, 8)
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, prefetch_depth=2) as reader:
+        identity = packed_prefetch_identity("w", (0, 1), device="cpu", dtype=None)
+        assert reader.prefetch_slices_to_device("w", [0, 1], device="cpu")
+        reader._prefetch._entries[identity].future.result(timeout=5)
+        with reuse_layer_prefetches([(reader._prefetch, identity)]):
+            if consumed:
+                first = reader.get_slices_to_device("w", [1], device="cpu")
+                assert torch.equal(first, source[[1]])
+            monkeypatch.setattr(reader, "_get_slices_to_device_now",
+                                lambda key, ids, **kwargs: source[list(ids)] + 100)
+            reader.invalidate_cache()
+            assert torch.equal(reader.get_slices_to_device("w", [0, 1], device="cpu"), source[:2] + 100)
+            if consumed:
+                assert torch.equal(first, source[[1]])
+            reader.prefetch_packed_fields(["w"], [1], device="cpu")
+            assert reader.snapshot()["prefetch_submitted"] == 2
+            assert torch.equal(reader.get_slices_to_device("w", [1], device="cpu"), source[[1]] + 100)
+
+
 def test_aborted_step_discards_all_layers_even_when_transfer_fails():
     from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
 
@@ -733,6 +840,39 @@ def test_layer_union_reused_for_subsets_permutations_and_abort(tmp_path, device)
         assert reader.snapshot()["prefetch_queued"] == 0
         assert reader.active_cuda_arena_leases() == 0
         assert torch.equal(view.get_slices_to_device("W_gate_nf4", [1], device=device).cpu(), source[[1]])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_invalidation_preserves_live_borrow_and_reloads_after_reset(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
+        packed_prefetch_identity, reuse_layer_prefetches,
+    )
+
+    path = tmp_path / "weights.safetensors"
+    source = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+    save_file({"w": source}, path)
+    device = torch.device("cuda:0")
+    ids = (1, 2)
+    with StreamingPackedTensorMapping(path, prefetch_depth=2) as reader:
+        identity = packed_prefetch_identity("w", ids, device=device, dtype=None)
+        assert reader.prefetch_slices_to_device("w", ids, device=device)
+        with reuse_layer_prefetches([(reader._prefetch, identity)]):
+            with reader.borrow_packed_fields(("w",), ids, device=device) as (first,):
+                before = reader.snapshot()["h2d_bytes"]
+                assert before == 64
+                reader.invalidate_cache()
+                reader.prefetch_packed_fields(("w",), ids, device=device)
+                with reader.borrow_packed_fields(("w",), ids, device=device) as (fresh,):
+                    assert first.data_ptr() != fresh.data_ptr()
+                    assert torch.equal(fresh.cpu(), source[1:3])
+                assert torch.equal(first.cpu(), source[1:3])
+                assert reader.snapshot()["h2d_bytes"] == 2 * before
+        assert not reader.active_cuda_arena_leases()
+        assert reader.prefetch_slices_to_device("w", ids, device=device)
+        reader._prefetch._entries[identity].future.result(timeout=5)
+        reader.invalidate_cache()
+        assert not reader.active_cuda_arena_leases()
+        assert reader.snapshot()["prefetch_queued"] == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

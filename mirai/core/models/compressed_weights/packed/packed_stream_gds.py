@@ -346,7 +346,17 @@ class GdsVramLookaheadCache:
             entry.demand_lease = None
             entry.pending_consumer = quarantine
             entry.state = "ready" if quarantine is None else "quarantined"
+            if entry.cancelled.is_set() and quarantine is None:
+                self._remove(slot_lease.key)
             self._drained.notify_all()
+
+    def invalidate(self) -> None:
+        """Cancel producers and defer pinned slot retirement until the consumer releases it."""
+        with self._lock:
+            self.reclaim_for_demand(count=self._slots)
+            for entry in self._entries.values():
+                if entry.state == "pinned":
+                    entry.cancelled.set()
 
     def reclaim_for_demand(self, count: int = 1) -> None:
         with self._lock:
@@ -546,6 +556,11 @@ class KvikioGdsReader:
                 )
                 self._lookahead = GdsVramLookaheadCache(self._lookahead_slots, arena=arena, stream=stream)
             return self._lookahead
+
+    def invalidate_lookahead(self) -> None:
+        with self._lookahead_lock:
+            if self._lookahead is not None:
+                self._lookahead.invalidate()
 
     def cancel_lookahead(self) -> None:
         cache = self._lookahead

@@ -728,6 +728,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         cached = self._cache.get(cache_key)
         if cached is not None:
             return cached[0]
+        generation = self._cache.generation
         slice_nbytes = region.nbytes // max(extent, 1)
         tensor = self._read_region(
             region,
@@ -735,8 +736,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             shape=region.shape[1:],
             nbytes=slice_nbytes,
         )
-        self._cache.put(cache_key, (tensor,))
+        self._publish_read(cache_key, (tensor,), generation)
         return tensor
+
+    def _publish_read(self, cache_key, tensors, generation):
+        if not self._cache.put(cache_key, tensors, generation=generation) and generation != self._cache.generation:
+            raise RuntimeError("Packed cache invalidated during read.")
 
     def tensor_nbytes(self, key: str) -> int:
         return int(self._region(key).nbytes)
@@ -754,6 +759,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         """Discard all cached ranges after an integrity or lineage failure."""
         self._cache_epoch = object()
         self._cache.clear()
+        if self._prefetch is not None:
+            self._prefetch.invalidate()
+        if self._gds is not None and self._gds.vram_lookahead_enabled:
+            self._gds.invalidate_lookahead()
 
     @property
     def prefetch_enabled(self) -> bool:
@@ -862,6 +871,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             cache_key = packed_stream_cache_key(str(key), unique_indices)
             host_tensors = self._cache.get(cache_key)
             if host_tensors is None:
+                generation = self._cache.generation
                 trace_request = _request.get()
                 read = self._read_slice_run
                 if trace_request is not None:
@@ -871,7 +881,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 host_tensors = tuple(future.result() for future in futures)
                 if started is not None:
                     self._record_io_wait(key, started)
-                self._cache.put(cache_key, host_tensors)
+                self._publish_read(cache_key, host_tensors, generation)
         if target.type != "cuda":
             stacked = _stack_tensors(host_tensors)
             if reordered:
@@ -1947,7 +1957,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def _warm_expert_cache(self, requests: Mapping[str, Sequence[int]], *, generation=None) -> None:
         try:
             if self._gds is not None:
-                self._warm_gds_expert_cache(requests)
+                self._warm_gds_expert_cache(requests, generation=generation)
                 return
             # Background reads must not block a host-budget reduction or
             # replace rows already delivered by a concurrent demand read.
@@ -1980,12 +1990,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             with self._warm_lock:
                 self._warm_failed += 1
 
-    def _warm_gds_expert_cache(self, requests: Mapping[str, Sequence[int]]) -> None:
+    def _warm_gds_expert_cache(self, requests: Mapping[str, Sequence[int]], *, generation=None) -> None:
         target = self._gds_device
         stream = self._cuda_stream(target) if target.type == "cuda" else None
         cache = self._gds.lookahead_cache(target, stream)
         for key, indices in requests.items():
-            if self._closed:
+            if self._closed or (generation is not None and generation != self._cache.generation):
                 return
             region = self._region(key)
             nbytes = region.nbytes // region.shape[0] * len(indices)
@@ -1993,12 +2003,16 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 continue
             try:
                 cache.submit_lookahead(
-                    (key, indices), load_into=partial(self._load_gds_lookahead, key, indices, target, stream, nbytes),
+                    (key, indices), load_into=partial(
+                        self._load_gds_lookahead, key, indices, target, stream, nbytes, generation=generation,
+                    ),
                 )
             except _SpeculationCancelled:
                 return
 
-    def _load_gds_lookahead(self, key, indices, target, stream, nbytes, storage, cancelled):
+    def _load_gds_lookahead(self, key, indices, target, stream, nbytes, storage, cancelled, *, generation=None):
+        if generation is not None and generation != self._cache.generation:
+            return None
         region = self._region(key)
         runs = self._bounded_runs(key, indices)
         with nullcontext() if stream is None else torch.cuda.stream(stream):

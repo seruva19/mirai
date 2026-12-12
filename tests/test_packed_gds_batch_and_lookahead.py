@@ -478,6 +478,63 @@ def test_gds_vram_lookahead_warm_hit_and_clean_close(tmp_path) -> None:
         mapping.close()
 
 
+def test_gds_invalidation_cancels_running_lookahead(tmp_path, monkeypatch):
+    import threading
+
+    mapping, _backend, source = _mapping(tmp_path, batch_depth=2, lookahead_slots=1)
+    with mapping:
+        mapping.get_slices_to_device("experts", [0], device="cpu")
+        started, resume = threading.Event(), threading.Event()
+        original = mapping._load_gds_lookahead
+        visited = []
+
+        def delayed(*args, **kwargs):
+            visited.append(args[0])
+            started.set()
+            assert resume.wait(5)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(mapping, "_load_gds_lookahead", delayed)
+        assert mapping.warm_expert_cache({"experts": [1]})
+        try:
+            assert started.wait(3)
+            mapping.invalidate_cache()
+        finally:
+            resume.set()
+        mapping._warm_future.result(timeout=5)
+        assert visited == ["experts"]
+        stats = mapping.snapshot()
+        assert stats["gds_vram_lookahead_active_slots"] == stats["speculative_warm_failed"] == 0
+        assert stats["gds_vram_lookahead_cancels"] == 1
+        assert mapping.warm_expert_cache({"experts": [1]})
+        mapping._warm_future.result(timeout=5)
+        torch.testing.assert_close(mapping.get_slices_to_device("experts", [1], device="cpu"), source[[1]])
+        assert mapping.snapshot()["gds_vram_lookahead_hits"] == 1
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_gds_invalidation_revokes_lookahead_without_waiting_for_consumer(tmp_path, pinned):
+    mapping, _backend, source = _mapping(tmp_path, batch_depth=2, lookahead_slots=1)
+    with mapping:
+        mapping.get_slices_to_device("experts", [0], device="cpu")
+        assert mapping.warm_expert_cache({"experts": [1]})
+        mapping._warm_future.result(timeout=5)
+        cache = mapping._gds.lookahead_cache(torch.device("cpu"), None)
+        lease = cache.acquire_demand(("experts", (1,))) if pinned else None
+        try:
+            mapping.invalidate_cache()
+            if pinned:
+                assert lease is not None
+                assert cache.snapshot()["gds_vram_lookahead_active_slots"] == 1
+        finally:
+            if lease is not None:
+                cache.release_slot(lease[2])
+        assert cache.snapshot()["gds_vram_lookahead_active_slots"] == 0
+        actual = mapping.get_slices_to_device("experts", [1], device="cpu")
+        torch.testing.assert_close(actual, source[[1]], rtol=0, atol=0)
+        assert cache.snapshot()["gds_vram_lookahead_hits"] == int(pinned)
+
+
 def test_gds_vram_lookahead_async_ids_and_inert_disabled_mode(tmp_path) -> None:
     mapping, _backend, source = _mapping(tmp_path / "enabled", batch_depth=2, lookahead_slots=1)
     try:

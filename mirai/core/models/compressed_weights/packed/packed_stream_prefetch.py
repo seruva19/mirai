@@ -42,6 +42,10 @@ class PackedStreamPrefetchRing:
             )
         )
         self._lock = threading.Lock()
+        self._drained = threading.Condition(self._lock)
+        self._generation = 0
+        self._retiring = 0
+        self._retirement_error = None
         self._entries: dict[Hashable, _PrefetchEntry] = {}
         self._pending: deque[Hashable] = deque()
         self._lookahead: deque[Hashable] = deque()
@@ -97,6 +101,40 @@ class PackedStreamPrefetchRing:
         self._run_inline(inline)
         return True
 
+    def invalidate(self) -> None:
+        """Revoke cached transfers without waiting for a worker or reusing its slot."""
+        with self._lock:
+            self._generation += 1
+            active = [(e.future, e.discard) for e in self._entries.values() if e.future is not None]
+            self._cancelled_pending += len(self._entries) - len(active)
+            self._evicted += len(active)
+            self._entries.clear()
+            self._pending.clear()
+            self._lookahead.clear()
+            self._retiring += len(active)
+            self._claimed += len(active)
+        for future, discard in active:
+            future.add_done_callback(lambda done, release=discard: self._retire(done, release))
+            future.cancel()
+
+    def _retire(self, future, discard):
+        error = None
+        try:
+            if discard is not None and not future.cancelled() and future.exception() is None:
+                discard(future.result())
+        except Exception as exc:
+            error = exc
+        finally:
+            with self._drained:
+                if error is not None and self._retirement_error is None:
+                    self._retirement_error = error
+                self._retiring -= 1
+                self._claimed -= 1
+                self._active -= 1
+                self._drained.notify_all()
+                inline = self._fill_slots_locked() if not self._closed else ()
+            self._run_inline(inline)
+
     def discard_many(self, identities: Sequence[Hashable]) -> None:
         """Detach a whole layer before any release can start more of its work."""
         active = []
@@ -134,6 +172,7 @@ class PackedStreamPrefetchRing:
     def take(self, identity: Hashable) -> tuple[bool, Any | None]:
         retired = None
         with self._lock:
+            generation = self._generation
             entry = self._entries.pop(identity, None)
             if entry is None or entry.future is None:
                 self._misses += 1
@@ -164,6 +203,10 @@ class PackedStreamPrefetchRing:
                     retired.discard(future.result())
                 return False, None
             value = future.result()
+            if generation != self._generation:
+                if entry.discard is not None:
+                    entry.discard(value)
+                raise RuntimeError("Packed prefetch invalidated during demand.")
         finally:
             elapsed = time.perf_counter() - started
             with self._lock:
@@ -218,10 +261,14 @@ class PackedStreamPrefetchRing:
             future.cancel()
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
+        with self._drained:
+            self._drained.wait_for(lambda: not self._retiring)
         with ExitStack() as cleanup:
             for future, discard in entries:
                 if not future.cancelled() and future.exception() is None and discard is not None:
                     cleanup.callback(discard, future.result())
+            if self._retirement_error is not None:
+                raise RuntimeError("Failed to release invalidated packed prefetch.") from self._retirement_error
 
     def _fill_slots_locked(self) -> list[_PrefetchEntry]:
         inline = []
@@ -298,6 +345,7 @@ class _LayerField:
 
     def __init__(self, ring, identity, leases):
         self.ring = ring
+        self.generation = ring._generation
         self.identity = identity
         self.leases = leases
         self.positions = {idx: pos for pos, idx in enumerate(identity[1])}
@@ -308,7 +356,7 @@ class _LayerField:
     def select(self, requested):
         import torch
 
-        if not requested or not all(i in self.positions for i in requested):
+        if self.generation != self.ring._generation or not requested or not all(i in self.positions for i in requested):
             return None
         reuse = self.attempted
         if not self.attempted:
@@ -442,7 +490,8 @@ class PackedStreamPrefetchHost:
 
         field = fields.get((self._prefetch, key, str(device), str(None)))
         return (
-            field is not None and (not field.attempted or field.tensor is not None)
+            field is not None and field.generation == field.ring._generation
+            and (not field.attempted or field.tensor is not None)
             and (field.stream is None or torch.cuda.current_stream(field.tensor.device) == field.stream)
             and all(i in field.positions for i in indices)
         )
