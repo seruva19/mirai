@@ -4349,10 +4349,12 @@ def test_streamed_training_never_materializes_dense_weights(tmp_path, monkeypatc
 @pytest.mark.skipif(not _CUDA, reason="requires CUDA")
 @pytest.mark.parametrize("fmt", ["fp8", "nf4"])
 def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
+    import math
+
     pytest.importorskip("triton")
     from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
     from mirai.core.models.compressed_weights.packed.packed_trace import (
-        capture_packed_demand, capture_packed_traffic, packed_phase, summarize_packed_traffic,
+        capture_packed_demand, capture_packed_traffic, packed_phase, summarize_expert_decodes, summarize_packed_traffic,
     )
 
     def model():
@@ -4381,8 +4383,9 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
             return y, *torch.autograd.grad(y.float().square().sum(), (rows, scores))
 
         start = reader.snapshot()
+        decodes = []
         with (
-            capture_packed_traffic(max_rows=4096, include_prefetch=True) as events,
+            capture_packed_traffic(max_rows=4096, include_prefetch=True, decodes=decodes) as events,
             capture_packed_demand(max_rows=4096) as demands,
         ):
             with packed_phase("replay", 7, 2):
@@ -4392,6 +4395,13 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
         assert len({event.route_id for event in events}) == 1 and events[0].route_id is not None
         end = reader.snapshot()
         summary = summarize_packed_traffic(events)
+        volumes = summarize_expert_decodes(decodes)
+        assert volumes.keys() == summary.keys()
+        assert all((d.layer, d.microbatch, d.route_id, d.codec) == (7, 2, events[0].route_id, fmt) for d in decodes)
+        assert all(d.row_bytes == 2 * math.prod(store.expert_weight_shape(d.key)[1:]) for d in decodes)
+        assert all(v.fused_bytes > 0 and not v.materialized_bytes for v in volumes.values())
+        assert all(v.amplification >= 1 for v in volumes.values())
+        assert all(len(d.groups) == d.count for d in decodes)
         assert [event.demand for event in events if not event.prefetch] == demands
         assert sum(p.requests for p in summary.values()) == len(demands)
         assert sum(p.prefetched_h2d_bytes for p in summary.values()) > 0
@@ -4399,9 +4409,9 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
         assert sum(p.storage_bytes for p in summary.values()) == end["storage_read_bytes"] - start["storage_read_bytes"]
         assert all((event.layer, event.microbatch) == (7, 2) for event in events)
         assert all(event.ready is not None for event in events if not event.prefetch or event.h2d_bytes)
-        count = len(events), len(demands)
+        count = len(events), len(demands), len(decodes)
         torch.autograd.grad(loss, (rows, scores))
-        assert (len(events), len(demands)) == count
+        assert (len(events), len(demands), len(decodes)) == count
 
         with reuse_packed_rows(16 << 20) as cache:
             expected = execute()
@@ -4467,6 +4477,37 @@ def test_packed_mlp_graph_cache_captures_replays_and_evicts() -> None:
         assert capture_calls == expected_captures
         assert len(cache._entries) == expected_len
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not _CUDA, reason="requires CUDA"))])
+def test_expert_decode_volume_distinguishes_repeats_and_device_only_routes(device):
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        PackedTraceOverflow, capture_packed_traffic, packed_phase, summarize_expert_decodes,
+    )
+
+    store = quantized_experts.Magi2PackedExpertStore(num_groups=4, quant_format="int4")
+    store.quantize_dense("W_gate", torch.randn(4, 32, 48, device=device, dtype=torch.bfloat16))
+    ids = torch.tensor([2, 0, 1], device=device)
+
+    def decode(start):
+        return store.materialize_segment(
+            "W_gate", start, start + 2, dtype=torch.float32, device=torch.device(device), group_ids=ids,
+        )
+
+    records = []
+    with capture_packed_traffic(max_rows=4, decodes=records) as reads, packed_phase("forward", 1, 2):
+        first, second = decode(0), decode(1)
+        with pytest.raises(PackedTraceOverflow, match="max_rows"):
+            decode(0)
+    torch.testing.assert_close(first[1], second[0], rtol=0, atol=0)
+    assert not reads and len(records) == 2
+    volume = summarize_expert_decodes(records)["forward"]
+    assert volume.materialized_bytes == 4 * 32 * 48 * 4 and volume.fused_bytes == 0
+    if device == "cpu":
+        assert volume.unique_bytes == 3 * 32 * 48 * 4
+        assert volume.amplification == 4 / 3
+    else:
+        assert volume.unique_bytes is volume.amplification is None
 
 
 @pytest.mark.skipif(not _CUDA, reason="requires CUDA")

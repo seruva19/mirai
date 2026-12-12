@@ -35,6 +35,7 @@ from mirai.core.models.compressed_weights.packed.fixed_cuda_arena import (
     guard_scoped_saved_tensors,
     is_scoped_weight_borrow_active,
 )
+from mirai.core.models.compressed_weights.packed.packed_trace import trace_expert_decode
 from mirai.core.models.compressed_weights.quantization.blockwise_fp8 import (
     BlockwiseFP8Meta,
     dequantize_blockwise_fp8_weight,
@@ -842,7 +843,7 @@ class Magi2Nf4ExpertStore(nn.Module):
         )
 
     @contextmanager
-    def _borrow_nf4_fields(self, key, start, stop, target, group_ids):
+    def _borrow_nf4_fields(self, key, start, stop, target, group_ids, *, decode_dtype=None, fused=False):
         both = key == MAGI2_FUSED_GATE_UP and self.has_fused_gate_up
         lane = None
         storage_key = key
@@ -887,6 +888,11 @@ class Magi2Nf4ExpertStore(nn.Module):
             absmax = select("_absmax")
             nested = select("_nabsmax")
             offsets = select("_offset")
+            if decode_dtype is not None:
+                trace_expert_decode(
+                    self, ("W_gate", "W_up") if both else (key,), start, stop,
+                    ids if reader is not None else group_ids, decode_dtype, fused=fused,
+                )
             yield packed, absmax, nested, offsets, code, nested_code
 
     def fused_nf4_projection(self, key, start, stop, x, ends, *, group_ids, max_group_rows, transposed):
@@ -897,7 +903,7 @@ class Magi2Nf4ExpertStore(nn.Module):
         count = self.num_groups if group_ids is None else group_ids.numel()
         if self._meta is None or not 0 <= start < stop <= count or ends.numel() != stop - start:
             raise Magi2QuantizedExpertError("Invalid grouped NF4 expert segment.")
-        with self._borrow_nf4_fields(key, start, stop, x.device, group_ids) as fields:
+        with self._borrow_nf4_fields(key, start, stop, x.device, group_ids, decode_dtype=x.dtype, fused=True) as fields:
             return grouped_nf4_projection(
                 x, fields, ends, shape=(rows, columns), lanes=2 if both else 1, meta=self._meta,
                 max_group_rows=max_group_rows, transposed=transposed,
@@ -935,7 +941,7 @@ class Magi2Nf4ExpertStore(nn.Module):
                 stop - start, rows, 2 * cols
             )
 
-        with self._borrow_nf4_fields(key, start, stop, target, group_ids) as fields:
+        with self._borrow_nf4_fields(key, start, stop, target, group_ids, decode_dtype=dtype) as fields:
             packed, absmax, nested, offsets, code, nested_code = fields
             if (count > 1 or out is not None) and target.type == "cuda" and nf4_stack_dequant_supported(
                 elements=int(out_features) * int(in_features), meta=meta
@@ -1163,7 +1169,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
     @torch.no_grad()
     def materialize_segment(self, key, group_start, group_stop, *, dtype, device, group_ids=None, out=None):
         with ExitStack() as leases:
-            fields = self._packed_segment(key, group_start, group_stop, device=device, group_ids=group_ids, leases=leases)
+            fields = self._packed_segment(
+                key, group_start, group_stop, device=device, group_ids=group_ids, leases=leases, decode_dtype=dtype,
+            )
             return self._materialize_packed_fields(key, fields, dtype=dtype, device=device, out=out)
 
     @torch.no_grad()
@@ -1228,11 +1236,20 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
     def fused_packed_projection(self, key, start, stop, x, ends, *, max_group_rows, transposed, group_ids=None, persistent=False,
                                 allow_cpu_reference=False, use_tuned=False):
         with ExitStack() as leases:
-            packed = self._packed_segment(key, start, stop, device=x.device, group_ids=group_ids, leases=leases)
+            packed = self._packed_segment(
+                key, start, stop, device=x.device, group_ids=group_ids, leases=leases, decode_dtype=x.dtype,
+                fused=self._uses_fused_kernel(x, allow_cpu_reference),
+            )
             return self.fused_packed_projection_from_fields(
                 key, packed, x, ends, max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
                 allow_cpu_reference=allow_cpu_reference, use_tuned=use_tuned,
             )
+
+    def _uses_fused_kernel(self, x, allow_cpu_reference):
+        return not (
+            self.rotation_mode != "off" or (self.quant_format == "gguf_iq1" and not self.fused_iq1)
+            or (not x.is_cuda and allow_cpu_reference and self.quant_format != "gguf_iq1")
+        )
 
     def fused_packed_projection_from_fields(
         self, key, packed, x, ends, *, max_group_rows, transposed, persistent=False, out=None, tile_ends=None,
@@ -1244,10 +1261,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         )
 
         _, rows, columns = self.expert_weight_shape(key)
-        if (
-            self.rotation_mode != "off" or (self.quant_format == "gguf_iq1" and not self.fused_iq1)
-            or (not x.is_cuda and allow_cpu_reference and self.quant_format != "gguf_iq1")
-        ):
+        if not self._uses_fused_kernel(x, allow_cpu_reference):
             weights = self._materialize_packed_fields(key, packed, dtype=x.dtype, device=x.device)
             boundaries = [0, *ends.tolist()]
             result = torch.cat([
@@ -1293,7 +1307,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             payload = GroupedFP4Payload(*fields, self._fp4_meta(self.expert_weight_shape(key)[1:]), self.nvfp4_scale_rule)
             return sm120_grouped_forward_w4a16_backward(x, payload, ends, activation_quant=activation_quant)
 
-    def _packed_segment(self, key, group_start, group_stop, *, device, group_ids=None, leases=None):
+    def _packed_segment(
+        self, key, group_start, group_stop, *, device, group_ids=None, leases=None, decode_dtype=None, fused=False,
+    ):
         self._require_loaded(key)
         count = self.num_groups if group_ids is None else group_ids.numel()
         if not 0 <= group_start < group_stop <= count:
@@ -1302,8 +1318,13 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         reader = getattr(self, "_packed_range_reader", None)
         if reader is not None:
             ids = range(group_start, group_stop) if group_ids is None else group_ids[group_start:group_stop].tolist()
-            if leases is not None:
-                return leases.enter_context(reader.borrow_packed_fields(self._buffer_names(key), ids, device=device))
+        if decode_dtype is not None:
+            trace_expert_decode(
+                self, (key,), group_start, group_stop, ids if reader is not None else group_ids,
+                decode_dtype if self.rotation_mode == "off" else torch.float32, fused=fused,
+            )
+        if reader is not None and leases is not None:
+            return leases.enter_context(reader.borrow_packed_fields(self._buffer_names(key), ids, device=device))
         for name in self._buffer_names(key):
             if reader is not None:
                 fields.append(reader.get_slices_to_device(name, ids, device=device))

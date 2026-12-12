@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field as data_field
 from itertools import count
 from typing import Any, Iterator, Sequence
+from weakref import WeakKeyDictionary
 
 
 _traffic = ContextVar("packed_traffic", default=None)
@@ -63,6 +64,7 @@ class PackedTraceOverflow(OverflowError):
 class _TraceScope:
     callback: Any
     include_prefetch: bool = False
+    decode: Any = None
 
 
 @contextmanager
@@ -70,9 +72,10 @@ def _capture_scope(variable, callback, *, include_prefetch=False):
     scope = _TraceScope(callback, include_prefetch)
     token = variable.set(scope)
     try:
-        yield
+        yield scope
     finally:
         scope.callback = None  # A retained graph must not own the trace or its CUDA events.
+        scope.decode = None
         variable.reset(token)
 
 
@@ -283,10 +286,12 @@ def trace_prefetch(reader, key, rows, target, loader, *, cancellation=()):
 @contextmanager
 def capture_packed_traffic(
     *, max_rows: int, max_reads: int | None = None, include_prefetch: bool = False,
+    decodes: list[ExpertDecode] | None = None,
 ) -> Iterator[list[PackedRequest]]:
     """Trace demand and optionally executed prefetches. Drain readers inside the scope for full totals.
 
     The row budget includes both kinds of request. No CUDA synchronization is introduced.
+    Pass an empty list for a separate max_rows budget of logical expert decodes.
     """
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("max_rows must be a positive integer.")
@@ -350,12 +355,102 @@ def capture_packed_traffic(
         finally:
             _request.reset(token)
 
-    with _capture_scope(_traffic, acquire, include_prefetch=include_prefetch):
+    with _capture_scope(_traffic, acquire, include_prefetch=include_prefetch) as scope:
+        if decodes is not None:
+            if decodes:
+                raise ValueError("Provide an empty decode trace per capture.")
+            scope.decode = _decode_recorder(decodes, max_rows, lock)
         yield records
     # Speculation absorbs worker failures so demand can retry. A truncated
     # trace must still fail explicitly when the enclosing capture finishes.
     if overflow is not None:
         raise OverflowError(f"Packed traffic trace exceeds {overflow}.")
+
+
+@dataclass(frozen=True)
+class ExpertDecode:
+    phase: str
+    layer: int
+    microbatch: int
+    route_id: int | None
+    store: int
+    key: str
+    codec: str
+    fused: bool
+    groups: tuple[int, ...] | None
+    count: int
+    row_bytes: int
+
+
+def _decode_recorder(records, remaining, lock):
+    stores = WeakKeyDictionary()
+    ids = count()
+
+    def append(store, keys, start, stop, group_ids, dtype, fused):
+        nonlocal remaining
+        with lock:
+            n = stop - start
+            if n * len(keys) > remaining:
+                raise PackedTraceOverflow("Expert decode trace exceeds max_rows.")
+            remaining -= n * len(keys)
+            if store not in stores:
+                stores[store] = next(ids)
+            groups = None
+            if group_ids is None:
+                groups = tuple(range(start, stop))
+            elif isinstance(group_ids, (list, range)):
+                groups = tuple(group_ids)
+            elif group_ids.device.type == "cpu":
+                groups = tuple(group_ids[start:stop].tolist())
+            for key in keys:
+                _, rows, columns = store.expert_weight_shape(key)
+                records.append(ExpertDecode(
+                    *_phase.get(), stores[store], key, store.quant_format, fused,
+                    groups, n, rows * columns * dtype.itemsize,
+                ))
+
+    return append
+
+
+def trace_expert_decode(store, keys, start, stop, group_ids, dtype, *, fused=False):
+    scope = _traffic.get()
+    if scope is not None and scope.decode is not None:
+        scope.decode(store, keys, start, stop, group_ids, dtype, fused)
+
+
+@dataclass(frozen=True)
+class DecodeTraffic:
+    materialized_bytes: int
+    fused_bytes: int
+    unique_bytes: int | None
+
+    @property
+    def amplification(self):
+        if self.unique_bytes:
+            return (self.materialized_bytes + self.fused_bytes) / self.unique_bytes
+        return None
+
+
+def summarize_expert_decodes(records: Sequence[ExpertDecode]) -> dict[str, DecodeTraffic]:
+    """Logical matrix volume per eager call, excluding internal tile repeats and graph replays.
+
+    Device-only group IDs leave the distinct volume unknown to avoid synchronizing CUDA.
+    Different decode widths count as separate representations.
+    """
+    phases = defaultdict(list)
+    for record in records:
+        phases[record.phase].append(record)
+    result = {}
+    for phase, entries in phases.items():
+        unique = set()
+        totals = [0, 0]
+        for entry in entries:
+            totals[entry.fused] += entry.count * entry.row_bytes
+            if entry.groups is not None:
+                unique.update((entry.store, entry.key, group, entry.row_bytes) for group in entry.groups)
+        known = all(entry.groups is not None for entry in entries)
+        result[phase] = DecodeTraffic(*totals, sum(row[-1] for row in unique) if known else None)
+    return result
 
 
 @dataclass(frozen=True)
