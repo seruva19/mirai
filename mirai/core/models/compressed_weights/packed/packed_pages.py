@@ -123,12 +123,27 @@ def rank_page_bundles(candidates, costs, budget, samples):
     return selected if total > forecast else []
 
 
-def _layout(source, rows_per_page, order):
+def _layout(source, rows_per_page, order, field_bundles=()):
     if type(rows_per_page) is not int or rows_per_page <= 0:
         raise ValueError("rows_per_page must be a positive integer.")
     regions, shards = load_packed_regions(source)
     if len(shards) != 1 or source.name not in shards:
         raise ValueError("Prepare each physical safetensors shard separately.")
+    # Explicit bundles use logical row windows. A wide field may require
+    # several physical pages within the same window as a single scale page.
+    bundles = {}
+    for bundle_id, fields in enumerate(field_bundles):
+        if isinstance(fields, str) or len(fields) < 2:
+            raise ValueError("A field bundle requires at least two field names.")
+        expected = None
+        for position, name in enumerate(fields):
+            region = regions.get(name)
+            if name in bundles or region is None or not region.shape or not region.nbytes:
+                raise ValueError(f"Unknown, empty, scalar or repeated bundle field: {name!r}.")
+            if expected is not None and region.shape[0] != expected:
+                raise ValueError("Bundled fields must have equal row counts.")
+            expected = region.shape[0]
+            bundles[name] = (bundle_id, position)
     groups = {}
     for name, region in sorted(regions.items()):
         if not region.nbytes:
@@ -136,24 +151,29 @@ def _layout(source, rows_per_page, order):
         rows = region.shape[0] if region.shape else 1
         stride = region.nbytes // rows
         chunk = min(_LIMIT, max(1, min(rows_per_page, _LIMIT // stride)) * stride)
-        for group, start in enumerate(range(0, region.nbytes, chunk)):
-            if len(groups) >= _MAX_ENTRIES:
-                raise ValueError("Too many packed pages. Increase rows_per_page.")
-            groups[group, name] = (region.offset + start, min(chunk, region.nbytes - start))
+        window = rows_per_page * stride if name in bundles else chunk
+        priority = (0, *bundles[name]) if name in bundles else (1, name)
+        for group, base in enumerate(range(0, region.nbytes, window)):
+            end = min(base + window, region.nbytes)
+            for start in range(base, end, chunk):
+                if len(groups) >= _MAX_ENTRIES:
+                    raise ValueError("Too many packed pages. Increase rows_per_page.")
+                groups[group, priority, start] = (region.offset + start, min(chunk, end - start))
     if not groups:
         raise ValueError("Cannot pack an empty shard.")
-    count = max(group for group, _ in groups) + 1
+    count = max(key[0] for key in groups) + 1
     if order is None:
         order = range(count)
     if len(order) != count or set(order) != set(range(count)):
         raise ValueError("Expected a permutation of all physical page groups.")
     rank = {group: i for i, group in enumerate(order)}
-    return [groups[key] for key in sorted(groups, key=lambda key: (rank[key[0]], key[1]))]
+    return [groups[key] for key in sorted(groups, key=lambda key: (rank[key[0]], key[1], key[2]))]
 
 
 def prepare_packed_pages(
     source: Path, *, rows_per_page: int = 8, order: Sequence[int] | None = None,
     min_saving: float = 0.05, rates: tuple[float, float] | None = None,
+    field_bundles: Sequence[Sequence[str]] = (),
 ) -> Path:
     """Write one bounded shard at a time. Reuse an identical verified sidecar."""
     if not 0 <= min_saving <= 1:
@@ -162,7 +182,7 @@ def prepare_packed_pages(
         page_cost(1, 1, disk_bytes_per_ms=rates[0], decode_bytes_per_ms=rates[1])
     source = Path(source)
     target = _sidecar(source)
-    layout = _layout(source, rows_per_page, order)
+    layout = _layout(source, rows_per_page, order, field_bundles)
     options = hashlib.sha256(repr((layout, float(min_saving), rates)).encode("ascii")).digest()
     if target.exists():
         reader = PackedPageReader(source)

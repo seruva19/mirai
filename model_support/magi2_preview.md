@@ -809,6 +809,15 @@ from sequences of co-requested page group IDs. Supply it as `order` to
 preparation. Group numbers refer to pages, not individual expert IDs.
 The offset index preserves the original tensor order for forward and backward.
 
+To keep weights beside their scales, pass e.g.
+`field_bundles=[("W_gate_nf4", "W_gate_nf4_absmax", "W_gate_nf4_nabsmax", "W_gate_nf4_offset")]`
+using exact names from the same shard. Include any layer prefix. Each bundle
+requires distinct fields with matching first dimensions and row semantics.
+Bundled group IDs count windows of `rows_per_page` rows even if a large
+field needs multiple pages. Within each window, fields are written in the
+specified order, followed by unbundled pages in name order. Omit shared
+codebooks and other tensors without an expert dimension.
+
 Use one writer per artifact. Rerunning verifies completed shards and skips
 re-encoding them. Incomplete temporary files are ignored. A different
 packing policy requires a separate directory. Keep the original shards

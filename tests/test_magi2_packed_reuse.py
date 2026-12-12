@@ -214,6 +214,41 @@ def test_lossless_pages_roundtrip_clustering_and_resume(tmp_path):
     assert (cost.raw_ms, cost.serial_ms, cost.pipelined_ms) == (10, 9, 5)
 
 
+def test_lossless_field_bundles_share_row_windows_across_page_splits(tmp_path, monkeypatch):
+    from mirai.core.models.compressed_weights.packed import packed_pages
+
+    monkeypatch.setattr(packed_pages, "_LIMIT", 32)
+    path = tmp_path / "bundled.safetensors"
+    values = {name: torch.arange(5 * width, dtype=torch.int32).reshape(5, width)
+              for name, width in (("codes", 5), ("offset", 1), ("scale", 2), ("wide", 9))}
+    values["shared"] = torch.arange(2)
+    save_file(values, path)
+    for fields in (("codes",), ("codes", "codes"), ("codes", "shared"), ("codes", "absent")):
+        with pytest.raises(ValueError):
+            packed_pages.prepare_packed_pages(path, field_bundles=[fields])
+    opts = dict(rows_per_page=3, field_bundles=[("wide", "scale"), ("codes", "offset")], order=[1, 0])
+    output = packed_pages.prepare_packed_pages(path, **opts)
+    assert packed_pages.prepare_packed_pages(path, **opts) == output
+    with StreamingPackedTensorMapping(path, lossless_pages=True) as reader:
+        physical = reader._shards[path.name]
+        regions = {name: reader._region(name) for name in values}
+        observed = []
+        for logical, _, size, _, _ in sorted(physical.pages, key=lambda page: page[1]):
+            name, region = next((name, r) for name, r in regions.items() if r.offset <= logical < r.offset + r.nbytes)
+            observed.append((name, logical - region.offset, size))
+        assert observed == [
+            ("wide", 108, 32), ("wide", 140, 32), ("wide", 172, 8), ("scale", 24, 16),
+            ("codes", 60, 20), ("codes", 80, 20), ("offset", 12, 8),
+            ("wide", 0, 32), ("wide", 32, 32), ("wide", 64, 32), ("wide", 96, 12), ("scale", 0, 24),
+            ("codes", 0, 20), ("codes", 20, 20), ("codes", 40, 20), ("offset", 0, 12), ("shared", 0, 16),
+        ]
+        for name, tensor in values.items():
+            assert torch.equal(reader[name], tensor)
+            if name != "shared":
+                for ids in ([4, 1, 3, 0, 4], [3, 2, 1]):
+                    assert torch.equal(reader.get_slices_to_device(name, ids, device="cpu"), tensor[ids])
+
+
 def test_lossless_pages_resume_after_interrupted_shard_and_gate_by_decode_cost(tmp_path, monkeypatch):
     from mirai.core.models.compressed_weights.packed import packed_pages
 
