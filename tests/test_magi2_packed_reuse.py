@@ -605,6 +605,62 @@ def test_speculative_insert_does_not_replace_demand_or_advance_schedule():
     assert cache.get(key)[0] is tensor
 
 
+@pytest.mark.parametrize("outcome", ["success", "failure", "invalidate"])
+def test_demand_overlap_shares_uncacheable_rows_and_releases_waiters(tmp_path, monkeypatch, outcome):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "concurrent.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=1, cache_expert_slices=True, cache_eviction="schedule_opt",
+    ) as reader, ThreadPoolExecutor(max_workers=2) as workers:
+        started, second, resume = threading.Event(), threading.Event(), threading.Event()
+        original = reader._read_slice_run_batch
+        calls = []
+
+        def delayed(key, runs, *, priority):
+            calls.append((priority, tuple(runs)))
+            if len(calls) == 1:
+                started.set()
+                assert resume.wait(timeout=5)
+                if outcome == "failure":
+                    raise OSError("read failure")
+            else:
+                second.set()
+            return original(key, runs, priority=priority)
+
+        reader.set_cache_access_schedule([("slice", "w", (i,)) for i in [0, 1, 1, 2]])
+        monkeypatch.setattr(reader, "_read_slice_run_batch", delayed)
+        first = workers.submit(reader.get_slices_to_device, "w", [0, 1], device="cpu")
+        try:
+            assert started.wait(timeout=5)
+            other = workers.submit(reader.get_slices_to_device, "w", [2, 1, 1], device="cpu")
+            assert second.wait(timeout=5)
+            assert reader.warm_expert_cache({"w": [0, 1]})
+            reader._warm_future.result(timeout=5)
+            assert calls == [("high", ((0, 2),)), ("high", ((2, 1),))]
+            assert reader.snapshot()["cache_joined_rows"] == 1
+            if outcome == "invalidate":
+                reader.invalidate_cache()
+                with pytest.raises(RuntimeError, match="invalidated"):
+                    other.result(timeout=5)
+        finally:
+            resume.set()
+        if outcome == "success":
+            assert torch.equal(first.result(timeout=5), source[[0, 1]])
+            assert torch.equal(other.result(timeout=5), source[[2, 1, 1]])
+        else:
+            for future in (first, other):
+                with pytest.raises(OSError if outcome == "failure" else RuntimeError, match="failure|invalidated"):
+                    future.result(timeout=5)
+        assert not reader._cache._loading
+        assert not reader._cache._pending_misses
+        assert reader.snapshot()["cache_reserved_keys"] == 0
+        assert torch.equal(reader.get_slices_to_device("w", [1], device="cpu"), source[[1]])
+
+
 def test_stalled_speculation_cannot_block_demand(tmp_path):
     import threading
 

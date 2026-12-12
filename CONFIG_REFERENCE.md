@@ -7051,6 +7051,12 @@ Admission and eviction policy for the positive-capacity host packed-stream cache
 
 For layer-wise MAGI-2 Preview with `schedule_opt`, the backward schedule ranks cached slices by the reverse traversal and the active IDs recorded during forward. Speculative reads do not advance the layer clock. A completed layer loses its priority, and leaving the window removes the schedule. Outside a known schedule, eviction uses LRU.
 
+Concurrent requests to the same host expert slice cache share outstanding
+demand reads. `cache_joined_rows` counts rows served through another
+request's in-flight result, including rows too large for cache admission.
+Read errors propagate to waiting consumers. Invalidating the cache rejects
+outstanding results from the previous generation.
+
 ### `packed_stream_cache_pinned_fraction`
 
 - **Type:** float

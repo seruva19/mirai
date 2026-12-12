@@ -6,7 +6,8 @@ import heapq
 import threading
 from bisect import bisect_right
 from collections import Counter, OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from typing import Any
 
@@ -98,7 +99,10 @@ class PackedStreamHostCache:
         self._reserved_counts: Counter[PackedStreamCacheKey] = Counter()
         self._next_reservation_token = 1
         self._layer_stats: dict[str, dict[str, int]] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._loading: dict[PackedStreamCacheKey, Future] = {}
+        self._joined_rows = 0
+        self._generation = 0
 
     @property
     def enabled(self) -> bool:
@@ -353,8 +357,74 @@ class PackedStreamHostCache:
         if len(self._victims) > 2 * len(self._entries) + 64:
             self._reindex()
 
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def pending_or_cached(self, key: PackedStreamCacheKey) -> bool:
+        with self._lock:
+            return key in self._loading or key in self._entries
+
+    def load_rows(
+        self, keys: Mapping[int, PackedStreamCacheKey], row_bytes: int,
+        read: Callable[[tuple[int, ...]], Iterator[tuple[int, Any]]],
+    ) -> dict[int, Any]:
+        """Claim all misses atomically. Complete owned reads before waiting on any peer."""
+        ready = {}
+        joined = {}
+        owned = []
+        with self._lock:
+            generation = self._generation
+            for index, key in keys.items():
+                peer = self._loading.get(key)
+                hit = self.get(key, miss_bytes=row_bytes, shared=peer is not None)
+                if hit is not None:
+                    ready[index] = hit[0]
+                elif peer is not None:
+                    joined[index] = peer
+                else:
+                    owned.append(index)
+            self._joined_rows += len(joined)
+            if owned:
+                flight = Future()
+                for index in owned:
+                    self._loading[keys[index]] = flight
+
+        if owned:
+            try:
+                fetched = dict(read(tuple(owned)))
+                if fetched.keys() != set(owned):
+                    raise OSError("Incomplete packed expert row read.")
+                with self._lock:
+                    if generation != self._generation:
+                        raise RuntimeError("Packed cache invalidated during row read.")
+                    for index, tensor in fetched.items():
+                        self.put(keys[index], (tensor,))
+                    flight.set_result(fetched)
+                ready.update(fetched)
+            except BaseException as exc:
+                with self._lock:
+                    if not flight.done():
+                        flight.set_exception(exc)
+                    if generation == self._generation and self._explicit_schedule:
+                        for index in owned:
+                            self._pending_misses.pop(keys[index], None)
+                raise
+            finally:
+                with self._lock:
+                    for index in owned:
+                        if self._loading.get(keys[index]) is flight:
+                            del self._loading[keys[index]]
+        for index, peer in joined.items():
+            ready[index] = peer.result()[index]
+        with self._lock:
+            if generation != self._generation:
+                raise RuntimeError("Packed cache invalidated during row read.")
+        return ready
+
     def get(
-        self, key: PackedStreamCacheKey, *, miss_bytes: int = 0
+        self, key: PackedStreamCacheKey, *, miss_bytes: int = 0, shared: bool = False
     ) -> PackedStreamCacheValue | None:
         if not self.enabled:
             return None
@@ -366,7 +436,7 @@ class PackedStreamHostCache:
             entry = self._entries.get(key)
             if self._eviction_policy == "schedule_opt" and self._explicit_schedule:
                 self._advance(key)
-                if entry is None:
+                if entry is None and not shared:
                     self._pending_misses[key] += 1
             if entry is None:
                 self._misses += 1
@@ -388,12 +458,15 @@ class PackedStreamHostCache:
         tensors: Sequence[Any],
         *,
         speculative: bool = False,
+        generation: int | None = None,
     ) -> bool:
         if not self.enabled:
             return False
         value = tuple(tensors)
         nbytes = _tensors_retained_bytes(value)
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return False
             if speculative and key in self._entries:
                 return False
             if not speculative and self._eviction_policy == "schedule_opt" and self._explicit_schedule:
@@ -568,6 +641,11 @@ class PackedStreamHostCache:
 
     def clear(self) -> None:
         with self._lock:
+            self._generation += 1
+            for flight in set(self._loading.values()):
+                if not flight.done():
+                    flight.set_exception(RuntimeError("Packed cache invalidated during row read."))
+            self._loading.clear()
             self._entries.clear()
             self._unpinned.clear()
             self._resident_bytes = 0
@@ -637,6 +715,8 @@ class PackedStreamHostCache:
                 "worst_layer_miss_rate": float(worst_rate),
                 "worst_layer_miss_bytes": int(worst_bytes),
             }
+            if self._joined_rows:
+                stats["cache_joined_rows"] = self._joined_rows
             if self._eviction_policy != "lru":
                 if self._layer_schedule:
                     stats["cache_scheduled_fields"] = len(self._layer_schedule)

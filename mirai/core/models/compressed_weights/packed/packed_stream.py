@@ -1472,16 +1472,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 with self._warm_lock:
                     self._warm_joins += int(completed)
                     self._warm_timeouts += int(not completed)
-            tensors = {
-                index: self._cache.get(cache_key, miss_bytes=slice_nbytes)
-                for index, cache_key in cache_keys.items()
-            }
-            missing = tuple(index for index in indices if tensors[index] is None)
-            for index, tensor in self._read_expert_rows(key, missing, slice_nbytes, priority="high"):
-                entry = (tensor,)
-                tensors[index] = entry
-                self._cache.put(cache_keys[index], entry)
-            return tuple(tensors[index][0] for index in indices)
+            tensors = self._cache.load_rows(
+                cache_keys, slice_nbytes,
+                lambda missing: self._read_expert_rows(key, missing, slice_nbytes, priority="high"),
+            )
+            return tuple(tensors[index] for index in indices)
 
     def _read_expert_rows(self, key, missing, row_bytes, *, priority):
         runs = self._bounded_runs(key, missing)
@@ -1710,12 +1705,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 return
             # Background reads must not block a host-budget reduction or
             # replace rows already delivered by a concurrent demand read.
+            generation = self._cache.generation
             for key, indices in requests.items():
-                if self._closed or not self._cache.enabled:
+                if self._closed or not self._cache.enabled or generation != self._cache.generation:
                     return
                 missing = tuple(
                     index for index in indices
-                    if not self._cache.contains(packed_stream_cache_key(key, (index,), access="slice"))
+                    if not self._cache.pending_or_cached(packed_stream_cache_key(key, (index,), access="slice"))
                 )
                 if not missing:
                     continue
@@ -1723,7 +1719,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 row_bytes = max(region.nbytes // max(int(region.shape[0]), 1), 1)
                 for index, tensor in self._read_expert_rows(key, missing, row_bytes, priority="low"):
                     cache_key = packed_stream_cache_key(key, (index,), access="slice")
-                    self._cache.put(cache_key, (tensor,), speculative=True)
+                    self._cache.put(cache_key, (tensor,), speculative=True, generation=generation)
         except Exception:
             # The demand path retries the read and owns error reporting for required weights.
             with self._warm_lock:
