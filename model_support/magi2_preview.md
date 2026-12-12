@@ -775,6 +775,24 @@ enabling base block swap.
 
 ---
 
+### Offline packed traffic estimates
+
+The Python API in `mirai.core.models.compressed_weights.packed.packed_trace`
+captures calls to `borrow_packed_fields` in the current execution context.
+Wrap a representative step with `capture_packed_demand(max_rows=...)` and
+retain the yielded list. The limit counts field-row pairs and raises
+`OverflowError` on overflow. Records contain opaque field IDs, sizes and
+group indices. Treat routing information as private.
+
+Pass the list, a sequence of compute durations in milliseconds (one per
+call) and candidate `ReplayPlan` objects to `choose_replay_plan` with
+`staging_bytes` and an optional `max_pause_ms`. Supply calibrated disk and
+link bytes per millisecond. Each plan models serial disk and link lanes,
+an initially empty pair of row caches, and ideal lookahead in units of
+calls. The staging limit covers the rolling sum of link payloads. Allocator
+overhead, contention, packing kernels and reader-specific bypasses are
+excluded. These estimates do not change runtime settings.
+
 ## Model-specific features
 
 ### Training, residency, and inference core

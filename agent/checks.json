@@ -1221,6 +1221,10 @@
       ]
     },
     {
+      "path": "mirai/core/models/compressed_weights/packed/packed_trace.py",
+      "checks": ["compressed_weights", "residency", "static"]
+    },
+    {
       "path": "mirai/core/models/compressed_weights/packed/packed_stream.py",
       "checks": [
         "compressed_weights",

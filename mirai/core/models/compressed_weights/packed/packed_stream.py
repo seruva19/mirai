@@ -335,6 +335,7 @@ class _LayerPackedRows:
 
 
 _layer_rows: ContextVar[_LayerPackedRows | None] = ContextVar("packed_layer_rows", default=None)
+_row_observer: ContextVar[Any] = ContextVar("packed_row_observer", default=None)
 
 
 @contextmanager
@@ -896,11 +897,14 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def borrow_packed_fields(self, keys, indices, *, device):
         """Supply short-lived packed fields on the current CUDA stream."""
         cache = _layer_rows.get()
-        if cache is not None:
+        observer = _row_observer.get()
+        if cache is not None or observer is not None:
             keys, indices = tuple(keys), tuple(indices)
             if self._closed:
                 raise RuntimeError("Packed stream mapping is closed.")
-            if keys and indices:
+            if observer is not None and keys and indices:
+                observer(self, keys, indices)
+            if cache is not None and keys and indices:
                 with cache.borrow(self, keys, indices, device) as values:
                     yield values
                 return
