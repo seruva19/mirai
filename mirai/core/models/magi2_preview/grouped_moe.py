@@ -1783,26 +1783,40 @@ def _fused_packed_grouped_projection(
         raise Magi2GroupedMoEPolicyError("Fused grouped GEMM requires a supported uniform packed expert format.")
     group_ids = store.group_ids if isinstance(store, _ActiveExpertGroups) else None
     active = [(segment, maximum) for segment, maximum in segments if segment.row_count]
-    outputs = []
+    if not active:
+        return x_sorted.new_empty((0, columns))
+    # Each nonempty segment owns contiguous rows. Write them directly into
+    # the final projection so concatenation never doubles the live output.
+    output = None
+    if len(active) > 1:
+        cursor = 0
+        for segment, _ in active:
+            if segment.row_start != cursor or segment.row_stop <= cursor:
+                raise ValueError("Packed projection segments must partition the input rows.")
+            cursor = segment.row_stop
+        if cursor != x_sorted.shape[0]:
+            raise ValueError("Packed projection segments must cover all input rows.")
+        output = x_sorted.new_empty((cursor, columns))
     for index, (segment, maximum) in enumerate(active):
         start, stop = segment.group_start, segment.group_stop
         if index + 1 < len(active) and store.packed_prefetch_enabled:
             upcoming, _ = active[index + 1]
             store.prefetch_segment(key, upcoming.group_start, upcoming.group_stop, device=x_sorted.device, dtype=x_sorted.dtype)
+        out = None if output is None else output[segment.row_start:segment.row_stop]
         if physical_store.quant_format == "nf4":
-            outputs.append(physical_store.fused_nf4_projection(
+            result = physical_store.fused_nf4_projection(
                 key, start, stop, x_sorted[segment.row_start:segment.row_stop], offsets[start:stop] - segment.row_start,
-                max_group_rows=maximum, transposed=transposed, group_ids=group_ids,
-            ))
-            continue
-        outputs.append(physical_store.fused_packed_projection(
-            key, start, stop, x_sorted[segment.row_start:segment.row_stop], offsets[start:stop] - segment.row_start,
-            max_group_rows=maximum, transposed=transposed, group_ids=group_ids, persistent=persistent,
-            **({"use_tuned": True} if use_tuned else {}),
-        ))
-    if not outputs:
-        return x_sorted.new_empty((0, columns))
-    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+                max_group_rows=maximum, transposed=transposed, group_ids=group_ids, out=out,
+            )
+        else:
+            result = physical_store.fused_packed_projection(
+                key, start, stop, x_sorted[segment.row_start:segment.row_stop], offsets[start:stop] - segment.row_start,
+                max_group_rows=maximum, transposed=transposed, group_ids=group_ids, persistent=persistent,
+                use_tuned=use_tuned, out=out,
+            )
+        if output is None:
+            return result
+    return output
 
 
 def _projection_boundaries(

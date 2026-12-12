@@ -94,9 +94,10 @@ def _grouped_nf4(
     tl.store(Out + m[:, None] * N + n[None, :], acc, live[:, None] & (n[None, :] < N))
 
 
-def grouped_nf4_projection(x, fields, ends, *, shape, lanes, meta, max_group_rows, transposed):
+def grouped_nf4_projection(x, fields, ends, *, shape, lanes, meta, max_group_rows, transposed, out=None):
     """Run sorted NF4 groups from leased, double-quantized single or paired matrices."""
     from .grouped_fp4_triton import _validate_group_ends
+    from .output_buffer import validate_output_buffer
 
     h, w = shape
     k, n = (w * lanes, h) if transposed else (h, w * lanes)
@@ -118,7 +119,10 @@ def grouped_nf4_projection(x, fields, ends, *, shape, lanes, meta, max_group_row
                 or (field.dtype != torch.uint8 if i < 2 else field.dtype not in formats)):
             raise ValueError("Invalid grouped NF4 packed field.")
     _validate_group_ends(ends, x.shape[0], max_group_rows)
-    out = x.new_empty((x.shape[0], n))
+    if out is None:
+        out = x.new_empty((x.shape[0], n))
+    else:
+        validate_output_buffer(out, shape=(x.shape[0], n), dtype=x.dtype, device=x.device, inputs=(x, *fields, ends))
     if x.shape[0]:
         _grouped_nf4[(ends.numel(), triton.cdiv(max_group_rows, 16), triton.cdiv(n, 32))](
             x.contiguous(), *fields, ends.contiguous(), out, x.shape[0], k, n, h, w, lanes,

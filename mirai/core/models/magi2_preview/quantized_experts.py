@@ -895,7 +895,7 @@ class Magi2Nf4ExpertStore(nn.Module):
                 )
             yield packed, absmax, nested, offsets, code, nested_code
 
-    def fused_nf4_projection(self, key, start, stop, x, ends, *, group_ids, max_group_rows, transposed):
+    def fused_nf4_projection(self, key, start, stop, x, ends, *, group_ids, max_group_rows, transposed, out=None):
         from mirai.core.models.compressed_weights.quantization.nf4_w4a16 import grouped_nf4_projection
 
         both = key == MAGI2_FUSED_GATE_UP and self.has_fused_gate_up
@@ -906,7 +906,7 @@ class Magi2Nf4ExpertStore(nn.Module):
         with self._borrow_nf4_fields(key, start, stop, x.device, group_ids, decode_dtype=x.dtype, fused=True) as fields:
             return grouped_nf4_projection(
                 x, fields, ends, shape=(rows, columns), lanes=2 if both else 1, meta=self._meta,
-                max_group_rows=max_group_rows, transposed=transposed,
+                max_group_rows=max_group_rows, transposed=transposed, out=out,
             )
 
     def _materialize_nf4_segment(self, key, group_start, group_stop, *, dtype, device, group_ids, out=None):
@@ -1234,7 +1234,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         )
 
     def fused_packed_projection(self, key, start, stop, x, ends, *, max_group_rows, transposed, group_ids=None, persistent=False,
-                                allow_cpu_reference=False, use_tuned=False):
+                                allow_cpu_reference=False, use_tuned=False, out=None):
         with ExitStack() as leases:
             packed = self._packed_segment(
                 key, start, stop, device=x.device, group_ids=group_ids, leases=leases, decode_dtype=x.dtype,
@@ -1242,7 +1242,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             )
             return self.fused_packed_projection_from_fields(
                 key, packed, x, ends, max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
-                allow_cpu_reference=allow_cpu_reference, use_tuned=use_tuned,
+                allow_cpu_reference=allow_cpu_reference, use_tuned=use_tuned, out=out,
             )
 
     def _uses_fused_kernel(self, x, allow_cpu_reference):
@@ -1262,6 +1262,13 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
 
         _, rows, columns = self.expert_weight_shape(key)
         if not self._uses_fused_kernel(x, allow_cpu_reference):
+            if out is not None:
+                from mirai.core.models.compressed_weights.quantization.output_buffer import validate_output_buffer
+
+                validate_output_buffer(
+                    out, shape=(x.shape[0], rows if transposed else columns), dtype=x.dtype,
+                    device=x.device, inputs=(x, *packed, ends),
+                )
             weights = self._materialize_packed_fields(key, packed, dtype=x.dtype, device=x.device)
             boundaries = [0, *ends.tolist()]
             result = torch.cat([

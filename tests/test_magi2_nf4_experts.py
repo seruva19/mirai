@@ -4325,6 +4325,16 @@ def test_magi2_backend_fused_packed_modes_match_reference(fmt: str, flags: dict[
         actual = fused_backend.branch_features(moe, x_heads, sorted_rows, offsets, "bmm", "bmm")
     torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
 
+    def project():
+        inputs = x_heads.detach().requires_grad_()
+        features = fused_backend.branch_features(moe, inputs, sorted_rows, offsets, "bmm", "bmm")
+        return features, torch.autograd.grad(features.float().sum(), inputs)[0]
+
+    single = project()
+    store.set_expert_weight_access_policy(expert_weight_access="chunked_dequant", expert_dequant_chunk_size=1)
+    for split, whole in zip(project(), single, strict=True):
+        torch.testing.assert_close(split, whole, rtol=0, atol=0)
+
 
 @pytest.mark.skipif(not _CUDA, reason="requires CUDA")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -4355,6 +4365,22 @@ def test_grouped_nf4_paired_scale_grids_cross_tile_edge(dtype):
         if transpose:
             reference = reference.transpose(1, 2)
         assert torch.equal(actual.view(torch.int16), reference.reshape(-1, n).view(torch.int16))
+        destination = torch.full((2 * k + 2, n), 41, device=x.device, dtype=dtype)
+        out = destination[1:-1]
+        assert store.fused_nf4_projection(
+            key, 0, 3, x, ends, group_ids=None, max_group_rows=k, transposed=transpose, out=out,
+        ) is out
+        assert torch.equal(actual, out) and torch.all(destination[[0, -1]] == 41)
+        with pytest.raises(ValueError, match="contiguous"):
+            store.fused_nf4_projection(
+                key, 0, 3, x, ends, group_ids=None, max_group_rows=k, transposed=transpose, out=out[:-1],
+            )
+        shared = torch.empty(2 * k * max(k, n), device=x.device, dtype=dtype)
+        with pytest.raises(ValueError, match="overlap"):
+            store.fused_nf4_projection(
+                key, 0, 3, shared[:x.numel()].view_as(x), ends, group_ids=None,
+                max_group_rows=k, transposed=transpose, out=shared[:out.numel()].view_as(out),
+            )
         with store._borrow_nf4_fields(key, 0, 3, x.device, None) as fields:
             with pytest.raises(ValueError, match="packed field"):
                 grouped_nf4_projection(
@@ -4414,8 +4440,23 @@ def test_streamed_training_never_materializes_dense_weights(tmp_path, monkeypatc
         expected = execute(False)
         method = "_materialize_packed_fields" if fmt == "fp8" else "_materialize_nf4_segment"
         monkeypatch.setattr(store, method, lambda *a, **k: pytest.fail("dense weight"))
+        projected = set()
+        name = "fused_nf4_projection" if fmt == "nf4" else "fused_packed_projection"
+        project = getattr(store, name)
+
+        def verify_destination(*args, **kwargs):
+            output = project(*args, **kwargs)
+            if (out := kwargs.get("out")) is not None:
+                assert output is out
+                if out.storage_offset() > 0:
+                    projected.add(kwargs["transposed"])
+            return output
+
+        monkeypatch.setattr(store, name, verify_destination)
         for actual, ref in zip(execute(True), expected, strict=True):
             torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+        if not lora:
+            assert projected == {False, True}
 
 
 @pytest.mark.skipif(not _CUDA, reason="requires CUDA")

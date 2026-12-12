@@ -597,6 +597,10 @@ python scripts/tools/export_compressed_weights_packed_state.py \
     Requires uniform unrotated weights, standard expert autograd and
     reference packed backward. Paged graphs and activation quantization
     are unsupported with this option.
+  When a fused projection spans multiple nonempty expert segments, each
+  segment writes its own row range directly into the final output buffer.
+  This avoids a second full output allocation for concatenation in both
+  forward and input-gradient projections.
 - `family_params.expert_persistent_packed = true` runs a persistent Triton grid
   skipping empty groups; `family_params.expert_packed_graph_cache_size`
   (`1..8`) configures resident power-of-two CUDA Graph buckets (requires
