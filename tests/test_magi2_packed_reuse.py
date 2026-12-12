@@ -394,6 +394,49 @@ def test_demand_joins_only_current_disk_wave_and_retries_failed_reads(tmp_path, 
         assert reader._warm_wave is None
 
 
+def test_joint_budget_can_reclaim_warm_rows_during_read(tmp_path, monkeypatch):
+    import threading
+
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    path = tmp_path / "concurrent.safetensors"
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(path, cache_capacity_bytes=256, cache_expert_slices=True) as reader:
+        reader.get_slices_to_device("w", [0], device="cpu")
+        started, resume = threading.Event(), threading.Event()
+        read = reader._read_slice_run_batch
+
+        def delayed(*args, **kwargs):
+            started.set()
+            assert resume.wait(timeout=5)
+            return read(*args, **kwargs)
+
+        monkeypatch.setattr(reader, "_read_slice_run_batch", delayed)
+        assert reader.warm_expert_cache({"w": (0, 1, 2)})
+        try:
+            assert started.wait(timeout=5)
+            reader.limit_weight_cache(0)
+        finally:
+            resume.set()
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["cache_entries"] == 0
+        assert reader.snapshot()["speculative_warm_failed"] == 0
+        reader.limit_weight_cache(None)
+        assert torch.equal(reader.get_slices_to_device("w", [2, 0], device="cpu"), source[[2, 0]])
+
+
+def test_speculative_insert_does_not_replace_demand_or_advance_schedule():
+    cache = PackedStreamHostCache(4, eviction_policy="schedule_opt")
+    key = ("slice", "w", (0,))
+    cache.set_access_schedule([key, key])
+    tensor = torch.ones(1)
+    assert cache.put(key, (tensor,), speculative=True)
+    assert cache._cursor == -1
+    assert cache.get(key)[0] is tensor
+    assert not cache.put(key, (tensor.clone(),), speculative=True)
+    assert cache._cursor == 0
+    assert cache.get(key)[0] is tensor
+
+
 def test_stalled_speculation_cannot_block_demand(tmp_path):
     import threading
 
@@ -404,5 +447,7 @@ def test_stalled_speculation_cannot_block_demand(tmp_path):
         reader._warm_wave = ("w", frozenset({3}), threading.Event())
         assert torch.equal(reader.get_slices_to_device("w", [2], device="cpu"), source[[2]])
         assert reader._warm_timeouts == 0
+        assert torch.equal(reader.get_slices_to_device("w", [3], device="cpu"), source[[3]])
+        assert reader._warm_timeouts == 1
         assert torch.equal(reader.get_slices_to_device("w", [3], device="cpu"), source[[3]])
         assert reader._warm_timeouts == 1

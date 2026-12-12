@@ -1348,7 +1348,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             # Only join an already issued physical wave. A queued job may depend
             # on the very worker requesting this row. Demand always retries.
             wave = getattr(self, "_warm_wave", None)
-            if wave is not None and wave[0] == key and not wave[1].isdisjoint(cache_keys):
+            if wave is not None and wave[0] == key and any(
+                idx in wave[1] and not self._cache.contains(cache_key)
+                for idx, cache_key in cache_keys.items()
+            ):
                 started = time.perf_counter()
                 completed = wave[2].wait(timeout=0.010)
                 self._record_io_wait(key, started)
@@ -1388,7 +1391,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             budget = sum(count for _, count in runs) * row_bytes
         begin = 0
         while begin < len(runs):
-            if priority == "low" and self._closed:
+            if priority == "low" and (self._closed or not self._cache.enabled):
                 return
             end = begin + 1
             size = runs[begin][1] * row_bytes
@@ -1584,23 +1587,22 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if self._gds is not None:
                 self._warm_gds_expert_cache(requests)
                 return
-            reservation_keys = tuple(
-                packed_stream_cache_key(key, (index,), access="slice")
-                for key, indices in requests.items() for index in indices
-            )
-            with self._cache.reservation(reservation_keys):
-                for key, indices in requests.items():
-                    missing = tuple(
-                        index for index in indices
-                        if not self._cache.contains(packed_stream_cache_key(key, (index,), access="slice"))
-                    )
-                    if self._closed or not missing:
-                        continue
-                    region = self._region(key)
-                    row_bytes = max(region.nbytes // max(int(region.shape[0]), 1), 1)
-                    for index, tensor in self._read_expert_rows(key, missing, row_bytes, priority="low"):
-                        cache_key = packed_stream_cache_key(key, (index,), access="slice")
-                        self._cache.put(cache_key, (tensor,))
+            # Background reads must not block a host-budget reduction or
+            # replace rows already delivered by a concurrent demand read.
+            for key, indices in requests.items():
+                if self._closed or not self._cache.enabled:
+                    return
+                missing = tuple(
+                    index for index in indices
+                    if not self._cache.contains(packed_stream_cache_key(key, (index,), access="slice"))
+                )
+                if not missing:
+                    continue
+                region = self._region(key)
+                row_bytes = max(region.nbytes // max(int(region.shape[0]), 1), 1)
+                for index, tensor in self._read_expert_rows(key, missing, row_bytes, priority="low"):
+                    cache_key = packed_stream_cache_key(key, (index,), access="slice")
+                    self._cache.put(cache_key, (tensor,), speculative=True)
         except Exception:
             # The demand path retries the read and owns error reporting for required weights.
             with self._warm_lock:

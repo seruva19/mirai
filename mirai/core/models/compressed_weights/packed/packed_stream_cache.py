@@ -365,13 +365,17 @@ class PackedStreamHostCache:
         self,
         key: PackedStreamCacheKey,
         tensors: Sequence[Any],
+        *,
+        speculative: bool = False,
     ) -> bool:
         if not self.enabled:
             return False
         value = tuple(tensors)
         nbytes = _tensors_retained_bytes(value)
         with self._lock:
-            if self._eviction_policy == "schedule_opt" and self._explicit_schedule:
+            if speculative and key in self._entries:
+                return False
+            if not speculative and self._eviction_policy == "schedule_opt" and self._explicit_schedule:
                 pending = self._pending_misses.get(key, 0)
                 if pending > 0:
                     if pending == 1:
