@@ -122,7 +122,7 @@ __all__ = [
 ]
 
 
-PACKED_GROUPED_GEMM_FORMATS = frozenset({"nvfp4", "mxfp4", "int4", "gguf_iq2", "gguf_iq3", "gguf_iq4"})
+PACKED_GROUPED_GEMM_FORMATS = frozenset({"nvfp4", "mxfp4", "int4", "fp8", "gguf_iq2", "gguf_iq3", "gguf_iq4"})
 
 
 @dataclass(frozen=True)
@@ -178,6 +178,12 @@ def _dummy_packed_fields(problem, device):
     fmt = problem.quant_format
     elements = problem.in_features * problem.out_features
     groups = problem.num_experts
+    if fmt == "fp8":
+        rows, cols = problem.in_features, problem.out_features
+        return (
+            torch.zeros((groups, rows, cols), dtype=torch.uint8, device=device),
+            torch.ones((groups, (rows + 127) // 128, (cols + 127) // 128), dtype=torch.float32, device=device),
+        )
     if fmt in GGUF_TYPE_SIZE:
         return (torch.zeros((groups, gguf_num_superblocks(elements), GGUF_TYPE_SIZE[fmt]),
                             dtype=torch.uint8, device=device),)
@@ -211,6 +217,7 @@ def warmup_persistent_packed_grouped_gemm(
 
         from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import (
             grouped_fp4_projection,
+            grouped_fp8_projection,
             grouped_gguf_projection,
             grouped_int4_projection,
         )
@@ -227,6 +234,8 @@ def warmup_persistent_packed_grouped_gemm(
                     inputs, *fields, ends, transposed_storage=problem.transposed_storage != transposed,
                     format=fmt, **options,
                 )
+            if fmt == "fp8":
+                return grouped_fp8_projection(inputs, *fields, ends, transposed=transposed, **options)
             if fmt == "int4":
                 return grouped_int4_projection(inputs, *fields, ends, transposed=transposed, **options)
             return grouped_gguf_projection(inputs, *fields, ends, transposed=transposed, format=fmt, **options)

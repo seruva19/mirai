@@ -9,6 +9,8 @@ import triton
 import triton.language as tl
 import torch
 
+from .blockwise_fp8 import BlockwiseFP8Meta, _validate_blockwise_fp8_layout
+from .blockwise_fp8_triton import _decode_e4m3_value
 from .gguf_quant import GGUF_TYPE_SIZE, _table, gguf_num_superblocks
 from .int4_quant import INT4_BLOCK_SIZE, validate_int4_layout
 from .output_buffer import validate_output_buffer
@@ -158,6 +160,21 @@ def _gguf_value(Codes, Grid, Signs, group, flat, valid, BLOCKS: tl.constexpr, GG
 
 
 @triton.jit
+def _fp8_storage_tile(Codes, Scales, group, top, left, HEIGHT: tl.constexpr, WIDTH: tl.constexpr,
+                      BR: tl.constexpr, BC: tl.constexpr):
+    # Load in physical row order in both directions. Each supported 32/64
+    # tile lies inside a single aligned 128x128 scale cell.
+    rows = top.to(tl.int64) + tl.arange(0, BR)
+    cols = left.to(tl.int64) + tl.arange(0, BC)
+    offset = group.to(tl.int64) * (HEIGHT * WIDTH) + rows[:, None].to(tl.int64) * WIDTH + cols[None, :]
+    valid = (rows[:, None] < HEIGHT) & (cols[None, :] < WIDTH)
+    code = tl.load(Codes + offset, valid, 0).to(tl.int32)
+    scale_index = (group.to(tl.int64) * tl.cdiv(HEIGHT, 128) + top // 128) * tl.cdiv(WIDTH, 128)
+    scale = tl.load(Scales + scale_index + left // 128)
+    return _decode_e4m3_value(code) * scale
+
+
+@triton.jit
 def _packed_tile(
     X, Codes, Scales, Global, Y, group, begin, row_start, end, column_tile,
     K: tl.constexpr, N: tl.constexpr, M: tl.constexpr, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
@@ -166,11 +183,12 @@ def _packed_tile(
     PAGED: tl.constexpr, PAGE_BYTES: tl.constexpr, MAX_PAGES: tl.constexpr, ARENA_PAGES: tl.constexpr,
     CODE_FIELD: tl.constexpr, SCALE_FIELD: tl.constexpr, GLOBAL_FIELD: tl.constexpr,
     CODE_LENGTH_BYTES: tl.constexpr, SCALE_LENGTH_BYTES: tl.constexpr, GLOBAL_LENGTH_BYTES: tl.constexpr,
+    FP8: tl.constexpr = False,
 ):
     rows = row_start.to(tl.int64) + tl.arange(0, BM).to(tl.int64)
     cols = column_tile.to(tl.int64) * BN + tl.arange(0, BN).to(tl.int64)
     row_valid = (rows >= 0) & (rows >= begin) & (rows < end) & (rows < M)
-    if GGUF_BYTES == 0 and not INT4:
+    if GGUF_BYTES == 0 and not INT4 and not FP8:
         if PAGED:
             group_scale = _page_table_fp32(
                 Codes, Scales, group, GLOBAL_FIELD, GLOBAL_LENGTH_BYTES,
@@ -191,7 +209,13 @@ def _packed_tile(
             flat = inputs[:, None] * N + cols[None, :]
         if PAGED:
             flat = flat.to(tl.int64)
-        if GGUF_BYTES:
+        if FP8:
+            tl.static_assert(128 % BN == 0 and 128 % BK == 0)
+            if TRANSPOSED_STORAGE:
+                weights = tl.trans(_fp8_storage_tile(Codes, Scales, group, column_tile * BN, start * BK, N, K, BN, BK))
+            else:
+                weights = _fp8_storage_tile(Codes, Scales, group, start * BK, column_tile * BN, K, N, BK, BN)
+        elif GGUF_BYTES:
             weights = _gguf_value(Codes, Scales, Global, group, flat, valid, BLOCKS, GGUF_BYTES)
         else:
             if PAGED:
@@ -230,6 +254,7 @@ def _grouped_fp4(
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
     GGUF_BYTES: tl.constexpr = 0,
     INT4: tl.constexpr = False,
+    FP8: tl.constexpr = False,
 ):
     group = tl.program_id(0)
     begin = tl.load(Ends + group - 1, mask=group > 0, other=0)
@@ -239,7 +264,7 @@ def _grouped_fp4(
         _packed_tile(
             X, Codes, Scales, Global, Y, group, begin, row_start, end, tl.program_id(2),
             K, N, M, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
-            False, 8, 1, 1, 0, 0, 0, 0, 0, 0,
+            False, 8, 1, 1, 0, 0, 0, 0, 0, 0, FP8,
         )
 
 
@@ -253,6 +278,7 @@ def _persistent_grouped_packed(
     PAGED: tl.constexpr, PAGE_BYTES: tl.constexpr, MAX_PAGES: tl.constexpr, ARENA_PAGES: tl.constexpr,
     CODE_FIELD: tl.constexpr, SCALE_FIELD: tl.constexpr, GLOBAL_FIELD: tl.constexpr,
     CODE_LENGTH_BYTES: tl.constexpr, SCALE_LENGTH_BYTES: tl.constexpr, GLOBAL_LENGTH_BYTES: tl.constexpr,
+    FP8: tl.constexpr = False,
 ):
     column_tiles: tl.constexpr = tl.cdiv(N, BN)
     tile_count = tl.load(TileEnds + GROUPS - 1)
@@ -282,7 +308,7 @@ def _persistent_grouped_packed(
             X, Codes, Scales, Global, Y, low, begin, row_start, end, task % column_tiles,
             K, N, M, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
             PAGED, PAGE_BYTES, MAX_PAGES, ARENA_PAGES, CODE_FIELD, SCALE_FIELD, GLOBAL_FIELD,
-            CODE_LENGTH_BYTES, SCALE_LENGTH_BYTES, GLOBAL_LENGTH_BYTES,
+            CODE_LENGTH_BYTES, SCALE_LENGTH_BYTES, GLOBAL_LENGTH_BYTES, FP8,
         )
 
 
@@ -296,7 +322,7 @@ _PACKED_CONFIGS = [
 def _packed_autotuner(device, bucket, distribution):
     return triton.autotune(
         configs=_PACKED_CONFIGS,
-        key=["GROUPS", "K", "N", "BLOCKS", "SCALE_WIDTH", "TRANSPOSED_STORAGE", "MX", "GGUF_BYTES", "INT4"],
+        key=["GROUPS", "K", "N", "BLOCKS", "SCALE_WIDTH", "TRANSPOSED_STORAGE", "MX", "GGUF_BYTES", "INT4", "FP8"],
     )(_persistent_grouped_packed)
 
 
@@ -332,6 +358,7 @@ def _validate_group_ends(ends, rows, max_group_rows, *, persistent=False):
 def _launch_packed_projection(
     x, codes, scales, global_scales, ends, result, *, columns, blocks, width,
     transposed, mx=False, gguf_bytes=0, int4=False, max_group_rows, persistent, tile_ends=None, tune=False, use_tuned=False,
+    fp8=False,
 ):
     groups = ends.numel()
     args = (x.contiguous(), codes.contiguous(), scales.contiguous(), global_scales.contiguous(), ends.contiguous())
@@ -346,7 +373,7 @@ def _launch_packed_projection(
         programs = min(x.shape[0] * triton.cdiv(columns, 32), torch.cuda.get_device_properties(x.device).multi_processor_count)
         prefix = (*args, tile_ends, result, groups, *dimensions[:2], x.shape[0], *dimensions[2:6])
         suffix = (gguf_bytes, int4, False, 8, 1, 1, 0, 0, 0, 0, 0, 0)
-        tuning_key = (x.device, x.dtype, groups, x.shape[1], columns, blocks, width, transposed, mx, gguf_bytes, int4)
+        tuning_key = (x.device, x.dtype, groups, x.shape[1], columns, blocks, width, transposed, mx, gguf_bytes, int4, fp8)
         if tune:
             tuning_key_for_shape = (*tuning_key, x.shape[0])
             autotuner = _packed_autotuner(x.device, x.shape[0], tune)
@@ -355,7 +382,7 @@ def _launch_packed_projection(
                     ("GGUF_BYTES", "INT4", "PAGED", "PAGE_BYTES", "MAX_PAGES", "ARENA_PAGES",
                      "CODE_FIELD", "SCALE_FIELD", "GLOBAL_FIELD", "CODE_LENGTH_BYTES",
                      "SCALE_LENGTH_BYTES", "GLOBAL_LENGTH_BYTES"), suffix, strict=True,
-                )), enable_fp_fusion=not gguf_bytes,
+                )), FP8=fp8, enable_fp_fusion=not gguf_bytes,
             )
             _PACKED_TUNED_CONFIGS[(tuning_key_for_shape, tune)] = autotuner.best_config
         else:
@@ -371,14 +398,14 @@ def _launch_packed_projection(
                 "num_warps": config.num_warps, "num_stages": config.num_stages,
             }
             _persistent_grouped_packed[(programs,)](
-                *prefix, *tile, *suffix, **options, enable_fp_fusion=not gguf_bytes,
+                *prefix, *tile, *suffix, FP8=fp8, **options, enable_fp_fusion=not gguf_bytes,
             )
     else:
         if tile_ends is not None:
             raise ValueError("Packed tile ends require persistent execution.")
         grid = (groups, triton.cdiv(max_group_rows, 16), triton.cdiv(columns, 32))
         _grouped_fp4[grid](
-            *args, result, *dimensions[:2], x.shape[0], *dimensions[2:], num_warps=4, enable_fp_fusion=not gguf_bytes
+            *args, result, *dimensions[:2], x.shape[0], *dimensions[2:], FP8=fp8, num_warps=4, enable_fp_fusion=not gguf_bytes
         )
 
 
@@ -610,6 +637,38 @@ def grouped_gguf_projection(
         tune=tune, use_tuned=use_tuned,
     )
     return result
+
+
+def grouped_fp8_projection(
+    x, codes, scales, ends, *, columns, max_group_rows, transposed, persistent=False, out=None,
+    tile_ends=None, tune=False, use_tuned=False,
+):
+    """Decode 128x128 block-scaled E4M3 weights locally for forward or dX."""
+    if not x.is_cuda or x.ndim != 2 or x.dtype not in {torch.float16, torch.bfloat16}:
+        raise ValueError("Grouped FP8 needs a CUDA FP16 or BF16 activation matrix.")
+    shape = (columns, x.shape[1]) if transposed else (x.shape[1], columns)
+    _validate_blockwise_fp8_layout(codes, scales, BlockwiseFP8Meta(shape))
+    if (
+        codes.ndim != 3 or codes.shape[0] != ends.numel()
+        or ends.ndim != 1 or ends.dtype not in {torch.int32, torch.int64}
+        or any(tensor.device != x.device for tensor in (codes, scales, ends))
+    ):
+        raise ValueError("Grouped FP8 payload layout does not match the projection.")
+    _validate_group_ends(ends, x.shape[0], max_group_rows, persistent=persistent)
+    if out is None:
+        out = x.new_empty((x.shape[0], columns))
+    else:
+        inputs = (x, codes, scales, ends) + (() if tile_ends is None else (tile_ends,))
+        validate_output_buffer(out, shape=(x.shape[0], columns), dtype=x.dtype, device=x.device, inputs=inputs)
+    if x.shape[0]:
+        if not persistent and max_group_rows <= 0:
+            raise ValueError("Grouped FP8 requires a positive row bound.")
+        _launch_packed_projection(
+            x, codes, scales, scales, ends, out, columns=columns, blocks=scales.shape[1] * scales.shape[2],
+            width=128, transposed=transposed, fp8=True, max_group_rows=max_group_rows, persistent=persistent,
+            tile_ends=tile_ends, tune=tune, use_tuned=use_tuned,
+        )
+    return out
 
 
 def grouped_int4_projection(

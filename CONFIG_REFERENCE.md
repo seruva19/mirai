@@ -7827,6 +7827,12 @@ SwiGLU over uniform NVFP4, MXFP4, INT4, or GGUF IQ2/IQ3/IQ4 expert packs.
 The opt-in path supports expert LoRA and `moe_expert_autograd="segmented_recompute"`.
 Recompute and input gradients use the frozen packed weights.
 
+For MAGI-2 Preview with unrotated FP8 experts, keep `"reference"` and
+enable `family_params.expert_fused_fp8` (default false) to decode a
+single E4M3 weight layout inside the forward and dX grouped GEMMs.
+Requires CUDA FP16/BF16 inputs, Triton, standard expert autograd and
+disabled routed GEMM. Supports persistent packed warmup.
+
 ### `moe_activation_quant`
 
 Defaults to `"none"`. Select `"fp8_e4m3"` for native grouped FP8/FP4 or

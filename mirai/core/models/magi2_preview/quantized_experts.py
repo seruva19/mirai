@@ -372,9 +372,10 @@ class Magi2Nf4ExpertStore(nn.Module):
             self._configure_expert_rotation(**options)
         return names
 
-    def supports_fused_packed_projection(self) -> bool:
+    def supports_fused_packed_projection(self, *, allow_fp8=False) -> bool:
         return self.rotation_mode == "off" and (
             self.can_use_fused_gguf() or self.quant_format in {"nvfp4", "mxfp4", "int4"}
+            or (allow_fp8 and self.quant_format == "fp8")
         )
 
     def can_use_fused_gguf(self) -> bool:
@@ -1199,7 +1200,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
     ):
         """Project from explicit packed fields with the store's codec and layout."""
         from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import (
-            grouped_fp4_projection, grouped_gguf_projection, grouped_int4_projection,
+            grouped_fp4_projection, grouped_fp8_projection, grouped_gguf_projection, grouped_int4_projection,
         )
 
         _, rows, columns = self.expert_weight_shape(key)
@@ -1216,8 +1217,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             if out is not None:
                 return out.copy_(result)
             return result
-        if self.quant_format == "int4":
-            return grouped_int4_projection(
+        if self.quant_format in {"int4", "fp8"}:
+            projection = grouped_fp8_projection if self.quant_format == "fp8" else grouped_int4_projection
+            return projection(
                 x, *packed, ends, columns=rows if transposed else columns,
                 max_group_rows=max_group_rows, transposed=transposed, persistent=persistent, out=out,
                 tile_ends=tile_ends, use_tuned=use_tuned,

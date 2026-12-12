@@ -4083,6 +4083,40 @@ def test_grouped_gguf_projection_matches_dequantized_reference(fmt: str, persist
 
 
 @pytest.mark.skipif(not _CUDA, reason="requires CUDA")
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_grouped_fp8_single_storage_grid_forward_and_dx(persistent, dtype):
+    pytest.importorskip("triton")
+    from mirai.core.models.compressed_weights.quantization.blockwise_fp8 import (
+        BlockwiseFP8Meta, dequantize_blockwise_fp8_weight,
+    )
+    from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import grouped_fp8_projection
+
+    shape = (135, 259)
+    codes = (torch.arange(3 * 135 * 259, device="cuda") % 256).to(torch.uint8).reshape(3, *shape)
+    codes.masked_fill_(((codes & 127) == 127) | ((codes & 127) == 0), 1)
+    scales = torch.arange(1, 19, device="cuda", dtype=torch.float32).reshape(3, 2, 3) / 19
+    decoded = dequantize_blockwise_fp8_weight(codes, scales, BlockwiseFP8Meta(shape), dtype=dtype, device="cuda")
+    for transpose in (False, True):
+        k, n = shape[::-1] if transpose else shape
+        x = torch.eye(k, device="cuda", dtype=dtype).repeat(2, 1)
+        ends = torch.tensor([k, k, 2 * k], device="cuda", dtype=torch.int32)
+        out = torch.empty((2 * k, n), dtype=dtype, device="cuda")
+        actual = grouped_fp8_projection(
+            x, codes, scales, ends, columns=n, max_group_rows=k, transposed=transpose, persistent=persistent, out=out,
+        )
+        expected = decoded[[0, 2]]
+        if transpose:
+            expected = expected.transpose(1, 2)
+        assert actual is out
+        assert torch.equal(actual.view(torch.int16), expected.reshape(2 * k, n).view(torch.int16))
+        with pytest.raises(ValueError, match="scale shape"):
+            grouped_fp8_projection(
+                x, codes, scales.transpose(1, 2), ends, columns=n, max_group_rows=k, transposed=transpose,
+            )
+
+
+@pytest.mark.skipif(not _CUDA, reason="requires CUDA")
 @pytest.mark.parametrize(
     "fmt,flags",
     [
@@ -4092,6 +4126,7 @@ def test_grouped_gguf_projection_matches_dequantized_reference(fmt: str, persist
         ("gguf_iq3", {"fused_gguf": True}),
         ("gguf_iq4", {"fused_gguf": True}),
         ("int4", {"fused_int4": True}),
+        ("fp8", {"fused_fp8": True}),
     ],
 )
 def test_magi2_backend_fused_packed_modes_match_reference(fmt: str, flags: dict[str, bool]) -> None:
@@ -4118,6 +4153,58 @@ def test_magi2_backend_fused_packed_modes_match_reference(fmt: str, flags: dict[
         expected = reference_backend.branch_features(moe, x_heads, sorted_rows, offsets, "bmm", "bmm")
         actual = fused_backend.branch_features(moe, x_heads, sorted_rows, offsets, "bmm", "bmm")
     torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.skipif(not _CUDA, reason="requires CUDA")
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("lora", [False, True])
+def test_streamed_fp8_training_never_materializes_dense_weights(tmp_path, monkeypatch, persistent, lora):
+    pytest.importorskip("triton")
+    from types import SimpleNamespace
+
+    def model():
+        return _container(_reduced_moe(device=torch.device("cuda"), dtype=torch.bfloat16))
+
+    source = model()
+    quantize_magi2_experts_in_place(source, quant_format="fp8")
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source)
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = model()
+    pipeline._expert_stores = load_magi2_nf4_packed_state(
+        path, pipeline.transformer, blocksize=64, quant_format="fp8", range_read_backend="staged",
+        stream_cache_bytes=16 << 20, stream_prefetch_depth=2,
+    )
+    store = pipeline._expert_stores["mlp.moe_mlp"]
+    store.set_expert_weight_access_policy(expert_weight_access="active_group_dequant", expert_dequant_chunk_size=1)
+    with store._packed_range_reader.reader:
+        module = pipeline.transformer.mlp.moe_mlp
+        adapters = {}
+        if lora:
+            pipeline.set_adapter_config(SimpleNamespace(target_preset="attn_router_routed_experts", rank=2, alpha=2.0))
+            adapters = module._mirai_expert_lora.to("cuda")
+        with torch.no_grad():
+            for adapter in adapters.values():
+                adapter.lora_b.normal_(std=0.01)
+                adapter.set_active_experts([1, 6])
+        rows = torch.randn(5, 2, module.d_head, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        scores = torch.full((2, 5, 2), 0.5, device="cuda", requires_grad=True)
+        routes = torch.tensor([[[1, 0]] * 5, [[2, 0]] * 5], device="cuda")
+        inputs = (rows, scores, *(p for a in adapters.values() for p in (a.lora_a, a.lora_b)))
+
+        def execute(fused):
+            backend = Magi2QuantizedGroupedMoEBackend(
+                Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"),
+                fused_fp8=fused, persistent_packed=fused and persistent,
+            )
+            result = backend.execute(module, rows, scores, routes)
+            loss = result.float().square().mean()
+            return result, loss, *torch.autograd.grad(loss, inputs)
+
+        expected = execute(False)
+        monkeypatch.setattr(store, "_materialize_packed_fields", lambda *a, **k: pytest.fail("dense FP8 weight"))
+        for actual, ref in zip(execute(True), expected, strict=True):
+            torch.testing.assert_close(actual, ref, rtol=0, atol=0)
 
 
 def test_packed_mlp_graph_cache_validates_capacity() -> None:

@@ -252,14 +252,18 @@ def test_packed_warmup_covers_formats_and_routing_patterns():
         else:
             assert counts.count_nonzero() <= 4
         assert all(field.shape[0] == 16 for field in fields)
+        if problem.quant_format == "fp8":
+            codes, scales = fields
+            assert codes.shape == (16, 16, 32) and scales.shape == (16, 1, 1)
+            assert codes.dtype == torch.uint8 and scales.dtype == torch.float32
         assert x.shape[1] == (problem.out_features if transposed else problem.in_features)
         seen.add((problem.quant_format, transposed, distribution))
 
     problems = [PackedGroupedGemmWarmupProblem(fmt, 16, 16, 32, (32,)) for fmt in PACKED_GROUPED_GEMM_FORMATS]
     assert warmup_persistent_packed_grouped_gemm(problems, runner=runner) == {
-        "problems": 6, "launches": 24, "distributions": 2,
+        "problems": 7, "launches": 28, "distributions": 2,
     }
-    assert len(seen) == 24
+    assert len(seen) == 28
 
 
 def test_compute_island_stages_disk_fields_before_capture_and_replay():

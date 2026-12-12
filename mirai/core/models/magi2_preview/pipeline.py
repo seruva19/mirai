@@ -570,11 +570,16 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 expert_fused_int4 must be a boolean.")
         if self._fused_int4_experts and self._frozen_weight_quantization != "int4":
             raise ValueError("MAGI-2 expert_fused_int4 requires INT4 experts.")
+        self._fused_fp8_experts = family.get("expert_fused_fp8", False)
+        if type(self._fused_fp8_experts) is not bool:
+            raise ValueError("MAGI-2 expert_fused_fp8 must be a boolean.")
+        if self._fused_fp8_experts and self._frozen_weight_quantization != "fp8":
+            raise ValueError("MAGI-2 expert_fused_fp8 requires FP8 experts.")
         self._persistent_packed_experts = family.get("expert_persistent_packed", False)
         if type(self._persistent_packed_experts) is not bool:
             raise ValueError("MAGI-2 expert_persistent_packed must be a boolean.")
         if self._persistent_packed_experts and not (
-            self._fused_fp4_experts or self._fused_gguf_experts or self._fused_int4_experts
+            self._fused_fp4_experts or self._fused_gguf_experts or self._fused_int4_experts or self._fused_fp8_experts
         ):
             raise ValueError("MAGI-2 expert_persistent_packed requires a fused packed expert mode.")
         self._packed_graph_cache_size = family.get("expert_packed_graph_cache_size", 0)
@@ -1634,6 +1639,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             store = magi2_expert_store(module)
             if store is None or store.quant_format not in PACKED_GROUPED_GEMM_FORMATS:
                 continue
+            if store.quant_format == "fp8" and not getattr(self, "_fused_fp8_experts", False):
+                continue
             span = store.cuda_arena_group_span(dtype)
             group_counts = {span, store.num_groups % span} - {0}
             if getattr(module, "_mirai_expert_lora", None) is not None:
@@ -1819,6 +1826,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 fused_fp4=getattr(self, "_fused_fp4_experts", False),
                 fused_gguf=getattr(self, "_fused_gguf_experts", False),
                 fused_int4=getattr(self, "_fused_int4_experts", False),
+                fused_fp8=getattr(self, "_fused_fp8_experts", False),
                 persistent_packed=getattr(self, "_persistent_packed_experts", False),
                 packed_graph_cache_size=getattr(self, "_packed_graph_cache_size", 0),
                 paged_graph_provider=getattr(self, "_paged_expert_binding", None),
@@ -3572,6 +3580,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_fused_fp4",
         "expert_fused_gguf",
         "expert_fused_int4",
+        "expert_fused_fp8",
         "expert_persistent_packed",
         "expert_packed_graph_cache_size",
         "sampler_graph",
@@ -3749,12 +3758,14 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             errors.append("MAGI-2 expert_fused_fp4 must be a boolean.")
         if type(params.get("expert_fused_gguf", False)) is not bool:
             errors.append("MAGI-2 expert_fused_gguf must be a boolean.")
+        if type(params.get("expert_fused_fp8", False)) is not bool:
+            errors.append("MAGI-2 expert_fused_fp8 must be a boolean.")
         if type(params.get("expert_fused_int4", False)) is not bool:
             errors.append("MAGI-2 expert_fused_int4 must be a boolean.")
         if type(params.get("expert_persistent_packed", False)) is not bool:
             errors.append("MAGI-2 expert_persistent_packed must be a boolean.")
         elif params.get("expert_persistent_packed") and not any(
-            params.get(key) is True for key in ("expert_fused_fp4", "expert_fused_gguf", "expert_fused_int4")
+            params.get(key) is True for key in ("expert_fused_fp4", "expert_fused_gguf", "expert_fused_int4", "expert_fused_fp8")
         ):
             errors.append("MAGI-2 expert_persistent_packed requires a fused packed expert mode.")
         graph_size = params.get("expert_packed_graph_cache_size", 0)
