@@ -154,9 +154,11 @@ class PageCompression:
         return data
 
 
-def _layout(source, rows_per_page, order, field_bundles=()):
+def _layout(source, rows_per_page, order, field_bundles=(), bundle_major=False):
     if type(rows_per_page) is not int or rows_per_page <= 0:
         raise ValueError("rows_per_page must be a positive integer.")
+    if type(bundle_major) is not bool or (bundle_major and not field_bundles):
+        raise ValueError("bundle_major requires explicit field bundles.")
     regions, shards = load_packed_regions(source)
     if len(shards) != 1 or source.name not in shards:
         raise ValueError("Prepare each physical safetensors shard separately.")
@@ -198,6 +200,13 @@ def _layout(source, rows_per_page, order, field_bundles=()):
     if len(order) != count or set(order) != set(range(count)):
         raise ValueError("Expected a permutation of all physical page groups.")
     rank = {group: i for i, group in enumerate(order)}
+    if bundle_major:
+        def physical_order(key):
+            group, priority, start = key
+            bundle = priority[:2] if priority[0] == 0 else (1,)
+            return bundle, rank[group], priority, start
+
+        return [groups[key] for key in sorted(groups, key=physical_order)]
     return [groups[key] for key in sorted(groups, key=lambda key: (rank[key[0]], key[1], key[2]))]
 
 
@@ -205,13 +214,14 @@ def prepare_packed_pages(
     source: Path, *, rows_per_page: int = 8, order: Sequence[int] | None = None,
     min_saving: float = 0.05, rates: tuple[float, float] | None = None,
     field_bundles: Sequence[Sequence[str]] = (),
+    bundle_major: bool = False,
     field_compression: Mapping[str, PageCompression] | None = None,
 ) -> Path:
     """Write one bounded shard at a time. Reuse an identical verified sidecar."""
     default = PageCompression(min_saving, rates)
     source = Path(source)
     target = _sidecar(source)
-    layout = _layout(source, rows_per_page, order, field_bundles)
+    layout = _layout(source, rows_per_page, order, field_bundles, bundle_major)
     policies = dict(field_compression or {})
     if policies.keys() - {name for name, _, _ in layout}:
         raise ValueError("Unknown or empty packed compression field.")

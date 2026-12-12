@@ -249,6 +249,52 @@ def test_lossless_field_bundles_share_row_windows_across_page_splits(tmp_path, m
                     assert torch.equal(reader.get_slices_to_device(name, ids, device="cpu"), tensor[ids])
 
 
+def test_lossless_warm_reads_scan_modules_in_both_directions(tmp_path, monkeypatch):
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+    from mirai.core.moe.runtime.training_prefetch import BackwardExpertOraclePrefetcher
+
+    path = tmp_path / "layers.safetensors"
+    bundles = [[f"block.layers.{i}.moe:{name}" for name in ("scale", "codes")] for i in range(3)]
+    values = {key: torch.arange(24, dtype=torch.int32).reshape(6, 4) + i * 100
+              for i, key in enumerate(key for fields in bundles for key in fields)}
+    save_file(values, path)
+    with pytest.raises(ValueError, match="bundle_major"):
+        prepare_packed_pages(path, bundle_major=True)
+    prepare_packed_pages(path, rows_per_page=2, order=[2, 0, 1], field_bundles=bundles, bundle_major=True)
+    with StreamingPackedTensorMapping(
+        path, lossless_pages=True, cache_capacity_bytes=8192, cache_expert_slices=True,
+    ) as reader:
+        shard = reader._shards[path.name]
+        seen = []
+        decode = shard.decode
+
+        def capture(page):
+            seen.append(page[1])
+            return decode(page)
+
+        monkeypatch.setattr(shard, "decode", capture)
+        offsets = sorted(page[1] for page in shard.pages)
+        requests = [{key: [4, 0, 2, 1] for key in reversed(fields)} for fields in bundles]
+        for backward in (False, True):
+            reader.invalidate_cache()
+            seen.clear()
+            if backward:
+                oracle = BackwardExpertOraclePrefetcher(reader, depth=3, budget_bytes=4096)
+                for i, fields in enumerate(requests):
+                    oracle.record(i, fields)
+                oracle._prefetch_for_backward(3)
+            else:
+                assert reader.warm_expert_cache({key: ids for fields in requests for key, ids in fields.items()})
+            reader._warm_future.result(timeout=5)
+            order = (2, 1, 0) if backward else (0, 1, 2)
+            expected = [addr for layer in order for addr in offsets[layer * 6:layer * 6 + 6]]
+            assert seen == expected
+            for key, tensor in values.items():
+                ids = [2, 1, 4, 0, 2]
+                assert torch.equal(reader.get_slices_to_device(key, ids, device="cpu"), tensor[ids])
+            assert seen == expected
+
+
 def test_lossless_field_compression_selects_codec_per_page_and_verifies_resume(tmp_path):
     from mirai.core.models.compressed_weights.packed.packed_pages import PageCompression, prepare_packed_pages
 

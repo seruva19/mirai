@@ -818,6 +818,14 @@ field needs multiple pages. Within each window, fields are written in the
 specified order, followed by unbundled pages in name order. Omit shared
 codebooks and other tensors without an expert dimension.
 
+For layerwise access, use one bundle per expert module and set
+`bundle_major=True` to store all its windows together. The same index
+supports both traversal directions. Host warm-up keeps the submitted
+module order and scans each consecutive module's fields in physical page
+order per primary shard. Keep keys from each module together using the
+packed `module:field` naming convention. Replicas with different layouts
+may see a different seek order. Demand reads retain their original order.
+
 Use `field_compression` to replace the global compression policy for exact
 shard keys. Import `PageCompression` from the same module. For example,
 `field_compression={"codes": PageCompression(min_saving=1), "scale": PageCompression(level=3, min_saving=0.1)}`

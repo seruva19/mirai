@@ -2048,6 +2048,38 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 self._warm_id_streams[key] = stream
             return stream
 
+    def _page_warm_order(self, requests):
+        """Preserve caller module order, scanning each module by physical page."""
+        from itertools import groupby
+
+        def module(item):
+            key = item[0]
+            return key.rsplit(":", 1)[0] if ":" in key else key.rpartition(".")[0]
+
+        for _, fields in groupby(requests.items(), key=module):
+            pages = {}
+            for key, indices in fields:
+                region = self._region(key)
+                shard = self._shards[region.shard]
+                stride = region.nbytes // max(1, region.shape[0])
+                if not stride:
+                    continue
+                for index in indices:
+                    offset = region.offset + index * stride
+                    page = shard.pages[shard.page_index(offset)]
+                    pages.setdefault((region.shard, page[1], key), []).append(index)
+            for key, positions in groupby(sorted(pages), key=lambda position: position[2]):
+                # Combine neighboring pages only while logical rows also
+                # advance. The run builder expects sorted indices.
+                batch = []
+                for position in positions:
+                    ids = pages[position]
+                    if batch and ids[0] <= batch[-1]:
+                        yield key, batch
+                        batch = []
+                    batch.extend(ids)
+                yield key, batch
+
     def _warm_expert_cache(self, requests: Mapping[str, Sequence[int]], *, generation=None) -> None:
         try:
             if self._gds is not None:
@@ -2057,7 +2089,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             # replace rows already delivered by a concurrent demand read.
             if generation is None:
                 generation = self._cache.generation
-            for key, indices in requests.items():
+            fields = self._page_warm_order(requests) if self._lossless_pages else requests.items()
+            for key, indices in fields:
                 region = self._region(key)
                 row_bytes = max(region.nbytes // max(int(region.shape[0]), 1), 1)
                 # Bound even a single contiguous run. Recheck demand after each physical wave.
