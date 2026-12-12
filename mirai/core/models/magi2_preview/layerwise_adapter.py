@@ -474,6 +474,17 @@ class Magi2LayerwiseAdapter:
         )
 
     @contextmanager
+    def reconstruct_layer_residency(self, layer_idx: int) -> Iterator[None]:
+        """Replay a checkpoint segment without advancing the backward oracle."""
+        manager = getattr(self.pipeline, "_block_swap_manager", None)
+        scope = nullcontext() if manager is None else manager.hold_layer_residency(layer_idx)
+        try:
+            with scope:
+                yield
+        finally:
+            self._release_overlap_scopes()
+
+    @contextmanager
     def enter_layer_residency(
         self, layer_idx: int, active_experts: frozenset[int] | None = None
     ) -> Iterator[None]:

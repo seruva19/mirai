@@ -492,7 +492,8 @@ def test_layerwise_execution_incompatible_combinations_fail_closed() -> None:
 
 
 @pytest.mark.parametrize("external", [False, True])
-def test_frozen_prefix_requires_known_ownership_and_keeps_intermediate_blocks(external):
+@pytest.mark.parametrize("stride", [1, 2])
+def test_frozen_prefix_requires_known_ownership_and_keeps_intermediate_blocks(external, stride):
     from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
 
     reference, candidate = make_model_pair()
@@ -511,10 +512,12 @@ def test_frozen_prefix_requires_known_ownership_and_keeps_intermediate_blocks(ex
     adapter.has_trainable_prologue = owner.has_trainable_prologue
     adapter.first_backward_layer = owner.first_backward_layer
     first = 0 if external else 1
-    cap = (4 - first) * 2 * batches[0]["x"].numel() * 4
+    cap = len(range(first, 4, stride)) * 2 * batches[0]["x"].numel() * 4
+    adapter.reconstruct_layer_residency = owner.reconstruct_layer_residency
     result, aborted, metrics = execute_layerwise_microbatches(
         adapter=adapter, grad_accum=3, build_batch=batches.__getitem__, params=candidate.trainable_parameters(),
         config=LayerwiseMicrobatchConfig(skip_frozen_prefix=True, boundary_prefetch=True,
+                                         checkpoint_interval=stride,
                                          auto_window=True, boundary_budget_gib=cap / 2**30),
     )
     assert not aborted and result["diagnostics"]["layerwise_skipped_prefix_layers"] == first
@@ -545,6 +548,73 @@ def test_boundary_tiers_and_save_stream_replay(codec):
         store.save(2, 0, value)
         store.clear()
         assert not store._slots and store._last_save is None
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("interval,tail,stochastic", [(2, 0, False), (7, 1, True)])
+def test_sparse_checkpoint_reconstruction(device, interval, tail, stochastic):
+    reference, candidate = make_model_pair(stochastic=stochastic)
+    batches = [{k: v.to(device) for k, v in b.items()} for b in make_batches(3)]
+    host = 4 - tail
+    cap = len(range(0, host, interval)) * 2 * batches[0]["x"].numel() * 4
+
+    def run(model, stride):
+        torch.manual_seed(100)
+        adapter = SyntheticLayerwiseAdapter(model.to(device))
+        adapter.prologue_device = torch.device(device)
+        result, aborted, metrics = execute_layerwise_microbatches(
+            adapter=adapter, grad_accum=3, build_batch=batches.__getitem__, params=model.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(
+                checkpoint_interval=stride, vram_tail_layers=tail, boundary_prefetch=True,
+                window=2 if stride == 1 else 0, auto_window=True,
+                boundary_budget_gib=cap / 2**30 if stride > 1 else 0,
+                rng_mode="per_microbatch_fork" if stochastic else "strict_rng_free",
+            ),
+        )
+        assert not aborted and metrics.windows == 2 and adapter.entries == adapter.exits
+        return result, torch.rand(8, device=device)
+
+    dense, expected = run(reference, 1)
+    sparse, actual = run(candidate, interval)
+    assert torch.equal(actual, expected)
+    assert dense["loss_values"] == sparse["loss_values"]
+    assert "layerwise_reconstruction_calls" not in dense["diagnostics"]
+    assert sparse["diagnostics"]["layerwise_peak_boundary_host_bytes"] == cap
+    assert sparse["diagnostics"]["layerwise_reconstruction_calls"] == 3 * sum(i % interval for i in range(host))
+    for a, b in zip(reference.trainable_parameters(), candidate.trainable_parameters(), strict=True):
+        assert torch.equal(a.grad, b.grad)
+
+
+def test_sparse_checkpoint_failure_restores_rng_and_releases_leases():
+    model = SyntheticLayerwiseModel(stochastic=True)
+    adapter = SyntheticLayerwiseAdapter(model)
+    forward = adapter.forward_layer
+    states = []
+
+    @contextmanager
+    def hold(layer):
+        states.append(torch.get_rng_state())
+        with adapter.enter_layer_residency(layer):
+            yield
+
+    def fail(*args, **kwargs):
+        output = forward(*args, **kwargs)
+        if states:
+            assert not torch.is_grad_enabled() and kwargs["replay_routing"].layer_idx == args[0]
+            raise RuntimeError("reconstruction failure")
+        return output
+
+    adapter.reconstruct_layer_residency = hold
+    adapter.forward_layer = fail
+    with pytest.raises(RuntimeError, match="reconstruction failure"):
+        execute_layerwise_microbatches(
+            adapter=adapter, grad_accum=2, build_batch=make_batches(2).__getitem__,
+            params=model.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(checkpoint_interval=2, rng_mode="per_microbatch_fork"),
+        )
+    assert torch.equal(states[0], torch.get_rng_state())
+    assert adapter.entries == adapter.exits and adapter.release_count == 1
 
 
 def test_auto_window_preserves_gradients_and_builds_each_batch_once():

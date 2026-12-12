@@ -189,6 +189,7 @@ def accumulate_training_gradients(
                             joint_host_budget_gib=float(getattr(config_training, "layerwise_joint_host_budget_gib", 0.0)),
                             boundary_prefetch=bool(getattr(config_training, "layerwise_boundary_prefetch", False)),
                             auto_window=bool(getattr(config_training, "layerwise_auto_window", False)),
+                            checkpoint_interval=int(getattr(config_training, "layerwise_checkpoint_interval", 1)),
                             pinned_boundary_layers=int(getattr(config_training, "layerwise_pinned_boundary_layers", -1)),
                             skip_frozen_prefix=bool(getattr(config_training, "layerwise_skip_frozen_prefix", False)),
                             backward_oracle_lookahead=int(getattr(config_training, "layerwise_backward_lookahead", 1)),

@@ -36,8 +36,13 @@ class LayerwiseMicrobatchConfig:
     auto_window: bool = False
     pinned_boundary_layers: int = -1
     skip_frozen_prefix: bool = False
+    checkpoint_interval: int = 1
 
     def resolve_window(self, grad_accum: int) -> int:
+        if type(self.checkpoint_interval) is not int or self.checkpoint_interval < 1:
+            raise ValueError("checkpoint_interval must be a positive integer.")
+        if self.checkpoint_interval > 1 and self.boundary_codec != "bf16":
+            raise ValueError("Sparse checkpoints require the bf16 boundary codec.")
         g = int(grad_accum)
         if g < 1:
             raise ValueError("grad_accum must be >= 1.")
@@ -292,6 +297,7 @@ class LayerwiseBoundaryStore:
         joint_host_ram_budget_bytes: int = 0,
         pinned_boundary_layers: int = -1,
         overlap_save: bool = False,
+        checkpoint_interval: int = 1,
         on_weight_cache_budget_change: Callable[[int], None] | None = None,
     ) -> None:
         if codec not in ALLOWED_LAYERWISE_BOUNDARY_CODECS:
@@ -303,6 +309,7 @@ class LayerwiseBoundaryStore:
         self.tail_start = self.num_layers - self.vram_tail_layers
         self.pinned_start = 0 if pinned_boundary_layers < 0 else max(0, self.tail_start - pinned_boundary_layers)
         self._overlap_save = overlap_save
+        self.checkpoint_interval = checkpoint_interval
         self._save_stream: torch.cuda.Stream | None = None
         self._last_save: torch.cuda.Event | None = None
         self.budget_bytes = (
@@ -345,8 +352,20 @@ class LayerwiseBoundaryStore:
             return numel * 2
         return numel * sample.element_size()
 
+    def host_layers(self, first_layer: int) -> int:
+        count = max(0, self.tail_start - first_layer)
+        return (count + self.checkpoint_interval - 1) // self.checkpoint_interval
+
+    def anchor(self, layer: int, first_layer: int) -> int:
+        if layer >= self.tail_start:
+            return layer
+        return layer - (layer - first_layer) % self.checkpoint_interval
+
+    def reload_anchor(self, layer: int, micro_idx: int) -> torch.Tensor:
+        return self._restore(self._slots[layer, micro_idx])
+
     def check_budget(self, sample: torch.Tensor, *, first_layer: int = 0) -> int:
-        host_layers = max(0, self.tail_start - first_layer)
+        host_layers = self.host_layers(first_layer)
         estimated = self.window * host_layers * self.estimate_host_bytes_per_boundary(sample)
         cap_bytes = self.effective_budget_bytes
         if estimated > cap_bytes:
@@ -731,6 +750,7 @@ def execute_layerwise_microbatches(
 
     metrics = LayerwiseExecutionMetrics()
     boundary_hits = 0
+    reconstructed_calls = 0
     last_metrics: dict[str, Any] = {}
     all_step_losses: list[float] = []
     all_step_timesteps: list[float] = []
@@ -782,6 +802,7 @@ def execute_layerwise_microbatches(
                 joint_host_ram_budget_bytes=joint_bytes,
                 pinned_boundary_layers=config.pinned_boundary_layers,
                 overlap_save=config.boundary_prefetch,
+                checkpoint_interval=config.checkpoint_interval,
                 on_weight_cache_budget_change=weight_budget,
             )
 
@@ -807,7 +828,7 @@ def execute_layerwise_microbatches(
                 hidden_states.append(h0.detach())
                 cond_states.append(cond)
                 if config.auto_window and local_m == 0:
-                    cost = max(0, store.tail_start - first_layer) * store.estimate_host_bytes_per_boundary(h0)
+                    cost = store.host_layers(first_layer) * store.estimate_host_bytes_per_boundary(h0)
                     if cost:
                         window_size = min(window_size, max(1, store.effective_budget_bytes // cost))
                         store.window = window_size
@@ -834,7 +855,7 @@ def execute_layerwise_microbatches(
                             rng_before = _capture_rng_state(device)
                             if layer_idx >= first_layer and config.rng_mode == "per_microbatch_fork":
                                 rng_table[layer_idx][local_m] = rng_before
-                            if layer_idx >= first_layer:
+                            if layer_idx >= first_layer and store.anchor(layer_idx, first_layer) == layer_idx:
                                 store.save(layer_idx, local_m, h_in)
                             h_out, routing_rec = adapter.forward_layer(
                                 layer_idx,
@@ -947,6 +968,31 @@ def execute_layerwise_microbatches(
             lookahead_depth = max(1, int(config.backward_oracle_lookahead))
             prefetched_layers: set[int] = set()
             for layer_idx in range(num_layers - 1, first_layer - 1, -1):
+                anchor = store.anchor(layer_idx, first_layer)
+                rebuilt = None
+                if anchor != layer_idx:
+                    hold = getattr(adapter, "reconstruct_layer_residency", adapter.enter_layer_residency)
+                    with torch.no_grad():
+                        rebuilt = [store.reload_anchor(anchor, m) for m in range(window_size)]
+                        for source in range(anchor, layer_idx):
+                            metrics.layer_residency_entries += 1
+                            with hold(source):
+                                for m in range(window_size):
+                                    device = rebuilt[m].device
+                                    saved = rng_table[source][m]
+                                    caller = _capture_rng_state(device) if saved is not None else None
+                                    try:
+                                        if saved is not None:
+                                            _restore_rng_state(saved, device)
+                                        rebuilt[m], _ = adapter.forward_layer(
+                                            source, rebuilt[m], cond_states[m], record_routing=False,
+                                            replay_routing=routing_table[source][m],
+                                        )
+                                        reconstructed_calls += 1
+                                    finally:
+                                        if caller is not None:
+                                            _restore_rng_state(caller, device)
+                        rebuilt.reverse()
                 active_for_layer = backward_oracle.active_experts_for(layer_idx)
                 if config.scoped_weight_borrow:
                     adapter.prefetch_layer(layer_idx, active_for_layer)
@@ -963,7 +1009,7 @@ def execute_layerwise_microbatches(
                     try:
                         with adapter.enter_layer_residency(layer_idx, active_for_layer):
                             for local_m in range(window_size):
-                                boundary = store.pop(layer_idx, local_m)
+                                boundary = store.pop(layer_idx, local_m) if rebuilt is None else rebuilt.pop()
                                 if config.boundary_prefetch:
                                     if local_m + 1 < window_size:
                                         store.prefetch(layer_idx, local_m + 1)
@@ -1044,6 +1090,8 @@ def execute_layerwise_microbatches(
 
         diagnostics = dict(last_metrics.get("diagnostics") or {})
         diagnostics["layerwise_microbatch_windows"] = metrics.windows
+        if config.checkpoint_interval > 1:
+            diagnostics["layerwise_reconstruction_calls"] = reconstructed_calls
         if config.skip_frozen_prefix:
             diagnostics["layerwise_skipped_prefix_layers"] = first_layer
         if getattr(adapter, "packed_reuse_hits", 0):

@@ -3445,6 +3445,17 @@ using the host boundary budget, codec, layer count and VRAM tail. The configured
 window remains an upper bound. Later larger inputs still undergo the budget
 check and can fail. Window changes can affect stochastic execution order.
 
+### `layerwise_checkpoint_interval`
+
+Positive integer, default `1`. Larger values require layerwise mode and
+`bf16` boundaries. Keep every Nth host boundary starting at the first
+backpropagated layer. The VRAM tail stays dense. The window budget counts
+only retained host boundaries. Each omitted input is reconstructed from
+the preceding checkpoint using recorded routes and RNG state. A full
+segment adds N(N-1)/2 forward calls per microbatch and may reload weights.
+Allow one extra window of hidden states on device during reconstruction.
+Check `layerwise_reconstruction_calls` before increasing N.
+
 ### `layerwise_backward_lookahead`
 
 Positive integer, default `1`. Number of upcoming backward layers to offer
