@@ -46,6 +46,66 @@ class _FakeWandb(types.SimpleNamespace):
 
 
 class LoggingCallbackContractTests(unittest.TestCase):
+    def test_async_checkpoint_yields_to_packed_demand_only(self):
+        import os
+        from safetensors.torch import save_file
+        from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+        from mirai.core.persistence import io_priority
+        from mirai.core.persistence.checkpoints import AsyncCheckpointWriter
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, MIRAI_CHECKPOINT_YIELD_MS="100"):
+            root = Path(tmp)
+            data = torch.arange(24).reshape(4, 6)
+            save_file({"w": data}, root / "w.safetensors")
+            writer = AsyncCheckpointWriter()
+            with StreamingPackedTensorMapping(root / "w.safetensors") as reader:
+                shard = reader._region("w").shard
+                try:
+                    with reader._select_shard_reader(shard, 48, "low"), io_priority.demand_read(root.stat().st_dev + 1):
+                        writer.submit(CheckpointPolicy(), root / "warm.pt", {"w": data})
+                        writer.wait()
+                        self.assertEqual(writer.io_pauses, 0)
+                    entered = threading.Event()
+                    wait = io_priority._changed.wait_for
+
+                    def waiting(predicate, timeout):
+                        entered.set()
+                        return wait(predicate, timeout)
+
+                    with mock.patch.object(io_priority._changed, "wait_for", side_effect=waiting):
+                        with self.assertRaisesRegex(OSError, "read cancelled"):
+                            with reader._select_shard_reader(shard, 48):
+                                writer.submit(CheckpointPolicy(), root / "step.pt", {"w": data})
+                                self.assertTrue(entered.wait(2))
+                                raise OSError("read cancelled")
+                    self.assertEqual(writer.wait(), root / "step.pt")
+                    self.assertTrue(torch.equal(load_checkpoint(root / "step.pt")["w"], data))
+                    self.assertGreater(writer.io_pauses, 0)
+                    self.assertNotIn(root.stat().st_dev, io_priority._active)
+                finally:
+                    writer.close()
+
+    def test_async_checkpoint_yield_budget_expires_during_continuous_reads(self):
+        import os
+        from mirai.core.persistence import io_priority
+        from mirai.core.persistence.checkpoints import AsyncCheckpointWriter
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, MIRAI_CHECKPOINT_YIELD_MS="1"):
+            path = Path(tmp) / "sharded.pt"
+            writer = AsyncCheckpointWriter()
+            data = {str(i): torch.arange(17) + i for i in range(8)}
+            data["metadata"] = {"schema_version": 1}
+            policy = CheckpointPolicy(shard_threshold_bytes=1, shard_size_bytes=128)
+            try:
+                with io_priority.demand_read(path.parent.stat().st_dev):
+                    writer.submit(policy, path, data)
+                    self.assertEqual(writer._pending.result(timeout=3), path)
+                    self.assertEqual(writer.io_pauses, 1)
+                    self.assertIsNone(writer._executor.submit(io_priority.background_save.get).result(timeout=2))
+                torch.testing.assert_close(load_checkpoint(path), data, atol=0, rtol=0)
+            finally:
+                writer.close()
+
     def test_wandb_callback_logs_numeric_metrics_and_finishes(self) -> None:
         fake = _FakeWandb()
         previous = sys.modules.get("wandb")

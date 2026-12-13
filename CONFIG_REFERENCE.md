@@ -6102,6 +6102,17 @@ Checkpoint interval ([`callbacks.py`](mirai/core/training/observability/callback
 
 Serialize periodic checkpoints on one background worker from an immutable CPU snapshot; the next save and shutdown surface failures.
 
+Experimental `MIRAI_CHECKPOINT_YIELD_MS` (0 by default, integer 0–5000)
+sets the total voluntary wait budget per asynchronous save. Set it before
+opening packed readers and creating the writer. When an urgent packed
+read on the same filesystem is active, the writer yields for up to 50 ms
+at a time before serialization, between tensor shards and at 16 MiB
+checksum intervals. An ongoing write is never interrupted. Cache warming
+does not request priority. GDS coverage ends when the read API returns.
+Matching uses the filesystem device number in this process, so separate
+mounts sharing a controller may still contend. Compare the writer's
+`io_pauses` and `io_wait_seconds` with save latency and storage read tails.
+
 ### `async_checkpoint_pinned`
 
 Default `false`. Requires `async_checkpoint` and a snapshot budget of at least

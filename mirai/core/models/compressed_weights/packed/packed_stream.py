@@ -15,6 +15,8 @@ from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
+from mirai.core.persistence.io_priority import checkpoint_delay_ms, demand_read
+
 from .packed_stream_layout import PackedTensorRegion
 from .packed_trace import (
     _request, _row_observer, _run_read, _storage, _traffic, _upload, trace_prefetch, trace_warm_job, trace_warm_read,
@@ -551,6 +553,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if gds_batch_backend is not None and (self._backend != "gds" or not gds_batch_depth):
             raise ValueError("An injected GDS batch backend requires backend 'gds' and nonzero batch depth.")
         self._path = Path(path)
+        self._io_devices = {} if checkpoint_delay_ms() else None
         metadata_counts: list[int] = []
         self._regions, shard_paths = load_packed_regions(
             self._path, tensor_aliases=tensor_aliases, metadata_read=metadata_counts.append,
@@ -601,6 +604,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         def _open_shard_reader(target_path: Path) -> tuple[int, Any]:
             resolved_path = target_path.resolve()
             dev_id = int(os.stat(resolved_path).st_dev)
+            if self._io_devices is not None:
+                self._io_devices[target_path] = dev_id
             if self._backend == "io_uring":
                 shared_for_dev = fixed_readers_by_dev.get(dev_id)
                 reader = IoUringPackedShardReader(
@@ -656,6 +661,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         try:
             for name, shard_path in shard_paths.items():
                 primary_dev, reader = _open_shard_reader(shard_path)
+                if self._io_devices is not None:
+                    self._io_devices[name] = primary_dev
                 if lossless_pages:
                     reader.trace_shard = name
                 self._shards[name] = reader
@@ -1671,10 +1678,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         cursor = 0
         for start, count in runs:
             nbytes = count * slice_bytes
-            self._gds.read_device(
-                region.shard, offset=region.offset + start * slice_bytes, nbytes=nbytes, device=device,
-                destination=destination[cursor:cursor + nbytes],
-            )
+            with self._demand(region.shard):
+                self._gds.read_device(
+                    region.shard, offset=region.offset + start * slice_bytes, nbytes=nbytes, device=device,
+                    destination=destination[cursor:cursor + nbytes],
+                )
             cursor += nbytes
             with self._stats_lock:
                 self._read_ops += 1
@@ -1692,7 +1700,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             requests.append(GdsBatchReadRequest(region.shard, region.offset + start * slice_bytes, nbytes, dest))
             cursor += nbytes
         if cancelled is None:
-            transfers = self._gds.read_batch_device(requests, device=device)
+            with self._demand(region.shard):
+                transfers = self._gds.read_batch_device(requests, device=device)
         else:
             transfers = self._gds.read_batch_device(requests, device=device, cancelled=cancelled)
         with self._stats_lock:
@@ -2608,17 +2617,23 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def _all_shard_readers(self) -> tuple[Any, ...]:
         return (*self._shards.values(), *self._replica_readers)
 
+    def _demand(self, shard, priority="high"):
+        devices = getattr(self, "_io_devices", None)
+        return demand_read(devices.get(shard), priority) if devices else nullcontext()
+
     @contextmanager
-    def _select_shard_reader(self, shard_name: str, read_bytes: int) -> Iterator[Any]:
+    def _select_shard_reader(self, shard_name: str, read_bytes: int, priority="high") -> Iterator[Any]:
         candidates = self._shard_candidates.get(shard_name) or self._profiled_primary.get(shard_name)
         dispatcher = self._replica_dispatcher
         if not candidates or dispatcher is None:
-            yield self._shards[shard_name]
+            with self._demand(shard_name, priority):
+                yield self._shards[shard_name]
             return
         by_path = {path: reader for _dev, path, reader in candidates}
         dispatch_candidates = [(dev, path) for dev, path, _reader in candidates]
         with dispatcher.dispatch(dispatch_candidates, read_bytes) as (_dev, chosen_path):
-            yield by_path[chosen_path]
+            with self._demand(chosen_path, priority):
+                yield by_path[chosen_path]
 
     def _read_striped(self, name, requests, priority):
         if name in self._page_stripes:
@@ -2670,7 +2685,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             def read_group(path, parts):
                 lane, reader = readers[path]
                 started = time.perf_counter()
-                physical = reader.readinto_batch(parts, priority=priority)
+                with self._demand(path, priority):
+                    physical = reader.readinto_batch(parts, priority=priority)
                 if len(physical) != len(parts):
                     raise EOFError("Incomplete packed replica read.")
                 if trace is not None and not getattr(reader, "traces_pages", False):
@@ -2847,7 +2863,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if payload_bytes and self._stripe_pool is not None and region.shard in self._shard_candidates:
             ops, physical_bytes = self._read_striped(region.shard, requests, priority)
         else:
-            with self._select_shard_reader(region.shard, int(payload_bytes)) as shard_reader:
+            with self._select_shard_reader(region.shard, int(payload_bytes), priority) as shard_reader:
                 physical = shard_reader.readinto_batch(requests, priority=priority)
             ops = len(requests)
             physical_bytes = sum(physical) if self._backend in {"direct_io", "io_uring"} else 0
@@ -2893,12 +2909,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             raise IndexError((start, count))
         slice_nbytes = region.nbytes // max(extent, 1)
         nbytes = count * slice_nbytes
-        buffer = self._gds.read_device(
-            region.shard,
-            offset=region.offset + start * slice_nbytes,
-            nbytes=nbytes,
-            device=device,
-        )
+        with self._demand(region.shard):
+            buffer = self._gds.read_device(
+                region.shard,
+                offset=region.offset + start * slice_nbytes,
+                nbytes=nbytes,
+                device=device,
+            )
         with self._stats_lock:
             self._read_ops += 1
             self._read_bytes += int(nbytes)

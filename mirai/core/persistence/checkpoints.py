@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from mirai.core.persistence.io_priority import CheckpointDelay, background_save, checkpoint_delay_ms, yield_to_reads
 from mirai.core.persistence.migrations import migrate_checkpoint_payload
 
 try:
@@ -24,8 +25,11 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
+    delay = background_save.get()
     with path.open("rb") as f:
         while True:
+            if delay is not None and f.tell() % (16 << 20) == 0:
+                delay.before_io(path)
             chunk = f.read(1024 * 1024)
             if not chunk:
                 break
@@ -107,6 +111,9 @@ class AsyncCheckpointWriter:
         if pinned_snapshot and not self.max_snapshot_bytes:
             raise ValueError("Pinned snapshots require a positive byte limit.")
         self.pinned_snapshot = pinned_snapshot
+        self._yield_ms = checkpoint_delay_ms()
+        self.io_wait_seconds = 0.0
+        self.io_pauses = 0
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mirai-ckpt")
         self._pending: Future[Path] | None = None
 
@@ -144,7 +151,16 @@ class AsyncCheckpointWriter:
                 try:
                     for event in ready:
                         event.synchronize()
-                    return policy.save(path, snapshot)
+                    if not self._yield_ms:
+                        return policy.save(path, snapshot)
+                    delay = CheckpointDelay(self._yield_ms / 1000)
+                    token = background_save.set(delay)
+                    try:
+                        return policy.save(path, snapshot)
+                    finally:
+                        background_save.reset(token)
+                        self.io_wait_seconds += delay.waited
+                        self.io_pauses += delay.pauses
                 finally:
                     snapshot = None
                     if release is not None:
@@ -197,7 +213,9 @@ def save_checkpoint(
             return tuple(isolate_views(item) for item in value)
         return value
 
-    torch.save(isolate_views(payload), tmp_path)
+    isolated = isolate_views(payload)
+    yield_to_reads(tmp_path)
+    torch.save(isolated, tmp_path)
     os.replace(tmp_path, ckpt_path)
     digest = _sha256_file(ckpt_path)
     _checksum_path(ckpt_path).write_text(digest + "\n", encoding="utf-8")
@@ -311,6 +329,7 @@ def _save_sharded_checkpoint(
         tensors: dict[str, torch.Tensor] = {}
         skeleton = _extract_tensors(payload, tensors)
         metadata_path = temp_dir / "metadata.pt"
+        yield_to_reads(metadata_path)
         torch.save(skeleton, metadata_path)
         shard_records: list[dict[str, Any]] = []
         pending: dict[str, torch.Tensor] = {}
@@ -322,6 +341,7 @@ def _save_sharded_checkpoint(
                 return
             shard_name = f"tensors-{len(shard_records) + 1:05d}.safetensors"
             shard_path = temp_dir / shard_name
+            yield_to_reads(shard_path)
             save_file(pending, str(shard_path))
             shard_records.append(
                 {
