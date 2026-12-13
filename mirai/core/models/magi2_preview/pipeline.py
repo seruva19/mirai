@@ -3777,7 +3777,9 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         )
 
     def expert_precision_candidate_formats(self) -> tuple[str, ...]:
-        return (*MAGI2_PACKED_EXPERT_FORMATS, "bf16")
+        from mirai.core.models.compressed_weights.quantization.peak_quant import PEAK_BITS
+
+        return (*MAGI2_PACKED_EXPERT_FORMATS, *PEAK_BITS, "bf16")
 
     def validate_family_params(self, params: dict[str, Any]) -> list[str]:
         from mirai.core.models.magi2_preview.companion_weights import MAGI2_COMPANION_FORMATS, MAGI2_NORM_FORMATS

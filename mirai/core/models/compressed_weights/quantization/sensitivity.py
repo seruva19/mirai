@@ -23,6 +23,8 @@ EXPERT_TENSOR_PRECISION_FORMATS = (
     "mxfp4",
     "nvfp4",
     "mxfp8_e4m3",
+    "int2_peak",
+    "int3_peak",
 )
 
 
@@ -75,6 +77,8 @@ def reconstruct_projection_format(
         raise ValueError("Unsupported expert projection or precision format.")
     if reconstruct_projection is not None:
         reconstructed, stored_bytes = reconstruct_projection(source, fmt, name)
+    elif fmt in {"int2_peak", "int3_peak"}:
+        raise ValueError("Peak formats require a provider with a native projection layout.")
     elif fmt == "bf16":
         reconstructed = source.to(torch.bfloat16).to(torch.float32)
         stored_bytes = int(source.numel()) * 2

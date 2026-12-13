@@ -6439,6 +6439,15 @@ Prebuilt packed compressed-weight state path; requires the matching `frozen_weig
 
 Optional mixed-precision expert plan. Schema v1 preserves one format per physical expert across w1/w2/w3. Schema v2 assigns each `(module, expert, projection)` independently from measured imatrix-weighted reconstruction error and exact packed byte cost; it verifies complete topology and the exact floating source-weight fingerprint before quantization. Heterogeneous projections retain native packed buffers, BF16 candidates use frozen buffers, and backward re-materializes frozen weights instead of retaining a dense copy in autograd ([`precision.py`](mirai/core/models/compressed_weights/execution/mixed_precision.py), [`mixed_precision.py`](mirai/core/models/compressed_weights/execution/mixed_precision.py)).
 
+For MAGI-2 Preview, schema-v2 calibration also accepts experimental
+`int2_peak` and `int3_peak` candidates via `--formats`. These are mixed-plan
+formats only. Each 256-weight block stores packed affine codes plus FP32
+scale, minimum and an exact peak with a one-byte index. A padded block
+occupies 77 or 109 bytes respectively. The calibration budget includes
+padding and metadata. The decoder reconstructs selected expert groups in
+the requested compute dtype. Compare convergence and routing against the
+original weights before using these lossy candidates.
+
 ### `expert_ptq_rare_audit`
 
 - **Type:** bool

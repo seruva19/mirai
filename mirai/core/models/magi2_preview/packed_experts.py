@@ -600,7 +600,8 @@ def load_magi2_nf4_packed_state(
             cache_eviction=stream_cache_eviction,
             scale_fields=tuple(
                 name for name in tensor_aliases
-                if name.endswith(("_scales", "_global_scale", "_nf4_absmax", "_nf4_nabsmax", "_nf4_offset"))
+                if name.endswith(("_scales", "_global_scale", "_nf4_absmax", "_nf4_nabsmax", "_nf4_offset",
+                                  "_affine_peak", "_positions"))
             ) if stream_cache_eviction == "hot_scales" else (),
             expert_read_gap_bytes=expert_read_gap_bytes,
             cache_pinned_fraction=stream_cache_pinned_fraction,

@@ -11,6 +11,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from mirai.core.models.compressed_weights.quantization.peak_quant import PEAK_BITS
 from mirai.core.models.compressed_weights.quantization.quant import _rotate_last_dim
 
 from .quantized_experts import (
@@ -27,7 +28,7 @@ from .quantized_experts import (
 
 
 _PLAN_PROJECTIONS = {"w1": "W_gate", "w2": "W_down", "w3": "W_up"}
-_SUPPORTED_FORMATS = {*MAGI2_PACKED_EXPERT_FORMATS, "bf16"}
+_SUPPORTED_FORMATS = {*MAGI2_PACKED_EXPERT_FORMATS, *PEAK_BITS, "bf16"}
 MAGI2_EXPERT_ROTATION_SIZES = (0, 4, 16, 64, 256)
 MAGI2_EXPERT_ROTATION_MODES = ("off", "hadamard", "learned")
 _ROTATION_LINEAGE_KEY = "hadamard_input_group_size"
@@ -129,7 +130,7 @@ def _rotation_fingerprint_fields(group_size, *, rotation_mode="off", learned_rot
 def _reconstruct_projection(source, quant_format, projection, *, blocksize, rotation_group_size=0):
     if quant_format == "bf16":
         return source.to(torch.bfloat16), source.numel() * 2
-    if quant_format not in MAGI2_PACKED_EXPERT_FORMATS:
+    if quant_format not in _SUPPORTED_FORMATS:
         raise ValueError(f"MAGI-2 mixed precision does not support {quant_format!r}.")
     key = _PLAN_PROJECTIONS[projection]
     store = _new_expert_store(num_groups=1, blocksize=blocksize, quant_format=quant_format)

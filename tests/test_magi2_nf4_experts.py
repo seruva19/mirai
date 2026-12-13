@@ -2176,6 +2176,15 @@ def test_magi2_precision_calibration_uses_native_projection_layout(tmp_path, rot
     rows = _measurement_evidence(targets, {name: observation}, formats=("fp8", "bf16"))
     assert len(rows) == 24
     assert any(row.routing_frequency == 0.0 and row.format_bytes["fp8"] > 0 for row in rows)
+    peaks = _measurement_evidence(targets, {name: observation}, formats=("int2_peak", "int3_peak"))
+    assert len(peaks) == 24
+    assert all(row.format_bytes == {"int2_peak": 154, "int3_peak": 218} for row in peaks)
+    peak_plan = allocate_tensor_precision(
+        peaks, budget_bytes=154 * len(peaks), allowed_formats=("int2_peak", "int3_peak"),
+        dataset_snapshot_id="synthetic", model_snapshot_id="synthetic", config_snapshot_id="synthetic",
+        source_weight_fingerprint=router_tensor_fingerprint(_source_tensors(targets, include_router=True)),
+    )
+    assert all(item.quant_format == "int2_peak" for item in peak_plan.assignments)
     plan = allocate_tensor_precision(
         rows, budget_bytes=sum(row.format_bytes["fp8"] for row in rows),
         allowed_formats=("fp8", "bf16"), dataset_snapshot_id="synthetic",
@@ -2340,7 +2349,39 @@ def test_magi2_precision_calibration_uses_native_projection_layout(tmp_path, rot
         )
 
 
-@pytest.mark.parametrize("alternate_format", ["nvfp4", "gguf_iq1"])
+@pytest.mark.parametrize("bits", [2, 3])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not _CUDA, reason="requires CUDA"))])
+def test_peak_expert_precision_budget_and_native_layout(bits, device):
+    from mirai.core.models.compressed_weights.quantization.peak_quant import pack_peak, unpack_peak, validate_peak
+    from mirai.core.models.magi2_preview.mixed_experts import _reconstruct_projection
+
+    weight = torch.arange(513, dtype=torch.float32).remainder(1 << bits).reshape(19, 27)
+    weight.flatten()[19] = -779.
+    weight.flatten()[289] = 809.
+    weight.flatten()[-1] = -97.
+    fields = tuple(field.unsqueeze(0) for field in pack_peak(weight, bits))
+    validate_peak(*fields, weight.shape, bits)
+    codes, params, positions = fields
+    assert positions.tolist() == [[19, 33, 0]]
+    for lane in range(256):
+        if lane != 19:
+            word = int.from_bytes(bytes(codes[0, 0].tolist()), "little")
+            assert (word >> (bits * lane)) % (1 << bits) == lane % (1 << bits)
+    out = torch.empty(1, *weight.shape, device=device)
+    decoded = unpack_peak(*fields, weight.shape, bits, dtype=out.dtype, device=device, out=out)
+    assert decoded is out
+    torch.testing.assert_close(decoded[0].cpu(), weight, atol=0, rtol=0)
+    projection, size = _reconstruct_projection(weight.T, f"int{bits}_peak", "w1", blocksize=64)
+    assert size == (32 * bits + 13) * 3
+    torch.testing.assert_close(projection, weight.T, atol=0, rtol=0)
+    with pytest.raises(ValueError, match="payload"):
+        validate_peak(codes, params, positions + 1, weight.shape, bits)
+    with pytest.raises(ValueError, match="payload"):
+        validate_peak(codes, params * float("nan"), positions, weight.shape, bits)
+
+
+@pytest.mark.parametrize("alternate_format", ["nvfp4", "gguf_iq1", "int2_peak", "int3_peak"])
 def test_magi2_mixed_plan_preserves_group_order_and_checks_source_fingerprint(tmp_path, alternate_format) -> None:
     import json
 
@@ -2396,6 +2437,33 @@ def test_magi2_mixed_plan_preserves_group_order_and_checks_source_fingerprint(tm
         expected = store.materialize_segment(key, 0, 3, group_ids=selection, **kwargs)
         actual = restored.materialize_segment(key, 0, 3, group_ids=selection, **kwargs)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        dynamic = torch.tensor([2, 1, 2])
+        torch.testing.assert_close(
+            restored.materialize_segment(key, 0, 3, group_ids=dynamic, **kwargs),
+            store.materialize_segment(key, 0, 3, group_ids=dynamic, **kwargs), rtol=0, atol=0,
+        )
+    if alternate_format.endswith("_peak"):
+        streamed = load_magi2_nf4_packed_state(
+            artifact, restored_model, blocksize=64, quant_format="fp8", range_read_backend="staged",
+            stream_prefetch_depth=2,
+        )[module_name]
+        with streamed._packed_range_reader.reader:
+            for device in (["cpu", "cuda"] if _CUDA else ["cpu"]):
+                x = torch.randn(4, 16, device=device, requires_grad=True)
+                gate, up, down = (
+                    store.materialize_segment(key, 2, 3, **kwargs)[0].to(device)
+                    for key in ("W_gate", "W_up", "W_down")
+                )
+                g = (x @ gate).clamp(max=7)
+                expected = (g * torch.sigmoid(1.702 * g) * ((x @ up).clamp(-7, 7) + 1)) @ down
+                active = grouped_moe._ActiveExpertGroups(streamed, torch.tensor([2]))
+                actual = grouped_moe._SegmentedQuantizedExpertMlp.apply(
+                    x, torch.tensor([4], device=device, dtype=torch.int32), active, "bmm", "bmm", "torch",
+                )
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(
+                    torch.autograd.grad(actual.sum(), x)[0], torch.autograd.grad(expected.sum(), x)[0],
+                )
     manifest_path = artifact / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["layers"][module_name]["formats"]["W_gate"][2] = "bf16"

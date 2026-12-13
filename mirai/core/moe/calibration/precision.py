@@ -21,6 +21,8 @@ _FORMAT_BITS = {
     "gguf_iq3": 3,
     "gguf_iq2": 2.3125,
     "gguf_iq1": 1.75,
+    "int2_peak": 2 + 13 / 32,
+    "int3_peak": 3 + 13 / 32,
 }
 _PROJECTIONS = ("w1", "w2", "w3")
 
@@ -413,6 +415,8 @@ class TensorPrecisionPlan:
 
 
 def _format_bytes(numel: int, quant_format: str) -> int:
+    if quant_format in {"int2_peak", "int3_peak"}:
+        return ((numel + 255) // 256) * (77 if quant_format == "int2_peak" else 109)
     bits = _FORMAT_BITS[str(quant_format)]
     return int(math.ceil(int(numel) * bits / 8.0))
 

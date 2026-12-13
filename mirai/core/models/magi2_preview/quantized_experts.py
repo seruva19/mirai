@@ -37,6 +37,9 @@ from mirai.core.models.compressed_weights.packed.fixed_cuda_arena import (
     is_scoped_weight_borrow_active,
 )
 from mirai.core.models.compressed_weights.packed.packed_trace import trace_expert_decode
+from mirai.core.models.compressed_weights.quantization.peak_quant import (
+    PEAK_BITS, pack_peak, unpack_peak, validate_peak,
+)
 from mirai.core.models.compressed_weights.quantization.blockwise_fp8 import (
     BlockwiseFP8Meta,
     dequantize_blockwise_fp8_weight,
@@ -1069,7 +1072,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             rotation_group_size=rotation_group_size, rotation_mode=rotation_mode,
             learned_rotations=learned_rotations, learned_rotation_fingerprint=learned_rotation_fingerprint,
         )
-        if quant_format not in MAGI2_PACKED_EXPERT_FORMATS[1:]:
+        if quant_format not in MAGI2_PACKED_EXPERT_FORMATS[1:] and quant_format not in PEAK_BITS:
             raise Magi2QuantizedExpertError(f"Unsupported MAGI-2 packed format '{quant_format}'.")
         self.quant_format = quant_format
         if native_nvfp4_layout and quant_format != "nvfp4":
@@ -1086,7 +1089,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
 
     def _buffer_names(self, key: str) -> tuple[str, ...]:
         suffixes = ("codes",)
-        if self.quant_format in {"fp8", "int4"}:
+        if self.quant_format in PEAK_BITS:
+            suffixes += ("affine_peak", "positions")
+        elif self.quant_format in {"fp8", "int4"}:
             suffixes += ("scales",)
         elif self.quant_format in {"nvfp4", "mxfp4"}:
             suffixes += ("scales", "global_scale")
@@ -1126,7 +1131,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             if transform is not None:
                 group = transform(group)
             group = self._rotate_expert_weight(key, group)
-            if self.quant_format == "fp8":
+            if self.quant_format in PEAK_BITS:
+                values = pack_peak(group, PEAK_BITS[self.quant_format])
+            elif self.quant_format == "fp8":
                 values = quantize_blockwise_fp8_weight(group)[:2]
             elif self.quant_format == "int4":
                 values = quantize_int4(group)
@@ -1189,7 +1196,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             fields = tuple(buffers[name] for name in self._buffer_names(key))
             if any(field.ndim < 1 or field.shape[0] != self.num_groups for field in fields):
                 raise Magi2QuantizedExpertError(f"Invalid packed group axis for '{key}'.")
-            if self.quant_format == "fp8":
+            if self.quant_format in PEAK_BITS:
+                validate_peak(*fields, group_shape, PEAK_BITS[self.quant_format])
+            elif self.quant_format == "fp8":
                 validate_blockwise_fp8_payload(*fields, BlockwiseFP8Meta(group_shape))
             elif self.quant_format == "int4":
                 validate_int4_layout(*fields, group_shape)
@@ -1245,6 +1254,8 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             or out.device != fields[0].device or not out.is_contiguous()
         ):
             raise ValueError("Packed expert output must be contiguous and match the target shape, device, and dtype.")
+        if self.quant_format in PEAK_BITS:
+            return unpack_peak(*fields, shape, PEAK_BITS[self.quant_format], dtype=dtype, device=device, out=out)
         if self.quant_format == "fp8":
             return dequantize_blockwise_fp8_weight(*fields, BlockwiseFP8Meta(shape), dtype=dtype, device=device, out=out)
         if self.quant_format == "int4":
