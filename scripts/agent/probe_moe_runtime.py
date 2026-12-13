@@ -148,6 +148,38 @@ def _summarize_latency(samples: list[float]) -> dict[str, float | int]:
     }
 
 
+def _packed_critical_path(streamed, limited, ram, resident):
+    """Signed median differences between matched paths, not additive hardware timers."""
+    counters = ram["reader_delta"]
+    if counters["read_bytes"] or counters["storage_read_bytes"] or not counters["cache_hit_bytes"]:
+        raise RuntimeError("The RAM control must serve packed demands entirely from host cache.")
+    base, small, full, local = (
+        float(case["latency"]["median_ms"]) for case in (streamed, limited, ram, resident)
+    )
+    components = {"storage_path": base - full, "host_staging": full - local, "resident_execution": local}
+    # A range test, not a confidence interval. Keep the signed estimates even
+    # when sample ranges overlap or caching was slower than streaming.
+    disk, host, device = (case["latency"] for case in (streamed, ram, resident))
+    ranges = {
+        "storage_path": (disk["min_ms"] - host["max_ms"], disk["max_ms"] - host["min_ms"]),
+        "host_staging": (host["min_ms"] - device["max_ms"], host["max_ms"] - device["min_ms"]),
+        "resident_execution": (device["min_ms"], device["max_ms"]),
+    }
+    largest = max(components, key=components.get)
+    stable = (
+        base >= full >= local and min(case["samples"] for case in (disk, host, device)) >= 3
+        and all(ranges[largest][0] > upper for name, (_, upper) in ranges.items() if name != largest)
+    )
+    return {
+        "largest_component": largest if stable else "inconclusive",
+        "component_ranges_ms": ranges,
+        "component_ms": components,
+        "limited_cache_saving_ms": base - small,
+        "remaining_cache_saving_ms": small - full,
+        "non_monotonic": base < full or full < local,
+    }
+
+
 def benchmark_packed_expert_stream(
     device: torch.device,
     *,
@@ -161,6 +193,8 @@ def benchmark_packed_expert_stream(
     warmup: int,
     iterations: int,
     prefetch_depth: int,
+    compare_cache_bytes: int = 0,
+    disks: tuple[str, ...] = (),
 ) -> dict[str, object]:
     """Time synthetic MAGI-2 expert execution on the caller's storage volume."""
     from safetensors.torch import save_file
@@ -170,6 +204,7 @@ def benchmark_packed_expert_stream(
         save_safetensors_with_storage_alignment,
     )
     from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+    from mirai.core.models.compressed_weights.packed.packed_trace import disk_read_delta, sample_disk_reads
     from mirai.core.models.magi2_preview.grouped_moe import _SegmentedQuantizedExpertMlp
     from mirai.core.models.magi2_preview.quantized_experts import Magi2PackedExpertStore
 
@@ -179,7 +214,8 @@ def benchmark_packed_expert_stream(
         raise ValueError("Packed benchmark prefetch depth must be in [0, 16].")
     if backend == "gds" and device.type != "cuda":
         raise ValueError("The GDS packed-stream probe requires a CUDA device.")
-    directory.mkdir()
+    if type(compare_cache_bytes) is not int or compare_cache_bytes < 0:
+        raise ValueError("Packed comparison cache size must be a nonnegative byte count.")
     shard = directory / "synthetic-experts.safetensors"
     source = Magi2PackedExpertStore(num_groups=groups, blocksize=64, quant_format="fp8")
     generator = torch.Generator().manual_seed(19)
@@ -187,6 +223,10 @@ def benchmark_packed_expert_stream(
         weights = torch.randn((groups, *shape), generator=generator).mul_(0.02)
         source.quantize_dense(key, weights)
     del weights
+    payload = source.payload_bytes()
+    if compare_cache_bytes >= payload:
+        raise ValueError(f"Limited cache must be smaller than the full packed payload ({payload} bytes).")
+    directory.mkdir()
     save_safetensors_with_storage_alignment(
         save_file, dict(source.named_buffers()), shard, metadata=None,
         alignment_bytes=GDS_STORAGE_ALIGNMENT_BYTES if backend != "staged" else 0,
@@ -215,16 +255,14 @@ def benchmark_packed_expert_stream(
                     demand_intervals.append((started, mark()))
                 yield fields
 
-    reader = TimedReader(shard, backend=backend, prefetch_depth=prefetch_depth)
-    try:
-        source.bind_packed_range_reader(reader)
-        dtype = torch.bfloat16 if cuda else torch.float32
-        rows = torch.randn(tokens, inputs, generator=generator).to(device=device, dtype=dtype)
-        boundaries = ((torch.arange(1, groups + 1) * tokens) // groups).to(device=device, dtype=torch.int32)
+    demand_intervals = []
+    recording = False
+    reference = {}
+
+    def measure(reader):
+        nonlocal recording
         training_rows = rows.detach().requires_grad_(True)
         grad = torch.ones_like(rows)
-        demand_intervals = []
-        recording = False
 
         def execute(active_rows):
             return _SegmentedQuantizedExpertMlp.apply(active_rows, boundaries, source, "bmm", "bmm", "torch")
@@ -239,26 +277,46 @@ def benchmark_packed_expert_stream(
         phases = {}
         for name, operation in (("inference", inference), ("forward_backward", forward_backward)):
             recording = False
+            if compare_cache_bytes:
+                # The reader is shared across phases, so only inference starts with an empty cache.
+                if stream is not None:
+                    stream.synchronize()
+                initial = mark()
+                result = operation()
+                done = mark()
+                if stream is not None:
+                    done.synchronize()
+                first_ms = seconds(initial, done) * 1000
+                if reader is None:
+                    reference[name] = result.detach().cpu()
+                else:
+                    torch.testing.assert_close(result.cpu(), reference[name], rtol=0, atol=0)
+                del result
             for _ in range(warmup):
                 operation()
             if stream is not None:
                 stream.synchronize()
-            before = reader.snapshot()
+            before = reader.snapshot() if reader is not None else {}
+            disk_before = sample_disk_reads(disks) if disks else None
             elapsed = []
             demand = 0.0
             recording = True
-            for _ in range(iterations):
+            for step in range(iterations):
                 demand_intervals.clear()
                 started = mark()
-                operation()
+                result = operation()
                 finished = mark()
                 if stream is not None:
                     finished.synchronize()
                 elapsed.append(seconds(started, finished))
                 demand += sum(seconds(start, end) for start, end in demand_intervals)
-            after = reader.snapshot()
+                if not compare_cache_bytes or step + 1 < iterations:
+                    del result
+            after = reader.snapshot() if reader is not None else {}
+            disk_after = sample_disk_reads(disks) if disks else None
             compute = max(0.0, sum(elapsed) - demand)
             counters = (
+                "cache_hits", "cache_misses", "cache_hit_bytes", "cache_evicted_bytes", "storage_read_bytes",
                 "read_seconds", "read_ops", "read_bytes", "direct_io_read_bytes",
                 "direct_io_overread_bytes", "h2d_bytes", "prefetch_wait_seconds",
                 "prefetch_submitted", "prefetch_consumed", "prefetch_misses", "prefetch_rejected",
@@ -271,13 +329,32 @@ def benchmark_packed_expert_stream(
                 "stall_ratio": demand / compute if compute > 0 else None,
                 "reader_delta": {key: after[key] - before[key] for key in counters if key in after},
             }
+            if disks:
+                phases[name]["system_disk_read_bytes"] = disk_read_delta(disk_before, disk_after)
+            if compare_cache_bytes:
+                phases[name]["first_ms"] = first_ms
+                torch.testing.assert_close(result.cpu(), reference[name], rtol=0, atol=0)
+                del result
+        recording = False
+        return phases
+
+    dtype = torch.bfloat16 if cuda else torch.float32
+    rows = torch.randn(tokens, inputs, generator=generator).to(device=device, dtype=dtype)
+    boundaries = ((torch.arange(1, groups + 1) * tokens) // groups).to(device=device, dtype=torch.int32)
+    if compare_cache_bytes:
+        source.to(device)
+        resident = measure(None)
+    reader = TimedReader(shard, backend=backend, prefetch_depth=prefetch_depth)
+    try:
+        source.bind_packed_range_reader(reader)
+        phases = measure(reader)
         storage_fields = (
             "io_uring_mode", "io_uring_fixed_buffer_bytes",
             "gds_provider", "gds_libcufile_version", "gds_compatibility_mode",
             "gds_direct_shards", "gds_alignment_bytes",
         )
         storage_snapshot = reader.snapshot()
-        return {
+        report = {
             "storage_label": storage_label,
             "backend": backend,
             "device": torch.cuda.get_device_name(device) if cuda else str(device),
@@ -293,6 +370,36 @@ def benchmark_packed_expert_stream(
         }
     finally:
         reader.close()
+    if compare_cache_bytes:
+        controls = {"resident": resident}
+        host_backend = "staged" if backend == "gds" else backend
+        cases = [("limited", compare_cache_bytes), ("ram", payload)]
+        if backend == "gds":
+            cases.insert(0, ("staged", 0))
+        for label, budget in cases:
+            reader = TimedReader(
+                shard, backend=host_backend, prefetch_depth=prefetch_depth,
+                cache_capacity_bytes=budget, cache_expert_slices=bool(budget),
+            )
+            try:
+                source.bind_packed_range_reader(reader)
+                controls[label] = measure(reader)
+            finally:
+                reader.close()
+        report["comparison"] = {
+            "host_backend": host_backend, "limited_cache_bytes": compare_cache_bytes,
+            "full_cache_bytes": payload, "controls": controls,
+            "critical_path": {
+                name: _packed_critical_path(phase, controls["limited"][name], controls["ram"][name], resident[name])
+                for name, phase in controls.get("staged", phases).items()
+            },
+        }
+        if backend == "gds":
+            report["comparison"]["gds_saving_ms"] = {
+                name: controls["staged"][name]["latency"]["median_ms"] - phase["latency"]["median_ms"]
+                for name, phase in phases.items()
+            }
+    return report
 
 
 def _measure_operation(
@@ -621,9 +728,13 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--packed-stream-probe-dir", type=Path)
+    parser.add_argument("--packed-stream-disk", action="append", default=[],
+                        help="System disk name from psutil for read counters. Repeat for multiple devices.")
     parser.add_argument("--packed-stream-storage-label", default="unspecified")
     parser.add_argument("--packed-stream-backend", choices=("staged", "direct_io", "io_uring", "gds"), default="staged")
     parser.add_argument("--packed-stream-prefetch-depth", type=int, default=2)
+    parser.add_argument("--packed-stream-compare-cache-bytes", type=int, default=0,
+                        help="Positive partial cache budget enables matched resident, partial and full RAM controls.")
     parser.add_argument("--routed-gemm-warmup-cache", type=Path)
     parser.add_argument("--benchmark-routed-gemm", action="store_true")
     parser.add_argument("--benchmark-tokens", type=int, default=1024)
@@ -647,6 +758,10 @@ def main() -> int:
         default="quadratic_descending",
     )
     args = parser.parse_args()
+    if args.packed_stream_disk and args.packed_stream_probe_dir is None:
+        parser.error("--packed-stream-disk requires --packed-stream-probe-dir")
+    if args.packed_stream_compare_cache_bytes and args.packed_stream_probe_dir is None:
+        parser.error("--packed-stream-compare-cache-bytes requires --packed-stream-probe-dir")
     if not 0 <= args.expert_minimum_probe_ratio <= 1:
         parser.error("--expert-minimum-probe-ratio must be in [0, 1]")
     if args.expert_packed_path and not args.expert_minimum_probe_ratio:
@@ -664,6 +779,8 @@ def main() -> int:
                 groups=args.benchmark_groups, inputs=args.benchmark_k, hidden=args.benchmark_n,
                 tokens=args.benchmark_tokens, warmup=args.benchmark_warmup,
                 iterations=args.benchmark_iterations, prefetch_depth=args.packed_stream_prefetch_depth,
+                compare_cache_bytes=args.packed_stream_compare_cache_bytes,
+                disks=tuple(args.packed_stream_disk),
             )
 
         if device.type == "cpu":

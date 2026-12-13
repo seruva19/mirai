@@ -553,11 +553,8 @@ class PackedDiskCapture:
     comparison: DiskReadComparison | None = None
 
 
-@contextmanager
-def capture_packed_disk_traffic(
-    *, disks: Sequence[str], max_rows: int, max_reads: int | None = None,
-) -> Iterator[PackedDiskCapture]:
-    """Compare completed packed I/O with explicit OS disks. Drain workers before exiting."""
+def sample_disk_reads(disks: Sequence[str]) -> dict[str, int]:
+    """Sample explicitly selected system-wide read counters without recording individual requests."""
     import psutil
 
     if isinstance(disks, str):
@@ -566,24 +563,36 @@ def capture_packed_disk_traffic(
     if (not names or not all(isinstance(name, str) and name for name in names)
             or len(set(names)) != len(names)):
         raise ValueError("Expected distinct nonempty disk names.")
+    counters = psutil.disk_io_counters(perdisk=True, nowrap=False)
+    if not counters or any(name not in counters for name in names):
+        raise RuntimeError("Requested disk read counters are unavailable.")
+    values = {name: counters[name].read_bytes for name in names}
+    if any(value < 0 for value in values.values()):
+        raise RuntimeError("Invalid disk read counter.")
+    return values
 
-    def sample():
-        counters = psutil.disk_io_counters(perdisk=True, nowrap=False)
-        if not counters or any(name not in counters for name in names):
-            raise RuntimeError("Requested disk read counters are unavailable.")
-        values = {name: counters[name].read_bytes for name in names}
-        if any(value < 0 for value in values.values()):
-            raise RuntimeError("Invalid disk read counter.")
-        return values
 
-    with capture_packed_traffic(max_rows=max_rows, max_reads=max_reads, include_prefetch=True) as records:
-        capture = PackedDiskCapture(records)
-        before = sample()
-        yield capture
-    after = sample()
-    delta = {name: after[name] - before[name] for name in names}
+def disk_read_delta(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
+    if before.keys() != after.keys():
+        raise RuntimeError("Disk names changed during capture.")
+    delta = {name: after[name] - before[name] for name in before}
     if any(size < 0 for size in delta.values()):
         raise RuntimeError("Disk read counter reset during capture.")
+    return delta
+
+
+@contextmanager
+def capture_packed_disk_traffic(
+    *, disks: Sequence[str], max_rows: int, max_reads: int | None = None,
+) -> Iterator[PackedDiskCapture]:
+    """Compare completed packed I/O with explicit OS disks. Drain workers before exiting."""
+    names = disks if isinstance(disks, str) else tuple(disks)
+    with capture_packed_traffic(max_rows=max_rows, max_reads=max_reads, include_prefetch=True) as records:
+        capture = PackedDiskCapture(records)
+        before = sample_disk_reads(names)
+        yield capture
+    after = sample_disk_reads(names)
+    delta = disk_read_delta(before, after)
     if any(record.submitted_ns is None for record in records):
         raise ValueError("Cannot compare incomplete packed requests.")
     capture.comparison = DiskReadComparison(delta, sum(record.storage_bytes for record in records))

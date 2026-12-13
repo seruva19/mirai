@@ -640,6 +640,26 @@ python scripts/tools/export_compressed_weights_packed_state.py \
     --packed-stream-backend direct_io \
     --packed-stream-prefetch-depth 2
   ```
+  Add `--packed-stream-compare-cache-bytes 8388608` for a matched comparison
+  with an 8 MiB partial host cache. Choose a positive value below the packed
+  payload size. The synthetic weights must also fit entirely on the execution
+  device for the resident run and in RAM for the full-cache run. The runs use
+  identical FP8 fields, routes and inputs, checking both outputs and input
+  gradients against the resident run. The RAM control must show cache hits
+  and zero file reads during steady state. Only the first inference sample
+  starts with an empty reader. The OS page cache can already be warm.
+
+  `comparison.critical_path` estimates storage-path cost from uncached minus
+  full-cache median time and host staging from full-cache minus resident time.
+  Staging includes reader overhead and any H2D transfer. GDS uses a separate
+  staged baseline for these differences and reports its own time saving.
+  Negative differences are retained. The largest component is inconclusive
+  for fewer than three samples, nonmonotonic medians or overlapping ranges
+  for the leading components. These are diagnostic estimates, not hardware
+  timers. Repeat `--packed-stream-disk NAME` for selected names from
+  `psutil.disk_io_counters(perdisk=True)` to also record system-wide disk
+  reads per phase. Other processes contribute to these counters. Avoid
+  counting both a partition and its parent disk.
 - **Hybrid CPU/CUDA (experimental):** Set
   `family_params.expert_cpu_max_tokens = 1..10`, or `0` with
   `memory.expert_cpu_offload_policy = "roofline"` and

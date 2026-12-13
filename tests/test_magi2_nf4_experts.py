@@ -2808,6 +2808,69 @@ def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, m
         assert stats["prefetch_consumed"] == stats["prefetch_submitted"] >= 12
 
 
+def test_packed_probe_critical_path_rejects_uncertain_attribution():
+    from scripts.agent.probe_moe_runtime import _packed_critical_path, _summarize_latency
+
+    def phase(*ms):
+        return dict(latency=_summarize_latency(list(ms)),
+                    reader_delta=dict(read_bytes=0, storage_read_bytes=0, cache_hit_bytes=64))
+
+    base = phase(19, 20, 21)
+    limited = phase(15, 15, 15)
+    ram = phase(8, 8, 8)
+    local = phase(3, 3, 3)
+    report = _packed_critical_path(base, limited, ram, local)
+    assert report["largest_component"] == "storage_path"
+    assert report["component_ms"] == {"storage_path": 12, "host_staging": 5, "resident_execution": 3}
+    assert report["limited_cache_saving_ms"] == 5
+    assert _packed_critical_path(phase(10, 20, 21), limited, ram, local)["largest_component"] == "inconclusive"
+    assert _packed_critical_path(phase(20), limited, ram, local)["largest_component"] == "inconclusive"
+    assert _packed_critical_path(local, limited, ram, local)["non_monotonic"]
+    assert _packed_critical_path(base, limited, phase(19, 19, 19), local)["largest_component"] == "host_staging"
+    assert _packed_critical_path(base, limited, phase(19, 19, 19), limited)["largest_component"] == "resident_execution"
+    ram["reader_delta"]["storage_read_bytes"] = 1
+    with pytest.raises(RuntimeError, match="entirely from host cache"):
+        _packed_critical_path(base, limited, ram, local)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("depth", [0, 2])
+def test_packed_probe_matched_controls(tmp_path, device, depth, monkeypatch):
+    import itertools
+    from types import SimpleNamespace
+    import psutil
+    from scripts.agent.probe_moe_runtime import benchmark_packed_expert_stream
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    options = dict(device=torch.device(device), storage_label="test", backend="staged", groups=4,
+                   inputs=16, hidden=32, tokens=13, warmup=0, iterations=2, prefetch_depth=depth)
+    samples = itertools.count(100, 64)
+    monkeypatch.setattr(psutil, "disk_io_counters", lambda **kw: {"disk": SimpleNamespace(read_bytes=next(samples))})
+    report = benchmark_packed_expert_stream(
+        directory=tmp_path / "compare", compare_cache_bytes=1024, disks=("disk",), **options,
+    )
+    comparison = report["comparison"]
+    for name in ("inference", "forward_backward"):
+        stream = report["phases"][name]["reader_delta"]
+        assert report["phases"][name]["system_disk_read_bytes"] == {"disk": 64}
+        assert comparison["controls"]["ram"][name]["system_disk_read_bytes"] == {"disk": 64}
+        limited = comparison["controls"]["limited"][name]["reader_delta"]
+        ram = comparison["controls"]["ram"][name]["reader_delta"]
+        assert stream["read_bytes"] > 0 and limited["read_bytes"] > 0
+        assert limited["cache_evicted_bytes"] > 0
+        assert ram["cache_hit_bytes"] == stream["read_bytes"]
+        assert ram["read_bytes"] == ram["storage_read_bytes"] == 0
+        assert ram["h2d_bytes"] == stream["h2d_bytes"]
+        assert comparison["critical_path"][name]["largest_component"] == "inconclusive"
+        assert comparison["controls"]["resident"][name]["reader_delta"] == {}
+    if device == "cpu" and depth == 0:
+        assert "comparison" not in benchmark_packed_expert_stream(directory=tmp_path / "plain", **options)
+        with pytest.raises(ValueError, match="smaller"):
+            benchmark_packed_expert_stream(directory=tmp_path / "invalid", compare_cache_bytes=10**6, **options)
+        assert not (tmp_path / "invalid").exists()
+
+
 def test_expert_lora_groups_preserve_order_and_split_on_shape_or_mask():
     selected = {"W_gate": {0, 2, 4, 5, 6}, "W_up": {0, 2, 4, 5}}
     boundaries = [0, 2, 2, 4, 4, 6, 9, 12, 12]
