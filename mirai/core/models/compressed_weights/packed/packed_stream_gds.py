@@ -328,6 +328,30 @@ class GdsVramLookaheadCache:
                     self._drained.notify_all()
         return transfer is not None and not entry.cancelled.is_set()
 
+    def acquire_rows(self, field, indices, *, allow_wait):
+        """Prefer the largest ready intersection and join at most one producer per demand."""
+        with self._lock:
+            exact = (field, indices)
+            entry = self._entries.get(exact)
+            if entry is not None and entry.state == "ready" and not entry.cancelled.is_set():
+                return self.acquire_demand(exact)
+            wanted = set(indices)
+            best, score = None, (False, 0)
+            for key, entry in self._entries.items():
+                if not isinstance(key, tuple) or len(key) != 2 or key[0] != field or entry.cancelled.is_set():
+                    continue
+                ready = entry.state == "ready"
+                if not ready and not (allow_wait and entry.state == "pending"):
+                    continue
+                count = len(wanted.intersection(key[1]))
+                if count and (ready, count) > score:
+                    best, score = key, (ready, count)
+            if best is not None:
+                return self.acquire_demand(best)
+            if allow_wait:
+                self._stats["misses"] += 1
+            return None
+
     def acquire_demand(self, key: Hashable) -> tuple[Any, Any, GdsLookaheadLease] | None:
         with self._drained:
             entry = self._entries.get(key)

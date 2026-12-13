@@ -588,8 +588,36 @@ def test_gds_vram_lookahead_warm_hit_and_clean_close(tmp_path) -> None:
         mapping.close()
 
 
+@pytest.mark.parametrize("requested,missing,hits", [
+    ([2], (), 1),
+    ([4, 0, 4], (), 1),
+    ([1, 0, 4, 2, 1], ((1, 1),), 1),
+    ([4, 3, 0, 1, 3], ((1, 1),), 2),
+    ([0, 2, 3, 4], (), 2),
+])
+def test_gds_reuses_intersecting_rows_without_aliasing(tmp_path, requested, missing, hits):
+    mapping, _, source = _mapping(tmp_path, lookahead_slots=2)
+    with mapping:
+        mapping.get_slices_to_device("experts", [0], device="cpu")
+        for rows in ([4, 0, 2], [2, 3]):
+            assert mapping.warm_expert_cache({"experts": rows})
+            mapping._warm_future.result(timeout=5)
+        with mock.patch.object(mapping, "_read_gds_run_batch", wraps=mapping._read_gds_run_batch) as read:
+            actual = mapping.get_slices_to_device("experts", requested, device="cpu")
+            torch.testing.assert_close(actual, source[requested], rtol=0, atol=0)
+            if missing:
+                read.assert_called_once_with("experts", missing, torch.device("cpu"))
+            else:
+                read.assert_not_called()
+        assert mapping.snapshot()["gds_vram_lookahead_hits"] == hits
+        actual.zero_()
+        retry = mapping.get_slices_to_device("experts", requested, device="cpu", dtype=torch.float32)
+        torch.testing.assert_close(retry, source[requested].float(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("outcome", ["join", "failure", "timeout"])
-def test_gds_demand_joins_matching_pending_transfer_or_retries(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("partial", [False, True])
+def test_gds_demand_joins_matching_pending_transfer_or_retries(tmp_path, monkeypatch, outcome, partial):
     mapping, backend, source = _mapping(tmp_path, batch_depth=2, lookahead_slots=1)
     with mapping:
         mapping.get_slices_to_device("experts", [0], device="cpu")
@@ -618,13 +646,14 @@ def test_gds_demand_joins_matching_pending_transfer_or_retries(tmp_path, monkeyp
         assert mapping.warm_expert_cache({"experts": [3, 1]})
         try:
             assert started.wait(3)
-            actual = mapping.get_slices_to_device("experts", [3, 1, 3], device="cpu")
-            torch.testing.assert_close(actual, source[[3, 1, 3]], rtol=0, atol=0)
+            requested = [3, 2, 3] if partial else [3, 1, 3]
+            actual = mapping.get_slices_to_device("experts", requested, device="cpu")
+            torch.testing.assert_close(actual, source[requested], rtol=0, atol=0)
         finally:
             resume.set()
         mapping._warm_future.result(timeout=5)
         stats = mapping.snapshot()
-        assert len(backend.submissions) == before + 1
+        assert len(backend.submissions) == before + 1 + int(partial and outcome == "join")
         assert stats["gds_vram_lookahead_hits"] == int(outcome == "join")
         assert stats["gds_vram_lookahead_joins"] == int(outcome == "join")
         assert stats["gds_vram_lookahead_timeouts"] == int(outcome == "timeout")

@@ -902,12 +902,16 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             started = time.perf_counter() if self._overlap_telemetry is not None else None
             stream = self._cuda_stream(target) if target.type == "cuda" else None
             target = stream.device if stream is not None else target
-            with self._gds_cached_field(str(key), unique_indices, target, stream) as hit:
-                if hit is not None:
-                    transfers = [hit]
-                elif self._gds_batch_depth:
-                    transfers = self._read_gds_run_batch(str(key), runs, target)
-                else:
+            with self._gds_cached_field(str(key), unique_indices, target, stream) as (transfers, order, missing):
+                cached = bool(transfers)
+                if cached:
+                    runs = self._bounded_runs(str(key), missing)
+                    if order + missing != unique_indices:
+                        restore_order = _restore_order(requested, order + missing)
+                        reordered = restore_order != tuple(range(len(requested)))
+                if runs and self._gds_batch_depth:
+                    transfers.extend(self._read_gds_run_batch(str(key), runs, target))
+                elif runs:
                     read = self._read_slice_run_to_device
                     if (request := _request.get()) is not None:
                         read = partial(_run_read, request, read)
@@ -915,11 +919,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                         self._executor.submit(read, str(key), start, count, target)
                         for start, count in runs
                     ]
-                    transfers = [future.result() for future in futures]
+                    transfers.extend(future.result() for future in futures)
                 if started is not None:
                     self._record_io_wait(key, started)
                 transfer = self._assemble_gds_transfers(
-                    transfers, target, stream, dtype, restore_order, reordered, copy=hit is not None,
+                    transfers, target, stream, dtype, restore_order, reordered, copy=cached and len(transfers) == 1,
                 )
                 return transfer.tensor if stream is None else transfer
 
@@ -1037,24 +1041,37 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     @contextmanager
     def _gds_cached_field(self, key, indices, target, stream):
         if not getattr(self._gds, "vram_lookahead_enabled", False):
-            yield None
+            yield [], (), indices
             return
         with self._stream_lock:
             if self._gds_device is not None and self._gds_device != target:
                 raise ValueError("GPUDirect Storage lookahead is bound to one device.")
             self._gds_device = target
         cache = self._gds.lookahead_cache(target, stream)
-        hit = cache.acquire_demand((key, indices))
-        if hit is None:
-            # Demand has its own output storage; only pending I/O contends.
-            with cache.prioritize_demand():
-                yield None
-        else:
-            tensor, ready, lease = hit
-            try:
-                yield PackedCudaTransfer(tensor, ready)
-            finally:
-                cache.release_slot(lease)
+        transfers, order, missing = [], [], indices
+        with ExitStack() as leases:
+            while missing:
+                hit = cache.acquire_rows(key, missing, allow_wait=not transfers)
+                if hit is None:
+                    break
+                tensor, ready, lease = hit
+                leases.callback(cache.release_slot, lease)
+                rows = lease.key[1]
+                if rows == missing:
+                    transfers.append(PackedCudaTransfer(tensor, ready))
+                    order.extend(rows)
+                    missing = ()
+                    break
+                positions = {row: i for i, row in enumerate(rows)}
+                selected = [row for row in missing if row in positions]
+                offsets = [positions[row] for row in selected]
+                for start, count in _contiguous_runs(offsets, max_count=len(rows)):
+                    transfers.append(PackedCudaTransfer(tensor.narrow(0, start, count), ready))
+                order.extend(selected)
+                missing = tuple(row for row in missing if row not in positions)
+            if missing:
+                leases.enter_context(cache.prioritize_demand())
+            yield transfers, tuple(order), missing
 
     @staticmethod
     def _assemble_gds_transfers(transfers, target, stream, dtype, restore_order, reordered, *, copy):
