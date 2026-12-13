@@ -1751,6 +1751,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         local_rows: int | tuple[int, ...] | None = None,
         use_tuned: bool = False,
         on_projection_start: Callable[[], None] | None = None,
+        low=None, right=None, lora_scale=None, positions=None,
     ) -> torch.Tensor:
         _groups, rows, cols = store.expert_weight_shape(key)
         if on_projection_start is not None:
@@ -1758,6 +1759,8 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         span = _expert_group_span(store, x_sorted)
         persistent = forward_backend == "triton_persistent_packed"
         fused_packed = persistent or forward_backend == "triton_grouped_packed"
+        if low is not None and not fused_packed:
+            raise Magi2GroupedMoEPolicyError("A fused LoRA update requires the packed GEMM backend.")
         boundaries = None
         if persistent and not use_tuned and offsets.numel() <= span:
             metadata = ((GroupedMMSegment(0, offsets.numel(), 0, x_sorted.shape[0]), 0),)
@@ -1782,6 +1785,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         elif fused_packed:
             output = _fused_packed_grouped_projection(
                 x_sorted, offsets, store, key, cols, metadata, persistent=persistent, use_tuned=use_tuned, tasks=tasks,
+                lora=(low, right, lora_scale) if low is not None else None,
             )
         else:
             output = run_segmented_grouped_linear(
@@ -1806,7 +1810,14 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 columns=int(cols),
             )
         saved = (offsets, *(tasks or ()))
-        ctx.save_for_backward(*saved)
+        ctx.lora_scale = lora_scale
+        if low is not None:
+            ctx.save_for_backward(*saved, low, right, positions)
+            trace_grouped_save(ctx, "packed_lora", ("activation", "adapter"), low, right)
+            if positions is not None:
+                trace_grouped_save(ctx, "packed_lora", ("routing",), positions)
+        else:
+            ctx.save_for_backward(*saved)
         trace_grouped_save(ctx, "quantized_linear", ("routing",) * len(saved), *saved)
         save_packed_reuse(ctx)
         ctx.store = store
@@ -1825,6 +1836,19 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
     @with_packed_reuse
     def backward(ctx: Any, grad_output: torch.Tensor):  # type: ignore[override]
         offsets, *tasks = ctx.saved_tensors
+        extra = [None] * (len(ctx.needs_input_grad) - 1)
+        if ctx.lora_scale is not None:
+            low, right, positions = tasks[-3:]
+            del tasks[-3:]
+            groups, stride, _ = low.shape
+            grad = grad_output
+            if positions is not None:
+                grad = grad.new_zeros((groups * stride, grad.shape[-1])).index_copy_(0, positions, grad)
+            grad = grad.reshape(groups, stride, -1)
+            if ctx.needs_input_grad[10]:
+                extra[9] = torch.bmm(grad, right.transpose(1, 2)) * ctx.lora_scale
+            if ctx.needs_input_grad[11]:
+                extra[10] = torch.bmm(low.transpose(1, 2), grad) * ctx.lora_scale
         grad_x = None
         if ctx.needs_input_grad[0]:
             store = ctx.store
@@ -1834,7 +1858,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                     grad_output, offsets, store, key, ctx.weight_rows, ctx.fused_packed_metadata,
                     transposed=True, persistent=ctx.persistent_packed, use_tuned=ctx.use_tuned, tasks=tasks or None,
                 )
-                return (grad_x,) + (None,) * (len(ctx.needs_input_grad) - 1)
+                return grad_x, *extra
             grad_x = run_segmented_grouped_linear(
                 grad_output,
                 offsets,
@@ -1857,7 +1881,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 columns=ctx.weight_rows,
                 transposed=True,
             )
-        return (grad_x,) + (None,) * (len(ctx.needs_input_grad) - 1)
+        return grad_x, *extra
 
 
 def _supports_grouped_projection(store):
@@ -1868,6 +1892,7 @@ def _supports_grouped_projection(store):
 
 def _fused_packed_grouped_projection(
     x_sorted, offsets, store, key, columns, segments, *, transposed=False, persistent=False, use_tuned=False, tasks=None,
+    lora=None,
 ):
     physical_store = store.store if isinstance(store, _ActiveExpertGroups) else store
     if not _supports_grouped_projection(physical_store):
@@ -1905,6 +1930,7 @@ def _fused_packed_grouped_projection(
                 key, start, stop, x_sorted[segment.row_start:segment.row_stop], local,
                 max_group_rows=maximum, transposed=transposed, group_ids=group_ids, persistent=persistent,
                 use_tuned=use_tuned, out=out, tile_ends=None if tasks is None else tasks[1][start:stop],
+                lora=None if lora is None else (lora[0][start:stop], lora[1][start:stop], lora[2]),
             )
         if output is None:
             return result
@@ -2369,6 +2395,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         expert_lora_overlap: bool = False,
         shared_expert_overlap: bool = False,
         expert_lora_group_size: int = 0,
+        expert_lora_fused_add: bool = False,
         expert_lora_padding_percent: int = 0,
         fused_fp4: bool = False,
         fused_gguf: bool = False,
@@ -2415,6 +2442,11 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         if type(expert_lora_group_size) is not int or expert_lora_group_size not in (0, *range(2, 33)):
             raise Magi2GroupedMoEPolicyError("expert_lora_group_size must be 0 or an integer in [2, 32].")
         self.expert_lora_group_size = expert_lora_group_size
+        if type(expert_lora_fused_add) is not bool or expert_lora_fused_add and (
+            not expert_lora_group_size or not (fused_fp4 or fused_fp8 or fused_int4 or fused_gguf)
+        ):
+            raise Magi2GroupedMoEPolicyError("expert_lora_fused_add requires grouped LoRA with a fused packed kernel.")
+        self.expert_lora_fused_add = expert_lora_fused_add
         if type(expert_lora_padding_percent) is not int or not 0 <= expert_lora_padding_percent <= 100:
             raise Magi2GroupedMoEPolicyError("expert_lora_padding_percent must be an integer in [0, 100].")
         if expert_lora_padding_percent and not expert_lora_group_size:
@@ -3157,6 +3189,12 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                             with torch.set_grad_enabled(grad_enabled):
                                 delta = adapter_projection()
 
+                    if self.expert_lora_fused_add and count > 1 and expert in selected[key] and adapters[key].rank <= 256:
+                        low, right, scale = adapter_projection()
+                        return _QuantizedGroupedExpertLinear.apply(
+                            x, bounds, active_store, key, forward_backend, dx_backend, None, spans,
+                            self.plan.moe_packed_autotune_warmup, None, low, right, scale, positions,
+                        )
                     result = _QuantizedGroupedExpertLinear.apply(
                         x, bounds, active_store, key, forward_backend, dx_backend,
                         None, spans,

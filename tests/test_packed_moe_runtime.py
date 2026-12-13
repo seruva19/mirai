@@ -80,6 +80,61 @@ def test_magi2_fused_packed_backward_matches_reference(with_lora):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("fmt", ["fp8", "int4", "nvfp4", "mxfp4", "gguf_iq2", "gguf_iq3", "gguf_iq4"])
+@pytest.mark.parametrize("persistent,rank", [(False, 4), (True, 19)])
+def test_packed_lora_epilogue_matches_rounded_base_and_ragged_update(fmt, persistent, rank):
+    torch.manual_seed(19)
+    store = Magi2PackedExpertStore(num_groups=3, quant_format=fmt)
+    for key in ("W_gate", "W_up", "W_down"):
+        store.quantize_dense(key, (torch.randn(3, 64, 64, device="cuda") * 0.03).bfloat16())
+    store.cuda()
+    x = torch.randn(21, 64, device="cuda", dtype=torch.bfloat16)
+    ends = torch.tensor([2, 2, 21], device="cuda", dtype=torch.int32)
+    low = torch.randn(3, 19, rank, device="cuda", dtype=x.dtype)
+    right = torch.randn(3, 64, rank, device="cuda", dtype=x.dtype).transpose(1, 2)
+
+    def run(lora):
+        return store.fused_packed_projection("W_gate", 0, 3, x, ends, max_group_rows=19, transposed=False,
+                                            persistent=persistent, lora=lora)
+
+    base = run(None)
+    update = torch.bmm(low.float(), right.float())
+    expected = (base.float() + 0.75 * torch.cat([update[0, :2], update[2]])).to(x.dtype)
+    torch.testing.assert_close(run((low, right, 0.75)), expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="LoRA factors"):
+        run((low, right[:, :-1], 0.75))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("needs_dx", [False, True])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_packed_lora_epilogue_backward_matches_baddbmm(needs_dx, persistent):
+    from mirai.core.models.magi2_preview.grouped_moe import _QuantizedGroupedExpertLinear
+
+    torch.manual_seed(7)
+    store = Magi2PackedExpertStore(num_groups=2, quant_format="int4")
+    for key in ("W_gate", "W_up", "W_down"):
+        store.quantize_dense(key, torch.randn(2, 64, 64).bfloat16())
+    store.set_expert_weight_access_policy(expert_weight_access="chunked_dequant", expert_dequant_chunk_size=1)
+    store.cuda()
+    x = torch.randn(7, 64, dtype=torch.bfloat16, device="cuda", requires_grad=needs_dx)
+    low = torch.randn(2, 4, 17, device="cuda", dtype=x.dtype, requires_grad=True)
+    right = torch.randn(2, 17, 64, device="cuda", dtype=x.dtype, requires_grad=True)
+    ends = torch.tensor([3, 7], device="cuda", dtype=torch.int32)
+    positions = torch.tensor([0, 1, 2, 4, 5, 6, 7], device="cuda")
+    backend = "triton_persistent_packed" if persistent else "triton_grouped_packed"
+    args = (x, ends, store, "W_gate", backend, "bmm", None, (3, 7))
+    base = _QuantizedGroupedExpertLinear.apply(*args)
+    padded = base.new_zeros((8, 64)).index_copy_(0, positions, base)
+    expected = torch.baddbmm(padded.view(2, 4, 64), low, right, alpha=0.75).flatten(0, 1)[positions]
+    actual = _QuantizedGroupedExpertLinear.apply(*args, False, None, low, right, 0.75, positions)
+    inputs = (low, right, x) if needs_dx else (low, right)
+    grad = torch.randn_like(actual)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs, grad),
+                               torch.autograd.grad(expected, inputs, grad), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_persistent_mlp_keeps_group_boundaries_on_device(monkeypatch):
     from mirai.core.models.magi2_preview.grouped_moe import DeviceGroupOffsetTable
 

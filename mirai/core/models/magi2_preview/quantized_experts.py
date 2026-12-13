@@ -1290,7 +1290,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         )
 
     def fused_packed_projection(self, key, start, stop, x, ends, *, max_group_rows, transposed, group_ids=None, persistent=False,
-                                allow_cpu_reference=False, use_tuned=False, out=None, tile_ends=None):
+                                allow_cpu_reference=False, use_tuned=False, out=None, tile_ends=None, lora=None):
         with ExitStack() as leases:
             packed = self._packed_segment(
                 key, start, stop, device=x.device, group_ids=group_ids, leases=leases, decode_dtype=x.dtype,
@@ -1300,6 +1300,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             return self.fused_packed_projection_from_fields(
                 key, packed, x, ends, max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
                 allow_cpu_reference=allow_cpu_reference, use_tuned=use_tuned, out=out, tile_ends=tile_ends,
+                lora=lora,
             )
 
     def _uses_fused_kernel(self, x, allow_cpu_reference):
@@ -1310,7 +1311,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
 
     def fused_packed_projection_from_fields(
         self, key, packed, x, ends, *, max_group_rows, transposed, persistent=False, out=None, tile_ends=None,
-        allow_cpu_reference=False, use_tuned=False,
+        allow_cpu_reference=False, use_tuned=False, lora=None,
     ):
         """Project from explicit packed fields with the store's codec and layout."""
         from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import (
@@ -1318,6 +1319,8 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         )
 
         _, rows, columns = self.expert_weight_shape(key)
+        if lora is not None and (transposed or not self._uses_fused_kernel(x, allow_cpu_reference)):
+            raise Magi2QuantizedExpertError("Grouped LoRA fusion requires a packed forward kernel.")
         if not self._uses_fused_kernel(x, allow_cpu_reference):
             if out is not None:
                 from mirai.core.models.compressed_weights.quantization.output_buffer import validate_output_buffer
@@ -1340,20 +1343,20 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             return projection(
                 x, *packed, ends, columns=rows if transposed else columns,
                 max_group_rows=max_group_rows, transposed=transposed, persistent=persistent, out=out,
-                tile_ends=tile_ends, use_tuned=use_tuned,
+                tile_ends=tile_ends, use_tuned=use_tuned, lora=lora,
             )
         if self.can_use_fused_gguf():
             return grouped_gguf_projection(
                 x, packed[0], ends, columns=rows if transposed else columns,
                 max_group_rows=max_group_rows, transposed=transposed, format=self.quant_format, persistent=persistent,
-                out=out, tile_ends=tile_ends, use_tuned=use_tuned, allow_cpu_reference=allow_cpu_reference,
+                out=out, tile_ends=tile_ends, use_tuned=use_tuned, allow_cpu_reference=allow_cpu_reference, lora=lora,
             )
         if self.quant_format not in {"nvfp4", "mxfp4"}:
             raise Magi2QuantizedExpertError("The packed format has no fused projection.")
         return grouped_fp4_projection(
             x, *packed, ends, columns=rows if transposed else columns, max_group_rows=max_group_rows,
             transposed_storage=self.has_native_fp4_layout != transposed, format=self.quant_format, persistent=persistent,
-            out=out, tile_ends=tile_ends, use_tuned=use_tuned,
+            out=out, tile_ends=tile_ends, use_tuned=use_tuned, lora=lora,
         )
 
     def native_grouped_activation_projection(self, key, start, stop, x, ends, *, group_ids, activation_quant):

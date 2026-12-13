@@ -7479,6 +7479,16 @@ routed GEMM, hybrid CPU execution, paged graphs and captured compute islands.
 Dropout, calibration observers, condensers, LoRA-FA, time-conditioned gates,
 module hooks and active backward compaction use individual projections.
 
+Experimental `family_params.expert_lora_fused_add` (boolean, default
+`false`) requires grouping and one of `expert_fused_fp8`, `expert_fused_int4`,
+`expert_fused_fp4` or `expert_fused_gguf` with standard autograd. The grouped
+A projection runs once per input row. The packed Triton kernel applies B
+and adds the scaled update after rounding the frozen tile, before writing
+the result to device memory. Unequal groups use padded low-rank rows only.
+Singletons and ranks above 256 retain their ordinary paths. Compare output,
+loss and both factor gradients against the grouped baseline. Accumulation
+order can differ. The extra registers can outweigh the saved memory traffic.
+
 - **Type:** int
 - **Default:** `0`
 - **Allowed / range:** `0..16`

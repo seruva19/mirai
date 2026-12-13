@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import math
 
 import triton
 import triton.language as tl
@@ -185,6 +186,7 @@ def _packed_tile(
     CODE_FIELD: tl.constexpr, SCALE_FIELD: tl.constexpr, GLOBAL_FIELD: tl.constexpr,
     CODE_LENGTH_BYTES: tl.constexpr, SCALE_LENGTH_BYTES: tl.constexpr, GLOBAL_LENGTH_BYTES: tl.constexpr,
     FP8: tl.constexpr = False,
+    Low=None, Right=None, Alpha=1.0, LORA_RANK: tl.constexpr = 0, LoraRows=0,
 ):
     rows = row_start.to(tl.int64) + tl.arange(0, BM).to(tl.int64)
     cols = column_tile.to(tl.int64) * BN + tl.arange(0, BN).to(tl.int64)
@@ -244,6 +246,20 @@ def _packed_tile(
                 weights = _fp4_value(nibble) * _fp4_scale(scale, group_scale, MX)
         x = tl.load(X + rows[:, None] * K + inputs[None, :], row_valid[:, None] & (inputs[None, :] < K), 0)
         acc = tl.dot(x, weights.to(X.dtype.element_ty), acc)
+    if LORA_RANK:
+        # Match the rounded frozen output that would enter baddbmm. The low
+        # projection is computed once per row, independent of the N grid.
+        local = rows - begin
+        slot = group.to(tl.int64) * LoraRows + local
+        update = tl.full((BM, BN), 0, tl.float32)
+        for r in range(tl.cdiv(LORA_RANK, 16)):
+            rank = r * 16 + tl.arange(0, 16)
+            low = tl.load(Low + slot[:, None] * LORA_RANK + rank[None, :],
+                          (row_valid & (local < LoraRows))[:, None] & (rank[None, :] < LORA_RANK), 0)
+            right = tl.load(Right + (group.to(tl.int64) * N + cols[None, :]) * LORA_RANK + rank[:, None],
+                            (cols[None, :] < N) & (rank[:, None] < LORA_RANK), 0)
+            update = tl.dot(low, right, update)
+        acc = acc.to(X.dtype.element_ty).to(tl.float32) + Alpha * update
     tl.store(Y + rows[:, None] * N + cols[None, :], acc, row_valid[:, None] & (cols[None, :] < N))
 
 
@@ -256,6 +272,7 @@ def _grouped_fp4(
     GGUF_BYTES: tl.constexpr = 0,
     INT4: tl.constexpr = False,
     FP8: tl.constexpr = False,
+    Low=None, Right=None, Alpha=1.0, LORA_RANK: tl.constexpr = 0, LoraRows=0,
 ):
     group = tl.program_id(0)
     begin = tl.load(Ends + group - 1, mask=group > 0, other=0)
@@ -266,6 +283,7 @@ def _grouped_fp4(
             X, Codes, Scales, Global, Y, group, begin, row_start, end, tl.program_id(2),
             K, N, M, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
             False, 8, 1, 1, 0, 0, 0, 0, 0, 0, FP8,
+            Low, Right, Alpha, LORA_RANK, LoraRows,
         )
 
 
@@ -280,6 +298,7 @@ def _persistent_grouped_packed(
     CODE_FIELD: tl.constexpr, SCALE_FIELD: tl.constexpr, GLOBAL_FIELD: tl.constexpr,
     CODE_LENGTH_BYTES: tl.constexpr, SCALE_LENGTH_BYTES: tl.constexpr, GLOBAL_LENGTH_BYTES: tl.constexpr,
     FP8: tl.constexpr = False,
+    Low=None, Right=None, Alpha=1.0, LORA_RANK: tl.constexpr = 0, LoraRows=0,
 ):
     column_tiles: tl.constexpr = tl.cdiv(N, BN)
     tile_count = tl.load(TileEnds + GROUPS - 1)
@@ -310,6 +329,7 @@ def _persistent_grouped_packed(
             K, N, M, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
             PAGED, PAGE_BYTES, MAX_PAGES, ARENA_PAGES, CODE_FIELD, SCALE_FIELD, GLOBAL_FIELD,
             CODE_LENGTH_BYTES, SCALE_LENGTH_BYTES, GLOBAL_LENGTH_BYTES, FP8,
+            Low, Right, Alpha, LORA_RANK, LoraRows,
         )
 
 
@@ -394,9 +414,21 @@ def _validate_group_ends(ends, rows, max_group_rows, *, persistent=False):
 def _launch_packed_projection(
     x, codes, scales, global_scales, ends, result, *, columns, blocks, width,
     transposed, mx=False, gguf_bytes=0, int4=False, max_group_rows, persistent, tile_ends=None, tune=False, use_tuned=False,
-    fp8=False,
+    fp8=False, lora=None,
 ):
     groups = ends.numel()
+    epilogue = {}
+    if lora is not None:
+        low, right, alpha = lora
+        if (tune or low.ndim != 3 or low.shape[0] != groups or low.shape[1] < 1
+                or not 1 <= low.shape[2] <= 256 or right.shape != (groups, low.shape[2], columns)
+                or any(t.device != x.device or t.dtype != x.dtype for t in (low, right))
+                or not isinstance(alpha, (float, int)) or not math.isfinite(alpha)):
+            raise ValueError("Invalid grouped LoRA factors for the packed projection.")
+        validate_output_buffer(result, shape=(x.shape[0], columns), dtype=x.dtype, device=x.device, inputs=(low, right))
+        _validate_group_ends(ends, x.shape[0], low.shape[1])
+        epilogue = dict(Low=low.contiguous(), Right=right.transpose(1, 2).contiguous(),
+                        Alpha=float(alpha), LORA_RANK=low.shape[2], LoraRows=low.shape[1])
     args = (x.contiguous(), codes.contiguous(), scales.contiguous(), global_scales.contiguous(), ends.contiguous())
     dimensions = (x.shape[1], columns, blocks, width, transposed, mx, 16, 32, 32, gguf_bytes, int4)
     if persistent:
@@ -434,20 +466,22 @@ def _launch_packed_projection(
                 "num_warps": config.num_warps, "num_stages": config.num_stages,
             }
             _persistent_grouped_packed[(programs,)](
-                *prefix, *tile, *suffix, FP8=fp8, **options, enable_fp_fusion=not gguf_bytes,
+                *prefix, *tile, *suffix, FP8=fp8, **options, **epilogue, enable_fp_fusion=not gguf_bytes,
             )
     else:
         if tile_ends is not None:
             raise ValueError("Packed tile ends require persistent execution.")
         grid = (groups, triton.cdiv(max_group_rows, 16), triton.cdiv(columns, 32))
         _grouped_fp4[grid](
-            *args, result, *dimensions[:2], x.shape[0], *dimensions[2:], FP8=fp8, num_warps=4, enable_fp_fusion=not gguf_bytes
+            *args, result, *dimensions[:2], x.shape[0], *dimensions[2:], FP8=fp8, **epilogue,
+            num_warps=4, enable_fp_fusion=not gguf_bytes,
         )
 
 
 def grouped_fp4_projection(
     x, codes, scales, global_scales, ends, *, columns: int, max_group_rows: int,
     transposed_storage: bool, format: str, persistent: bool = False, out=None, tile_ends=None, tune=False, use_tuned=False,
+    lora=None,
 ):
     """Apply packed FP4 matrices to sorted rows delimited by cumulative group ends."""
     if format not in {"nvfp4", "mxfp4"}:
@@ -479,7 +513,7 @@ def grouped_fp4_projection(
     _launch_packed_projection(
         x, codes, scales, global_scales, ends, result, columns=columns, blocks=blocks, width=width,
         transposed=transposed_storage, mx=format == "mxfp4", max_group_rows=max_group_rows, persistent=persistent,
-        tile_ends=tile_ends,
+        tile_ends=tile_ends, lora=lora,
         tune=tune, use_tuned=use_tuned,
     )
     return result
@@ -616,9 +650,11 @@ def grouped_fp4_page_table_projection(
 
 def grouped_gguf_projection(
     x, codes, ends, *, columns, max_group_rows, transposed, format, persistent=False, out=None, tile_ends=None, tune=False, use_tuned=False,
-    allow_cpu_reference=False,
+    allow_cpu_reference=False, lora=None,
 ):
     """Apply GGUF IQ blocks to sorted expert rows."""
+    if lora is not None and not x.is_cuda:
+        raise ValueError("Fused grouped LoRA requires CUDA.")
     grids = {"gguf_iq2": "grid_iq2xs", "gguf_iq3": "grid", "gguf_iq4": "kvalues"}
     if format != "gguf_iq1" and format not in grids:
         raise ValueError("Grouped GGUF needs IQ1_M, IQ2_XS, IQ3_XXS or IQ4_XS payloads.")
@@ -670,14 +706,14 @@ def grouped_gguf_projection(
     _launch_packed_projection(
         x, codes, table, signs, ends, result, columns=columns, blocks=blocks, width=256, transposed=transposed,
         gguf_bytes=width, max_group_rows=max_group_rows, persistent=persistent, tile_ends=tile_ends,
-        tune=tune, use_tuned=use_tuned,
+        tune=tune, use_tuned=use_tuned, lora=lora,
     )
     return result
 
 
 def grouped_fp8_projection(
     x, codes, scales, ends, *, columns, max_group_rows, transposed, persistent=False, out=None,
-    tile_ends=None, tune=False, use_tuned=False,
+    tile_ends=None, tune=False, use_tuned=False, lora=None,
 ):
     """Decode 128x128 block-scaled E4M3 weights locally for forward or dX."""
     if not x.is_cuda or x.ndim != 2 or x.dtype not in {torch.float16, torch.bfloat16}:
@@ -702,13 +738,14 @@ def grouped_fp8_projection(
         _launch_packed_projection(
             x, codes, scales, scales, ends, out, columns=columns, blocks=scales.shape[1] * scales.shape[2],
             width=128, transposed=transposed, fp8=True, max_group_rows=max_group_rows, persistent=persistent,
-            tile_ends=tile_ends, tune=tune, use_tuned=use_tuned,
+            tile_ends=tile_ends, tune=tune, use_tuned=use_tuned, lora=lora,
         )
     return out
 
 
 def grouped_int4_projection(
     x, codes, scales, ends, *, columns, max_group_rows, transposed, persistent=False, out=None, tile_ends=None, tune=False, use_tuned=False,
+    lora=None,
 ):
     """Apply signed block-scaled INT4 to sorted expert rows."""
     if not x.is_cuda or x.ndim != 2 or x.dtype not in {torch.float16, torch.bfloat16}:
@@ -735,7 +772,7 @@ def grouped_int4_projection(
     _launch_packed_projection(
         x, codes, scales, scales, ends, result, columns=columns, blocks=codes.shape[1],
         width=INT4_BLOCK_SIZE, transposed=transposed, int4=True, max_group_rows=max_group_rows, persistent=persistent,
-        tile_ends=tile_ends,
+        tile_ends=tile_ends, lora=lora,
         tune=tune, use_tuned=use_tuned,
     )
     return result

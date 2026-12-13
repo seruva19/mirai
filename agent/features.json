@@ -10070,6 +10070,44 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "magi2_packed_lora_fusion",
+      "kind": "moe_policy",
+      "owner": "mirai/core/models/compressed_weights/quantization/grouped_fp4_triton.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "_packed_tile"
+      ],
+      "config_keys": [
+        "model.params.family_params",
+        "adapter.target_preset"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {},
+        "adapter.target_preset": "attn_only"
+      },
+      "contract_paths": [
+        "tests/test_magi2_nf4_experts.py",
+        "tests/test_magi2_preview_contract.py",
+        "tests/test_packed_moe_runtime.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "readme_claim": "Packed LoRA projection fusion",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
     }
   ]
 }

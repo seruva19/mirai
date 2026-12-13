@@ -3249,10 +3249,11 @@ def test_grouped_expert_lora_matches_individual_factors(tmp_path, monkeypatch, a
                     fused_nf4=fused == "nf4", fused_fp8=fused == "fp8",
                 )
 
-        def run(size, overlap=False):
+        def run(size, overlap=False, *, fused_add=False):
             backend = Magi2QuantizedGroupedMoEBackend(
                 plan, expert_autograd=autograd, expert_lora_group_size=size, expert_lora_overlap=overlap,
                 expert_lora_padding_percent=padding if size else 0,
+                expert_lora_fused_add=fused_add, persistent_packed=fused_add and overlap,
                 fused_nf4=use_kernel and fused == "nf4", fused_fp8=use_kernel and fused == "fp8",
             )
             result = backend.execute(module, rows, scores, routes)
@@ -3274,6 +3275,17 @@ def test_grouped_expert_lora_matches_individual_factors(tmp_path, monkeypatch, a
                 assert grad.abs().sum() > 0
                 if not compact:
                     assert not grad[[1, 3, 4, 5, 7]].count_nonzero()
+            if fused == "fp8" and use_kernel:
+                if overlap:
+                    store.set_expert_weight_access_policy(expert_weight_access="chunked_dequant", expert_dequant_chunk_size=1)
+                merged = run(3, overlap, fused_add=True)
+                assert not calls
+                for value, expected in zip(merged, actual, strict=True):
+                    assert (value.float() - expected.float()).norm() <= 0.02 * expected.float().norm()
+                for grad in merged[4:]:
+                    assert grad.abs().sum() > 0
+                    if not compact:
+                        assert not grad[[1, 3, 4, 5, 7]].count_nonzero()
         adapters["W_gate"].set_rank_dropout(0.1)
         torch.manual_seed(94)
         fallback = run(3)

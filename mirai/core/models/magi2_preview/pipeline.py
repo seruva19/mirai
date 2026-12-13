@@ -600,6 +600,13 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 expert_fused_fp8 must be a boolean.")
         if self._fused_fp8_experts and self._frozen_weight_quantization != "fp8":
             raise ValueError("MAGI-2 expert_fused_fp8 requires FP8 experts.")
+        self._expert_lora_fused_add = family.get("expert_lora_fused_add", False)
+        if type(self._expert_lora_fused_add) is not bool or self._expert_lora_fused_add and (
+            not self._expert_lora_group_size or not (
+                self._fused_fp4_experts or self._fused_gguf_experts or self._fused_int4_experts or self._fused_fp8_experts
+            )
+        ):
+            raise ValueError("MAGI-2 expert_lora_fused_add requires grouped LoRA and a fused packed kernel.")
         self._persistent_packed_experts = family.get("expert_persistent_packed", False)
         if type(self._persistent_packed_experts) is not bool:
             raise ValueError("MAGI-2 expert_persistent_packed must be a boolean.")
@@ -1864,6 +1871,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 expert_lora_overlap=getattr(self, "_expert_lora_overlap", False),
                 shared_expert_overlap=getattr(self, "_shared_expert_overlap", False),
                 expert_lora_group_size=getattr(self, "_expert_lora_group_size", 0),
+                expert_lora_fused_add=getattr(self, "_expert_lora_fused_add", False),
                 expert_lora_padding_percent=getattr(self, "_expert_lora_padding_percent", 0),
                 fused_fp4=getattr(self, "_fused_fp4_experts", False),
                 fused_gguf=getattr(self, "_fused_gguf_experts", False),
@@ -3626,6 +3634,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_lora_overlap",
         "shared_expert_overlap",
         "expert_lora_group_size",
+        "expert_lora_fused_add",
         "expert_lora_padding_percent",
         "expert_int8_checkpoint",
         "expert_int8_checkpoint_offload",
@@ -3804,6 +3813,12 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         group_size = params.get("expert_lora_group_size", 0)
         if type(group_size) is not int or group_size not in (0, *range(2, 33)):
             errors.append("MAGI-2 expert_lora_group_size must be 0 or an integer in [2, 32].")
+        if type(params.get("expert_lora_fused_add", False)) is not bool:
+            errors.append("MAGI-2 expert_lora_fused_add must be a boolean.")
+        elif params.get("expert_lora_fused_add") and (not group_size or not any(
+            params.get(key) is True for key in ("expert_fused_fp4", "expert_fused_gguf", "expert_fused_int4", "expert_fused_fp8")
+        )):
+            errors.append("MAGI-2 expert_lora_fused_add requires grouped LoRA and a fused packed kernel.")
         padding = params.get("expert_lora_padding_percent", 0)
         if type(padding) is not int or not 0 <= padding <= 100:
             errors.append("MAGI-2 expert_lora_padding_percent must be an integer in [0, 100].")
