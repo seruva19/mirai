@@ -1,7 +1,7 @@
 """Host-pin budget invariants for block swap.
 
 The block-swap residency pins page-locked host memory to speed H2D copies.
-These CPU-only tests enforce two invariants without allocating CUDA memory:
+CPU tests enforce budget invariants. CUDA tests check transfer and gradient parity:
 
 * the budget is ``min(free_ram - floor, cap)`` -- a huge ``available`` no
   longer yields a huge budget, the cap is configurable, the floor is kept;
@@ -32,6 +32,89 @@ except ModuleNotFoundError:  # pragma: no cover
     nn = None
 
 _GIB = 1024**3
+
+
+class CudaBatchCopyTests(unittest.TestCase):
+    def test_driver_resolution_is_opt_in(self):
+        import os
+        from mirai.core.training.residency import tensor_residency as tr
+
+        with mock.patch.dict(os.environ, MIRAI_CUDA_BATCH_COPY="bad"):
+            with self.assertRaisesRegex(ValueError, "MIRAI_CUDA_BATCH_COPY"):
+                tr.PinnedHostStagingPool(1024)
+        with mock.patch.dict(os.environ, MIRAI_CUDA_BATCH_COPY="0"), mock.patch.object(
+            tr, "_cuda_batch_copy", side_effect=AssertionError,
+        ), mock.patch.object(tr.torch, "empty", return_value=None):
+            tr.PinnedHostStagingPool(1024).close()
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_batch_copy_multiple_waves_and_alias_order(self):
+        import os
+        from mirai.core.training.residency import tensor_residency as tr
+
+        with mock.patch.dict(os.environ, MIRAI_CUDA_BATCH_COPY="1"):
+            pool = tr.PinnedHostStagingPool(3 * 256)
+        try:
+            if pool._batch_copy is None:
+                self.skipTest("requires cuMemcpyBatchAsync")
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                sources = [torch.arange(n, dtype=torch.int32) for n in (71, 0, 257, 129)]
+                copies = pool.copy_to_device(sources, device="cuda", stream=stream)
+                views, backing = pool.copy_coalesced_to_device(sources, device="cuda", stream=stream)
+                self.assertEqual(pool.pinned_bytes, 768)
+                if pool._batch_copy is None:
+                    self.skipTest("driver reported unsupported batch copies")
+                self.assertGreaterEqual(pool.batch_submissions, 6)
+                self.assertGreaterEqual(pool.batched_chunks, 16)
+                count = pool.batch_submissions
+                alias = torch.empty(12, dtype=torch.int32, device="cuda")
+                pool.copy_into([torch.arange(8, dtype=torch.int32), torch.full((8,), 42, dtype=torch.int32)],
+                               [alias[:8], alias[4:]], stream=stream)
+                self.assertEqual(pool.batch_submissions, count)
+                stream.synchronize()
+                self.assertEqual(alias.tolist(), [0, 1, 2, 3] + [42] * 8)
+                for src, dst, view in zip(sources, copies, views, strict=True):
+                    self.assertTrue(torch.equal(src, dst.cpu()))
+                    self.assertTrue(torch.equal(src, view.cpu()))
+                self.assertEqual(backing.device, stream.device)
+                x = torch.randn(4, 71, device="cuda", requires_grad=True)
+                scale = torch.tensor(0.125, device="cuda", requires_grad=True)
+
+                def step(weight):
+                    output = (x @ weight.float()) * scale
+                    loss = output.square().mean()
+                    return output, loss, *torch.autograd.grad(loss, (x, scale))
+
+                torch.testing.assert_close(step(views[0]), step(sources[0].cuda()), rtol=0, atol=0)
+                with torch.inference_mode():
+                    frozen = pool.copy_to_device(sources, device="cuda", stream=stream)
+                    for src, dst in zip(sources, frozen, strict=True):
+                        self.assertTrue(torch.equal(src, dst.cpu()))
+        finally:
+            pool.close()
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_batch_copy_error_and_unsupported(self):
+        from mirai.core.training.residency.tensor_residency import PinnedHostStagingPool
+
+        pool = PinnedHostStagingPool(512, slots=2)
+        try:
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                source = torch.arange(513, dtype=torch.int32)
+                pool._batch_copy = mock.Mock(side_effect=RuntimeError("submission failed"))
+                with self.assertRaisesRegex(RuntimeError, "submission failed"):
+                    pool.copy_to_device([source], device="cuda", stream=stream)
+                pool._batch_copy = unsupported = mock.Mock(return_value=False)
+                result, = pool.copy_to_device([source], device="cuda", stream=stream)
+                stream.synchronize()
+                self.assertTrue(torch.equal(result.cpu(), source))
+                unsupported.assert_called_once()
+                self.assertIsNone(pool._batch_copy)
+                self.assertEqual(pool.batch_submissions, 0)
+        finally:
+            pool.close()
 
 
 class BoundedBudgetMathTests(unittest.TestCase):

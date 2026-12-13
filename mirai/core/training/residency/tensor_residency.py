@@ -38,12 +38,58 @@ def _align_up(value: int, alignment: int = _COALESCED_ALIGNMENT) -> int:
     return ((int(value) + alignment - 1) // alignment) * alignment
 
 
+def _cuda_batch_copy():
+    """Resolve the CUDA 12.8 driver ABI, including its failing-index output."""
+    import ctypes as ct
+
+    if ct.sizeof(ct.c_void_p) != 8:
+        return None
+    try:
+        driver = ct.WinDLL("nvcuda.dll") if os.name == "nt" else ct.CDLL("libcuda.so.1")
+        submit = driver.cuMemcpyBatchAsync
+    except (AttributeError, OSError):
+        return None
+
+    class Attributes(ct.Structure):
+        _fields_ = [
+            ("src_access_order", ct.c_int), ("src_location", ct.c_int * 2),
+            ("dst_location", ct.c_int * 2), ("flags", ct.c_uint),
+        ]
+
+    sizes = ct.POINTER(ct.c_size_t)
+    submit.restype = ct.c_int
+    submit.argtypes = [sizes, sizes, sizes, ct.c_size_t, ct.POINTER(Attributes),
+                       sizes, ct.c_size_t, sizes, ct.c_void_p]
+
+    def copy(pairs, stream):
+        array = ct.c_size_t * len(pairs)
+        dst = array(*(target.data_ptr() for _, target in pairs))
+        src = array(*(host.data_ptr() for host, _ in pairs))
+        lengths = array(*(host.numel() for host, _ in pairs))
+        attrs = Attributes(src_access_order=1)  # CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+        first, failed = ct.c_size_t(), ct.c_size_t(-1)
+        rc = submit(dst, src, lengths, len(pairs), ct.byref(attrs), ct.byref(first), 1,
+                    ct.byref(failed), stream.cuda_stream)
+        if rc == 801:  # CUDA_ERROR_NOT_SUPPORTED
+            return False
+        if rc:
+            raise RuntimeError(f"cuMemcpyBatchAsync failed with CUDA error {rc} at copy {failed.value}.")
+        return True
+
+    return copy
+
+
 class PinnedHostStagingPool:
     """Stage contiguous CPU tensor bytes in a bounded, reusable host ring."""
 
     def __init__(self, budget_bytes: int, *, slots: int = 3) -> None:
         if slots < 2 or int(budget_bytes) < slots:
             raise ValueError("Pinned staging requires at least two nonempty slots.")
+        mode = os.environ.get("MIRAI_CUDA_BATCH_COPY", "0")
+        if mode not in {"0", "1"}:
+            raise ValueError("MIRAI_CUDA_BATCH_COPY must be 0 or 1.")
+        self._batch_copy = _cuda_batch_copy() if mode == "1" else None
+        self.batch_submissions = self.batched_chunks = 0
         # The CUDA host allocator can round each allocation up to a power of
         # two. Size each slot accordingly before applying the aggregate cap.
         capacity = 1 << ((int(budget_bytes) // slots).bit_length() - 1)
@@ -117,6 +163,60 @@ class PinnedHostStagingPool:
                 )
         return staged
 
+    def _can_batch(self, targets, stream):
+        if self._batch_copy is None or not targets or not getattr(stream, "cuda_stream", 0):
+            return False
+        if any(t.device != stream.device or not t.is_contiguous() or t.requires_grad or t.is_conj() or t.is_neg()
+               for t in targets):
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        ranges = sorted((t.data_ptr(), t.nbytes) for t in targets if t.numel())
+        return all(a + n <= b for (a, n), (b, _) in zip(ranges, ranges[1:]))
+
+    def _copy_waves(self, plans, stream):
+        from itertools import islice
+
+        def stage(slots, wave):
+            return [
+                (self._stage_coalesced_chunk(index, segments, target.numel()), target)
+                for index, (target, segments) in zip(slots, wave, strict=True)
+            ]
+
+        # Leave a slot for CPU packing while the previous wave is in flight.
+        width = max(2, len(self._buffers) - 1)
+        transfers = 0
+        with torch.cuda.stream(stream):
+            while wave := list(islice(plans, width)):
+                slots = [(self._next_slot + i) % len(self._buffers) for i in range(len(wave))]
+                pairs = self._worker.submit(stage, slots, wave).result()
+                try:
+                    submitted = False
+                    if len(pairs) > 1 and self._batch_copy is not None:
+                        submitted = self._batch_copy(pairs, stream)
+                        if submitted:
+                            for _, target in pairs:
+                                torch.autograd.graph.increment_version(target)
+                            self.batch_submissions += 1
+                            self.batched_chunks += len(pairs)
+                        else:
+                            self._batch_copy = None
+                    if not submitted:
+                        for host, target in pairs:
+                            target.copy_(host, non_blocking=True)
+                    for index in slots:
+                        event = self._events[index]
+                        if event is None:
+                            event = torch.cuda.Event()
+                        event.record(stream)
+                        self._events[index] = event
+                except BaseException:
+                    stream.synchronize()
+                    raise
+                self._next_slot = (slots[-1] + 1) % len(self._buffers)
+                transfers += len(wave)
+        return transfers
+
     def copy_coalesced_into(
         self,
         sources: list[Any],
@@ -173,6 +273,12 @@ class PinnedHostStagingPool:
                 if segments:
                     yield chunk_start, chunk_end - chunk_start, segments
 
+        if (total_bytes > capacity and flat_target.dtype == torch.uint8 and self._can_batch([flat_target], stream)
+                and all(source.device.type == "cpu" for source in sources)):
+            return self._copy_waves(
+                ((flat_target.narrow(0, start, length), segments) for start, length, segments in chunk_plans()),
+                stream,
+            )
         iterator = iter(chunk_plans())
         pending = None
         transfers = 0
@@ -262,6 +368,12 @@ class PinnedHostStagingPool:
                 for start in range(0, source_bytes.numel(), capacity):
                     yield source_bytes[start:start + capacity], target_bytes[start:start + capacity]
 
+        if self._can_batch(targets, stream) and all(
+            source.device.type == "cpu" and source.nbytes == target.nbytes
+            for source, target in zip(sources, targets, strict=True)
+        ):
+            self._copy_waves(((dst, [(src, 0, 0, src.numel())]) for src, dst in chunks()), stream)
+            return
         iterator = iter(chunks())
         pending = None
         try:

@@ -8337,6 +8337,15 @@ Frozen-block H2D transfer owner. `per_tensor` preserves the established allocati
 
 `pinned_staging` keeps frozen weights in pageable RAM and copies chunks through three reusable pinned host buffers. A CPU worker prepares the next chunk while CUDA transfers the previous one. The pool uses up to 3 GiB within the block-swap host pin budget and system RAM headroom. It requires async CUDA block swapping with RAM backing.
 
+Experimental `MIRAI_CUDA_BATCH_COPY=1` (default 0) allows the shared pinned
+staging pool to submit independent H2D chunks together on a non-default
+CUDA stream. This uses the CUDA 12.8 driver entry point `cuMemcpyBatchAsync`
+when available. Overlapping destinations, captured streams, missing support
+and single chunks keep ordinary copies. Other submission errors propagate.
+For packed streams inspect `h2d_batch_submissions` and `h2d_batched_chunks`.
+`h2d_ops` still counts physical chunks. Compare step time and CPU wait
+against ordinary staging at an identical pin budget.
+
 `routed_experts` transfers the current block's provider-defined expert region while attention runs. Attention, shared experts, and dense blocks stay resident. It requires provider support and async CUDA block swapping with RAM backing.
 
 ---
