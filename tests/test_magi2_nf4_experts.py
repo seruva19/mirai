@@ -2808,6 +2808,56 @@ def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, m
         assert stats["prefetch_consumed"] == stats["prefetch_submitted"] >= 12
 
 
+def test_packed_probe_workstation_limits_and_worker_cleanup():
+    import threading
+    import time
+    from scripts.agent.probe_moe_runtime import _summarize_latency, _workstation_probe, _workstation_rejection
+
+    entry = {}
+    with _workstation_probe(torch.device("cpu"), entry):
+        time.sleep(0.15)
+    assert _summarize_latency(list(range(1, 21)))["p95_ms"] == 19
+    stats = entry["workstation"]
+    assert stats["gpu_joules"] is None
+    assert stats["max_gap_ms"] > 0 and stats["wall_seconds"] > 0
+    assert stats["process_cpu_seconds"] >= 0
+    with pytest.raises(ValueError, match="abort"):
+        with _workstation_probe(torch.device("cpu"), {}):
+            raise ValueError("abort")
+    assert not any(t.name == "packed-dispatch-probe" for t in threading.enumerate())
+    limits = {"max_gap_ms": 50, "max_prefetch_queued": 3}
+    measured = {"max_gap_ms": 50, "ticks": 21}
+    assert _workstation_rejection(limits, measured, 3) is None
+    assert _workstation_rejection(limits, measured, 4) == "prefetch_queue"
+    assert _workstation_rejection(limits, dict(measured, max_gap_ms=51), 1) == "dispatch_gap"
+    assert _workstation_rejection(limits, dict(measured, ticks=20), 1) == "insufficient_dispatch_samples"
+
+
+def test_packed_probe_filters_workstation_candidates(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from scripts.agent import probe_moe_runtime as probe
+
+    @contextmanager
+    def monitor(device, entry):
+        yield
+        entry["workstation"] = {"ticks": 50, "max_gap_ms": 60 if entry["window"] == 2 else 20}
+
+    monkeypatch.setattr(probe, "_workstation_probe", monitor)
+    config = dict(gradient_accumulation=2, windows=[1, 2], segment_groups=[1], prefetch_depths=[0, 2],
+                  host_limit_mib=65536, device_limit_mib=4096, host_bytes_per_micro=0,
+                  device_bytes_per_micro=0, reuse_mib=0, workstation={"max_gap_ms": 40, "max_prefetch_queued": 0})
+    result = probe.benchmark_packed_expert_stream(
+        torch.device("cpu"), directory=tmp_path / "monitor", storage_label="test", backend="staged",
+        groups=3, inputs=16, hidden=32, tokens=11, warmup=0, iterations=1, prefetch_depth=0, calibration=config,
+    )["calibration"]
+    assert [r.get("rejected") for r in result["candidates"]] == [None, "prefetch_queue", "dispatch_gap", "prefetch_queue"]
+    assert result["recommendation"]["training.layerwise_microbatch_window"] == 1
+    assert result["recommendation"]["memory.packed_stream_prefetch_depth"] == 0
+    for bad in (None, {}, {"max_gap_ms": 15, "max_prefetch_queued": 0}, {"max_gap_ms": 50, "max_prefetch_queued": True}):
+        with pytest.raises(ValueError, match="workstation"):
+            probe._window_candidates(dict(config, workstation=bad), 3)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_packed_probe_calibrates_fixed_accumulation(tmp_path, device):
     from scripts.agent.probe_moe_runtime import benchmark_packed_expert_stream

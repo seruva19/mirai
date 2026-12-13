@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import json
+import math
 import statistics
 import time
 from pathlib import Path
@@ -137,7 +138,7 @@ def _latency_samples_ms(
 
 def _summarize_latency(samples: list[float]) -> dict[str, float | int]:
     ordered = sorted(samples)
-    p95_index = min(len(ordered) - 1, max(0, round(0.95 * len(ordered) + 0.5) - 1))
+    p95_index = math.ceil(0.95 * len(ordered)) - 1
     return {
         "samples": len(samples),
         "mean_ms": float(statistics.fmean(samples)),
@@ -180,14 +181,147 @@ def _packed_critical_path(streamed, limited, ram, resident):
     }
 
 
+@contextmanager
+def _gpu_energy_counter(device):
+    """Expose the optional device-wide cumulative energy counter in millijoules."""
+    if device.type != "cuda":
+        yield None
+        return
+    try:
+        import pynvml as nv
+    except ImportError:
+        yield None
+        return
+    try:
+        nv.nvmlInit()
+    except nv.NVMLError:
+        yield None
+        return
+    try:
+        uuid = getattr(torch.cuda.get_device_properties(device), "uuid", None)
+        counter = None
+        if uuid is not None:
+            try:
+                handle = nv.nvmlDeviceGetHandleByUUID("GPU-" + str(uuid).removeprefix("GPU-"))
+
+                def counter():
+                    try:
+                        return nv.nvmlDeviceGetTotalEnergyConsumption(handle)
+                    except (AttributeError, nv.NVMLError):
+                        return None
+            except (AttributeError, nv.NVMLError):
+                pass
+        yield counter
+    finally:
+        nv.nvmlShutdown()
+
+
+def _dispatch_worker(stop, ready, timestamps, failures):
+    """Run a private message pump. No interaction with the user's windows or input."""
+    import sys
+
+    interval_ms = 16
+    try:
+        if sys.platform != "win32":
+            timestamps.append(time.perf_counter())
+            ready.set()
+            while not stop.wait(interval_ms / 1000):
+                timestamps.append(time.perf_counter())
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        user.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+        user.SetTimer.restype = ctypes.c_size_t
+        user.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+        user.MsgWaitForMultipleObjectsEx.restype = wintypes.DWORD
+        message = wintypes.MSG()
+        timer = user.SetTimer(None, 0, interval_ms, None)
+        if not timer:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            timestamps.append(time.perf_counter())
+            ready.set()
+            while not stop.is_set():
+                # QS_TIMER, MWMO_INPUTAVAILABLE, followed by WM_TIMER / PM_REMOVE.
+                status = user.MsgWaitForMultipleObjectsEx(0, None, 50, 0x10, 4)
+                if status == 0xFFFFFFFF:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if user.PeekMessageW(ctypes.byref(message), None, 0x113, 0x113, 1):
+                    timestamps.append(time.perf_counter())
+        finally:
+            user.KillTimer(None, timer)
+    except Exception as exc:
+        failures.append(exc)
+    finally:
+        ready.set()
+
+
+@contextmanager
+def _workstation_probe(device, entry):
+    import sys
+    import threading
+
+    ready, stop = threading.Event(), threading.Event()
+    timestamps, failures = [], []
+    worker = threading.Thread(target=_dispatch_worker, args=(stop, ready, timestamps, failures),
+                              name="packed-dispatch-probe", daemon=True)
+    with _gpu_energy_counter(device) as counter:
+        worker.start()
+        try:
+            if not ready.wait(5) or failures:
+                raise RuntimeError("Cannot initialize the workstation dispatch probe.") from next(iter(failures), None)
+            energy = counter() if counter else None
+            cpu_start = time.process_time()
+            start = time.perf_counter()
+            yield
+            finish = time.perf_counter()
+            cpu = time.process_time() - cpu_start
+            end_energy = counter() if counter else None
+        finally:
+            stop.set()
+            worker.join(timeout=2)
+        if worker.is_alive() or failures:
+            raise RuntimeError("Workstation dispatch probe failed.") from next(iter(failures), None)
+    ticks = [start, *(t for t in timestamps if start < t < finish), finish]
+    gaps = [(b - a) * 1000 for a, b in zip(ticks, ticks[1:])]
+    entry["workstation"] = {
+        "source": "win32_timer" if sys.platform == "win32" else "thread_timer",
+        "interval_ms": 16, "ticks": len(ticks) - 2,
+        "max_gap_ms": max(gaps),
+        "dispatch_gap": _summarize_latency(gaps[1:-1]) if len(gaps) > 2 else None,
+        "process_cpu_seconds": cpu, "wall_seconds": finish - start,
+        "gpu_joules": (end_energy - energy) / 1000 if (
+            energy is not None and end_energy is not None and end_energy >= energy
+        ) else None,
+    }
+
+
+def _workstation_rejection(limits, metrics, peak_queue):
+    if peak_queue > limits["max_prefetch_queued"]:
+        return "prefetch_queue"
+    if metrics["max_gap_ms"] > limits["max_gap_ms"]:
+        return "dispatch_gap"
+    if metrics["ticks"] < 21:
+        return "insufficient_dispatch_samples"
+    return None
+
+
 def _window_candidates(config, groups):
     from itertools import product
 
     axes = ("windows", "segment_groups", "prefetch_depths")
     scalars = ("gradient_accumulation", "host_limit_mib", "device_limit_mib", "host_bytes_per_micro",
                "device_bytes_per_micro", "reuse_mib")
-    if not isinstance(config, dict) or set(config) != set((*axes, *scalars)):
+    if not isinstance(config, dict) or set(config) - {"workstation"} != set((*axes, *scalars)):
         raise ValueError(f"Expected calibration fields {axes + scalars}.")
+    if "workstation" in config:
+        limits = config["workstation"]
+        if (not isinstance(limits, dict) or set(limits) != {"max_gap_ms", "max_prefetch_queued"}
+                or type(limits["max_gap_ms"]) is not int or limits["max_gap_ms"] < 16
+                or type(limits["max_prefetch_queued"]) is not int or limits["max_prefetch_queued"] < 0):
+            raise ValueError("Invalid workstation dispatch or prefetch queue limits.")
     for key in scalars:
         minimum = 1 if key in ("gradient_accumulation", "host_limit_mib", "device_limit_mib") else 0
         if type(config[key]) is not int or config[key] < minimum:
@@ -289,12 +423,13 @@ def _calibrate_packed_windows(config, *, source, shard, backend, rows, boundarie
                 before = reader.snapshot()
                 elapsed = []
                 hits = 0
-                for _ in range(iterations):
-                    start = time.perf_counter()
-                    hits += step(window)
-                    if stream is not None:
-                        stream.synchronize()
-                    elapsed.append((time.perf_counter() - start) * 1000)
+                with _workstation_probe(device, entry) if "workstation" in config else nullcontext():
+                    for _ in range(iterations):
+                        start = time.perf_counter()
+                        hits += step(window)
+                        if stream is not None:
+                            stream.synchronize()
+                        elapsed.append((time.perf_counter() - start) * 1000)
                 after = reader.snapshot()
         except torch.cuda.OutOfMemoryError:
             entry["rejected"] = "cuda_oom"
@@ -306,6 +441,10 @@ def _calibrate_packed_windows(config, *, source, shard, backend, rows, boundarie
                      read_bytes=after["read_bytes"] - before["read_bytes"],
                      h2d_bytes=after["h2d_bytes"] - before["h2d_bytes"])
         reason = over_budget(window, peak, device_peak)
+        if "workstation" in config:
+            queued = after.get("prefetch_peak_queued", 0)
+            entry["workstation"]["prefetch_peak_queued"] = queued
+            reason = reason or _workstation_rejection(config["workstation"], entry["workstation"], queued)
         if reason:
             entry["rejected"] = reason
     best = min((entry for entry in results if "rejected" not in entry),

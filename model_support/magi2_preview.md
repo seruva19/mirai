@@ -692,6 +692,21 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   Inspect rejected candidates and the median time per accumulation before
   trying the recommendation with layerwise accumulation and streamed weights.
   A null recommendation means no candidate fit. No configuration is modified.
+
+  For interactive workstations optionally add
+  `"workstation": {"max_gap_ms": 75, "max_prefetch_queued": 8}` to the grid.
+  The probe runs a private 16 ms Win32 message timer on Windows or a timed
+  thread on other platforms. It records the largest dispatch gap including
+  the partial intervals at either end and the nearest-rank p95 of complete
+  intervals. This measures scheduling delays in the probe process. It cannot
+  guarantee another application's response time or display latency. No user
+  input is observed. A candidate needs at least 20 complete intervals, so
+  increase iterations if the report says `insufficient_dispatch_samples`.
+  The queue limit covers peak outstanding reader prefetch entries, including
+  warmup. The report includes process CPU seconds and device-wide GPU joules
+  when the optional NVML energy counter is available. Compare equal iteration
+  counts under similar background load. Both limits filter recommendations
+  only and do not throttle an active training session.
 - **Hybrid CPU/CUDA (experimental):** Set
   `family_params.expert_cpu_max_tokens = 1..10`, or `0` with
   `memory.expert_cpu_offload_policy = "roofline"` and
