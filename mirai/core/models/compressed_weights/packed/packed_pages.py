@@ -346,6 +346,7 @@ class PackedPageReader(PackedShardReader):
         self.raw_reads = 0
         self._prefix_lock = threading.Lock()
         self._prefixes = {}
+        self._decoding = {}
         self.prefix_reserved = 0
         self.prefix_read = self.prefix_used = self.prefix_discarded = 0
         physical_end = 0
@@ -393,6 +394,10 @@ class PackedPageReader(PackedShardReader):
 
     def cancel_prefixes(self, token=None):
         with self._prefix_lock:
+            if token is None:
+                # Detach prior-generation reads. Their existing callers still
+                # own their futures and must be allowed to finish.
+                self._decoding.clear()
             for page, (owner, future) in list(self._prefixes.items()):
                 if token is not None and owner is not token:
                     continue
@@ -474,6 +479,29 @@ class PackedPageReader(PackedShardReader):
             self.raw_reads += int(stored == raw)
         return data
 
+    def _read_page(self, page):
+        # Only join synchronous decodes already owned by a running reader.
+        # Never wait on work queued on the caller's own executor.
+        with self._prefix_lock:
+            pending = self._decoding.get(page)
+            if pending is None:
+                self._decoding[page] = future = Future()
+        if pending is not None:
+            return pending.result(), 0
+        try:
+            prefix = self._take_prefix(page) if self._prefixes else None
+            skip = len(prefix) if prefix is not None else 0
+            data = self.decode(page, prefix=prefix) if skip else self.decode(page)
+            future.set_result(data)
+            return data, page[3] - skip
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self._prefix_lock:
+                if self._decoding.get(page) is future:
+                    del self._decoding[page]
+
     def readinto(self, buffer, offset):
         return self.readinto_batch([(buffer, offset)])[0]
 
@@ -496,14 +524,13 @@ class PackedPageReader(PackedShardReader):
             page = self.pages[index]
             request = _request.get()
             started = time.perf_counter() if request is not None else None
-            prefix = self._take_prefix(page) if self._prefixes else None
-            skip = len(prefix) if prefix is not None else 0
-            data = memoryview(self.decode(page, prefix=prefix) if skip else self.decode(page))
-            del prefix
-            if request is not None:
-                request.read(self.trace_shard, page[1] + skip, page[2], page[3] - skip, started,
+            decoded, storage = self._read_page(page)
+            data = memoryview(decoded)
+            del decoded
+            if request is not None and storage:
+                request.read(self.trace_shard, page[1] + page[3] - storage, page[2], storage, started,
                              page=True, replica_lane=self.trace_lane)
-            counts[targets[index][0][0]] += page[3] - skip
+            counts[targets[index][0][0]] += storage
             for _, destination, begin in targets[index]:
                 destination[:] = data[begin:begin + len(destination)]
             del data

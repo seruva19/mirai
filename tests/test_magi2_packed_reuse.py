@@ -1922,6 +1922,67 @@ def test_page_prefix_reads_only_verified_demanded_tails(tmp_path, compressed):
         assert stats["page_decoded_bytes"] == first[2]
 
 
+@pytest.mark.parametrize("action", ["share", "invalidate", "fail"])
+def test_concurrent_page_rows_share_only_live_decodes(tmp_path, monkeypatch, action):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+
+    path = tmp_path / "weights.safetensors"
+    source = torch.arange(32).reshape(4, 8)
+    save_file({"w": source}, path)
+    prepare_packed_pages(path, rows_per_page=2, min_saving=1)
+    with StreamingPackedTensorMapping(path, lossless_pages=True) as reader:
+        shard = reader._shards[path.name]
+        page = shard.pages[0]
+        entered, joined, release = Event(), Event(), Event()
+        original = shard.decode
+
+        def delayed(page):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5)
+                if action == "fail":
+                    raise OSError("page read failed")
+            return original(page)
+
+        monkeypatch.setattr(shard, "decode", delayed)
+        first, second = memoryview(bytearray(64)), memoryview(bytearray(64))
+        with ThreadPoolExecutor(2) as pool:
+            owner = pool.submit(shard.readinto_batch, [(first, page[0])], priority="low")
+            try:
+                assert entered.wait(5)
+                if action == "invalidate":
+                    reader.invalidate_cache()
+                else:
+                    pending = shard._decoding[page]
+                    result = pending.result
+
+                    def join():
+                        joined.set()
+                        return result(timeout=5)
+
+                    monkeypatch.setattr(pending, "result", join)
+                other = pool.submit(shard.readinto, second, page[0] + 64)
+                if action == "invalidate":
+                    assert other.result(timeout=5) == page[3]
+                else:
+                    assert joined.wait(5)
+            finally:
+                release.set()
+            if action == "fail":
+                for task in (owner, other):
+                    with pytest.raises(OSError, match="page read failed"):
+                        task.result(timeout=5)
+                assert shard.readinto(first, page[0]) == page[3]
+            else:
+                assert owner.result(timeout=5) == [page[3]]
+                assert other.result(timeout=5) == (page[3] if action == "invalidate" else 0)
+                assert bytes(second) == source[1].numpy().tobytes()
+            assert bytes(first) == source[0].numpy().tobytes()
+            assert not shard._decoding
+
+
 @pytest.mark.parametrize("action", ["queued", "timeout", "invalidate", "fail", "bad_prefix", "bad_tail"])
 def test_page_prefix_demand_race_and_integrity(tmp_path, monkeypatch, action):
     from threading import Event

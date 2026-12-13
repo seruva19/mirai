@@ -7314,7 +7314,9 @@ under `[memory]` for MAGI-2 Preview with `weight_residency_strategy = "stream_di
 and `packed_stream_backend = "staged"`. Requires a matching versioned
 `.mpages` file next to every safetensors shard and replica. Preserve the
 originals. Opening verifies source bytes, which adds a full tensor payload
-read to startup. The reader verifies each decoded page before use. Missing,
+read to startup. Concurrent requests for different rows of the same page
+share one in-flight decode per shard reader. Only the initiating request
+records storage bytes. The reader verifies each decoded page before use. Missing,
 incompatible or damaged pages raise an error. See the [preparation procedure](model_support/magi2_preview.md).
 
 ### `packed_stream_cache_pinned_fraction`
