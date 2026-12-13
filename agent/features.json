@@ -10185,6 +10185,41 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "async_cpu_adamw",
+      "kind": "generic",
+      "owner": "mirai/core/training/optim/async_adamw.py",
+      "check": "training_optim",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "AsyncCPUAdamW"
+      ],
+      "config_keys": [
+        "optimizer.type"
+      ],
+      "disabled_config": {
+        "optimizer.type": "adamw"
+      },
+      "contract_paths": [
+        "tests/test_optimizer_contract.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/optim/optimizer.py",
+      "readme_claim": "Asynchronous CPU AdamW",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
     }
   ]
 }

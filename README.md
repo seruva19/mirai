@@ -151,6 +151,7 @@ configuration and compatibility rules are documented in
 #### Adapters & Optimizers
 
 - **Optimizers** — AdamW, AdamW8bit, paged AdamW8bit, Prodigy, Adafactor, Lion, and CAME. [(Lion)](https://arxiv.org/abs/2302.06675) [(Prodigy)](https://arxiv.org/abs/2306.06101)
+- **Asynchronous CPU AdamW** can overlap one delayed adapter update with the next batch using FP32 or compressed moments (experimental).
 - **Grouped native AdamW** — Experimental explicit PyTorch foreach and fused updates for adapter parameter groups.
 - **BF16 stochastic-rounding updates** — Opt-in unbiased mantissa dithering for BF16 parameter and moment writes without FP32 master weights. [(paper)](https://arxiv.org/abs/2502.20566)
 - **Learning-rate schedulers** — Constant, linear, cosine, cosine-restart, polynomial, and REX.

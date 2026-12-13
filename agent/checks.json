@@ -1289,6 +1289,10 @@
       ]
     },
     {
+      "path": "mirai/core/training/optim/async_adamw.py",
+      "checks": ["static", "training_optim", "training_lifecycle"]
+    },
+    {
       "path": "mirai/core/training/optim/optimizer.py",
       "checks": [
         "static",

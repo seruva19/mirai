@@ -78,6 +78,13 @@ def build_training_runtime_components(
             training_model,
             consumer=optimizer_name,
         )
+    if str(config.optimizer.type).strip().lower() in {"async_cpu_adamw", "async_cpu_flash_adamw"}:
+        from mirai.core.training.training_policy import TrainingPolicy
+
+        for policy in getattr(getattr(trainer, "training_policies", None), "_policies", ()):
+            if (type(policy).before_optimizer_step is not TrainingPolicy.before_optimizer_step
+                    or type(policy).after_optimizer_step is not TrainingPolicy.after_optimizer_step):
+                raise ValueError(f"Asynchronous CPU AdamW does not support optimizer hooks from {policy.name}.")
     optimizer_result = build_optimizer(
         params=params,
         named_params=named_params,

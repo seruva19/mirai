@@ -881,6 +881,14 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "training.optimizer_cpu_offload=false; FP32 CPU shadow weights would "
         "bypass BF16 stochastic updates.",
     )
+    if optimizer_type in {"async_cpu_adamw", "async_cpu_flash_adamw"}:
+        _check(
+            not (config.training.optimizer_cpu_offload or config.optimizer.in_backward_expert_step
+                 or config.training.ema_enabled or config.training.posthoc_ema_enabled
+                 or config.model.params.router_fp32_master and config.adapter.train_router is True),
+            "Asynchronous CPU AdamW requires separate optimizer offload, in-backward updates, "
+            "trainable router masters and EMA disabled.",
+        )
     _check(
         optimizer_type not in {"adamw_bf16_sr", "flash_adamw", "flash_adamw_fused"}
         or not bool(config.training.optimizer_cpu_offload),

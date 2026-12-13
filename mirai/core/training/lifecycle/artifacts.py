@@ -70,6 +70,7 @@ def finalize_training_artifacts(
     resume_lineage_verified: bool = False,
     resume_validation_warnings: list[str] | None = None,
     resource_telemetry: dict[str, Any] | None = None,
+    publish_pending_update: Callable[[], None] | None = None,
 ) -> FinalRunArtifacts:
     output_root = Path(output_dir)
     checkpoint_root = Path(ckpt_dir)
@@ -154,6 +155,9 @@ def finalize_training_artifacts(
         )
 
     save_checkpoint(final_path, build_ckpt_payload(global_step))
+    # Resume preserves the lag. Standalone adapters include the final update.
+    if publish_pending_update is not None:
+        publish_pending_update()
     live_adapter_state = trainer.pipeline.state_dict()
     allocation_metadata: dict[str, str] = {}
     if (

@@ -439,6 +439,30 @@ def _build_fused_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return _grouped_adamw(ctx, fused=True)
 
 
+def _async_cpu_adamw(ctx, compressed):
+    from .async_adamw import AsyncCPUAdamW
+
+    if ctx.stochastic_rounding:
+        raise ValueError("Asynchronous AdamW does not support stochastic rounding.")
+    optimizer = AsyncCPUAdamW(
+        ctx.opt_params, named_params=ctx.selected_expert_named_params,
+        lr=ctx.lr, weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
+        compressed=compressed,
+    )
+    name = "async_cpu_flash_adamw" if compressed else "async_cpu_adamw"
+    return OptimizerBuildResult(optimizer=optimizer, resolved_type=name, used_fallback=False)
+
+
+@register_optimizer("async_cpu_adamw")
+def _build_async_cpu_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    return _async_cpu_adamw(ctx, False)
+
+
+@register_optimizer("async_cpu_flash_adamw")
+def _build_async_cpu_flash_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    return _async_cpu_adamw(ctx, True)
+
+
 @register_optimizer("adamw_bf16_sr")
 def _build_adamw_bf16_sr(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     from mirai.core.training.optim.philox_adamw import PhiloxAdamW

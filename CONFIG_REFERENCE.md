@@ -4832,7 +4832,26 @@ zero decay while this policy is enabled.
 
 - **Type:** str
 - **Default:** `"adamw"`
-- **Allowed / range:** registry-driven: `adamw`, `adamw_foreach`, `adamw_fused`, `adamw_bf16_sr`, `flash_adamw`, `flash_adamw_fused`, `adamw_8bit`, `paged_adamw_8bit`, `prodigy`, `adafactor`, `lion`, `came`, `selected_expert_adamw`, `selected_expert_adamw_4_2bit`, `selected_expert_adam_mini`, `selected_expert_muon`, `selected_expert_adamuon`, `selected_expert_skew_adam`, `selected_expert_mesh_full`, `selected_expert_mesh`, `lora_pro_adamw`, `lora_muon`
+- **Allowed / range:** registry-driven: `adamw`, `async_cpu_adamw`, `async_cpu_flash_adamw`, `adamw_foreach`, `adamw_fused`, `adamw_bf16_sr`, `flash_adamw`, `flash_adamw_fused`, `adamw_8bit`, `paged_adamw_8bit`, `prodigy`, `adafactor`, `lion`, `came`, `selected_expert_adamw`, `selected_expert_adamw_4_2bit`, `selected_expert_adam_mini`, `selected_expert_muon`, `selected_expert_adamuon`, `selected_expert_skew_adam`, `selected_expert_mesh_full`, `selected_expert_mesh`, `lora_pro_adamw`, `lora_muon`
+
+`async_cpu_adamw` and `async_cpu_flash_adamw` are experimental adapter
+optimizers with one update of lag. Gradient copies to CPU finish before
+dispatch. A single worker updates private weights while the next batch
+uses the last published parameters. The first two gradients see the same
+weights. A successful subsequent optimizer step publishes the previous
+update. Skipped steps leave the pending version intact. Validation,
+previews and EMA-free intermediate model snapshots use visible weights.
+Resume checkpoints include both versions. Standalone final adapters
+include the last update.
+
+The first variant uses FP32 CPU masters and AdamW moments. The second
+requires BF16 trainables and uses the FlashAdamW reference with 8-bit
+moments and weight correction. Both require stable parameter names.
+Disable `training.optimizer_cpu_offload`, EMA, post-hoc EMA, in-backward
+updates, separate FP32 router masters, stochastic rounding and policies
+with optimizer hooks. Compare
+host memory, checkpoint size, time to target loss and held-out quality
+with the corresponding synchronous optimizer. Lag can affect convergence.
 
 Experimental `adamw_foreach` and `adamw_fused` explicitly select the native
 PyTorch multi-tensor or fused implementation within each learning-rate and

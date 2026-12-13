@@ -97,6 +97,7 @@ def finalize_run_artifacts(session: Any) -> FinalRunArtifacts:
         manifest_path=session.manifest_path,
         manifest_sha256=session.manifest.manifest_sha256,
         build_ckpt_payload=session.build_ckpt_payload,
+        publish_pending_update=getattr(session.optimizer, "publish_pending_update", None),
         global_step=run_state.global_step,
         stopped_early=run_state.stopped_early,
         skipped_steps=run_state.skipped_steps,

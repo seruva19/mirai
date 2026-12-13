@@ -110,6 +110,14 @@ class TrainingSession:
     expert_selection_report: Any = None
 
     def close_callbacks(self) -> None:
+        close_updates = getattr(self.optimizer, "close_async_updates", None)
+        try:
+            if callable(close_updates):
+                close_updates()
+        finally:
+            self._close_step_callbacks()
+
+    def _close_step_callbacks(self) -> None:
         owner = getattr(self.optimizer, "_mirai_in_backward_experts", None)
         if owner is not None:
             owner.close()

@@ -87,6 +87,157 @@ except ModuleNotFoundError:  # pragma: no cover
     torch = None
 
 
+@unittest.skipIf(torch is None, "torch not installed")
+class AsyncAdamWTests(unittest.TestCase):
+    def build(self, param, kind, name="block.lora_b"):
+        result = build_optimizer(params=[param], named_params=[(name, param)], optimizer_type=kind,
+                                 lr=0.01, weight_decay=0.03, allow_fallback=False)
+        self.assertEqual(result.resolved_type, kind)
+        self.assertFalse(result.used_fallback)
+        return result.optimizer
+
+    def test_async_adamw_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            for name in ("async_cpu_adamw", "async_cpu_flash_adamw"):
+                path.write_text(
+                    'preset = "sparse_moe_test"\n[model]\ntype = "sparse_moe_test"\n'
+                    f'[optimizer]\ntype = "{name}"\n', encoding="utf-8")
+                cfg = load_config(path)
+                validate_training_runtime_config(cfg)
+                cfg.training.optimizer_cpu_offload = True
+                with self.assertRaisesRegex(ValueError, "Asynchronous CPU"):
+                    validate_training_runtime_config(cfg)
+
+    def test_async_adamw_delayed_oracle_and_restore(self):
+        for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            for compressed in (True, False):
+                with self.subTest(device=device, compressed=compressed):
+                    self.compare_updates(device, compressed)
+
+    def compare_updates(self, device, compressed):
+        kind = "async_cpu_flash_adamw" if compressed else "async_cpu_adamw"
+        dtype = torch.bfloat16 if compressed else torch.float32
+        p = torch.nn.Parameter(torch.linspace(-1, 1, 67, device=device, dtype=dtype))
+        master = torch.nn.Parameter(p.detach().cpu().clone())
+        reference = self.build(master, "flash_adamw" if compressed else "adamw")
+        opt = self.build(p, kind)
+        self.addCleanup(opt.close_async_updates)
+        scheduler = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.8)
+        published = master.detach().clone()
+        for step in range(5):
+            torch.testing.assert_close(p.cpu(), published, atol=0, rtol=0)
+            grad = (published.float() * 0.125 + step + 1).to(dtype)
+            if step == 3:
+                p._mirai_cpu_grad = grad.clone()
+            else:
+                p.grad = grad.to(device).clone()
+            reference.param_groups[0]["lr"] = opt.param_groups[0]["lr"]
+            published = master.detach().clone()
+            master.grad = grad
+            reference.step()
+            opt.step()
+            scheduler.step()
+            opt.zero_grad(set_to_none=True)
+            torch.testing.assert_close(p.cpu(), published, atol=0, rtol=0)
+            if step == 1:
+                payload = opt.state_dict()
+                self.assertTrue(payload["async_adamw"]["pending"])
+                torch.testing.assert_close(payload["async_adamw"]["masters"][0], master, atol=0, rtol=0)
+                torch.testing.assert_close(p.cpu(), published, atol=0, rtol=0)
+                if compressed:
+                    self.assertEqual(payload["state"][0]["exp_avg::quantized"].dtype, torch.int8)
+                    self.assertEqual(payload["state"][0]["exp_avg_sq::quantized"].dtype, torch.uint8)
+                schedule_state = scheduler.state_dict()
+                opt.close_async_updates()
+                p = torch.nn.Parameter(p.detach().clone())
+                opt = self.build(p, kind)
+                self.addCleanup(opt.close_async_updates)
+                scheduler = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.8)
+                with self.assertRaisesRegex(ValueError, "topology"):
+                    opt.load_state_dict({**payload, "async_adamw": {**payload["async_adamw"], "names": ["other"]}})
+                opt.load_state_dict(payload)
+                scheduler.load_state_dict(schedule_state)
+        opt.publish_pending_update()
+        torch.testing.assert_close(p.cpu(), master, atol=0, rtol=0)
+        self.assertFalse(opt.state_dict()["async_adamw"]["pending"])
+        self.assertEqual(opt.owned_state_bytes_by_role()["masters"], p.nbytes)
+
+    def test_async_adamw_worker_owns_gradient_and_scheduler_snapshot(self):
+        from threading import Event
+
+        p = torch.nn.Parameter(torch.tensor([2., 1.]))
+        optimizer = self.build(p, "async_cpu_adamw")
+        release, started = Event(), Event()
+        original = optimizer._update
+
+        def delayed():
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError("update was not released")
+            original()
+
+        optimizer._update = delayed
+        try:
+            p.grad = torch.ones_like(p)
+            optimizer.step()
+            self.assertTrue(started.wait(5))
+            p.grad.neg_()
+            optimizer.param_groups[0]["lr"] = 0.
+            torch.testing.assert_close(p, torch.tensor([2., 1.]))
+            release.set()
+            optimizer.publish_pending_update()
+            self.assertTrue(torch.all(p < torch.tensor([2., 1.])))
+        finally:
+            release.set()
+            optimizer.close_async_updates()
+
+    def test_async_adamw_skip_keeps_pending_version_and_group_rates(self):
+        from mirai.core.training.runtime.execution import apply_optimizer_update
+
+        a = torch.nn.Parameter(torch.ones(8))
+        b = torch.nn.Parameter(torch.ones(8))
+        opt = build_optimizer(
+            params=[a, b], named_params=[("ffn.lora_a", a), ("ffn.lora_b", b)],
+            optimizer_type="async_cpu_adamw", lr=0.1, weight_decay=0., loraplus_lr_ratio=2,
+            allow_fallback=False,
+        ).optimizer
+        self.addCleanup(opt.close_async_updates)
+        a.grad, b.grad = torch.ones_like(a), torch.ones_like(b)
+        opt.step()
+        opt.zero_grad()
+        a.grad = torch.full_like(a, torch.inf)
+        result = apply_optimizer_update(
+            params=[a, b], optimizer=opt, scheduler=None,
+            pipeline=SimpleNamespace(discard_optimizer_step=lambda: None, supports_runtime_offload_flush=lambda: False),
+            max_grad_norm=1., optimizer_cpu_offload=False, non_finite_gradients=True,
+            non_finite_grad_policy="skip_step", consecutive_skipped_steps=0,
+            max_consecutive_skipped_steps=2, skipped_steps=0, global_step=1,
+        )
+        self.assertFalse(result.advanced)
+        self.assertTrue(opt.state_dict()["async_adamw"]["pending"])
+        self.assertTrue(torch.equal(a, torch.ones_like(a)) and torch.equal(b, torch.ones_like(b)))
+        opt.publish_pending_update()
+        torch.testing.assert_close(a, torch.full_like(a, 0.9))
+        torch.testing.assert_close(b, torch.full_like(b, 0.8))
+
+    def test_async_adamw_worker_failure_propagates_without_publication(self):
+        p = torch.nn.Parameter(torch.tensor([2., 1.]))
+        optimizer = self.build(p, "async_cpu_adamw")
+
+        def broken():
+            raise RuntimeError("update failed")
+
+        optimizer._update = broken
+        p.grad = torch.ones_like(p)
+        optimizer.step()
+        for action in (optimizer.state_dict, optimizer.publish_pending_update, optimizer.close_async_updates):
+            with self.assertRaisesRegex(RuntimeError, "update failed"):
+                action()
+        torch.testing.assert_close(p, torch.tensor([2., 1.]))
+        self.assertFalse(hasattr(self.build(p, "adamw"), "publish_pending_update"))
+
+
 class OptimizerConfigurationTests(unittest.TestCase):
     def test_grouped_adamw_runtime_config(self):
         with tempfile.TemporaryDirectory() as tmp:

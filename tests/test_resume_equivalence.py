@@ -56,6 +56,7 @@ class ResumeEquivalenceTests(unittest.TestCase):
         out_dir: Path,
         max_steps: int,
         auto_preprocess_cache: bool = False,
+        async_updates: bool = False,
     ) -> None:
         path.write_text(
             textwrap.dedent(
@@ -76,15 +77,15 @@ class ResumeEquivalenceTests(unittest.TestCase):
                 gradient_accumulation = 1
                 seed = 999
                 gradient_cpu_offload = true
-                ema_enabled = true
+                ema_enabled = {str(not async_updates).lower()}
                 ema_decay = 0.95
-                posthoc_ema_enabled = true
+                posthoc_ema_enabled = {str(not async_updates).lower()}
                 posthoc_ema_profile_stds = [0.05, 0.1]
-                posthoc_ema_snapshot_every_n_steps = 1
+                posthoc_ema_snapshot_every_n_steps = {0 if async_updates else 1}
 
                 [optimizer]
-                type = "adamw"
-                stochastic_rounding = true
+                type = "{'async_cpu_adamw' if async_updates else 'adamw'}"
+                stochastic_rounding = {str(not async_updates).lower()}
 
                 [logging]
                 output_dir = "{out_dir.as_posix()}"
@@ -186,7 +187,10 @@ class ResumeEquivalenceTests(unittest.TestCase):
     def test_async_interrupted_resume_matches_synchronous_run(self) -> None:
         self._compare_interrupted_run(async_snapshot=True)
 
-    def _compare_interrupted_run(self, *, async_snapshot: bool) -> None:
+    def test_async_cpu_adamw_resume_preserves_lag_and_publishes_last_adapter(self) -> None:
+        self._compare_interrupted_run(async_snapshot=True, async_updates=True)
+
+    def _compare_interrupted_run(self, *, async_snapshot: bool, async_updates: bool = False) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         split_step = 4
         final_step = 24
@@ -210,6 +214,7 @@ class ResumeEquivalenceTests(unittest.TestCase):
                 cache_path=cache_path,
                 out_dir=full_out,
                 max_steps=final_step,
+                async_updates=async_updates,
             )
             self._write_config(
                 path=cfg_part,
@@ -217,6 +222,7 @@ class ResumeEquivalenceTests(unittest.TestCase):
                 cache_path=cache_path,
                 out_dir=resumed_out,
                 max_steps=split_step,
+                async_updates=async_updates,
             )
             self._write_config(
                 path=cfg_resume,
@@ -224,6 +230,7 @@ class ResumeEquivalenceTests(unittest.TestCase):
                 cache_path=cache_path,
                 out_dir=resumed_out,
                 max_steps=final_step,
+                async_updates=async_updates,
             )
             if async_snapshot:
                 for config in (cfg_part, cfg_resume):
@@ -260,6 +267,19 @@ class ResumeEquivalenceTests(unittest.TestCase):
             resumed_last = torch.load(resumed_out / "checkpoints" / "last.pt", map_location="cpu")
 
             self.assertEqual(int(full_last["global_step"]), int(resumed_last["global_step"]))
+            if async_updates:
+                for root, checkpoint in ((full_out, full_last), (resumed_out, resumed_last)):
+                    meta = checkpoint["optimizer_state"]["async_adamw"]
+                    self.assertTrue(meta["pending"])
+                    masters = dict(zip(meta["names"], meta["masters"], strict=True))
+                    adapter = torch.load(root / "adapter.pt", map_location="cpu")["adapter_state"]
+                    for key in ("lora_a", "lora_b"):
+                        self.assertTrue(torch.equal(adapter[key], masters[key]))
+                    for key, tensor in adapter["model"].items():
+                        if key in masters:
+                            # The testbed stores the backbone in BF16 and optimizer masters in FP32.
+                            torch.testing.assert_close(tensor, masters[key].to(tensor.dtype), rtol=0, atol=0,
+                                                       msg=lambda msg, name=key: f"{name}: {msg}")
             state_keys = (
                 "trainer_state",
                 "strategy_metadata",
