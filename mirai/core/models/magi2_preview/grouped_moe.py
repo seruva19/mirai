@@ -34,6 +34,8 @@ rejected rather than reinterpreted.
 from __future__ import annotations
 
 import atexit
+import os
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field as dataclass_field, fields
@@ -222,6 +224,11 @@ def select_grouped_backends(
     return resolved[0], resolved[1]
 
 
+def _drain_mapped_offsets(event, host):
+    # Retain the host allocation even if its table is abandoned mid-layer.
+    event.synchronize()
+
+
 @dataclass
 class DeviceGroupOffsetTable:
     offsets: torch.Tensor
@@ -231,6 +238,7 @@ class DeviceGroupOffsetTable:
     host_sync_count: int = dataclass_field(default=0, init=False)
     _host_offsets: torch.Tensor | None = dataclass_field(default=None, init=False, repr=False)
     _host_event: torch.cuda.Event | None = dataclass_field(default=None, init=False, repr=False)
+    _mapped_release: weakref.finalize | None = dataclass_field(default=None, init=False, repr=False)
     _boundaries: list[int] | None = dataclass_field(default=None, init=False, repr=False)
     _shared_copy: tuple[DeviceGroupOffsetTable, int] | None = dataclass_field(default=None, init=False, repr=False)
     _active: tuple[torch.Tensor, torch.Tensor, list[int]] | None = dataclass_field(default=None, init=False, repr=False)
@@ -260,9 +268,24 @@ class DeviceGroupOffsetTable:
             return
         with torch.cuda.device(self.offsets.device):
             host = torch.empty(self.offsets.shape, dtype=torch.int64, device="cpu", pin_memory=True)
-            host.copy_(self.offsets.to(torch.int64), non_blocking=True)
             event = torch.cuda.Event()
-            event.record()
+            mode = os.environ.get("MIRAI_CUDA_MAPPED_OFFSETS", "0")
+            if mode not in {"0", "1"}:
+                raise ValueError("MIRAI_CUDA_MAPPED_OFFSETS must be 0 or 1.")
+            if mode == "1":
+                from .router_triton import write_mapped_offsets
+
+                try:
+                    if write_mapped_offsets(self.offsets, host):
+                        event.record()
+                        self._mapped_release = weakref.finalize(self, _drain_mapped_offsets, event, host)
+                        self._mapped_release.atexit = False
+                except BaseException:
+                    torch.cuda.current_stream().synchronize()
+                    raise
+            if self._mapped_release is None:
+                host.copy_(self.offsets.to(torch.int64), non_blocking=True)
+                event.record()
         self._host_offsets = host
         self._host_event = event
 
@@ -275,6 +298,9 @@ class DeviceGroupOffsetTable:
             self.start_host_boundary_copy()
             if self._host_event is not None:
                 self._host_event.synchronize()
+                if self._mapped_release is not None:
+                    self._mapped_release.detach()
+                    self._mapped_release = None
                 self.host_sync_count += 1
                 self._host_event = None
             source = self.offsets if self._host_offsets is None else self._host_offsets

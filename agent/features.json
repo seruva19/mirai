@@ -9223,6 +9223,7 @@
         "memory.moe_device_group_offsets": false
       },
       "contract_paths": [
+        "tests/test_magi2_nf4_experts.py",
         "tests/test_magi2_preview_contract.py"
       ],
       "default_off": true,

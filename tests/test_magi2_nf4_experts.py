@@ -2895,6 +2895,42 @@ def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, m
         assert stats["prefetch_consumed"] == stats["prefetch_submitted"] >= 12
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_magi2_mapped_offsets_lifetime_and_order(monkeypatch):
+    from mirai.core.models.magi2_preview import grouped_moe as gm, router_triton
+
+    pytest.importorskip("triton")
+    monkeypatch.setenv("MIRAI_CUDA_MAPPED_OFFSETS", "1")
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        for dtype in (torch.int32, torch.int64):
+            offsets = torch.arange(513, dtype=dtype, device="cuda") // 3
+            table = gm.DeviceGroupOffsetTable.from_offsets(offsets)
+            table.start_host_boundary_copy()
+            assert table._mapped_release is not None
+            expected = [0] + [i // 3 for i in range(513)]
+            assert table.host_boundaries() == table.host_boundaries() == expected
+            assert table.host_sync_count == 1 and table._mapped_release is None
+            abandoned = gm.DeviceGroupOffsetTable.from_offsets(offsets)
+            abandoned.start_host_boundary_copy()
+            release = abandoned._mapped_release
+            event = abandoned._host_event
+            del abandoned
+            assert not release.alive and event.query()
+        tables = [gm.DeviceGroupOffsetTable.from_offsets(offsets[:k]) for k in (3, 5, 400)]
+        gm._copy_chunk_boundaries(tables)
+        assert tables[0]._shared_copy[0]._mapped_release is not None
+        for t in reversed(tables):
+            assert t.host_boundaries() == expected[:t.offsets.numel() + 1]
+        for values in (offsets[::2], torch.arange(8193, device="cuda"), offsets[:0]):
+            fallback = gm.DeviceGroupOffsetTable.from_offsets(values)
+            fallback.start_host_boundary_copy()
+            assert fallback._mapped_release is None
+            assert fallback.host_boundaries() == [0, *values.tolist()]
+        monkeypatch.setattr(router_triton, "_host_device_pointer", lambda: None)
+        assert gm.DeviceGroupOffsetTable.from_offsets(offsets).host_boundaries() == expected
+
+
 def _streamed_multihead(tmp_path, device, fmt, model):
     from types import SimpleNamespace
     from mirai.vendors.magi2_preview.model.magi2_preview import (

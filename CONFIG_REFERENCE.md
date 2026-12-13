@@ -7642,6 +7642,14 @@ On an exclusively available CUDA GPU, run `MIRAI_ENABLE_CUDA_PROBE=1 python -m p
 
 Builds MoE group-offset tables on the compute device and uses one asynchronous pinned device-to-host boundary prefetch per layer. `false` preserves host-owned offset assembly. Routing, expert ordering, tensor values, and gradients are unchanged; execution owners reject unsupported backends or devices.
 
+Experimental `MIRAI_CUDA_MAPPED_OFFSETS=1` (default 0) lets MAGI-2 write
+small contiguous integer boundary tables directly into mapped pinned host
+memory using Triton. Only tables up to 64 KiB of int64 output qualify.
+Unmapped allocations, larger tables, capture and missing Triton keep the
+ordinary D2H path. Compare the mapped kernel and event wait with the
+ordinary copy at identical group counts. Expert weights stay on the
+existing storage path.
+
 On CUDA the histogram has a fixed group count. MAGI-2 streamed active
 experts share one host list of physical IDs and one compact device vector
 of row ends across projections. Even without early boundary prefetch,

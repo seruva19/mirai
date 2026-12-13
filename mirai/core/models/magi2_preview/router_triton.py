@@ -1,4 +1,4 @@
-"""Inference-only sigmoid top-k for the MAGI-2 head-local router."""
+"""MAGI-2 inference routing and optional host-visible group boundaries."""
 
 from functools import lru_cache
 
@@ -9,6 +9,58 @@ try:
     import triton.language as tl
 except ImportError:
     triton = tl = None
+
+
+@lru_cache(maxsize=1)
+def _mapped_offsets_kernel():
+    @triton.jit
+    def write_offsets(source, address, count, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        end = tl.load(source + i, mask=i < count, other=0)
+        dst = address.to(tl.pointer_type(tl.int64))
+        tl.store(dst + i, end.to(tl.int64), mask=i < count)
+
+    return write_offsets
+
+
+@lru_cache(maxsize=1)
+def _host_device_pointer():
+    import ctypes as ct
+    import os
+
+    try:
+        driver = ct.WinDLL("nvcuda.dll") if os.name == "nt" else ct.CDLL("libcuda.so.1")
+        resolve = driver.cuMemHostGetDevicePointer_v2
+    except (OSError, AttributeError):
+        return None
+    resolve.argtypes = [ct.POINTER(ct.c_uint64), ct.c_void_p, ct.c_uint]
+    resolve.restype = ct.c_int
+    return resolve
+
+
+def write_mapped_offsets(offsets, host):
+    """Write small integer row ends once, leaving the device table in place."""
+    import ctypes as ct
+
+    if (triton is None or not offsets.is_cuda or not offsets.is_contiguous()
+            or offsets.dtype not in (torch.int32, torch.int64) or offsets.ndim != 1
+            or host.device.type != "cpu" or host.dtype != torch.int64 or not host.is_contiguous()
+            or host.shape != offsets.shape or not 0 < host.nbytes <= 65536 or not host.is_pinned()
+            or torch.cuda.is_current_stream_capturing()):
+        return False
+    resolve = _host_device_pointer()
+    if resolve is None:
+        return False
+    address = ct.c_uint64()
+    status = resolve(ct.byref(address), host.data_ptr(), 0)
+    if status in (1, 801):  # Not mapped by the allocator or unsupported on this device.
+        return False
+    if status or not address.value:
+        raise RuntimeError(f"CUDA mapped offset pointer resolution failed ({status}).")
+    _mapped_offsets_kernel()[(triton.cdiv(offsets.numel(), 256),)](
+        offsets, address.value, offsets.numel(), 256,
+    )
+    return True
 
 
 def attach_inference_router(transformer: torch.nn.Module) -> None:
