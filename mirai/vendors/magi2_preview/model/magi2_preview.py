@@ -2649,7 +2649,14 @@ class Attention(nn.Module):
                                  layer=self._mirai_west_capture_layer, attention=self,
                                  cp_split_sizes=cp_split_sizes)
         basa_execute = getattr(self, "_mirai_basa_execute", None)
-        if basa_execute is not None:
+        training_layout = getattr(modality_dispatcher, "_mirai_training_layout", None)
+        if training_layout is not None:
+            window, layer = self._mirai_training_window
+            out = self._mirai_attention_backend.execute_windows(
+                q, k, v, layout=training_layout, window=window, layer=layer,
+                softcap=self.config.attn_softcap, sink=self.sinks,
+            )
+        elif basa_execute is not None:
             if self.training:
                 raise ValueError("BASA requires MAGI-2 inference mode.")
             out = basa_execute(self, q, k, v, modality_dispatcher._mirai_basa_layout, cp_split_sizes)
@@ -3794,6 +3801,14 @@ class Transformer(nn.Module):
         modality_mapping = modality_mapping.clone()
         modality_mapping[time_mask] = Modality.TEXT
         modality_dispatcher = ModalityDispatcher(modality_mapping, 3)
+        training_factory = getattr(self, "_mirai_training_layout_factory", None)
+        if training_factory is not None and self.training:
+            if (cp_split_sizes.numel() != 1 or psm.get_world_size("ep") > 1
+                    or not torch.equal(varlen_handler.cu_seqlens_q, varlen_handler.cu_seqlens_k)):
+                raise ValueError("MAGI-2 training windows require a single device and matching packed boundaries.")
+            modality_dispatcher._mirai_training_layout = training_factory(
+                coords_mapping, modality_mapping, varlen_handler.cu_seqlens_q,
+            )
         basa_layout_factory = getattr(self, "_mirai_basa_layout_factory", None)
         if basa_layout_factory is not None:
             if self.training or psm.get_world_size("cp") > 1 or psm.get_world_size("ep") > 1:

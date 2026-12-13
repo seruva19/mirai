@@ -94,6 +94,39 @@ def test_magi2_sparse_binding_reaches_native_transformer(mode, monkeypatch) -> N
     assert not run.state._states and not run.generators
 
 
+def test_magi2_training_windows_bind_only_to_training_topology(monkeypatch):
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+    from mirai.core.models.magi2_preview.tiled_attention import Magi2TiledAttentionBackend, training_window
+
+    model, x, coords, modalities, varlen, time_values = _fixed_layout_model_and_inputs(monkeypatch)
+    pipe = object.__new__(Magi2PreviewPipeline)
+    pipe.model_config = types.SimpleNamespace(attention_backend="auto")
+    pipe._training_attention_window = training_window([1, 1, 1, 0.5, 0.9])
+    with pytest.raises(ValueError, match="attention_tile_size"):
+        pipe._configure_attention_backend(model)
+    for invalid in ([0, 1, 1], [1, 1, 1, False, 0.5], [1, 1, 1, 1.1, 0.5]):
+        with pytest.raises(ValueError, match="training_attention_window"):
+            training_window(invalid)
+    pipe._attention_tile_size = 2
+    pipe._configure_attention_backend(model)
+    calls = []
+    original = Magi2TiledAttentionBackend.execute_windows
+
+    def observe(self, *args, **kwargs):
+        calls.append(kwargs["layer"])
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Magi2TiledAttentionBackend, "execute_windows", observe)
+    with torch.no_grad():
+        model.train()
+        sparse = model(x, coords, modalities, varlen, time_values)
+        assert calls == [0]
+        model.eval()
+        dense = model(x, coords, modalities, varlen, time_values)
+        assert calls == [0]
+        torch.testing.assert_close(sparse, dense, atol=0.03, rtol=0.03)
+
+
 def _west_test_pipeline(model):
     evaluation = types.SimpleNamespace(
         shift=3., audio_txt_guidance_scale=2., cfg_trick_value=2., dynamic_cfg_cutoff_value=2.,

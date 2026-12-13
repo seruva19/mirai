@@ -7598,6 +7598,18 @@ outputs and log normalizers. Smaller blocks reduce score storage and increase
 K/V reads and kernel launches. CUDA offsets are copied to the host. Compare
 loss and gradients as reduction order can change rounding.
 
+With tiled attention, experimental MAGI-2 Preview `family_params.training_attention_window`
+changes the base transformer in training mode only. Omit for dense attention.
+Use three positive integers `[T,H,W]` for cyclically shifted local windows on
+alternate layers. Append density and mass target in (0,1], for example
+`[2,8,8,0.25,0.9]`, for adaptive unshifted blocks. This variant shares the
+selection across heads using mean grouped-query logits and the SPADE mass
+rule. Density one restores full visibility. Each sample must have one
+rectangular row-major video grid. Nonvisual queries and conditioning keys
+retain full sample-local visibility. Backward treats selection as fixed
+and saves selected indices instead of expanded K/V. Small windows can
+increase index storage and launch overhead. Evaluate convergence separately.
+
 For routed MAGI-2 Preview LoRA, experimental `family_params.expert_lora_group_size`
 accepts `0` (default, disabled) or an integer from `2` to `32`. The limit
 counts nonempty experts. Consecutive experts with equal token counts and

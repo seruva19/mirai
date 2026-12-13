@@ -313,15 +313,14 @@ class SpadePolicyFunction(Protocol):
     def __call__(self, *, head: int, score: float, request: BlockSparseRequest) -> SpadeHeadPolicy: ...
 
 
-def _spade_mass_rows(request, blocks, shape, grid, head, key_summary, target):
+def spade_mass_rows(blocks, shape, grid, query_summary, key_summary, *, scale, density, target):
     """Reserve 3-D neighbors, then fill a bounded prefix by estimated visual mass."""
     count = len(blocks)
-    budget = math.ceil(request.density * count)
-    if request.density == 1 or budget == 1:
+    budget = math.ceil(density * count)
+    if density == 1 or budget == 1:
         for i in range(count):
-            yield range(count) if request.density == 1 else [i]
+            yield range(count) if density == 1 else [i]
         return
-    scale = request.scale if request.scale is not None else request.query.shape[-1] ** -0.5
     sizes = key_summary.new_tensor([b.numel() for b in blocks]).log_()
     _, height, width = (math.ceil(n / tile) for n, tile in zip(grid, shape, strict=True))
     ids = torch.arange(count, device=key_summary.device)
@@ -331,7 +330,7 @@ def _spade_mass_rows(request, blocks, shape, grid, head, key_summary, target):
     chunk = max(1, min(128, 262144 // count))
     for start in range(0, count, chunk):
         part = slice(start, start + chunk)
-        q = torch.stack([request.query[b, head].float().mean(0) for b in blocks[part]])
+        q = query_summary[part]
         mass = ((q @ key_summary.T) * scale + sizes).softmax(-1)
         distance = sum((axis[part, None] - axis).abs() for axis in coords)
         priority = mass.masked_fill(distance > 1, -1).masked_fill_(distance == 0, 2)
@@ -379,8 +378,12 @@ class SPADEPicker:
                 kh = head // (request.query.shape[1] // request.key.shape[1])
                 key_summary = torch.stack([request.key[b, kh].float().mean(0) for b in blocks])
                 if self.mass_target:
-                    selections = _spade_mass_rows(request, blocks, self.candidates[winner], sample.grid,
-                                                  head, key_summary, self.mass_target)
+                    q_summary = torch.stack([request.query[b, head].float().mean(0) for b in blocks])
+                    selections = spade_mass_rows(
+                        blocks, self.candidates[winner], sample.grid, q_summary, key_summary,
+                        scale=request.scale if request.scale is not None else request.query.shape[-1] ** -0.5,
+                        density=request.density, target=self.mass_target,
+                    )
                     for queries, indices in zip(blocks, selections, strict=True):
                         video_keys = torch.cat([blocks[j] for j in indices])
                         rows.append(_row(sample_id, head, queries, torch.cat((video_keys, sample.global_keys))))

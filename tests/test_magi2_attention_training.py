@@ -727,6 +727,67 @@ def test_tiled_packed_traffic_counts_nonempty_document_tiles():
                             softcap=0, sink=None)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("window", [(1, 1, 2), (1, 1, 1, 0.25, 0.00001), (1, 1, 1, 1., 0.9)])
+def test_training_window_matches_masked_loss_and_gradients(device, window):
+    from mirai.core.models.basa_attention import BasaLayout, BasaPolicy, BasaSample, basa_reference_mask
+    from mirai.core.models.magi2_preview.tiled_attention import Magi2TiledAttentionBackend
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(38)
+    ids = torch.arange(20, device=device)
+    layout = BasaLayout(tuple(BasaSample(ids[i:i+8], ids[i+8:i+10], ids[i+8:i+10], (2, 1, 4))
+                              for i in (0, 10)), 20)
+    q, k, v = [torch.randn(1, 20, h, 8, device=device).mul_(0.25).requires_grad_() for h in (4, 2, 2)]
+    sink = torch.randn(2, 4, device=device, requires_grad=True)
+    actual = Magi2TiledAttentionBackend(3).execute_windows(
+        q, k, v, layout=layout, window=window, layer=1, softcap=1.3, sink=sink)
+    shape = (2, 1, 4) if len(window) == 5 and window[3] == 1 else window[:3]
+    mask = basa_reference_mask(layout, BasaPolicy(mode="basa", window=shape), 1, device=device)
+    scores = torch.einsum("qhd,khd->hqk", q[0], k[0].repeat_interleave(2, 1)) / (8 ** 0.5)
+    scores = (1.3 * torch.tanh(scores / 1.3)).masked_fill(~mask, -torch.inf)
+    prob = torch.cat((scores, sink.T[:, None].expand(-1, 20, -1)), -1).softmax(-1)
+    expected = torch.einsum("hqk,khd->qhd", prob[:, :, :20], v[0].repeat_interleave(2, 1))
+    torch.testing.assert_close(actual, expected)
+    target = torch.randn_like(expected)
+    losses = [(out - target).square().sum() for out in (actual, expected)]
+    torch.testing.assert_close(*losses)
+    gradients = [torch.autograd.grad(loss, (q, k, v, sink)) for loss in losses]
+    for candidate, reference in zip(*gradients):
+        torch.testing.assert_close(candidate, reference, atol=2e-6, rtol=2e-5)
+
+
+def test_training_window_saves_only_one_copy_of_each_visual_index():
+    from torch.utils.checkpoint import checkpoint
+    from mirai.core.models.basa_attention import BasaLayout, BasaSample
+    from mirai.core.models.magi2_preview.tiled_attention import Magi2TiledAttentionBackend
+
+    ids = torch.arange(72)
+    sample = BasaSample(ids[:64], ids[64:], ids[64:], (4, 4, 4))
+    layout = BasaLayout((sample,), 72)
+    q, k, v = [torch.randn(1, 72, h, 4, requires_grad=True) for h in (4, 2, 2)]
+
+    def run(x, y, z):
+        return Magi2TiledAttentionBackend(16).execute_windows(
+            x, y, z, layout=layout, window=(1, 2, 2, 0.75, 0.99), layer=0, softcap=0, sink=None)
+
+    saved = []
+
+    def pack(tensor):
+        if tensor.dtype == torch.long:
+            saved.append(tensor.numel())
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        output = run(q, k, v)
+    assert sum(saved) == 64 + 2 * 8
+    grads = torch.autograd.grad(output.square().sum(), (q, k, v))
+    replay = checkpoint(run, q, k, v, use_reentrant=False)
+    torch.testing.assert_close(output, replay)
+    torch.testing.assert_close(grads, torch.autograd.grad(replay.square().sum(), (q, k, v)))
+
+
 def test_tiled_packed_pipeline_selection():
     from types import SimpleNamespace
     from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline

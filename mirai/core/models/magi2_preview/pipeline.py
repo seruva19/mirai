@@ -27,6 +27,7 @@ from mirai.core.inference.conditioning import (
     PreparedInferenceConditioning,
 )
 from mirai.core.inference.diffusion_cache import BlockResidualReplay, DiffusionPredictionCache, residual_cache_range
+from mirai.core.models.magi2_preview.tiled_attention import training_window
 
 from mirai.core.models.base import (
     MemoryFeatureCapabilities,
@@ -435,6 +436,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._sampler_graph_mode = family.get("sampler_graph", "off")
         self._block_residual_cache = residual_cache_range(family.get("block_residual_cache"))
         self._attention_tile_size = family.get("attention_tile_size", 0)
+        self._training_attention_window = training_window(family.get("training_attention_window"))
         if type(self._attention_tile_size) is not int or not 0 <= self._attention_tile_size <= 1024:
             raise ValueError("MAGI-2 attention_tile_size must be an integer in [0, 1024].")
         graph_pinned_gib = family.get("sampler_graph_pinned_gib", 0.0)
@@ -1088,12 +1090,21 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
         requested = str(getattr(self.model_config, "attention_backend", "auto")).strip().lower()
         tile_size = getattr(self, "_attention_tile_size", 0)
+        window = getattr(self, "_training_attention_window", None)
+        if window and not tile_size:
+            raise ValueError("MAGI-2 training_attention_window requires attention_tile_size.")
         if tile_size:
             from .tiled_attention import Magi2TiledAttentionBackend
 
             if requested != "auto" or getattr(self, "_sampler_graph_mode", "off") != "off":
                 raise ValueError("MAGI-2 attention_tile_size requires auto attention and sampler_graph off.")
             attach_flex_attention_backend(transformer, Magi2TiledAttentionBackend(tile_size))
+            if window:
+                from .basa import magi2_basa_layout
+
+                transformer._mirai_training_layout_factory = magi2_basa_layout
+                for index, layer in enumerate(transformer.block.layers):
+                    layer.attention._mirai_training_window = (window, index)
             return
         if requested in {"sage", "sage2", "flashinfer_nvfp4_sm120"}:
             raise ValueError("MAGI-2 attention requires sink logits, which the selected backend does not support.")
@@ -3667,6 +3678,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "sampler_graph",
         "block_residual_cache",
         "attention_tile_size",
+        "training_attention_window",
         "sampler_graph_pinned_gib",
         "paged_graph_input_workspace_pages",
         "expert_nvfp4_native_layout",
@@ -3811,6 +3823,11 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         except ValueError as exc:
             errors.append(str(exc))
         tile_size = params.get("attention_tile_size", 0)
+        try:
+            if training_window(params.get("training_attention_window")) and not tile_size:
+                errors.append("MAGI-2 training_attention_window requires attention_tile_size.")
+        except ValueError as exc:
+            errors.append(str(exc))
         if type(tile_size) is not int or not 0 <= tile_size <= 1024:
             errors.append("MAGI-2 attention_tile_size must be an integer in [0, 1024].")
         elif tile_size and graph_mode != "off":
