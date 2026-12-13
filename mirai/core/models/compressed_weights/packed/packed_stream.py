@@ -850,6 +850,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         """Discard all cached ranges after an integrity or lineage failure."""
         self._cache_epoch = object()
         self._cache.clear()
+        self.cancel_page_prefixes()
         if hasattr(self, "_read_modes"):
             with self._stats_lock:
                 self._read_modes.clear()
@@ -1862,6 +1863,70 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 self._ready_bypasses = getattr(self, "_ready_bypasses", 0) + sum(i > waiting[0] for i in ready)
         return ready + waiting
 
+    def cancel_page_prefixes(self, token=None):
+        if self._lossless_pages:
+            for shard in self._shards.values():
+                shard.cancel_prefixes(token)
+
+    def warm_page_prefixes(self, bundles, budget_bytes, epoch, token):
+        """Reserve half of each predicted encoded page once across all fields and layers."""
+        if (not self._lossless_pages or not self._can_warm_expert_cache()
+                or not self._warm_offer_lock.acquire(blocking=False)):
+            return {}
+        accepted = False
+        try:
+            remaining = min(budget_bytes, self._cache.capacity_bytes // 2)
+            remaining -= sum(shard.prefix_reserved for shard in self._shards.values())
+            if remaining <= 0 or self.prediction_epoch != epoch:
+                return {}
+            selected = {}
+            jobs = {}
+            # Bound scheduler metadata even for tiny per-expert scale pages.
+            max_pages = 4096
+            for fields, groups in bundles:
+                for group in groups:
+                    pages = {}
+                    for name in fields:
+                        region = self._region(name)
+                        if not region.shape or not 0 <= group < region.shape[0]:
+                            continue
+                        if self._cache.pending_or_cached(packed_stream_cache_key(name, (group,), access="slice")):
+                            continue
+                        size = region.nbytes // region.shape[0]
+                        shard = self._shards[region.shard]
+                        for page in shard.covering_pages(region.offset + group * size, size):
+                            if page[3] > 1:
+                                pages[shard, page] = name
+                    extra = sum(page[3] // 2 for shard, page in pages if (shard, page) not in jobs)
+                    if not pages or extra > remaining or len(jobs) + sum(k not in jobs for k in pages) > max_pages:
+                        continue
+                    for shard, page in pages:
+                        if (shard, page) not in jobs and shard.reserve_prefix(page, token):
+                            jobs[shard, page] = pages[shard, page], group
+                            remaining -= page[3] // 2
+                    if any(key in jobs for key in pages):
+                        selected.setdefault(fields, []).append(group)
+
+            def submit():
+                try:
+                    for (shard, page), (name, group) in jobs.items():
+                        if self._closed or self.prediction_epoch != epoch:
+                            break
+                        with trace_warm_read(self, name, (group,)):
+                            shard.read_prefix(page, token)
+                except Exception:
+                    self.cancel_page_prefixes(token)
+                    with self._warm_lock:
+                        self._warm_failed += 1
+
+            if jobs and self.prediction_epoch == epoch:
+                accepted = self._offer_warm_job(submit)
+            return selected if accepted else {}
+        finally:
+            if not accepted:
+                self.cancel_page_prefixes(token)
+            self._warm_offer_lock.release()
+
     def warm_predicted_groups(self, bundles, *, budget_bytes: int, epoch, policy="first_use", page_costs=()):
         """Offer complete missing bundles in forecast order, never crossing a reader epoch."""
         if (self._gds is not None or not self._can_warm_expert_cache()
@@ -2366,6 +2431,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     page_decoded_bytes=sum(reader.decoded_bytes for reader in readers),
                     page_compressed_reads=sum(reader.compressed_reads for reader in readers),
                     page_raw_reads=sum(reader.raw_reads for reader in readers),
+                    page_prefix_read_bytes=sum(reader.prefix_read for reader in readers),
+                    page_prefix_used_bytes=sum(reader.prefix_used for reader in readers),
+                    page_prefix_discarded_bytes=sum(reader.prefix_discarded for reader in readers),
+                    page_prefix_reserved_bytes=sum(reader.prefix_reserved for reader in readers),
                 )
             if getattr(self, "_expert_read_gap_bytes", 0):
                 snapshot["merged_read_requests_saved"] = self._merged_requests
@@ -2524,6 +2593,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     return
                 self._closed = True
                 warmer = self._warm_executor if not self._warmer_closed else None
+            self.cancel_page_prefixes()
             if not self._warmer_closed:
                 if warmer is not None:
                     if self._gds is not None and self._gds_device is not None:

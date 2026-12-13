@@ -1493,6 +1493,10 @@ class ConfigTests(unittest.TestCase):
         memory["packed_stream_lossless_pages"] = True
         cfg = TrainingConfig.from_dict(dict(training=training, memory=memory))
         self.assertEqual(cfg.training.layerwise_window_page_costs, [100, 500, 0, 0.1])
+        prefix = dict(training, layerwise_window_prefetch_policy="page_prefix", layerwise_window_page_costs=[])
+        TrainingConfig.from_dict(dict(training=prefix, memory=memory))
+        with self.assertRaisesRegex(ConfigError, "lossless_pages"):
+            TrainingConfig.from_dict(dict(training=prefix, memory=dict(memory, packed_stream_lossless_pages=False)))
         for invalid in ([], [0, 1, 0, 0], [1, True, 0, 0], [1, 1, -1, 0], [1, 1, 0, float("nan")]):
             with self.assertRaisesRegex(ConfigError, "page_costs"):
                 TrainingConfig.from_dict(dict(training=dict(training, layerwise_window_page_costs=invalid), memory=memory))

@@ -638,6 +638,10 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   `training.layerwise_device_return_costs` compares measured disk and D2H
   costs before restoring eligible host misses from an idle CUDA stream.
   This applies only while a layer still owns the packed rows.
+  With lossless pages, `training.layerwise_window_prefetch_policy = "page_prefix"`
+  speculatively reads half-pages under the window prefetch budget.
+  Every requested page is fully restored and checked before use, including
+  during recomputation and backward.
   Linux synthetic storage probe (no checkpoint required; `--packed-stream-backend gds`
   requires a CUDA GDS host; depth `0` measures demand-only):
   ```bash

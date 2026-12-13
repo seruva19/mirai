@@ -2114,7 +2114,7 @@ class TrainingConfig:
         ):
             raise ConfigError("training.layerwise_window_prefetch_mib requires non-negative integer MiB and layerwise mode.")
         window_policy = training_table.get("layerwise_window_prefetch_policy", "first_use")
-        window_policies = ("first_use", "mass", "physical", "page_value", "coactivation")
+        window_policies = ("first_use", "mass", "physical", "page_value", "coactivation", "page_prefix")
         if not isinstance(window_policy, str) or window_policy not in window_policies or (
             window_policy != "first_use" and not window_prefetch
         ):
@@ -4907,8 +4907,8 @@ class TrainingConfig:
                 or memory_cfg.packed_stream_backend == "gds"
             ):
                 raise ConfigError("training.layerwise_window_prefetch_mib requires stream_disk with a positive host cache.")
-            if training.layerwise_window_prefetch_policy == "page_value" and not memory_cfg.packed_stream_lossless_pages:
-                raise ConfigError("training.layerwise_window_prefetch_policy page_value requires packed_stream_lossless_pages.")
+            if training.layerwise_window_prefetch_policy in {"page_value", "page_prefix"} and not memory_cfg.packed_stream_lossless_pages:
+                raise ConfigError("Page-based layerwise_window_prefetch_policy requires packed_stream_lossless_pages.")
             if training.layerwise_packed_reuse_mib and memory_cfg.weight_residency_strategy != "stream_disk":
                 raise ConfigError("training.layerwise_packed_reuse_mib requires stream_disk.")
             if training.layerwise_host_head_layers and (

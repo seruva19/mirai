@@ -294,7 +294,9 @@ class Magi2LayerwiseAdapter:
             "_packed_stream_timestep_warmup_bins", "_packed_stream_online_lookahead_rank",
             "_expert_prefetch_lookahead", "_expert_ready_window",
         )):
-            return self._joint_host_reader().reserved_warm_bytes()
+            reader = self._joint_host_reader()
+            prefix = self._window_budget if self._history is not None and self._history.policy == "page_prefix" else 0
+            return reader.reserved_warm_bytes() + prefix
         return 0
 
     def pending_snapshot_bytes(self):
@@ -678,6 +680,8 @@ class Magi2LayerwiseAdapter:
                     self.packed_reuse_bytes += rows.saved_bytes
         finally:
             try:
+                if self._history is not None and active_experts is None:
+                    self._history.finish_layer(layer_idx)
                 self._release_packed_prefetches(layer_idx)
             finally:
                 self._release_overlap_scopes()

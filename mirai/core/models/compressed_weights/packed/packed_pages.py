@@ -6,12 +6,14 @@ import hashlib
 import math
 import os
 import struct
+import threading
 import time
 import uuid
 import zlib
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -342,6 +344,10 @@ class PackedPageReader(PackedShardReader):
         self.decoded_bytes = 0
         self.compressed_reads = 0
         self.raw_reads = 0
+        self._prefix_lock = threading.Lock()
+        self._prefixes = {}
+        self.prefix_reserved = 0
+        self.prefix_read = self.prefix_used = self.prefix_discarded = 0
         physical_end = 0
         for _, physical, raw, stored, _ in _ENTRY.iter_unpack(index):
             if physical != physical_end or not 0 < stored <= raw <= _LIMIT:
@@ -376,10 +382,82 @@ class PackedPageReader(PackedShardReader):
             yield page
             offset = page[0] + page[2]
 
-    def decode(self, page):
+    def reserve_prefix(self, page, token):
+        size = page[3] // 2
+        with self._prefix_lock:
+            if not size or page in self._prefixes:
+                return False
+            self._prefixes[page] = (token, Future())
+            self.prefix_reserved += size
+            return True
+
+    def cancel_prefixes(self, token=None):
+        with self._prefix_lock:
+            for page, (owner, future) in list(self._prefixes.items()):
+                if token is not None and owner is not token:
+                    continue
+                del self._prefixes[page]
+                self.prefix_reserved -= page[3] // 2
+                if not future.cancel() and future.done() and future.exception() is None:
+                    self.prefix_discarded += page[3] // 2
+
+    def read_prefix(self, page, token):
+        with self._prefix_lock:
+            entry = self._prefixes.get(page)
+            if entry is None or entry[0] is not token:
+                return
+            future = entry[1]
+            if not future.set_running_or_notify_cancel():
+                return
+        try:
+            prefix = bytearray(page[3] // 2)
+            started = time.perf_counter()
+            super().readinto(memoryview(prefix), page[1])
+            if (request := _request.get()) is not None:
+                request.read(self.trace_shard, page[1], 0, len(prefix), started, page=True, replica_lane=self.trace_lane)
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        with self._prefix_lock:
+            self.prefix_read += len(prefix)
+            future.set_result(prefix)
+            if self._prefixes.get(page) is not entry:
+                self.prefix_discarded += len(prefix)
+
+    def _take_prefix(self, page):
+        with self._prefix_lock:
+            entry = self._prefixes.get(page)
+            if entry is None:
+                return None
+            future = entry[1]
+            if future.cancel():
+                del self._prefixes[page]
+                self.prefix_reserved -= page[3] // 2
+                return None
+        # A queued warm job must never block mandatory I/O. Only join an
+        # already issued read, without holding the prefix or file lock.
+        try:
+            prefix = future.result(timeout=0.010)
+        except Exception:
+            prefix = None
+        with self._prefix_lock:
+            if self._prefixes.get(page) is not entry:
+                return None
+            del self._prefixes[page]
+            self.prefix_reserved -= page[3] // 2
+            if prefix is not None:
+                self.prefix_used += len(prefix)
+            elif future.done() and future.exception() is None:
+                self.prefix_discarded += page[3] // 2
+        return prefix
+
+    def decode(self, page, *, prefix=None):
         _, physical, raw, stored, checksum = page
         data = bytearray(stored)
-        super().readinto(memoryview(data), physical)
+        skip = len(prefix) if prefix is not None else 0
+        if skip:
+            data[:skip] = prefix
+        super().readinto(memoryview(data)[skip:], physical + skip)
         if stored < raw:
             decoder = zlib.decompressobj()
             try:
@@ -418,11 +496,14 @@ class PackedPageReader(PackedShardReader):
             page = self.pages[index]
             request = _request.get()
             started = time.perf_counter() if request is not None else None
-            data = memoryview(self.decode(page))
+            prefix = self._take_prefix(page) if self._prefixes else None
+            skip = len(prefix) if prefix is not None else 0
+            data = memoryview(self.decode(page, prefix=prefix) if skip else self.decode(page))
+            del prefix
             if request is not None:
-                request.read(self.trace_shard, page[1], page[2], page[3], started,
+                request.read(self.trace_shard, page[1] + skip, page[2], page[3] - skip, started,
                              page=True, replica_lane=self.trace_lane)
-            counts[targets[index][0][0]] += page[3]
+            counts[targets[index][0][0]] += page[3] - skip
             for _, destination, begin in targets[index]:
                 destination[:] = data[begin:begin + len(destination)]
             del data

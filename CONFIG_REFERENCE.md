@@ -3526,6 +3526,22 @@ among its groups. This promotes groups connected through shared activity.
 Ties, single-microbatch windows and fully dense activity use assignment
 count. Compare with physical ordering on held-out windows.
 
+The experimental `"page_prefix"` policy requires staged lossless pages.
+Use previous-window first-use order to read only the first half of each
+encoded primary page (rounded down), deduplicating shared pages. Prefix
+payloads across active layers are limited to the smaller of the forecast
+budget and half the host cache capacity, with at most 4096 pages per offer.
+Joint host budgeting reserves the
+forecast budget in addition to normal warm buffers. Demand cancels queued
+prefixes or waits up to 10 ms for an in-flight prefix before reading the
+whole page. A ready prefix is consumed once. The reader fetches the suffix,
+decodes the complete page and verifies its checksum before exposing any
+tensor. Layer exit discards unused prefixes. This can save bytes on missed
+predictions but increases requests for successful ones. Check
+`page_prefix_read_bytes`, `page_prefix_used_bytes`,
+`page_prefix_discarded_bytes` and `page_prefix_reserved_bytes`.
+Replica reads may bypass primary prefixes.
+
 The experimental `"page_value"` policy requires lossless pages and the cost
 profile below. Within each bundle, missing rows sharing any primary page
 are admitted together. For each page, estimate reuse probability p as the

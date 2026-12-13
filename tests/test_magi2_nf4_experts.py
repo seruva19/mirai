@@ -3546,7 +3546,7 @@ def test_contextual_layerwise_probe_keeps_microbatches_separate_and_skips_replay
 
 @pytest.mark.parametrize("policy, head", [
     ("first_use", False), ("mass", False), ("physical", False), ("page_value", False), ("coactivation", False),
-    ("first_use", True),
+    ("first_use", True), ("page_prefix", False),
 ])
 def test_window_prefetch_uses_native_packed_routes_without_changing_training_math(tmp_path, policy, head):
     from mirai.core.models.compressed_weights.packed.packed_trace import (
@@ -3581,7 +3581,7 @@ def test_window_prefetch_uses_native_packed_routes_without_changing_training_mat
     quantize_magi2_experts_in_place(source, quant_format="fp8")
     artifact = save_magi2_nf4_packed_state(tmp_path / "packed", source)
     target = model()
-    pages = policy == "page_value"
+    pages = policy in {"page_value", "page_prefix"}
     if pages:
         from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
 
@@ -3597,7 +3597,7 @@ def test_window_prefetch_uses_native_packed_routes_without_changing_training_mat
         noise_offset=0, layerwise_window_prefetch_mib=1,
         layerwise_host_head_layers=int(head),
         layerwise_window_prefetch_policy=policy,
-        layerwise_window_page_costs=[1000, 1000, 0, 0] if pages else [],
+        layerwise_window_page_costs=[1000, 1000, 0, 0] if policy == "page_value" else [],
     )))
     adapter = Magi2LayerwiseAdapter(pipeline, trainer)
     cond = SimpleNamespace(rope=None, varlen=None, dispatcher=None, cp_split_sizes=None)
@@ -3636,6 +3636,9 @@ def test_window_prefetch_uses_native_packed_routes_without_changing_training_mat
         stats = adapter.window_prefetch_metrics()
         assert 0 < stats["window_prefetch_matched_groups"] == stats["window_prefetch_first_microbatch_groups"]
         adapter.finish_window_forward(False)
+        if policy == "page_prefix":
+            assert reader.snapshot()["page_prefix_used_bytes"] > 0
+            assert reader.snapshot()["page_prefix_reserved_bytes"] == 0
         with torch.no_grad(), capture_packed_traffic(max_rows=8192) as repeated:
             with packed_phase("forward", 0, 0):
                 _, another = adapter.forward_layer(0, rows, cond, record_routing=True)

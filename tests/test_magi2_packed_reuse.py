@@ -1886,6 +1886,109 @@ def test_window_page_forecast_charges_shared_reads_once(tmp_path, cap, overhead,
         assert reader.snapshot()["page_decoded_bytes"] == expected * 32
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+def test_page_prefix_reads_only_verified_demanded_tails(tmp_path, compressed):
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
+    from mirai.core.moe.runtime.training_prefetch import WindowRouteHistory
+
+    path = tmp_path / "weights.safetensors"
+    source = torch.arange(2048, dtype=torch.int32).reshape(4, 512) if compressed else torch.arange(32).reshape(4, 8)
+    save_file({"w": source}, path)
+    prepare_packed_pages(path, rows_per_page=2, min_saving=0 if compressed else 1)
+    with StreamingPackedTensorMapping(
+        path, cache_expert_slices=True, cache_capacity_bytes=16384, lossless_pages=True,
+    ) as reader, capture_packed_traffic(max_rows=64, include_prefetch=True) as trace:
+        shard = reader._shards[path.name]
+        first, second = shard.pages
+        assert (first[3] < first[2]) == compressed
+        history = WindowRouteHistory("page_prefix")
+        history.observe(0, ("w",), reader.prediction_epoch, torch.tensor([[[0, 1, 2]]]), 4)
+        history.advance(True)
+        history.offer(0, reader, first[3] // 2 + second[3] // 2)
+        reader._warm_future.result(timeout=5)
+        stats = reader.snapshot()
+        assert stats["page_decoded_bytes"] == 0
+        assert stats["page_prefix_read_bytes"] == stats["page_prefix_reserved_bytes"] == first[3] // 2 + second[3] // 2
+        with reader.borrow_packed_fields(["w"], [0, 1], device="cpu") as fields:
+            assert torch.equal(fields[0], source[:2])
+        history.finish_layer(0)
+        stats = reader.snapshot()
+        assert stats["page_prefix_reserved_bytes"] == 0
+        assert stats["page_prefix_used_bytes"] == first[3] // 2
+        assert stats["page_prefix_discarded_bytes"] == second[3] // 2
+        assert stats["page_payload_bytes"] == first[3] + second[3] // 2
+        assert sum(record.storage_bytes for record in trace) == stats["page_payload_bytes"]
+        assert stats["page_decoded_bytes"] == first[2]
+
+
+@pytest.mark.parametrize("action", ["queued", "timeout", "invalidate", "fail", "bad_prefix", "bad_tail"])
+def test_page_prefix_demand_race_and_integrity(tmp_path, monkeypatch, action):
+    from threading import Event
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import PackedShardReader
+
+    path = tmp_path / "weights.safetensors"
+    source = torch.arange(32).reshape(4, 8)
+    save_file({"w": source}, path)
+    prepare_packed_pages(path, rows_per_page=1, min_saving=1)
+    with StreamingPackedTensorMapping(
+        path, cache_expert_slices=True, cache_capacity_bytes=1024, lossless_pages=True,
+    ) as reader:
+        shard = reader._shards[path.name]
+        page = shard.pages[0]
+        size = page[3] // 2
+        entered, release = Event(), Event()
+        original = PackedShardReader.readinto
+
+        def delayed(self, buffer, offset):
+            if len(buffer) == size:
+                if offset == page[1] and action in {"timeout", "invalidate"}:
+                    entered.set()
+                    assert release.wait(5)
+                if action == "fail":
+                    raise OSError("synthetic read failure")
+            original(self, buffer, offset)
+            if action == "bad_prefix" and offset == page[1] or action == "bad_tail" and offset > page[1]:
+                buffer[0] ^= 1
+
+        monkeypatch.setattr(PackedShardReader, "readinto", delayed)
+
+        def get():
+            return reader.get_slices_to_device("w", [0], device="cpu")
+
+        token = object()
+        if action == "queued":
+            assert shard.reserve_prefix(page, token)
+            assert torch.equal(get(), source[:1])
+            shard.read_prefix(page, token)
+            assert reader.snapshot()["page_prefix_read_bytes"] == 0
+            return
+        assert not reader.warm_page_prefixes([(("w",), [0])], size - 1, reader.prediction_epoch, token)
+        assert reader.warm_page_prefixes([(("w",), [0])], size, reader.prediction_epoch, token)
+        if action in {"timeout", "invalidate"}:
+            try:
+                assert entered.wait(5)
+                if action == "invalidate":
+                    reader.invalidate_cache()
+                assert torch.equal(get(), source[:1])
+            finally:
+                release.set()
+        reader._warm_future.result(timeout=5)
+        if action.startswith("bad"):
+            with pytest.raises(ValueError, match="checksum"):
+                get()
+            assert not reader._cache.contains(("slice", "w", (0,)))
+        else:
+            assert torch.equal(get(), source[:1])
+        stats = reader.snapshot()
+        assert stats["page_prefix_reserved_bytes"] == 0
+        if action in {"timeout", "invalidate"}:
+            assert stats["page_prefix_discarded_bytes"] == size
+        if action == "fail":
+            assert stats["speculative_warm_failed"] == 1
+
+
 def test_page_forecast_connects_fields_and_accounts_for_decompression():
     from mirai.core.models.compressed_weights.packed.packed_pages import rank_page_bundles
 

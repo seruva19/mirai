@@ -55,6 +55,7 @@ class WindowRouteHistory:
         self._current = {}
         self._forecast = {}
         self._offered = {}
+        self._prefix_tokens = {}
         self.offered = self.matched = self.first_hits = 0
 
     def observe(self, layer, fields, epoch, indices, width, aliases=None):
@@ -82,6 +83,8 @@ class WindowRouteHistory:
         self._current[key] = number + 1, rows
 
     def advance(self, has_next: bool):
+        for layer in tuple(self._prefix_tokens):
+            self.finish_layer(layer)
         self._forecast.clear()
         self._offered.clear()
         if has_next:
@@ -108,12 +111,24 @@ class WindowRouteHistory:
         bundles = [(fields, ranked) for fields, (source, ranked) in forecast.items() if epoch == source]
         if not bundles:
             return
-        selected = reader.warm_predicted_groups(
-            bundles, budget_bytes=budget_bytes, epoch=epoch, policy=self.policy, page_costs=self.page_costs
-        )
+        if self.policy == "page_prefix":
+            token = object()
+            selected = reader.warm_page_prefixes(bundles, budget_bytes, epoch, token)
+            if selected:
+                self._prefix_tokens[layer] = reader, token
+        else:
+            selected = reader.warm_predicted_groups(
+                bundles, budget_bytes=budget_bytes, epoch=epoch, policy=self.policy, page_costs=self.page_costs
+            )
         for fields, groups in selected.items():
             self._offered[layer, fields, epoch] = set(groups)
             self.offered += len(groups)
+
+    def finish_layer(self, layer):
+        active = self._prefix_tokens.pop(layer, None)
+        if active:
+            reader, token = active
+            reader.cancel_page_prefixes(token)
 
     def first_layer(self):
         # Forward capture inserts routed layers in execution order.
