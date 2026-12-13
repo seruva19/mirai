@@ -133,9 +133,28 @@ class _BackwardWindow:
         self.gpu_timely = self.gpu_late = self.gpu_dropped = 0
         self.gpu_previous = (0, 0)
         self.gpu_lag_ms = 0.0
+        self.offers = deque(maxlen=2)
+        self.awaiting_dispatch = set()
+        self.gemm_events = deque()
+        self.gemm_seconds = 0.0
+        self.gemm_count = self.gemm_dropped = 0
+
+    def observe_gemm(self, seconds):
+        if seconds <= 0:
+            return
+        if self.gemm_seconds:
+            seconds = 0.75 * self.gemm_seconds + 0.25 * min(seconds, 2 * self.gemm_seconds)
+        self.gemm_seconds = seconds
+        self.gemm_count += 1
 
     def collect(self):
         # Never synchronize a stream or wait for an earlier unfinished sample.
+        for _ in range(len(self.gemm_events)):
+            start, end = self.gemm_events.popleft()
+            if start.query() and end.query():
+                self.observe_gemm(start.elapsed_time(end) / 1000)
+            else:
+                self.gemm_events.append((start, end))
         for _ in range(len(self.samples)):
             sample = self.samples.popleft()
             demand, ready, size = sample
@@ -174,7 +193,11 @@ class _BackwardWindow:
         self.depth = min(self.depth, depth)
         self.budget = cap
         if self.rate and self.interval:
-            self.budget = min(cap, max(1, int(self.rate * self.interval * self.depth)))
+            # Only the nearest layer has a measured dispatch deadline. Each
+            # additional layer contributes one more offer interval.
+            lead = min(self.gemm_seconds, 2 * self.interval) if self.gemm_seconds else self.interval
+            horizon = lead + self.interval * (self.depth - 1)
+            self.budget = min(cap, max(1, int(self.rate * horizon)))
         return self.depth, self.budget
 
     def complete(self, size, seconds):
@@ -198,6 +221,10 @@ class _BackwardWindow:
             "backward_gpu_lag_ms": self.gpu_lag_ms,
             "backward_gpu_pending": len(self.samples),
             "backward_gpu_dropped": self.gpu_dropped,
+            "backward_first_gemm_ms": self.gemm_seconds * 1000,
+            "backward_first_gemm_samples": self.gemm_count,
+            "backward_first_gemm_pending": len(self.gemm_events),
+            "backward_first_gemm_dropped": self.gemm_dropped,
             "backward_warm_useful_bytes": self.useful,
             "backward_warm_late_bytes": self.late,
             "backward_warm_evicted_bytes": self.evicted,
@@ -351,12 +378,55 @@ class PackedStreamHostCache:
     def adaptive_backward(self) -> bool:
         return self._feedback is not None
 
-    def backward_window(self, cap: int, depth: int, fields=()) -> tuple[int, int]:
+    def backward_window(self, cap: int, depth: int, fields=(), *, consumer_device=None) -> tuple[int, int]:
         if self._feedback is None:
             return depth, cap
+        start = None
+        if consumer_device is not None and consumer_device.type == "cuda":
+            import torch
+
+            with torch.cuda.device(consumer_device):
+                if not torch.cuda.is_current_stream_capturing():
+                    start = torch.cuda.Event(enable_timing=True)
+                    start.record()
         with self._lock:
+            now = time.perf_counter()
             self._feedback.fields.append(set(fields))
-            return self._feedback.plan(time.monotonic(), cap, depth)
+            prefixes = {key.partition(":")[0] + ":" for key in fields if ":" in key}
+            self._feedback.offers.append((prefixes, now, start))
+            self._feedback.awaiting_dispatch = set().union(*(p for p, _, _ in self._feedback.offers))
+            return self._feedback.plan(now, cap, depth)
+
+    def first_gemm(self, prefix, device):
+        # Skip the cache lock for later segments of the same projection.
+        if prefix not in self._feedback.awaiting_dispatch:
+            return
+        with self._lock:
+            feedback = self._feedback
+            feedback.awaiting_dispatch.discard(prefix)
+            match = None
+            for prefixes, now, start in feedback.offers:
+                if prefix in prefixes:
+                    prefixes.discard(prefix)
+                    match = now, start
+            if match is None:
+                return
+            now, start = match
+            if start is None:
+                feedback.observe_gemm(time.perf_counter() - now)
+                return
+            if len(feedback.gemm_events) >= 64 or start.device != device:
+                feedback.gemm_dropped += 1
+                return
+            import torch
+
+            with torch.cuda.device(device):
+                if torch.cuda.is_current_stream_capturing():
+                    feedback.gemm_dropped += 1
+                    return
+                end = torch.cuda.Event(enable_timing=True)
+                end.record()
+            feedback.gemm_events.append((start, end))
 
     def begin_gpu_demand(self, identity):
         key, _, device, _ = identity
@@ -398,12 +468,12 @@ class PackedStreamHostCache:
                 key: size for key, size in sizes.items() if key not in self._entries and key not in self._loading
             }
             feedback.transferred = 0
-        started = time.monotonic()
+        started = time.perf_counter()
         try:
             yield
         finally:
             with self._lock:
-                feedback.complete(feedback.transferred, time.monotonic() - started)
+                feedback.complete(feedback.transferred, time.perf_counter() - started)
 
     def mark_demand(self, keys) -> None:
         if self._feedback is not None:

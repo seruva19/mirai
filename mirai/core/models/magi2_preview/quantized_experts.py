@@ -178,10 +178,17 @@ def _borrow_materialized_segment(store, reader, shape, key, start, stop, *, dtyp
             scope.record_generation_check()
 
 
+def observe_expert_gemm(store, rows):
+    view = getattr(store, "_packed_range_reader", None)
+    if isinstance(view, PackedExpertRangeView) and view.gemm_observer is not None:
+        view.gemm_observer(view.prefix, rows.device)
+
+
 class PackedExpertRangeView:
     def __init__(self, reader, prefix, *, manifest_sha256=None, manifest_size=None):
         self.reader = reader
         self.prefix = prefix
+        self.gemm_observer = getattr(reader, "backward_gemm_observer", None)
         self.manifest_sha256 = manifest_sha256
         self.manifest_size = manifest_size
 
@@ -952,6 +959,7 @@ class Magi2Nf4ExpertStore(nn.Module):
         with self._borrow_nf4_fields(
             key, start, stop, x.device, group_ids, decode_dtype=x.dtype, fused=True, ends=ends,
         ) as fields:
+            observe_expert_gemm(self, x)
             return grouped_nf4_projection(
                 x, fields, ends, shape=(rows, columns), lanes=2 if both else 1, meta=self._meta,
                 max_group_rows=max_group_rows, transposed=transposed, out=out,
@@ -1288,6 +1296,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
                 key, start, stop, device=x.device, group_ids=group_ids, leases=leases, decode_dtype=x.dtype,
                 fused=self._uses_fused_kernel(x, allow_cpu_reference), ends=ends,
             )
+            observe_expert_gemm(self, x)
             return self.fused_packed_projection_from_fields(
                 key, packed, x, ends, max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
                 allow_cpu_reference=allow_cpu_reference, use_tuned=use_tuned, out=out, tile_ends=tile_ends,
@@ -1362,6 +1371,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
                 key, start, stop, device=x.device, group_ids=group_ids, leases=leases, decode_dtype=x.dtype, fused=True,
             )
             payload = GroupedFP4Payload(*fields, self._fp4_meta(self.expert_weight_shape(key)[1:]), self.nvfp4_scale_rule)
+            observe_expert_gemm(self, x)
             return sm120_grouped_forward_w4a16_backward(x, payload, ends, activation_quant=activation_quant)
 
     def _packed_segment(

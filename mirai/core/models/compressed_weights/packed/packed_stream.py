@@ -2071,8 +2071,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         finally:
             self._warm_offer_lock.release()
 
+    @property
+    def backward_gemm_observer(self):
+        return self._cache.first_gemm if self._cache.adaptive_backward else None
+
     def warm_backward_layers(
         self, layers: Sequence[Mapping[str, Sequence[int]]], *, budget_bytes: int = 0, on_accept=None,
+        consumer_device=None,
     ) -> bool:
         """Offer complete expert bundles nearest first, leaving half the cache for demand."""
         if not layers or not self._cache_expert_slices or not self._cache.enabled or self._gds is not None:
@@ -2081,7 +2086,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if budget_bytes:
             remaining = min(remaining, budget_bytes)
         ceiling = remaining
-        depth, remaining = self._cache.backward_window(ceiling, len(layers), layers[0])
+        depth, remaining = self._cache.backward_window(ceiling, len(layers), layers[0], consumer_device=consumer_device)
         requests = {}
         for fields in layers[:depth]:
             if not fields:

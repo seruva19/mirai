@@ -179,11 +179,12 @@ class BackwardExpertOraclePrefetcher:
         index = int(layer_index)
 
         def hook(_module: nn.Module, _grad_output: tuple[torch.Tensor, ...]) -> None:
-            self._prefetch_for_backward(index)
+            device = next((t.device for t in _grad_output if t is not None), None) if self.budget_bytes else None
+            self._prefetch_for_backward(index, consumer_device=device)
 
         self._handles.append(module.register_full_backward_pre_hook(hook))
 
-    def _prefetch_for_backward(self, layer_index: int) -> None:
+    def _prefetch_for_backward(self, layer_index: int, *, consumer_device=None) -> None:
         if self.depth <= 0:
             return
         with self._lock:
@@ -197,7 +198,9 @@ class BackwardExpertOraclePrefetcher:
                     ids_set.update(ids)
         if self.budget_bytes:
             if bundles:
-                self.reader.warm_backward_layers(bundles, budget_bytes=self.budget_bytes, on_accept=self._accepted)
+                timing = ({"consumer_device": consumer_device}
+                          if getattr(self.reader, "backward_gemm_observer", None) is not None else {})
+                self.reader.warm_backward_layers(bundles, budget_bytes=self.budget_bytes, on_accept=self._accepted, **timing)
             return
         if not requests:
             return

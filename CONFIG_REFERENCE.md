@@ -7494,8 +7494,17 @@ under `[memory]` with a positive `packed_stream_backward_budget_mib` and
 `packed_stream_backward_oracle_depth` on a host-backed MAGI-2 stream.
 The host reader starts with one bundle, increases lookahead on late demand,
 and reduces it when unused evictions dominate. Completed payload throughput
-and intervals between offers bound the next byte allowance. One full group
+and time to the first expert projection bound the next byte allowance. One full group
 can be probed within the configured maximum and half-cache limit.
+
+The backward hook timestamps the offer for the nearest layer. The first
+matching grouped expert GEMM dispatch closes the sample. CUDA uses timing
+events on the consumer streams, while CPU uses a monotonic clock. The
+smoothed lead time is capped at twice the interval between offers. Each
+additional layer adds one interval. Until a sample completes, the reader
+uses the offer interval for the nearest layer too. This measures dispatch
+after weight preparation, including any stalls, so it cannot establish
+whether the transfer arrived on time.
 
 With CUDA segment prefetch, the reader samples the first active ring claim
 per field from the nearest bundle of the last two offers. It compares the
@@ -7514,7 +7523,10 @@ limits are `backward_warm_depth` and `backward_warm_budget_bytes`.
 device tensor bytes. `backward_gpu_lag_ms` sums positive time differences
 across fields, which may overlap. `backward_gpu_pending` counts outstanding
 samples and `backward_gpu_dropped` counts samples skipped at the 64-pair
-limit. Feedback is local to the reader and resets on invalidation.
+limit. `backward_first_gemm_ms` reports the smoothed lead time.
+`backward_first_gemm_samples`, `backward_first_gemm_pending` and
+`backward_first_gemm_dropped` report completed, outstanding and skipped
+dispatch samples. Feedback is local to the reader and resets on invalidation.
 
 ### `packed_stream_timestep_warmup_bins`
 

@@ -68,6 +68,7 @@ from mirai.core.models.magi2_preview.quantized_experts import (
     Magi2Nf4ExpertStore,
     Magi2PackedExpertStore,
     magi2_expert_store,
+    observe_expert_gemm,
     overlap_before_expert_checkpoint,
 )
 from mirai.core.moe.runtime.specs import (
@@ -1305,6 +1306,10 @@ class Magi2ExpertBranchPlan:
         return output.view(tokens, num_heads, d_head)
 
 
+def _observe_projection(store, rows):
+    observe_expert_gemm(store.store if isinstance(store, _ActiveExpertGroups) else store, rows)
+
+
 def _segment_schedule(segments, store, key=None):
     """Yield original output slots and execution neighbors in bounded windows."""
     base = store.store if isinstance(store, _ActiveExpertGroups) else store
@@ -1383,6 +1388,7 @@ def run_segmented_grouped_linear(
             local_offsets = (offsets[start:stop] - segment.row_start).contiguous()
             rows = x_sorted[segment.row_start : segment.row_stop]
             local_boundaries = _segment_boundaries(boundaries, segment)
+            _observe_projection(schedule_store, rows)
             outputs[index] = (
                 _grouped_linear_dx(rows, weight, local_offsets, backend, local_boundaries)
                 if transposed
@@ -1447,12 +1453,14 @@ def run_segmented_grouped_expert_mlp(
             with weight_lease(MAGI2_FUSED_GATE_UP, start, stop) as weight:
                 if prefetch is not None:
                     prefetch("W_down", start, stop)
+                _observe_projection(schedule_store, rows)
                 gate, up = _grouped_linear(rows, weight, local_offsets, backend, local_boundaries).chunk(2, dim=-1)
             del weight
         else:
             with weight_lease("W_gate", start, stop) as weight:
                 if prefetch is not None:
                     prefetch("W_up", start, stop)
+                _observe_projection(schedule_store, rows)
                 gate = _grouped_linear(rows, weight, local_offsets, backend, local_boundaries)
             del weight
             with weight_lease("W_up", start, stop) as weight:
@@ -1989,6 +1997,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                     w_gate_up = gate_lease.enter_context(_expert_weight_lease(store, MAGI2_FUSED_GATE_UP, start, stop, rows))
                     if prefetch is not None:
                         prefetch("W_down", start, stop)
+                    _observe_projection(store, rows)
                     gate, up = _grouped_linear(
                         rows, w_gate_up, local_offsets, ctx.forward_backend, local_boundaries,
                     ).chunk(2, dim=-1)
@@ -1996,6 +2005,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                     w_gate = gate_lease.enter_context(_expert_weight_lease(store, "W_gate", start, stop, rows))
                     if prefetch is not None:
                         prefetch("W_up", start, stop)
+                    _observe_projection(store, rows)
                     gate = _grouped_linear(rows, w_gate, local_offsets, ctx.forward_backend, local_boundaries)
                     w_up = up_lease.enter_context(_expert_weight_lease(store, "W_up", start, stop, rows))
                     if prefetch is not None:
@@ -2104,6 +2114,7 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
                 with _expert_weight_lease(store, MAGI2_FUSED_GATE_UP, start, stop, x_rows) as weight:
                     if prefetch is not None:
                         prefetch("W_down", start, stop)
+                    _observe_projection(store, x_rows)
                     gate, up = _segment_routed_projection(
                         x_rows, weight, local_offsets, gather_rows=local_rows,
                         max_group_rows=max_group_rows,
@@ -2113,6 +2124,7 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
                 with _expert_weight_lease(store, "W_gate", start, stop, x_rows) as weight:
                     if prefetch is not None:
                         prefetch("W_up", start, stop)
+                    _observe_projection(store, x_rows)
                     gate = _segment_routed_projection(
                         x_rows, weight, local_offsets, gather_rows=local_rows,
                         max_group_rows=max_group_rows,
@@ -2172,6 +2184,7 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
                     )
                     if prefetch is not None:
                         prefetch("W_down", start, stop)
+                    _observe_projection(store, x_rows)
                     gate, up = _segment_routed_projection(
                         x_rows, w_gate_up, local_offsets, gather_rows=local_rows,
                         max_group_rows=max_group_rows,
@@ -2180,6 +2193,7 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
                     w_gate = gate_lease.enter_context(_expert_weight_lease(store, "W_gate", start, stop, x_rows))
                     if prefetch is not None:
                         prefetch("W_up", start, stop)
+                    _observe_projection(store, x_rows)
                     gate = _segment_routed_projection(
                         x_rows, w_gate, local_offsets, gather_rows=local_rows,
                         max_group_rows=max_group_rows,
@@ -2602,6 +2616,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 with _expert_weight_lease(store, MAGI2_FUSED_GATE_UP, start, stop, x_rows) as w_gate_up:
                     if prefetch is not None:
                         prefetch("W_down", segment.group_start, segment.group_stop)
+                    _observe_projection(store, x_rows)
                     gate, up = _segment_routed_projection(
                         x_rows, w_gate_up, local_offsets, gather_rows=local_rows,
                         max_group_rows=max_group_rows,
@@ -2611,6 +2626,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 with _expert_weight_lease(store, "W_gate", start, stop, x_rows) as w_gate:
                     if prefetch is not None:
                         prefetch("W_up", segment.group_start, segment.group_stop)
+                    _observe_projection(store, x_rows)
                     gate = _segment_routed_projection(
                         x_rows, w_gate, local_offsets, gather_rows=local_rows,
                         max_group_rows=max_group_rows,

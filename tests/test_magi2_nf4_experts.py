@@ -2579,6 +2579,58 @@ def test_magi2_native_fp4_sm120_matches_decoded_operands(fmt) -> None:
     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.025)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("fmt,autograd", [("nf4", "segmented_recompute"), ("fp8", "standard")])
+def test_backward_oracle_records_first_expert_projection_once(tmp_path, device, fmt, autograd):
+    from mirai.core.moe.runtime.training_prefetch import BackwardExpertOraclePrefetcher
+
+    source = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32))
+    quantize_magi2_experts_in_place(source, quant_format=fmt)
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source, fuse_gate_up=fmt == "nf4")
+    module = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
+    stores = load_magi2_nf4_packed_state(
+        path, _container(module), blocksize=64, quant_format=fmt, range_read_backend="staged",
+        stream_cache_bytes=16 << 20, stream_adaptive_backward=True, stream_prefetch_depth=2,
+    )
+    store = stores["mlp.moe_mlp"]
+    view = store._packed_range_reader
+    plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+    backend = Magi2QuantizedGroupedMoEBackend(plan, expert_autograd=autograd)
+    rows = torch.randn(5, 2, module.d_head, device=device, requires_grad=True)
+    scores = torch.rand(2, 5, 2, device=device, requires_grad=True)
+    routes = torch.tensor([[[1, 0]] * 5, [[2, 0]] * 5], device=device)
+    with view.reader as reader:
+        next_layer = torch.nn.Identity()
+        oracle = BackwardExpertOraclePrefetcher(reader, depth=2, budget_bytes=1 << 20)
+        oracle.record(0, {view.prefix + name: [0, 1, 4, 6] for name in view if name.startswith("W_")})
+
+        def execute():
+            output = next_layer(backend.execute(module, rows, scores, routes))
+            loss = output.square().mean()
+            return output, loss, *torch.autograd.grad(loss, (rows, scores))
+
+        expected = execute()
+        assert reader.snapshot()["backward_first_gemm_samples"] == 0
+        oracle.register_layer(1, next_layer)
+        try:
+            actual = execute()
+        finally:
+            oracle.detach()
+        feedback = reader._cache._feedback
+        assert len(feedback.gemm_events) == int(device == "cuda")
+        assert feedback.gemm_count == int(device == "cpu")
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if device == "cuda":
+            torch.cuda.current_stream().synchronize()
+        stats = reader.snapshot()
+        assert stats["backward_first_gemm_samples"] == 1
+        assert stats["backward_first_gemm_ms"] > 0
+        assert stats["backward_first_gemm_pending"] == stats["backward_first_gemm_dropped"] == 0
+        reader.invalidate_cache()
+        assert reader.snapshot()["backward_first_gemm_samples"] == 0
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
 @pytest.mark.parametrize("fmt,access", [("fp8", "active_group_dequant"), ("nf4", "chunked_dequant")])

@@ -1795,6 +1795,36 @@ def test_gpu_feedback_failure_releases_claimed_transfer(failure):
     assert released == [1, 1]
 
 
+def test_backward_gemm_window_caps_lead_and_skips_unfinished_events():
+    from mirai.core.models.compressed_weights.packed.packed_stream_cache import _BackwardWindow
+
+    class Stamp:
+        done = False
+
+        def query(self):
+            return self.done
+
+        def elapsed_time(self, other):
+            assert self.done and other.done
+            return 250
+
+    feedback = _BackwardWindow()
+    feedback.rate = 100
+    feedback.plan(1, 512, 3)
+    start, end = Stamp(), Stamp()
+    feedback.gemm_events.append((start, end))
+    assert feedback.plan(2, 512, 3) == (1, 100)
+    start.done = end.done = True
+    assert feedback.plan(3, 512, 3) == (1, 25)
+    feedback.late = 64
+    assert feedback.plan(4, 512, 3) == (2, 125)
+    assert feedback.snapshot()["backward_first_gemm_samples"] == 1
+    feedback.observe_gemm(100)
+    assert feedback.plan(5, 512, 3) == (2, 131)
+    feedback.gemm_seconds = 20
+    assert feedback.plan(6, 512, 3) == (2, 300)
+
+
 def test_backward_gpu_feedback_uses_only_completed_pairs_and_preserves_eviction_priority():
     from mirai.core.models.compressed_weights.packed.packed_stream_cache import _BackwardWindow
 
