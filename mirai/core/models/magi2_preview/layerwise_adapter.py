@@ -121,6 +121,7 @@ class Magi2LayerwiseAdapter:
         self._oracle_depth = int(getattr(pipeline, "_packed_stream_backward_oracle_depth", 0))
         self._reuse_bytes = int(getattr(getattr(trainer.config, "training", None), "layerwise_packed_reuse_mib", 0)) << 20
         self._prefer_device = bool(getattr(getattr(trainer.config, "training", None), "layerwise_prefer_device_rows", False))
+        self._return_costs = tuple(getattr(getattr(trainer.config, "training", None), "layerwise_device_return_costs", ()))
         self.packed_reuse_hits = self.packed_reuse_bytes = 0
         self._window_budget = int(getattr(trainer.config.training, "layerwise_window_prefetch_mib", 0)) << 20
         self._history = None
@@ -639,7 +640,9 @@ class Magi2LayerwiseAdapter:
                 if self._reuse_bytes and not requests:
                     from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
 
-                    rows = leases.enter_context(reuse_packed_rows(self._reuse_bytes, prefer_device=self._prefer_device))
+                    rows = leases.enter_context(reuse_packed_rows(
+                        self._reuse_bytes, prefer_device=self._prefer_device, return_costs=self._return_costs,
+                    ))
                 if self._scoped_weight_borrow and active_experts is None:
                     forward_fields = {}
                     for view, name, _ in self._layer_fields(layer_idx, None):

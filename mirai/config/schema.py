@@ -552,6 +552,7 @@ class TrainingSection:
     layerwise_skip_frozen_prefix: bool = False
     layerwise_packed_reuse_mib: int = 0
     layerwise_prefer_device_rows: bool = False
+    layerwise_device_return_costs: list[float] = field(default_factory=list)
     layerwise_window_prefetch_mib: int = 0
     layerwise_window_prefetch_policy: str = "first_use"
     layerwise_window_page_costs: list[float] = field(default_factory=list)
@@ -1906,6 +1907,7 @@ class TrainingConfig:
             "layerwise_skip_frozen_prefix",
             "layerwise_packed_reuse_mib",
             "layerwise_prefer_device_rows",
+            "layerwise_device_return_costs",
             "layerwise_window_prefetch_mib",
             "layerwise_window_prefetch_policy",
             "layerwise_window_page_costs",
@@ -2127,6 +2129,15 @@ class TrainingConfig:
                               "and non-negative read and forecast ms for page_value only.")
         if type(prefer_device) is not bool or (prefer_device and not reuse_mib):
             raise ConfigError("training.layerwise_prefer_device_rows requires a boolean and positive packed reuse.")
+        return_costs = training_table.get("layerwise_device_return_costs", [])
+        if not isinstance(return_costs, list) or (return_costs and (
+            not prefer_device or len(return_costs) != 4 or any(
+                type(c) not in (int, float) or not math.isfinite(c) or c < 0 or (i < 2 and c == 0)
+                for i, c in enumerate(return_costs)
+            )
+        )):
+            raise ConfigError("training.layerwise_device_return_costs requires device preference, positive disk/D2H "
+                              "bytes per ms and nonnegative disk/D2H setup ms.")
         lookahead = training_table.get("layerwise_backward_lookahead", 1)
         if type(auto_window) is not bool or (auto_window and grad_accum_schedule != "layerwise"):
             raise ConfigError("training.layerwise_auto_window requires a boolean and layerwise accumulation when enabled.")
@@ -3911,6 +3922,7 @@ class TrainingConfig:
             layerwise_skip_frozen_prefix=skip_prefix,
             layerwise_packed_reuse_mib=reuse_mib,
             layerwise_prefer_device_rows=prefer_device,
+            layerwise_device_return_costs=[float(c) for c in return_costs],
             layerwise_window_prefetch_mib=window_prefetch,
             layerwise_window_prefetch_policy=window_policy,
             layerwise_window_page_costs=[float(c) for c in page_costs],

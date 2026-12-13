@@ -311,13 +311,43 @@ class PackedStreamOverlapTelemetry:
 class _LayerPackedRows:
     """Owned immutable field batches, scoped to one layer and consumer stream."""
 
-    def __init__(self, budget, *, prefer_device=False):
+    def __init__(self, budget, *, prefer_device=False, return_costs=()):
         self.remaining = budget
+        self.return_costs = return_costs
         self.device_leases = ExitStack() if prefer_device else None
         self.batches = {}
         self.owners = {}
         self.shared = {}
         self.hits = self.saved_bytes = 0
+
+    def _prefer_return(self, size):
+        disk_rate, d2h_rate, disk_setup, d2h_setup = self.return_costs
+        return d2h_setup + size / d2h_rate < disk_setup + size / disk_rate
+
+    def restore_host_run(self, reader, field, start, count, row_bytes):
+        """Only recover an entire contiguous miss from its ready producing stream."""
+        if not self._prefer_return(count * row_bytes):
+            return None
+        for key, owners in tuple(self.owners.items()):
+            epoch, fields, target, stream = key
+            if epoch is not reader._cache_epoch or stream is None or field not in fields:
+                continue
+            owner = owners.get(start)
+            if owner is None or torch.cuda.current_stream(target) != stream:
+                continue
+            _, positions, values = self.batches[key][owner]
+            offset = positions[start]
+            if any(positions.get(start + i) != offset + i for i in range(1, count)):
+                continue
+            value = values[fields.index(field)].narrow(0, offset, count)
+            if not value.is_contiguous() or value.numel() * value.element_size() != count * row_bytes:
+                continue
+            if torch.cuda.is_current_stream_capturing() or not stream.query():
+                return None
+            # No cache lock or outstanding producer work while waiting for D2H.
+            with torch.no_grad():
+                return value.cpu()
+        return None
 
     def _remember(self, reader, key, rows, owned, size):
         batches = self.batches.setdefault(key, [])
@@ -328,7 +358,9 @@ class _LayerPackedRows:
         if self.device_leases is not None and key[3] is not None and reader._cache_expert_slices:
             copies = tuple(
                 packed_stream_cache_key(field_name, (row,), access="slice")
-                for field_name in key[1] for row in positions
+                for field_name, tensor in zip(key[1], owned, strict=True)
+                if not self.return_costs or self._prefer_return(tensor.numel() * tensor.element_size() // len(rows))
+                for row in positions
             )
             self.device_leases.enter_context(reader._cache.device_copies(copies))
 
@@ -449,8 +481,8 @@ def layer_shared_tensor(source, *, device, dtype=None, reader=None):
 
 
 @contextmanager
-def reuse_packed_rows(capacity_bytes: int, *, prefer_device: bool = False):
-    cache = _LayerPackedRows(capacity_bytes, prefer_device=prefer_device)
+def reuse_packed_rows(capacity_bytes: int, *, prefer_device: bool = False, return_costs=()):
+    cache = _LayerPackedRows(capacity_bytes, prefer_device=prefer_device, return_costs=return_costs)
     try:
         with bind_packed_reuse(_layer_rows, cache):
             yield cache
@@ -1731,6 +1763,20 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         runs = self._bounded_runs(key, missing)
         if not runs:
             return
+        scope = _layer_rows.get()
+        if priority == "high" and scope is not None and scope.return_costs and len(runs) == 1:
+            start, count = runs[0]
+            restored = scope.restore_host_run(self, key, start, count, row_bytes)
+            if restored is not None:
+                with self._stats_lock:
+                    self._return_bytes = getattr(self, "_return_bytes", 0) + count * row_bytes
+                    self._return_ops = getattr(self, "_return_ops", 0) + 1
+                if self._cache.share_runs:
+                    yield start, restored
+                else:
+                    for offset, row in enumerate(restored):
+                        yield start + offset, row if count == 1 else row.clone()
+                return
         budget = _MAX_RANGE_BYTES
         if priority == "low":
             budget = min(budget, max(self._cache.capacity_bytes // 2, 1))
@@ -2303,6 +2349,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     int(shard.random_advice) for shard in self._shards.values()
                 ),
             }
+            if getattr(self, "_return_ops", 0):
+                snapshot.update(cache_d2h_return_bytes=self._return_bytes, cache_d2h_return_ops=self._return_ops)
             if getattr(self, "_ready_bypasses", 0):
                 snapshot["ready_segment_bypasses"] = self._ready_bypasses
             if self._replica_validation_bytes:

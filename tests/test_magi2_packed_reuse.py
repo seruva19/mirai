@@ -909,6 +909,45 @@ def test_device_copy_pressure_preserves_owned_cuda_data_and_cleans_up(tmp_path):
         assert reader.snapshot()["cache_displaced_reload_bytes"] == 32
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("case", ["fast", "tie", "slow", "busy", "other_stream", "invalidate", "partial"])
+def test_costed_device_returns_respect_ownership_and_readiness(tmp_path, monkeypatch, shared, case):
+    from contextlib import nullcontext
+
+    path = tmp_path / "device.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    save_file({"w": source}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=64, cache_expert_slices=True, share_host_runs=shared,
+    ) as reader:
+        adapter, _ = _adapter(reader, "cuda")
+        adapter._reuse_bytes = 64
+        adapter._prefer_device = True
+        adapter._return_costs = (1, {"tie": 1, "slow": 0.5}.get(case, 2), 0, 0)
+        adapter._scoped_weight_borrow = False
+        with adapter.enter_layer_residency(2):
+            with reader.borrow_packed_fields(["w"], [1, 2], device="cuda") as values:
+                assert torch.equal(values[0].cpu(), source[[1, 2]])
+            assert reader.snapshot().get("cache_scoped_device_rows", 0) == (0 if case in {"tie", "slow"} else 2)
+            reader.get_slices_to_device("w", [4, 5], device="cpu")
+            assert not reader._cache.contains(("slice", "w", (1,)))
+            if case == "invalidate":
+                reader.invalidate_cache()
+            if case == "busy":
+                monkeypatch.setattr(torch.cuda.Stream, "query", lambda _: False)
+            rows = [2, 3] if case == "partial" else [1, 2]
+            before = reader.snapshot()["read_bytes"]
+            with torch.cuda.stream(torch.cuda.Stream()) if case == "other_stream" else nullcontext():
+                actual = reader.get_slices_to_device("w", rows, device="cpu")
+            assert torch.equal(actual, source[rows])
+            stats = reader.snapshot()
+            assert stats["read_bytes"] - before == (0 if case == "fast" else 64)
+            assert stats.get("cache_d2h_return_bytes", 0) == (64 if case == "fast" else 0)
+            assert stats.get("cache_d2h_return_ops", 0) == int(case == "fast")
+        assert reader.snapshot().get("cache_scoped_device_rows", 0) == 0
+
+
 def test_host_limit_respects_active_users_and_restores_ceiling():
     keys = [("slice", "w", (i,)) for i in range(3)]
     cache = PackedStreamHostCache(3)

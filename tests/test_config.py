@@ -2319,6 +2319,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(defaults.training.layerwise_boundary_budget_gib, 0.0)
         self.assertEqual(defaults.training.layerwise_joint_host_budget_gib, 0.0)
         self.assertFalse(defaults.training.layerwise_prefer_device_rows)
+        self.assertEqual(defaults.training.layerwise_device_return_costs, [])
         self.assertEqual(defaults.training.layerwise_window_prefetch_mib, 0)
         self.assertFalse(defaults.training.layerwise_boundary_prefetch)
         self.assertEqual(defaults.training.layerwise_vram_tail_layers, 0)
@@ -2345,6 +2346,7 @@ class ConfigTests(unittest.TestCase):
                     "layerwise_joint_host_budget_gib": 2.5,
                     "layerwise_packed_reuse_mib": 16,
                     "layerwise_prefer_device_rows": True,
+                    "layerwise_device_return_costs": [100, 500, 0, 0.01],
                     "layerwise_window_prefetch_mib": 8,
                     "layerwise_window_prefetch_policy": "physical",
                     "layerwise_boundary_prefetch": True,
@@ -2366,6 +2368,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.training.layerwise_boundary_budget_gib, 1.0)
         self.assertEqual(cfg.training.layerwise_joint_host_budget_gib, 2.5)
         self.assertTrue(cfg.training.layerwise_prefer_device_rows)
+        self.assertEqual(cfg.training.layerwise_device_return_costs, [100, 500, 0, 0.01])
         self.assertEqual(cfg.training.layerwise_window_prefetch_mib, 8)
         self.assertEqual(cfg.training.layerwise_window_prefetch_policy, "physical")
         self.assertTrue(cfg.training.layerwise_boundary_prefetch)
@@ -2438,6 +2441,10 @@ class ConfigTests(unittest.TestCase):
             ({"layerwise_skip_frozen_prefix": 1}, "layerwise_skip_frozen_prefix"),
             ({"layerwise_packed_reuse_mib": True}, "layerwise_packed_reuse_mib"),
             ({"layerwise_prefer_device_rows": 1}, "layerwise_prefer_device_rows"),
+            ({"layerwise_device_return_costs": [1, 2, 0, 0]}, "layerwise_device_return_costs"),
+            *[({"grad_accum_schedule": "layerwise", "layerwise_prefer_device_rows": True,
+                "layerwise_packed_reuse_mib": 1, "layerwise_device_return_costs": invalid},
+               "layerwise_device_return_costs") for invalid in (False, [1], [1, 0, 0, 0], [1, 2, -1, 0], [1, 2, 0, math.nan])],
             ({"layerwise_window_prefetch_mib": 1}, "layerwise_window_prefetch_mib"),
             ({"layerwise_window_prefetch_policy": "mass"}, "layerwise_window_prefetch_policy"),
             ({"layerwise_window_prefetch_policy": []}, "layerwise_window_prefetch_policy"),

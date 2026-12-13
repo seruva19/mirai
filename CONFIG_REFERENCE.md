@@ -3554,6 +3554,21 @@ exempts rows fetched again from preferential eviction. Compare
 reader snapshot. These count tensor storage and the first return observed
 within that history. Measure total storage reads and step time separately.
 
+### `layerwise_device_return_costs`
+
+Default `[]` (disabled). Requires `layerwise_prefer_device_rows`. Supply
+four numbers in order, disk bytes/ms, device-to-host bytes/ms, disk setup
+ms and device-to-host setup ms. Rates must be positive and setup times
+nonnegative. Calibrate for the active storage and pageable host destination.
+Only favor displacing a device duplicate when returning a row costs less
+than reading it. On a host miss, compare setup plus bytes divided by rate
+again for the entire run. A single contiguous run can return synchronously
+from an owned batch on the same idle CUDA stream within the layer. Ties,
+partial coverage, busy streams and changed cache generations retain normal
+storage reads. Monitor `cache_d2h_return_ops` and `cache_d2h_return_bytes`
+when present. The displaced reload counter includes returns from either
+source. No copy is scheduled solely because a layer is ending.
+
 ### `layerwise_packed_reuse_mib`
 
 Integer MiB, default `0` (disabled). In layerwise `stream_disk` mode, keep

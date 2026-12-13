@@ -631,6 +631,10 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   `family_params.expert_pinned_staging_gib` (`0..6`), and experimental
   `family_params.expert_prefetch_lookahead` (`1` or `2` future layers via
   sampled residual routing; requires host-backed stream + positive cache).
+  With layerwise device row preference, optional
+  `training.layerwise_device_return_costs` compares measured disk and D2H
+  costs before restoring eligible host misses from an idle CUDA stream.
+  This applies only while a layer still owns the packed rows.
   Linux synthetic storage probe (no checkpoint required; `--packed-stream-backend gds`
   requires a CUDA GDS host; depth `0` measures demand-only):
   ```bash
