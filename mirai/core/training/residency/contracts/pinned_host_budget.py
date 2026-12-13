@@ -11,6 +11,7 @@ CPU tests enforce budget invariants. CUDA tests check transfer and gradient pari
 
 from __future__ import annotations
 
+import os
 import types
 import threading
 import unittest
@@ -35,21 +36,51 @@ _GIB = 1024**3
 
 
 class CudaBatchCopyTests(unittest.TestCase):
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "requires CUDA")
+    def test_write_combined_slot_lifetime_and_transfers(self):
+        from mirai.core.training.residency import tensor_residency as tr
+
+        for batched in ("0", "1"):
+            with mock.patch.dict(os.environ, MIRAI_CUDA_WRITE_COMBINED="1", MIRAI_CUDA_BATCH_COPY=batched), \
+                    mock.patch.object(tr, "_release_host_slot", wraps=tr._release_host_slot) as free:
+                pool = tr.PinnedHostStagingPool(3 * 4096)
+                self.assertTrue(pool.write_combined)
+                self.assertEqual(pool.pinned_bytes, 12288)
+                self.assertTrue(all(slot.is_pinned() for slot in pool._buffers))
+                view = pool._buffers[0][32:64]
+                stream = torch.cuda.Stream()
+                try:
+                    with torch.cuda.stream(stream):
+                        src = torch.arange(9001, dtype=torch.int32)
+                        dst, = pool.copy_to_device([src], device="cuda", stream=stream)
+                        aligned = torch.empty(8192, dtype=torch.uint8, device="cuda")
+
+                        def fill(buffer, offset):
+                            buffer[:] = bytes([offset // 4096 + 1]) * len(buffer)
+
+                        self.assertEqual(pool.read_aligned_into(aligned, fill, alignment=4096, stream=stream), 2)
+                        self.assertEqual(free.call_count, 0)
+                finally:
+                    pool.close()
+                self.assertEqual(free.call_count, 2)
+                del view
+                self.assertEqual(free.call_count, 3)
+                self.assertTrue(torch.equal(src, dst.cpu()))
+                self.assertEqual(aligned.cpu().tolist(), [1] * 4096 + [2] * 4096)
+
     def test_driver_resolution_is_opt_in(self):
-        import os
         from mirai.core.training.residency import tensor_residency as tr
 
         with mock.patch.dict(os.environ, MIRAI_CUDA_BATCH_COPY="bad"):
             with self.assertRaisesRegex(ValueError, "MIRAI_CUDA_BATCH_COPY"):
                 tr.PinnedHostStagingPool(1024)
-        with mock.patch.dict(os.environ, MIRAI_CUDA_BATCH_COPY="0"), mock.patch.object(
+        with mock.patch.dict(os.environ, MIRAI_CUDA_BATCH_COPY="0", MIRAI_CUDA_WRITE_COMBINED="0"), mock.patch.object(
             tr, "_cuda_batch_copy", side_effect=AssertionError,
         ), mock.patch.object(tr.torch, "empty", return_value=None):
             tr.PinnedHostStagingPool(1024).close()
 
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "requires CUDA")
     def test_cuda_batch_copy_multiple_waves_and_alias_order(self):
-        import os
         from mirai.core.training.residency import tensor_residency as tr
 
         with mock.patch.dict(os.environ, MIRAI_CUDA_BATCH_COPY="1"):
@@ -353,6 +384,7 @@ class PinAmountIsNumericallyInvariantTests(unittest.TestCase):
                 value, pinned.module.state_dict()[key], rtol=0, atol=0
             )
 
+    @mock.patch.dict(os.environ, MIRAI_CUDA_WRITE_COMBINED="0", MIRAI_CUDA_BATCH_COPY="0")
     def test_staging_ring_reuses_slots_after_transfer_events(self) -> None:
         from mirai.core.training.residency.tensor_residency import PinnedHostStagingPool
 

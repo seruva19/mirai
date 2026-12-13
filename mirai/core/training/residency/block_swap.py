@@ -526,6 +526,9 @@ class BlockSwapManager:
             "ring_buffer_bytes": (
                 0 if self._flat_ring is None else self._flat_ring.ring_buffer_bytes
             ),
+            "h2d_batch_submissions": getattr(self._host_staging_pool, "batch_submissions", 0),
+            "h2d_batched_chunks": getattr(self._host_staging_pool, "batched_chunks", 0),
+            "h2d_write_combined": getattr(self._host_staging_pool, "write_combined", False),
             "host_staging_pinned_bytes": (
                 0 if self._host_staging_pool is None else self._host_staging_pool.pinned_bytes
             ),

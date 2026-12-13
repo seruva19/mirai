@@ -2482,6 +2482,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 "h2d_ops": int(self._h2d_ops),
                 "h2d_batch_submissions": getattr(self._staging_pool, "batch_submissions", 0),
                 "h2d_batched_chunks": getattr(self._staging_pool, "batched_chunks", 0),
+                "h2d_write_combined": getattr(self._staging_pool, "write_combined", False),
                 "h2d_bytes": int(self._h2d_bytes),
                 "batch_requests": int(self._batch_requests),
                 "requested_slices": int(self._requested_slices),

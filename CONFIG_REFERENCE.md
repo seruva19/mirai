@@ -8346,6 +8346,13 @@ For packed streams inspect `h2d_batch_submissions` and `h2d_batched_chunks`.
 `h2d_ops` still counts physical chunks. Compare step time and CPU wait
 against ordinary staging at an identical pin budget.
 
+Experimental `MIRAI_CUDA_WRITE_COMBINED=1` (default 0) uses CUDA
+write-combined host allocations for the same bounded H2D slots. These
+are temporary upload buffers only. CPU-readable weights, caches and D2H
+outputs retain their current storage. Inspect `h2d_write_combined` and
+compare CPU staging and H2D time independently on the target machine.
+An allocation failure is reported to the staging pool caller.
+
 `routed_experts` transfers the current block's provider-defined expert region while attention runs. Attention, shared experts, and dense blocks stay resident. It requires provider support and async CUDA block swapping with RAM backing.
 
 ---

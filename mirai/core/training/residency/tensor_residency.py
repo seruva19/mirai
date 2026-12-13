@@ -38,6 +38,45 @@ def _align_up(value: int, alignment: int = _COALESCED_ALIGNMENT) -> int:
     return ((int(value) + alignment - 1) // alignment) * alignment
 
 
+def _release_host_slot(free, address, events, index, device):
+    # A tensor view may outlive its pool. Explicit close drains all events
+    # before clearing the list. Otherwise wait for this slot's last DMA.
+    with torch.cuda.device(device):
+        if events and events[index] is not None:
+            events[index].synchronize()
+        status = free(address)
+        if status:
+            raise RuntimeError(f"cuMemFreeHost failed with CUDA error {status}.")
+
+
+def _write_combined_slot(capacity, events, index):
+    import ctypes as ct
+    import weakref
+
+    device = torch.cuda.current_device()
+    # Establish the primary context even if this is the first CUDA allocation.
+    torch.empty(0, device=device)
+    driver = ct.WinDLL("nvcuda.dll") if os.name == "nt" else ct.CDLL("libcuda.so.1")
+    allocate = driver.cuMemHostAlloc
+    allocate.argtypes = [ct.POINTER(ct.c_void_p), ct.c_size_t, ct.c_uint]
+    allocate.restype = ct.c_int
+    free = driver.cuMemFreeHost
+    free.argtypes = [ct.c_void_p]
+    free.restype = ct.c_int
+    address = ct.c_void_p()
+    status = allocate(ct.byref(address), capacity, 4)  # CU_MEMHOSTALLOC_WRITECOMBINED
+    if status:
+        raise RuntimeError(f"cuMemHostAlloc failed with CUDA error {status}.")
+    try:
+        owner = (ct.c_ubyte * capacity).from_address(address.value)
+        release = weakref.finalize(owner, _release_host_slot, free, address, events, index, device)
+    except BaseException:
+        free(address)
+        raise
+    release.atexit = False
+    return torch.frombuffer(owner, dtype=torch.uint8)
+
+
 def _cuda_batch_copy():
     """Resolve the CUDA 12.8 driver ABI, including its failing-index output."""
     import ctypes as ct
@@ -93,11 +132,16 @@ class PinnedHostStagingPool:
         # The CUDA host allocator can round each allocation up to a power of
         # two. Size each slot accordingly before applying the aggregate cap.
         capacity = 1 << ((int(budget_bytes) // slots).bit_length() - 1)
-        self._buffers = [
-            torch.empty(capacity, dtype=torch.uint8, device="cpu", pin_memory=True)
-            for _ in range(slots)
-        ]
+        wc = os.environ.get("MIRAI_CUDA_WRITE_COMBINED", "0")
+        if wc not in {"0", "1"}:
+            raise ValueError("MIRAI_CUDA_WRITE_COMBINED must be 0 or 1.")
+        self.write_combined = wc == "1"
         self._events = [None] * slots
+        self._buffers = [
+            _write_combined_slot(capacity, self._events, slot) if self.write_combined else
+            torch.empty(capacity, dtype=torch.uint8, device="cpu", pin_memory=True)
+            for slot in range(slots)
+        ]
         self._next_slot = 0
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mirai-host-staging")
 
