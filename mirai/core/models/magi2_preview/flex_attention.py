@@ -43,9 +43,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
+
+if TYPE_CHECKING:
+    from .tiled_attention import Magi2TiledAttentionBackend
 
 from mirai.core.models.attention_backends import (
     VSQA_BACKENDS,
@@ -499,7 +502,8 @@ def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend
 
 
 def attach_flex_attention_backend(
-    transformer: Any, backend: Magi2FlexAttentionBackend | Magi2Flash4AttentionBackend | Magi2LowBitAttentionBackend | None
+    transformer: Any,
+    backend: Magi2FlexAttentionBackend | Magi2Flash4AttentionBackend | Magi2LowBitAttentionBackend | Magi2TiledAttentionBackend | None,
 ) -> int:
     """Bind (or clear) the attention execution seam on every vendored module."""
     from mirai.vendors.magi2_preview.model.magi2_preview import Attention

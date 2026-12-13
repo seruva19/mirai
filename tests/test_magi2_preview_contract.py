@@ -512,6 +512,13 @@ def test_magi2_provider_is_native_sparse_moe() -> None:
     assert provider.supports_batched_cfg_inference()
     assert provider.require_pipeline_type().__name__ == "Magi2PreviewPipeline"
     assert provider.validate_family_params({"audio_tokens": 1}) == []
+    for tile in (0, 1, 128, 1024):
+        assert provider.validate_family_params({"attention_tile_size": tile}) == []
+    for tile in (True, -1, 1025, 64.0):
+        assert provider.validate_family_params({"attention_tile_size": tile})
+    assert provider.validate_family_params({
+        "attention_tile_size": 128, "sampler_graph": "required", "sampler_graph_pinned_gib": 1,
+    })
     assert provider.validate_family_params({"expert_lora_overlap": True}) == []
     assert provider.validate_family_params({"expert_lora_overlap": 1})
     assert provider.validate_family_params({"expert_lora_padding_percent": 1})

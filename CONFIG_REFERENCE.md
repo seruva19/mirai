@@ -7312,6 +7312,16 @@ independent adapter work with frozen projection reads in the grouped path.
 Use standard or segmented recompute autograd without relay, packed backward,
 activation quantization, paged graphs or a captured compute island.
 
+MAGI-2 Preview `family_params.attention_tile_size` (integer 0–1024, default 0)
+selects tiled attention for the base transformer when positive. Requires
+`model.attention_backend = "auto"`, sampler graph off and dense attention.
+Both query and key blocks use this many tokens. The implementation uses
+FP32 online softmax, document boundaries, grouped queries, softcap and
+trainable sinks. First-order backward recomputes probabilities from saved
+outputs and log normalizers. Smaller blocks reduce score storage and increase
+K/V reads and kernel launches. CUDA offsets are copied to the host. Compare
+loss and gradients as reduction order can change rounding.
+
 For routed MAGI-2 Preview LoRA, experimental `family_params.expert_lora_group_size`
 accepts `0` (default, disabled) or an integer from `2` to `32`. The limit
 counts nonempty experts. Consecutive experts with equal token counts and

@@ -37,6 +37,41 @@ from mirai.vendors.magi2_preview.model.magi2_preview import (
 CU_SEQLENS = torch.tensor([0, 5, 12], dtype=torch.int32)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("softcap", [0.0, 1.75])
+@pytest.mark.parametrize("sinks", [0, 3])
+@pytest.mark.parametrize("kv_heads", [2, 4])
+def test_tiled_packed_attention_forward_and_backward(device, softcap, sinks, kv_heads):
+    from mirai.core.models.magi2_preview.tiled_attention import Magi2TiledAttentionBackend
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(23)
+    q, k, v = [
+        torch.randn(1, n, h, 8, device=device, requires_grad=True)
+        for n, h in ((12, 4), (13, kv_heads), (13, kv_heads))
+    ]
+    sink = torch.randn(sinks, 4, device=device, requires_grad=True) if sinks else None
+    options = dict(
+        cu_seqlens_q=torch.tensor([0, 5, 5, 12], device=device),
+        cu_seqlens_k=torch.tensor([0, 7, 8, 13], device=device),
+        softcap=softcap, sink=sink,
+    )
+    inputs = (q, k, v, sink) if sinks else (q, k, v)
+    reference = _torch_varlen_attention_with_sink(
+        q, k.repeat_interleave(4 // kv_heads, dim=2), v.repeat_interleave(4 // kv_heads, dim=2), **options,
+    )
+    upstream = torch.randn_like(reference)
+    expected = torch.autograd.grad(reference, inputs, upstream)
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t.shape) or t, lambda t: t):
+        actual = Magi2TiledAttentionBackend(3).execute(q, k, v, **options)
+    assert all(len(shape) < 3 or shape[-1] == 8 for shape in saved)
+    torch.testing.assert_close(actual, reference, rtol=2e-5, atol=2e-6)
+    for result, target in zip(torch.autograd.grad(actual, inputs, upstream), expected, strict=True):
+        torch.testing.assert_close(result, target, rtol=3e-5, atol=3e-6)
+
+
 @pytest.fixture(scope="module")
 def flex_grad_device() -> torch.device:
     cpu = torch.device("cpu")
@@ -671,6 +706,74 @@ def test_attached_backend_is_used_in_grad_mode_and_absence_is_the_reference(flex
     unrouted.square().mean().backward()
     for value, reference in zip(inputs, references):
         torch.testing.assert_close(value.grad, reference.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_tiled_packed_traffic_counts_nonempty_document_tiles():
+    from mirai.core.models.magi2_preview.tiled_attention import Magi2TiledAttentionBackend
+
+    q = torch.empty(1, 7, 4, 8)
+    k = torch.empty(1, 10, 2, 8, dtype=torch.bfloat16)
+    backend = Magi2TiledAttentionBackend(3)
+    cost = backend.estimate_traffic(
+        q, k, k, cu_seqlens_q=torch.tensor([0, 5, 5, 7]), cu_seqlens_k=torch.tensor([0, 4, 9, 10]),
+    )
+    assert cost == dict(
+        tiles_per_pass=5, kv_read_bytes_per_pass=9 * 64, kv_reread_bytes_per_pass=4 * 64,
+        largest_score_tile_bytes=4 * 4 * 3 * 3, saved_output_and_lse_bytes=4 * 7 * 4 * 9,
+    )
+    for bad in ([1, 7], [0, 5, 3, 7], [0, 6], [0, 1, 7]):
+        with pytest.raises(ValueError):
+            backend.execute(q, k, k, cu_seqlens_q=torch.tensor(bad), cu_seqlens_k=torch.tensor([0, 10]),
+                            softcap=0, sink=None)
+
+
+def test_tiled_packed_pipeline_selection():
+    from types import SimpleNamespace
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+    from mirai.core.models.magi2_preview.tiled_attention import Magi2TiledAttentionBackend
+
+    pipe = object.__new__(Magi2PreviewPipeline)
+    pipe.model_config = SimpleNamespace(attention_backend="auto")
+    module = _attention_stub()
+    pipe._attention_tile_size = 64
+    pipe._configure_attention_backend(module)
+    assert module._mirai_attention_backend == Magi2TiledAttentionBackend(64)
+    with pytest.raises(ValueError, match="attention_tile_size"):
+        pipe.configure_sparse_attention(SimpleNamespace(mode="basa"))
+    pipe.model_config.attention_backend = "flex"
+    with pytest.raises(ValueError, match="attention_tile_size"):
+        pipe._configure_attention_backend(module)
+    pipe.model_config.attention_backend = "auto"
+    pipe._sampler_graph_mode = "required"
+    with pytest.raises(ValueError, match="attention_tile_size"):
+        pipe._configure_attention_backend(module)
+    pipe._attention_tile_size = 0
+    pipe._configure_attention_backend(module)
+    assert module._mirai_attention_backend is None
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_tiled_packed_autocast_empty_keys_and_large_sink(device):
+    from mirai.core.models.magi2_preview.tiled_attention import Magi2TiledAttentionBackend
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(101)
+    q, k, v = [
+        torch.randn(1, n, 2, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
+        for n in (10, 7, 7)
+    ]
+    sink = torch.tensor([[1000., -3.], [999., 2.]], device=device, requires_grad=True)
+    options = dict(cu_seqlens_q=torch.tensor([0, 3, 10]), cu_seqlens_k=torch.tensor([0, 0, 7]),
+                   softcap=1.5, sink=sink)
+    reference = _torch_varlen_attention_with_sink(q, k, v, **options)
+    with torch.autocast(device, dtype=torch.bfloat16):
+        actual = Magi2TiledAttentionBackend(4).execute(q, k, v, **options)
+    assert actual.dtype == reference.dtype and not actual[:3].count_nonzero()
+    torch.testing.assert_close(actual, reference)
+    grads = [torch.autograd.grad(out.float().square().mean(), (q, k, v, sink)) for out in (actual, reference)]
+    for result, target in zip(*grads, strict=True):
+        torch.testing.assert_close(result, target, atol=1e-6, rtol=0.01)
 
 
 def test_attachment_covers_every_attention_module_and_clears_back_to_default() -> None:

@@ -279,6 +279,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         return sample_magi2_rhymeflow(self, **kwargs)
 
     def configure_sparse_attention(self, policy) -> None:
+        if getattr(self, "_attention_tile_size", 0):
+            raise ValueError("MAGI-2 sparse attention conflicts with attention_tile_size.")
         if policy.mode == "basa":
             from mirai.core.models.magi2_preview.basa import bind_magi2_basa
             bind_magi2_basa(self.transformer, policy)
@@ -431,6 +433,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if type(self._paged_graph_input_workspace_pages) is not int or self._paged_graph_input_workspace_pages < 0:
             raise ValueError("MAGI-2 paged_graph_input_workspace_pages must be a non-negative integer.")
         self._sampler_graph_mode = family.get("sampler_graph", "off")
+        self._attention_tile_size = family.get("attention_tile_size", 0)
+        if type(self._attention_tile_size) is not int or not 0 <= self._attention_tile_size <= 1024:
+            raise ValueError("MAGI-2 attention_tile_size must be an integer in [0, 1024].")
         graph_pinned_gib = family.get("sampler_graph_pinned_gib", 0.0)
         if self._sampler_graph_mode not in ("off", "required"):
             raise ValueError("MAGI-2 sampler_graph must be 'off' or 'required'.")
@@ -1066,6 +1071,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         )
 
         requested = str(getattr(self.model_config, "attention_backend", "auto")).strip().lower()
+        tile_size = getattr(self, "_attention_tile_size", 0)
+        if tile_size:
+            from .tiled_attention import Magi2TiledAttentionBackend
+
+            if requested != "auto" or getattr(self, "_sampler_graph_mode", "off") != "off":
+                raise ValueError("MAGI-2 attention_tile_size requires auto attention and sampler_graph off.")
+            attach_flex_attention_backend(transformer, Magi2TiledAttentionBackend(tile_size))
+            return
         if requested in {"sage", "sage2", "flashinfer_nvfp4_sm120"}:
             raise ValueError("MAGI-2 attention requires sink logits, which the selected backend does not support.")
         backend = resolve_magi2_flex_attention(self.model_config)
@@ -3609,6 +3622,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_persistent_packed",
         "expert_packed_graph_cache_size",
         "sampler_graph",
+        "attention_tile_size",
         "sampler_graph_pinned_gib",
         "paged_graph_input_workspace_pages",
         "expert_nvfp4_native_layout",
@@ -3745,6 +3759,11 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         if type(graph_input_pages) is not int or graph_input_pages < 0:
             errors.append("MAGI-2 paged_graph_input_workspace_pages must be a non-negative integer.")
         graph_mode = params.get("sampler_graph", "off")
+        tile_size = params.get("attention_tile_size", 0)
+        if type(tile_size) is not int or not 0 <= tile_size <= 1024:
+            errors.append("MAGI-2 attention_tile_size must be an integer in [0, 1024].")
+        elif tile_size and graph_mode != "off":
+            errors.append("MAGI-2 attention_tile_size requires sampler_graph off.")
         graph_pinned = params.get("sampler_graph_pinned_gib", 0.0)
         if graph_mode not in ("off", "required"):
             errors.append("MAGI-2 sampler_graph must be 'off' or 'required'.")
