@@ -7598,6 +7598,12 @@ On an exclusively available CUDA GPU, run `MIRAI_ENABLE_CUDA_PROBE=1 python -m p
 
 Builds MoE group-offset tables on the compute device and uses one asynchronous pinned device-to-host boundary prefetch per layer. `false` preserves host-owned offset assembly. Routing, expert ordering, tensor values, and gradients are unchanged; execution owners reject unsupported backends or devices.
 
+On CUDA the histogram has a fixed group count. MAGI-2 streamed active
+experts share one host list of physical IDs and one compact device vector
+of row ends across projections. Even without early boundary prefetch,
+streamed active groups and segmented `bmm` reuse a single boundary copy
+for the routed call instead of reading back each segment.
+
 ### `moe_dispatch`
 
 - **Type:** str

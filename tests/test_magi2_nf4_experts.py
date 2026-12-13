@@ -2631,6 +2631,24 @@ def test_backward_oracle_records_first_expert_projection_once(tmp_path, device, 
         assert reader.snapshot()["backward_first_gemm_samples"] == 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("ids", [[], [3, 3, 3], [0, 0, 1, 4, 4, 4, 6]])
+def test_active_group_descriptor_compacts_once_without_dynamic_cuda_shapes(ids, monkeypatch):
+    indices = torch.tensor(ids, dtype=torch.int64, device="cuda")
+    expected = torch.bincount(indices.cpu(), minlength=8)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "bincount", lambda *a, **k: pytest.fail("dynamic CUDA histogram"))
+        patch.setattr(torch.Tensor, "nonzero", lambda *a, **k: pytest.fail("dynamic CUDA nonzero"))
+        table = grouped_moe.build_device_group_offsets(indices, 8)
+        active = table.active_layout()
+        assert table.active_layout() is active and table.host_sync_count == 1
+    physical, ends, boundaries = active
+    assert physical.device.type == "cpu" and ends.is_cuda
+    assert physical.tolist() == expected.nonzero().flatten().tolist()
+    assert ends.tolist() == expected[expected > 0].cumsum(0).tolist()
+    assert boundaries == [0, *ends.tolist()]
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
 @pytest.mark.parametrize("fmt,access", [("fp8", "active_group_dequant"), ("nf4", "chunked_dequant")])
@@ -2661,6 +2679,7 @@ def test_ready_segments_restore_native_output_and_backward_order(tmp_path, monke
 
     def observe(key, start, stop, **kwargs):
         ids = kwargs.get("group_ids")
+        assert ids is None or ids.device.type == "cpu"
         visited.append(start if ids is None else int(ids[start]))
         return borrow(key, start, stop, **kwargs)
 
@@ -2700,6 +2719,19 @@ def test_ready_segments_restore_native_output_and_backward_order(tmp_path, monke
         else:
             expected = execute(0)
         assert "ready_segment_bypasses" not in reader.snapshot()
+        if device == "cuda":
+            monkeypatch.setattr(grouped_moe, "_grouped_boundaries",
+                                lambda *_: pytest.fail("per-segment boundary synchronization"))
+            syncs = []
+            host = grouped_moe.DeviceGroupOffsetTable.host_boundaries
+
+            def counted(table):
+                before = table.host_sync_count
+                result = host(table)
+                syncs.append(table.host_sync_count - before)
+                return result
+
+            monkeypatch.setattr(grouped_moe.DeviceGroupOffsetTable, "host_boundaries", counted)
         if device == "cpu":
             import threading
 
@@ -2725,6 +2757,8 @@ def test_ready_segments_restore_native_output_and_backward_order(tmp_path, monke
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
         if device == "cpu":
             assert completed.is_set()
+        else:
+            assert sum(syncs) == 1
         assert reader.snapshot()["ready_segment_bypasses"] >= 4
 
 

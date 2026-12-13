@@ -233,6 +233,7 @@ class DeviceGroupOffsetTable:
     _host_event: torch.cuda.Event | None = dataclass_field(default=None, init=False, repr=False)
     _boundaries: list[int] | None = dataclass_field(default=None, init=False, repr=False)
     _shared_copy: tuple[DeviceGroupOffsetTable, int] | None = dataclass_field(default=None, init=False, repr=False)
+    _active: tuple[torch.Tensor, torch.Tensor, list[int]] | None = dataclass_field(default=None, init=False, repr=False)
 
     @property
     def tile_to_expert(self) -> torch.Tensor:
@@ -280,6 +281,25 @@ class DeviceGroupOffsetTable:
             self._boundaries = [0, *source.to(torch.int64).tolist()]
         return self._boundaries
 
+    def active_layout(self) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+        """Share one physical row list and compact device vector across all projections."""
+        if self._active is None:
+            offsets = self.offsets
+            self.start_host_boundary_copy()
+            if offsets.is_cuda:
+                # Fixed-size compaction avoids dynamic nonzero and a round trip
+                # of the active group IDs. Slot zero absorbs leading empties.
+                active = offsets.diff(prepend=offsets.new_zeros(1)).ne(0)
+                slots = active.cumsum(0, dtype=torch.long)
+                compact = offsets.new_zeros(offsets.numel() + 1)
+                compact.scatter_add_(0, slots, offsets * active)
+            boundaries = self.host_boundaries()
+            groups = [i for i in range(len(boundaries) - 1) if boundaries[i] < boundaries[i + 1]]
+            ids = torch.tensor(groups, dtype=torch.long, device="cpu")
+            ends = compact[1:1 + len(groups)] if offsets.is_cuda else offsets.index_select(0, ids)
+            self._active = ids, ends, [0, *(boundaries[i + 1] for i in groups)]
+        return self._active
+
 
 def _group_tiles(counts: torch.Tensor, tile_size: int) -> torch.Tensor:
     if tile_size <= 0:
@@ -294,7 +314,13 @@ def build_device_group_offsets(
 ) -> DeviceGroupOffsetTable:
     if tile_size <= 0:
         raise ValueError("Expert tile size must be positive.")
-    counts = torch.bincount(group_indices.reshape(-1), minlength=int(num_groups))
+    if group_indices.is_cuda:
+        # CUDA bincount checks the maximum ID on the host even with minlength.
+        ids = group_indices.reshape(-1).long()
+        counts = ids.new_zeros(int(num_groups))
+        counts.scatter_add_(0, ids, torch.ones_like(ids))
+    else:
+        counts = torch.bincount(group_indices.reshape(-1), minlength=int(num_groups))
     return DeviceGroupOffsetTable(counts.cumsum(0, dtype=torch.int32), None, _counts=counts, _tile_size=tile_size)
 
 
@@ -1497,6 +1523,7 @@ def run_segmented_grouped_expert_mlp(
 class _ActiveExpertGroups:
     store: Magi2Nf4ExpertStore
     group_ids: torch.Tensor
+    active_boundaries: list[int] | None = None
 
     @property
     def has_fused_gate_up(self) -> bool:
@@ -1689,13 +1716,11 @@ def _packed_expert_layout(
 ) -> tuple[Magi2Nf4ExpertStore | _ActiveExpertGroups, torch.Tensor]:
     if store.expert_weight_access != "active_group_dequant":
         return store, offsets
+    if offset_table is None and offsets.is_cuda and getattr(store, "_packed_range_reader", None) is not None:
+        offset_table = DeviceGroupOffsetTable.from_offsets(offsets)
     if offset_table is not None:
-        boundaries = offset_table.host_boundaries()
-        group_ids = torch.tensor(
-            [group for group in range(len(boundaries) - 1) if boundaries[group] < boundaries[group + 1]],
-            dtype=torch.long,
-        )
-        return _ActiveExpertGroups(store, group_ids), offsets.index_select(0, group_ids.to(offsets.device))
+        group_ids, ends, boundaries = offset_table.active_layout()
+        return _ActiveExpertGroups(store, group_ids, boundaries), ends
     counts = offsets.diff(prepend=offsets.new_zeros(1))
     group_ids = counts.nonzero(as_tuple=True)[0]
     return _ActiveExpertGroups(store, group_ids), offsets.index_select(0, group_ids)
@@ -1889,6 +1914,8 @@ def _fused_packed_grouped_projection(
 def _projection_boundaries(
     offset_table: DeviceGroupOffsetTable | None, store: Magi2Nf4ExpertStore | _ActiveExpertGroups,
 ) -> list[int] | None:
+    if isinstance(store, _ActiveExpertGroups) and store.active_boundaries is not None:
+        return store.active_boundaries
     if offset_table is None:
         return None
     boundaries = offset_table.host_boundaries()
@@ -2604,7 +2631,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             offset_table = build_device_group_offsets(flat_experts, groups)
         offsets = (
             offset_table.offsets if offset_table is not None
-            else torch.bincount(flat_experts, minlength=groups).cumsum(0).to(torch.int32)
+            else self._grouped_offsets(flat_experts, groups)
         )
         if offset_table is not None:
             offset_table.start_host_boundary_copy()
@@ -2882,6 +2909,14 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 return x_heads.new_empty((0, x_heads.shape[-1]))
             x_sorted = x_heads.reshape(-1, x_heads.shape[-1]).index_select(0, sorted_rows)
             return self._paged_graph_provider.run(store, x_sorted, offsets)
+        if offset_table is None and offsets.is_cuda and adapters is None:
+            store = magi2_expert_store(module)
+            if getattr(store, "_packed_range_reader", None) is not None and (
+                store.expert_weight_access == "active_group_dequant"
+                or (not self._packed_autograd and "bmm" in (forward_backend, dx_backend))
+            ):
+                offset_table = DeviceGroupOffsetTable.from_offsets(offsets)
+                offset_table.start_host_boundary_copy()
         if self._packed_autograd or (
             self._packed_island is not None and not torch.is_grad_enabled()
         ):
