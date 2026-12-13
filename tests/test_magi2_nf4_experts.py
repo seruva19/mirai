@@ -2808,6 +2808,52 @@ def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, m
         assert stats["prefetch_consumed"] == stats["prefetch_submitted"] >= 12
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_packed_probe_calibrates_fixed_accumulation(tmp_path, device):
+    from scripts.agent.probe_moe_runtime import benchmark_packed_expert_stream
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    options = dict(device=torch.device(device), storage_label="test", backend="staged", groups=3,
+                   inputs=16, hidden=32, tokens=11, warmup=0, iterations=1, prefetch_depth=0)
+    config = dict(gradient_accumulation=3, windows=[1, 2, 3], segment_groups=[1, 2], prefetch_depths=[0, 2],
+                  host_limit_mib=65536, device_limit_mib=4096, host_bytes_per_micro=0,
+                  device_bytes_per_micro=1500 << 20, reuse_mib=1)
+    report = benchmark_packed_expert_stream(directory=tmp_path / "search", calibration=config, **options)["calibration"]
+    entries = report["candidates"]
+    assert len(entries) == 12
+    assert all(r["rejected"] == "device_limit" for r in entries if r["window"] == 3)
+    viable = [r for r in entries if "rejected" not in r]
+    assert len(viable) == 8
+    for r in viable:
+        assert r["latency"]["median_ms"] > 0
+        assert r["read_bytes"] > 0
+        assert r["process_peak_bytes"] > 0
+        assert bool(r["allocated_peak_bytes"]) == (device == "cuda")
+    for span in (1, 2):
+        pair = [r for r in viable if r["segment_groups"] == span and r["prefetch_depth"] == 0]
+        assert pair[0]["read_bytes"] * 2 == pair[1]["read_bytes"] * 3
+        assert pair[0]["reuse_hits"] < pair[1]["reuse_hits"]
+    recommendation = report["recommendation"]
+    chosen = [r for r in viable if (
+        r["window"] == recommendation["training.layerwise_microbatch_window"]
+        and r["segment_groups"] == recommendation["memory.expert_dequant_chunk_size"]
+        and r["prefetch_depth"] == recommendation["memory.packed_stream_prefetch_depth"]
+    )]
+    assert len(chosen) == 1
+    assert chosen[0]["latency"]["median_ms"] == min(r["latency"]["median_ms"] for r in viable)
+    if device == "cpu":
+        config["host_limit_mib"] = 1
+        failed = benchmark_packed_expert_stream(directory=tmp_path / "reject", calibration=config, **options)
+        assert failed["calibration"]["recommendation"] is None
+        assert all(r["rejected"] == "host_limit" for r in failed["calibration"]["candidates"])
+        for invalid in (dict(windows=[4]), dict(segment_groups=[0]), dict(prefetch_depths=[False]),
+                        dict(reuse_mib=-1), dict(extra=0)):
+            with pytest.raises(ValueError):
+                benchmark_packed_expert_stream(directory=tmp_path / "bad", calibration=config | invalid, **options)
+            assert not (tmp_path / "bad").exists()
+
+
 def test_packed_probe_critical_path_rejects_uncertain_attribution():
     from scripts.agent.probe_moe_runtime import _packed_critical_path, _summarize_latency
 

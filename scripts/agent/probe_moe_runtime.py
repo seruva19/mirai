@@ -180,6 +180,149 @@ def _packed_critical_path(streamed, limited, ram, resident):
     }
 
 
+def _window_candidates(config, groups):
+    from itertools import product
+
+    axes = ("windows", "segment_groups", "prefetch_depths")
+    scalars = ("gradient_accumulation", "host_limit_mib", "device_limit_mib", "host_bytes_per_micro",
+               "device_bytes_per_micro", "reuse_mib")
+    if not isinstance(config, dict) or set(config) != set((*axes, *scalars)):
+        raise ValueError(f"Expected calibration fields {axes + scalars}.")
+    for key in scalars:
+        minimum = 1 if key in ("gradient_accumulation", "host_limit_mib", "device_limit_mib") else 0
+        if type(config[key]) is not int or config[key] < minimum:
+            raise ValueError(f"Invalid calibration {key}.")
+    for key, low, high in zip(axes, (1, 1, 0), (config["gradient_accumulation"], groups, 16), strict=True):
+        values = config[key]
+        if (not isinstance(values, list) or not values
+                or any(type(v) is not int or not low <= v <= high for v in values)
+                or len(set(values)) != len(values)):
+            raise ValueError(f"Expected distinct {key} in [{low}, {high}].")
+    return product(*(config[key] for key in axes))
+
+
+def _calibrate_packed_windows(config, *, source, shard, backend, rows, boundaries, warmup, iterations):
+    """Time one synthetic layer's no-grad forward and rematerialized dX over a fixed accumulation."""
+    from contextlib import nullcontext
+
+    from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping, reuse_packed_rows
+    from mirai.core.models.magi2_preview.grouped_moe import _SegmentedQuantizedExpertMlp
+
+    device = rows.device
+    cuda = device.type == "cuda"
+    stream = torch.cuda.current_stream(device) if cuda else None
+    accumulation = config["gradient_accumulation"]
+    reuse = config["reuse_mib"] << 20
+    grad = torch.full_like(rows, 1 / accumulation)
+    samples = (rows, -rows) if accumulation > 1 else (rows,)
+    train = tuple(sample.detach().requires_grad_(True) for sample in samples)
+    baseline = {}
+    results = []
+
+    def run_micro(index, backward):
+        x = train[index] if backward else samples[index]
+        with torch.set_grad_enabled(backward):
+            output = _SegmentedQuantizedExpertMlp.apply(x, boundaries, source, "bmm", "bmm", "torch")
+            return torch.autograd.grad(output, x, grad)[0] if backward else output
+
+    def step(window, *, verify=False):
+        hits = 0
+        for start in range(0, accumulation, window):
+            count = min(window, accumulation - start)
+            for backward in (False, True):
+                scope = reuse_packed_rows(reuse) if reuse else nullcontext()
+                with scope as cache:
+                    for micro in range(start, start + count):
+                        index = micro % len(samples)
+                        output = run_micro(index, backward)
+                        if verify:
+                            torch.testing.assert_close(output.cpu(), baseline[index, backward], rtol=0, atol=0)
+                        del output
+                    if cache is not None:
+                        hits += cache.hits
+        return hits
+
+    def over_budget(window, rss, allocated):
+        if not rss:
+            raise RuntimeError("Cannot verify process memory for calibration.")
+        if rss + window * config["host_bytes_per_micro"] > config["host_limit_mib"] << 20:
+            return "host_limit"
+        if allocated + window * config["device_bytes_per_micro"] > config["device_limit_mib"] << 20:
+            return "device_limit"
+        return None
+
+    for window, span, depth in _window_candidates(config, source.num_groups):
+        entry = dict(window=window, segment_groups=span, prefetch_depth=depth)
+        results.append(entry)
+        rss = current_resource_telemetry()["process_rss_mb"] * 2**20
+        # Reject impossible candidates before opening a reader. The measured gate
+        # below also accounts for actual allocation peaks and sampled process RSS.
+        packed = min(reuse, shard.stat().st_size)
+        allocated = torch.cuda.memory_allocated(device) if cuda else 0
+        reason = over_budget(window, rss + (0 if cuda else packed), allocated + (packed if cuda else 0))
+        if reason:
+            entry["rejected"] = reason
+            continue
+        if not baseline:
+            # The original synthetic store is still resident, with a single
+            # expert per segment and no row reuse or asynchronous reads.
+            for index in range(len(samples)):
+                for backward in (False, True):
+                    baseline[index, backward] = run_micro(index, backward).cpu()
+        source.set_expert_weight_access_policy(expert_weight_access="chunked_dequant", expert_dequant_chunk_size=span)
+        if cuda:
+            stream.synchronize()
+            torch.cuda.reset_peak_memory_stats(device)
+        try:
+            with track_resource_peaks(sample_interval_seconds=0.02) as tracker, StreamingPackedTensorMapping(
+                shard, backend=backend, prefetch_depth=depth,
+            ) as reader:
+                source.bind_packed_range_reader(reader)
+                if cuda and source.cuda_arena_group_span(rows.dtype) != span:
+                    entry["rejected"] = "arena_span"
+                    continue
+                step(window, verify=True)
+                for _ in range(warmup):
+                    step(window)
+                if stream is not None:
+                    stream.synchronize()
+                before = reader.snapshot()
+                elapsed = []
+                hits = 0
+                for _ in range(iterations):
+                    start = time.perf_counter()
+                    hits += step(window)
+                    if stream is not None:
+                        stream.synchronize()
+                    elapsed.append((time.perf_counter() - start) * 1000)
+                after = reader.snapshot()
+        except torch.cuda.OutOfMemoryError:
+            entry["rejected"] = "cuda_oom"
+            continue
+        peak = int(tracker.process_peak_rss_mb * 2**20)
+        device_peak = torch.cuda.max_memory_allocated(device) if cuda else 0
+        entry.update(latency=_summarize_latency(elapsed), process_peak_bytes=peak,
+                     allocated_peak_bytes=device_peak, reuse_hits=hits,
+                     read_bytes=after["read_bytes"] - before["read_bytes"],
+                     h2d_bytes=after["h2d_bytes"] - before["h2d_bytes"])
+        reason = over_budget(window, peak, device_peak)
+        if reason:
+            entry["rejected"] = reason
+    best = min((entry for entry in results if "rejected" not in entry),
+               key=lambda e: (e["latency"]["median_ms"], e["latency"]["p95_ms"], e["allocated_peak_bytes"],
+                              e["window"], e["prefetch_depth"], e["segment_groups"]), default=None)
+    return {
+        "config": config, "candidates": results,
+        "recommendation": None if best is None else {
+            "training.layerwise_microbatch_window": best["window"],
+            "training.layerwise_packed_reuse_mib": config["reuse_mib"],
+            "memory.expert_weight_access": "chunked_dequant",
+            "memory.expert_dequant_chunk_size": best["segment_groups"],
+            "memory.packed_stream_prefetch_depth": best["prefetch_depth"],
+        },
+    }
+
+
 def benchmark_packed_expert_stream(
     device: torch.device,
     *,
@@ -195,6 +338,7 @@ def benchmark_packed_expert_stream(
     prefetch_depth: int,
     compare_cache_bytes: int = 0,
     disks: tuple[str, ...] = (),
+    calibration: dict | None = None,
 ) -> dict[str, object]:
     """Time synthetic MAGI-2 expert execution on the caller's storage volume."""
     from safetensors.torch import save_file
@@ -214,6 +358,10 @@ def benchmark_packed_expert_stream(
         raise ValueError("Packed benchmark prefetch depth must be in [0, 16].")
     if backend == "gds" and device.type != "cuda":
         raise ValueError("The GDS packed-stream probe requires a CUDA device.")
+    if calibration is not None:
+        _window_candidates(calibration, groups)
+        if compare_cache_bytes or disks:
+            raise ValueError("Run window calibration separately from cache comparisons and disk counters.")
     if type(compare_cache_bytes) is not int or compare_cache_bytes < 0:
         raise ValueError("Packed comparison cache size must be a nonnegative byte count.")
     shard = directory / "synthetic-experts.safetensors"
@@ -341,6 +489,15 @@ def benchmark_packed_expert_stream(
     dtype = torch.bfloat16 if cuda else torch.float32
     rows = torch.randn(tokens, inputs, generator=generator).to(device=device, dtype=dtype)
     boundaries = ((torch.arange(1, groups + 1) * tokens) // groups).to(device=device, dtype=torch.int32)
+    if calibration is not None:
+        return {
+            "backend": backend, "storage_label": storage_label, "device": str(device),
+            "shape": {"groups": groups, "inputs": inputs, "hidden": hidden, "tokens": tokens},
+            "calibration": _calibrate_packed_windows(
+                calibration, source=source, shard=shard, backend=backend, rows=rows,
+                boundaries=boundaries, warmup=warmup, iterations=iterations,
+            ),
+        }
     if compare_cache_bytes:
         source.to(device)
         resident = measure(None)
@@ -728,6 +885,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--packed-stream-probe-dir", type=Path)
+    parser.add_argument("--packed-stream-calibration", type=Path,
+                        help="JSON grid for fixed-accumulation window, segment and prefetch calibration.")
     parser.add_argument("--packed-stream-disk", action="append", default=[],
                         help="System disk name from psutil for read counters. Repeat for multiple devices.")
     parser.add_argument("--packed-stream-storage-label", default="unspecified")
@@ -758,6 +917,8 @@ def main() -> int:
         default="quadratic_descending",
     )
     args = parser.parse_args()
+    if args.packed_stream_calibration is not None and args.packed_stream_probe_dir is None:
+        parser.error("--packed-stream-calibration requires --packed-stream-probe-dir")
     if args.packed_stream_disk and args.packed_stream_probe_dir is None:
         parser.error("--packed-stream-disk requires --packed-stream-probe-dir")
     if args.packed_stream_compare_cache_bytes and args.packed_stream_probe_dir is None:
@@ -772,6 +933,11 @@ def main() -> int:
         parser.error("--expert-minimum-probe-ratio requires --expert-transfer-profile-out")
     device = torch.device(args.device)
     if args.packed_stream_probe_dir is not None:
+        calibration = None
+        if args.packed_stream_calibration is not None:
+            calibration = json.loads(args.packed_stream_calibration.read_text(encoding="utf-8"))
+            _window_candidates(calibration, args.benchmark_groups)
+
         def packed_probe():
             return benchmark_packed_expert_stream(
                 device, directory=args.packed_stream_probe_dir,
@@ -781,6 +947,7 @@ def main() -> int:
                 iterations=args.benchmark_iterations, prefetch_depth=args.packed_stream_prefetch_depth,
                 compare_cache_bytes=args.packed_stream_compare_cache_bytes,
                 disks=tuple(args.packed_stream_disk),
+                calibration=calibration,
             )
 
         if device.type == "cpu":

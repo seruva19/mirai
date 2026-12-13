@@ -660,6 +660,38 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   `psutil.disk_io_counters(perdisk=True)` to also record system-wide disk
   reads per phase. Other processes contribute to these counters. Avoid
   counting both a partition and its parent disk.
+
+  To search window size, expert segment size and prefetch depth together,
+  run the same synthetic probe separately with
+  `--packed-stream-calibration grid.json --benchmark-warmup 1 --benchmark-iterations 3`.
+  Example grid for four or more groups:
+
+  ```json
+  {
+    "gradient_accumulation": 3,
+    "windows": [1, 2, 3],
+    "segment_groups": [1, 2, 4],
+    "prefetch_depths": [0, 1, 2],
+    "host_limit_mib": 8192,
+    "device_limit_mib": 4096,
+    "host_bytes_per_micro": 1048576,
+    "device_bytes_per_micro": 0,
+    "reuse_mib": 1
+  }
+  ```
+
+  Set accumulation to the training value and reserve per-microbatch bytes
+  for boundaries and other live tensors outside this synthetic layer. Each
+  trial runs the same number of microbatches, including a partial final
+  window. It tests no-grad forward and rematerialized input gradients against
+  individual resident experts before timing. Routes repeat across microbatches,
+  favoring reuse. The probe filters by sampled process RSS and peak allocated
+  PyTorch device memory plus the window reserves. Short RSS spikes and
+  external device allocations can escape these checks. Leave headroom.
+  The limits filter recommendations and do not enforce allocator quotas.
+  Inspect rejected candidates and the median time per accumulation before
+  trying the recommendation with layerwise accumulation and streamed weights.
+  A null recommendation means no candidate fit. No configuration is modified.
 - **Hybrid CPU/CUDA (experimental):** Set
   `family_params.expert_cpu_max_tokens = 1..10`, or `0` with
   `memory.expert_cpu_offload_policy = "roofline"` and
