@@ -299,6 +299,7 @@ def test_gpu_workspace_pressure_respects_inflight_reader_leases():
 
 
 def test_sequential_packed_graph_records_transfers_and_replays_changed_inputs():
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
     import copy
 
     pytest.importorskip("triton")
@@ -375,8 +376,12 @@ def test_sequential_packed_graph_records_transfers_and_replays_changed_inputs():
                 ends.copy_(torch.tensor(route, device=device, dtype=torch.int32))
                 ready = torch.cuda.Event()
                 ready.record(producer)
-            actual_first, actual_second = binding.replay(source_epoch=4, input_ready=ready,
-                                                        output_stream=consumer)
+            records = []
+            with capture_packed_traffic(max_rows=24, decodes=records, decode_tiles=True):
+                actual_first, actual_second = binding.replay(source_epoch=4, input_ready=ready,
+                                                            output_stream=consumer)
+            assert [r.store for r in records] == [0, 0, 0, 1, 1, 1]
+            assert all(r.graph_replay and r.row_tiles is None for r in records)
             expected_first = eager.branch_features(references[0], rows[:, None, :], indices, ends, "bmm", "bmm")
             expected_second = eager.branch_features(references[1], expected_first[:, None, :], indices, ends,
                                                     "bmm", "bmm")
@@ -455,7 +460,12 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(
         setattr(reference, MAGI2_NF4_STORE_ATTR, resident)
         with torch.no_grad():
             expected = eager.branch_features(reference, rows, indices, ends, "bmm", "bmm")
-            actual = paged.branch_features(module, rows, indices, ends, "bmm", "bmm")
+            from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
+
+            records = []
+            with capture_packed_traffic(max_rows=12, decodes=records, decode_tiles=True):
+                actual = paged.branch_features(module, rows, indices, ends, "bmm", "bmm")
+            assert len(records) == 3 and all(r.graph_replay and len(r.row_tiles) == 4 for r in records)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert all(t.device.type == "cpu" for t in store.buffers())
         return actual
@@ -616,6 +626,8 @@ def test_magi_grouped_paged_graph_replays_remapped_packed_weights(
 def test_magi_paged_replays_across_streams_with_bounded_inflight_work(pooled_inputs):
     import copy
 
+    from mirai.core.models.compressed_weights.packed.packed_trace import PackedTraceOverflow, capture_packed_traffic
+
     pytest.importorskip("triton")
     from mirai.core.models.magi2_preview.grouped_moe import (
         Magi2GroupedMoEPlan, Magi2QuantizedGroupedMoEBackend,
@@ -661,6 +673,9 @@ def test_magi_paged_replays_across_streams_with_bounded_inflight_work(pooled_inp
                 ends = torch.tensor(([0, 4, 10, 13] if index % 2 else [2, 5, 9, 13]),
                                     device=device, dtype=torch.int32)
                 expected = eager.branch_features(references[layer], rows, indices, ends, "bmm", "bmm")
+                if index == 0:
+                    with pytest.raises(PackedTraceOverflow), capture_packed_traffic(max_rows=1, decodes=[]):
+                        paged.branch_features(modules[layer], rows, indices, ends, "bmm", "bmm")
                 actual = paged.branch_features(modules[layer], rows, indices, ends, "bmm", "bmm")
                 results.append((actual, expected))
             captured = binding._capture if captured is None else captured

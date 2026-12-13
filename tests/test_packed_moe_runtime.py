@@ -316,6 +316,7 @@ def test_compute_island_ring_configuration():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_compute_island_ring_replays_changing_segments_on_cuda(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
     from safetensors.torch import save_file
 
     from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
@@ -339,11 +340,16 @@ def test_compute_island_ring_replays_changing_segments_on_cuda(tmp_path):
         graph = backend._packed_island
         results, pointers = [], []
         try:
-            with torch.no_grad():
+            records = []
+            # Each logical INT4 matrix has two streamed fields (codes and scales).
+            with torch.no_grad(), capture_packed_traffic(max_rows=144, decodes=records, decode_tiles=True):
                 for values, boundaries in inputs:
                     results.append(backend.branch_features(module, values, order, boundaries, "bmm", "bmm"))
                     pointers.append({(e.rows.data_ptr(), e.ends.data_ptr(), e.slots[0].data_ptr())
                                      for e in graph._entries.values()})
+            assert len(records) == 36 and all(r.graph_replay for r in records)
+            assert [r.groups for r in records[::3]] == [(0, 1), (2, 3), (4, 5)] * 4
+            assert [r.row_tiles for r in records[::3]] == [(1, 1), (0, 1), (1, 1), (0, 1), (1, 1), (1, 1)] * 2
             assert graph.stats["captures"] == depth
             assert graph.stats["replays"] == 12
             assert all(p == pointers[0] for p in pointers)

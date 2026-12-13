@@ -3304,6 +3304,7 @@ def test_native_fp4_logical_volume_accounts_for_group_remapping(monkeypatch, fmt
     matrix = 32 * 64 * x.element_size()
     assert totals["forward"].materialized_bytes == 0
     assert totals["forward"].fused_bytes == 3 * matrix
+    assert totals["forward"].tiled_fused_bytes is totals["forward"].tile_amplification is None
     assert totals["forward"].amplification == 1.5
     assert totals["replay"].fused_bytes == totals["replay"].unique_bytes == matrix
 
@@ -4908,7 +4909,8 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
         start = reader.snapshot()
         decodes, saves = [], []
         with (
-            capture_packed_traffic(max_rows=4096, include_prefetch=True, decodes=decodes, saves=saves) as events,
+            capture_packed_traffic(max_rows=4096, include_prefetch=True, decodes=decodes, saves=saves,
+                                   decode_tiles=True) as events,
             capture_packed_demand(max_rows=4096) as demands,
         ):
             with packed_phase("replay", 7, 2):
@@ -4926,6 +4928,8 @@ def test_streamed_tile_reuse_skips_redundant_microbatch_prefetch(tmp_path, fmt):
         assert all((d.layer, d.microbatch, d.route_id, d.codec) == (7, 2, events[0].route_id, fmt) for d in decodes)
         assert all(d.row_bytes == 2 * math.prod(store.expert_weight_shape(d.key)[1:]) for d in decodes)
         assert all(v.fused_bytes > 0 and not v.materialized_bytes for v in volumes.values())
+        assert all(v.tiled_fused_bytes > 0 and not v.graph_bytes for v in volumes.values())
+        assert all(len(d.row_tiles) == d.count for d in decodes)
         assert all(v.amplification >= 1 for v in volumes.values())
         assert all(len(d.groups) == d.count for d in decodes)
         assert [event.demand for event in events if not event.prefetch] == demands
@@ -5035,9 +5039,23 @@ def test_expert_decode_volume_distinguishes_repeats_and_device_only_routes(devic
     else:
         assert volume.unique_bytes is volume.amplification is None
 
+    with pytest.raises(ValueError, match="decode trace"), capture_packed_traffic(max_rows=1, decode_tiles=True):
+        pass
+    resolved = []
+    with capture_packed_traffic(max_rows=4, decodes=resolved, decode_tiles=True):
+        decode(0)
+        decode(1)
+        ids.zero_()
+    assert [r.groups for r in resolved] == [(2, 0), (0, 1)]
+    assert summarize_expert_decodes(resolved)["other"].amplification == 4 / 3
+
 
 @pytest.mark.skipif(not _CUDA, reason="requires CUDA")
 def test_magi2_backend_packed_graph_cache_matches_eager() -> None:
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        capture_packed_traffic, packed_phase, summarize_expert_decodes,
+    )
+
     pytest.importorskip("triton")
     torch.manual_seed(337)
     device = torch.device("cuda")
@@ -5061,14 +5079,25 @@ def test_magi2_backend_packed_graph_cache_matches_eager() -> None:
         persistent_packed=True,
         packed_graph_cache_size=2,
     )
-    for route in ([0, 1, 3, 5], [3, 4, 10, 14]):
+    for route in ([0, 1, 3, 5], [3, 4, 10, 14], [0, 1, 9, 21], [0, 1, 9, 21]):
         count = route[-1]
         x_heads = torch.randn(count, 1, 32, device=device, dtype=torch.bfloat16)
         sorted_rows = torch.randperm(count, device=device)
         offsets = torch.tensor(route, dtype=torch.int32, device=device)
         with torch.no_grad():
             expected = eager_backend.branch_features(moe, x_heads, sorted_rows, offsets, "bmm", "bmm")
-            actual = cached_backend.branch_features(moe, x_heads, sorted_rows, offsets, "bmm", "bmm")
+            records = []
+            with capture_packed_traffic(max_rows=12, decodes=records, decode_tiles=True), packed_phase("forward", 8, 1):
+                actual = cached_backend.branch_features(moe, x_heads, sorted_rows, offsets, "bmm", "bmm")
+                offsets.zero_()
+        assert len(records) == 3 and all(r.graph_replay and r.layer == 8 for r in records)
+        volume = summarize_expert_decodes(records)["forward"]
+        assert volume.graph_bytes == volume.fused_bytes == 4 * 3 * 32 * 48 * 2
+        if count == 21:
+            assert all(r.row_tiles == (0, 1, 1, 2) for r in records)
+            assert volume.tiled_fused_bytes == 4 * 3 * 32 * 48 * 2
+            assert volume.unique_tiled_bytes == 3 * 3 * 32 * 48 * 2
+            assert volume.tile_amplification == 4 / 3
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert cached_backend._packed_graph_cache is not None
     assert len(cached_backend._packed_graph_cache._entries) == 2

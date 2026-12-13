@@ -2879,7 +2879,15 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                     )
                     return project("W_down", hidden)
 
-                return self._packed_graph_cache.run(x_sorted, offsets, weights, execute)
+                from mirai.core.models.compressed_weights.packed.packed_trace import recording_packed_graph, trace_graph_mlp
+
+                with recording_packed_graph():
+                    result = self._packed_graph_cache.run(x_sorted, offsets, weights, execute)
+                trace_graph_mlp(
+                    store, 0, offsets.numel(), x_sorted.dtype, ends=offsets,
+                    bucket=1 << (x_sorted.shape[0] - 1).bit_length(),
+                )
+                return result
         if self.fused_formats or forward_backend == "scaled_mm_fp4":
             return super().branch_features(
                 module, x_heads, sorted_rows, offsets, forward_backend, dx_backend, offset_table=offset_table,

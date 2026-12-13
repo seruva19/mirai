@@ -1042,9 +1042,21 @@ volumes exclude ordinary PyTorch operations and do not measure peak VRAM.
 materialized and fused projections in each phase. Native FP4 calls count
 as fused, using the input activation dtype to express the equivalent dense
 weight volume for the submitted groups. This does not measure hardware
-traffic. Tile repeats within kernels and CUDA graph replay are excluded. Distinct
-bytes and amplification are unknown when IDs are available only on the GPU.
-No device synchronization is requested to resolve them.
+traffic. The logical totals include one submission per resident, staged,
+paged or sequential packed MLP graph replay. `graph_bytes` is the subset
+from those replays. Graph setup and capture warm-up are excluded. Distinct
+bytes and amplification are unknown for device-only IDs by default.
+
+For a separate diagnostic pass, set `decode_tiles=True` and supply an empty
+`decodes` list to `capture_packed_traffic`. This copies group boundaries
+and device-only IDs to pinned host buffers and waits for their events
+when the scope exits. Inspect records after exit. For grouped Triton
+projections, `row_tiles` counts 16-row tiles per group, including graph
+bucket padding. `tiled_fused_bytes` weights each matrix by its tile count.
+`tile_amplification` divides that volume by the bytes of distinct active
+fused matrices, excluding empty groups. These metrics are unknown for
+phases containing native hardware projections or sequential graph stages
+with internal route boundaries. Use a separate run for timing.
 
 Layerwise calls label forward, checkpoint reconstruction, replay and
 backward, including grouped autograd workers carrying this scope. Set

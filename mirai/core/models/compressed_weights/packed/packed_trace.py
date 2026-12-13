@@ -15,6 +15,7 @@ from weakref import WeakKeyDictionary
 
 
 _traffic = ContextVar("packed_traffic", default=None)
+_recording_graph = ContextVar("packed_recording_graph", default=False)
 _storage = ContextVar("packed_storage", default=None)
 _row_observer = ContextVar("packed_row_observer", default=None)
 _route_counts = ContextVar("packed_route_counts", default=None)
@@ -345,17 +346,21 @@ def trace_prefetch(reader, key, rows, target, loader, *, cancellation=()):
 def capture_packed_traffic(
     *, max_rows: int, max_reads: int | None = None, include_prefetch: bool = False,
     decodes: list[ExpertDecode] | None = None,
+    decode_tiles: bool = False,
     saves: list[GroupedSave] | None = None,
 ) -> Iterator[list[PackedRequest]]:
     """Trace demand and optionally executed prefetches. Drain readers inside the scope for full totals.
 
-    The row budget includes both kinds of request. No CUDA synchronization is introduced.
+    The row budget includes both kinds of request. Only decode_tiles waits for CUDA at exit.
     Pass an empty list for a separate max_rows budget of logical expert decodes.
     An empty saves list enables a separate max_rows budget of grouped autograd
     tensor saves before any compression or offload hooks.
     """
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("max_rows must be a positive integer.")
+    if decode_tiles and decodes is None:
+        raise ValueError("decode_tiles requires a decode trace.")
+    pending = [] if decode_tiles else None
     remaining = max_rows
     remaining_reads = max_rows if max_reads is None else max_reads
     if type(remaining_reads) is not int or remaining_reads <= 0:
@@ -421,7 +426,7 @@ def capture_packed_traffic(
         if decodes is not None:
             if decodes:
                 raise ValueError("Provide an empty decode trace per capture.")
-            scope.decode = _decode_recorder(decodes, max_rows, lock)
+            scope.decode = _decode_recorder(decodes, max_rows, lock, pending)
         if saves is not None:
             if saves:
                 raise ValueError("Provide an empty grouped save trace per capture.")
@@ -431,6 +436,8 @@ def capture_packed_traffic(
     # trace must still fail explicitly when the enclosing capture finishes.
     if overflow is not None:
         raise OverflowError(f"Packed traffic trace exceeds {overflow}.")
+    if pending:
+        _resolve_tiles(decodes, pending)
 
 
 @dataclass(frozen=True)
@@ -513,13 +520,51 @@ class ExpertDecode:
     groups: tuple[int, ...] | None
     count: int
     row_bytes: int
+    graph_replay: bool = False
+    row_tiles: tuple[int, ...] | None = None
 
 
-def _decode_recorder(records, remaining, lock):
+def _snapshot_vector(vector):
+    """Keep immutable routing data without a host wait in the projection loop."""
+    import torch
+
+    if vector.is_cuda:
+        stream = torch.cuda.current_stream(vector.device)
+        with torch.cuda.device(vector.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Collect decode tiles at replay outside CUDA graph capture.")
+        host = torch.empty(vector.shape, dtype=vector.dtype, device="cpu", pin_memory=True)
+        host.copy_(vector.detach(), non_blocking=True)
+        vector.record_stream(stream)
+        return host, stream.record_event()
+    return vector.detach().clone(), None
+
+
+def _resolve_tiles(records, pending):
+    for indices, boundaries, padded, ids in pending:
+        groups = tiles = None
+        if ids is not None:
+            values, ready = ids
+            ready.synchronize()
+            groups = tuple(values.tolist())
+        if boundaries is not None:
+            values, ready = boundaries
+            if ready is not None:
+                ready.synchronize()
+            ends = values.tolist()
+            if padded is not None:
+                ends[-1] = padded
+            tiles = tuple((right - left + 15) // 16 for left, right in zip([0, *ends[:-1]], ends, strict=True))
+        for index in indices:
+            entry = records[index]
+            records[index] = replace(entry, groups=entry.groups if groups is None else groups, row_tiles=tiles)
+
+
+def _decode_recorder(records, remaining, lock, pending):
     stores = WeakKeyDictionary()
     ids = count()
 
-    def append(store, keys, start, stop, group_ids, dtype, fused):
+    def append(store, keys, start, stop, group_ids, dtype, fused, ends, padded, graph):
         nonlocal remaining
         with lock:
             n = stop - start
@@ -535,20 +580,56 @@ def _decode_recorder(records, remaining, lock):
                 groups = tuple(group_ids)
             elif group_ids.device.type == "cpu":
                 groups = tuple(group_ids[start:stop].tolist())
+            if pending is not None:
+                selected = _snapshot_vector(group_ids[start:stop]) if groups is None else None
+                boundaries = _snapshot_vector(ends) if fused and ends is not None else None
+                if selected is not None or boundaries is not None:
+                    pending.append((range(len(records), len(records) + len(keys)), boundaries, padded, selected))
             for key in keys:
                 _, rows, columns = store.expert_weight_shape(key)
                 records.append(ExpertDecode(
                     *_phase.get(), stores[store], key, store.quant_format, fused,
-                    groups, n, rows * columns * dtype.itemsize,
+                    groups, n, rows * columns * dtype.itemsize, graph,
                 ))
 
     return append
 
 
-def trace_expert_decode(store, keys, start, stop, group_ids, dtype, *, fused=False):
+def tracing_expert_decodes():
     scope = _traffic.get()
-    if scope is not None and scope.decode is not None:
-        scope.decode(store, keys, start, stop, group_ids, dtype, fused)
+    return scope is not None and scope.decode is not None
+
+
+def recording_packed_graph():
+    return _suppress_capture_decodes() if tracing_expert_decodes() else nullcontext()
+
+
+@contextmanager
+def _suppress_capture_decodes():
+    token = _recording_graph.set(True)
+    try:
+        yield
+    finally:
+        _recording_graph.reset(token)
+
+
+def trace_expert_decode(store, keys, start, stop, group_ids, dtype, *, fused=False, ends=None):
+    scope = _traffic.get()
+    if scope is not None and scope.decode is not None and not _recording_graph.get():
+        scope.decode(store, keys, start, stop, group_ids, dtype, fused, ends, None, False)
+
+
+def trace_graph_mlp(store, start, stop, dtype, *, ends=None, bucket=None, fused=True):
+    scope = _traffic.get()
+    if scope is None or scope.decode is None:
+        return
+    gate = ("W_gate_up",) if store.has_fused_gate_up else ("W_gate", "W_up")
+    down_dtype = store.expert_weight_dtype("W_down")
+    if dtype == down_dtype:
+        scope.decode(store, (*gate, "W_down"), start, stop, None, dtype, fused, ends, bucket, True)
+    else:
+        scope.decode(store, gate, start, stop, None, dtype, fused, ends, bucket, True)
+        scope.decode(store, ("W_down",), start, stop, None, down_dtype, fused, ends, bucket, True)
 
 
 @dataclass(frozen=True)
@@ -556,6 +637,15 @@ class DecodeTraffic:
     materialized_bytes: int
     fused_bytes: int
     unique_bytes: int | None
+    tiled_fused_bytes: int | None = None
+    graph_bytes: int = 0
+    unique_tiled_bytes: int | None = None
+
+    @property
+    def tile_amplification(self):
+        if self.unique_tiled_bytes:
+            return self.tiled_fused_bytes / self.unique_tiled_bytes
+        return None
 
     @property
     def amplification(self):
@@ -565,9 +655,9 @@ class DecodeTraffic:
 
 
 def summarize_expert_decodes(records: Sequence[ExpertDecode]) -> dict[str, DecodeTraffic]:
-    """Logical matrix volume per eager call, excluding internal tile repeats and graph replays.
+    """Logical matrix volume per call or replay, plus optional Triton row-tile repeats.
 
-    Device-only group IDs leave the distinct volume unknown to avoid synchronizing CUDA.
+    Device-only IDs leave the distinct volume unknown unless decode_tiles resolves them.
     Different decode widths count as separate representations.
     """
     phases = defaultdict(list)
@@ -582,7 +672,20 @@ def summarize_expert_decodes(records: Sequence[ExpertDecode]) -> dict[str, Decod
             if entry.groups is not None:
                 unique.update((entry.store, entry.key, group, entry.row_bytes) for group in entry.groups)
         known = all(entry.groups is not None for entry in entries)
-        result[phase] = DecodeTraffic(*totals, sum(row[-1] for row in unique) if known else None)
+        fused = [e for e in entries if e.fused]
+        tiled = (sum(sum(e.row_tiles) * e.row_bytes for e in fused)
+                 if all(e.row_tiles is not None for e in fused) else None)
+        graph = sum(e.count * e.row_bytes for e in entries if e.graph_replay)
+        distinct_tiles = None
+        if tiled is not None and all(e.groups is not None for e in fused):
+            active = {
+                (e.store, e.key, group, e.row_bytes)
+                for e in fused for group, tiles in zip(e.groups, e.row_tiles, strict=True) if tiles
+            }
+            distinct_tiles = sum(row[-1] for row in active)
+        result[phase] = DecodeTraffic(
+            *totals, sum(row[-1] for row in unique) if known else None, tiled, graph, distinct_tiles,
+        )
     return result
 
 

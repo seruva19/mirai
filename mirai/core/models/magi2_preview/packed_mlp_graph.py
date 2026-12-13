@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from mirai.core.models.compressed_weights.packed.packed_trace import trace_graph_mlp, tracing_expert_decodes
+
 if TYPE_CHECKING:
     from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import GroupedFP4PageTable
     from mirai.core.moe.runtime.graph_compatible_offload import DirectPageCaptureDescriptor
@@ -614,10 +616,11 @@ class Magi2PackedPageBinding:
                     self._inflight.append(self._executor._last_use)
                 current.wait_stream(self._stream)
                 result.record_stream(current)
-                return result
             except BaseException:
                 self._failed = True
                 raise
+            trace_graph_mlp(store, 0, ends.numel(), rows.dtype, ends=ends, bucket=bucket)
+            return result
 
     def close(self) -> None:
         with self._lock:
@@ -657,6 +660,7 @@ class Magi2SequentialGraphStaging:
         if any(description[0] != layout for description in descriptions):
             raise ValueError("Sequential MAGI stores must have the same codec and field layout.")
         self._stores, self._layout = stores, layout
+        self._decode_layouts = {}
         self._sources = tuple(description[1] for description in descriptions)
         self.activation_backend = activation_backend
         self._staging = SequentialGraphStaging(
@@ -723,12 +727,16 @@ class Magi2SequentialGraphStaging:
                 or ends.device != rows.device or ends.ndim != 1
                 or ends.numel() != self._layout.groups or ends.dtype not in (torch.int32, torch.int64)):
             raise ValueError("Sequential MAGI graph inputs do not match the packed expert layout.")
-        return self._staging.stage(
+        result = self._staging.stage(
             index,
             lambda payload: _execute_packed_mlp(self._stores[index], self._layout, payload, rows,
                                                 Magi2PackedPageBinding._validate_boundaries(ends, rows.shape[0]),
                                                 self.activation_backend),
         )
+        if self._staging._phase == "capture":
+            # Dynamic route ends may be graph intermediates. Retain only scalar metadata.
+            self._decode_layouts.setdefault(len(self._staging._captures), []).append((index, rows.dtype))
+        return result
 
     def capture(self, compute: Any, *, inputs: tuple[torch.Tensor, ...], source_epoch: int,
                 input_ready: Any | None = None) -> None:
@@ -741,8 +749,12 @@ class Magi2SequentialGraphStaging:
 
     def replay(self, *, source_epoch: int, input_ready: Any | None = None,
                output_stream: Any | None = None, capture_index: int | None = None) -> tuple[torch.Tensor, ...]:
-        return self._staging.replay(source_epoch=source_epoch, input_ready=input_ready,
-                                    output_stream=output_stream, capture_index=capture_index)
+        result = self._staging.replay(source_epoch=source_epoch, input_ready=input_ready,
+                                      output_stream=output_stream, capture_index=capture_index)
+        if tracing_expert_decodes():
+            for index, dtype in self._decode_layouts[capture_index or 0]:
+                trace_graph_mlp(self._stores[index], 0, self._layout.groups, dtype)
+        return result
 
     def close(self) -> None:
         self._staging.close()
@@ -1007,4 +1019,8 @@ class PackedComputeIslandGraph:
                         entry.failed = True
                         raise
             self._replays += 1
+            trace_graph_mlp(
+                store, group_start, group_stop, rows.dtype, ends=ends, bucket=bucket,
+                fused=rows.is_cuda,
+            )
             return result
