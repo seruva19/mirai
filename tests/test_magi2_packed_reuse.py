@@ -1367,6 +1367,94 @@ def test_warm_reservation_includes_indivisible_rows_and_excludes_oversized_field
         assert reader.snapshot()["cache_resident_bytes"] == 384
 
 
+@pytest.mark.parametrize("depth", [0, 2])
+@pytest.mark.parametrize("width", [8, 24])
+def test_joint_host_transfer_reserves_wave_per_worker_and_during_snapshot(tmp_path, monkeypatch, depth, width):
+    from mirai.core.models.compressed_weights.packed import packed_stream
+    from mirai.core.models.magi2_preview.quantized_experts import Magi2Nf4ExpertStore
+
+    monkeypatch.setattr(packed_stream, "_MAX_RANGE_BYTES", 64)
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": torch.zeros((8, width))}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=512, cache_expert_slices=True, staging_capacity_bytes=0, prefetch_depth=depth,
+    ) as reader:
+        adapter, view = _adapter(reader, "cpu")
+        store = Magi2Nf4ExpertStore(num_groups=8)
+        store._packed_range_reader = view
+        adapter.pipeline._expert_stores["block.layers.2.moe"] = store
+        expected = 2 * max(64, width * 4) * (1 + depth)
+        assert adapter.reserved_host_io_bytes() == expected
+        adapter.trainer.config.training.layerwise_joint_host_budget_gib = (expected + 320) / 1024**3
+        release = adapter.reserve_checkpoint_snapshot(128)
+        assert reader._cache.capacity_bytes == 192
+        release()
+        assert reader._cache.capacity_bytes == 512
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("capacity", [0, 128])
+@pytest.mark.parametrize("prefetch", [False, True])
+@pytest.mark.parametrize("staging", [0, 256])
+def test_joint_host_upload_bounds_rows_and_preserves_order(tmp_path, monkeypatch, capacity, prefetch, staging):
+    from mirai.core.models.compressed_weights.packed import packed_stream
+
+    monkeypatch.setattr(packed_stream, "_MAX_RANGE_BYTES", 64)
+    path = tmp_path / "weights.safetensors"
+    weight = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    save_file({"w": weight}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=512, cache_expert_slices=True, staging_capacity_bytes=staging,
+        prefetch_depth=int(prefetch),
+    ) as reader:
+        adapter, _ = _adapter(reader, "cuda")
+        assert adapter.reserved_host_io_bytes() == 128 * (1 + int(prefetch)) + reader.reserved_host_io_bytes()
+        reader.limit_weight_cache(capacity)
+        read = reader._host_expert_slice_tensors
+        waves = []
+
+        def capture(key, rows):
+            waves.append(tuple(rows))
+            return read(key, rows)
+
+        monkeypatch.setattr(reader, "_host_expert_slice_tensors", capture)
+        ids = [6, 1, 0, 4, 1, 5]
+        if prefetch:
+            assert reader.prefetch_slices_to_device("w", ids, device="cuda", dtype=torch.float32)
+        actual = reader.get_slices_to_device("w", ids, device="cuda", dtype=torch.float32)
+        assert torch.equal(actual.cpu(), weight[ids].float())
+        assert waves == [(0, 1), (4, 5), (6,)]
+        assert reader.snapshot()["h2d_bytes"] == 5 * 32
+        reader.limit_weight_cache(None)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_joint_host_upload_rejects_mixed_cache_generations(tmp_path, monkeypatch):
+    from mirai.core.models.compressed_weights.packed import packed_stream
+
+    monkeypatch.setattr(packed_stream, "_MAX_RANGE_BYTES", 64)
+    path = tmp_path / "weights.safetensors"
+    weight = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    save_file({"w": weight}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=512, cache_expert_slices=True, staging_capacity_bytes=256,
+    ) as reader:
+        reader.reserve_host_transfer_waves()
+        upload = reader._upload_packed_slices_to_slot
+
+        def invalidate(*args):
+            ops = upload(*args)
+            reader.invalidate_cache()
+            return ops
+
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "_upload_packed_slices_to_slot", invalidate)
+            with pytest.raises(RuntimeError, match="invalidated"):
+                reader.get_slices_to_device("w", range(8), device="cuda")
+        assert reader.snapshot()["h2d_bytes"] == 64
+        assert torch.equal(reader.get_slices_to_device("w", range(8), device="cuda").cpu(), weight)
+
+
 def test_joint_io_reservation_includes_fixed_buffers_and_rounded_lazy_pool(tmp_path, monkeypatch):
     from mirai.core.models.compressed_weights.packed import packed_stream
 

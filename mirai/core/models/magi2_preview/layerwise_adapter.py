@@ -287,7 +287,16 @@ class Magi2LayerwiseAdapter:
         return self._joint_host_reader().limit_weight_cache
 
     def reserved_host_io_bytes(self):
-        return self._joint_host_reader().reserved_host_io_bytes()
+        return self._joint_host_reader().reserved_host_io_bytes() + self._transfer_bytes()
+
+    def _transfer_bytes(self):
+        from .quantized_experts import Magi2Nf4ExpertStore
+
+        # A streamed model can still have a CPU prologue before its first window.
+        if (self.prologue_device.type == "cuda" or any(d.type == "cuda" for d in self._layer_devices.values())
+                or any(isinstance(store, Magi2Nf4ExpertStore) for store in self.pipeline._expert_stores.values())):
+            return self._joint_host_reader().reserve_host_transfer_waves()
+        return 0
 
     def reserved_host_warm_bytes(self):
         if self._oracle_depth or self._window_budget or any(getattr(self.pipeline, key, 0) for key in (
@@ -306,7 +315,7 @@ class Magi2LayerwiseAdapter:
         budget = int(self.trainer.config.training.layerwise_joint_host_budget_gib * 1024**3)
         if self.layerwise_dataset_storage is not None:
             budget -= self.layerwise_dataset_storage.size
-        budget -= self.reserved_host_warm_bytes()
+        budget -= self.reserved_host_warm_bytes() + self._transfer_bytes()
         return self._joint_host_reader().reserve_snapshot(size, budget)
 
     def has_trainable_prologue(self) -> bool:

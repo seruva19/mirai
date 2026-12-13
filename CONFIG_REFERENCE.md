@@ -3649,7 +3649,12 @@ backward pass. Each retained tensor is charged for its backing storage,
 so shared views may be counted more than once. Diagnostics report
 `layerwise_peak_replay_host_bytes` separately from the boundary peak.
 `layerwise_reserved_host_io_bytes` includes the planned pool capacity
-even before its first allocation.
+even before its first allocation. For CUDA it also reserves host read
+buffers for one demand transfer and each concurrent prefetch worker,
+including during asynchronous checkpoint writes. Large fields upload
+in waves of up to 32 MiB or one indivisible row, whichever is larger.
+The reader keeps this wave limit between steps so outstanding transfers
+remain bounded. Repeated row IDs are restored on the GPU.
 `layerwise_reserved_host_warm_bytes` reserves a wave of background host
 reads when warm-up is enabled, including row copies, aligned read buffers
 or simultaneous encoded and decoded page payloads on replica lanes.
@@ -3674,8 +3679,8 @@ additional space for serializer scratch and non-tensor objects.
 The original `memory.packed_stream_cache_gib` ceiling and separate boundary
 budget still apply. Reserved entries that prevent shrinking cause an
 explicit failure. The original cache ceiling is restored on completion or
-abort. Leave headroom for temporary routing allocations, active
-transfers, allocator reserves, external dataset caches, loader
+abort. Leave headroom for temporary routing allocations, driver
+buffers, allocator reserves, external dataset caches, loader
 queues and other process memory.
 Zero leaves the budgets independent.
 

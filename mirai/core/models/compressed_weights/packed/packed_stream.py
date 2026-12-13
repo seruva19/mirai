@@ -745,6 +745,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._warm_future: Future[None] | None = None
         self._warm_submitted = 0
         self._warm_reserve = None
+        self._transfer_reserve = None
+        self._transfer_workers = 1 + depth
         self._warm_capacity = int(cache_capacity_bytes)
         self._warm_dropped = 0
         self._warm_failed = 0
@@ -923,7 +925,16 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     event = torch.cuda.Event(enable_timing=self._cache.adaptive_backward)
                     event.record(stream)
                     return PackedCudaTransfer(direct, event)
-        if self._cache_expert_slices and self._cache.enabled:
+        joint = target.type == "cuda" and getattr(self, "_transfer_reserve", None) is not None
+        if joint:
+            region = self._region(str(key))
+            row_bytes = region.nbytes // region.shape[0]
+            span = max(1, _MAX_RANGE_BYTES // max(1, row_bytes))
+            if len(unique_indices) > span:
+                return self._upload_bounded_rows(
+                    str(key), region, unique_indices, restore_order if reordered else None, span, target, dtype,
+                )
+        if self._cache_expert_slices and (self._cache.enabled or joint):
             host_slices = self._host_expert_slice_tensors(str(key), unique_indices)
             if target.type != "cuda":
                 stacked = torch.stack(
@@ -1517,7 +1528,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             direct = self._direct_pinned_run(key, indices, target, torch.cuda.current_stream(target), slot=slot)
             if direct is not None:
                 return direct
-        if getattr(self, "_cache_expert_slices", False) and self._cache.enabled:
+        if getattr(self, "_cache_expert_slices", False) and (
+            self._cache.enabled or getattr(self, "_transfer_reserve", None) is not None
+        ):
             requested = self._normalize_indices(key, indices)
             unique_indices = tuple(sorted(set(requested)))
             host_slices = self._host_expert_slice_tensors(key, unique_indices)
@@ -1540,6 +1553,33 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             self._h2d_ops += 1
             self._h2d_bytes += nbytes
         return tensor
+
+    def _upload_bounded_rows(self, key, region, rows, restore, span, target, dtype):
+        """Release each host wave before reading the next, even at zero cache capacity."""
+        epoch = self.prediction_epoch
+        stream = self._cuda_stream(target)
+        with torch.cuda.stream(stream):
+            result = torch.empty(
+                (len(rows), *region.shape[1:]), dtype=torch_dtype(region.dtype_name), device=target,
+            )
+            for start in range(0, len(rows), span):
+                slices = self._host_expert_slice_tensors(key, rows[start:start + span])
+                flat = result[start:start + span].view(-1).view(torch.uint8)
+                ops = self._upload_packed_slices_to_slot(slices, flat, target)
+                del slices
+                _upload(flat.numel(), ops)
+                with self._stats_lock:
+                    self._h2d_bytes += flat.numel()
+                    self._h2d_ops += ops
+                if self.prediction_epoch != epoch:
+                    raise RuntimeError("Packed cache invalidated during a multi-wave upload.")
+            if restore is not None:
+                result = result.index_select(0, torch.as_tensor(restore, device=target, dtype=torch.long))
+            if dtype is not None:
+                result = result.to(dtype=dtype)
+            ready = torch.cuda.Event(enable_timing=self._cache.adaptive_backward)
+            ready.record(stream)
+        return PackedCudaTransfer(result, ready)
 
     def _upload_packed_slices_to_slot(self, slices, flat_slot, target) -> int:
         consumer = torch.cuda.current_stream(target)
@@ -1786,7 +1826,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         gap = getattr(self, "_expert_read_gap_bytes", 0)
         selected = None
         if gap and len(runs) > 1:
-            extra_limit = max(0, budget - len(missing) * row_bytes) if priority == "low" else budget
+            bounded = priority == "low" or getattr(self, "_transfer_reserve", None) is not None
+            extra_limit = max(0, budget - len(missing) * row_bytes) if bounded else budget
             plan = self._plan_expert_reads(key, runs, row_bytes, gap, priority, extra_limit)
             if plan.extra_bytes:
                 selected = set(missing)
@@ -2850,6 +2891,22 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     payload = max(payload, min(region.nbytes, max(row, wave)))
         if not payload:
             return 0
+        self._warm_reserve = self._host_wave_bytes(payload)
+        return self._warm_reserve
+
+    def reserve_host_transfer_waves(self) -> int:
+        """Bound CUDA uploads for this reader, including workers retiring after a step."""
+        if self._transfer_reserve is None:
+            regions = [r for r in self._regions.values() if r.shape and r.shape[0]]
+            # Scoped leases can combine several small fields into one aligned upload.
+            payload = min(_MAX_RANGE_BYTES, sum((r.nbytes + 15) // 16 * 16 for r in regions))
+            largest_row = max((r.nbytes // r.shape[0] for r in regions), default=0)
+            self._transfer_reserve = self._transfer_workers * self._host_wave_bytes(max(payload, largest_row))
+        return self._transfer_reserve
+
+    def _host_wave_bytes(self, payload):
+        if not payload:
+            return 0
         readers = (*self._shards.values(), *self._replica_readers)
         lanes = 1
         if self._stripe_pool is not None:
@@ -2871,8 +2928,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 # Each aligned output owns less than one extra alignment unit.
                 scratch += payload
         # Cloning cache rows can briefly duplicate a full wave after I/O.
-        self._warm_reserve = payload + max(payload, scratch)
-        return self._warm_reserve
+        return payload + max(payload, scratch)
 
     def reserved_host_io_bytes(self) -> int:
         """Include fixed io_uring buffers and the lazy pinned pool without allocating it."""
