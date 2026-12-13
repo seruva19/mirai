@@ -4435,6 +4435,79 @@ def test_raw_cuda_expert_slots_match_owning_stream(tmp_path, monkeypatch, fmt, d
         reference._packed_range_reader.reader.close()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_projection_stream_joins_before_propagating_down_decode_failure(monkeypatch):
+    rows = torch.ones(8, 16, device="cuda")
+    stream = torch.cuda.Stream(device=rows.device)
+    caller = torch.cuda.current_stream()
+    joins = []
+    wait = torch.cuda.Stream.wait_stream
+
+    def observe(self, other):
+        wait(self, other)
+        joins.append((self, other))
+
+    def fail(*args):
+        assert torch.cuda.current_stream() == caller
+        raise RuntimeError("down decode failed")
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", observe)
+    with pytest.raises(RuntimeError, match="down decode failed"):
+        grouped_moe._project_before_down(
+            stream, rows, rows.T.unsqueeze(0), None, "bmm", [0, 8], fail, 0, 1,
+        )
+    assert joins[0] == (stream, caller) and joins[-1] == (caller, stream)
+
+
+@_requires_nf4
+@pytest.mark.parametrize("fmt,fused", [("nf4", True), ("fp8", False)])
+def test_segment_projection_overlaps_down_decode_without_changing_gradients(tmp_path, monkeypatch, fmt, fused):
+    def model(device):
+        return _container(_reduced_moe(
+            device=torch.device(device), dtype=torch.bfloat16, hidden_size=256,
+            expert_intermediate_size=256, num_heads=1, num_experts=4, top_k=1,
+        ))
+
+    source = model("cuda")
+    quantize_magi2_experts_in_place(source, quant_format=fmt)
+    path = save_magi2_nf4_packed_state(tmp_path / "overlap", source, fuse_gate_up=fused)
+    store = load_magi2_nf4_packed_state(
+        path, model("cpu"), blocksize=64, quant_format=fmt, range_read_backend="staged",
+    )["mlp.moe_mlp"]
+    store.set_expert_weight_access_policy(expert_weight_access="chunked_dequant", expert_dequant_chunk_size=2)
+    offsets = torch.tensor([2, 4, 6, 8], device="cuda", dtype=torch.int32)
+    values = torch.randn(8, store.expert_weight_shape("W_gate")[1], device="cuda", dtype=torch.bfloat16)
+    project = grouped_moe._grouped_linear
+    streams = []
+
+    def observe(*args, **kwargs):
+        streams.append(torch.cuda.current_stream())
+        return project(*args, **kwargs)
+
+    def execute():
+        rows = values.clone().requires_grad_()
+        result = grouped_moe._SegmentedQuantizedExpertMlp.apply(rows, offsets, store, "bmm", "bmm", "torch")
+        return result, torch.autograd.grad(result.float().square().sum(), rows)[0]
+
+    try:
+        monkeypatch.setattr(grouped_moe, "_grouped_linear", observe)
+        monkeypatch.delenv("MIRAI_MAGI_OVERLAP_DEQUANT", raising=False)
+        caller = torch.cuda.current_stream()
+        expected = execute()
+        assert set(streams) == {caller}
+        monkeypatch.setenv("MIRAI_MAGI_OVERLAP_DEQUANT", "1")
+        for _ in range(2):
+            streams.clear()
+            for actual, wanted in zip(execute(), expected, strict=True):
+                torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+            assert sum(s != caller for s in streams) == 4
+        with torch.no_grad():
+            monkeypatch.setattr(type(store._packed_range_reader), "cuda_weight_slot_bytes", 4096)
+            assert grouped_moe._projection_stream(store, values) is None
+    finally:
+        store._packed_range_reader.reader.close()
+
+
 @_requires_nf4
 def test_magi2_nf4_packed_state_round_trip(tmp_path) -> None:
     source_module = _reduced_moe(

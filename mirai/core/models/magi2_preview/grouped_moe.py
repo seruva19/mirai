@@ -1466,6 +1466,40 @@ def _segment_boundaries(ends: list[int] | None, segment: GroupedMMSegment) -> li
     return [0, *(end - segment.row_start for end in ends[segment.group_start:segment.group_stop])]
 
 
+def _projection_stream(store, rows):
+    if (os.getenv("MIRAI_MAGI_OVERLAP_DEQUANT") != "1" or not rows.is_cuda
+            or torch.is_grad_enabled()):
+        return None
+    base = store.store if isinstance(store, _ActiveExpertGroups) else store
+    if type(base) not in (Magi2Nf4ExpertStore, Magi2PackedExpertStore):
+        return None
+    reader = getattr(base, "_packed_range_reader", None)
+    if getattr(reader, "cuda_weight_slot_bytes", 0):
+        # Never bypass a configured lease budget to hold a second projection.
+        return None
+    with torch.cuda.device(rows.device):
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        return torch.cuda.Stream(device=rows.device)
+
+
+def _project_before_down(stream, rows, weight, offsets, backend, boundaries, materialize, start, stop):
+    if stream is None:
+        return _grouped_linear(rows, weight, offsets, backend, boundaries), None
+    # Keep packed reads, arena ownership and unpacking on the caller's stream.
+    # The producer lease cannot end until the caller has joined the GEMM.
+    caller = torch.cuda.current_stream(rows.device)
+    stream.wait_stream(caller)
+    try:
+        with torch.cuda.stream(stream):
+            projected = _grouped_linear(rows, weight, offsets, backend, boundaries)
+            projected.record_stream(caller)
+        down = materialize("W_down", start, stop)
+    finally:
+        caller.wait_stream(stream)
+    return projected, down
+
+
 def run_segmented_grouped_expert_mlp(
     x_sorted: torch.Tensor,
     offsets: torch.Tensor,
@@ -1493,6 +1527,8 @@ def run_segmented_grouped_expert_mlp(
     def weight_lease(key, start, stop):
         return nullcontext(materialize(key, start, stop)) if borrow is None else borrow(key, start, stop)
 
+    stream = _projection_stream(schedule_store, x_sorted)
+
     if segments is None:
         segments = (
             grouped_mm_segments(boundaries, max_groups=max(1, int(max_groups)))
@@ -1512,7 +1548,12 @@ def run_segmented_grouped_expert_mlp(
                 if prefetch is not None:
                     prefetch("W_down", start, stop)
                 _observe_projection(schedule_store, rows)
-                gate, up = _grouped_linear(rows, weight, local_offsets, backend, local_boundaries).chunk(2, dim=-1)
+                projected, ready = _project_before_down(
+                    stream, rows, weight, local_offsets, backend, local_boundaries,
+                    materialize, start, stop,
+                )
+                gate, up = projected.chunk(2, dim=-1)
+                del projected
             del weight
         else:
             with weight_lease("W_gate", start, stop) as weight:
@@ -1524,7 +1565,10 @@ def run_segmented_grouped_expert_mlp(
             with weight_lease("W_up", start, stop) as weight:
                 if prefetch is not None:
                     prefetch("W_down", start, stop)
-                up = _grouped_linear(rows, weight, local_offsets, backend, local_boundaries)
+                up, ready = _project_before_down(
+                    stream, rows, weight, local_offsets, backend, local_boundaries,
+                    materialize, start, stop,
+                )
             del weight
 
         hidden = _swiglu7_forward(
@@ -1535,14 +1579,14 @@ def run_segmented_grouped_expert_mlp(
         )
         del gate, up
 
-        with weight_lease("W_down", start, stop) as weight:
+        with (weight_lease("W_down", start, stop) if ready is None else nullcontext(ready)) as weight:
             if prefetch is not None and next_segment is not None:
                 prefetch(
                     MAGI2_FUSED_GATE_UP if fused_gate_up else "W_gate",
                     next_segment.group_start, next_segment.group_stop,
                 )
             outputs[index] = _grouped_linear(hidden.to(weight.dtype), weight, local_offsets, backend, local_boundaries)
-        del hidden, weight
+        del hidden, weight, ready
     if not outputs:
         return x_sorted.new_empty((0, int(output_columns)))
     if len(outputs) == 1:
@@ -2077,6 +2121,11 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
         x_sorted, offsets = ctx.saved_tensors
         store = ctx.store
         prefetch = _expert_projection_prefetch(store, x_sorted)
+        stream = _projection_stream(store, x_sorted)
+
+        def materialize(key, start, stop):
+            return store.materialize_segment(key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device)
+
         segments = tuple(segment for segment in ctx.segments if segment.row_count)
         grad_segments = [None] * len(segments)
         for index, segment, next_segment in _segment_schedule(segments, store):
@@ -2095,9 +2144,12 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                     if prefetch is not None:
                         prefetch("W_down", start, stop)
                     _observe_projection(store, rows)
-                    gate, up = _grouped_linear(
-                        rows, w_gate_up, local_offsets, ctx.forward_backend, local_boundaries,
-                    ).chunk(2, dim=-1)
+                    projected, ready = _project_before_down(
+                        stream, rows, w_gate_up, local_offsets, ctx.forward_backend, local_boundaries,
+                        materialize, start, stop,
+                    )
+                    gate, up = projected.chunk(2, dim=-1)
+                    del projected
                 else:
                     w_gate = gate_lease.enter_context(_expert_weight_lease(store, "W_gate", start, stop, rows))
                     if prefetch is not None:
@@ -2107,8 +2159,12 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                     w_up = up_lease.enter_context(_expert_weight_lease(store, "W_up", start, stop, rows))
                     if prefetch is not None:
                         prefetch("W_down", start, stop)
-                    up = _grouped_linear(rows, w_up, local_offsets, ctx.forward_backend, local_boundaries)
-                with _expert_weight_lease(store, "W_down", start, stop, rows) as w_down:
+                    up, ready = _project_before_down(
+                        stream, rows, w_up, local_offsets, ctx.forward_backend, local_boundaries,
+                        materialize, start, stop,
+                    )
+                with (_expert_weight_lease(store, "W_down", start, stop, rows)
+                      if ready is None else nullcontext(ready)) as w_down:
                     if prefetch is not None and next_segment is not None:
                         prefetch(
                             MAGI2_FUSED_GATE_UP if store.has_fused_gate_up else "W_gate",
@@ -2117,7 +2173,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                     grad_hidden = _grouped_linear_dx(
                         grad_rows, w_down, local_offsets, ctx.dx_backend, boundaries=local_boundaries
                     )
-                del w_down
+                del w_down, ready
                 if store.has_fused_gate_up:
                     combined = _paired_swiglu7_backward(gate, up, grad_hidden, backend=ctx.activation_backend)
                     del gate, up, grad_hidden

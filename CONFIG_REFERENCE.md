@@ -7301,6 +7301,14 @@ with `cache_compacted_bytes` and monitor the live count `cache_shared_rows`.
 `direct_io` opens 4 KiB-aligned exports with Linux `O_DIRECT` and `preadv`
 or Windows `FILE_FLAG_NO_BUFFERING` and positional `ReadFile` on a synchronous
 read-only handle. Packed workers perform the reads into aligned host memory.
+
+Experimental `MIRAI_MAGI_OVERLAP_DEQUANT=1` runs the MAGI-2 segmented up
+or fused gate/up projection on a separate CUDA stream while unpacking down
+weights on the caller stream, including during backward recomputation.
+Disabled by default. Allow space for one additional decoded down segment
+in forward. Fixed weight slots, CUDA capture and grad-tracked projections
+keep serial execution. Disable if concurrent kernels compete for SM capacity.
+
 On Windows, experimental `MIRAI_PACKED_IOCP_DEPTH` (0 by default, 1–64
 to enable) selects overlapped ReadFile with a private completion port per
 shard. Each wave drains before returning its buffers, including on failure.
