@@ -9035,6 +9035,7 @@
       ],
       "symbols": [
         "MiraiUringReadOp",
+        "RollingIoUringMissRing",
         "IoUringPackedShardReader"
       ],
       "config_keys": [

@@ -127,6 +127,10 @@ class _RollingOp(ctypes.Structure):
     ]
 
 
+class _RollingReady(ctypes.Structure):
+    _fields_ = [("slot", ctypes.c_uint32), ("result", ctypes.c_int32)]
+
+
 class MiraiUringCqeItem(ctypes.Structure):
     _fields_ = [
         ("user_data", ctypes.c_uint64),
@@ -365,7 +369,10 @@ class RollingIoUringMissRing:
         sqpoll: bool = False,
         dual_register_cuda: bool = False,
         device_id: int = 0,
+        dispatch: str = "python",
     ) -> None:
+        if dispatch not in {"python", "native"}:
+            raise ValueError("Rolling io_uring dispatch must be python or native.")
         if slot_count < 2 or slot_count > 256:
             raise ValueError("Rolling io_uring slot_count must be between 2 and 256.")
         if slot_bytes <= 0 or alignment <= 0:
@@ -409,6 +416,21 @@ class RollingIoUringMissRing:
         self._stale_cqes = 0
         self._short_read_errors = 0
         self._generation_counter = 0
+        self._dispatch = None
+        self._dispatch_batches = 0
+        self._dispatch_peak = 0
+        if dispatch == "native":
+            self._dispatch = getattr(bridge, "mirai_uring_dispatch", None)
+            if self._dispatch is None:
+                raise RuntimeError("Native rolling dispatch requires a bridge with mirai_uring_dispatch.")
+            self._dispatch.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint32,
+                ctypes.POINTER(_RollingReady), ctypes.POINTER(ctypes.c_uint32), ctypes.c_int,
+            ]
+            self._dispatch.restype = ctypes.c_int
+            self._tags = (ctypes.c_uint64 * self.slot_count)()
+            self._ready = (_RollingReady * self.slot_count)()
+            self._stale = ctypes.c_uint32()
 
         self._allocate_backing(dual_register_cuda=dual_register_cuda)
         self._open_bridge_ring()
@@ -738,6 +760,8 @@ class RollingIoUringMissRing:
             slot.payload_offset = ticket.payload_offset
             slot.payload_bytes = ticket.payload_bytes
             slot.ticket = ticket
+            if self._dispatch is not None:
+                self._tags[slot_index] = user_data
             self._inflight_count += 1
             slot.submitted = False
         return _RollingOp(
@@ -785,6 +809,25 @@ class RollingIoUringMissRing:
         self._submitted_ops += count
 
     def _reap_available(self, *, wait_min: int) -> int:
+        if self._dispatch is not None:
+            # The worker exclusively owns the tag table. ctypes releases the
+            # GIL during both the CQ wait and generation-aware batch dispatch.
+            count = self._dispatch(
+                self._handle, self._tags, self.slot_count, self._ready, ctypes.byref(self._stale), int(wait_min),
+            )
+            if count < 0:
+                raise OSError(-count, f"io_uring dispatch failed: {os.strerror(-count)}")
+            total = count + self._stale.value
+            if total > self.slot_count:
+                raise RuntimeError("Rolling dispatch exceeded completion capacity.")
+            if total:
+                self._dispatch_batches += 1
+                self._dispatch_peak = max(self._dispatch_peak, total)
+                self._stale_cqes += self._stale.value
+            for index in range(count):
+                item = self._ready[index]
+                self._settle_slot(item.slot, self._slots[item.slot].generation, item.result)
+            return total
         if isinstance(self._bridge, ctypes.CDLL):
             items = (MiraiUringCqeItem * self.slot_count)()
             count = int(
@@ -807,6 +850,9 @@ class RollingIoUringMissRing:
 
     def _handle_cqe(self, user_data: int, res: int) -> None:
         slot_index, gen = decode_rolling_user_data(user_data)
+        self._settle_slot(slot_index, gen, res)
+
+    def _settle_slot(self, slot_index: int, gen: int, res: int) -> None:
         with self._state_lock:
             if slot_index >= self.slot_count:
                 self._stale_cqes += 1
@@ -1024,6 +1070,9 @@ class RollingIoUringMissRing:
                 "rolling_dual_registered_cuda": self._dual_registered_cuda,
                 "rolling_registered_fds": len(self._fixed_fds),
                 "rolling_submitted_ops": self._submitted_ops,
+                "rolling_native_dispatch": self._dispatch is not None,
+                "rolling_dispatch_batches": self._dispatch_batches,
+                "rolling_dispatch_peak": self._dispatch_peak,
                 "rolling_completed_ops": self._completed_ops,
                 "rolling_cancelled_ops": self._cancelled_ops,
                 "rolling_stale_cqes": self._stale_cqes,
@@ -1454,6 +1503,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                         slot_bytes=self._FIXED_BYTES,
                         alignment=self.alignment.alignment_bytes,
                         sqpoll=(self.mode == "rolling_sqpoll"),
+                        dispatch=os.environ.get("MIRAI_PACKED_IO_URING_DISPATCH", "python"),
                         dual_register_cuda=True,
                         device_id=dev_id,
                     )

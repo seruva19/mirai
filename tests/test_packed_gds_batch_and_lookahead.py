@@ -2375,6 +2375,95 @@ def test_rolling_zero_submit_quarantines_until_completion_or_close(completion):
         ring.close()
 
 
+def test_rolling_native_dispatch_reuses_slots_and_propagates_errors():
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import RollingIoUringMissRing
+
+    with pytest.raises(RuntimeError, match="mirai_uring_dispatch"):
+        RollingIoUringMissRing(bridge=object(), dispatch="native")
+    with pytest.raises(ValueError, match="dispatch"):
+        RollingIoUringMissRing(bridge=object(), dispatch="invalid")
+
+    class Bridge:
+        def open_rolling(self, **kwargs):
+            return self
+
+        def submit_one(self, handle, **op):
+            self.op = op
+            return 1
+
+        def dispatch(self, handle, tags, capacity, ready, stale, wait_min):
+            slot = self.op["slot_index"]
+            assert tags[slot] == self.op["user_data"]
+            tags[slot] = 0
+            self.op["slot_view"][:4] = b"data"
+            ready[0].slot = slot
+            ready[0].result = {4: -errno.EIO, 8: 2}.get(self.op["offset"], 4)
+            ctypes.cast(stale, ctypes.POINTER(ctypes.c_uint32))[0] = 1
+            return 1
+
+        def close(self, handle):
+            pass
+
+    bridge = Bridge()
+    bridge.mirai_uring_dispatch = mock.Mock(side_effect=bridge.dispatch)
+    ring = RollingIoUringMissRing(bridge=bridge, slot_count=2, slot_bytes=4096, dispatch="native")
+    try:
+        for index, error in enumerate((None, OSError, EOFError, None)):
+            target = bytearray(4)
+            ticket = ring.submit(fd=3, offset=index * 4, read_bytes=4, target=memoryview(target))
+            if error is None:
+                assert ticket.wait(timeout=2) == (None, 4)
+                assert target == b"data"
+            else:
+                with pytest.raises(error):
+                    ticket.wait(timeout=2)
+                assert target == bytes(4)
+        stats = ring.snapshot()
+        assert stats["rolling_native_dispatch"]
+        assert stats["rolling_dispatch_batches"] == stats["rolling_stale_cqes"] == 4
+        assert stats["rolling_dispatch_peak"] == 2
+        assert stats["rolling_completed_ops"] == 2
+    finally:
+        ring.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not os.getenv("MIRAI_PACKED_IO_URING_LIBRARY"),
+                    reason="requires a Linux io_uring bridge")
+def test_rolling_native_dispatch_order_and_generation(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import (
+        MiraiUringCqeItem, RollingIoUringMissRing, _RollingReady,
+    )
+
+    bridge = ctypes.CDLL(os.environ["MIRAI_PACKED_IO_URING_LIBRARY"])
+    if not hasattr(bridge, "mirai_uring_dispatch"):
+        pytest.skip("legacy bridge without native dispatch")
+    tags = (ctypes.c_uint64 * 6)(*range(65536, 65542))
+    items = (MiraiUringCqeItem * 6)(*(MiraiUringCqeItem(tag, result, 0) for tag, result in (
+        (65538, -5), (65538, 777), (9, 14), (65537, 32), (131072, 42), (65543, 18),
+    )))
+    ready = (_RollingReady * 6)()
+    assert bridge.mirai_uring_route_batch(items, 6, tags, 6, ready) == 2
+    assert [(r.slot, r.result) for r in ready[:2]] == [(2, -5), (1, 32)]
+    assert list(tags) == [65536, 0, 0, 65539, 65540, 65541]
+    assert bridge.mirai_uring_route_batch(items, 7, tags, 6, ready) == -errno.EINVAL
+    path = tmp_path / "synthetic.bin"
+    data = b"".join(bytes([i]) * 4096 for i in range(64))
+    path.write_bytes(data)
+    with path.open("rb") as stream:
+        ring = RollingIoUringMissRing(bridge=bridge, slot_count=8, slot_bytes=4096, dispatch="native")
+        try:
+            ring.register_files([stream.fileno()])
+            bufs = [bytearray(4096) for _ in range(64)]
+            tickets = [ring.submit(fd=stream.fileno(), offset=i * 4096, read_bytes=4096, target=memoryview(buf))
+                       for i, buf in enumerate(bufs)]
+            for ticket in tickets:
+                assert ticket.wait(timeout=3) == (None, 4096)
+            assert b"".join(bufs) == data
+            assert ring.snapshot()["rolling_completed_ops"] == 64
+        finally:
+            ring.close()
+
+
 def test_rolling_microbatch_scatter_and_demand_flush():
     from mirai.core.models.compressed_weights.packed.packed_stream_io import (
         IoUringPackedShardReader, RollingIoUringMissRing,

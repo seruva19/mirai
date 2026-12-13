@@ -636,6 +636,49 @@ int mirai_uring_reap_cqes(
     return (int)reaped;
 }
 
+/* Only the ring worker publishes tags or drains completions. A zero tag
+ * denotes a vacant slot. Preserve CQ order, including failed reads, and
+ * consume a tag once so duplicate CQEs cannot settle a reused ticket. */
+struct mirai_uring_ready {
+    uint32_t slot;
+    int32_t result;
+};
+
+int mirai_uring_route_batch(
+    const struct mirai_uring_cqe_item *items, uint32_t count,
+    uint64_t *tags, uint32_t slots, struct mirai_uring_ready *ready)
+{
+    if (!items || !tags || !ready || !slots || slots > MIRAI_MAX_QUEUE_DEPTH || count > slots)
+        return -EINVAL;
+    uint32_t accepted = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t tag = items[i].user_data;
+        uint32_t slot = (uint16_t)tag;
+        if (!(tag >> 16) || slot >= slots || tags[slot] != tag)
+            continue;
+        tags[slot] = 0;
+        ready[accepted++] = (struct mirai_uring_ready){slot, items[i].result};
+    }
+    return (int)accepted;
+}
+
+int mirai_uring_dispatch(
+    void *handle, uint64_t *tags, uint32_t slots, struct mirai_uring_ready *ready,
+    uint32_t *stale, int wait_min)
+{
+    struct mirai_uring_cqe_item items[MIRAI_MAX_QUEUE_DEPTH];
+    if (!tags || !ready || !stale || !slots || slots > MIRAI_MAX_QUEUE_DEPTH)
+        return -EINVAL;
+    *stale = 0;
+    int count = mirai_uring_reap_cqes(handle, items, slots, wait_min);
+    if (count <= 0)
+        return count;
+    int accepted = mirai_uring_route_batch(items, (uint32_t)count, tags, slots, ready);
+    if (accepted >= 0)
+        *stale = (uint32_t)(count - accepted);
+    return accepted;
+}
+
 void mirai_uring_close(void *handle)
 {
     struct mirai_ring *state = handle;

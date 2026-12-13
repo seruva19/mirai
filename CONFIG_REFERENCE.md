@@ -7297,6 +7297,16 @@ cc -shared -fPIC mirai/core/models/compressed_weights/packed/packed_io_uring.c -
 export MIRAI_PACKED_IO_URING_LIBRARY="$PWD/libmirai_uring.so"
 ```
 
+In `rolling` and `rolling_sqpoll` modes the worker drains a bounded ring of
+registered slots. Experimental `MIRAI_PACKED_IO_URING_DISPATCH=native`
+selects the rebuilt bridge's batch dispatcher. It checks slot generations,
+filters stale and duplicate completions and queues results in completion
+order outside the Python GIL. Payload copies, callbacks, cancellation and
+lease release stay on the existing worker. The default is `python`.
+Compare CPU profiles, queue stalls, `rolling_dispatch_batches`,
+`rolling_dispatch_peak` and `rolling_stale_cqes` with the same depth.
+An older rolling bridge without the dispatch symbol rejects native mode.
+
 
 `MIRAI_PACKED_IO_URING_MODE` is `legacy` by default. `fixed`, `fixed_sqpoll`, and `fixed_sqpoll_hugepages` retain the existing single registered window. `batch`, `batch_sqpoll`, and `batch_sqpoll_hugepages` use bounded split submit/finish read waves with one registered fixed slot per queue entry. `MIRAI_PACKED_IO_URING_DEPTH` selects the clamped queue depth in `2..256` and defaults to `64`. Batch reads label demand traffic as best-effort priority level 0 and cache warm-up as best-effort priority level 7 through unprivileged Linux `IOPRIO_CLASS_BE` bits; neither mode changes file offsets, payload trimming, or tensor values. These environment variables only select the optional Linux transport implementation and are not training configuration keys.
 
