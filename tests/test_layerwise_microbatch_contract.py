@@ -305,6 +305,30 @@ def test_synthetic_layerwise_matches_sequential_gradients_and_optimizer_roundtri
         assert torch.equal(reference_value, restored_candidate.state_dict()[name]), name
 
 
+@pytest.mark.parametrize("codec", ["fp8_block256", "fp8_block256_outlier", "int8_block256_outlier"])
+def test_compressed_boundary_replay_and_peak_accounting(codec):
+    sample = torch.linspace(-1, 1, 513).bfloat16()
+    sample[17], sample[289], sample[-1] = -65536, 32768, 0
+    store = LayerwiseBoundaryStore(num_layers=2, window=1, codec=codec, budget_gib=1)
+    store.save(0, 0, sample)
+    preserve = codec.endswith("_outlier")
+    assert store.estimate_host_bytes_per_boundary(sample) == store.current_host_bytes == 3 * (268 if preserve else 260)
+    restored = store.pop(0, 0)
+    assert store.current_host_bytes == 0
+    assert restored.dtype == sample.dtype and restored.shape == sample.shape
+    assert torch.isfinite(restored).all() and restored[-1] == 0
+    if preserve:
+        assert torch.equal(restored[[17, 289]], sample[[17, 289]])
+        assert (sample - restored).abs().max() < 0.05
+    first, second = make_model_pair()
+    batches = make_batches(4)
+    for model in (first, second):
+        _, (_, nonfinite, metrics) = run_layerwise(model, batches, window=4, codec=codec)
+        assert not nonfinite and metrics.peak_boundary_host_bytes > 0
+        assert all(torch.isfinite(p.grad).all() for p in model.trainable_parameters())
+    assert_parameter_gradients_equal(first, second)
+
+
 def test_int8_boundary_codec_accuracy_and_host_byte_reduction() -> None:
     torch.manual_seed(91)
     sample = (torch.randn(5, 16) * 0.25).bfloat16()
@@ -527,7 +551,7 @@ def test_frozen_prefix_requires_known_ownership_and_keeps_intermediate_blocks(ex
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("codec", ["bf16", "int8_block256"])
+@pytest.mark.parametrize("codec", ["bf16", "int8_block256", "fp8_block256", "fp8_block256_outlier", "int8_block256_outlier"])
 def test_boundary_tiers_and_save_stream_replay(codec):
     with torch.cuda.stream(torch.cuda.Stream()):
         store = LayerwiseBoundaryStore(num_layers=4, window=1, codec=codec, budget_gib=1,
@@ -1725,7 +1749,7 @@ def test_joint_budget_restoration_and_gradient_parity(fail):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("codec", ["bf16", "int8_block256"])
+@pytest.mark.parametrize("codec", ["bf16", "int8_block256", "fp8_block256", "fp8_block256_outlier", "int8_block256_outlier"])
 def test_boundary_return_stream_preserves_values_and_releases_aborted_slot(codec):
     value = torch.arange(513, dtype=torch.float32, device="cuda").bfloat16()
     store = LayerwiseBoundaryStore(num_layers=2, window=2, codec=codec, budget_gib=1)

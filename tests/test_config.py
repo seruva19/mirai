@@ -2319,6 +2319,13 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(subcommand_payload["status"], "ok")
             self.assertEqual(subcommand_payload["layers"], 2)
 
+    def test_lossy_boundary_codecs_require_dense_checkpoints(self):
+        for codec in ("fp8_block256", "fp8_block256_outlier", "int8_block256_outlier"):
+            options = {"layerwise_boundary_codec": codec.upper(), "grad_accum_schedule": "layerwise"}
+            self.assertEqual(TrainingConfig.from_dict({"training": options}).training.layerwise_boundary_codec, codec)
+            with self.assertRaises(ConfigError):
+                TrainingConfig.from_dict({"training": {**options, "layerwise_checkpoint_interval": 2}})
+
     def test_layerwise_microbatch_config_defaults_and_normalization(self) -> None:
         defaults = TrainingConfig.from_dict({})
         self.assertEqual(defaults.training.grad_accum_schedule, "sequential")

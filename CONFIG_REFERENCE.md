@@ -3418,9 +3418,16 @@ Number of microbatches held in one layer-wise boundary window. `0` uses the full
 ### `layerwise_boundary_codec`
 
 - **Type / default:** str / `"bf16"`
-- **Allowed:** `bf16`, `int8_block256`
+- **Allowed:** `bf16`, `int8_block256`, `fp8_block256`, `int8_block256_outlier`, `fp8_block256_outlier`
 
 Storage codec for host-resident layer-boundary activations. `bf16` stores the exact BF16 boundary values. `int8_block256` applies blockwise INT8 quantization with 256 values per block and FP32 scales; this is a lossy recompute boundary and must be evaluated for the intended workload. The key is inert when layer-wise accumulation is disabled.
+
+Experimental `fp8_block256` stores scaled E4M3FN bytes. Both `_outlier`
+variants preserve the largest absolute value per block separately and
+scale the remaining values. Each padded block uses 260 bytes, or 268 bytes
+with the FP32 peak and index. These lossy codecs also apply to retained
+device boundaries. Use checkpoint interval 1 and evaluate replay error,
+route changes and convergence before selecting a codec.
 
 ### `layerwise_boundary_budget_gib`
 

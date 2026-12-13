@@ -23,7 +23,9 @@ route_capture_reservation = ContextVar("route_capture_reservation", default=None
 
 
 ALLOWED_GRAD_ACCUM_SCHEDULES = frozenset({"sequential", "layerwise"})
-ALLOWED_LAYERWISE_BOUNDARY_CODECS = frozenset({"bf16", "int8_block256"})
+ALLOWED_LAYERWISE_BOUNDARY_CODECS = frozenset({
+    "bf16", "int8_block256", "fp8_block256", "int8_block256_outlier", "fp8_block256_outlier",
+})
 ALLOWED_LAYERWISE_RNG_MODES = frozenset({"strict_rng_free", "per_microbatch_fork"})
 
 _DEFAULT_CGROUP_MEMORY_MAX_BYTES = 76 * (1024 ** 3)
@@ -304,6 +306,44 @@ def _dequantize_int8_block(
         numel *= dim
     out = (q * s).reshape(-1)[:numel].reshape(orig_shape)
     return out.to(dtype=orig_dtype)
+
+
+def _encode_boundary_blocks(src, codec):
+    if codec == "int8_block256":
+        return _quantize_int8_block(src)[:2]
+    flat = src.detach().reshape(-1).float()
+    pad = (-flat.numel()) % _INT8_BLOCK_SIZE
+    if pad:
+        flat = torch.nn.functional.pad(flat, (0, pad))
+    blocks = flat.reshape(-1, _INT8_BLOCK_SIZE)
+    preserve = codec.endswith("_outlier")
+    if preserve:
+        # Keep the first absolute maximum and its index in the scale record.
+        # All indices in a block are exactly representable in FP32.
+        index = blocks.abs().argmax(dim=1, keepdim=True)
+        peak = blocks.gather(1, index)
+        blocks = blocks.scatter(1, index, 0.0)
+    fp8 = codec.startswith("fp8_")
+    limit = 448.0 if fp8 else 127.0
+    scale = (blocks.abs().amax(dim=1, keepdim=True) / limit).clamp_min(torch.finfo(torch.float32).tiny)
+    normalized = (blocks / scale).clamp(-limit, limit)
+    if fp8:
+        payload = normalized.to(torch.float8_e4m3fn).view(torch.uint8)
+    else:
+        payload = normalized.round().to(torch.int8)
+    metadata = torch.cat((scale, index.float(), peak), dim=1) if preserve else scale
+    return payload, metadata
+
+
+def _decode_boundary_blocks(entry):
+    payload = entry.tensor.to(device=entry.device, non_blocking=True)
+    metadata = entry.scales.to(device=entry.device, non_blocking=True)
+    if entry.codec.startswith("fp8_"):
+        payload = payload.view(torch.float8_e4m3fn)
+    restored = payload.float() * metadata[:, :1]
+    if entry.codec.endswith("_outlier"):
+        restored.scatter_(1, metadata[:, 1:2].long(), metadata[:, 2:3])
+    return restored.flatten()[:math.prod(entry.orig_shape)].reshape(entry.orig_shape).to(entry.orig_dtype)
 
 
 @dataclass
@@ -594,9 +634,10 @@ class LayerwiseBoundaryStore:
 
     def estimate_host_bytes_per_boundary(self, sample: torch.Tensor) -> int:
         numel = sample.numel()
-        if self.codec == "int8_block256":
+        if self.codec != "bf16":
             num_blocks = (numel + _INT8_BLOCK_SIZE - 1) // _INT8_BLOCK_SIZE
-            return num_blocks * _INT8_BLOCK_SIZE + num_blocks * 4
+            metadata_bytes = 12 if self.codec.endswith("_outlier") else 4
+            return num_blocks * (_INT8_BLOCK_SIZE + metadata_bytes)
         if sample.dtype in (torch.bfloat16, torch.float16):
             return numel * 2
         return numel * sample.element_size()
@@ -675,8 +716,8 @@ class LayerwiseBoundaryStore:
             self._notify_weight_cache_budget(prospective_host_bytes=self.current_host_bytes + est_bytes)
         event = None
         try:
-            if self.codec == "int8_block256":
-                q, s, _, _ = _quantize_int8_block(src)
+            if self.codec != "bf16":
+                q, s = _encode_boundary_blocks(src, self.codec)
                 if in_vram or device.type != "cuda":
                     stored_t, stored_s = q.clone(), s.clone()
                 else:
@@ -756,6 +797,8 @@ class LayerwiseBoundaryStore:
             return _dequantize_int8_block(
                 entry.tensor, entry.scales, entry.orig_shape, entry.orig_dtype, entry.device
             )
+        if entry.codec != "bf16":
+            return _decode_boundary_blocks(entry)
         if entry.in_vram or entry.device.type != "cuda":
             return entry.tensor
         return entry.tensor.to(device=entry.device, non_blocking=True)

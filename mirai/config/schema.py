@@ -2065,9 +2065,12 @@ class TrainingConfig:
         if not isinstance(layerwise_boundary_codec_raw, str):
             raise ConfigError("training.layerwise_boundary_codec must be a string.")
         layerwise_boundary_codec = layerwise_boundary_codec_raw.strip().lower()
-        if layerwise_boundary_codec not in {"bf16", "int8_block256"}:
+        if layerwise_boundary_codec not in {
+            "bf16", "int8_block256", "fp8_block256", "int8_block256_outlier", "fp8_block256_outlier",
+        }:
             raise ConfigError(
-                "training.layerwise_boundary_codec must be 'bf16' or 'int8_block256'."
+                "training.layerwise_boundary_codec must be bf16, int8_block256, fp8_block256, "
+                "int8_block256_outlier or fp8_block256_outlier."
             )
         layerwise_budget_raw = training_table.get("layerwise_boundary_budget_gib", 0.0)
         if type(layerwise_budget_raw) not in {int, float}:
