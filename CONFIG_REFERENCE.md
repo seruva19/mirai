@@ -3467,6 +3467,24 @@ costs. Individual gaps may exceed the interval. This assumes additive costs
 and equal boundary sizes. Inspect `layerwise_host_checkpoints` for the chosen
 zero-based layer indices.
 
+### `layerwise_checkpoint_transfer_ms`
+
+Default `[]` preserves the fixed VRAM tail. Supply `[offload, reload]` in
+milliseconds per window for one boundary, using the same window size as
+`layerwise_replay_costs_ms`. Both values must be finite and non-negative.
+Requires per-layer costs and a checkpoint interval above one.
+
+With these costs the planner can place the `layerwise_vram_tail_layers`
+device slots anywhere in the backward span. Expert lookahead still follows
+reverse layer order. The interval sets an upper bound on host slots over
+the remaining layers. The planner also limits these slots to available
+host boundary space after the prologue. It prices one offload per host
+checkpoint and a reload for every layer reconstructed or replayed from it.
+Automatic window sizing first fits the minimum required checkpoint count.
+The model assumes equal boundary sizes and additive exposed transfer costs.
+Inspect `layerwise_window_checkpoints` and `layerwise_window_device_checkpoints`
+for host and device indices in each window.
+
 ### `layerwise_replay_read_ms_per_mib`
 
 Default `0.0` keeps the supplied replay costs fixed. A positive finite
@@ -3716,7 +3734,7 @@ Give routed expert slices in the first N transformer layers priority in the exis
 - **Type / default:** int / `0`
 - **Allowed / range:** integer `>= 0`
 
-Number of trailing transformer layers whose boundary activations remain on the compute device instead of counting against host-boundary storage. Values larger than the layer count are clamped by the runtime to the layer count. The key is inert when layer-wise accumulation is disabled.
+Number of trailing transformer layers whose boundary activations remain on the compute device instead of counting against host-boundary storage. With `layerwise_checkpoint_transfer_ms` set, this count becomes the number of device slots available across the backward span. Moving these slots earlier can keep device memory occupied longer during backward. Values larger than the layer count are clamped by the runtime to the layer count. The key is inert when layer-wise accumulation is disabled.
 
 ### `layerwise_rng_mode`
 

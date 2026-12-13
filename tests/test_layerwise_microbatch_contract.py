@@ -605,6 +605,108 @@ def test_replay_planner_matches_exhaustive_segment_cost():
             assert actual == expected
 
 
+def test_tiered_checkpoint_plan_matches_exhaustive_placement():
+    from itertools import product
+    from mirai.core.training.runtime.layerwise_microbatch import plan_tiered_checkpoints
+
+    costs = (6, 0, 3, 10, 1, 2)
+    n = len(costs)
+    for offload, reload in ((0, 0), (1, 3), (40, 0)):
+        def score(anchors, device, offload=offload, reload=reload):
+            return (len(set(anchors) - device) * offload
+                    + sum(sum(costs[a:i]) + (0 if a in device else reload) for i, a in enumerate(anchors)))
+
+        candidates = []
+        for states in product(range(3), repeat=n):
+            if not states[0]:
+                continue
+            anchors = [max(j for j in range(i + 1) if states[j]) for i in range(n)]
+            device = {i for i in range(n) if states[i] == 2}
+            candidates.append((states.count(1), len(device), score(anchors, device)))
+        for ram in range(n + 1):
+            for gpu in range(n - ram + 1):
+                if not ram + gpu:
+                    with pytest.raises(ValueError, match="first checkpoint"):
+                        plan_tiered_checkpoints(costs, ram, gpu, offload, reload)
+                    continue
+                anchors, device = plan_tiered_checkpoints(costs, ram, gpu, offload, reload)
+                assert len(set(anchors) - device) <= ram and len(device) == gpu
+                assert device <= set(anchors) and anchors[0] == 0
+                assert all(a == i or a == anchors[i - 1] for i, a in enumerate(anchors))
+                assert score(anchors, device) == min(c for h, d, c in candidates if h <= ram and d <= gpu)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("offload", [0, 5])
+def test_tiered_checkpoints_replan_under_ram_limit_and_match_gradients(device, offload):
+    reference, candidate = make_model_pair(stochastic=True)
+    batches = [{k: v.to(device) for k, v in b.items()} for b in make_batches(3)]
+
+    def run(model, enabled):
+        cfg = TrainingConfig.from_dict({"training": {
+            "grad_accum_schedule": "layerwise", "gradient_accumulation": 3,
+            "layerwise_microbatch_window": 2, "layerwise_checkpoint_interval": 2,
+            "layerwise_vram_tail_layers": 1, "layerwise_rng_mode": "per_microbatch_fork",
+            "layerwise_replay_costs_ms": [99, 1, 1, 1],
+            "layerwise_checkpoint_transfer_ms": [offload, 0.25] if enabled else [],
+            "layerwise_boundary_budget_gib": (640 if enabled else 1280) / 1024**3,
+        }})
+        adapter = SyntheticLayerwiseAdapter(model.to(device))
+        adapter.prologue_device = torch.device(device)
+        pipeline = SimpleNamespace(build_layerwise_microbatch_adapter=lambda _: adapter)
+        trainer = make_execution_trainer(cfg, pipeline)
+        torch.manual_seed(123)
+        result = accumulate_training_gradients(
+            trainer=trainer, grad_accum=3, build_batch=batches.__getitem__,
+            params=model.trainable_parameters(), gradient_cpu_offload=False,
+        )
+        return result.last_metrics, torch.rand(8, device=device)
+
+    expected, rng = run(reference, False)
+    actual, observed = run(candidate, True)
+    assert torch.equal(rng, observed)
+    assert expected["loss_values"] == actual["loss_values"]
+    assert_parameter_gradients_equal(reference, candidate)
+    stats = actual["diagnostics"]
+    assert stats["layerwise_window_device_checkpoints"][0] == [1]
+    assert stats["layerwise_window_checkpoints"][0] == [0]
+    assert len(stats["layerwise_window_checkpoints"][1]) == (1 if offload else 2)
+    assert stats["layerwise_peak_boundary_host_bytes"] == 640
+    assert "layerwise_window_device_checkpoints" not in expected["diagnostics"]
+
+
+@pytest.mark.parametrize("basis", ["logical", "storage"])
+def test_tiered_checkpoints_use_previous_reads_after_frozen_prefix(basis):
+    reference, candidate = make_model_pair()
+    for model in (reference, candidate):
+        model.requires_grad_(False)
+        for i in (1, 3):
+            model.blocks[i].lora_a.requires_grad_(True)
+            model.blocks[i].lora_b.requires_grad_(True)
+    batches = make_batches(3)
+    run_sequential(reference, batches)
+    adapter = SyntheticLayerwiseAdapter(candidate)
+    adapter.has_trainable_prologue = lambda: False
+    adapter.first_backward_layer = lambda params: 1
+    result, aborted, _ = execute_layerwise_microbatches(
+        adapter=adapter, grad_accum=3, build_batch=batches.__getitem__,
+        params=candidate.trainable_parameters(), previous_replay_bytes=(0, 100 << 20, 0, 0),
+        config=LayerwiseMicrobatchConfig(
+            skip_frozen_prefix=True, boundary_prefetch=True, checkpoint_interval=2,
+            window=2, auto_window=True, vram_tail_layers=1, pinned_boundary_layers=0,
+            replay_costs_ms=(0, 1, 5, 1), replay_read_ms_per_mib=1, replay_read_basis=basis,
+            checkpoint_transfer_ms=(0, 0.25),
+        ),
+    )
+    assert not aborted
+    stats = result["diagnostics"]
+    assert stats["layerwise_window_checkpoints"] == [[1], [3]]
+    assert stats["layerwise_window_device_checkpoints"] == [[2], [1]]
+    assert stats["layerwise_replay_packed_bytes"] == [0] * 4
+    assert_parameter_gradients_equal(reference, candidate)
+
+
 def test_layerwise_replay_avoids_expensive_layer():
     reference, candidate = make_model_pair()
     batches = make_batches(3)

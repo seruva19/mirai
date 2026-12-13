@@ -194,6 +194,7 @@ def accumulate_training_gradients(
                             auto_window=bool(getattr(config_training, "layerwise_auto_window", False)),
                             checkpoint_interval=int(getattr(config_training, "layerwise_checkpoint_interval", 1)),
                             replay_costs_ms=tuple(getattr(config_training, "layerwise_replay_costs_ms", ())),
+                            checkpoint_transfer_ms=tuple(getattr(config_training, "layerwise_checkpoint_transfer_ms", ())),
                             replay_read_ms_per_mib=read_cost,
                             replay_read_basis=read_basis,
                             moe_reconstruction_mib=getattr(config_training, "layerwise_moe_reconstruction_mib", 0),

@@ -547,6 +547,7 @@ class TrainingSection:
     layerwise_auto_window: bool = False
     layerwise_checkpoint_interval: int = 1
     layerwise_replay_costs_ms: list[float] = field(default_factory=list)
+    layerwise_checkpoint_transfer_ms: list[float] = field(default_factory=list)
     layerwise_replay_read_ms_per_mib: float = 0.0
     layerwise_replay_read_basis: str = "logical"
     layerwise_moe_reconstruction_mib: int = 0
@@ -1908,6 +1909,7 @@ class TrainingConfig:
             "layerwise_auto_window",
             "layerwise_checkpoint_interval",
             "layerwise_replay_costs_ms",
+            "layerwise_checkpoint_transfer_ms",
             "layerwise_replay_read_ms_per_mib",
             "layerwise_replay_read_basis",
             "layerwise_moe_reconstruction_mib",
@@ -2100,6 +2102,14 @@ class TrainingConfig:
         ):
             raise ConfigError("training.layerwise_replay_costs_ms requires a list of finite non-negative "
                               "numbers and a checkpoint interval above one when populated.")
+        transfers = training_table.get("layerwise_checkpoint_transfer_ms", [])
+        if not isinstance(transfers, list) or (transfers and (
+            not replay_costs or len(transfers) != 2 or any(
+                type(c) not in (int, float) or not math.isfinite(c) or c < 0 for c in transfers
+            )
+        )):
+            raise ConfigError("training.layerwise_checkpoint_transfer_ms requires [offload, reload] finite "
+                              "non-negative costs and populated layerwise_replay_costs_ms when enabled.")
         replay_read = training_table.get("layerwise_replay_read_ms_per_mib", 0.0)
         if (
             type(replay_read) not in (int, float) or not math.isfinite(replay_read) or replay_read < 0
@@ -3935,6 +3945,7 @@ class TrainingConfig:
             layerwise_auto_window=auto_window,
             layerwise_checkpoint_interval=interval,
             layerwise_replay_costs_ms=[float(c) for c in replay_costs],
+            layerwise_checkpoint_transfer_ms=[float(c) for c in transfers],
             layerwise_replay_read_ms_per_mib=float(replay_read),
             layerwise_replay_read_basis=replay_basis,
             layerwise_moe_reconstruction_mib=moe_reconstruction,
