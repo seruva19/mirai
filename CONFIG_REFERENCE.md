@@ -3717,7 +3717,9 @@ host storage throughout. Both kinds count against the same host budget.
 Experimental CUDA transfer overlap. Forward submits pinned saves on a
 separate stream and waits for the previous save before submitting another.
 During backward a side stream restores the next host boundary while the
-current microbatch recomputes. The consumer waits on its event. Allow space
+current microbatch recomputes. When the next layer needs reconstruction,
+the stream restores its starting checkpoint without releasing the host copy.
+The consumer waits on its event. Allow space
 for an outstanding source, one restored boundary and codec workspace.
 Pageable copies may block the host. CPU and resident boundaries stay on
 the ordinary path. The codec and optimizer update order are unchanged.

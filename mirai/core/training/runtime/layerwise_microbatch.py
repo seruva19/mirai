@@ -588,7 +588,8 @@ class LayerwiseBoundaryStore:
         return layer - (layer - first_layer) % self.checkpoint_interval
 
     def reload_anchor(self, layer: int, micro_idx: int) -> torch.Tensor:
-        return self._restore(self._slots[layer, micro_idx])
+        key = (layer, micro_idx)
+        return self._take_return(key, self._slots[key])
 
     def check_budget(self, sample: torch.Tensor, *, first_layer: int = 0) -> int:
         host_layers = self.host_layers(first_layer)
@@ -703,6 +704,9 @@ class LayerwiseBoundaryStore:
                 hb += entry.scales.numel() * entry.scales.element_size()
             self.current_host_bytes = max(0, self.current_host_bytes - hb)
             self._notify_weight_cache_budget()
+        return self._take_return(key, entry)
+
+    def _take_return(self, key: tuple[int, int], entry: _StoredBoundary) -> torch.Tensor:
         if self._pending_return is not None and self._pending_return[0] == key:
             _, output, ready = self._pending_return
             current = torch.cuda.current_stream(entry.device)
@@ -1372,9 +1376,10 @@ def execute_layerwise_microbatches(
                                 boundary = store.pop(layer_idx, local_m) if rebuilt is None else rebuilt.pop()
                                 if config.boundary_prefetch:
                                     if local_m + 1 < window_size:
-                                        store.prefetch(layer_idx, local_m + 1)
+                                        if rebuilt is None:
+                                            store.prefetch(layer_idx, local_m + 1)
                                     elif layer_idx > first_layer:
-                                        store.prefetch(layer_idx - 1, 0)
+                                        store.prefetch(store.anchor(layer_idx - 1, first_layer), 0)
                                 grad_out = grad_hidden[local_m]
                                 if grad_out is None:
                                     continue

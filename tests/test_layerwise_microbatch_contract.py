@@ -581,6 +581,10 @@ def test_sparse_checkpoint_reconstruction(device, interval, tail, stochastic):
     assert dense["loss_values"] == sparse["loss_values"]
     assert "layerwise_reconstruction_calls" not in dense["diagnostics"]
     assert sparse["diagnostics"]["layerwise_peak_boundary_host_bytes"] == cap
+    # Each window returns the first microbatch of every host-backed layer
+    # except the top layer. Only saved layers also return a second microbatch.
+    hits = 2 * min(host, 3) + len(range(0, host, interval))
+    assert sparse["diagnostics"]["layerwise_boundary_prefetch_hits"] == (hits if device == "cuda" else 0)
     assert sparse["diagnostics"]["layerwise_reconstruction_calls"] == 3 * sum(i % interval for i in range(host))
     for a, b in zip(reference.trainable_parameters(), candidate.trainable_parameters(), strict=True):
         assert torch.equal(a.grad, b.grad)
@@ -650,6 +654,7 @@ def test_tiered_checkpoints_replan_under_ram_limit_and_match_gradients(device, o
             "layerwise_vram_tail_layers": 1, "layerwise_rng_mode": "per_microbatch_fork",
             "layerwise_replay_costs_ms": [99, 1, 1, 1],
             "layerwise_checkpoint_transfer_ms": [offload, 0.25] if enabled else [],
+            "layerwise_boundary_prefetch": enabled,
             "layerwise_boundary_budget_gib": (640 if enabled else 1280) / 1024**3,
         }})
         adapter = SyntheticLayerwiseAdapter(model.to(device))
@@ -670,6 +675,7 @@ def test_tiered_checkpoints_replan_under_ram_limit_and_match_gradients(device, o
     assert_parameter_gradients_equal(reference, candidate)
     stats = actual["diagnostics"]
     assert stats["layerwise_window_device_checkpoints"][0] == [1]
+    assert (stats["layerwise_boundary_prefetch_hits"] > 0) == (device == "cuda")
     assert stats["layerwise_window_checkpoints"][0] == [0]
     assert len(stats["layerwise_window_checkpoints"][1]) == (1 if offload else 2)
     assert stats["layerwise_peak_boundary_host_bytes"] == 640
