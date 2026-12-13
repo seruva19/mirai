@@ -7624,6 +7624,21 @@ retain full sample-local visibility. Backward treats selection as fixed
 and saves selected indices instead of expanded K/V. Small windows can
 increase index storage and launch overhead. Evaluate convergence separately.
 
+MAGI-2 Preview with `adapter.target_preset = "attn_router_routed_experts"`
+accepts two experimental options under `model.params.family_params`.
+`expert_lora_basis` defaults to `"independent"` (train A and B per expert).
+`"shared"` uses one A per layer and projection across all its routed heads
+and experts. `"frozen"` freezes independent A matrices. `"shared_frozen"`
+freezes a shared A. B remains per expert. A shared checkpoint stores a
+single A row even with sparse export. Use the same basis when restoring.
+
+`expert_lora_update_interval` defaults to 1. A positive integer N enables
+expert adapter gradients on optimizer steps 0, N, 2N and so on. Between
+updates the adapter still contributes to predictions and input gradients.
+No expert factor gradients accumulate on those steps. The schedule uses
+the restored global step. Keep N fixed on resume. Compare time to the same
+validation loss and held-out video quality before selecting a setting.
+
 For routed MAGI-2 Preview LoRA, experimental `family_params.expert_lora_group_size`
 accepts `0` (default, disabled) or an integer from `2` to `32`. The limit
 counts nonempty experts. Consecutive experts with equal token counts and

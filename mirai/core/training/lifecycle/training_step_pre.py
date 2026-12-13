@@ -113,6 +113,10 @@ def _run_pre_postprocessed_training_step(
     run_state = session.run_state
     in_backward_experts = getattr(optimizer, "_mirai_in_backward_experts", None)
 
+    set_expert_step = getattr(trainer.pipeline, "set_expert_lora_training_step", None)
+    if callable(set_expert_step):
+        set_expert_step(step=int(run_state.global_step))
+
     if getattr(trainer.pipeline, "supports_vsqa_training_progress", lambda: False)():
         trainer.pipeline.set_vsqa_training_progress(step=int(run_state.global_step))
 

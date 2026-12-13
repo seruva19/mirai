@@ -11,8 +11,34 @@ from mirai.core.models.adapters.lora_allocation import lora_scale
 from mirai.core.models.compressed_weights.execution.active_expert_lora import ActiveExpertLoRA
 
 
+def expert_lora_options(params):
+    basis = params.get("expert_lora_basis", "independent")
+    interval = params.get("expert_lora_update_interval", 1)
+    if basis not in ("independent", "frozen", "shared", "shared_frozen"):
+        raise ValueError("MAGI-2 expert_lora_basis must be independent, frozen, shared or shared_frozen.")
+    if type(interval) is not int or interval < 1:
+        raise ValueError("MAGI-2 expert_lora_update_interval must be a positive integer.")
+    return basis, interval
+
+
 class Magi2ExpertLoRA(ActiveExpertLoRA):
     _expert_rows: dict[int, int] | None = None
+    shared_lora_a = False
+    update_enabled = True
+
+    def __init__(self, *, basis="independent", **kwargs):
+        self.shared_lora_a = basis in ("shared", "shared_frozen")
+        super().__init__(**kwargs)
+        if basis in ("frozen", "shared_frozen"):
+            self.lora_a.requires_grad_(False)
+
+    def _initial_a_rows(self, num_experts):
+        return 1 if self.shared_lora_a else num_experts
+
+    def _projection_factors(self, row):
+        a = self.lora_a[0 if self.shared_lora_a else row]
+        b = self.lora_b[row]
+        return (a, b) if self.update_enabled else (a.detach(), b.detach())
 
     def set_active_experts(self, expert_ids: Iterable[int]) -> None:
         ids = sorted(set(expert_ids))
@@ -31,7 +57,9 @@ class Magi2ExpertLoRA(ActiveExpertLoRA):
         self.set_active_experts(ids)
         a_ids = torch.tensor(ids, device=self.lora_a.device)
         b_ids = a_ids.to(self.lora_b.device)
-        self.lora_a = nn.Parameter(self.lora_a.detach().index_select(0, a_ids))
+        if not self.shared_lora_a:
+            self.lora_a = nn.Parameter(self.lora_a.detach().index_select(0, a_ids),
+                                       requires_grad=self.lora_a.requires_grad)
         self.lora_b = nn.Parameter(self.lora_b.detach().index_select(0, b_ids))
         self._expert_rows = rows
 
@@ -62,13 +90,22 @@ class Magi2ExpertLoRA(ActiveExpertLoRA):
 
         factors = tuple(self._factor_row(i) for i in groups)
         count = len(groups)
-        if factors == tuple(range(factors[0], factors[0] + count)):
-            a = self.lora_a.narrow(0, factors[0], count)
-            b = self.lora_b.narrow(0, factors[0], count)
+        contiguous = factors == tuple(range(factors[0], factors[0] + count))
+
+        def select(factor):
+            if not self.update_enabled:
+                factor = factor.detach()
+            if contiguous:
+                return factor.narrow(0, factors[0], count)
+            return factor.index_select(0, ids(factors, factor.device))
+
+        b = select(self.lora_b)
+        if self.shared_lora_a:
+            a = self.lora_a if self.update_enabled else self.lora_a.detach()
+            low = torch.nn.functional.linear(x.reshape(-1, x.shape[-1]), a[0].to(x)).view(count, -1, self.rank)
         else:
-            a = self.lora_a.index_select(0, ids(factors, self.lora_a.device))
-            b = self.lora_b.index_select(0, ids(factors, self.lora_b.device))
-        low = torch.bmm(x.reshape(count, -1, x.shape[-1]), a.to(x).transpose(1, 2))
+            a = select(self.lora_a)
+            low = torch.bmm(x.reshape(count, -1, x.shape[-1]), a.to(x).transpose(1, 2))
         low = self._apply_timestep_rank_mask(low)
         if self._expert_selection_active:
             mask = self.active_expert_mask

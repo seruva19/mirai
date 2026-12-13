@@ -3641,6 +3641,148 @@ def test_grouped_expert_lora_matches_individual_factors(tmp_path, monkeypatch, a
             torch.testing.assert_close(value, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("basis", ["independent", "shared", "frozen", "shared_frozen"])
+@pytest.mark.parametrize("compact,sparse", [(True, True), (False, True), (False, False)])
+def test_expert_basis_update_interval_and_resume(basis, compact, sparse):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.expert_lora import expert_lora_options
+
+    def make():
+        module = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
+        pipe = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+        torch.nn.Module.__init__(pipe)
+        pipe.transformer = _container(module)
+        pipe._expert_stores = quantize_magi2_experts_in_place(pipe.transformer, quant_format="fp8")
+        pipe._compact_expert_lora = compact
+        pipe._expert_lora_basis, pipe._expert_lora_update_interval = expert_lora_options(
+            dict(expert_lora_basis=basis, expert_lora_update_interval=2))
+        pipe.set_adapter_config(SimpleNamespace(
+            target_preset="attn_router_routed_experts", rank=3, alpha=2., sparse_expert_export=sparse,
+            expert_selection="routing_topk"))
+        for adapter in module._mirai_expert_lora.values():
+            adapter.set_active_experts([0, 2, 4, 6])
+            with torch.no_grad():
+                adapter.lora_b.normal_(std=0.1)
+        if compact:
+            pipe.prepare_compact_expert_lora()
+        return pipe, module, torch.optim.AdamW(pipe.get_trainable_parameters(), lr=0.01, weight_decay=0.1)
+
+    pipe, module, opt = make()
+    adapters = module._mirai_expert_lora
+    for adapter in adapters.values():
+        assert adapter.lora_a.shape[0] == (1 if basis.startswith("shared") else (4 if compact else 8))
+        assert adapter.lora_a.requires_grad == ("frozen" not in basis)
+    plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+    backend = Magi2QuantizedGroupedMoEBackend(plan, expert_autograd="segmented_recompute", expert_lora_group_size=4)
+    oracle = Magi2QuantizedGroupedMoEBackend(plan)
+    rows = torch.randn(4, 2, module.d_head, requires_grad=True)
+    scores = torch.rand(2, 4, 2, requires_grad=True)
+    routes = torch.tensor([[[2, 0]] * 4] * 2)
+
+    def update(pipeline, target, optimizer, step):
+        pipeline.set_expert_lora_training_step(step=step)
+        optimizer.zero_grad(set_to_none=True)
+        rows.grad = scores.grad = None
+        result = backend.execute(target, rows, scores, routes)
+        loss = result.square().mean()
+        loss.backward()
+        assert rows.grad is not None and scores.grad is not None
+        for adapter in target._mirai_expert_lora.values():
+            assert (adapter.lora_b.grad is None) == bool(step % 2)
+            assert (adapter.lora_a.grad is None) == (bool(step % 2) or "frozen" in basis)
+        optimizer.step()
+        return result.detach(), loss.detach(), rows.grad, scores.grad
+
+    factors = tuple(p for a in adapters.values() for p in (a.lora_a, a.lora_b) if p.requires_grad)
+    ref = oracle.execute(module, rows, scores, routes)
+    grads = torch.autograd.grad(ref.square().mean(), (rows, scores, *factors))
+    result, loss, dx, dp = update(pipe, module, opt, 0)
+    torch.testing.assert_close(result, ref)
+    torch.testing.assert_close(loss, ref.square().mean())
+    torch.testing.assert_close((dx, dp, *(p.grad for p in factors)), grads)
+    state, saved_opt = deepcopy(pipe.state_dict()), deepcopy(opt.state_dict())
+    before = [p.detach().clone() for p in factors]
+    pipe.set_expert_lora_training_step(step=0)
+    ref = oracle.execute(module, rows, scores, routes)
+    expected = torch.autograd.grad(ref.square().mean(), (rows, scores))
+    skipped = update(pipe, module, opt, 1)
+    torch.testing.assert_close(skipped[2:], expected)
+    for a, b in zip(before, factors, strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+    resumed, restored, optimizer = make()
+    resumed.load_adapter_state(state)
+    optimizer.load_state_dict(saved_opt)
+    torch.testing.assert_close(update(resumed, restored, optimizer, 1), skipped)
+    torch.testing.assert_close(update(resumed, restored, optimizer, 2), update(pipe, module, opt, 2))
+    torch.testing.assert_close(resumed.state_dict(), pipe.state_dict())
+
+
+def test_expert_basis_step_is_set_before_batch_after_resume(monkeypatch):
+    from types import SimpleNamespace
+    from mirai.core.training.lifecycle import training_step_pre
+
+    pipe = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipe)
+    module = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
+    pipe.transformer = _container(module)
+    pipe._expert_lora_update_interval = 3
+    pipe._expert_working_set = SimpleNamespace(fraction=1.0)
+    module._mirai_expert_lora = {"W_gate": SimpleNamespace()}
+    session = SimpleNamespace(config=None, trainer=SimpleNamespace(pipeline=pipe),
+                              optimizer=None, scheduler=None, run_state=SimpleNamespace(global_step=5),
+                              event_bus=None, callbacks=())
+
+    class StepStarted(Exception):
+        pass
+
+    def started(*args, **kwargs):
+        assert kwargs["event_type"] == "step.started"
+        assert module._mirai_expert_lora["W_gate"].update_enabled is (kwargs["step"] % 3 == 0)
+        raise StepStarted
+
+    monkeypatch.setattr(training_step_pre, "emit_event", started)
+    for step in (5, 5, 6):
+        session.run_state.global_step = step
+        with pytest.raises(StepStarted):
+            training_step_pre._run_pre_postprocessed_training_step(session, sampling_context=None)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_expert_basis_validation_and_shared_gradient_reduction(device):
+    from mirai.core.models.magi2_preview.expert_lora import Magi2ExpertLoRA, expert_lora_options
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    for invalid in (dict(expert_lora_basis="other"), dict(expert_lora_update_interval=True),
+                    dict(expert_lora_update_interval=0)):
+        with pytest.raises(ValueError, match="expert_lora_"):
+            expert_lora_options(invalid)
+    args = dict(adapter_name="gate", num_experts=4, in_features=6, out_features=7, rank=2, alpha=2)
+    shared = Magi2ExpertLoRA(**args, basis="shared").to(device)
+    independent = Magi2ExpertLoRA(**args).to(device)
+    with torch.no_grad():
+        shared.lora_b.normal_()
+        independent.lora_a.copy_(shared.lora_a.expand_as(independent.lora_a))
+        independent.lora_b.copy_(shared.lora_b)
+    x = torch.randn(4, 3, 6, device=device)
+    for adapter in (shared, independent):
+        sum(adapter(x[i], expert_idx=i).square().sum() for i in range(4)).backward()
+    torch.testing.assert_close(shared.lora_a.grad, independent.lora_a.grad.sum(0, keepdim=True))
+    torch.testing.assert_close(shared.lora_b.grad, independent.lora_b.grad)
+    groups = (3, 1, 0)
+    x = x[:3].requires_grad_()
+    ref = torch.stack([independent(x[i], expert_idx=g) for i, g in enumerate(groups)])
+    shared.update_enabled = False
+    low, b, scale = shared.prepare_grouped_update(x, groups, {})
+    output = torch.bmm(low, b) * scale
+    torch.testing.assert_close(output, ref)
+    dx, da, db = torch.autograd.grad(output.sum(), (x, shared.lora_a, shared.lora_b), allow_unused=True)
+    assert da is None and db is None
+    torch.testing.assert_close(dx, torch.autograd.grad(ref.sum(), x)[0])
+
+
 @pytest.mark.parametrize("sparse_export,compact_runtime", [(False, False), (True, False), (True, True)])
 def test_magi2_packed_expert_lora_composes_with_int8_segment_recompute(sparse_export, compact_runtime) -> None:
     from copy import deepcopy

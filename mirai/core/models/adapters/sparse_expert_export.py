@@ -40,7 +40,9 @@ class SparseExpertExportPolicy:
             raise ValueError(f"Compact expert adapter '{name}' has inconsistent selected rows.")
         for suffix, factor in ((SPARSE_A_SUFFIX, module.lora_a), (SPARSE_B_SUFFIX, module.lora_b)):
             state[f"{name}{suffix}"] = (
-                factor.detach() if compact_ids is not None else
+                factor.detach() if compact_ids is not None or (
+                    suffix == SPARSE_A_SUFFIX and getattr(module, "shared_lora_a", False)
+                ) else
                 factor.detach().index_select(0, ids.to(factor.device))
             )
         state[f"{name}{SPARSE_IDS_SUFFIX}"] = ids.detach().cpu()
@@ -71,7 +73,8 @@ def load_compact_expert_adapter(
             f"Compact expert adapter '{name}' mask length {int(mask.numel())} "
             f"does not match module num_experts {num_experts}."
         )
-    if int(ids.numel()) != int(a_sel.shape[0]) or int(ids.numel()) != int(
+    shared = getattr(module, "shared_lora_a", False)
+    if (1 if shared else int(ids.numel())) != int(a_sel.shape[0]) or int(ids.numel()) != int(
         b_sel.shape[0]
     ):
         raise ValueError(
@@ -86,7 +89,10 @@ def load_compact_expert_adapter(
         module.lora_b.copy_(b_sel)
     else:
         src_ids = ids.to(device=module.lora_a.device)
-        module.lora_a.index_copy_(0, src_ids, a_sel.to(module.lora_a))
+        if shared:
+            module.lora_a.copy_(a_sel)
+        else:
+            module.lora_a.index_copy_(0, src_ids, a_sel.to(module.lora_a))
         rebuilt_b = torch.zeros_like(module.lora_b)
         rebuilt_b.index_copy_(0, src_ids.to(module.lora_b.device), b_sel.to(module.lora_b))
         module.lora_b.copy_(rebuilt_b)

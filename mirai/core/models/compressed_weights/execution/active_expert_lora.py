@@ -65,7 +65,7 @@ class ActiveExpertLoRA(nn.Module):
         self.use_rslora = bool(use_rslora)
         self._lora_init = validate_lora_initializer(init)
         self.lora_a = nn.Parameter(
-            torch.empty(int(num_experts), self.rank, int(in_features))
+            torch.empty(self._initial_a_rows(int(num_experts)), self.rank, int(in_features))
         )
         self.lora_b = nn.Parameter(
             torch.zeros(int(num_experts), int(out_features), self.rank)
@@ -334,11 +334,18 @@ class ActiveExpertLoRA(nn.Module):
         if index < 0 or index >= self.active_expert_mask.numel():
             raise ValueError("PACT expert index is out of range")
         row = self._factor_row(index)
-        a = self.lora_a[row].to(device=x.device, dtype=x.dtype)
-        b = self.lora_b[row].to(device=x.device, dtype=x.dtype)
+        a, b = self._projection_factors(row)
+        a = a.to(device=x.device, dtype=x.dtype)
+        b = b.to(device=x.device, dtype=x.dtype)
         scale = (lora_scale(self._alpha(), self.rank, use_rslora=self.use_rslora)
                  * self._lora_scale * self._rank_schedule_scale)
         return pact_lora_linear(x, a, b, layouts, cache, scale=scale, native=native, recipe=recipe)
+
+    def _initial_a_rows(self, num_experts):
+        return num_experts
+
+    def _projection_factors(self, row):
+        return self.lora_a[row], self.lora_b[row]
 
     def forward(
         self, x: torch.Tensor, *, expert_idx: int, route_gate: Any | None = None
@@ -348,8 +355,9 @@ class ActiveExpertLoRA(nn.Module):
         if self.training and self._rank_dropout > 0.0:
             x = F.dropout(x, p=self._rank_dropout, training=True)
         row = self._factor_row(int(expert_idx))
-        a = self.lora_a[row].to(device=x.device, dtype=x.dtype)
-        b = self.lora_b[row].to(device=x.device, dtype=x.dtype)
+        a, b = self._projection_factors(row)
+        a = a.to(device=x.device, dtype=x.dtype)
+        b = b.to(device=x.device, dtype=x.dtype)
         a, b = apply_lora_parameter_dropout(
             a,
             b,

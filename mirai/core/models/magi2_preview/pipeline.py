@@ -544,6 +544,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         ):
             raise ValueError("MAGI-2 training prefetch requires a host-backed packed stream and a positive host cache.")
         self._compact_expert_lora = family.get("expert_compact_lora", False)
+        from .expert_lora import expert_lora_options
+
+        self._expert_lora_basis, self._expert_lora_update_interval = expert_lora_options(family)
         self._expert_lora_overlap = family.get("expert_lora_overlap", False)
         self._shared_expert_overlap = family.get("shared_expert_overlap", False)
         if type(self._shared_expert_overlap) is not bool or (
@@ -2159,6 +2162,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if getattr(getattr(self, "_cpu_roofline_profile", None), "training_lora_rank", rank) != rank:
             raise ValueError("MAGI-2 training profile rank does not match adapter.rank.")
         expert_targets = preset == "attn_router_routed_experts"
+        basis = getattr(self, "_expert_lora_basis", "independent")
+        interval = getattr(self, "_expert_lora_update_interval", 1)
+        if (basis != "independent" or interval != 1) and not expert_targets:
+            raise ValueError("MAGI-2 expert LoRA basis and update interval require routed expert LoRA.")
         if getattr(self, "_expert_lora_overlap", False) and not expert_targets:
             raise ValueError("MAGI-2 expert_lora_overlap requires routed expert LoRA.")
         if getattr(self, "_expert_lora_group_size", 0) and not expert_targets:
@@ -2229,7 +2236,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     groups, inputs, outputs = store.expert_weight_shape(key)
                     adapters[key] = Magi2ExpertLoRA(
                         adapter_name=f"{name}.{key}", num_experts=groups, in_features=inputs,
-                        out_features=outputs, rank=rank, alpha=alpha,
+                        out_features=outputs, rank=rank, alpha=alpha, basis=basis,
                     )
                 module._mirai_expert_lora = adapters
                 matched.append(name)
@@ -2259,6 +2266,15 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._sparse_expert_export = sparse_export
         self._configured_lora_rank = rank
         self._adapter_configured = True
+
+    def set_expert_lora_training_step(self, *, step: int) -> None:
+        interval = getattr(self, "_expert_lora_update_interval", 1)
+        if interval == 1:
+            return
+        enabled = step % interval == 0
+        for _, module in iter_magi2_moe_layers(self.transformer):
+            for adapter in getattr(module, "_mirai_expert_lora", {}).values():
+                adapter.update_enabled = enabled
 
     def expert_selection_layers(self):
         from mirai.core.moe.calibration.selection import ExpertSelectionLayer
@@ -3617,8 +3633,13 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             load_compact_expert_adapter,
         )
 
-        expected = set(self._full_adapter_state())
+        layout = self._full_adapter_state()
+        expected = set(layout)
         supplied = set(state)
+        for key in expected & supplied:
+            if "._mirai_expert_lora." in key and key.endswith((".lora_a", ".lora_b")):
+                if not isinstance(state[key], torch.Tensor) or state[key].shape != layout[key].shape:
+                    raise ValueError(f"Incompatible MAGI-2 expert LoRA factor shape for '{key}'.")
         compact_suffixes = (SPARSE_A_SUFFIX, SPARSE_B_SUFFIX, SPARSE_IDS_SUFFIX)
         compact_names = {key.rsplit(".", 1)[0] for key in supplied if key.endswith(compact_suffixes)}
         compact_modules = {}
@@ -3641,7 +3662,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 raise ValueError(f"Invalid selected expert IDs or mask for '{name}'.")
             for suffix, parameter in ((SPARSE_A_SUFFIX, module.lora_a), (SPARSE_B_SUFFIX, module.lora_b)):
                 value = state[f"{name}{suffix}"]
-                if not isinstance(value, torch.Tensor) or value.shape != (ids.numel(), *parameter.shape[1:]):
+                rows = 1 if suffix == SPARSE_A_SUFFIX and module.shared_lora_a else ids.numel()
+                if not isinstance(value, torch.Tensor) or value.shape != (rows, *parameter.shape[1:]):
                     raise ValueError(f"Invalid compact MAGI-2 expert adapter shape for '{name}{suffix}'.")
             alpha = state[f"{name}.lora_alpha"]
             if not isinstance(alpha, torch.Tensor) or alpha.numel() != 1:
@@ -3681,6 +3703,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_router_backend",
         "expert_pinned_staging_gib",
         "expert_compact_lora",
+        "expert_lora_basis",
+        "expert_lora_update_interval",
         "expert_lora_overlap",
         "shared_expert_overlap",
         "expert_lora_group_size",
@@ -3869,6 +3893,12 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         staging_gib = params.get("expert_pinned_staging_gib")
         if staging_gib is not None and (type(staging_gib) not in {int, float} or not 0 <= staging_gib <= 6):
             errors.append("MAGI-2 expert_pinned_staging_gib must be between 0 and 6.")
+        from .expert_lora import expert_lora_options
+
+        try:
+            expert_lora_options(params)
+        except ValueError as exc:
+            errors.append(str(exc))
         if type(params.get("expert_compact_lora", False)) is not bool:
             errors.append("MAGI-2 expert_compact_lora must be a boolean.")
         if type(params.get("expert_lora_overlap", False)) is not bool:
