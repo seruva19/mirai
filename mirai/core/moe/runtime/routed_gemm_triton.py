@@ -255,7 +255,7 @@ def _distribution_kernel():
     import triton.language as tl
 
     @triton.jit
-    def project(x, w, row_map, out_map, y, first, stop, group,
+    def project(x, w, row_map, out_map, y, first, stop, group, column,
                 WG: tl.constexpr, WK: tl.constexpr, WN: tl.constexpr,
                 K: tl.constexpr, N: tl.constexpr, GATHER: tl.constexpr, SCATTER: tl.constexpr,
                 M: tl.constexpr, BN: tl.constexpr):
@@ -263,7 +263,7 @@ def _distribution_kernel():
         mask = rows < stop
         src = tl.load(row_map + rows, mask=mask, other=0) if GATHER else rows
         dst = tl.load(out_map + rows, mask=mask, other=0) if SCATTER else rows
-        cols = tl.program_id(1) * BN + tl.arange(0, BN)
+        cols = column * BN + tl.arange(0, BN)
         acc = tl.zeros((M, BN), tl.float32)
         for k in range(0, K, 32):
             ks = k + tl.arange(0, 32)
@@ -276,12 +276,19 @@ def _distribution_kernel():
                  mask=mask[:, None] & (cols[None, :] < N))
 
     @triton.jit
-    def compact(x, w, ends, tiles, row_map, out_map, y,
+    def compact(x, w, ends, tiles, row_map, out_map, y, cursor,
                 WG: tl.constexpr, WK: tl.constexpr, WN: tl.constexpr,
                 K: tl.constexpr, N: tl.constexpr, GATHER: tl.constexpr, SCATTER: tl.constexpr,
-                GROUPS: tl.constexpr, SEARCH: tl.constexpr, BN: tl.constexpr):
-        tile = tl.program_id(0)
-        if tile < tl.load(tiles + GROUPS - 1):
+                GROUPS: tl.constexpr, SEARCH: tl.constexpr, BN: tl.constexpr,
+                PERSISTENT: tl.constexpr):
+        columns: tl.constexpr = tl.cdiv(N, BN)
+        total = tl.load(tiles + GROUPS - 1)
+        work = tl.program_id(0).to(tl.int64)
+        if PERSISTENT:
+            total *= columns
+        while work < total:
+            tile = work // columns if PERSISTENT else work
+            column = work % columns if PERSISTENT else tl.program_id(1)
             lo = tl.zeros((), tl.int32)
             hi = tl.full((), GROUPS, tl.int32)
             for _ in range(SEARCH):
@@ -294,9 +301,13 @@ def _distribution_kernel():
             first = base + (tile - previous) * 64
             stop = tl.load(ends + lo)
             if stop - first <= 16:
-                project(x, w, row_map, out_map, y, first, stop, lo, WG, WK, WN, K, N, GATHER, SCATTER, 16, BN)
+                project(x, w, row_map, out_map, y, first, stop, lo, column, WG, WK, WN, K, N, GATHER, SCATTER, 16, BN)
             else:
-                project(x, w, row_map, out_map, y, first, stop, lo, WG, WK, WN, K, N, GATHER, SCATTER, 64, BN)
+                project(x, w, row_map, out_map, y, first, stop, lo, column, WG, WK, WN, K, N, GATHER, SCATTER, 64, BN)
+            if PERSISTENT:
+                work = tl.atomic_add(cursor, 1, sem="relaxed")
+            else:
+                work = total
 
     @triton.jit
     def prefix(ends, tiles, GROUPS: tl.constexpr, BLOCK: tl.constexpr):
@@ -761,17 +772,29 @@ def triton_routed_grouped_mm(
     out_map = scatter_rows.contiguous() if scatter else empty
     from .specs import get_active_moe_optimization_policy
     policy = get_active_moe_optimization_policy()
-    if policy.moe_routed_gemm_architecture == "distribution":
+    if policy.moe_routed_gemm_architecture in {"distribution", "persistent"}:
         kernel, _, triton = _distribution_kernel()
         tiles = distribution_tile_ends(boundaries)
         output = activation.new_empty((rows, n_size))
         # Sum of ceilings is bounded without reading the final prefix back to the host.
         programs = min(rows, (rows - 1) // 64 + groups)
         block_n = min(128, max(32, triton.next_power_of_2(n_size)))
-        kernel[(programs, triton.cdiv(n_size, block_n))](
-            activation, weight, boundaries, tiles, row_map, out_map, output,
+        columns = triton.cdiv(n_size, block_n)
+        persistent = policy.moe_routed_gemm_architecture == "persistent"
+        if persistent:
+            # Each worker owns its first tile. Subsequent claims use a counter
+            # private to this launch, including during CUDA graph replay.
+            sms = torch.cuda.get_device_properties(activation.device).multi_processor_count
+            workers = min(programs * columns, 2 * sms)
+            grid = (workers,)
+            cursor = torch.full((1,), workers, dtype=torch.int64, device=activation.device)
+        else:
+            grid = (programs, columns)
+            cursor = empty
+        kernel[grid](
+            activation, weight, boundaries, tiles, row_map, out_map, output, cursor,
             *weight.stride(), k_size, n_size, gather, scatter, groups, groups.bit_length(), block_n,
-            num_warps=4, num_stages=3,
+            persistent, num_warps=4, num_stages=3,
         )
         return output
     tma_supported, tma_reason = _regular_tma_support(

@@ -8172,13 +8172,20 @@ A corrupt automatic-mode cache is quarantined and treated as cold state.
 
 - **Type:** str
 - **Default:** `"auto"`
-- **Allowed / range:** `auto`, `indexed`, `tma_regular`, `distribution`
+- **Allowed / range:** `auto`, `indexed`, `tma_regular`, `distribution`, `persistent`
 
 Experimental `distribution` requires explicit `triton` routed GEMM with tuning
 off. It uses expert tile prefixes and 16- or 64-row tiles for projections and
 input gradients. Weight gradients retain the indexed path. Compare against
 `indexed` for uniform and skewed routes, including latency, peak memory,
 outputs and gradients. Prefix construction adds overhead on small inputs.
+
+Experimental `persistent` uses the same explicit Triton policy and tile
+prefixes. A GPU work queue assigns row and column tiles to at most twice
+the SM count in worker programs. Tails of up to 16 rows use the narrow
+projection. The queue resets on each launch and graph replay. Compare
+kernel duration, competing stream progress, output and gradient parity
+against `distribution` under uniform and skewed routing.
 
 Selects the routed-kernel architecture sub-capability. `indexed` uses pointer
 loads and stores for routing indirection. `tma_regular` is an explicit profiling

@@ -17,14 +17,15 @@ from mirai.core.moe.runtime.routed_gemm import (
 )
 
 
-def test_distribution_tiles_bound_skew_and_require_explicit_triton() -> None:
+@pytest.mark.parametrize("architecture", ["distribution", "persistent"])
+def test_distribution_tiles_bound_skew_and_require_explicit_triton(architecture) -> None:
     from mirai.core.moe.runtime.routed_gemm_triton import distribution_tile_ends
     from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
 
     for options in ({}, {"moe_routed_gemm": "triton", "moe_routed_gemm_tuning": "online"}):
         with pytest.raises(ValueError, match="Distribution routing"):
-            MoEOptimizationPolicy(moe_routed_gemm_architecture="distribution", **options)
-    MoEOptimizationPolicy(moe_routed_gemm="triton", moe_routed_gemm_architecture="distribution")
+            MoEOptimizationPolicy(moe_routed_gemm_architecture=architecture, **options)
+    MoEOptimizationPolicy(moe_routed_gemm="triton", moe_routed_gemm_architecture=architecture)
     for counts in ([0, 1, 0, 129, 1], [1, 16, 17, 64, 65, 0], [1, 0] * 256, [0], [1247]):
         ends = torch.tensor(counts, dtype=torch.int32).cumsum(0, dtype=torch.int32)
         prefix = distribution_tile_ends(ends)
@@ -58,7 +59,7 @@ def test_distribution_projection_and_gradients(mapping: str, groups: int) -> Non
     warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
         torch.use_deterministic_algorithms(True)
-        for architecture in ("indexed", "distribution"):
+        for architecture in ("indexed", "distribution", "persistent"):
             policy = MoEOptimizationPolicy(moe_routed_gemm="triton", moe_routed_gemm_architecture=architecture)
             with active_moe_optimization_policy(policy):
                 out = routed_projection(x, w, ends, **kwargs)
@@ -66,8 +67,43 @@ def test_distribution_projection_and_gradients(mapping: str, groups: int) -> Non
                 results.append((out, loss, *torch.autograd.grad(loss, (x, w))))
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
-    for actual, expected in zip(results[1], results[0], strict=True):
-        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    for candidate in results[1:]:
+        for actual, expected in zip(candidate, results[0], strict=True):
+            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    for actual, expected in zip(results[2], results[1], strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+                    reason="requires SM80+")
+def test_persistent_distribution_queue_resets_for_graph_replay():
+    pytest.importorskip("triton")
+    from mirai.core.moe.runtime.routed_gemm_triton import routed_projection
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
+
+    # More row/column tasks than workers, with empty experts and a narrow tail.
+    rows = (torch.cuda.get_device_properties(0).multi_processor_count + 1) * 64 + 7
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        x = torch.randn((rows, 32), device="cuda", dtype=torch.bfloat16)
+        w = torch.randn((4, 32, 257), device="cuda", dtype=torch.bfloat16)
+        order = torch.arange(rows - 1, -1, -1, device="cuda")
+        ends = torch.tensor([0, rows, rows, rows], device="cuda", dtype=torch.int32)
+        policy = MoEOptimizationPolicy(moe_routed_gemm="triton", moe_routed_gemm_architecture="persistent")
+        with active_moe_optimization_policy(policy):
+            routed_projection(x, w, ends, gather_rows=order)
+            with torch.cuda.graph(graph, stream=stream):
+                actual = routed_projection(x, w, ends, gather_rows=order)
+            for counts in ([0, rows, 0, 0], [1, rows - 17, 0, 16], [0, 0, 0, rows]):
+                x.mul_(-1)
+                ends.copy_(torch.tensor(counts, device="cuda").cumsum(0, dtype=torch.int32))
+                actual.fill_(float("nan"))
+                graph.replay()
+                ref = MoEOptimizationPolicy(moe_routed_gemm="triton", moe_routed_gemm_architecture="distribution")
+                with active_moe_optimization_policy(ref):
+                    expected = routed_projection(x, w, ends, gather_rows=order)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def _layout() -> RoutedGroupLayout:

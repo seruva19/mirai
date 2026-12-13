@@ -976,7 +976,7 @@ class MemoryConfig:
     moe_routed_gemm: str = "disabled"  # disabled|auto|triton
     moe_routed_gemm_tuning: str = "off"  # off|online|warmup_only
     moe_routed_gemm_cache_path: str = ""
-    moe_routed_gemm_architecture: str = "auto"  # auto|indexed|distribution|tma_regular
+    moe_routed_gemm_architecture: str = "auto"  # auto|indexed|distribution|persistent|tma_regular
     moe_batched_dequant: bool = True
     moe_pair_dequant: bool = True
     moe_batched_gather: bool = False
