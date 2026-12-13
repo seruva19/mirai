@@ -2461,6 +2461,32 @@ def test_rolling_zero_submit_quarantines_until_completion_or_close(completion):
         ring.close()
 
 
+@pytest.mark.skipif(sys.platform != "win32" or not torch.cuda.is_available(), reason="requires Windows CUDA")
+def test_directstorage_control_verifies_ranges_and_distinguishes_failure(tmp_path, monkeypatch):
+    import subprocess
+    from scripts.agent.probe_packed_storage import directstorage_control
+
+    path = tmp_path / "synthetic.bin"
+    path.write_bytes(bytes(range(256)) * 128 + bytes(32768))
+    plan = {"size": 32768, "rounds": 2}
+    missing = tmp_path / "missing.exe"
+    with pytest.raises(ValueError, match="range"):
+        directstorage_control(path, missing, dict(plan, offset=3))
+    fallback = directstorage_control(path, missing, plan)
+    assert fallback["fallback"] == "missing_executable" and fallback["staged"]["verified_bytes"] == 65536
+    if exe := os.environ.get("MIRAI_DIRECTSTORAGE_PROBE"):
+        from pathlib import Path
+
+        actual = directstorage_control(path, Path(exe), plan)
+        assert actual["backend"] == "directstorage"
+        assert actual["directstorage"]["verified_bytes"] == 65536
+        assert actual["directstorage"]["read_wait_ms"] is None
+        assert actual["directstorage"]["fence_value"] == 2
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stderr="payload mismatch"))
+    with pytest.raises(RuntimeError, match="payload mismatch"):
+        directstorage_control(path, missing, plan)
+
+
 @pytest.mark.parametrize("backend", ["staged", "direct_io"])
 def test_storage_matrix_verified_bytes_and_group_geometry(tmp_path, monkeypatch, backend):
     import itertools

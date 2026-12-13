@@ -242,12 +242,93 @@ def storage_matrix(path: Path, plan: dict) -> dict:
             "cache": "uncontrolled", "cells": cells}
 
 
+def directstorage_control(path, executable, plan):
+    """Run an isolated D3D12 interop child and a matched staged CUDA control.
+
+    Build in an x64 MSVC developer prompt with the DirectStorage NuGet
+    package's native/include and native/lib/x64 on INCLUDE and LIB, along
+    with CUDA Toolkit include and lib/x64. Put both x64 DirectStorage
+    runtime DLLs beside the executable. From a separate output directory::
+
+        cl /std:c++17 /EHsc /O2 <source>/probe_directstorage.cpp /link cuda.lib dxgi.lib d3d12.lib dstorage.lib
+
+    Only a trusted, explicitly supplied executable is launched. The plan
+    describes data ranges only. The timeout bounds external fence waits.
+    """
+    import subprocess
+    import torch
+
+    if os.name != "nt":
+        raise RuntimeError("The DirectStorage control requires Windows.")
+    if not isinstance(plan, dict) or set(plan) - {"offset", "size", "rounds", "device", "measure"}:
+        raise ValueError("Invalid DirectStorage plan keys.")
+    offset, size, rounds = plan.get("offset", 0), plan.get("size", 65536), plan.get("rounds", 1)
+    device, measure = plan.get("device", 0), plan.get("measure", False)
+    if (any(type(n) is not int for n in (offset, size, rounds, device)) or type(measure) is not bool
+            or offset < 0 or offset % 4096 or not 0 < size <= 32 * _MIB or size % 4096
+            or not 1 <= rounds <= 100 or not 0 <= device < torch.cuda.device_count()
+            or offset + size > path.stat().st_size):
+        raise ValueError("Invalid DirectStorage range, device or rounds.")
+    executable = executable.resolve()
+    if executable.suffix.lower() != ".exe":
+        raise ValueError("Specify the compiled DirectStorage probe executable.")
+    command = [str(executable), str(path.resolve()), str(device), str(offset), str(size), str(rounds), str(int(measure))]
+    report = {"backend": "directstorage", "offset": offset, "size": size, "rounds": rounds, "device": device,
+              "internal_driver_copies": None, "cache": "uncontrolled"}
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=90, text=True)
+    except FileNotFoundError:
+        report.update(backend="staged", fallback="missing_executable")
+    else:
+        if result.returncode == 2:
+            report.update(backend="staged", fallback=result.stderr.strip())
+        elif result.returncode:
+            raise RuntimeError(f"DirectStorage verification failed ({result.returncode}): {result.stderr.strip()}")
+        else:
+            native = json.loads(result.stdout)
+            if native["verified_bytes"] != size * rounds or native["fence_value"] != rounds:
+                raise RuntimeError("Incomplete DirectStorage verification.")
+            report["directstorage"] = native
+
+    with torch.cuda.device(device), path.open("rb", buffering=0) as source:
+        pinned = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+        gpu = torch.empty_like(pinned, device="cuda")
+        stream = torch.cuda.current_stream()
+        elapsed = 0
+        count = (path.stat().st_size - offset) // size
+        view = memoryview(pinned.numpy())
+        for i in range(rounds):
+            pos = offset + (i % count) * size
+            start = time.perf_counter_ns() if measure else 0
+            source.seek(pos)
+            if source.readinto(view) != size:
+                raise EOFError("Short staged control read.")
+            gpu.copy_(pinned, non_blocking=True)
+            stream.synchronize()
+            if measure:
+                elapsed += time.perf_counter_ns() - start
+            if not torch.equal(gpu.cpu(), pinned):
+                raise RuntimeError("Staged control verification failed.")
+        report["staged"] = {"verified_bytes": size * rounds, "explicit_staging_copies": rounds,
+                            "validation_d2h_copies": rounds, "read_wait_ms": elapsed / 1e6 if measure else None}
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shard", type=Path)
     parser.add_argument("plan", type=Path, help="JSON storage sweep plan")
+    parser.add_argument("--directstorage-exe", type=Path,
+                        help="Standalone Windows comparison. Plan keys: offset, size, rounds, device, measure.")
     args = parser.parse_args()
-    result = storage_matrix(args.shard, json.loads(args.plan.read_text(encoding="utf-8")))
+    plan = json.loads(args.plan.read_text(encoding="utf-8"))
+    if args.directstorage_exe:
+        from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
+
+        with acquire_gpu_lease(lock_path=resolve_lease_lock_path(Path.cwd()), timeout_seconds=0.0):
+            result = directstorage_control(args.shard, args.directstorage_exe, plan)
+    else:
+        result = storage_matrix(args.shard, plan)
     print(json.dumps(result, indent=2, sort_keys=True))
 
 
