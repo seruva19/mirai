@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict, deque
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -393,7 +394,8 @@ class Magi2PackedPageBinding:
         if required > self.max_arena_bytes:
             raise MemoryError(f"Paged MAGI arena requires {required} bytes, limit is {self.max_arena_bytes}.")
         pool = UnifiedPagedPool(planner=self.planner, owner=self.owner, capacity_bytes=required,
-                                page_bytes=self.page_bytes, device=self.device)
+                                page_bytes=self.page_bytes, device=self.device,
+                                virtual_pages=os.getenv("MIRAI_CUDA_VMM_POOL") == "1")
         try:
             executor = require_paged_graph_executor(pool, GraphPageSpec(len(pages), max(pages), self.page_bytes))
             workspace = None
@@ -530,7 +532,7 @@ class Magi2PackedPageBinding:
         if size > self.spare_pages * self.page_bytes:
             raise MemoryError("Paged MAGI graph buffers exceed the configured workspace budget.")
         handle, _ = self._pool.request_contiguous_workspace(
-            "magi-graph-inputs", size, evict_weights=True, forecast=forecast,
+            "magi-graph-inputs", size, evict_weights=True, forecast=forecast, allow_alias=True,
         )
         self._input_lease = self._pool.acquire_workspace(handle)
         storage = self._input_lease.contiguous_bytes()

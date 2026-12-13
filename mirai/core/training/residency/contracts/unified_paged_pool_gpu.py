@@ -22,6 +22,48 @@ from mirai.core.training.residency.unified_paged_pool import PageKind, UnifiedPa
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
+def test_virtual_workspace_alias_and_fenced_retirement():
+    page = 2 ** 21
+    planner = DeviceResidencyPlanner(3 * page)
+    options = dict(planner=planner, owner="virtual", device="cuda", virtual_pages=True)
+    with pytest.raises(ValueError, match="aligned"):
+        UnifiedPagedPool(capacity_bytes=3, page_bytes=1, **options)
+    assert planner.snapshot()["reserved_bytes"] == 0
+    pool = UnifiedPagedPool(capacity_bytes=3 * page, page_bytes=page, **options)
+    first, _ = pool.request("first", page, kind=PageKind.WORKSPACE)
+    pool.request("middle", page, kind=PageKind.WORKSPACE)
+    pool.invalidate(first)
+    size = page + 1
+    with pytest.raises(MemoryError):
+        pool.request_contiguous_workspace("graph", size)
+    handle, _ = pool.request_contiguous_workspace("graph", size, allow_alias=True)
+    assert handle.pages == (0, 2)
+    assert pool.request_contiguous_workspace("graph", size, allow_alias=True) == (handle, False)
+    lease = pool.acquire_workspace(handle)
+    view = lease.contiguous_bytes()
+    pool._storage.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        view.fill_(31)
+    graph.replay()
+    torch.cuda.current_stream().synchronize()
+    graph.reset()
+    assert pool._storage[:, :2].tolist() == [[31, 31], [0, 0], [31, 0]]
+    assert view.numel() == size and view.is_contiguous()
+    event = torch.cuda.Event()
+    event.record()
+    lease.release(event)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.invalidate(handle)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        pool.close()
+    event.synchronize()
+    pool.reap()
+    pool.invalidate(handle)
+    pool.close()
+    assert planner.snapshot()["reserved_bytes"] == 0
+
+
 if triton is not None:
     @triton.jit
     def _copy_direct_pages(

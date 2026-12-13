@@ -652,7 +652,8 @@ def test_magi_graph_workspace_budget_layout_and_release(backend, pages):
     binding.spare_pages = pages
     with mock.patch.object(pool, "request_contiguous_workspace", wraps=pool.request_contiguous_workspace) as reserve:
         binding._allocate_graph_inputs(rows, ends, 8, forecast=forecast)
-    reserve.assert_called_once_with("magi-graph-inputs", pages * 64, evict_weights=True, forecast=forecast)
+    reserve.assert_called_once_with("magi-graph-inputs", pages * 64, evict_weights=True,
+                                    forecast=forecast, allow_alias=True)
     workspace = binding._mlp_workspace
     buffers = (binding._static_rows, binding._static_ends, workspace.gate, workspace.up,
                workspace.hidden, workspace.output, workspace.tile_rows, workspace.tile_ends)

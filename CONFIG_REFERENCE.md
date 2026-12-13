@@ -6871,6 +6871,13 @@ Optional shared VRAM-residency ceiling across the routed-expert device cache, al
 
 ### `unified_paged_vram_pool`
 
+For the MAGI-2 Preview packed inference graph, experimental
+`MIRAI_CUDA_VMM_POOL=1` allocates CUDA driver pages outside the PyTorch
+allocator. The pool budget still includes all physical pages. Fragmented
+free pages can back one contiguous graph input workspace without evicting
+weights. Requires CUDA VMM and a page size divisible by the device allocation
+granularity. Disabled by default. Mapping costs depend on the driver.
+
 - **Type:** bool
 - **Default:** `False`
 - **Allowed / range:** `False`; `True` only with a positive `unified_paged_vram_pool_gib` for compatible MAGI-2 Preview inference, or for training when `unified_paged_vram_pool_training=true`

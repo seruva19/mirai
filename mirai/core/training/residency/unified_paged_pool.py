@@ -8,7 +8,7 @@ allocator; only the backing tensor and its leased pages are accounted here.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from heapq import heappop, heappush
@@ -71,6 +71,14 @@ class _Entry:
     source: Any = None
     reuse_fences: tuple[CompletionFence, ...] = ()
     ordered_stream: Any = None
+    alias: Any = None
+    mapping: ExitStack | None = None
+
+    def unmap(self):
+        if self.mapping is not None:
+            self.alias = None
+            self.mapping.close()
+            self.mapping = None
 
 
 class PageReadLease:
@@ -102,6 +110,9 @@ class PageWriteLease:
             raise RuntimeError("Cannot view a released workspace lease.")
         pages = self.handle.pages
         if pages != tuple(range(pages[0], pages[0] + len(pages))):
+            entry = self._pool._entry(self.handle)
+            if entry.alias is not None:
+                return entry.alias.reshape(-1)[:self.handle.size_bytes]
             raise ValueError("Workspace pages are not contiguous.")
         storage = self._pool._storage[pages[0]:pages[-1] + 1]
         return storage.reshape(-1)[:self.handle.size_bytes]
@@ -138,6 +149,7 @@ class UnifiedPagedPool:
         training_mode: bool = False,
         host_cache: ExclusiveHostCacheHook | None = None,
         exclusive_host_cache: bool = False,
+        virtual_pages: bool = False,
     ) -> None:
         if (type(capacity_bytes) is not int or type(page_bytes) is not int
                 or page_bytes <= 0 or capacity_bytes <= 0 or capacity_bytes % page_bytes):
@@ -153,9 +165,18 @@ class UnifiedPagedPool:
         target = torch.device(device)
         if target.type not in {"cpu", "cuda"}:
             raise ValueError("Paged pool supports CPU and CUDA storage only.")
+        if virtual_pages and target.type != "cuda":
+            raise ValueError("Virtual pages require CUDA.")
+        self._virtual = None
         planner.reserve_new(owner, capacity_bytes)
         try:
-            storage = torch.empty((count, page_bytes), dtype=torch.uint8, device=target)
+            if virtual_pages:
+                from .cuda_virtual_pages import VirtualPages
+
+                self._virtual = VirtualPages(target, count, page_bytes)
+                storage = self._virtual.storage
+            else:
+                storage = torch.empty((count, page_bytes), dtype=torch.uint8, device=target)
         except BaseException:
             planner.release(owner)
             raise
@@ -266,6 +287,7 @@ class UnifiedPagedPool:
         raise MemoryError("Paged pool cannot satisfy the request without evicting protected pages.")
 
     def _remove(self, entry: _Entry) -> None:
+        entry.unmap()
         del self._entries[entry.handle.key]
         self._free.update(entry.handle.pages)
         if entry.handle.kind is PageKind.WEIGHT:
@@ -435,6 +457,7 @@ class UnifiedPagedPool:
         if workspace_pages + delta > len(self._generations) - self.weight_floor_pages:
             raise MemoryError("Workspace growth violates the weight admission floor.")
         victims = self._victims(delta, forecast, exclude=handle.key) if delta > 0 else []
+        entry.unmap()
         for victim in victims:
             self._remove(victim)
         pages = list(handle.pages[:count])
@@ -452,7 +475,7 @@ class UnifiedPagedPool:
 
     def request_contiguous_workspace(
         self, key: Hashable, size_bytes: int, *, suffix: bool = False, evict_weights: bool = False,
-        forecast: Sequence[Hashable] = (),
+        forecast: Sequence[Hashable] = (), allow_alias: bool = False,
     ) -> tuple[PageHandle, bool]:
         """Reserve contiguous pages, optionally evicting complete idle weights.
 
@@ -469,7 +492,8 @@ class UnifiedPagedPool:
         if existing is not None:
             handle = existing.handle
             if (handle.kind is not PageKind.WORKSPACE or handle.size_bytes != size_bytes
-                    or handle.pages != tuple(range(handle.pages[0], handle.pages[0] + count))
+                    or (handle.pages != tuple(range(handle.pages[0], handle.pages[0] + count))
+                        and (suffix or not allow_alias or existing.alias is None))
                     or (suffix and handle.pages[-1] != total - 1)):
                 raise ValueError("Duplicate contiguous workspace request is incompatible.")
             return handle, False
@@ -537,6 +561,18 @@ class UnifiedPagedPool:
                         break
             update(start, -1)
         pages = None if best_start is None else tuple(range(best_start, best_start + count))
+        if (allow_alias and self._virtual is not None and not suffix and len(self._free) >= count
+                and (pages is None or best_cost)):
+            # Only lease-based consumers can use aliases. Page tables and suffix
+            # reservations always address the original contiguous allocation.
+            with ExitStack() as mapping:
+                free = tuple(sorted(self._free)[:count])
+                alias = self._virtual.map(free, mapping)
+                handle, created = self.request(key, size_bytes, kind=PageKind.WORKSPACE)
+                entry = self._entry(handle)
+                entry.alias = alias
+                entry.mapping = mapping.pop_all()
+                return handle, created
         if pages is not None and best_cost:
             for owner in {owners[page] for page in pages if page in owners}:
                 self._remove(entries[owner])
@@ -901,8 +937,12 @@ class UnifiedPagedPool:
             self._host_exclusive_keys.clear()
             self._host_cache.unmark_vram_resident(keys_to_release)
         self._lifo_tail_keys.clear()
+        for entry in self._entries.values():
+            entry.unmap()
         self._entries.clear()
         self._storage = None
+        if self._virtual is not None:
+            self._virtual.close()
         self._planner.release(self._owner)
         self._closed = True
 
