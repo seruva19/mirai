@@ -24,6 +24,8 @@ from mirai.core.models.compressed_weights.quantization.microscaling_quant import
     MicroscalingMeta,
     _decode_e2m1,
     _decode_e4m3,
+    _pack_nibbles,
+    _unpack_nibbles,
     dequantize_microscaling,
     normalize_nvfp4_scale_rule,
     quantize_microscaling,
@@ -154,7 +156,7 @@ class PactForwardCache:
 
 @dataclass(frozen=True)
 class PactWeightLayouts:
-    """Forward NVFP4 and separately requantized transposed NVFP4 generations."""
+    """Forward and transposed NVFP4 generations for frozen projections."""
 
     forward: PactTensor
     backward: PactTensor
@@ -166,10 +168,20 @@ class PactWeightLayouts:
         forward.validate()
         if len(forward.meta.shape) != 2 or forward.meta.shape[0] % 16:
             raise ValueError("PACT weight layouts require a matrix aligned to 16 in both dimensions")
-        # A separate reduction dimension requires new scales. PACT casts the
-        # reconstructed forward matrix to BF16 before requantizing its transpose.
-        dense = forward.decode(dtype=torch.bfloat16, device=forward.codes.device)
-        backward = pack_pact_tensor(dense.t().contiguous(), forward.recipe)
+        if forward.recipe.scale_rule == "tile16":
+            rows, cols = forward.meta.shape
+            grid = forward.scales.reshape(rows // 16, 16, cols // 16)
+            if not torch.equal(grid, grid[:, :1].expand_as(grid)):
+                raise ValueError("NVFP4 tile16 requires one shared scale per tile.")
+            scales = grid[:, 0].t().repeat_interleave(16, dim=0).reshape(-1)
+            codes = _unpack_nibbles(forward.codes).reshape(rows, cols)
+            backward = PactTensor(
+                _pack_nibbles(codes.t().reshape(-1, 16)), scales, forward.global_scale.clone(),
+                MicroscalingMeta("nvfp4", 16, (cols, rows), 0), forward.recipe,
+            )
+        else:
+            dense = forward.decode(dtype=torch.bfloat16, device=forward.codes.device)
+            backward = pack_pact_tensor(dense.t().contiguous(), forward.recipe)
         generation = tuple(_signature(t) for t in (*forward.tensors(), *backward.tensors()))
         return cls(forward, backward, generation, source_guard)
 
@@ -303,7 +315,7 @@ def _matmul(x: PactTensor, weight: PactTensor, *, native: bool, dtype: torch.dty
 
 class _PactLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, a, b, x_codes, x_scales, x_global, layouts, recipe, scale, native):
+    def forward(ctx, x, a, b, x_codes, x_scales, x_global, layouts, recipe, scale, native, gradient_recipe):
         layouts.validate()
         packed = PactTensor(x_codes, x_scales, x_global, MicroscalingMeta("nvfp4", 16, tuple(x.shape), 0), recipe)
         packed.validate()
@@ -317,6 +329,7 @@ class _PactLinear(torch.autograd.Function):
             result = result + adapter * scale
         ctx.save_for_backward(a, b, x_codes, x_scales, x_global, *layouts.forward.tensors(), *layouts.backward.tensors())
         ctx.layouts, ctx.recipe, ctx.scale, ctx.native = layouts, recipe, scale, native
+        ctx.gradient_recipe = gradient_recipe
         ctx.shape, ctx.dtype = tuple(x.shape), x.dtype
         return result.reshape(*x.shape[:-1], b.shape[0])
 
@@ -328,7 +341,7 @@ class _PactLinear(torch.autograd.Function):
         x_payload = PactTensor(x_codes, x_scales, x_global, MicroscalingMeta("nvfp4", 16, ctx.shape, 0), ctx.recipe)
         x_hat = x_payload.decode(dtype=ctx.dtype, device=grad_output.device).reshape(-1, ctx.shape[-1])
         grad = grad_output.reshape(-1, grad_output.shape[-1]).to(ctx.dtype)
-        q_grad = pack_pact_tensor(grad, ctx.recipe)
+        q_grad = pack_pact_tensor(grad, ctx.gradient_recipe)
         base_dx = _matmul(q_grad, ctx.layouts.backward, native=ctx.native, dtype=ctx.dtype)
         with torch.autocast(device_type=grad.device.type, enabled=False):
             grad_low = (grad.float() @ b.float()).to(ctx.dtype)
@@ -336,13 +349,13 @@ class _PactLinear(torch.autograd.Function):
             dx = base_dx + (grad_low.float() @ a.float()).to(ctx.dtype) * ctx.scale
             da = ((grad_low.float().t() @ x_hat.float()) * ctx.scale).to(a.dtype)
             db = ((grad.float().t() @ low.float()) * ctx.scale).to(b.dtype)
-        return dx.reshape(ctx.shape), da, db, None, None, None, None, None, None, None
+        return dx.reshape(ctx.shape), da, db, None, None, None, None, None, None, None, None
 
 
 def pact_lora_linear(x: torch.Tensor, a: torch.Tensor, b: torch.Tensor, layouts: PactWeightLayouts,
                      cache: PactForwardCache, *, scale: float = 1.0, native: bool = False,
-                     recipe: PactRecipe = DEFAULT_PACT_RECIPE) -> torch.Tensor:
-    """Project a shared quantized input; dX uses a separately quantized weight surrogate."""
+                     recipe: PactRecipe = DEFAULT_PACT_RECIPE, gradient_recipe: PactRecipe | None = None) -> torch.Tensor:
+    """Project a shared quantized input using the selected backward layout for dX."""
     layouts.validate()
     n, k = layouts.forward.meta.shape
     if (x.ndim < 2 or x.shape[-1] != k or a.ndim != 2 or b.ndim != 2
@@ -354,7 +367,8 @@ def pact_lora_linear(x: torch.Tensor, a: torch.Tensor, b: torch.Tensor, layouts:
     if not x.numel():
         return F.linear(F.linear(x, a), b) * float(scale)
     packed = cache.quantize(x, recipe)
-    return _PactLinear.apply(x, a, b, *packed.tensors(), layouts, recipe, float(scale), bool(native))
+    return _PactLinear.apply(x, a, b, *packed.tensors(), layouts, recipe, float(scale), bool(native),
+                             recipe if gradient_recipe is None else gradient_recipe)
 
 
 class _PactRmsNorm(torch.autograd.Function):

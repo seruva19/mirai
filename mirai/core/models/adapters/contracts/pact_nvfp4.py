@@ -43,6 +43,57 @@ def _host():
     return host
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_tile16_exact_transpose_and_lossy_gradient_inputs(device):
+    recipe = PactRecipe("tile16")
+    torch.manual_seed(55)
+    weight = torch.randn(32, 48, device=device)
+    weight[:16, 16:32] *= 32
+    layouts = PactWeightLayouts.from_forward(pack_pact_tensor(weight, recipe))
+    expected = pack_pact_tensor(weight.t(), recipe)
+    for actual, wanted in zip(layouts.backward.tensors(), expected.tensors(), strict=True):
+        assert torch.equal(actual, wanted)
+    assert torch.equal(_decode(layouts.backward), _decode(layouts.forward).t())
+    x = torch.randn(19, 48, requires_grad=True, device=device)
+    a = torch.randn(3, 48, requires_grad=True, device=device)
+    b = torch.randn(32, 3, requires_grad=True, device=device)
+    dy = torch.randn(19, 32, device=device)
+    with PactForwardCache(65536) as cache:
+        result = pact_lora_linear(x, a, b, layouts, cache, scale=0.5, recipe=recipe)
+        dx, da, db = torch.autograd.grad(result, (x, a, b), dy)
+    x_hat = _decode(pack_pact_tensor(x, recipe))
+    dy_hat = _decode(pack_pact_tensor(dy, recipe))
+    torch.testing.assert_close(result, x_hat @ _decode(layouts.forward).t() + (x_hat @ a.t()) @ b.t() * 0.5)
+    torch.testing.assert_close(dx, dy_hat @ _decode(layouts.forward) + (dy @ b) @ a * 0.5)
+    torch.testing.assert_close(da, (dy @ b).t() @ x_hat * 0.5)
+    torch.testing.assert_close(db, dy.t() @ (x_hat @ a.t()) * 0.5)
+    with PactForwardCache(65536) as cache:
+        other = pact_lora_linear(x, a, b, layouts, cache, scale=0.5, recipe=recipe, gradient_recipe=PactRecipe())
+        dx2, da2, db2 = torch.autograd.grad(other, (x, a, b), dy)
+    assert torch.equal(result, other) and torch.equal(da, da2) and torch.equal(db, db2)
+    assert not torch.equal(dx, dx2)
+    torch.testing.assert_close(dx2, _decode(pack_pact_tensor(dy)) @ _decode(layouts.forward) + (dy @ b) @ a * 0.5)
+    layouts.forward.scales[0] = 0
+    with pytest.raises(ValueError, match="shared scale"):
+        PactWeightLayouts.from_forward(layouts.forward)
+
+
+def test_tile16_gptq_transpose_survives_reload():
+    cfg = TrainingConfig.from_dict({"memory": {
+        "frozen_weight_quantization": "nvfp4", "nvfp4_scale_rule": "tile16",
+    }})
+    recipe = PactRecipe(cfg.memory.nvfp4_scale_rule)
+    source, samples = torch.randn(32, 48), torch.randn(61, 48)
+    artifact = calibrate_pact_gptq(source, samples, recipe=recipe)
+    restored = PactCalibrationArtifact.from_state(
+        artifact.to_state(), expected_source_digest=pact_calibration_fingerprint(source),
+        expected_calibration_digest=pact_calibration_fingerprint(samples),
+    )
+    layouts = PactWeightLayouts.from_forward(restored.payload)
+    assert torch.equal(_decode(layouts.backward), _decode(layouts.forward).t())
+
+
 def test_reference_linear_uses_reconstructed_inputs_and_backward_layout():
     layouts = _layouts()
     torch.manual_seed(21)

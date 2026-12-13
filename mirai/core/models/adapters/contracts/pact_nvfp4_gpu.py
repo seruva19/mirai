@@ -7,14 +7,20 @@ import torch
 
 from mirai.core.models.adapters.contracts.pact_nvfp4 import _host
 from mirai.core.models.compressed_weights.execution.pact_nvfp4_lora import (
-    PactForwardCache, PactWeightLayouts, pact_cache_residency, pact_lora_linear, pact_nonlinear, pack_pact_tensor,
+    PactForwardCache, PactRecipe, PactWeightLayouts, pact_cache_residency, pact_lora_linear, pact_nonlinear,
+    pack_pact_tensor,
 )
 from mirai.core.moe.runtime.gemm import probe_backend
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires SM120 CUDA")
-def test_sm120_native_quantized_reference_and_layer_cache_residency():
+@pytest.mark.parametrize("weight_rule,input_rule,gradient_rule", [
+    ("standard", "standard", "standard"), ("tile16", "standard", "standard"),
+    ("standard", "tile16", "standard"), ("standard", "standard", "tile16"),
+    ("tile16", "tile16", "tile16"),
+])
+def test_sm120_native_quantized_reference_and_layer_cache_residency(weight_rule, input_rule, gradient_rule):
     device = torch.device("cuda")
     if torch.cuda.get_device_capability(device) != (12, 0):
         pytest.skip("requires SM120")
@@ -22,7 +28,7 @@ def test_sm120_native_quantized_reference_and_layer_cache_residency():
     if not status.available:
         pytest.skip(status.reason)
     torch.manual_seed(2020)
-    layouts = PactWeightLayouts.from_forward(pack_pact_tensor(torch.randn(32, 32, device=device)))
+    layouts = PactWeightLayouts.from_forward(pack_pact_tensor(torch.randn(32, 32, device=device), PactRecipe(weight_rule)))
     base = torch.randn(8, 32, device=device, dtype=torch.bfloat16)
     a = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
     b = torch.randn(32, 4, device=device, dtype=torch.bfloat16)
@@ -31,7 +37,8 @@ def test_sm120_native_quantized_reference_and_layer_cache_residency():
     def run(native):
         x, aa, bb = (value.detach().clone().requires_grad_() for value in (base, a, b))
         with PactForwardCache(1 << 20) as cache:
-            output = pact_lora_linear(x, aa, bb, layouts, cache, native=native)
+            output = pact_lora_linear(x, aa, bb, layouts, cache, native=native, recipe=PactRecipe(input_rule),
+                                      gradient_recipe=PactRecipe(gradient_rule))
             grads = torch.autograd.grad(output, (x, aa, bb), dy)
         return output, grads
 

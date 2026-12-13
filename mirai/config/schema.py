@@ -4612,8 +4612,8 @@ class TrainingConfig:
         # Resolve the canonical frozen-weight quantization selector.
         _fwq_raw = str(memory_table.get("frozen_weight_quantization", "none")).strip().lower()
         _nvfp4_scale_rule = str(memory_table.get("nvfp4_scale_rule", "standard")).strip().lower()
-        if _nvfp4_scale_rule not in {"standard", "4over6_mse", "4over6_mae"}:
-            raise ValueError("memory.nvfp4_scale_rule must be standard, 4over6_mse, or 4over6_mae.")
+        if _nvfp4_scale_rule not in {"standard", "4over6_mse", "4over6_mae", "tile16"}:
+            raise ValueError("memory.nvfp4_scale_rule must be standard, 4over6_mse, 4over6_mae or tile16.")
         _fwq_allowed = {
             "",
             "none",

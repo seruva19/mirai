@@ -21,7 +21,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 
 MICROSCALING_FORMATS = ("mxfp8_e4m3", "mxfp4", "nvfp4")
-NVFP4_SCALE_RULES = ("standard", "4over6_mse", "4over6_mae")
+NVFP4_SCALE_RULES = ("standard", "4over6_mse", "4over6_mae", "tile16")
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E4M3_MAX = 448.0
 
@@ -226,7 +226,18 @@ def quantize_microscaling(
         scale_codes = _encode_e8m0(decode_scale)
         decoded_scale = _decode_e8m0(scale_codes)
         global_scale = torch.ones((), dtype=torch.float32, device=weight.device)
-    elif scale_rule == "standard":
+    elif scale_rule in {"standard", "tile16"}:
+        if scale_rule == "tile16":
+            if shape[-1] % 16:
+                raise ValueError("NVFP4 tile16 requires a 16-aligned final dimension.")
+            # Keep batch boundaries independent. The final row tile may be
+            # partial for activations with an irregular routed token count.
+            rows = shape[-2] if len(shape) > 1 else 1
+            columns = shape[-1] // 16
+            maxima = amax.reshape(-1, rows, columns)
+            padded = torch.nn.functional.pad(maxima, (0, 0, 0, -rows % 16))
+            tiles = padded.unflatten(1, (-1, 16)).amax(dim=2)
+            amax = tiles.repeat_interleave(16, dim=1)[:, :rows].reshape(-1)
         global_scale = (flat.abs().amax() / (448.0 * 6.0)).clamp(min=1e-30)
         local_scale = (amax / 6.0) / global_scale
         scale_codes = _encode_e4m3(local_scale)

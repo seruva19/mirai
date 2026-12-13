@@ -192,12 +192,18 @@ def calibrate_pact_gptq(weight: torch.Tensor, activations: torch.Tensor, *,
     for start in range(0, k, 16):
         group = work[:, start:start + 16]
         maxima = group.abs().amax(dim=1, keepdim=True)
+        if recipe.scale_rule == "tile16":
+            maxima = maxima.reshape(-1, 16).amax(1, keepdim=True).repeat_interleave(16, dim=0)
         candidates = _encode_e4m3(maxima * factors / (6.0 * global_scale))
         decoded = _decode_e4m3(candidates) * global_scale
         safe = decoded.clamp_min(1e-30)
         proposed = _encode_e2m1(group.unsqueeze(1) / safe.unsqueeze(-1))
         reconstructed = _decode_e2m1(proposed) * decoded.unsqueeze(-1)
-        choice = (reconstructed - group.unsqueeze(1)).square().sum(dim=-1).argmin(dim=1)
+        errors = (reconstructed - group.unsqueeze(1)).square().sum(dim=-1)
+        if recipe.scale_rule == "tile16":
+            choice = errors.unflatten(0, (-1, 16)).sum(1).argmin(1).repeat_interleave(16)
+        else:
+            choice = errors.argmin(dim=1)
         scale_codes = candidates.gather(1, choice.unsqueeze(1)).squeeze(1)
         scale = _decode_e4m3(scale_codes) * global_scale
         all_scales[:, start // 16] = scale_codes

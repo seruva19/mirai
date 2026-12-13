@@ -6383,15 +6383,21 @@ Validation: `tests/test_spinquant_and_fused_iq1.py`.
 
 - **Type:** str
 - **Default:** `"standard"`
-- **Allowed / range:** `standard`, `4over6_mse`, `4over6_mae`
+- **Allowed / range:** `standard`, `4over6_mse`, `4over6_mae`, `tile16`
 
 Experimental NVFP4 block-scale selection for frozen weight packing and native
-FP4 activation quantization. Adaptive modes compare the E2M1 reconstructions
+FP4 activation quantization. The two 4over6 modes compare the E2M1 reconstructions
 using block maxima divided by 6 and 4, choosing per block by squared or absolute
 error at a common tensor scale. They retain the existing payload layout; their
 error is no greater than the divide-by-6 candidate at that same scale, which is
 not necessarily the error of the standard encoder. Existing packed artifacts
 without a rule are standard; adaptive artifacts must match the configured rule.
+
+`tile16` repeats one E4M3 scale across each 16×16 tile. It requires a final
+dimension divisible by 16 and allows a partial last row tile for activations.
+PACT can transpose aligned frozen weights by rearranging codes and scales
+without requantization. Scale storage is unchanged. Wider scale sharing can
+increase forward error. Activations and upstream gradients remain lossy.
 Requires NVFP4 weights or an expert precision plan containing them. MAGI-2
 adaptive scaling requires uniform expert packing without precision plans,
 pruning, consolidation, or basis transforms. With `scaled_mm_fp4`, grouped
