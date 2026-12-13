@@ -411,6 +411,7 @@ def _launch_regular_grouped_mm_tma(
     boundaries: torch.Tensor,
     rows: int,
     config: RoutedGemmKernelConfig,
+    *, inspect_launch=None,
 ) -> torch.Tensor:
     _ensure_tma_allocator()
     groups, k_size, n_size = map(int, weight.shape)
@@ -421,12 +422,14 @@ def _launch_regular_grouped_mm_tma(
     kernel, triton = _tma_kernel()
     # Every group gets enough row tiles for the worst possible distribution.
     # The boundary mask prevents tiles from committing rows owned by a neighbor.
-    kernel[(groups, triton.cdiv(rows, block_m), triton.cdiv(n_size, block_n))](
+    compiled = kernel[(groups, triton.cdiv(rows, block_m), triton.cdiv(n_size, block_n))](
         activation, weight, boundaries, output,
         rows=rows, k_size=k_size, n_size=n_size, groups=groups,
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
         num_warps=config.num_warps, num_stages=config.num_stages,
     )
+    if inspect_launch is not None:
+        inspect_launch(compiled)
     return output
 
 
@@ -676,6 +679,7 @@ def triton_routed_grouped_mm(
     top_k: int = 1,
     segmented: bool = False,
     max_group_rows: int | None = None,
+    inspect_launch=None,
 ) -> torch.Tensor:
     """Launch the resident-BF16 routed projection on the current CUDA stream."""
 
@@ -791,11 +795,13 @@ def triton_routed_grouped_mm(
         else:
             grid = (programs, columns)
             cursor = empty
-        kernel[grid](
+        compiled = kernel[grid](
             activation, weight, boundaries, tiles, row_map, out_map, output, cursor,
             *weight.stride(), k_size, n_size, gather, scatter, groups, groups.bit_length(), block_n,
             persistent, num_warps=4, num_stages=3,
         )
+        if inspect_launch is not None:
+            inspect_launch(compiled)
         return output
     tma_supported, tma_reason = _regular_tma_support(
         activation, weight, gather=gather, scatter=scatter, role=role
@@ -872,11 +878,12 @@ def triton_routed_grouped_mm(
             config = tuner.resolve_config(key, benchmark=benchmark, verify=verify)
     if use_tma:
         return _launch_regular_grouped_mm_tma(
-            activation, weight, boundaries, rows, config
+            activation, weight, boundaries, rows, config, inspect_launch=inspect_launch,
         )
     return _launch_routed_grouped_mm(
         activation, weight, boundaries, row_map, out_map, rows, config,
         gather=gather, scatter=scatter, max_group_rows=max_group_rows,
+        inspect_launch=inspect_launch,
     )
 
 
@@ -885,6 +892,7 @@ def _launch_routed_grouped_mm(
     row_map: torch.Tensor, out_map: torch.Tensor, rows: int,
     config: RoutedGemmKernelConfig, *, gather: bool, scatter: bool,
     max_group_rows: int | None = None,
+    inspect_launch=None,
 ) -> torch.Tensor:
     groups, k_size, n_size = map(int, weight.shape)
     output = activation.new_empty((rows, n_size))
@@ -897,7 +905,7 @@ def _launch_routed_grouped_mm(
         block_n = min(128, max(32, triton.next_power_of_2(n_size)))
         block_k = min(32, max(16, triton.next_power_of_2(k_size)))
         grid_rows = rows if max_group_rows is None else max_group_rows
-        kernel[(groups, triton.cdiv(grid_rows, block_m), triton.cdiv(n_size, block_n))](
+        compiled = kernel[(groups, triton.cdiv(grid_rows, block_m), triton.cdiv(n_size, block_n))](
             activation, weight, boundaries, row_map, out_map, output,
             stride_wg=int(weight.stride(0)), stride_wk=int(weight.stride(1)),
             stride_wn=int(weight.stride(2)),
@@ -906,10 +914,12 @@ def _launch_routed_grouped_mm(
             BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
             num_warps=8, num_stages=3,
         )
+        if inspect_launch is not None:
+            inspect_launch(compiled)
         return output
     kernel, triton, single_row_dot = _kernel()
     block_n = min(config.block_n, max(32, triton.next_power_of_2(n_size)))
-    kernel[(rows, triton.cdiv(n_size, block_n))](
+    compiled = kernel[(rows, triton.cdiv(n_size, block_n))](
         activation, weight, boundaries, row_map, out_map, output,
         stride_wg=int(weight.stride(0)), stride_wk=int(weight.stride(1)),
         stride_wn=int(weight.stride(2)),
@@ -919,6 +929,8 @@ def _launch_routed_grouped_mm(
         SINGLE_ROW_DOT=single_row_dot,
         num_warps=config.num_warps, num_stages=config.num_stages,
     )
+    if inspect_launch is not None:
+        inspect_launch(compiled)
     return output
 
 

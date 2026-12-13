@@ -132,18 +132,29 @@ def test_layout_probe_runs_every_projection_without_timing(monkeypatch):
     counts = [0, 5, 45, 70, 72]
     report = probe.benchmark_routed_layouts(torch.device("cuda"), tokens=96, top_k=2, groups=5,
                                             k_size=64, n_size=128, warmup=0, iterations=1, counts=counts)
-    assert len(calls) == 23
+    hopper = torch.cuda.get_device_capability()[0] == 9
+    assert len(calls) == 23 + int(hopper)
     assert report["counts"] == counts
     assert [report[key] for key in ("empty", "narrow", "medium", "large")] == [1, 1, 1, 2]
     for phase, width, stride in (("forward", 64, [8192, 128, 1]), ("dx", 128, [8192, 1, 128])):
         result = report["phases"][phase]
         assert result["weight_stride"] == stride
         assert result["gather"]["logical_read_write_bytes"] == 2 * 192 * width * 2
-        assert {(r["architecture"], r["addressing"]) for r in result["comparisons"]} == {
+        expected = {
             (arch, mode) for arch in ("indexed", "distribution", "persistent")
             for mode in ("materialized", "gather", "scatter")
         }
+        if hopper and phase == "forward":
+            expected.add(("tma_regular", "materialized"))
+        assert {(r["architecture"], r["addressing"]) for r in result["comparisons"]} == expected
         for r in result["comparisons"]:
+            kernel = r["kernel"]
+            assert kernel["registers_per_thread"] > 0 and kernel["shared_bytes"] > 0
+            assert 0 < kernel["theoretical_occupancy"] <= 1
+            if r["architecture"] == "tma_regular":
+                assert kernel["tma_loads"] > 0
+            elif torch.cuda.get_device_capability()[0] == 8 and r["architecture"] == "indexed":
+                assert kernel["cp_async_loads"] > 0
             assert (r["explicit_gather_bytes"] == 0) == (r["addressing"] == "gather")
             assert (r["explicit_restore_bytes"] == 0) == (r["addressing"] == "scatter")
 

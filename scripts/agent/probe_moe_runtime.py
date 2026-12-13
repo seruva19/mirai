@@ -735,6 +735,41 @@ def _measure_operation(
     }
 
 
+def _projection_resources(compiled, device):
+    """Report emitted load instructions and driver occupancy, outside timed calls."""
+    import ctypes as ct
+    import re
+    import sys
+
+    if compiled is None:
+        return None
+    metadata = compiled.metadata
+    threads = 32 * metadata.num_warps
+    shared = metadata.shared
+    ptx = compiled.asm.get("ptx")
+    active = None
+    function = getattr(compiled, "function", None)
+    if isinstance(function, int) and function:
+        driver = ct.WinDLL("nvcuda.dll") if sys.platform == "win32" else ct.CDLL("libcuda.so.1")
+        blocks = ct.c_int()
+        with torch.cuda.device(device):
+            status = driver.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                ct.byref(blocks), ct.c_void_p(function), threads, ct.c_size_t(shared),
+            )
+        if status:
+            raise RuntimeError(f"CUDA occupancy query failed with driver status {status}.")
+        active = blocks.value
+    limit = torch.cuda.get_device_properties(device).max_threads_per_multi_processor
+    return {
+        "name": compiled.name, "threads": threads, "shared_bytes": shared,
+        "registers_per_thread": compiled.n_regs, "spills": compiled.n_spills,
+        "max_blocks_per_sm": active,
+        "theoretical_occupancy": None if active is None else active * threads / limit,
+        "cp_async_loads": len(re.findall(r"\bcp\.async\.(?:ca|cg)\.", ptx)) if ptx else None,
+        "tma_loads": len(re.findall(r"\bcp\.async\.bulk\.tensor\.\w+\.shared\w*[^;\n]*\.global", ptx)) if ptx else None,
+    }
+
+
 def benchmark_routed_layouts(
     device, *, tokens, top_k, groups, k_size, n_size, warmup, iterations,
     distribution="quadratic_descending", counts=None,
@@ -744,7 +779,7 @@ def benchmark_routed_layouts(
         build_routed_gemm_environment_fingerprint,
         routing_distribution_statistics,
     )
-    from mirai.core.moe.runtime.routed_gemm_triton import triton_routed_grouped_mm
+    from mirai.core.moe.runtime.routed_gemm_triton import _regular_tma_support, triton_routed_grouped_mm
     from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
 
     if min(tokens, top_k, groups, k_size, n_size, iterations) <= 0 or warmup < 0:
@@ -792,7 +827,7 @@ def benchmark_routed_layouts(
         grouped = torch.cat([part @ w[i] for i, part in enumerate(parts) if part.numel()])
         expected = grouped.index_select(0, permutation.argsort())
 
-        def project(mode):
+        def project(mode, inspect_launch=None):
             order, ends = layout()
             take = order // top_k if phase == "forward" else order
             indirect = mode == "gather"
@@ -801,24 +836,33 @@ def benchmark_routed_layouts(
                 inputs, w, ends, output_rows=rows, role=phase, top_k=top_k,
                 gather_rows=take if indirect else None,
                 scatter_rows=order if mode == "scatter" else None,
+                inspect_launch=inspect_launch,
             )
             return result if mode == "scatter" else restore(result, order)
 
         comparisons = []
-        for architecture in ("indexed", "distribution", "persistent"):
+        architectures = ["indexed", "distribution", "persistent"]
+        supported, reason = _regular_tma_support(sorted_source, w, gather=False, scatter=False, role=phase)
+        if supported:
+            architectures.append("tma_regular")
+        for architecture in architectures:
             policy = MoEOptimizationPolicy(moe_routed_gemm="triton", moe_routed_gemm_architecture=architecture)
             with active_moe_optimization_policy(policy):
-                for mode in ("materialized", "gather", "scatter"):
+                modes = ("materialized",) if architecture == "tma_regular" else ("materialized", "gather", "scatter")
+                for mode in modes:
                     def run(mode=mode):
                         return project(mode)
 
-                    actual = run()
+                    launches = []
+                    actual = project(mode, launches.append)
+                    resources = _projection_resources(launches.pop(), device)
                     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
                     max_error = (actual.float() - expected.float()).abs().max().item()
                     del actual
                     report = _measure_operation(run, **measures)
                     comparisons.append({
                         "architecture": architecture, "addressing": mode,
+                        "kernel": resources,
                         "max_absolute_error": max_error,
                         "explicit_gather_bytes": 0 if mode == "gather" else sorted_source.nbytes,
                         "explicit_restore_bytes": 0 if mode == "scatter" else grouped.nbytes,
@@ -832,6 +876,7 @@ def benchmark_routed_layouts(
 
         return {
             "weight_stride": list(w.stride()), "input_stride": list(source.stride()),
+            "tma_support": reason,
             "input_width": w.shape[1], "output_width": w.shape[2],
             "gather": movement(lambda: source.index_select(0, positions), sorted_source.nbytes),
             "restore": movement(lambda: restore(grouped, permutation), grouped.nbytes),
