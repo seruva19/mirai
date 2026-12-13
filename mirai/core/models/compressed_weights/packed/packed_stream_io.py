@@ -385,6 +385,11 @@ class RollingIoUringMissRing:
             )
         self._bridge = bridge
         self.device_id = int(device_id)
+        self._io_affinity = None
+        if os.environ.get("MIRAI_PACKED_IO_CPUS"):
+            from mirai.core.training.residency.worker_affinity import worker_affinity
+
+            self._io_affinity = worker_affinity("IO", devices=(self.device_id,))
         self.slot_count = int(slot_count)
         self.slot_bytes = int(stride)
         self.alignment = int(alignment)
@@ -939,6 +944,8 @@ class RollingIoUringMissRing:
         pending_reg: _RegisterFilesRequest | None = None
         stopping = False
         try:
+            if self._io_affinity is not None:
+                self._io_affinity()
             while True:
                 self._poll_fenced_slots()
                 # Drain newly submitted work until a register_files barrier or shutdown sentinel.

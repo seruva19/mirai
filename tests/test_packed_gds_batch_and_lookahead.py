@@ -2461,6 +2461,91 @@ def test_rolling_zero_submit_quarantines_until_completion_or_close(completion):
         ring.close()
 
 
+def test_packed_cpu_locality_limits_and_topology(tmp_path, monkeypatch):
+    from mirai.core.training.residency import worker_affinity as affinity
+
+    monkeypatch.delenv("MIRAI_PACKED_IO_CPUS", raising=False)
+    assert affinity.worker_affinity("IO") is None
+    for spec in ("1--2", "7-2", "0-65536", "1,", "-1", "pci:../../"):
+        monkeypatch.setenv("MIRAI_PACKED_IO_CPUS", spec)
+        with pytest.raises(ValueError):
+            affinity.worker_affinity("IO")
+    monkeypatch.setattr(affinity.sys, "platform", "linux")
+    monkeypatch.setattr(os, "major", lambda dev: 8, raising=False)
+    monkeypatch.setattr(os, "minor", lambda dev: dev, raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {1, 3, 5}, raising=False)
+    monkeypatch.setenv("MIRAI_PACKED_IO_CPUS", "local")
+    # Redirect synthetic device numbers to portable directory names.
+    resolve = type(tmp_path).resolve
+
+    def device_path(path, strict=False):
+        if path.parent == tmp_path / "dev/block":
+            path = path.with_name(path.name.replace(":", "_"))
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(type(tmp_path), "resolve", device_path)
+    for i, mask in enumerate(("0-3", "4-7")):
+        (tmp_path / f"devices/system/node/node{i}").mkdir(parents=True)
+        device = tmp_path / f"dev/block/8_{i}"
+        device.mkdir(parents=True)
+        (device / "local_cpulist").write_text(mask)
+        if i == 0:
+            assert affinity.worker_affinity("IO", devices=[0], sysfs=tmp_path) is None
+    assert affinity.worker_affinity("IO", devices=[0], sysfs=tmp_path).cpus == (1, 3)
+    assert affinity.worker_affinity("IO", devices=[0, 1], sysfs=tmp_path) is None
+    assert affinity.worker_affinity("IO", devices=[9], sysfs=tmp_path) is None
+    pci = tmp_path / "bus/pci/devices/0000:01:00.0"
+    # Windows path components cannot contain colons, so mock the sysfs leaf.
+    monkeypatch.setenv("MIRAI_PACKED_STAGING_CPUS", "pci:0000:01:00.0")
+    with mock.patch.object(type(pci), "read_text", return_value="4-7"):
+        assert affinity.worker_affinity("STAGING", sysfs=tmp_path).cpus == (5,)
+    monkeypatch.setenv("MIRAI_PACKED_STAGING_CPUS", "1-5")
+    with pytest.raises(ValueError, match="process mask"):
+        affinity.worker_affinity("STAGING")
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "win32"}, reason="requires worker affinity support")
+def test_packed_affinity_applies_to_workers_only(tmp_path, monkeypatch):
+    from mirai.core.training.residency.worker_affinity import _windows_mask
+
+    if sys.platform == "win32":
+        allowed = _windows_mask()
+        if not allowed:
+            pytest.skip("no group-local process mask")
+
+        def current():
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.GetCurrentThread.restype = ctypes.c_void_p
+            data = (ctypes.c_size_t * 2)()
+            kernel.GetThreadGroupAffinity.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            assert kernel.GetThreadGroupAffinity(kernel.GetCurrentThread(), ctypes.byref(data))
+            return {i for i in range(64) if data[0] & (1 << i)}
+    else:
+        def current():
+            return os.sched_getaffinity(0)
+
+        allowed = current()
+    before = current()
+    cpu = min(allowed)
+    monkeypatch.setenv("MIRAI_PACKED_IO_CPUS", str(cpu))
+    monkeypatch.setenv("MIRAI_PACKED_STAGING_CPUS", str(max(allowed)))
+    path = tmp_path / "workers.safetensors"
+    weight = torch.arange(64).reshape(8, 8)
+    save_file({"w": weight}, path)
+    with StreamingPackedTensorMapping(path) as reader:
+        assert reader._executor.submit(current).result(timeout=3) == {cpu}
+        assert torch.equal(reader["w"], weight)
+        assert current() == before
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(2)
+    try:
+        assert ring._executor.submit(current).result(timeout=3) == {max(allowed)}
+    finally:
+        ring.close()
+    assert current() == before
+
+
 def test_rolling_native_dispatch_reuses_slots_and_propagates_errors():
     from mirai.core.models.compressed_weights.packed.packed_stream_io import RollingIoUringMissRing
 

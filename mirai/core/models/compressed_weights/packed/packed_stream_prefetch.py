@@ -27,6 +27,8 @@ class PackedStreamPrefetchRing:
     """Keep a bounded number of packed requests in flight until consumption."""
 
     def __init__(self, depth: int, *, inline: bool = False, backward_cache=None) -> None:
+        from mirai.core.training.residency.worker_affinity import worker_affinity
+
         resolved = int(depth)
         if resolved <= 0 or resolved > 16:
             raise ValueError("Packed stream prefetch depth must be between 1 and 16.")
@@ -40,6 +42,7 @@ class PackedStreamPrefetchRing:
             else ThreadPoolExecutor(
                 max_workers=resolved,
                 thread_name_prefix="mirai-packed-prefetch",
+                initializer=worker_affinity("STAGING"),
             )
         )
         self._lock = threading.Lock()

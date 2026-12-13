@@ -143,7 +143,11 @@ class PinnedHostStagingPool:
             for slot in range(slots)
         ]
         self._next_slot = 0
-        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mirai-host-staging")
+        from .worker_affinity import worker_affinity
+
+        self._worker = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="mirai-host-staging", initializer=worker_affinity("STAGING"),
+        )
 
     @property
     def pinned_bytes(self) -> int:

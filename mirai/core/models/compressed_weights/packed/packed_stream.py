@@ -11,7 +11,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
@@ -629,6 +629,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         indexed = tensor_aliases is None and path.name.endswith(".index.json")
         plan = load_replica_io_plan(path) if self._backend != "gds" and (indexed or tensor_aliases) else None
         raw_replicas = load_packed_shard_replicas(path, local_only=not indexed) if indexed or plan else {}
+        from mirai.core.training.residency.worker_affinity import worker_affinity
+
+        paths = chain(shard_paths.values(), chain.from_iterable(raw_replicas.values()))
+        self._io_affinity = worker_affinity("IO", devices=(p.stat().st_dev for p in paths if p.is_file()))
         self._replica_validation_bytes = 0
         if plan is not None:
             from mirai.core.lineage import sha256_file
@@ -721,12 +725,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     shard.close()
                 raise
         self._executor = ThreadPoolExecutor(
-            max_workers=workers, thread_name_prefix="mirai-packed-read"
+            max_workers=workers, thread_name_prefix="mirai-packed-read", initializer=self._io_affinity,
         )
         # A range worker may itself submit stripes. Never wait on its own pool.
         self._stripe_pool = (
             ThreadPoolExecutor(max_workers=min(len(plan.lanes), _DEFAULT_READ_WORKERS),
-                               thread_name_prefix="mirai-packed-stripe")
+                               thread_name_prefix="mirai-packed-stripe", initializer=self._io_affinity)
             if plan is not None and self._replica_dispatcher is not None else None
         )
         self._closed = False
@@ -2265,7 +2269,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     self._gds.lookahead_cache(target, stream).note_busy()
                 return False
             if self._warm_executor is None:
-                self._warm_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mirai-packed-warm")
+                self._warm_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="mirai-packed-warm", initializer=self._io_affinity,
+                )
             self._warm_future = self._warm_executor.submit(trace_warm_job(job))
             self._warm_submitted += 1
             return True

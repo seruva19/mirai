@@ -7300,6 +7300,18 @@ and failed direct reads raise an error.
 The reader reports aligned bytes as `direct_io_read_bytes` and bytes read
 beyond the requested tensor range as `direct_io_overread_bytes`.
 
+Optional worker placement uses `MIRAI_PACKED_IO_CPUS` for dedicated read,
+stripe, cache warming and rolling submission threads. Set
+`MIRAI_PACKED_STAGING_CPUS` separately for packed prefetch, host staging and
+the MAGI-2 cold expert worker. Both are unset by default. Use logical CPU
+lists such as `0-3,6` within the process mask (current processor group on
+Windows). On Linux either accepts `pci:0000:01:00.0` with the actual PCI
+address. Linux `MIRAI_PACKED_IO_CPUS=local` uses CPUs common to the block
+devices served by each pool. It leaves placement unchanged on single-node
+systems or when locality is ambiguous. These options leave the process
+mask and the training thread unchanged. Compare queue wait, CPU utilization
+and transfer time with automatic OS placement before adopting a mask.
+
 `io_uring` submits the same aligned Linux host reads through liburing. With
 the Linux liburing development headers installed, build the optional bridge
 from the repository root and set the library path before loading the model.

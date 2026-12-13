@@ -1626,8 +1626,10 @@ def _cold_expert_executor() -> ThreadPoolExecutor:
     global _COLD_EXPERT_EXECUTOR
     with _COLD_EXPERT_EXECUTOR_LOCK:
         if _COLD_EXPERT_EXECUTOR is None:
+            from mirai.core.training.residency.worker_affinity import worker_affinity
+
             _COLD_EXPERT_EXECUTOR = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="mirai-magi2-cold"
+                max_workers=1, thread_name_prefix="mirai-magi2-cold", initializer=worker_affinity("STAGING"),
             )
             atexit.register(_shutdown_cold_expert_executor)
         return _COLD_EXPERT_EXECUTOR
