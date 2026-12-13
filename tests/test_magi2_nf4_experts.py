@@ -661,6 +661,7 @@ def test_quantized_storage_adds_exactly_four_consumed_policy_fields() -> None:
         "moe_activation_quant",
         "moe_packed_autotune_warmup",
         "moe_capture_packed_compute_island",
+        "moe_packed_graph_ring_depth",
     }
 
 

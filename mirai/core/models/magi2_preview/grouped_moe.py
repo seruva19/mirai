@@ -104,6 +104,7 @@ class Magi2GroupedMoEPlan:
     moe_activation_quant: str = "none"
     moe_packed_autotune_warmup: bool = False
     moe_capture_packed_compute_island: bool = False
+    moe_packed_graph_ring_depth: int = 1
 
     def __post_init__(self) -> None:
         for field, value in (
@@ -2385,6 +2386,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 raise Magi2GroupedMoEPolicyError("Select one packed expert graph mode.")
             self._packed_island = PackedComputeIslandGraph(
                 activation_backend=activation_backend, activation_quant=plan.moe_activation_quant,
+                ring_depth=plan.moe_packed_graph_ring_depth,
             )
         if (self._packed_autograd or self._packed_island is not None) and (
             plan.routed_gemm != "disabled" or plan.forward_backend == "scaled_mm_fp4"
@@ -2731,14 +2733,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 offsets, max_groups=_expert_group_span(store, x),
                 boundaries=_projection_boundaries(offset_table, store),
             )
-            return torch.cat([
-                self._packed_island.run(
-                    store, x[segment.row_start:segment.row_stop],
-                    offsets[segment.group_start:segment.group_stop] - segment.row_start,
-                    group_start=segment.group_start, group_stop=segment.group_stop,
-                )
-                for segment, _ in segments if segment.row_count
-            ])
+            return self._packed_island.run_segments(store, x, offsets, segments)
 
         activation_quant = self.plan.moe_activation_quant
         persistent = self.fused_backend == "triton_persistent_packed" or self.plan.moe_packed_autotune_warmup
@@ -3146,6 +3141,7 @@ _QUANTIZED_CONSUMED_POLICY_FIELDS = _CONSUMED_POLICY_FIELDS | frozenset(
         "moe_activation_quant",
         "moe_packed_autotune_warmup",
         "moe_capture_packed_compute_island",
+        "moe_packed_graph_ring_depth",
     }
 )
 
@@ -3294,6 +3290,7 @@ def resolve_magi2_moe_execution(
         moe_activation_quant=getattr(policy, "moe_activation_quant", "none"),
         moe_packed_autotune_warmup=getattr(policy, "moe_packed_autotune_warmup", False),
         moe_capture_packed_compute_island=getattr(policy, "moe_capture_packed_compute_island", False),
+        moe_packed_graph_ring_depth=getattr(policy, "moe_packed_graph_ring_depth", 1),
     )
 
 

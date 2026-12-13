@@ -983,6 +983,7 @@ class MemoryConfig:
     moe_activation_quant: str = "none"
     moe_packed_autotune_warmup: bool = False
     moe_capture_packed_compute_island: bool = False
+    moe_packed_graph_ring_depth: int = 1
     packed_shard_size_mb: int = 2048
     int8_workspace_mb: int = 0
     # Block-residency planning over the block-swap ring (all default = current
@@ -1021,6 +1022,9 @@ class MemoryConfig:
             raise ConfigError("memory.moe_packed_autotune_warmup must be a bool.")
         if type(self.moe_capture_packed_compute_island) is not bool:
             raise ConfigError("memory.moe_capture_packed_compute_island must be a bool.")
+        if (type(self.moe_packed_graph_ring_depth) is not int or not 1 <= self.moe_packed_graph_ring_depth <= 4
+                or (self.moe_packed_graph_ring_depth > 1 and not self.moe_capture_packed_compute_island)):
+            raise ConfigError("memory.moe_packed_graph_ring_depth requires 1..4 and compute-island capture above 1.")
         backend = str(self.packed_stream_backend).strip().lower()
         if type(self.expert_ptq_rare_audit) is not bool:
             raise ConfigError("memory.expert_ptq_rare_audit must be a boolean.")
@@ -2558,6 +2562,7 @@ class TrainingConfig:
             "moe_activation_quant",
             "moe_packed_autotune_warmup",
             "moe_capture_packed_compute_island",
+            "moe_packed_graph_ring_depth",
             "packed_shard_size_mb",
             "int8_workspace_mb",
             "block_residency_planner",
@@ -4795,6 +4800,7 @@ class TrainingConfig:
             moe_activation_quant=memory_table.get("moe_activation_quant", "none"),
             moe_packed_autotune_warmup=memory_table.get("moe_packed_autotune_warmup", False),
             moe_capture_packed_compute_island=memory_table.get("moe_capture_packed_compute_island", False),
+            moe_packed_graph_ring_depth=memory_table.get("moe_packed_graph_ring_depth", 1),
             moe_activation_backend=str(
                 memory_table.get("moe_activation_backend", "torch")
             ),

@@ -9405,14 +9405,16 @@
         "memory.moe_packed_backward",
         "memory.moe_activation_quant",
         "memory.moe_packed_autotune_warmup",
-        "memory.moe_capture_packed_compute_island"
+        "memory.moe_capture_packed_compute_island",
+        "memory.moe_packed_graph_ring_depth"
       ],
       "disabled_config": {
         "model.params.family_params": {},
         "memory.moe_packed_backward": "reference",
         "memory.moe_activation_quant": "none",
         "memory.moe_packed_autotune_warmup": false,
-        "memory.moe_capture_packed_compute_island": false
+        "memory.moe_capture_packed_compute_island": false,
+        "memory.moe_packed_graph_ring_depth": 1
       },
       "contract_paths": [
         "tests/test_magi2_nf4_experts.py",

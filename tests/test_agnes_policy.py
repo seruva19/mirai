@@ -39,6 +39,7 @@ _NON_DEFAULT_POLICY_VALUES = {
     "moe_activation_quant": {"moe_activation_quant": "fp8_e4m3"},
     "moe_packed_autotune_warmup": {"moe_packed_autotune_warmup": True},
     "moe_capture_packed_compute_island": {"moe_capture_packed_compute_island": True},
+    "moe_packed_graph_ring_depth": {"moe_capture_packed_compute_island": True, "moe_packed_graph_ring_depth": 2},
     "expert_weight_access": {"expert_weight_access": "disabled"},
     "expert_dequant_chunk_size": {"expert_dequant_chunk_size": 8},
     "expert_device_cache_gib": {"expert_device_cache_gib": 1.0},

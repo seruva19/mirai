@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from contextlib import ExitStack
 from dataclasses import dataclass
-from threading import Lock
+from threading import Lock, RLock
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -769,16 +769,21 @@ class _CapturedComputeIsland:
 class PackedComputeIslandGraph:
     """Stage packed fields before replaying a fixed-size expert MLP."""
 
-    def __init__(self, max_buckets=8, *, activation_backend="torch", activation_quant="none", capture_runner=None):
+    def __init__(self, max_buckets=8, *, activation_backend="torch", activation_quant="none", capture_runner=None,
+                 ring_depth=1):
         if type(max_buckets) is not int or max_buckets < 1:
             raise ValueError("max_buckets must be a positive integer.")
+        if type(ring_depth) is not int or not 1 <= ring_depth <= min(4, max_buckets):
+            raise ValueError("ring_depth must be between 1 and 4 and fit the graph cache.")
+        self.ring_depth = ring_depth
+        self._producers = {}
         if activation_quant != "none":
             raise ValueError("Packed compute-island capture requires activation_quant='none'; SM120 providers are incompatible.")
         self.max_buckets = max_buckets
         self.activation_backend = activation_backend
         self.capture_runner = capture_runner
         self._entries = OrderedDict()
-        self._lock = Lock()
+        self._lock = RLock()
         self._captures = self._replays = self._io_stages = 0
         self._closed = False
 
@@ -787,6 +792,9 @@ class PackedComputeIslandGraph:
         with self._lock:
             for entry in self._entries.values():
                 entry.synchronize()
+            for producer in self._producers.values():
+                producer.synchronize()
+            self._producers.clear()
             self._entries.clear()
             self._closed = True
 
@@ -808,8 +816,54 @@ class PackedComputeIslandGraph:
             execute()
         return graph.replay
 
+    def _producer(self, rows):
+        if not rows.is_cuda or self.ring_depth == 1:
+            return None
+        with torch.cuda.device(rows.device):
+            if self._closed or torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Graph staging requires an open cache outside capture.")
+            if rows.device not in self._producers:
+                self._producers[rows.device] = torch.cuda.Stream(device=rows.device)
+            producer = self._producers[rows.device]
+            # All immutable weights are ready at layer entry. A wait at every
+            # segment would serialize the producer behind the previous replay.
+            producer.wait_stream(torch.cuda.current_stream(rows.device))
+            return producer
+
     @torch.no_grad()
-    def run(self, store, rows, ends, *, group_start=0, group_stop=None):
+    def run_segments(self, store, rows, ends, segments):
+        with self._lock:
+            producer = self._producer(rows)
+            return torch.cat([
+                self.run(
+                    store, rows[segment.row_start:segment.row_stop],
+                    ends[segment.group_start:segment.group_stop] - segment.row_start,
+                    group_start=segment.group_start, group_stop=segment.group_stop, _producer=producer,
+                )
+                for segment, _ in segments if segment.row_count
+            ])
+
+    def _descriptor_key(self, bucket):
+        if self.ring_depth == 1:
+            return (*bucket, 0)
+        # LRU order doubles as the rotation order. An evicted lane is
+        # recaptured lazily without retaining metadata for discarded shapes.
+        lanes = [key for key in self._entries if key[:-1] == bucket]
+        if len(lanes) == self.ring_depth:
+            return lanes[0]
+        return next((*bucket, i) for i in range(self.ring_depth) if (*bucket, i) not in self._entries)
+
+    @staticmethod
+    def _weight_arena(fields, device):
+        sizes = [(field.size_bytes + 255) // 256 * 256 for field in fields]
+        arena = torch.empty(sum(sizes), dtype=torch.uint8, device=device)
+        return tuple(
+            part[:field.size_bytes].view(field.dtype).view(field.shape)
+            for part, field in zip(arena.split(sizes), fields, strict=True)
+        )
+
+    @torch.no_grad()
+    def run(self, store, rows, ends, *, group_start=0, group_stop=None, _producer=None):
         from .quantized_experts import Magi2PackedExpertStore
 
         if not isinstance(store, Magi2PackedExpertStore) or not store.supports_fused_packed_projection():
@@ -835,6 +889,9 @@ class PackedComputeIslandGraph:
         with self._lock, ExitStack() as leases:
             if self._closed:
                 raise RuntimeError("Packed compute-island graph is closed.")
+            producer = self._producer(rows) if _producer is None else _producer
+            if producer is not None:
+                leases.enter_context(torch.cuda.stream(producer))
             staged = tuple(
                 (key, name, tensor)
                 for key in projections
@@ -854,17 +911,26 @@ class PackedComputeIslandGraph:
                 tuple(store.expert_weight_shape(key)[1:] for key in logical_keys),
                 tuple(store.expert_weight_dtype(key) for key in logical_keys), fields,
             )
-            key = (rows.device, None if stream is None else stream.cuda_stream, rows.dtype, ends.dtype, layout, bucket)
+            key = self._descriptor_key((
+                rows.device, None if stream is None else stream.cuda_stream, rows.dtype, ends.dtype, layout, bucket,
+            ))
             entry = self._entries.get(key)
             if entry is None:
                 if len(self._entries) == self.max_buckets:
                     oldest = next(iter(self._entries))
                     self._entries[oldest].synchronize()
                     del self._entries[oldest]
-                reusable = next((item.slots for existing, item in self._entries.items() if existing[:-1] == key[:-1]), None)
-                slots = reusable if reusable is not None else tuple(
-                    torch.empty_like(value, memory_format=torch.contiguous_format) for _, _, value in staged
-                )
+                reusable = None
+                if self.ring_depth == 1:
+                    reusable = next(
+                        (item.slots for existing, item in self._entries.items() if existing[:-2] == key[:-2]), None,
+                    )
+                if self.ring_depth > 1:
+                    slots = self._weight_arena(fields, rows.device)
+                else:
+                    slots = reusable if reusable is not None else tuple(
+                        torch.empty_like(value, memory_format=torch.contiguous_format) for _, _, value in staged
+                    )
                 static_rows = rows.new_empty((bucket, rows.shape[1]))
                 static_ends = torch.empty_like(ends)
                 count = ends.new_empty(())
@@ -884,13 +950,26 @@ class PackedComputeIslandGraph:
                     rows.new_empty((bucket, layout.weight_shapes[2][1]), dtype=hidden_dtype),
                     torch.empty_like(ends), torch.empty_like(ends, dtype=torch.int32), scratch,
                 )
+                if producer is not None:
+                    # The cache can be dropped without close, including during
+                    # a failed capture. Protect allocations on both streams.
+                    for tensor in (slots[0], static_rows, static_ends, count, work.gate, work.up, work.hidden,
+                                   work.output, work.tile_rows, work.tile_ends, *(scratch or ())):
+                        tensor.record_stream(stream)
             else:
                 if entry.failed:
                     raise RuntimeError("Packed compute-island completion could not be verified.")
                 slots, static_rows, static_ends, count = entry.slots, entry.rows, entry.ends, entry.count
+                if producer is not None:
+                    producer.wait_event(entry.done)
 
             for slot, (_, _, source) in zip(slots, staged, strict=True):
                 slot.copy_(source)
+            if producer is not None:
+                # Release source leases on their borrowing stream. The
+                # descriptor remains owned until replay and output cloning end.
+                leases.close()
+                stream.wait_stream(producer)
             static_rows[:rows.shape[0]].copy_(rows)
             static_rows[rows.shape[0]:].zero_()
             static_ends.copy_(ends)

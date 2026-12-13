@@ -289,6 +289,7 @@ class MoEOptimizationPolicy:
     moe_activation_quant: str = "none"
     moe_packed_autotune_warmup: bool = False
     moe_capture_packed_compute_island: bool = False
+    moe_packed_graph_ring_depth: int = 1
     packed_shard_size_mb: int = 2048
     int8_workspace_mb: int = 0
 
@@ -305,6 +306,9 @@ class MoEOptimizationPolicy:
             raise ValueError("memory.moe_packed_autotune_warmup must be a bool.")
         if type(self.moe_capture_packed_compute_island) is not bool:
             raise ValueError("memory.moe_capture_packed_compute_island must be a bool.")
+        if (type(self.moe_packed_graph_ring_depth) is not int or not 1 <= self.moe_packed_graph_ring_depth <= 4
+                or (self.moe_packed_graph_ring_depth > 1 and not self.moe_capture_packed_compute_island)):
+            raise ValueError("memory.moe_packed_graph_ring_depth requires 1..4 and compute-island capture above 1.")
         access = normalize_expert_weight_access_policy(self.expert_weight_access)
         router = normalize_router_quantization_policy(self.router_quantization)
         router_calibration_path = str(
@@ -590,6 +594,7 @@ class MoEOptimizationPolicy:
             moe_activation_quant=getattr(memory, "moe_activation_quant", "none"),
             moe_packed_autotune_warmup=getattr(memory, "moe_packed_autotune_warmup", False),
             moe_capture_packed_compute_island=getattr(memory, "moe_capture_packed_compute_island", False),
+            moe_packed_graph_ring_depth=getattr(memory, "moe_packed_graph_ring_depth", 1),
             packed_shard_size_mb=int(getattr(memory, "packed_shard_size_mb", 2048)),
             int8_workspace_mb=int(getattr(memory, "int8_workspace_mb", 0)),
         )

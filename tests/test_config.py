@@ -2068,6 +2068,10 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(defaults.memory.packed_stream_cache_pinned_fraction, 0.0)
 
     def test_packed_stream_optional_memory_keys_parse_valid_configuration(self) -> None:
+        ring = TrainingConfig.from_dict({"memory": {
+            "moe_capture_packed_compute_island": True, "moe_packed_graph_ring_depth": 2,
+        }})
+        self.assertEqual(ring.memory.moe_packed_graph_ring_depth, 2)
         cfg = TrainingConfig.from_dict(
             {
                 "memory": {

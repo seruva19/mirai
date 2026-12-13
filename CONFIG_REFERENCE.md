@@ -8057,6 +8057,17 @@ ranges before graph replay and caches up to eight compute captures for
 power-of-two row buckets. Works with resident and disk-streamed packs.
 Requires merged expert adapters and `moe_activation_quant="none"`.
 
+### `moe_packed_graph_ring_depth`
+
+Integer from 1 to 4, default 1. Values above 1 require
+`moe_capture_packed_compute_island = true`. During no-grad MAGI-2 execution,
+each power-of-two row bucket rotates through fixed graph inputs, packed
+weights and workspaces. A separate CUDA stream stages the next segment
+while the previous graph runs. The cache holds at most eight captures
+in total. Each extra slot can retain a full packed segment and workspace.
+Use 1 to keep the original single-stream path and share weight buffers
+between compatible row buckets. This option does not capture backward.
+
 ### `moe_activation_backend`
 
 - **Type:** str

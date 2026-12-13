@@ -297,7 +297,82 @@ def test_packed_warmup_covers_formats_and_routing_patterns():
     assert len(seen) == 28
 
 
-def test_compute_island_stages_disk_fields_before_capture_and_replay():
+def test_compute_island_ring_configuration():
+    from mirai.core.models.magi2_preview.grouped_moe import resolve_magi2_moe_execution
+
+    for depth in (0, True, 5, 1.5):
+        with pytest.raises(ConfigError, match="ring_depth"):
+            MemoryConfig(moe_capture_packed_compute_island=True, moe_packed_graph_ring_depth=depth)
+    with pytest.raises(ConfigError, match="ring_depth"):
+        MemoryConfig(moe_packed_graph_ring_depth=2)
+    with pytest.raises(ValueError, match="ring_depth"):
+        PackedComputeIslandGraph(1, ring_depth=2)
+    memory = MemoryConfig(moe_capture_packed_compute_island=True, moe_packed_graph_ring_depth=3)
+    policy = MoEOptimizationPolicy.from_memory_config(memory)
+    plan = resolve_magi2_moe_execution(policy, quantized_experts=True)
+    backend = Magi2QuantizedGroupedMoEBackend(plan)
+    assert backend._packed_island.ring_depth == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_compute_island_ring_replays_changing_segments_on_cuda(tmp_path):
+    from safetensors.torch import save_file
+
+    from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+
+    torch.manual_seed(19)
+    store = Magi2PackedExpertStore(num_groups=6, quant_format="int4")
+    for key in ("W_gate", "W_up", "W_down"):
+        store.quantize_dense(key, (torch.randn(6, 64, 64) * 0.03).bfloat16())
+    store.set_expert_weight_access_policy(expert_weight_access="chunked_dequant", expert_dequant_chunk_size=2)
+    module = torch.nn.Module()
+    setattr(module, MAGI2_NF4_STORE_ATTR, store.cuda())
+    rows = torch.randn(12, 1, 64, device="cuda", dtype=torch.bfloat16)
+    ends = torch.tensor([1, 4, 4, 8, 11, 12], device="cuda", dtype=torch.int32)
+    order = torch.arange(12, device="cuda")
+    inputs = [(rows * i, ends if i % 2 else ends.new_tensor([0, 4, 6, 8, 9, 12])) for i in range(1, 5)]
+
+    def evaluate(depth):
+        backend = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan(
+            moe_capture_packed_compute_island=True, moe_packed_graph_ring_depth=depth,
+        ))
+        graph = backend._packed_island
+        results, pointers = [], []
+        try:
+            with torch.no_grad():
+                for values, boundaries in inputs:
+                    results.append(backend.branch_features(module, values, order, boundaries, "bmm", "bmm"))
+                    pointers.append({(e.rows.data_ptr(), e.ends.data_ptr(), e.slots[0].data_ptr())
+                                     for e in graph._entries.values()})
+            assert graph.stats["captures"] == depth
+            assert graph.stats["replays"] == 12
+            assert all(p == pointers[0] for p in pointers)
+            if depth > 1:
+                for entry in graph._entries.values():
+                    assert len({slot.untyped_storage().data_ptr() for slot in entry.slots}) == 1
+                    assert all(slot.data_ptr() % 256 == 0 for slot in entry.slots)
+            for column in zip(*pointers[0], strict=True):
+                assert len(set(column)) == depth
+            assert len(graph._producers) == int(depth > 1)
+            return results
+        finally:
+            graph.close()
+
+    expected = evaluate(1)
+    assert not torch.equal(expected[0], expected[-1])
+    torch.testing.assert_close(evaluate(2), expected, rtol=0, atol=0)
+    path = tmp_path / "experts.safetensors"
+    fields = {name: getattr(store, name).cpu() for key in ("W_gate", "W_up", "W_down")
+              for name in store._buffer_names(key)}
+    save_file(fields, path)
+    with StreamingPackedTensorMapping(path, cache_expert_slices=True, cache_capacity_bytes=65536) as reader:
+        store._packed_range_reader = reader
+        torch.testing.assert_close(evaluate(2), expected, rtol=0, atol=0)
+        assert reader.snapshot()["read_bytes"] > 0
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_compute_island_stages_disk_fields_before_capture_and_replay(depth):
     from contextlib import contextmanager
 
     store = _store()
@@ -325,7 +400,7 @@ def test_compute_island_stages_disk_fields_before_capture_and_replay():
         replay()
         return replay
 
-    graph = PackedComputeIslandGraph(2, capture_runner=capture)
+    graph = PackedComputeIslandGraph(2, capture_runner=capture, ring_depth=depth)
     store._packed_range_reader = Reader()
     for count in (3, 4, 5, 9, 3):
         x = torch.randn((count, 4))
@@ -336,7 +411,7 @@ def test_compute_island_stages_disk_fields_before_capture_and_replay():
             backend = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan(moe_packed_backward="triton_w4a16_fused"))
             expected = backend.branch_features(module, x[:, None, :], torch.arange(count), ends, "bmm", "bmm")
         torch.testing.assert_close(graph.run(store, x, ends), expected)
-    assert graph.stats == {"captures": 4, "replays": 5, "io_stages": 5, "active_buckets": 2}
+    assert graph.stats == {"captures": 3 + depth, "replays": 5, "io_stages": 5, "active_buckets": 2}
     assert len(reads) == 30
     with pytest.raises(ValueError, match="SM120"):
         PackedComputeIslandGraph(activation_quant="nvfp4", capture_runner=capture)
