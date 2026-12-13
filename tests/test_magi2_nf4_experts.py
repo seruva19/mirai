@@ -3266,6 +3266,47 @@ def test_magi2_native_fp4_dispatches_active_groups_and_preserves_input_gradient(
         torch.testing.assert_close(actual_grad, expected_grad)
 
 
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4"])
+def test_native_fp4_logical_volume_accounts_for_group_remapping(monkeypatch, fmt):
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        capture_packed_traffic, packed_phase, summarize_expert_decodes,
+    )
+    from mirai.core.models.compressed_weights.quantization import native_fp4, sm120_grouped_fp4
+
+    store = quantized_experts.Magi2PackedExpertStore(
+        num_groups=3, quant_format=fmt, native_nvfp4_layout=fmt == "nvfp4",
+    )
+    store.quantize_dense("W_gate", torch.randn(3, 32, 64))
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    ids = torch.tensor([1, 2, 0])
+    ends = torch.tensor([1, 4], dtype=torch.int32)
+
+    def grouped(rows, payload, boundaries, *, activation_quant):
+        assert boundaries is ends and activation_quant == "fp8_e4m3"
+        torch.testing.assert_close(payload.codes, store.W_gate_codes[ids[1:]])
+        return rows
+
+    monkeypatch.setattr(sm120_grouped_fp4, "sm120_grouped_forward_w4a16_backward", grouped)
+    monkeypatch.setattr(native_fp4, "native_fp4_linear", lambda rows, *a, **kw: rows)
+    records = []
+    with capture_packed_traffic(max_rows=4, decodes=records) as reads:
+        with packed_phase("forward", 7, 0):
+            store.native_fp4_projection("W_gate", 2, x)
+            store.native_grouped_activation_projection(
+                "W_gate", 1, 3, x, ends, group_ids=ids, activation_quant="fp8_e4m3",
+            )
+        with packed_phase("replay", 7, 0):
+            store.native_fp4_projection("W_gate", 0, x)
+    assert not reads
+    assert [r.groups for r in records] == [(2,), (2, 0), (0,)]
+    totals = summarize_expert_decodes(records)
+    matrix = 32 * 64 * x.element_size()
+    assert totals["forward"].materialized_bytes == 0
+    assert totals["forward"].fused_bytes == 3 * matrix
+    assert totals["forward"].amplification == 1.5
+    assert totals["replay"].fused_bytes == totals["replay"].unique_bytes == matrix
+
+
 @pytest.mark.parametrize("fmt", ["gguf_iq1", "gguf_iq2", "gguf_iq3", "gguf_iq4", "fp8", "nvfp4", "mxfp4", "int4"])
 def test_magi2_additional_packed_formats_round_trip_and_execute(tmp_path, fmt) -> None:
     def model():

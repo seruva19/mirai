@@ -1039,8 +1039,10 @@ or offload. It leaves existing saved-tensor hooks in place. These cumulative
 volumes exclude ordinary PyTorch operations and do not measure peak VRAM.
 
 `summarize_expert_decodes(decodes)` reports logical weight bytes for
-materialized and fused projections in each phase. Tile repeats within
-kernels, native FP4 hardware and CUDA graph replay are excluded. Distinct
+materialized and fused projections in each phase. Native FP4 calls count
+as fused, using the input activation dtype to express the equivalent dense
+weight volume for the submitted groups. This does not measure hardware
+traffic. Tile repeats within kernels and CUDA graph replay are excluded. Distinct
 bytes and amplification are unknown when IDs are available only on the GPU.
 No device synchronization is requested to resolve them.
 

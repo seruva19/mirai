@@ -1227,7 +1227,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         if self.rotation_mode != "off":
             weight = self.materialize_segment(key, group, group + 1, dtype=x.dtype, device=x.device)
             return x @ weight[0]
-        fields = self._packed_segment(key, group, group + 1, device=x.device)
+        fields = self._packed_segment(key, group, group + 1, device=x.device, decode_dtype=x.dtype, fused=True)
         return native_fp4_linear(
             x, *(field[0] for field in fields), self._fp4_meta(self._shapes[key][1:]),
             nvfp4_scale_rule=self.nvfp4_scale_rule if self.quant_format == "nvfp4" else "standard",
@@ -1310,7 +1310,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         if self.rotation_mode != "off":
             raise Magi2QuantizedExpertError("Native FP4 activation quantization requires expert rotation to be off.")
         with ExitStack() as leases:
-            fields = self._packed_segment(key, start, stop, device=x.device, group_ids=group_ids, leases=leases)
+            fields = self._packed_segment(
+                key, start, stop, device=x.device, group_ids=group_ids, leases=leases, decode_dtype=x.dtype, fused=True,
+            )
             payload = GroupedFP4Payload(*fields, self._fp4_meta(self.expert_weight_shape(key)[1:]), self.nvfp4_scale_rule)
             return sm120_grouped_forward_w4a16_backward(x, payload, ends, activation_quant=activation_quant)
 
