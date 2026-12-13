@@ -642,6 +642,35 @@ def test_route_presence_preserves_width_and_rejects_wrapped_ids(width):
             _RouteCapture.stage(ids, width, True).resolve(width)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("compact", [False, True])
+def test_joint_route_reservation_covers_staging_and_returns_only_scratch(device, compact):
+    from mirai.core.models.magi2_preview.layerwise_adapter import _RouteCapture, _route_capture_bytes
+    from mirai.core.training.runtime.layerwise_microbatch import LayerwiseBoundaryStore, route_capture_reservation
+
+    ids = torch.tensor([[[1, 0], [1, 0]], [[0, 0], [2, 0]]], device=device)
+    aliases = torch.arange(8, device=device)
+    size = _route_capture_bytes(ids, 4, compact, aliases, True)
+    changes = []
+    store = LayerwiseBoundaryStore(num_layers=2, window=1, joint_host_ram_budget_bytes=size * 2,
+                                   on_weight_cache_budget_change=changes.append)
+    with store.route_capture_scope():
+        captures = [_RouteCapture.stage(ids, 4, compact, aliases=aliases, history=True) for _ in range(2)]
+        assert changes == [size, 0]
+        indices = [capture.resolve(4)[0] for capture in captures]
+        assert all(torch.equal(index.long(), ids.cpu()) for index in indices)
+        assert size >= captures[0].indices.nbytes + indices[0].nbytes + (10 if compact and device == "cuda" else 0)
+        del captures
+        store.retain_replay(1, indices)
+    assert store.peak_route_capture_bytes == 2 * size
+    assert changes[-1] == 2 * size - sum(index.nbytes for index in indices)
+    store.release_replay(1)
+    with pytest.raises(ValueError, match="routing capture exceeded"), store.route_capture_scope():
+        _RouteCapture.stage(ids.repeat(1, 100, 1), 4, compact)
+    assert changes[-1] == 2 * size and route_capture_reservation.get() is None
+
+
 def test_schedule_replacement_wrap_and_failed_multi_victim_admission():
     a, b, c, d = [("slice", "w", (i,)) for i in range(4)]
     cache = PackedStreamHostCache(3, eviction_policy="schedule_opt")

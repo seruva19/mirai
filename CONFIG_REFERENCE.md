@@ -3666,6 +3666,11 @@ when retaining replay tensors. It returns replay space after each layer's
 backward pass. Each retained tensor is charged for its backing storage,
 so shared views may be counted more than once. Diagnostics report
 `layerwise_peak_replay_host_bytes` separately from the boundary peak.
+Before capturing each MAGI-2 route, the cache also yields space for host
+staging, masks, active IDs, replay encoding and window history scratch.
+`layerwise_peak_route_capture_bytes` is the peak conservative reservation
+across modules in a single layer call. It includes the encoded IDs that
+subsequently move to the replay budget. Do not sum the two peaks.
 `layerwise_reserved_host_io_bytes` includes the planned pool capacity
 even before its first allocation. For CUDA it also reserves host read
 buffers for one demand transfer and each concurrent prefetch worker,

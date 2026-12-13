@@ -1639,6 +1639,50 @@ def test_joint_budget_counts_replay_routes_and_rng_across_spaced_anchors():
     assert_parameter_gradients_equal(reference, candidate)
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_joint_budget_reserves_route_scratch_before_host_clone(fail):
+    from mirai.core.models.magi2_preview.layerwise_adapter import _RouteCapture
+    from mirai.core.training.runtime.layerwise_microbatch import route_capture_reservation
+
+    reference, candidate = make_model_pair()
+    batches = make_batches(2)
+    history = []
+    ids = torch.arange(64).reshape(2, 8, 4)
+
+    class Routed(SyntheticLayerwiseAdapter):
+        def forward_layer(self, layer_idx, *args, **kwargs):
+            output, route = super().forward_layer(layer_idx, *args, **kwargs)
+            if route is None:
+                assert route_capture_reservation.get() is None
+                assert torch.equal(kwargs["replay_routing"].expert_indices[0].long(), ids)
+                return output, route
+            before = history[-1]
+            staged = _RouteCapture.stage(ids, 64, False)
+            assert before - history[-1] >= ids.nbytes * 2
+            if fail:
+                raise RuntimeError("routing aborted")
+            return output, RoutingRecord(layer_idx, 0, expert_indices=(staged.resolve(64)[0],))
+
+    adapter = Routed(candidate)
+    adapter.weight_cache_budget_setter = lambda: history.append
+
+    def run():
+        return execute_layerwise_microbatches(
+            adapter=adapter, grad_accum=2, build_batch=batches.__getitem__, params=candidate.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(window=2, joint_host_budget_gib=1),
+        )
+
+    if fail:
+        with pytest.raises(RuntimeError, match="routing aborted"):
+            run()
+    else:
+        run_sequential(reference, batches)
+        result, _, _ = run()
+        assert result["diagnostics"]["layerwise_peak_route_capture_bytes"] >= ids.nbytes * 2
+        assert_parameter_gradients_equal(reference, candidate)
+    assert history[-2:] == [1024**3, None] and route_capture_reservation.get() is None
+
+
 def test_joint_budget_rejects_replay_overflow_and_restores_cache():
     _, model = make_model_pair()
     adapter = SyntheticLayerwiseAdapter(model)

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass
 from functools import lru_cache
@@ -17,6 +18,9 @@ from mirai.core.models.compressed_weights.packed.packed_stream_cache import MoER
 from mirai.core.models.compressed_weights.packed.packed_trace import (
     PackedStorageCounter, capture_unique_packed_bytes, packed_phase,
 )
+
+route_capture_reservation = ContextVar("route_capture_reservation", default=None)
+
 
 ALLOWED_GRAD_ACCUM_SCHEDULES = frozenset({"sequential", "layerwise"})
 ALLOWED_LAYERWISE_BOUNDARY_CODECS = frozenset({"bf16", "int8_block256"})
@@ -509,6 +513,7 @@ class LayerwiseBoundaryStore:
         self.current_host_bytes: int = 0
         self.replay_host_bytes = 0
         self.peak_replay_host_bytes = 0
+        self.peak_route_capture_bytes = 0
         self._replay_by_layer: dict[int, int] = {}
         self.input_host_bytes = 0
         self._input_allocations: set[int] = set()
@@ -527,6 +532,28 @@ class LayerwiseBoundaryStore:
         self._notify_weight_cache_budget(prospective_host_bytes=self.current_host_bytes + size)
         self._input_allocations.update(allocations)
         self.input_host_bytes += size
+
+    @contextmanager
+    def route_capture_scope(self):
+        """Shrink the cache before staging routes, including simultaneous module captures."""
+        charged = 0
+
+        def reserve(size):
+            nonlocal charged
+            if charged + size > self.available_weight_cache_bytes():
+                raise ValueError("Layer-wise routing capture exceeded the joint host RAM budget.")
+            charged += size
+            self._notify_weight_cache_budget(prospective_host_bytes=self.current_host_bytes + charged)
+            self.peak_route_capture_bytes = max(self.peak_route_capture_bytes, charged)
+
+        token = route_capture_reservation.set(reserve)
+        try:
+            yield
+        finally:
+            route_capture_reservation.reset(token)
+            if charged:
+                # Retained route tensors have already moved into the replay budget.
+                self._notify_weight_cache_budget()
 
     def retain_replay(self, layer: int, tensors) -> None:
         """Charge retained CPU routing and RNG storage before publishing the replay record."""
@@ -895,6 +922,7 @@ class LayerwiseExecutionMetrics:
     layer_residency_entries: int = 0
     peak_boundary_host_bytes: int = 0
     peak_replay_host_bytes: int = 0
+    peak_route_capture_bytes: int = 0
     peak_input_host_bytes: int = 0
     prologue_replays: int = 0
     scoped_weight_borrows: int = 0
@@ -1201,7 +1229,8 @@ def execute_layerwise_microbatches(
                                 store.save(layer_idx, local_m, h_in)
                             cache_scope = (moe_cache.bind(layer_idx, local_m, forward_reads[layer_idx])
                                            if moe_cache is not None else nullcontext())
-                            with packed_phase("forward", layer_idx, window_start + local_m), cache_scope:
+                            route_scope = store.route_capture_scope() if joint_bytes else nullcontext()
+                            with packed_phase("forward", layer_idx, window_start + local_m), cache_scope, route_scope:
                                 h_out, routing_rec = adapter.forward_layer(
                                     layer_idx,
                                     h_in,
@@ -1209,6 +1238,11 @@ def execute_layerwise_microbatches(
                                     record_routing=True,
                                     replay_routing=None,
                                 )
+                                if joint_bytes and routing_rec is not None:
+                                    if layer_idx >= first_layer:
+                                        store.retain_replay(layer_idx, routing_rec.expert_indices)
+                                    else:
+                                        routing_rec = None
                             version_after = getattr(h_in, "_version", None)
                             if version_before is not None and version_after != version_before:
                                 raise RuntimeError(
@@ -1224,8 +1258,6 @@ def execute_layerwise_microbatches(
                                         "training.layerwise_rng_mode='per_microbatch_fork' for stochastic layers."
                                     )
                             if layer_idx >= first_layer:
-                                if joint_bytes and routing_rec is not None:
-                                    store.retain_replay(layer_idx, routing_rec.expert_indices)
                                 routing_table[layer_idx][local_m] = routing_rec
                             hidden_states[local_m] = h_out.detach()
 
@@ -1234,6 +1266,7 @@ def execute_layerwise_microbatches(
             if joint_bytes:
                 routing_rec = rng_before = None
                 metrics.peak_replay_host_bytes = max(metrics.peak_replay_host_bytes, store.peak_replay_host_bytes)
+                metrics.peak_route_capture_bytes = max(metrics.peak_route_capture_bytes, store.peak_route_capture_bytes)
             metrics.peak_boundary_host_bytes = max(
                 metrics.peak_boundary_host_bytes, store.peak_host_bytes
             )
@@ -1510,6 +1543,7 @@ def execute_layerwise_microbatches(
         diagnostics["layerwise_peak_boundary_host_bytes"] = metrics.peak_boundary_host_bytes
         if joint_bytes:
             diagnostics["layerwise_peak_replay_host_bytes"] = metrics.peak_replay_host_bytes
+            diagnostics["layerwise_peak_route_capture_bytes"] = metrics.peak_route_capture_bytes
             diagnostics["layerwise_reserved_host_io_bytes"] = io_bytes
             diagnostics["layerwise_reserved_host_warm_bytes"] = warm_bytes
             diagnostics["layerwise_pending_snapshot_bytes"] = snapshot_bytes

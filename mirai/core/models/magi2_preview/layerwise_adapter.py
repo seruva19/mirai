@@ -14,7 +14,7 @@ import torch
 from mirai.core.models.compressed_weights.packed.packed_trace import _route_counts, layer_route_ids, new_route_id
 from mirai.core.training.objectives.engine import compute_training_loss
 from mirai.core.training.objectives.flow_loss import apply_noise_offset
-from mirai.core.training.runtime.layerwise_microbatch import BackwardOraclePlan, RoutingRecord
+from mirai.core.training.runtime.layerwise_microbatch import BackwardOraclePlan, RoutingRecord, route_capture_reservation
 
 
 @dataclass
@@ -59,6 +59,32 @@ def _encode_route(indices: torch.Tensor, num_experts: int) -> tuple[torch.Tensor
     return indices.to(dtype=_route_dtype(num_experts)), present.flatten().nonzero().flatten()
 
 
+def _route_capture_bytes(indices, width, compact, aliases, history):
+    """Conservative host tensor bound through staging, validation and replay encoding."""
+    count = indices.numel()
+    heads = indices.shape[0]
+    groups = heads * width
+    encoded = count * _route_dtype(width).itemsize
+    active = min(count, groups) * 8
+    if indices.is_cuda and compact:
+        # Pinned IDs and sentinel mask, plus a contiguous mask without the sentinel.
+        staging = encoded + heads * (width + 1) + groups
+    else:
+        # CPU clone or pinned int32 staging, presence mask and scatter indices.
+        staging = count * (4 if indices.is_cuda else indices.element_size()) + groups + count * 8
+        if not indices.is_cuda and not indices.is_contiguous():
+            staging += indices.nbytes  # Flattening a strided clone may need a second buffer.
+    extra = 0
+    if aliases is not None:
+        extra += active + (aliases.nbytes if aliases.is_cuda else 0)
+    if history:
+        # WindowRouteHistory counts in bounded int64 chunks, optionally remapping aliases.
+        extra += 8 * (groups + width + min(count, 65536))
+        if aliases is not None:
+            extra += 8 * (groups + aliases.numel())
+    return staging + encoded + active + extra
+
+
 @dataclass
 class _RouteCapture:
     indices: torch.Tensor
@@ -66,7 +92,9 @@ class _RouteCapture:
     presence: torch.Tensor | None = None
 
     @classmethod
-    def stage(cls, indices: torch.Tensor, width: int, compact: bool) -> _RouteCapture:
+    def stage(cls, indices: torch.Tensor, width: int, compact: bool, *, aliases=None, history=False) -> _RouteCapture:
+        if (reserve := route_capture_reservation.get()) is not None:
+            reserve(_route_capture_bytes(indices, width, compact, aliases, history))
         ids = indices.detach()
         if not ids.is_cuda:
             return cls(ids.clone())
@@ -490,7 +518,10 @@ class Magi2LayerwiseAdapter:
                     def _capture(indices: torch.Tensor, _prev: Any = prev_obs, module: Any = mod) -> None:
                         if module in captured:
                             raise RuntimeError("Layer-wise MAGI-2 requires one routing decision per MoE module.")
-                        captured[module] = _RouteCapture.stage(indices, module.num_experts, self._scoped_weight_borrow)
+                        captured[module] = _RouteCapture.stage(
+                            indices, module.num_experts, self._scoped_weight_borrow,
+                            aliases=getattr(module, "_mirai_expert_alias_indices", None), history=self._history is not None,
+                        )
                         if decisions is not None:
                             decisions[module] = new_route_id()
                         if _prev is not None:
