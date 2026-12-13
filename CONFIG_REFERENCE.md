@@ -7415,6 +7415,23 @@ Disabled by default. Allow space for one additional decoded down segment
 in forward. Fixed weight slots, CUDA capture and grad-tracked projections
 keep serial execution. Disable if concurrent kernels compete for SM capacity.
 
+Experimental `MIRAI_PACKED_SHARED_MMAP=1` (default `0`) maps plain staged
+shards read-only. Point independent adapter jobs at the same immutable
+local files. Never truncate, replace or modify shards while mapped.
+The OS can share file pages across readers. Private staging, host caches,
+CUDA allocations, optimizer state and RNG remain independent. Choose
+separate output directories and seeds. GPU lease rules still apply.
+Mapped pages count toward OS memory pressure outside the host cache cap.
+Snapshot `shared_mmap` identifies this mode. Read counters describe bytes
+copied from the mapping, including cache hits, not physical device traffic.
+
+Use `python -m scripts.agent.probe_packed_storage --lora-runs runs.json`
+with a JSON array of records like
+`{"run":"a","checkpoint":"base","start_ns":0,"end_ns":1000000000,"examples":4}`.
+Supply at least two distinct run IDs on one checkpoint, completed examples
+and timestamps from the same clock. Aggregate throughput covers the earliest
+start through the latest finish. `common_ns` reports simultaneous overlap.
+
 On Windows, experimental `MIRAI_PACKED_IOCP_DEPTH` (0 by default, 1–64
 to enable) selects overlapped ReadFile with a private completion port per
 shard. Each wave drains before returning its buffers, including on failure.

@@ -1271,6 +1271,38 @@ class PackedShardReader:
         return True
 
 
+class SharedMappedShardReader(PackedShardReader):
+    """Share immutable file pages through the OS while keeping staging buffers private."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        try:
+            self.mapping = mmap.mmap(self.file.fileno(), 0, access=mmap.ACCESS_READ)
+        except BaseException:
+            super().close()
+            raise
+
+    def readinto(self, buffer: memoryview, offset: int) -> None:
+        target = buffer.cast("B")
+        with self.lock:
+            if offset < 0 or offset + len(target) > len(self.mapping):
+                raise EOFError("Packed range outside shared mapping.")
+            with memoryview(self.mapping) as source, source[offset:offset + len(target)] as region:
+                target[:] = region
+            self._record_read(len(target))
+
+    def evict_file_cache(self) -> bool:
+        # A peer may still be using these pages.
+        return False
+
+    def close(self) -> None:
+        with self.lock:
+            try:
+                self.mapping.close()
+            finally:
+                super().close()
+
+
 class DirectPackedShardReader:
     """Direct reads with aligned destinations and scratch buffers."""
 

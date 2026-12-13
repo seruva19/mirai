@@ -37,6 +37,7 @@ from .packed_stream_io import (
     DirectPackedShardReader,
     IoUringPackedShardReader,
     PackedShardReader,
+    SharedMappedShardReader,
     ReplicaAwareDeviceDispatcher,
 )
 from .packed_stream_io import allocate_aligned_uint8_tensor
@@ -530,6 +531,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for packed tensor streaming.")
         self._backend = _normalize_backend(backend)
+        shared = os.environ.get("MIRAI_PACKED_SHARED_MMAP", "0")
+        if shared not in {"0", "1"} or (shared == "1" and (self._backend != "staged" or lossless_pages)):
+            raise ValueError("MIRAI_PACKED_SHARED_MMAP must be 0 or 1 and requires plain staged shards when enabled.")
+        self._shared_mmap = shared == "1"
         if type(share_host_runs) is not bool or (
             share_host_runs and (not cache_expert_slices or cache_capacity_bytes <= 0 or self._backend == "gds")
         ):
@@ -594,7 +599,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._profiled_primary = {}
         self._replica_dispatcher: ReplicaAwareDeviceDispatcher | None = None
         shard_reader = {"direct_io": DirectPackedShardReader, "io_uring": IoUringPackedShardReader}.get(
-            self._backend, PackedShardReader,
+            self._backend, SharedMappedShardReader if self._shared_mmap else PackedShardReader,
         )
         # Partition io_uring queues per physical block device (st_dev) so fast and
         # slow NVMe drives never serialize on a single shared ring lock.
@@ -2491,6 +2496,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         with self._stats_lock:
             snapshot: dict[str, int | float | str] = {
                 "backend": "direct_range" if self._backend == "staged" else self._backend,
+                "shared_mmap": getattr(self, "_shared_mmap", False),
                 "read_ops": int(self._read_ops),
                 "read_bytes": int(self._read_bytes),
                 "metadata_read_bytes": int(self._metadata_read_bytes),

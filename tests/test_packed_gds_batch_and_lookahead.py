@@ -2542,6 +2542,71 @@ def test_storage_matrix_refuses_invalid_requests_and_caps_allocations(tmp_path):
     assert all(case["skipped"] == "destination byte limit" for case in report["cells"])
 
 
+def _mapped_adapter_step(path, seed):
+    with StreamingPackedTensorMapping(path) as reader:
+        assert reader.snapshot()["shared_mmap"]
+        base = reader["weight"]
+        initial = base.clone()
+        shard, = reader._shards.values()
+        assert not shard.evict_file_cache()
+        with pytest.raises(TypeError):
+            shard.mapping[0] = 0
+        with pytest.raises(EOFError):
+            shard.readinto(memoryview(bytearray(2)), len(shard.mapping) - 1)
+        base.zero_()
+        assert torch.equal(reader["weight"], initial)
+        result = _adapter_gradient(initial, seed)
+    assert shard.mapping.closed
+    return result
+
+
+def _adapter_gradient(base, seed):
+    rng = torch.Generator().manual_seed(seed)
+    x = torch.randn(4, 3, generator=rng, requires_grad=True)
+    a = torch.randn(3, 1, generator=rng, requires_grad=True)
+    b = torch.randn(1, 2, generator=rng, requires_grad=True)
+    y = x @ base + (x @ a) @ b
+    y.square().mean().backward()
+    return [t.tolist() for t in (y, x.grad, a.grad, b.grad, torch.rand(3, generator=rng))]
+
+
+def test_shared_mapping_across_independent_adapters(tmp_path, monkeypatch):
+    from concurrent.futures import ProcessPoolExecutor
+    import multiprocessing
+
+    path = tmp_path / "base.safetensors"
+    weight = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    save_file({"weight": weight}, path)
+    original = path.read_bytes()
+    monkeypatch.delenv("MIRAI_PACKED_SHARED_MMAP", raising=False)
+    with StreamingPackedTensorMapping(path) as reader:
+        assert not reader.snapshot()["shared_mmap"]
+    monkeypatch.setenv("MIRAI_PACKED_SHARED_MMAP", "1")
+    with pytest.raises(ValueError, match="SHARED_MMAP"):
+        StreamingPackedTensorMapping(path, backend="direct_io")
+    with StreamingPackedTensorMapping(path) as parent:
+        assert torch.equal(parent["weight"], weight)
+        with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+            peer = pool.submit(_mapped_adapter_step, path, 123)
+            local = _adapter_gradient(parent["weight"], 321)
+            assert peer.result(timeout=60) == _adapter_gradient(weight, 123)
+        assert local == _adapter_gradient(weight, 321)
+        assert torch.equal(parent.get_slice("weight", 1), weight[1])
+    assert path.read_bytes() == original
+
+
+def test_aggregate_lora_runs():
+    from scripts.agent.probe_packed_storage import aggregate_lora_runs
+
+    a = dict(run="a", checkpoint="base", start_ns=0, end_ns=2_000_000_000, examples=5)
+    b = dict(a, run="b", start_ns=1_000_000_000, end_ns=3_000_000_000, examples=7)
+    result = aggregate_lora_runs([a, b])
+    assert result["examples_per_second"] == 4 and result["common_ns"] == 1_000_000_000
+    for bad in (a, dict(b, checkpoint="other"), dict(b, examples=True), dict(b, start_ns=b["end_ns"])):
+        with pytest.raises(ValueError):
+            aggregate_lora_runs([a, bad])
+
+
 def test_packed_cpu_locality_limits_and_topology(tmp_path, monkeypatch):
     from mirai.core.training.residency import worker_affinity as affinity
 

@@ -314,13 +314,41 @@ def directstorage_control(path, executable, plan):
     return report
 
 
+def aggregate_lora_runs(runs):
+    """Count completed examples over the wall span, including launch skew and idle gaps."""
+    if not isinstance(runs, list) or len(runs) < 2:
+        raise ValueError("Provide at least two LoRA runs.")
+    names = set()
+    for row in runs:
+        if (not isinstance(row, dict) or not isinstance(row.get("run"), str) or not row["run"].strip()
+                or row["run"] in names or not isinstance(row.get("checkpoint"), str)
+                or not row["checkpoint"].strip() or row["checkpoint"] != runs[0]["checkpoint"]
+                or any(type(row.get(k)) is not int or row[k] < 0 for k in ("start_ns", "end_ns", "examples"))
+                or row["start_ns"] >= row["end_ns"]):
+            raise ValueError("Expected distinct LoRA runs on a common checkpoint with valid intervals and counts.")
+        names.add(row["run"])
+    duration = max(r["end_ns"] for r in runs) - min(r["start_ns"] for r in runs)
+    overlap = max(0, min(r["end_ns"] for r in runs) - max(r["start_ns"] for r in runs))
+    examples = sum(r["examples"] for r in runs)
+    return {"runs": len(names), "wall_ns": duration, "common_ns": overlap, "examples": examples,
+            "examples_per_second": examples * 1_000_000_000 / duration}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("shard", type=Path)
-    parser.add_argument("plan", type=Path, help="JSON storage sweep plan")
+    parser.add_argument("shard", type=Path, nargs="?")
+    parser.add_argument("plan", type=Path, nargs="?", help="JSON storage sweep plan")
+    parser.add_argument("--lora-runs", type=Path, help="Summarize JSON run intervals without reading weights")
     parser.add_argument("--directstorage-exe", type=Path,
                         help="Standalone Windows comparison. Plan keys: offset, size, rounds, device, measure.")
     args = parser.parse_args()
+    if args.lora_runs:
+        if args.shard or args.plan or args.directstorage_exe:
+            parser.error("--lora-runs takes no shard, sweep plan or DirectStorage executable")
+        print(json.dumps(aggregate_lora_runs(json.loads(args.lora_runs.read_text(encoding="utf-8"))), indent=2))
+        return
+    if not args.shard or not args.plan:
+        parser.error("shard and plan are required for storage probes")
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     if args.directstorage_exe:
         from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
