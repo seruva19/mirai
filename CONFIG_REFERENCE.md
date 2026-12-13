@@ -7289,6 +7289,12 @@ shard. Each wave drains before returning its buffers, including on failure.
 Overlapping destinations and waves needing more than 32 MiB of scratch
 use sequential reads. Compare direct read bytes, CPU, peak pinned memory,
 queue latency and step time against depth zero on the same aligned export.
+Alternatively set experimental `MIRAI_PACKED_IORING_DEPTH` (0 by default,
+1–64 to enable) with IOCP depth zero on Win64 with I/O ring support.
+Each bounded wave registers its destination buffers, submits positional
+reads and waits for completion before releasing the ring. Include ring
+creation and registration overhead in comparisons. Unsupported systems
+fail explicitly when this mode is requested.
 Unsupported platforms, unaligned artifacts,
 and failed direct reads raise an error.
 The reader reports aligned bytes as `direct_io_read_bytes` and bytes read

@@ -19,6 +19,94 @@ class _Overlapped(ct.Structure):
     ]
 
 
+class _RingBuffer(ct.Structure):
+    _fields_ = [("address", ct.c_void_p), ("length", ct.c_uint32)]
+
+
+class _RingRef(ct.Structure):
+    # On Win64 both IORING_HANDLE_REF and IORING_BUFFER_REF carry a
+    # discriminator followed by an aligned eight-byte union. A registered
+    # buffer packs the index in the low word and a zero offset in the high.
+    _fields_ = [("kind", ct.c_uint32), ("value", ct.c_uint64)]
+
+
+class _RingCompletion(ct.Structure):
+    _fields_ = [("user_data", ct.c_size_t), ("result", ct.c_int32), ("information", ct.c_size_t)]
+
+
+class _RegisteredRing:
+    """One bounded registration and read wave. Never retain borrowed pages between waves."""
+
+    def __init__(self, depth):
+        if ct.sizeof(ct.c_void_p) != 8:
+            raise RuntimeError("Packed Windows I/O rings require a 64-bit process.")
+        api = ct.WinDLL("kernelbase", use_last_error=True)
+        handle, u32, u64 = ct.c_void_p, ct.c_uint32, ct.c_uint64
+
+        def bind(name, *args):
+            fn = getattr(api, name, None)
+            if fn is None:
+                raise RuntimeError(f"Windows I/O ring API unavailable: {name}.")
+            fn.argtypes = args
+            fn.restype = ct.c_int32
+            return fn
+
+        query = bind("QueryIoRingCapabilities", ct.POINTER(u32))
+        caps = (u32 * 4)()
+        self._check(query(caps))
+        # IORING_CREATE_FLAGS consists of two zero-valued 32-bit enums.
+        self._capacity = max(2, 1 << (depth - 1).bit_length())
+        if not caps[0] or caps[1] < self._capacity or caps[2] < 2 * self._capacity:
+            raise RuntimeError("The requested Windows I/O ring capacity is unavailable.")
+        self._create = bind("CreateIoRing", u32, u64, u32, u32, ct.POINTER(handle))
+        self._register = bind("BuildIoRingRegisterBuffers", handle, u32, ct.POINTER(_RingBuffer), u64)
+        self._read = bind("BuildIoRingReadFile", handle, _RingRef, _RingRef, u32, u64, u64, u32)
+        self._submit = bind("SubmitIoRing", handle, u32, u32, ct.POINTER(u32))
+        self._pop = bind("PopIoRingCompletion", handle, ct.POINTER(_RingCompletion))
+        self._close = bind("CloseIoRing", handle)
+
+    @staticmethod
+    def _check(status):
+        if status:
+            raise OSError(f"Windows I/O ring returned HRESULT 0x{status & 0xFFFFFFFF:08x}.")
+
+    def _complete(self, ring, count):
+        # Wait for the whole wave before interpreting any individual error.
+        # Closing a ring alone would not cancel outstanding DMA.
+        submitted = ct.c_uint32()
+        self._check(self._submit(ring, count, 0xFFFFFFFF, ct.byref(submitted)))
+        if submitted.value != count:
+            raise RuntimeError("Windows I/O ring submission count mismatch.")
+        results = [None] * count
+        entry = _RingCompletion()
+        for _ in range(count):
+            self._check(self._pop(ring, ct.byref(entry)))
+            self._check(entry.result)
+            if entry.user_data >= count or results[entry.user_data] is not None:
+                raise RuntimeError("Unexpected Windows I/O ring completion.")
+            results[entry.user_data] = entry.information
+        return results
+
+    def read_wave(self, handle, requests):
+        ring = ct.c_void_p()
+        count = len(requests)
+        buffers = (_RingBuffer * count)(*(
+            _RingBuffer(ct.addressof(ct.c_char.from_buffer(target)), target.nbytes) for target, _ in requests
+        ))
+        self._check(self._create(1, 0, self._capacity, 2 * self._capacity, ct.byref(ring)))
+        try:
+            self._check(self._register(ring, count, buffers, 0))
+            self._complete(ring, 1)
+            for i, (target, offset) in enumerate(requests):
+                self._check(self._read(ring, _RingRef(0, handle), _RingRef(1, i), target.nbytes, offset, i, 0))
+            results = self._complete(ring, count)
+            if any(n != target.nbytes for n, (target, _) in zip(results, requests, strict=True)):
+                raise EOFError("Short packed Windows I/O ring read.")
+            return results
+        finally:
+            self._check(self._close(ring))
+
+
 class WindowsDirectFile:
     """Keep all read buffers alive until the synchronous call or IOCP wave drains."""
 
@@ -26,6 +114,11 @@ class WindowsDirectFile:
         self.depth = int(os.environ.get("MIRAI_PACKED_IOCP_DEPTH", "0"))
         if not 0 <= self.depth <= 64:
             raise ValueError("MIRAI_PACKED_IOCP_DEPTH must be between 0 and 64.")
+        ring_depth = int(os.environ.get("MIRAI_PACKED_IORING_DEPTH", "0"))
+        if not 0 <= ring_depth <= 64 or (ring_depth and self.depth):
+            raise ValueError("MIRAI_PACKED_IORING_DEPTH must be 0..64 and cannot combine with IOCP.")
+        self._ring = _RegisteredRing(ring_depth) if ring_depth else None
+        self.depth = self.depth or ring_depth
         self._port = None
         kernel = ct.WinDLL("kernel32", use_last_error=True)
         create = kernel.CreateFileW
@@ -50,7 +143,7 @@ class WindowsDirectFile:
         if handle == wintypes.HANDLE(-1).value:
             raise ct.WinError(ct.get_last_error())
         self._handle = handle
-        if self.depth:
+        if self.depth and self._ring is None:
             try:
                 self._attach_port(kernel)
             except BaseException:
@@ -77,7 +170,9 @@ class WindowsDirectFile:
 
     def read_wave(self, requests: list[tuple[memoryview, int]]) -> list[int]:
         if not self.depth or len(requests) > self.depth:
-            raise ValueError("Packed IOCP wave exceeds configured depth.")
+            raise ValueError("Packed Windows wave exceeds configured depth.")
+        if not requests:
+            return []
         positions = []
         for target, offset in requests:
             if not 0 <= offset < 1 << 63 or not 0 < target.nbytes <= 0xFFFFFFFF:
@@ -89,6 +184,8 @@ class WindowsDirectFile:
         with self._lock:
             if self._handle is None:
                 raise RuntimeError("Packed direct file is closed.")
+            if self._ring is not None:
+                return self._ring.read_wave(self._handle, requests)
             try:
                 for i, (target, _) in enumerate(requests):
                     position = positions[i]

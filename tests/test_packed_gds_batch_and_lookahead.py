@@ -1719,9 +1719,45 @@ def test_windows_iocp_wave_order_and_cancellation(tmp_path, monkeypatch):
         file.read_wave([(targets[0], 0)])
 
 
-@pytest.mark.parametrize("depth", [0, 4])
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows I/O rings")
+def test_windows_registered_ring_reads(tmp_path, monkeypatch):
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import DirectPackedShardReader
+
+    if not hasattr(ctypes.windll.kernelbase, "CreateIoRing"):
+        pytest.skip("Windows I/O ring API unavailable")
+    path = tmp_path / "aligned.safetensors"
+    save_safetensors_with_storage_alignment(
+        save_file, {"w": torch.arange(4096, dtype=torch.int32)}, path, metadata=None, alignment_bytes=4096,
+    )
+    raw = path.read_bytes()
+    monkeypatch.setenv("MIRAI_PACKED_IOCP_DEPTH", "2")
+    monkeypatch.setenv("MIRAI_PACKED_IORING_DEPTH", "3")
+    with pytest.raises(ValueError, match="cannot combine"):
+        DirectPackedShardReader(path)
+    monkeypatch.setenv("MIRAI_PACKED_IOCP_DEPTH", "0")
+    reader = DirectPackedShardReader(path, persistent_wave_arena=True)
+    try:
+        targets = [memoryview(bytearray(n)) for n in (15, 70, 5, 23)]
+        requests = list(zip(targets, (8193, 4095, 17, 8194), strict=True))
+        assert reader.readinto_batch(requests) == [4096, 8192, 4096, 4096]
+        for target, offset in requests:
+            assert target == raw[offset:offset + len(target)]
+        with reader._scratch_wave([4096, 4096]) as views:
+            first, second = (buf for buf, _ in views)
+            with pytest.raises((OSError, EOFError)):
+                reader._windows_file.read_wave([(first, len(raw)), (second, 4096)])
+            assert reader._windows_file.read_wave([(first, 4096)]) == [4096]
+            assert first == raw[4096:8192]
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("depth,ring", [(0, 0), (4, 0), (0, 4)])
 @pytest.mark.skipif(sys.platform != "win32" or not torch.cuda.is_available(), reason="requires Windows CUDA")
-def test_replica_windows_direct_pinned_reads(tmp_path, monkeypatch, depth):
+def test_replica_windows_direct_pinned_reads(tmp_path, monkeypatch, depth, ring):
+    if ring and not hasattr(ctypes.windll.kernelbase, "CreateIoRing"):
+        pytest.skip("Windows I/O ring API unavailable")
+    monkeypatch.setenv("MIRAI_PACKED_IORING_DEPTH", str(ring))
     monkeypatch.setenv("MIRAI_PACKED_IOCP_DEPTH", str(depth))
     index, _, weight = _striped_source(tmp_path, aligned=True)
     with StreamingPackedTensorMapping(
