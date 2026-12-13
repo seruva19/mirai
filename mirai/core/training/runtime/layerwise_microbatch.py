@@ -1215,7 +1215,12 @@ def execute_layerwise_microbatches(
                             count_rows = forward_reads[layer_idx].measure()
                         elif demand_bytes is not None:
                             count_rows = capture_unique_packed_bytes(demand_bytes, layer_idx)
-                    with adapter.enter_layer_residency(layer_idx, None), count_rows:
+                    schedule = getattr(adapter, "forward_segment_window", None)
+                    window_scope = (
+                        schedule(layer_idx) if schedule is not None and window_size > 1
+                        and config.rng_mode == "strict_rng_free" and moe_cache is None else nullcontext()
+                    )
+                    with adapter.enter_layer_residency(layer_idx, None), count_rows, window_scope as segments:
                         for local_m in range(window_size):
                             h_in = hidden_states[local_m]
                             device = h_in.device
@@ -1259,7 +1264,12 @@ def execute_layerwise_microbatches(
                                     )
                             if layer_idx >= first_layer:
                                 routing_table[layer_idx][local_m] = routing_rec
-                            hidden_states[local_m] = h_out.detach()
+                            hidden_states[local_m] = h_out.detach() if segments is None else h_out
+                        if segments is not None:
+                            with packed_phase("forward", layer_idx, window_start):
+                                hidden_states = segments.finish(hidden_states)
+                            if not _rng_states_equal(rng_before, _capture_rng_state(device)):
+                                raise RuntimeError(f"Layer {layer_idx} advanced RNG state during segment execution.")
 
             if demand_bytes is not None:
                 previous_replay_bytes = tuple(demand_bytes)

@@ -312,6 +312,7 @@ configuration and compatibility rules are documented in
 - **Scan-resistant packed-stream cache eviction** — Optional pinned-fraction and schedule-guided Belady-OPT eviction policies for cyclic packed-stream host caches (experimental).
 - **Shared expert overlap with packed transfers** — MAGI-2 can run shared projections while fetching the first routed expert weights (experimental, opt-in).
 - **Packed LoRA projection fusion** — MAGI-2 can apply grouped LoRA updates inside the CUDA weight decoding kernel (experimental, opt-in).
+- **Segment-major expert training** — MAGI-2 can reuse each streamed FP8 or NF4 expert across a bounded window of layerwise forward microbatches (experimental, opt-in).
 - **Device-side MoE group offset tables** — Device-built MoE group offsets and tile maps with a single asynchronous pinned host boundary copy per layer (experimental).
 - **Cache-coverage auxiliary training** — Temporal or spatial-temporal scorers trained alongside native Top-K MoE routing (experimental).
 - **CECAR baseline trace calibration** — Records native expert accesses and fits a lineage-bound reuse predictor for experimental routing (experimental). [(paper)](https://arxiv.org/abs/2611.20119)

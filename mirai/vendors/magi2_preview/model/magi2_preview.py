@@ -3517,6 +3517,10 @@ class TransformerLayer(nn.Module):
         s_, h_post_mlp_, h_res_mlp_, mlp_in = self._forward_mhc_attn_to_mlp(
             s, attn_out, h_post_attn_, h_res_attn_, modality_dispatcher
         )
+        # Mirai edit: the layerwise no-grad scheduler can defer the MLP tail.
+        submit = getattr(self, "_mirai_segment_submit", None)
+        if submit is not None:
+            return submit(s_, h_post_mlp_, h_res_mlp_, mlp_in, modality_dispatcher)
         mlp_out = self.mlp(mlp_in, modality_dispatcher)
 
         s = self._forward_mhc_post_mlp(s_, mlp_out, h_post_mlp_, h_res_mlp_)

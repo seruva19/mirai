@@ -7479,6 +7479,18 @@ routed GEMM, hybrid CPU execution, paged graphs and captured compute islands.
 Dropout, calibration observers, condensers, LoRA-FA, time-conditioned gates,
 module hooks and active backward compaction use individual projections.
 
+Experimental `family_params.expert_segment_window_mib` (integer, 0 to 65536,
+default 0) budgets extra retained activations, routing layouts and partial
+outputs across microbatches in one layerwise no-grad forward. This excludes
+normal layer workspace, weight leases and allocator overhead. With strict
+RNG-free replay, streamed unrotated FP8/NF4, explicit BMM, Torch activation
+and no token chunking, each physical expert serves the queued microbatches
+before eviction. Reduction remains per microbatch. Backward uses ordinary
+replay. Unsupported combinations (including expert adapters, shared overlap,
+reconstruction caching and traffic tracing) keep ordinary execution.
+Compare `segment_window_reused_groups`, `segment_window_peak_reserved_bytes`,
+storage reads, peak VRAM, loss and gradients against zero on identical batches.
+
 Experimental `family_params.expert_lora_fused_add` (boolean, default
 `false`) requires grouping and one of `expert_fused_fp8`, `expert_fused_int4`,
 `expert_fused_fp4` or `expert_fused_gguf` with standard autograd. The grouped

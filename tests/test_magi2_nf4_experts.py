@@ -2895,24 +2895,15 @@ def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, m
         assert stats["prefetch_consumed"] == stats["prefetch_submitted"] >= 12
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA"))])
-@pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
-@pytest.mark.parametrize("fmt,expert_lora", [("fp8", False), ("fp8", True), ("nf4", False)])
-def test_streamed_shared_experts_run_during_read_and_preserve_gradients(
-    tmp_path, monkeypatch, device, autograd, fmt, expert_lora,
-):
-    import threading
+def _streamed_multihead(tmp_path, device, fmt, model):
     from types import SimpleNamespace
-    from mirai.core.models.magi2_preview.grouped_moe import attach_grouped_moe_backend
     from mirai.vendors.magi2_preview.model.magi2_preview import (
-        MLPActivationType, ModalityDispatcher, MultiHeadMoELayer, MultiHeadMoELayerConfig, layerwise_training_math,
+        MLPActivationType, MultiHeadMoELayer, MultiHeadMoELayerConfig,
     )
 
     source = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32))
     quantize_magi2_experts_in_place(source, quant_format=fmt)
     path = save_magi2_nf4_packed_state(tmp_path / "packed", source, fuse_gate_up=fmt == "nf4")
-    model = torch.nn.Module()
     model.mlp = MultiHeadMoELayer(MultiHeadMoELayerConfig(
         hidden_size=256, num_modality=3, num_layers=1, activation_type=MLPActivationType.SWIGLU7,
         params_dtype=torch.float32, shared_expert_intermediate_sizes=32, modality_specific_expert_intermediate_sizes=32,
@@ -2929,6 +2920,104 @@ def test_streamed_shared_experts_run_during_read_and_preserve_gradients(
     stores = load_magi2_nf4_packed_state(
         path, model, blocksize=64, quant_format=fmt, range_read_backend="staged", stream_prefetch_depth=2,
     )
+    return stores
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("fmt", ["fp8", "nf4"])
+def test_layerwise_segment_window(tmp_path, monkeypatch, device, fmt):
+    from types import SimpleNamespace
+    from mirai.core.models.magi2_preview.grouped_moe import attach_grouped_moe_backend
+    from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
+    from mirai.vendors.magi2_preview.model.magi2_preview import ModalityDispatcher, TransformerLayer
+
+    layer = TransformerLayer.__new__(TransformerLayer)
+    torch.nn.Module.__init__(layer)
+    layer.config_mhc = SimpleNamespace(num_stream=1)
+    layer._forward_mhc_pre_attn = lambda s, d: (None, None, s[:, 0])
+    layer.attention = lambda x, *args: x
+    layer._forward_mhc_attn_to_mlp = lambda s, x, *args: (s, x, x, x)
+    layer._forward_mhc_post_mlp = lambda s, y, *args: s + y[:, None]
+    stores = _streamed_multihead(tmp_path, device, fmt, layer)
+    store = stores["mlp.moe_mlp"]
+    backend = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"))
+    attach_grouped_moe_backend(layer, backend)
+    pipeline = SimpleNamespace(transformer=SimpleNamespace(block=SimpleNamespace(layers=[layer]), pre_adapter=layer))
+    config = SimpleNamespace(training=SimpleNamespace(noise_offset=0.0))
+    adapter = Magi2LayerwiseAdapter(pipeline, SimpleNamespace(config=config))
+    gate = layer.mlp.moe_mlp.gate.requires_grad_(True)
+    inputs = [torch.randn(n, 256, device=device, requires_grad=True) for n in (6, 9, 6)]
+    states = [SimpleNamespace(rope=None, varlen=None, cp_split_sizes=None,
+                              dispatcher=ModalityDispatcher(torch.arange(len(x), device=device) % 3, 3))
+              for x in inputs]
+
+    def forward():
+        return list(zip(*(adapter.forward_layer(0, x, cond, record_routing=True)
+                          for x, cond in zip(inputs, states, strict=True)), strict=True))
+
+    def replay(records):
+        ys = [adapter.forward_layer(0, x, cond, replay_routing=rec)[0]
+              for x, cond, rec in zip(inputs, states, records, strict=True)]
+        loss = sum(y.square().mean() for y in ys)
+        return loss, *torch.autograd.grad(loss, [*inputs, gate])
+
+    with store._packed_range_reader.reader:
+        with torch.no_grad(), adapter.forward_segment_window(0) as disabled:
+            assert disabled is None
+            expected, routes = forward()
+        grads = replay(routes)
+        pipeline._expert_segment_window_mib = 1
+        borrows = []
+        borrow = store.borrow_segment
+
+        def count(key, start, stop, **kwargs):
+            borrows.append((key, start, stop))
+            return borrow(key, start, stop, **kwargs)
+
+        monkeypatch.setattr(store, "borrow_segment", count)
+        with torch.no_grad(), adapter.forward_segment_window(0) as window:
+            assert window is not None
+            results, records = forward()
+            actual = window.finish(results)
+        union = set().union(*(record.union_experts for record in records))
+        assert len(borrows) == len(set(borrows)) == len(union) * (2 if fmt == "nf4" else 3)
+        assert {start for key, start, stop in borrows if key == "W_down"} == union
+        assert not hasattr(layer, "_mirai_segment_submit")
+        metrics = adapter.window_prefetch_metrics()
+        assert 0 < metrics["segment_window_peak_reserved_bytes"] <= 1 << 20
+        assert metrics["segment_window_reused_groups"] > 0
+        for a, b in zip(routes, records, strict=True):
+            torch.testing.assert_close(a.expert_indices, b.expert_indices, atol=0, rtol=0)
+        torch.testing.assert_close(actual, list(expected), atol=0, rtol=0)
+        torch.testing.assert_close(replay(records), grads, atol=0, rtol=0)
+        with torch.no_grad(), adapter.forward_segment_window(0) as window:
+            window.budget = 1
+            results, _ = forward()
+            assert not window.pending
+            torch.testing.assert_close(window.finish(results), list(expected), atol=0, rtol=0)
+        with pytest.raises(RuntimeError, match="abort"), torch.no_grad(), adapter.forward_segment_window(0) as window:
+            forward()
+            raise RuntimeError("abort")
+        assert not window.pending and not hasattr(layer, "_mirai_segment_submit")
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
+@pytest.mark.parametrize("fmt,expert_lora", [("fp8", False), ("fp8", True), ("nf4", False)])
+def test_streamed_shared_experts_run_during_read_and_preserve_gradients(
+    tmp_path, monkeypatch, device, autograd, fmt, expert_lora,
+):
+    import threading
+    from types import SimpleNamespace
+    from mirai.core.models.magi2_preview.grouped_moe import attach_grouped_moe_backend
+    from mirai.vendors.magi2_preview.model.magi2_preview import (
+        ModalityDispatcher, layerwise_training_math,
+    )
+
+    model = torch.nn.Module()
+    stores = _streamed_multihead(tmp_path, device, fmt, model)
     if expert_lora:
         pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
         torch.nn.Module.__init__(pipeline)

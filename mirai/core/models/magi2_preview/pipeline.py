@@ -600,6 +600,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 expert_fused_fp8 must be a boolean.")
         if self._fused_fp8_experts and self._frozen_weight_quantization != "fp8":
             raise ValueError("MAGI-2 expert_fused_fp8 requires FP8 experts.")
+        self._expert_segment_window_mib = family.get("expert_segment_window_mib", 0)
+        if type(self._expert_segment_window_mib) is not int or not 0 <= self._expert_segment_window_mib <= 65536:
+            raise ValueError("MAGI-2 expert_segment_window_mib must be an integer in [0, 65536].")
         self._expert_lora_fused_add = family.get("expert_lora_fused_add", False)
         if type(self._expert_lora_fused_add) is not bool or self._expert_lora_fused_add and (
             not self._expert_lora_group_size or not (
@@ -3634,6 +3637,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_lora_overlap",
         "shared_expert_overlap",
         "expert_lora_group_size",
+        "expert_segment_window_mib",
         "expert_lora_fused_add",
         "expert_lora_padding_percent",
         "expert_int8_checkpoint",
@@ -3813,6 +3817,9 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         group_size = params.get("expert_lora_group_size", 0)
         if type(group_size) is not int or group_size not in (0, *range(2, 33)):
             errors.append("MAGI-2 expert_lora_group_size must be 0 or an integer in [2, 32].")
+        window = params.get("expert_segment_window_mib", 0)
+        if type(window) is not int or not 0 <= window <= 65536:
+            errors.append("MAGI-2 expert_segment_window_mib must be an integer in [0, 65536].")
         if type(params.get("expert_lora_fused_add", False)) is not bool:
             errors.append("MAGI-2 expert_lora_fused_add must be a boolean.")
         elif params.get("expert_lora_fused_add") and (not group_size or not any(

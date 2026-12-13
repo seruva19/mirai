@@ -128,11 +128,127 @@ class _RouteCapture:
         return ordered.copy_(self.indices), active
 
 
+@dataclass
+class _SegmentResult:
+    output: torch.Tensor | None = None
+
+
+class Magi2SegmentWindow:
+    """Hold routed rows only during one layer's RNG-free forward pass."""
+
+    def __init__(self, layer, store, budget, metrics):
+        self.layer = layer
+        self.core = layer.mlp.moe_mlp
+        self.backend = self.core._mirai_moe_kernel_backend
+        self.store = store
+        self.budget = budget
+        self.metrics = metrics
+        self.pending = []
+        self.reserved = 0
+
+    def submit(self, state, post, residual, inputs, dispatcher):
+        if torch.is_grad_enabled():
+            raise RuntimeError("Segment windows require no-grad layerwise forward.")
+        mlp = self.layer.mlp
+        norm = mlp.pre_norm(inputs, modality_dispatcher=dispatcher)
+        x = mlp.split_linear(norm).view(-1, self.core.num_heads, self.core.d_head)
+        probs, ids = self.core._route(x)
+        shared = mlp._shared_expert_forward(norm, dispatcher)
+        result = _SegmentResult()
+        tail = (result, state, post, residual, shared)
+        # Charge backing storage even for views. Reserve sorted rows, permutation,
+        # output slots and worst-case gate/up activations for a single hot group.
+        retained = sum(t.untyped_storage().nbytes() for t in (*tail[1:], x, probs, ids))
+        width = self.store.expert_weight_shape("W_gate")[2]
+        cost = retained + ids.numel() * (32 + (2 * x.size(-1) + 3 * width) * x.element_size())
+        if self.reserved + cost > self.budget:
+            self.flush()
+        if cost > self.budget:
+            self._complete(tail, self.backend.execute(self.core, x, probs, ids))
+            return result
+        self.pending.append((tail, x, probs, ids))
+        self.reserved += cost
+        key = "segment_window_peak_reserved_bytes"
+        self.metrics[key] = max(self.metrics.get(key, 0), self.reserved)
+        return result
+
+    def _complete(self, tail, routed):
+        result, state, post, residual, shared = tail
+        out = self.layer.mlp.merge_linear(routed.flatten(1)) + shared
+        hidden = self.layer._forward_mhc_post_mlp(state, out, post, residual)
+        result.output = hidden.reshape(hidden.shape[0], -1)
+
+    def flush(self):
+        if not self.pending:
+            return
+        if len(self.pending) == 1:
+            tail, x, probs, ids = self.pending.pop()
+            self._complete(tail, self.backend.execute(self.core, x, probs, ids))
+        else:
+            self._execute_segments()
+            self.pending.clear()
+        self.reserved = 0
+
+    def _execute_segments(self):
+        from .grouped_moe import MAGI2_FUSED_GATE_UP, _expert_weight_lease, _swiglu7_forward
+
+        layouts = []
+        groups = defaultdict(list)
+        for tail, x, probs, ids in self.pending:
+            tokens, heads, dim = x.shape
+            head = torch.arange(heads, device=x.device)[:, None, None]
+            flat = (ids + head * self.core.num_experts).reshape(-1)
+            order = flat.argsort(stable=True)
+            rows = torch.arange(tokens, device=x.device)[None, :, None] * heads + head
+            rows = rows.expand_as(ids).reshape(-1)[order]
+            output = x.new_empty((order.numel(), dim))
+            layouts.append((tail, x, probs, ids, order, rows, output))
+            ends = self.backend._grouped_offsets(flat, heads * self.core.num_experts)
+            start = 0
+            for group, stop in enumerate(ends.tolist()):
+                if stop > start:
+                    groups[group].append((x.flatten(0, 1), rows[start:stop], output[start:stop]))
+                start = stop
+
+        def project(key, values, group):
+            with _expert_weight_lease(self.store, key, group, group + 1, values[0]) as weight:
+                return [value @ weight[0] for value in values]
+
+        for group in sorted(groups):
+            members = groups[group]
+            rows = [source.index_select(0, indices) for source, indices, _ in members]
+            if self.store.has_fused_gate_up:
+                pairs = [value.chunk(2, dim=-1) for value in project(MAGI2_FUSED_GATE_UP, rows, group)]
+            else:
+                pairs = list(zip(project("W_gate", rows, group), project("W_up", rows, group), strict=True))
+            hidden = [_swiglu7_forward(gate, up, output_dtype=rows[0].dtype, backend="torch") for gate, up in pairs]
+            del pairs, rows
+            with _expert_weight_lease(self.store, "W_down", group, group + 1, hidden[0]) as weight:
+                for value, (_, _, target) in zip(hidden, members, strict=True):
+                    target.copy_(value @ weight[0])
+            del hidden, value, weight
+            self.metrics["segment_window_reused_groups"] = (
+                self.metrics.get("segment_window_reused_groups", 0) + len(members) - 1
+            )
+
+        for tail, x, probs, ids, order, rows, output in layouts:
+            routed = self.backend._combine_routes(x, probs, ids, order, rows, probs.reshape(-1)[order], output)
+            self._complete(tail, routed)
+
+    def finish(self, results):
+        from mirai.vendors.magi2_preview.model.magi2_preview import layerwise_training_math
+
+        with layerwise_training_math():
+            self.flush()
+        return [result.output.detach() for result in results]
+
+
 class Magi2LayerwiseAdapter:
     """LayerwiseMicrobatchAdapter implementation for Magi2PreviewPipeline."""
 
     def __init__(self, pipeline: Any, trainer: Any) -> None:
         self.pipeline = pipeline
+        self._segment_metrics = {}
         self.trainer = trainer
         self.layerwise_dataset_storage = getattr(trainer, "layerwise_dataset_storage", None)
         self._scoped_weight_borrow = bool(
@@ -260,10 +376,55 @@ class Magi2LayerwiseAdapter:
         if self._history is not None and (first := self._history.first_layer()) is not None:
             self._offer_window_layer(first)
 
+    @contextmanager
+    def forward_segment_window(self, layer_idx):
+        budget = getattr(self.pipeline, "_expert_segment_window_mib", 0)
+        if not budget or torch.is_grad_enabled():
+            yield None
+            return
+        from .grouped_moe import Magi2QuantizedGroupedMoEBackend, _traffic
+        from .quantized_experts import Magi2Nf4ExpertStore, magi2_expert_store
+
+        layer = self.pipeline.transformer.block.layers[layer_idx]
+        mlp = getattr(layer, "mlp", None)
+        core = getattr(mlp, "moe_mlp", None)
+        backend = getattr(core, "_mirai_moe_kernel_backend", None)
+        if (
+            type(backend) is not Magi2QuantizedGroupedMoEBackend or _traffic.get() is not None
+            or backend.plan.forward_backend != "bmm" or backend.plan.routed_gemm != "disabled"
+            or backend.token_chunk_size or backend.activation_backend != "torch"
+            or backend.fused_formats or backend.cpu_expert_max_tokens or backend.cpu_roofline_profile is not None
+            or backend._packed_autograd or backend._packed_island is not None or backend._paged_graph_provider is not None
+            or backend.expert_autograd == "relay_per_expert" or backend.int8_expert_checkpoint
+            or core.ep_size != 1 or core.ep_pad_heads or not core.has_real_moe_heads
+            or getattr(mlp, "_mirai_diet_callbacks", None) or getattr(core, "_mirai_prototype_callbacks", None)
+            or any(getattr(core, key, None) is not None for key in (
+                "_mirai_expert_lora", "_mirai_shared_overlap", "_mirai_perft_e", "_mirai_expert_alias_indices",
+                "_mirai_importance_observer", "_mirai_pruning_observer",
+            ))
+            or any(mod._forward_hooks or mod._forward_pre_hooks for mod in (layer, mlp, core))
+            or hasattr(layer, "_mirai_segment_submit")
+        ):
+            yield None
+            return
+        store = magi2_expert_store(core)
+        if (not isinstance(store, Magi2Nf4ExpertStore) or store.quant_format not in {"nf4", "fp8"}
+                or store.rotation_mode != "off" or getattr(store, "_packed_range_reader", None) is None):
+            yield None
+            return
+        window = Magi2SegmentWindow(layer, store, budget << 20, self._segment_metrics)
+        layer._mirai_segment_submit = window.submit
+        try:
+            yield window
+        finally:
+            del layer._mirai_segment_submit
+            window.pending.clear()
+
     def window_prefetch_metrics(self) -> dict[str, int]:
         if self._history is None:
-            return {}
+            return dict(self._segment_metrics)
         return {
+            **self._segment_metrics,
             "window_prefetch_offered_groups": self._history.offered,
             "window_prefetch_matched_groups": self._history.matched,
             "window_prefetch_first_microbatch_groups": self._history.first_hits,

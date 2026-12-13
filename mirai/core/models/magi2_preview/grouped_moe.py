@@ -1172,6 +1172,11 @@ class Magi2GroupedMoEBackend:
                 head_idx = torch.div(order, tokens * top_k, rounding_mode="floor")
                 positions = order + (head_idx * (total_tokens - tokens) + token_offset) * top_k
             pruning_observer.capture_routes(expert_output, positions)
+        return self._combine_routes(x_heads, topk_probs, topk_indices, order, sorted_rows, sorted_probs, expert_output)
+
+    def _combine_routes(self, x_heads, topk_probs, topk_indices, order, sorted_rows, sorted_probs, expert_output):
+        tokens, num_heads, d_head = x_heads.shape
+        device = x_heads.device
         if torch.are_deterministic_algorithms_enabled() or getattr(self, "cpu_roofline_profile", None) is not None:
             # Each slot has one grouped row. Accumulate in canonical slot
             # order without having multiple routes write to the same row.
