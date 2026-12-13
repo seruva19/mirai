@@ -605,7 +605,11 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   directly. Segmented recompute writes both derivatives into the paired
   layout consumed by the input-gradient projection.
 - `family_params.expert_persistent_packed = true` runs a persistent Triton grid
-  skipping empty groups; `family_params.expert_packed_graph_cache_size`
+  skipping empty groups. For up to 4096 groups per segment, eager CUDA
+  execution builds local row boundaries and cumulative tile counts in one
+  kernel and reuses them for the input gradient. This retains one row
+  offset and one int32 tile count per group per saved plan.
+  `family_params.expert_packed_graph_cache_size`
   (`1..8`) configures resident power-of-two CUDA Graph buckets (requires
   `expert_persistent_packed = true`, `expert_weight_access = "full_dequant"`,
   and no block swap).

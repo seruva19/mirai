@@ -1234,7 +1234,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         )
 
     def fused_packed_projection(self, key, start, stop, x, ends, *, max_group_rows, transposed, group_ids=None, persistent=False,
-                                allow_cpu_reference=False, use_tuned=False, out=None):
+                                allow_cpu_reference=False, use_tuned=False, out=None, tile_ends=None):
         with ExitStack() as leases:
             packed = self._packed_segment(
                 key, start, stop, device=x.device, group_ids=group_ids, leases=leases, decode_dtype=x.dtype,
@@ -1242,7 +1242,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             )
             return self.fused_packed_projection_from_fields(
                 key, packed, x, ends, max_group_rows=max_group_rows, transposed=transposed, persistent=persistent,
-                allow_cpu_reference=allow_cpu_reference, use_tuned=use_tuned, out=out,
+                allow_cpu_reference=allow_cpu_reference, use_tuned=use_tuned, out=out, tile_ends=tile_ends,
             )
 
     def _uses_fused_kernel(self, x, allow_cpu_reference):

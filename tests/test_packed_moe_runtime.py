@@ -79,6 +79,37 @@ def test_magi2_fused_packed_backward_matches_reference(with_lora):
         torch.testing.assert_close(grad, expected_grad)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_persistent_mlp_keeps_group_boundaries_on_device(monkeypatch):
+    from mirai.core.models.magi2_preview.grouped_moe import DeviceGroupOffsetTable
+
+    torch.manual_seed(19)
+    module = torch.nn.Module()
+    store = Magi2PackedExpertStore(num_groups=3, quant_format="int4")
+    for key in ("W_gate", "W_up", "W_down"):
+        store.quantize_dense(key, (torch.randn(3, 64, 64) * 0.03).bfloat16())
+    store.set_expert_weight_access_policy(expert_weight_access="full_dequant")
+    setattr(module, MAGI2_NF4_STORE_ATTR, store.cuda())
+    rows = torch.randn(21, 1, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    ends = torch.tensor([2, 2, 21], device="cuda", dtype=torch.int32)
+    order = torch.arange(21, device="cuda")
+
+    def evaluate(persistent):
+        backend = Magi2QuantizedGroupedMoEBackend(
+            Magi2GroupedMoEPlan(moe_packed_backward="triton_w4a16_fused"),
+            fused_int4=True, persistent_packed=persistent, expert_autograd="segmented_recompute",
+        )
+        out = backend.branch_features(
+            module, rows, order, ends, "bmm", "bmm", offset_table=DeviceGroupOffsetTable.from_offsets(ends),
+        )
+        return out, torch.autograd.grad(out.float().square().sum(), rows)[0]
+
+    expected = evaluate(False)
+    for method in ("host_boundaries", "start_host_boundary_copy"):
+        monkeypatch.setattr(DeviceGroupOffsetTable, method, lambda self: pytest.fail("host boundary copy"))
+    torch.testing.assert_close(evaluate(True), expected, rtol=0, atol=0)
+
+
 def test_packed_swiglu_uses_only_input_and_ends_for_recompute():
     rng = torch.Generator().manual_seed(5)
     w_gate_up = torch.randn(3, 12, generator=rng, dtype=torch.float64)

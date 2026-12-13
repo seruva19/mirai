@@ -327,6 +327,39 @@ def _packed_autotuner(device, bucket, distribution):
     )(_persistent_grouped_packed)
 
 
+@triton.jit
+def _segment_tasks(Ends, Local, Tiles, groups, span, BLOCK: tl.constexpr):
+    start = tl.program_id(0) * span
+    lane = tl.arange(0, BLOCK)
+    index = start + lane
+    valid = (lane < span) & (index < groups)
+    base = tl.load(Ends + start - 1, mask=start > 0, other=0).to(tl.int64)
+    end = tl.load(Ends + index, mask=valid, other=0).to(tl.int64)
+    previous = tl.load(Ends + index - 1, mask=valid & (index > 0), other=0).to(tl.int64)
+    counts = tl.where(valid, (end - previous + 15) // 16, 0).to(tl.int32)
+    tl.store(Local + index, end - base, mask=valid)
+    tl.store(Tiles + index, tl.cumsum(counts, axis=0), mask=valid)
+
+
+def persistent_segment_tasks(ends, span):
+    """Build local row and BM=16 task ends for all fixed-width segments at once."""
+    if ends.ndim != 1 or ends.dtype not in {torch.int32, torch.int64} or span <= 0:
+        raise ValueError("Expected integer group ends and a positive segment width.")
+    if not ends.is_cuda or not ends.numel():
+        return None
+    span = min(span, ends.numel())
+    if span > 4096:
+        return None  # Keep the general PyTorch scan for very wide segments.
+    ends = ends.contiguous()
+    local = torch.empty_like(ends)
+    tiles = torch.empty_like(ends, dtype=torch.int32)
+    with torch.cuda.device(ends.device):
+        _segment_tasks[(triton.cdiv(ends.numel(), span),)](
+            ends, local, tiles, ends.numel(), span, BLOCK=triton.next_power_of_2(span),
+        )
+    return local, tiles
+
+
 def prepare_persistent_tile_ends(ends, rows, out):
     """Prepare BM=16 cumulative tile counts in caller-owned scratch buffers."""
     if ends.ndim != 1 or ends.dtype not in {torch.int32, torch.int64} or not ends.numel():

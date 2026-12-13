@@ -4769,10 +4769,17 @@ def test_streamed_training_never_materializes_dense_weights(tmp_path, monkeypatc
         method = "_materialize_packed_fields" if fmt == "fp8" else "_materialize_nf4_segment"
         monkeypatch.setattr(store, method, lambda *a, **k: pytest.fail("dense weight"))
         projected = set()
+        descriptors = {}
         name = "fused_nf4_projection" if fmt == "nf4" else "fused_packed_projection"
         project = getattr(store, name)
 
         def verify_destination(*args, **kwargs):
+            if persistent:
+                pointers = (args[4].data_ptr(), kwargs["tile_ends"].data_ptr())
+                if kwargs["transposed"]:
+                    assert pointers in descriptors[args[:3]]
+                else:
+                    descriptors.setdefault(args[:3], set()).add(pointers)
             output = project(*args, **kwargs)
             if (out := kwargs.get("out")) is not None:
                 assert output is out
@@ -5041,6 +5048,23 @@ def test_swiglu7_pooled_scratch_preserves_reference_and_inputs(dtype) -> None:
     assert torch.equal(gate, original_gate) and torch.equal(up, original_up)
     with pytest.raises(ValueError, match="overlap"):
         _memory_bounded_swiglu7(gate, up, output_dtype=dtype, out=out, scratch=(scratch[0], scratch[0]))
+
+
+@pytest.mark.skipif(not _CUDA, reason="requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("span", [1, 3, 5, 16, 4096])
+def test_persistent_segment_tasks_skip_empty_groups(dtype, span):
+    pytest.importorskip("triton")
+    from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import persistent_segment_tasks
+
+    counts = torch.tensor([0, 0, 0, 17, 0, 32, 1, 16, 0, 33, 2] * 400, dtype=dtype)
+    ends = counts.cumsum(0, dtype=dtype).cuda().repeat_interleave(2)[::2]
+    local, tiles = persistent_segment_tasks(ends, span)
+    expected = torch.cat([group.cumsum(0, dtype=dtype) for group in counts.split(span)])
+    tasks = torch.cat([((group + 15) // 16).cumsum(0, dtype=torch.int32) for group in counts.split(span)])
+    torch.testing.assert_close(local.cpu(), expected)
+    torch.testing.assert_close(tiles.cpu(), tasks)
+    assert persistent_segment_tasks(ends, 4097) is None
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
