@@ -61,6 +61,19 @@ class AgnesNativeCacheEncoder:
             result[name] = snapshot_descriptor_for_path(path, manifest_candidates=()).snapshot_id
         return result
 
+    def cache_recovery_assets(self):
+        # cache_asset_fingerprints already covers both VAEs, code and text.
+        return {"text": (), "latent": ()}
+
+    @staticmethod
+    def recover_media_variant(record, bucket):
+        timeline = record.get("metadata", {}).get("media_timeline")
+        extra = record.get("extra_tensors", {})
+        schema = record.get("extra_tensor_schema", {})
+        if not timeline or "audio_latents" not in extra or "audio_latents" not in schema:
+            return None
+        return EncodedMediaVariant(record["latent"], bucket, extra, schema, {"media_timeline": timeline})
+
     def encode_text(self, caption: str) -> torch.Tensor:
         device = "cuda" if torch.cuda.is_available() else "cpu"
         try:

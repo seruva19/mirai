@@ -263,6 +263,39 @@ def test_generic_clip_hook_encodes_each_window_once_and_binds_recovery(tmp_path,
     assert second["records"][0]["fingerprints"]["latent"] != first["records"][0]["fingerprints"]["latent"]
 
 
+def test_agnes_recovery_reuses_video_audio_and_timeline_together(tmp_path, monkeypatch):
+    from mirai.core.dataset import cache
+    from mirai.core.models.agnes_video.cache import AgnesNativeCacheEncoder
+    from mirai.core.models.providers import NativeCacheEncoderConfig
+
+    data = tmp_path / "data"
+    data.mkdir()
+    media = data / "joint.pt"
+    native = AgnesNativeCacheEncoder(NativeCacheEncoderConfig(True, "agnes_video", "", "", "bf16", 1))
+    monkeypatch.setattr(cache, "build_native_cache_encoder", lambda config: native)
+    monkeypatch.setattr(native, "cache_asset_fingerprints", lambda: {"audio": "v1", "text": "v1"})
+    monkeypatch.setattr(native, "encode_text", lambda caption: torch.ones(2, 4))
+
+    def write(value):
+        torch.save({"video_latents": torch.full((48, 1, 2, 2), value),
+                    "audio_latents": torch.full((5, 128), value)}, media)
+
+    write(1.0)
+    path = tmp_path / "cache.pt"
+    first = cache.build_cache(data, path)
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "encode_media_variant", lambda *a, **k: pytest.fail("unnecessary joint encode"))
+        patch.setattr(native, "encode_text", lambda *a: pytest.fail("unnecessary text encode"))
+        second = cache.build_cache(data, path)
+    assert second["reused_latents"] == second["reused_text_embeddings"] == 1
+    assert first["records"][0]["metadata"] == second["records"][0]["metadata"]
+    write(2.0)
+    updated = cache.build_cache(data, path)
+    assert updated["reused_latents"] == 0 and updated["reused_text_embeddings"] == 1
+    assert updated["records"][0]["latent"].mean() == 2
+    assert updated["records"][0]["extra_tensors"]["audio_latents"].mean() == 2
+
+
 def test_agnes_variant_windows_share_audio_video_start_and_mark_short_duplicates(tmp_path, monkeypatch):
     import json
     import subprocess

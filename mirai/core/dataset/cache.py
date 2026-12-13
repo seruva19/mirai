@@ -21,7 +21,6 @@ from mirai.core.dataset.record_batch import (
 from mirai.core.dataset.fingerprint import (
     latent_cache_fingerprint,
     media_fingerprint,
-    selective_rebuild_plan,
     text_cache_fingerprint,
 )
 from mirai.core.dataset.native_encode import (
@@ -743,6 +742,25 @@ def validate_cache_payload(payload: dict, *, source_label: str) -> None:
         )
 
 
+def _recovery_components(native):
+    """Only providers declaring deterministic components can bypass encoding."""
+    assets = getattr(native, "cache_recovery_assets", None)
+    if not callable(assets):
+        return {}
+    result = {}
+    for component, paths in assets().items():
+        if all(path.exists() for path in paths):
+            identities = [snapshot_descriptor_for_path(path, manifest_candidates=()).snapshot_id for path in paths]
+            result[component] = hashlib.sha256(json.dumps(identities).encode()).hexdigest()
+    return result
+
+
+def _cached_bucket(record):
+    if not record.get("bucket_id"):
+        return None
+    return BucketInfo(record["bucket_id"], record["bucket_h"], record["bucket_w"], record["bucket_frames"])
+
+
 def build_cache(
     dataset_path: str | Path,
     cache_path: str | Path,
@@ -801,9 +819,10 @@ def build_cache(
             partial_recovery
             and cache_mode.strip().lower() == "disk"
             and cache_file.exists()
+            and _checksum_path(cache_file).is_file()
         ):
             try:
-                previous = load_cache(cache_file, verify_checksum=False)
+                previous = load_cache(cache_file)
                 for record in previous.get("records", []):
                     if isinstance(record, dict) and "sample_id" in record:
                         recovered_map[str(record["sample_id"])] = record
@@ -890,6 +909,19 @@ def build_cache(
             asset_identity = json.dumps(asset_fingerprints, sort_keys=True)
             latent_vae_id += f":assets={asset_identity}"
             text_encoder_id += f":assets={asset_identity}"
+        components = _recovery_components(native) if cache_mode.strip().lower() == "disk" else {}
+        latent_vae_id += f":v2:{components.get('latent', 'uncached')}"
+        text_encoder_id += f":v2:{components.get('text', 'uncached')}"
+        latent_records = {}
+        text_records = {}
+        for record in recovered_map.values():
+            saved = _validate_fingerprints(record.get("fingerprints"), source_label="recovered cache") or {}
+            latent_key = (record.get("fingerprints") or {}).get("variant_source", saved.get("latent"))
+            if "latent" in components and isinstance(latent_key, str) and record.get("latent") is not None:
+                latent_records[latent_key] = record
+            if "text" in components and saved.get("text") and record.get("text_embed") is not None:
+                text_records[saved["text"]] = (record["text_embed"], record.get("text_mask"))
+        reused_latents = reused_text = 0
         model_is_native = bool(provider is not None and provider.is_native_model())
         allows_asset_free_cache = bool(
             provider is not None and provider.allows_asset_free_cache_encoding()
@@ -979,14 +1011,14 @@ def build_cache(
                 vae_id=latent_vae_id,
                 vae_dtype=str(model_dtype),
                 preprocess_policy_hash=(
-                    f"native_max_frames={int(native_max_frames)};"
+                    f"native_max_frames={_effective_max_frames};suffix={media_file.suffix.lower()};"
+                    f"strict_assets={bool(strict_native_assets)};"
                     f"enable_bucketing={bool(enable_bucketing)};"
                     f"bucket_resize_mode={str(bucket_resize_mode)};"
                     f"mask_fp={mask_fp};"
                     f"mask_extension={str(mask_extension)}"
                     + (f";family_params={json.dumps(family_params, sort_keys=True)}" if family_params else "")
-                    + (f";resolution_buckets={resolution_buckets};frame_buckets={frame_buckets}"
-                       if callable(getattr(native, "encode_extra_tensors", None)) else "")
+                    + f";resolution_buckets={resolution_buckets};frame_buckets={frame_buckets}"
                 ),
             )
             encode_variant = getattr(native, "encode_media_variant", None)
@@ -999,7 +1031,12 @@ def build_cache(
             else:
                 _bucket_info = None
                 try:
-                    latent_value, _bucket_info = native.encode_latent(media_file)
+                    cached = latent_records.get(latent_fp)
+                    if cached is None:
+                        latent_value, _bucket_info = native.encode_latent(media_file)
+                    else:
+                        latent_value, _bucket_info = cached["latent"], _cached_bucket(cached)
+                        reused_latents += 1
                 except Exception as exc:
                     if native_cache_encoder_contract_error(exc, native):
                         raise ValueError(
@@ -1121,7 +1158,16 @@ def build_cache(
                 sample_latent_fp = latent_fp
                 variant_metadata = dict(routing_metadata)
                 if callable(encode_variant):
-                    encoded = encode_variant(media_file, clip_index=clip_idx, clip_count=clips_per_video)
+                    variant_source = hashlib.sha256(
+                        f"{latent_fp}:clip={clip_idx}/{clips_per_video}".encode()
+                    ).hexdigest()
+                    cached = latent_records.get(variant_source)
+                    restore = getattr(native, "recover_media_variant", None)
+                    encoded = restore(cached, _cached_bucket(cached)) if cached and callable(restore) else None
+                    if encoded is None:
+                        encoded = encode_variant(media_file, clip_index=clip_idx, clip_count=clips_per_video)
+                    else:
+                        reused_latents += 1
                     if not isinstance(encoded, EncodedMediaVariant):
                         raise TypeError("encode_media_variant must return EncodedMediaVariant.")
                     if not isinstance(encoded.latent, torch.Tensor) or not bool(torch.isfinite(encoded.latent).all()):
@@ -1135,10 +1181,12 @@ def build_cache(
                     if set(encoded.metadata) & set(variant_metadata):
                         raise ValueError("Native variant metadata conflicts with registration metadata.")
                     variant_metadata.update(encoded.metadata)
+                    sample_latent_fp = hashlib.sha256(
+                        (variant_source + json.dumps(encoded.metadata, sort_keys=True)).encode()
+                    ).hexdigest()
                     latent_value, _bucket_info = encoded.latent, encoded.bucket
                     extra_tensors, extra_tensor_schema = encoded.extra_tensors, encoded.extra_tensor_schema
                     clip_embed_value = encoded.clip_embed
-                    sample_latent_fp = hashlib.sha256((latent_fp + json.dumps(encoded.metadata, sort_keys=True)).encode()).hexdigest()
                 for idx, caption in enumerate(captions):
                     sample_id = media_file.stem if len(captions) == 1 else f"{media_file.stem}::cap{idx}"
                     base_sample_id = sample_id
@@ -1153,13 +1201,12 @@ def build_cache(
                             caption_format=caption_format_normalized,
                         )
                     media_text_encoder = getattr(native, "encode_text_for_media", None)
-                    text_policy_version = "cache-text-v1"
+                    text_policy_version = f"cache-text-v2;fp8={bool(fp8_text_encoder)}"
+                    if family_params:
+                        text_policy_version += f";family_params={json.dumps(family_params, sort_keys=True)}"
                     if callable(media_text_encoder):
-                        text_policy_version = f"{text_policy_version};media_fp={media_fp}"
-                    # caption_format is folded into the text fingerprint's policy
-                    # so flipping the key invalidates text embeds (regen, no silent
-                    # stale reuse). Only appended when non-default, keeping "raw"
-                    # caches byte-identical to pre-feature fingerprints.
+                        text_policy_version += f";media_fp={media_fp};suffix={media_file.suffix.lower()}"
+                    # The policy distinguishes formats even when resolved captions coincide.
                     if caption_format_normalized != "raw":
                         text_policy_version = (
                             f"{text_policy_version};caption_format={caption_format_normalized}"
@@ -1174,8 +1221,13 @@ def build_cache(
                         "latent": sample_latent_fp,
                         "text": text_fp,
                     }
+                    if callable(encode_variant):
+                        current_fingerprints["variant_source"] = variant_source
                     text_mask_override = None
-                    if callable(media_text_encoder):
+                    if text_fp in text_records:
+                        encoded_text = text_records[text_fp]
+                        reused_text += 1
+                    elif callable(media_text_encoder):
                         encoded_text = media_text_encoder(caption, media_file)
                     else:
                         encoded_text = native.encode_text(caption)
@@ -1190,66 +1242,15 @@ def build_cache(
                         default_text_mask = [1]
                     if text_mask_override is not None:
                         default_text_mask = [int(v) for v in list(text_mask_override)]
+                    if partial_recovery and "text" in components:
+                        text_records[text_fp] = (text_embed, default_text_mask)
                     # Unpack bucket info for tagging records.
                     _bid = _bucket_info.bucket_id if _bucket_info is not None else ""
                     _bh = _bucket_info.bucket_h if _bucket_info is not None else 0
                     _bw = _bucket_info.bucket_w if _bucket_info is not None else 0
                     _bf = _bucket_info.bucket_frames if _bucket_info is not None else 0
 
-                    recovered = recovered_map.get(sample_id)
-                    if recovered is not None:
-                        recovered_fingerprints = _validate_fingerprints(
-                            recovered.get("fingerprints"),
-                            source_label=f"recovered cache sample '{sample_id}'",
-                        )
-                        plan = selective_rebuild_plan(
-                            recovered_fingerprints or {},
-                            current_fingerprints,
-                        )
-                        recovered_loss_mask = recovered.get("loss_mask", loss_mask_value)
-                        recovered_count += 1
-                        records.append(
-                            CachedRecord(
-                                sample_id=sample_id,
-                                latent=(
-                                    latent_value
-                                    if plan.get("rebuild_latent", True)
-                                    else recovered.get("latent", latent_value)
-                                ),
-                                text_embed=(
-                                    text_embed
-                                    if plan.get("rebuild_text", True)
-                                    else recovered.get("text_embed", text_embed)
-                                ),
-                                clip_embed=(
-                                    clip_embed_value
-                                    if plan.get("rebuild_latent", True)
-                                    else recovered.get("clip_embed", clip_embed_value)
-                                ),
-                                caption_variant_index=int(recovered.get("caption_variant_index", idx)),
-                                caption=str(recovered.get("caption", caption)),
-                                base_sample_id=str(recovered.get("base_sample_id", base_sample_id)),
-                                clip_index=int(recovered.get("clip_index", clip_idx)),
-                                text_mask=list(recovered.get("text_mask", default_text_mask)),
-                                loss_mask=(
-                                    float(loss_mask_value)
-                                    if plan.get("rebuild_latent", True) and loss_mask_value is not None
-                                    else float(recovered_loss_mask)
-                                    if recovered_loss_mask is not None
-                                    else None
-                                ),
-                                split=split_value,
-                                fingerprints=current_fingerprints,
-                                bucket_id=str(recovered.get("bucket_id", _bid)),
-                                bucket_h=int(recovered.get("bucket_h", _bh)),
-                                bucket_w=int(recovered.get("bucket_w", _bw)),
-                                bucket_frames=int(recovered.get("bucket_frames", _bf)),
-                                metadata=dict(variant_metadata),
-                                extra_tensors=extra_tensors,
-                                extra_tensor_schema=extra_tensor_schema,
-                            )
-                        )
-                        continue
+                    recovered_count += int(sample_id in recovered_map)
                     records.append(
                         CachedRecord(
                             sample_id=sample_id,
@@ -1307,6 +1308,8 @@ def build_cache(
             "clips_per_video": int(clips_per_video),
             "partial_recovery": bool(partial_recovery),
             "recovered_records": int(recovered_count),
+            "reused_latents": reused_latents,
+            "reused_text_embeddings": reused_text,
             "dataset_registration_present": bool(resolved_registration_path is not None),
             "required_registration_metadata_keys": sorted(
                 {

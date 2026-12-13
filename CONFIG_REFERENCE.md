@@ -5914,7 +5914,19 @@ Online temporal resampling ([`batches.py`](mirai/core/training/data/batches.py))
 - **Default:** `True`
 - **Allowed / range:** —
 
-Recover a partial cache ([`cache.py`](mirai/core/dataset/cache.py), [`migrations.py`](mirai/core/persistence/migrations.py)).
+When rebuilding a disk cache, reuse deterministic embeddings from a
+checksum-verified cache. MAGI-2 and LingBot hash text and VAE assets
+separately. Latent identity includes media contents, resize and crop
+policy, resolution and frame buckets. Agnes restores video, audio and
+timeline together for the same clip selection. Providers without a
+deterministic recovery contract run their encoders again. Changes to
+caption text also replace its token mask. Training noise and conditioning
+dropout are applied after caching.
+
+`recovered_records` counts prior sample IDs. `reused_latents` and
+`reused_text_embeddings` count skipped encoder calls, including reuse of
+identical prompts within a build. Set `partial_recovery = false` for a
+fresh encode. Run the cache builder after changing media or encoder assets.
 
 ### `mask_extension`
 

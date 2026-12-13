@@ -146,6 +146,22 @@ class LingBotVideoNativeCacheEncoder:
             out = out[: self.latent_channels]
         return out
 
+    def cache_recovery_assets(self):
+        from .checkpoints import resolve_lingbot_transformer_dir
+        from .vae import resolve_lingbot_vae_dir
+
+        assets = {"text": (self.text_encoder_dir, self.processor_dir)}
+        transformer = resolve_lingbot_transformer_dir(self.model_root)
+        if transformer is not None:
+            try:
+                vae = resolve_lingbot_vae_dir(self.model_root)
+            except FileNotFoundError:
+                return assets
+            # A direct component root may also contain the entire denoiser.
+            if vae != self.model_root:
+                assets["latent"] = (vae, transformer / "config.json")
+        return assets
+
     def status(self) -> NativeCacheStatus:
         return NativeCacheStatus(
             enabled=bool(self.config.enabled),

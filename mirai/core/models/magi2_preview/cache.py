@@ -52,6 +52,10 @@ class Magi2PreviewNativeCacheEncoder:
         self._text: Any | None = None
         self._vae: Any | None = None
 
+    def cache_recovery_assets(self):
+        """Only deterministic Qwen hidden states and VAE means are reusable."""
+        return {"text": (self.root / "text_encoder",), "latent": (self.root / "vae" / "Wan2.2_VAE.pth",)}
+
     def status(self) -> NativeCacheStatus:
         quant = self._text_quantization
         text_mode = (

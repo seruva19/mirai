@@ -296,5 +296,107 @@ class NativeCacheEncoderContractTests(unittest.TestCase):
             self.assertIn("RuntimeError: clip tower rejected this media", message)
 
 
+def test_native_recovery_skips_only_matching_components(tmp_path, monkeypatch):
+    from mirai.core.dataset.native_encode import BucketInfo
+    from mirai.core.models.magi2_preview.cache import Magi2PreviewNativeCacheEncoder
+
+    data = tmp_path / "data"
+    data.mkdir()
+    media = data / "clip.mp4"
+    media.write_bytes(b"first")
+    caption = media.with_suffix(".txt")
+    caption.write_text("one")
+    mask = data / "clip.mask.pt"
+    torch.save(torch.tensor([0.75]), mask)
+    root = tmp_path / "model"
+    vae = root / "vae" / "Wan2.2_VAE.pth"
+    text = root / "text_encoder" / "tokenizer.json"
+    for asset in (vae, text):
+        asset.parent.mkdir(parents=True)
+        asset.write_bytes(b"v1")
+    (text.parent / "download_manifest.json").write_text("{}")
+    calls = []
+
+    def latent(self, path):
+        calls.append("latent")
+        h, w = self.config.resolution_buckets[0]
+        return torch.ones(48, 1, h // 16, w // 16), BucketInfo(f"{h}x{w}", h, w, 1)
+
+    def encode(self, prompt):
+        calls.append("text")
+        return torch.ones(len(prompt.split()), 4)
+
+    monkeypatch.setattr(Magi2PreviewNativeCacheEncoder, "encode_latent", latent)
+    monkeypatch.setattr(Magi2PreviewNativeCacheEncoder, "encode_text", encode)
+    path = tmp_path / "cache.pt"
+
+    def build(expected, size=32, **kwargs):
+        calls.clear()
+        result = build_cache(
+            data, path, model_type="magi2-preview", model_variant="preview", model_path=str(root),
+            native_encode=True, enable_bucketing=True, resolution_buckets=[(size, size)], **kwargs,
+        )
+        assert calls == expected
+        assert result["reused_text_embeddings"] == int("text" not in expected)
+        assert result["reused_latents"] == int("latent" not in expected)
+        return result["records"][0]
+
+    build(["latent", "text"])
+    assert build([])["loss_mask"] == 0.75
+    caption.write_text("one two")
+    changed = build(["text"])
+    assert changed["text_mask"] == [1, 1] and changed["caption"] == "one two"
+    text.write_bytes(b"v2")
+    build(["text"])
+    vae.write_bytes(b"v2")
+    build(["latent"])
+    media.write_bytes(b"other")
+    build(["latent"])
+    mask.rename(tmp_path / "old-mask.pt")
+    assert build(["latent"])["loss_mask"] is None
+    resized = build(["latent"], size=64)
+    assert resized["bucket_h"] == 64 and resized["latent"].shape[-1] == 4
+    assert build([], size=64)["bucket_w"] == 64
+    build(["latent"], size=64, frame_buckets=[5])
+    build(["latent"], size=64, frame_buckets=[5], bucket_resize_mode="crop")
+    build(["latent", "text"], partial_recovery=False)
+    path.write_bytes(path.read_bytes() + b"changed")
+    build(["latent", "text"])
+
+
+def test_lingbot_recovery_tracks_processor_and_embedded_conditioning(tmp_path, monkeypatch):
+    from mirai.core.models.lingbot_video.cache import LingBotVideoNativeCacheEncoder
+
+    root = tmp_path / "model"
+    for subdir in ("text_encoder", "processor", "vae", "transformer"):
+        folder = root / subdir
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text('{"in_channels":16,"patch_size":[1,2,2]}')
+    data = tmp_path / "data"
+    data.mkdir()
+    media = data / "clip.pt"
+    media.with_suffix(".txt").write_text("one")
+    torch.save({"text_embed": torch.ones(2, 4), "text_mask": [1, 0]}, media)
+    monkeypatch.setattr("mirai.core.dataset.cache.build_native_cache_encoder", LingBotVideoNativeCacheEncoder)
+    monkeypatch.setattr(LingBotVideoNativeCacheEncoder, "encode_latent", lambda self, path: (torch.ones(16, 1, 2, 2), None))
+
+    def build(latent, text):
+        result = build_cache(data, tmp_path / "cache.pt", model_path=str(root), native_encode=True)
+        assert (result["reused_latents"], result["reused_text_embeddings"]) == (latent, text)
+        return result["records"][0]["text_mask"]
+
+    build(0, 0)
+    assert build(1, 1) == [1, 0]
+    (root / "processor" / "config.json").write_text("{}")
+    build(1, 0)
+    (root / "vae" / "config.json").write_text("{}")
+    build(0, 1)
+    torch.save({"text_embed": torch.ones(2, 4), "text_mask": [0, 1]}, media)
+    assert build(0, 0) == [0, 1]
+    (root / "config.json").write_text("{}")
+    build(0, 1)
+    build(0, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
