@@ -543,6 +543,10 @@ class TrainingSection:
     layerwise_microbatch_window: int = 0
     layerwise_boundary_codec: str = "bf16"
     layerwise_boundary_budget_gib: float = 0.0
+    layerwise_spill_dir: str = ""
+    layerwise_spill_layers: int = 0
+    layerwise_spill_window_mib: int = 0
+    layerwise_spill_run_mib: int = 0
     layerwise_joint_host_budget_gib: float = 0.0
     layerwise_boundary_prefetch: bool = False
     layerwise_route_local_replay: bool = False
@@ -1912,6 +1916,10 @@ class TrainingConfig:
             "layerwise_microbatch_window",
             "layerwise_boundary_codec",
             "layerwise_boundary_budget_gib",
+            "layerwise_spill_dir",
+            "layerwise_spill_layers",
+            "layerwise_spill_window_mib",
+            "layerwise_spill_run_mib",
             "layerwise_joint_host_budget_gib",
             "layerwise_boundary_prefetch",
             "layerwise_route_local_replay",
@@ -2112,6 +2120,18 @@ class TrainingConfig:
                               "Values above one require layerwise mode and bf16 boundaries.")
         pinned_layers = training_table.get("layerwise_pinned_boundary_layers", -1)
         replay_costs = training_table.get("layerwise_replay_costs_ms", [])
+        spill_dir = training_table.get("layerwise_spill_dir", "")
+        spill_layers = training_table.get("layerwise_spill_layers", 0)
+        spill_window_mib = training_table.get("layerwise_spill_window_mib", 0)
+        spill_run_mib = training_table.get("layerwise_spill_run_mib", 0)
+        limits = spill_layers, spill_window_mib, spill_run_mib
+        if (not isinstance(spill_dir, str) or any(type(n) is not int or not 0 <= n < 2**43 for n in limits)
+                or ((spill_dir or any(limits)) and (
+                    not spill_dir.strip() or not all(limits) or grad_accum_schedule != "layerwise"
+                    or layerwise_boundary_codec != "bf16" or replay_costs or auto_window))):
+            raise ConfigError("training.layerwise_spill_dir requires positive spill limits, layerwise "
+                              "accumulation and fixed bf16 checkpoint placement.")
+        _validate_no_control_path("training.layerwise_spill_dir", spill_dir)
         if not isinstance(replay_costs, list) or (replay_costs and interval == 1) or any(
             type(c) not in (int, float) or not math.isfinite(c) or c < 0 for c in replay_costs
         ):
@@ -3955,6 +3975,10 @@ class TrainingConfig:
             layerwise_microbatch_window=int(layerwise_window_raw),
             layerwise_boundary_codec=layerwise_boundary_codec,
             layerwise_boundary_budget_gib=layerwise_boundary_budget_gib,
+            layerwise_spill_dir=spill_dir,
+            layerwise_spill_layers=spill_layers,
+            layerwise_spill_window_mib=spill_window_mib,
+            layerwise_spill_run_mib=spill_run_mib,
             layerwise_joint_host_budget_gib=float(joint),
             layerwise_boundary_prefetch=boundary_prefetch,
             layerwise_route_local_replay=route_local,

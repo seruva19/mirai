@@ -3452,6 +3452,35 @@ with the FP32 peak and index. These lossy codecs also apply to retained
 device boundaries. Use checkpoint interval 1 and evaluate replay error,
 route changes and convergence before selecting a codec.
 
+### `layerwise_spill_dir`
+
+Default `""` disables SSD boundary storage. Set all four spill options together.
+Use an existing, private directory dedicated to one run on a local SSD. Reuse
+that directory on resume. Mirai keeps a cumulative reservation counter in
+`mirai-boundary.sqlite3`, including aborted windows and retries. Changing the
+directory or removing the ledger starts a new budget. Temporary activation
+files contain unencrypted data and close after each window. Use fixed
+layerwise windows, the bf16 boundary codec and no cost-based replay planner.
+Spilled anchors use synchronous I/O and one reusable host buffer. The host
+limit excludes filesystem cache. Prefer RAM when capacity allows.
+
+### `layerwise_spill_layers`
+
+Default `0`. Spill saved host anchors with zero-based layer index below
+this exclusive cutoff. Device-resident layers keep their placement.
+
+### `layerwise_spill_window_mib`
+
+Default `0`. Positive integer MiB limit on temporary payload per window.
+The reservation uses the largest boundary size for all microbatches.
+
+### `layerwise_spill_run_mib`
+
+Default `0`. Positive integer MiB limit on cumulative reserved payload writes.
+This excludes metadata and physical write amplification. Diagnostics report
+`layerwise_spill_written_bytes` per step and `layerwise_spill_reserved_run_bytes`
+across runs sharing the directory. Exceeding either cap stops before payload I/O.
+
 ### `layerwise_boundary_budget_gib`
 
 - **Type / default:** float / `0.0`

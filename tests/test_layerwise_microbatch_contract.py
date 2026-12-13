@@ -658,6 +658,75 @@ def test_sparse_checkpoint_reconstruction(device, interval, tail, stochastic):
         assert torch.equal(a.grad, b.grad)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))])
+@pytest.mark.parametrize("interval", [1, 2])
+def test_boundary_spill_replay(tmp_path, device, interval):
+    models = make_model_pair(stochastic=True)
+    batches = [{k: v.to(device) for k, v in b.items()} for b in make_batches(3)]
+    size = batches[0]["x"].numel() * 4
+    results = []
+    for model, extra in zip(models, [{}, dict(spill_dir=str(tmp_path), spill_layers=3,
+                                               spill_window_mib=1, spill_run_mib=1,
+                                               boundary_budget_gib=size / 2**30)], strict=True):
+        torch.manual_seed(100)
+        adapter = SyntheticLayerwiseAdapter(model.to(device))
+        adapter.prologue_device = torch.device(device)
+        out, aborted, metrics = execute_layerwise_microbatches(
+            adapter=adapter, grad_accum=3, build_batch=batches.__getitem__, params=model.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(window=2, checkpoint_interval=interval, vram_tail_layers=1,
+                                             boundary_prefetch=True, rng_mode="per_microbatch_fork", **extra),
+        )
+        assert not aborted and metrics.windows == 2
+        results.append((out["loss_values"], torch.rand(8, device=device).tolist()))
+    assert results[0] == results[1]
+    for a, b in zip(*(m.trainable_parameters() for m in models), strict=True):
+        assert torch.equal(a.grad, b.grad)
+    diag = out["diagnostics"]
+    assert diag["layerwise_peak_boundary_host_bytes"] == size
+    assert diag["layerwise_spill_written_bytes"] == diag["layerwise_spill_reserved_run_bytes"] == (
+        3 * len(range(0, 3, interval)) * size)
+    assert [p.name for p in tmp_path.iterdir()] == ["mirai-boundary.sqlite3"]
+
+
+def test_boundary_spill_limits_and_corruption(tmp_path):
+    settings = dict(spill_dir=str(tmp_path), spill_layers=1, spill_window_mib=1, spill_run_mib=1)
+    options = {"grad_accum_schedule": "layerwise", **{"layerwise_" + k: v for k, v in settings.items()}}
+    assert TrainingConfig.from_dict({"training": options}).training.layerwise_spill_dir == str(tmp_path)
+    for bad in ({"layerwise_spill_run_mib": False}, {"layerwise_spill_layers": 0},
+                {"layerwise_auto_window": True}, {"grad_accum_schedule": "sequential"}):
+        with pytest.raises(ValueError, match="layerwise_spill"):
+            TrainingConfig.from_dict({"training": {**options, **bad}})
+
+    def store(window):
+        return LayerwiseBoundaryStore(num_layers=2, window=window, spill_config=LayerwiseMicrobatchConfig(**settings))
+
+    src = torch.arange(256 * 1024, dtype=torch.float32).view(512, 512).T
+    with pytest.raises(ValueError, match="window write limit"):
+        store(2).check_budget(src)
+    assert not list(tmp_path.iterdir())
+    first = store(1)
+    first.check_budget(src)
+    try:
+        first.save(0, 0, src)
+        first.save(1, 0, src)
+        assert torch.equal(first.reload_anchor(0, 0), src)
+        assert torch.equal(first.pop(1, 0), src)
+        f = first.spill.file
+        f.seek(0)
+        f.write(b"bad")
+        with pytest.raises(OSError, match="Corrupt"):
+            first.pop(0, 0)
+        f.truncate(1)
+        with pytest.raises(OSError, match="incomplete"):
+            first.pop(0, 0)
+    finally:
+        first.clear()
+    assert f.closed
+    with pytest.raises(ValueError, match="cumulative"):
+        store(1).check_budget(src)
+
+
 def test_replay_planner_matches_exhaustive_segment_cost():
     from itertools import combinations
 

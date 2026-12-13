@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import math
+import sqlite3
+import tempfile
+import zlib
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -56,8 +59,18 @@ class LayerwiseMicrobatchConfig:
     replay_read_basis: str = "logical"
     moe_reconstruction_mib: int = 0
     checkpoint_transfer_ms: tuple[float, ...] = ()
+    spill_dir: str = ""
+    spill_layers: int = 0
+    spill_window_mib: int = 0
+    spill_run_mib: int = 0
 
     def resolve_window(self, grad_accum: int) -> int:
+        limits = self.spill_layers, self.spill_window_mib, self.spill_run_mib
+        if self.spill_dir or any(limits):
+            if (not self.spill_dir or not Path(self.spill_dir).is_dir()
+                    or any(type(n) is not int or not 0 < n < 2**43 for n in limits)
+                    or self.boundary_codec != "bf16" or self.replay_costs_ms or self.auto_window):
+                raise ValueError("Boundary spill requires an existing directory, positive limits and fixed bf16 placement.")
         if type(self.checkpoint_interval) is not int or self.checkpoint_interval < 1:
             raise ValueError("checkpoint_interval must be a positive integer.")
         if self.checkpoint_interval > 1 and self.boundary_codec != "bf16":
@@ -538,6 +551,52 @@ class LayerwiseDatasetStorage:
         return cls(sum(allocations.values()), frozenset(allocations))
 
 
+class _BoundarySpill:
+    """One anonymous file per window, with a durable reservation before any payload write."""
+
+    def __init__(self, config, size, capacity):
+        if capacity > config.spill_window_mib << 20:
+            raise ValueError("Boundary spill exceeds the window write limit.")
+        directory = Path(config.spill_dir)
+        with closing(sqlite3.connect(directory / "mirai-boundary.sqlite3")) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS budget (id INTEGER PRIMARY KEY, reserved INTEGER NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO budget VALUES (1, 0)")
+            used, = db.execute("SELECT reserved FROM budget WHERE id=1").fetchone()
+            if type(used) is not int or used < 0 or used + capacity > config.spill_run_mib << 20:
+                raise ValueError("Boundary spill exceeds the cumulative write limit.")
+            self.reserved = used + capacity
+            db.execute("UPDATE budget SET reserved=? WHERE id=1", (self.reserved,))
+        self.capacity = capacity
+        self.written = 0
+        self.records = {}
+        self.buffer = torch.empty(size, dtype=torch.uint8, device="cpu")
+        self.file = tempfile.TemporaryFile(dir=directory, buffering=0)
+
+    def save(self, key, src):
+        size = src.numel() * src.element_size()
+        if size > self.buffer.numel() or self.written + size > self.capacity:
+            raise ValueError("Boundary spill exceeded its reserved size.")
+        data = self.buffer[:size]
+        data.view(src.dtype).view(src.shape).copy_(src)
+        raw = memoryview(data.numpy())
+        self.file.seek(self.written)
+        if self.file.write(raw) != size:
+            raise OSError("Short boundary spill write.")
+        self.records[key] = self.written, size, src.dtype, src.shape, src.device, zlib.crc32(raw)
+        self.written += size
+
+    def restore(self, key):
+        offset, size, dtype, shape, device, checksum = self.records[key]
+        self.file.seek(offset)
+        data = self.buffer[:size]
+        raw = memoryview(data.numpy())
+        if self.file.readinto(raw) != size or zlib.crc32(raw) != checksum:
+            raise OSError("Corrupt or incomplete boundary spill.")
+        # Do not let the next read overwrite an in-flight transfer or a CPU view.
+        return data.view(dtype).view(shape).to(device=device, copy=True)
+
+
 class LayerwiseBoundaryStore:
     """Host/VRAM boundary activation store with cgroup-aware budget checks."""
 
@@ -554,6 +613,7 @@ class LayerwiseBoundaryStore:
         overlap_save: bool = False,
         checkpoint_interval: int = 1,
         on_weight_cache_budget_change: Callable[[int], None] | None = None,
+        spill_config: LayerwiseMicrobatchConfig | None = None,
     ) -> None:
         if codec not in ALLOWED_LAYERWISE_BOUNDARY_CODECS:
             raise ValueError(f"Unsupported layerwise boundary codec {codec!r}.")
@@ -577,6 +637,8 @@ class LayerwiseBoundaryStore:
         self.joint_host_ram_budget_bytes = max(0, int(joint_host_ram_budget_bytes))
         self._on_weight_cache_budget_change = on_weight_cache_budget_change
         self._slots: dict[tuple[int, int], _StoredBoundary] = {}
+        self.spill_config = spill_config
+        self.spill: _BoundarySpill | None = None
         self._return_stream: torch.cuda.Stream | None = None
         self.prefetch_hits = 0
         self._pending_return: tuple[tuple[int, int], torch.Tensor, torch.cuda.Event] | None = None
@@ -688,11 +750,18 @@ class LayerwiseBoundaryStore:
 
     def reload_anchor(self, layer: int, micro_idx: int) -> torch.Tensor:
         key = (layer, micro_idx)
+        if self.spill and key in self.spill.records:
+            return self.spill.restore(key)
         return self._take_return(key, self._slots[key])
 
     def check_budget(self, sample: torch.Tensor, *, first_layer: int = 0) -> int:
         host_layers = self.host_layers(first_layer)
-        estimated = self.window * host_layers * self.estimate_host_bytes_per_boundary(sample)
+        size = self.estimate_host_bytes_per_boundary(sample)
+        cfg = self.spill_config
+        spilled = 0
+        if cfg and cfg.spill_layers:
+            spilled = len(range(first_layer, min(self.tail_start, cfg.spill_layers), self.checkpoint_interval))
+        estimated = (self.window * (host_layers - spilled) + int(bool(spilled))) * size
         cap_bytes = self.effective_budget_bytes
         if estimated > cap_bytes:
             est_gib = estimated / (1024 ** 3)
@@ -704,6 +773,10 @@ class LayerwiseBoundaryStore:
                 "enable training.layerwise_boundary_codec='int8_block256', or raise "
                 "training.layerwise_boundary_budget_gib."
             )
+        if spilled and cfg:
+            self.current_host_bytes = self.peak_host_bytes = size
+            self._notify_weight_cache_budget()
+            self.spill = _BoundarySpill(cfg, size, self.window * spilled * size)
         return estimated
 
     def _offload(self, layer_idx: int, *values: torch.Tensor):
@@ -736,6 +809,9 @@ class LayerwiseBoundaryStore:
         in_vram = (int(layer_idx) >= self.tail_start if self.device_anchors is None
                    else layer_idx in self.device_anchors)
         src = tensor.detach()
+        if self.spill and self.spill_config and layer_idx < self.spill_config.spill_layers and not in_vram:
+            self.spill.save(key, src)
+            return
         orig_shape = tuple(src.shape)
         orig_dtype = src.dtype
         device = src.device
@@ -796,6 +872,10 @@ class LayerwiseBoundaryStore:
 
     def pop(self, layer_idx: int, micro_idx: int) -> torch.Tensor:
         key = (int(layer_idx), int(micro_idx))
+        if self.spill and key in self.spill.records:
+            result = self.spill.restore(key)
+            del self.spill.records[key]
+            return result
         entry = self._slots.pop(key)
         if not entry.in_vram:
             hb = entry.tensor.numel() * entry.tensor.element_size()
@@ -835,6 +915,9 @@ class LayerwiseBoundaryStore:
         return entry.tensor.to(device=entry.device, non_blocking=True)
 
     def clear(self) -> None:
+        if self.spill:
+            self.spill.file.close()
+            self.spill = None
         if self._pending_return is not None:
             self._pending_return[2].synchronize()
             self._pending_return = None
@@ -1098,6 +1181,7 @@ def execute_layerwise_microbatches(
     all_step_microbatch_sizes: list[int] = []
     succeeded = False
     store: LayerwiseBoundaryStore | None = None
+    spill_written = spill_reserved = 0
     weight_budget = None
 
     try:
@@ -1181,6 +1265,7 @@ def execute_layerwise_microbatches(
                 overlap_save=config.boundary_prefetch,
                 checkpoint_interval=config.checkpoint_interval,
                 on_weight_cache_budget_change=weight_budget,
+                spill_config=config,
             )
             if joint_bytes and dataset is not None:
                 store.dataset_addresses = dataset.addresses
@@ -1586,6 +1671,9 @@ def execute_layerwise_microbatches(
                     on_microstep_completed(window_start + local_m)
 
             boundary_hits += store.prefetch_hits
+            if store.spill:
+                spill_written += store.spill.written
+                spill_reserved = store.spill.reserved
             if moe_cache is not None:
                 moe_hits += moe_cache.hits
                 moe_mismatches += moe_cache.mismatches
@@ -1635,6 +1723,9 @@ def execute_layerwise_microbatches(
             diagnostics["layerwise_packed_reuse_bytes"] = adapter.packed_reuse_bytes
         diagnostics["layerwise_layer_residency_entries"] = metrics.layer_residency_entries
         diagnostics["layerwise_peak_boundary_host_bytes"] = metrics.peak_boundary_host_bytes
+        if spill_reserved:
+            diagnostics["layerwise_spill_written_bytes"] = spill_written
+            diagnostics["layerwise_spill_reserved_run_bytes"] = spill_reserved
         if joint_bytes:
             diagnostics["layerwise_peak_replay_host_bytes"] = metrics.peak_replay_host_bytes
             diagnostics["layerwise_peak_route_capture_bytes"] = metrics.peak_route_capture_bytes
