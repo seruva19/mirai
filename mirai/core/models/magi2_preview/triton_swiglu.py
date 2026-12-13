@@ -93,6 +93,88 @@ if _triton is not None:
         )
 
 
+    @_triton.jit
+    def _project_pair_kernel(
+        x, weights, ends, grad, output, M, K: _tl.constexpr, N: _tl.constexpr,
+        GROUPS: _tl.constexpr, STEPS: _tl.constexpr, BACKWARD: _tl.constexpr,
+        BM: _tl.constexpr, BN: _tl.constexpr, BK: _tl.constexpr,
+    ):
+        # Prefix floor(end / BM) + group + 1 reserves at least ceil(count / BM)
+        # tiles per group, including tails, without a host read of the offsets.
+        tile = _tl.program_id(0)
+        low = 0
+        high = GROUPS - 1
+        for _ in _tl.static_range(STEPS):
+            mid = (low + high) // 2
+            before = tile < _tl.load(ends + mid) // BM + mid + 1
+            high = _tl.where(before, mid, high)
+            low = _tl.where(before, low, mid + 1)
+        group = low.to(_tl.int64)
+        start = _tl.load(ends + group - 1, mask=group > 0, other=0).to(_tl.int64)
+        stop = _tl.minimum(_tl.load(ends + group), M)
+        first = start + (tile - start // BM - group) * BM
+        if first >= 0 and first < stop:
+            rows = first + _tl.arange(0, BM)
+            cols = _tl.program_id(1) * BN + _tl.arange(0, BN)
+            a = _tl.zeros((BM, BN), _tl.float32)
+            b = _tl.zeros((BM, BN), _tl.float32)
+            for k in range(0, K, BK):
+                ks = k + _tl.arange(0, BK)
+                xv = _tl.load(x + rows[:, None] * K + ks[None, :],
+                              mask=(rows[:, None] < stop) & (ks[None, :] < K), other=0.)
+                ptr = weights + (group * K + ks[:, None]) * (2 * N) + cols[None, :]
+                valid = (ks[:, None] < K) & (cols[None, :] < N)
+                a = _tl.dot(xv, _tl.load(ptr, mask=valid, other=0.), a)
+                b = _tl.dot(xv, _tl.load(ptr + N, mask=valid, other=0.), b)
+            # Preserve the projection rounding boundary before FP32 clamping.
+            raw_gate = a.to(x.dtype.element_ty).to(_tl.float32)
+            raw_up = b.to(x.dtype.element_ty).to(_tl.float32)
+            gate = _tl.minimum(raw_gate, 7.)
+            up = _tl.maximum(_tl.minimum(raw_up, 7.), -7.)
+            sigmoid = 1. / (1. + _tl.exp(-1.702 * gate))
+            activated = gate * sigmoid
+            mask = (rows[:, None] < stop) & (cols[None, :] < N)
+            pos = rows[:, None] * N + cols[None, :]
+            if BACKWARD:
+                dy = _tl.load(grad + pos, mask=mask, other=0.).to(_tl.float32)
+                derivative = sigmoid + 1.702 * gate * sigmoid * (1. - sigmoid)
+                paired = output + rows[:, None] * (2 * N) + cols[None, :]
+                _tl.store(paired, dy * _tl.where(raw_gate <= 7., derivative, 0.) * (up + 1.), mask=mask)
+                _tl.store(paired + N, dy * activated * ((raw_up >= -7.) & (raw_up <= 7.)), mask=mask)
+            else:
+                _tl.store(output + pos, activated * (up + 1.), mask=mask)
+
+
+def project_pair_swiglu7(rows, weight, ends, *, grad_hidden=None):
+    """Frozen grouped [gate | up] projection, or its recomputed activation VJP."""
+    if _triton is None:
+        _runtime()
+    if (_torch.is_grad_enabled() or not rows.is_cuda or rows.ndim != 2 or weight.ndim != 3
+            or rows.dtype not in (_torch.float16, _torch.bfloat16) or weight.dtype != rows.dtype
+            or weight.device != rows.device or weight.shape[1] != rows.shape[1] or weight.shape[2] % 2
+            or min(weight.shape) <= 0 or ends.shape != (weight.shape[0],) or ends.device != rows.device
+            or ends.dtype not in (_torch.int32, _torch.int64)):
+        raise ValueError("Expected frozen CUDA gate/up weights, matching rows and cumulative group ends.")
+    groups, k, twice_n = weight.shape
+    m, n = rows.shape[0], twice_n // 2
+    backward = grad_hidden is not None
+    if backward and (grad_hidden.shape != (m, n) or grad_hidden.device != rows.device
+                     or grad_hidden.dtype != rows.dtype):
+        raise ValueError("Invalid grouped SwiGLU7 upstream gradient.")
+    output = rows.new_empty((m, twice_n if backward else n))
+    with _torch.cuda.device(rows.device):
+        _torch._assert_async((ends[0] >= 0) & (ends[-1] == m) & (ends[1:] >= ends[:-1]).all(),
+                             "Invalid grouped SwiGLU7 offsets.")
+        if m:
+            _project_pair_kernel[(m // 32 + groups, _triton.cdiv(n, 64))](
+                rows.contiguous(), weight.contiguous(), ends.contiguous(),
+                grad_hidden.contiguous() if backward else rows, output,
+                m, k, n, groups, groups.bit_length(), backward, 32, 64, 32,
+                num_warps=4, num_stages=3,
+            )
+    return output
+
+
 def _paired_input(gate: Any, up: Any) -> bool:
     return gate.ndim == 2 and gate.stride() == up.stride() == (2 * gate.shape[1], 1)
 

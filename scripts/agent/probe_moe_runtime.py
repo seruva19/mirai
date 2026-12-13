@@ -462,6 +462,86 @@ def _calibrate_packed_windows(config, *, source, shard, backend, rows, boundarie
     }
 
 
+def benchmark_gate_up(device, *, directory, groups, inputs, hidden, tokens, warmup, iterations):
+    """Export one NF4 payload twice and isolate storage pairing from epilogue fusion."""
+    import os
+    from mirai.core.models.magi2_preview.grouped_moe import _SegmentedQuantizedExpertMlp
+    from mirai.core.models.magi2_preview.packed_experts import (
+        load_magi2_nf4_packed_state, save_magi2_nf4_packed_state,
+    )
+    from mirai.core.models.magi2_preview.quantized_experts import quantize_magi2_experts_in_place
+    from mirai.vendors.magi2_preview.model.magi2_preview import CoreMultiHeadMoE, CoreMultiHeadMoEConfig
+
+    if min(groups, inputs, hidden, iterations) < 1 or tokens < groups or warmup < 0:
+        raise ValueError("Invalid gate/up probe dimensions or iterations.")
+    config = CoreMultiHeadMoEConfig(
+        hidden_size=inputs, num_heads=1, num_experts=groups, top_k=1,
+        expert_intermediate_size=hidden, num_layers=1, params_dtype=torch.bfloat16,
+        score_func="sigmoid", route_norm=True, route_scale=4.9,
+    )
+
+    def model():
+        result = nn.Module()
+        result.mlp = nn.Module()
+        result.mlp.moe_mlp = CoreMultiHeadMoE(config).requires_grad_(False)
+        return result
+
+    directory.mkdir()
+    with torch.cuda.device(device), torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        generator = torch.Generator(device=device).manual_seed(19)
+        source = model().to(device)
+        layer = source.mlp.moe_mlp
+        for weight in (layer.W_gate, layer.W_up, layer.W_down):
+            weight.normal_(std=0.02, generator=generator)
+        quantize_magi2_experts_in_place(source)
+        paths = {key: save_magi2_nf4_packed_state(directory / key, source, fuse_gate_up=paired)
+                 for key, paired in (("separate", False), ("paired", True))}
+        del source, layer
+        rows = torch.randn(tokens, inputs, device=device, dtype=torch.bfloat16,
+                           generator=generator, requires_grad=True)
+        grad = torch.randn(tokens, inputs, device=device, dtype=rows.dtype, generator=generator)
+        ends = (torch.arange(1, groups + 1, device=device) * tokens // groups).int()
+        flag = "MIRAI_MAGI_FUSED_SWIGLU7"
+        previous = os.environ.get(flag)
+        reference = None
+        report = {}
+        try:
+            for name in ("separate", "paired", "kernel"):
+                path = paths["separate" if name == "separate" else "paired"]
+                os.environ[flag] = "1" if name == "kernel" else "0"
+                store = load_magi2_nf4_packed_state(
+                    path, model(), blocksize=64, range_read_backend="staged",
+                )["mlp.moe_mlp"]
+                with store._packed_range_reader.reader:
+                    store.set_expert_weight_access_policy(
+                        expert_weight_access="chunked_dequant", expert_dequant_chunk_size=min(groups, 4),
+                    )
+
+                    def step(store=store):
+                        output = _SegmentedQuantizedExpertMlp.apply(rows, ends, store, "bmm", "bmm", "triton")
+                        return output.detach(), torch.autograd.grad(output, rows, grad)[0]
+
+                    actual = step()
+                    if reference is None:
+                        reference = actual
+                    errors = {}
+                    for key, result, baseline in zip(("output", "dx"), actual, reference, strict=True):
+                        torch.testing.assert_close(result, baseline, atol=0.02, rtol=0.02)
+                        errors[key] = (result.float() - baseline.float()).abs().max().item()
+                    del actual
+                    report[name] = {
+                        "max_absolute_error": errors,
+                        "shard_bytes": sum(p.stat().st_size for p in path.glob("*.safetensors")),
+                        "forward_backward": _measure_operation(step, warmup=warmup, iterations=iterations, device=device),
+                    }
+        finally:
+            if previous is None:
+                os.environ.pop(flag, None)
+            else:
+                os.environ[flag] = previous
+        return report
+
+
 def benchmark_packed_expert_stream(
     device: torch.device,
     *,
@@ -1258,6 +1338,8 @@ def run_probe(device: torch.device) -> dict[str, float | int | bool]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--benchmark-gate-up-dir", type=Path,
+                        help="New directory for matched synthetic NF4 separate, paired and fused runs.")
     parser.add_argument("--benchmark-managed-bytes", type=int,
                         help="Standalone pinned vs managed first-read comparison, in bytes.")
     parser.add_argument("--device", default="cuda:0")
@@ -1296,6 +1378,12 @@ def main() -> int:
         default="quadratic_descending",
     )
     args = parser.parse_args()
+    if args.benchmark_gate_up_dir is not None and (
+        args.benchmark_managed_bytes is not None or args.packed_stream_probe_dir is not None
+        or args.benchmark_routed_layouts or args.benchmark_routed_gemm
+        or args.expert_transfer_profile_out or args.routed_gemm_warmup_cache
+    ):
+        parser.error("Run the gate/up comparison separately.")
     if args.benchmark_managed_bytes is not None and (
         args.packed_stream_probe_dir is not None or args.benchmark_routed_layouts
         or args.benchmark_routed_gemm or args.expert_transfer_profile_out or args.routed_gemm_warmup_cache
@@ -1353,6 +1441,14 @@ def main() -> int:
         lock_path=resolve_lease_lock_path(Path.cwd()),
         timeout_seconds=0.0,
     ):
+        if args.benchmark_gate_up_dir is not None:
+            comparison = benchmark_gate_up(
+                device, directory=args.benchmark_gate_up_dir, groups=args.benchmark_groups,
+                inputs=args.benchmark_k, hidden=args.benchmark_n, tokens=args.benchmark_tokens,
+                warmup=args.benchmark_warmup, iterations=args.benchmark_iterations,
+            )
+            print(json.dumps({"gate_up": comparison}, indent=2, sort_keys=True))
+            return 0
         if args.benchmark_managed_bytes is not None:
             comparison = benchmark_managed_pages(device, size_bytes=args.benchmark_managed_bytes,
                                                  warmup=args.benchmark_warmup, iterations=args.benchmark_iterations)

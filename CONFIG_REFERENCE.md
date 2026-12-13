@@ -8341,6 +8341,13 @@ provider must implement its exact activation forward and input gradients or
 reject the value. MAGI-2 implements fused FP32 SwiGLU7 clamping, sigmoid, and
 backward kernels without retaining extra FP32 activation state.
 
+Experimental `MIRAI_MAGI_FUSED_SWIGLU7=1` combines the two frozen
+projections and SwiGLU7 in one Triton kernel for paired gate/up files
+with the segmented MAGI-2 FP16/BF16 path and `moe_activation_backend="triton"`.
+Backward recomputes both projections and writes the paired activation
+gradients directly. This option takes precedence over concurrent down
+decoding. Disabled by default. Check numerical parity for the target shapes.
+
 ### `moe_batched_dequant`
 
 - **Type:** bool

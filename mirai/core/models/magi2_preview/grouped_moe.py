@@ -1500,6 +1500,12 @@ def _project_before_down(stream, rows, weight, offsets, backend, boundaries, mat
     return projected, down
 
 
+def _use_pair_kernel(store, rows, activation_backend):
+    return (os.getenv("MIRAI_MAGI_FUSED_SWIGLU7") == "1" and activation_backend == "triton"
+            and store.has_fused_gate_up and not torch.is_grad_enabled() and rows.is_cuda
+            and rows.dtype in (torch.float16, torch.bfloat16))
+
+
 def run_segmented_grouped_expert_mlp(
     x_sorted: torch.Tensor,
     offsets: torch.Tensor,
@@ -1511,6 +1517,7 @@ def run_segmented_grouped_expert_mlp(
     output_columns: int,
     activation_backend: str = "torch",
     fused_gate_up: bool = False,
+    pair_kernel: bool = False,
     segments: tuple[GroupedMMSegment, ...] | None = None,
     prefetch: Callable[[str, int, int], None] | None = None,
     borrow: Callable[[str, int, int], ContextManager[torch.Tensor]] | None = None,
@@ -1527,7 +1534,12 @@ def run_segmented_grouped_expert_mlp(
     def weight_lease(key, start, stop):
         return nullcontext(materialize(key, start, stop)) if borrow is None else borrow(key, start, stop)
 
-    stream = _projection_stream(schedule_store, x_sorted)
+    if pair_kernel:
+        from .triton_swiglu import project_pair_swiglu7
+
+        if not fused_gate_up:
+            raise ValueError("The projection kernel requires paired gate/up weights.")
+    stream = None if pair_kernel else _projection_stream(schedule_store, x_sorted)
 
     if segments is None:
         segments = (
@@ -1548,12 +1560,16 @@ def run_segmented_grouped_expert_mlp(
                 if prefetch is not None:
                     prefetch("W_down", start, stop)
                 _observe_projection(schedule_store, rows)
-                projected, ready = _project_before_down(
-                    stream, rows, weight, local_offsets, backend, local_boundaries,
-                    materialize, start, stop,
-                )
-                gate, up = projected.chunk(2, dim=-1)
-                del projected
+                if pair_kernel:
+                    hidden = project_pair_swiglu7(rows, weight, local_offsets)
+                    ready = None
+                else:
+                    projected, ready = _project_before_down(
+                        stream, rows, weight, local_offsets, backend, local_boundaries,
+                        materialize, start, stop,
+                    )
+                    gate, up = projected.chunk(2, dim=-1)
+                    del projected
             del weight
         else:
             with weight_lease("W_gate", start, stop) as weight:
@@ -1571,13 +1587,9 @@ def run_segmented_grouped_expert_mlp(
                 )
             del weight
 
-        hidden = _swiglu7_forward(
-            gate,
-            up,
-            output_dtype=rows.dtype,
-            backend=activation_backend,
-        )
-        del gate, up
+        if not pair_kernel:
+            hidden = _swiglu7_forward(gate, up, output_dtype=rows.dtype, backend=activation_backend)
+            del gate, up
 
         with (weight_lease("W_down", start, stop) if ready is None else nullcontext(ready)) as weight:
             if prefetch is not None and next_segment is not None:
@@ -2084,9 +2096,11 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
         segments = tuple(
             segment for segment, _ in _packed_group_segments(offsets, max_groups=span, boundaries=boundaries)
         )
+        ctx.pair_kernel = _use_pair_kernel(store, x_sorted, activation_backend)
         output = run_segmented_grouped_expert_mlp(
             x_sorted,
             offsets,
+            pair_kernel=ctx.pair_kernel,
             schedule_store=store,
             segments=segments,
             boundaries=boundaries[1:] if boundaries is not None else None,
@@ -2121,7 +2135,7 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
         x_sorted, offsets = ctx.saved_tensors
         store = ctx.store
         prefetch = _expert_projection_prefetch(store, x_sorted)
-        stream = _projection_stream(store, x_sorted)
+        stream = None if ctx.pair_kernel else _projection_stream(store, x_sorted)
 
         def materialize(key, start, stop):
             return store.materialize_segment(key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device)
@@ -2144,12 +2158,15 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                     if prefetch is not None:
                         prefetch("W_down", start, stop)
                     _observe_projection(store, rows)
-                    projected, ready = _project_before_down(
-                        stream, rows, w_gate_up, local_offsets, ctx.forward_backend, local_boundaries,
-                        materialize, start, stop,
-                    )
-                    gate, up = projected.chunk(2, dim=-1)
-                    del projected
+                    if ctx.pair_kernel:
+                        ready = None
+                    else:
+                        projected, ready = _project_before_down(
+                            stream, rows, w_gate_up, local_offsets, ctx.forward_backend, local_boundaries,
+                            materialize, start, stop,
+                        )
+                        gate, up = projected.chunk(2, dim=-1)
+                        del projected
                 else:
                     w_gate = gate_lease.enter_context(_expert_weight_lease(store, "W_gate", start, stop, rows))
                     if prefetch is not None:
@@ -2175,8 +2192,14 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                     )
                 del w_down, ready
                 if store.has_fused_gate_up:
-                    combined = _paired_swiglu7_backward(gate, up, grad_hidden, backend=ctx.activation_backend)
-                    del gate, up, grad_hidden
+                    if ctx.pair_kernel:
+                        from .triton_swiglu import project_pair_swiglu7
+
+                        combined = project_pair_swiglu7(rows, w_gate_up, local_offsets, grad_hidden=grad_hidden)
+                    else:
+                        combined = _paired_swiglu7_backward(gate, up, grad_hidden, backend=ctx.activation_backend)
+                        del gate, up
+                    del grad_hidden
                     grad_x = _grouped_linear_dx(
                         combined,
                         w_gate_up,
@@ -3174,6 +3197,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         return run_segmented_grouped_expert_mlp(
             x_sorted,
             offsets,
+            pair_kernel=_use_pair_kernel(store, x_sorted, self.activation_backend),
             schedule_store=store,
             boundaries=boundaries[1:] if boundaries is not None else None,
             materialize=lambda key, start, stop: store.materialize_segment(

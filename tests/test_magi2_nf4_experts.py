@@ -309,6 +309,62 @@ def test_memory_bounded_swiglu7_matches_reference_output_and_gradients() -> None
         assert torch.allclose(actual_grad, expected_grad, atol=0.0625, rtol=0.01)
 
 
+@_requires_nf4
+def test_gate_up_probe_compares_both_files_and_recomputed_kernel(tmp_path, monkeypatch):
+    import os
+    from scripts.agent import probe_moe_runtime as probe
+    from mirai.core.models.magi2_preview import triton_swiglu
+
+    calls = []
+    real = triton_swiglu.project_pair_swiglu7
+
+    def observe(*args, **kwargs):
+        calls.append("grad_hidden" in kwargs)
+        return real(*args, **kwargs)
+
+    def verify(step, **kwargs):
+        assert all(item.isfinite().all() for item in step())
+        return {}
+
+    monkeypatch.setattr(triton_swiglu, "project_pair_swiglu7", observe)
+    monkeypatch.setattr(probe, "_measure_operation", verify)
+    monkeypatch.setenv("MIRAI_MAGI_FUSED_SWIGLU7", "0")
+    report = probe.benchmark_gate_up(torch.device("cuda"), directory=tmp_path / "compare", groups=5,
+                                     inputs=256, hidden=256, tokens=173, warmup=0, iterations=1)
+    assert list(report) == ["separate", "paired", "kernel"]
+    assert all(r["shard_bytes"] > 0 for r in report.values())
+    assert calls == [False, False, True, True] * 2
+    assert os.environ["MIRAI_MAGI_FUSED_SWIGLU7"] == "0"
+
+
+@pytest.mark.skipif(not _CUDA, reason="requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("counts", [[0, 3, 0, 65, 33, 0], [32]])
+@torch.no_grad()
+def test_project_pair_swiglu7_matches_rounded_gemm_and_clamp_vjp(dtype, counts):
+    pytest.importorskip("triton")
+    from mirai.core.models.magi2_preview.triton_swiglu import project_pair_swiglu7
+
+    torch.manual_seed(27)
+    rows = torch.randn(sum(counts), 35, device="cuda", dtype=dtype)
+    weight = torch.randn(len(counts), 35, 134, device="cuda", dtype=dtype)
+    # Exactly representable endpoints distinguish inclusive clamp derivatives.
+    rows[:, 0] = 1
+    for offset in (0, 67):
+        weight[:, :, offset:offset + 4] = 0
+        weight[:, 0, offset:offset + 4] = rows.new_tensor([-8, -7, 7, 8])
+    ends = torch.tensor(counts, device="cuda").cumsum(0)
+    projected = torch.cat([x @ w for x, w in zip(rows.split(counts), weight, strict=True)])
+    gate, up = projected.chunk(2, dim=-1)
+    grad = torch.randn_like(gate)
+    expected = triton_swiglu7(gate, up, output_dtype=dtype)
+    pair = torch.cat(triton_swiglu7_backward(gate, up, grad), dim=-1)
+    actual = project_pair_swiglu7(rows, weight, ends)
+    actual_pair = project_pair_swiglu7(rows, weight, ends, grad_hidden=grad)
+    torch.testing.assert_close(actual, expected, atol=0.01, rtol=0.01)
+    torch.testing.assert_close(actual_pair, pair, atol=0.01, rtol=0.01)
+
+
 @pytest.mark.skipif(not _CUDA, reason="requires CUDA")
 def test_triton_swiglu7_matches_reference_output_and_gradients() -> None:
     pytest.importorskip("triton")
