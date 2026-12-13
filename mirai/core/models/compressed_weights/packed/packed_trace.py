@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field as data_field
+from dataclasses import dataclass, field as data_field, replace
 from itertools import count
 from typing import Any, Iterator, Sequence
 from weakref import WeakKeyDictionary
@@ -334,13 +334,14 @@ def capture_packed_traffic(
                 overflow = "max_rows"
             raise OverflowError("Packed traffic trace exceeds max_rows.")
         remaining -= len(keys) * len(indices)
-        sizes, local = [], {}
+        sizes, local, counts = [], {}, []
         for key in keys:
             region = reader._region(key)
             epoch = reader._cache_epoch
             local[region.shard] = shards.setdefault((epoch, region.shard), len(shards))
             sizes.append((fields.setdefault((epoch, key), len(fields)), region.nbytes // max(1, region.shape[0])))
-        demand = PackedDemand(tuple(sizes), reader._normalize_indices(keys[0], indices))
+            counts.append(region.shape[0])
+        demand = PackedDemand(tuple(sizes), reader._normalize_indices(keys[0], indices), tuple(counts))
         phase, layer, microbatch, route_id = origin or _phase.get()
         record = PackedRequest(
             len(records), phase, layer, microbatch, demand, time.perf_counter_ns(), prefetch=origin is not None,
@@ -686,6 +687,7 @@ class PackedDemand:
 
     fields: tuple[tuple[int, int], ...]  # (field, bytes per row)
     rows: tuple[int, ...]
+    field_rows: tuple[int, ...] = ()
 
 
 @contextmanager
@@ -728,11 +730,13 @@ def capture_packed_demand(*, max_rows: int) -> Iterator[list[PackedDemand]]:
         if remaining < 0:
             raise OverflowError("Packed demand trace exceeds max_rows.")
         sizes = []
+        counts = []
         for key in keys:
             region = reader._region(key)
             field = fields.setdefault((reader._cache_epoch, key), len(fields))
             sizes.append((field, region.nbytes // max(1, region.shape[0])))
-        records.append(PackedDemand(tuple(sizes), reader._normalize_indices(keys[0], indices)))
+            counts.append(region.shape[0])
+        records.append(PackedDemand(tuple(sizes), reader._normalize_indices(keys[0], indices), tuple(counts)))
 
     def observe(reader, keys, indices):
         with lock:
@@ -754,6 +758,9 @@ class ReplayPlan:
     segment_bytes: int = 32 << 20
     staging_capacity: int | None = None
     link_batch_ms: float = 0.0
+    disk_busy_ms: tuple[tuple[float, float], ...] = ()
+    link_busy_ms: tuple[tuple[float, float], ...] = ()
+    full_scan: bool = False
 
     def __post_init__(self):
         for value in (self.host_bytes, self.device_bytes, self.lookahead, self.segment_bytes):
@@ -769,6 +776,33 @@ class ReplayPlan:
         for cost in (self.disk_request_ms, self.link_batch_ms):
             if not math.isfinite(cost) or cost < 0:
                 raise ValueError("Request cost must be finite and non-negative.")
+        if type(self.full_scan) is not bool:
+            raise ValueError("full_scan must be a boolean.")
+        for intervals in (self.disk_busy_ms, self.link_busy_ms):
+            previous = 0.0
+            for start, end in intervals:
+                if not previous <= start < end or not math.isfinite(end):
+                    raise ValueError("Busy intervals must be finite, ordered, nonnegative and disjoint.")
+                previous = end
+
+
+class _ReplayLane:
+    """Pause transfer service during measured intervals occupied by other work."""
+
+    def __init__(self, intervals):
+        self.intervals = deque(intervals)
+        self.end = 0.0
+        self.blocked = 0.0
+
+    def submit(self, release, duration):
+        start = max(self.end, release)
+        self.end = start + duration
+        while self.intervals and self.intervals[0][0] < self.end:
+            left, right = self.intervals.popleft()
+            delay = max(0.0, right - max(left, start))
+            self.end += delay
+            self.blocked += delay
+        return self.end
 
 
 class _Tier:
@@ -838,6 +872,8 @@ class ReplayEstimate:
     late_link_bytes: int
     staging_delays: int = 0
     link_batches: int = 0
+    disk_blocked_ms: float = 0.0
+    link_blocked_ms: float = 0.0
 
 
 class _StagingOverflow(ValueError):
@@ -859,10 +895,18 @@ def replay_packed_demand(
         raise ValueError("Supply a finite non-negative compute duration per request.")
     future = defaultdict(deque)
     sizes = {}
+    field_counts = {}
     requested = shared = 0
     previous = set()
     for i, record in enumerate(trace):
         current = set()
+        if plan.full_scan:
+            if len(record.field_rows) != len(record.fields):
+                raise ValueError("Full scans require the physical row count of each field.")
+            for (field, _), count in zip(record.fields, record.field_rows, strict=True):
+                if (type(count) is not int or count < 0 or field_counts.setdefault(field, count) != count
+                        or any(row < 0 or row >= count for row in record.rows)):
+                    raise ValueError("Inconsistent physical row count for full scan.")
         for field, size in record.fields:
             if size <= 0 or sizes.setdefault(field, size) != size:
                 raise ValueError("Each field must have a fixed positive row size.")
@@ -890,13 +934,16 @@ def replay_packed_demand(
     device = _Tier(plan.device_bytes, future, plan.policy, sizes, plan.link_bytes_per_ms)
     on_time = 0
     disk_bytes = link_bytes = requests = 0
-    disk_end = link_end = stalls = worst = 0.0
+    disk_lane = _ReplayLane(plan.disk_busy_ms)
+    link_lane = _ReplayLane(plan.link_busy_ms)
+    stalls = worst = 0.0
     ends = [0.0]
     for i, record in enumerate(trace):
         disk = link = count = 0
         for field, size in dict(record.fields).items():
             last = None
             extent = 0
+            scanned = False
             for row in sorted(set(record.rows)):
                 key = field, row
                 future[key].popleft()
@@ -904,12 +951,19 @@ def replay_packed_demand(
                     continue
                 link += size
                 if not host.hit(key):
-                    disk += size
-                    if last is None or row != last + 1:
-                        extent = 0
-                    count += (extent + size + plan.segment_bytes - 1) // plan.segment_bytes - bool(extent)
-                    extent = (extent + size) % plan.segment_bytes
-                    last = row
+                    if plan.full_scan:
+                        if not scanned:
+                            volume = size * field_counts[field]
+                            disk += volume
+                            count += (volume + plan.segment_bytes - 1) // plan.segment_bytes
+                            scanned = True
+                    else:
+                        disk += size
+                        if last is None or row != last + 1:
+                            extent = 0
+                        count += (extent + size + plan.segment_bytes - 1) // plan.segment_bytes - bool(extent)
+                        extent = (extent + size) % plan.segment_bytes
+                        last = row
                     if size <= plan.host_bytes:
                         host.admit(key, size)
                 if size <= plan.device_bytes:
@@ -932,12 +986,10 @@ def replay_packed_demand(
         requests += count
         ready = release
         if disk:
-            disk_end = max(disk_end, release) + disk / plan.disk_bytes_per_ms + count * plan.disk_request_ms
-            ready = disk_end
+            ready = disk_lane.submit(release, disk / plan.disk_bytes_per_ms + count * plan.disk_request_ms)
         if link:
             link_batches += 1
-            link_end = max(link_end, ready) + link / plan.link_bytes_per_ms + plan.link_batch_ms
-            ready = link_end
+            ready = link_lane.submit(ready, link / plan.link_bytes_per_ms + plan.link_batch_ms)
         pause = max(0.0, ready - ends[-1])
         if not pause:
             on_time += link
@@ -950,7 +1002,49 @@ def replay_packed_demand(
         link_bytes / plan.link_bytes_per_ms + link_batches * plan.link_batch_ms,
         stalls, ends[-1], worst, shared, peak_staging, peak_live,
         on_time, link_bytes - on_time, staging_delays, link_batches,
+        disk_lane.blocked, link_lane.blocked,
     )
+
+
+@dataclass(frozen=True)
+class ReplayComparison:
+    demand_only: ReplayEstimate
+    configured: ReplayEstimate
+    full_scan: ReplayEstimate
+    known_addresses: ReplayEstimate
+    relaxed_minimum_ms: float
+
+
+def compare_replay_schedules(
+    trace: Sequence[PackedDemand], compute_ms: Sequence[float], plan: ReplayPlan,
+) -> ReplayComparison:
+    """Compare address and timing controls with a lower bound for any cold schedule.
+
+    Every distinct row in a prefix must have crossed both lanes by the
+    corresponding compute start. Allow both lanes to begin at time zero,
+    dropping dependencies, request overhead, staging limits and evictions only
+    for this bound. No claim is made that a real scheduler can attain it.
+    """
+    configured = replay_packed_demand(trace, compute_ms, plan)
+    demand_only = replay_packed_demand(trace, compute_ms, replace(plan, lookahead=0, full_scan=False))
+    scan = replay_packed_demand(trace, compute_ms, replace(plan, full_scan=True))
+    known = replay_packed_demand(trace, compute_ms, replace(plan, lookahead=len(trace), full_scan=False))
+    disk = _ReplayLane(plan.disk_busy_ms)
+    link = _ReplayLane(plan.link_busy_ms)
+    seen = set()
+    minimum = 0.0
+    for record, duration in zip(trace, compute_ms, strict=True):
+        extra = 0
+        for field, size in record.fields:
+            for row in record.rows:
+                if (field, row) not in seen:
+                    seen.add((field, row))
+                    extra += size
+        if extra:
+            disk.submit(0, extra / plan.disk_bytes_per_ms)
+            link.submit(0, extra / plan.link_bytes_per_ms)
+        minimum = max(minimum, disk.end, link.end) + duration
+    return ReplayComparison(demand_only, configured, scan, known, minimum)
 
 
 def choose_replay_plan(

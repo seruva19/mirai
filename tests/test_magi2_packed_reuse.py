@@ -234,6 +234,7 @@ def test_packed_demand_capture_is_bounded_and_replay_prices_both_lanes(tmp_path)
             consume([0])
         consume([3])
     assert len(trace) == 3 and "private_field" not in repr(trace)
+    assert all(record.field_rows == (4,) for record in trace)
     times = [8, 8, 8]
     cold = ReplayPlan(0, 0, 16, 16)
     base = replay_packed_demand(trace, times, cold)
@@ -279,6 +280,57 @@ def test_staging_pressure_delays_only_the_batches_that_do_not_fit():
         replace(plan, staging_capacity=-1)
     with pytest.raises(ValueError, match="Request cost"):
         replace(plan, link_batch_ms=float("nan"))
+
+
+def test_replay_controls_account_for_competing_disk_and_link_work():
+    from dataclasses import replace
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        PackedDemand, ReplayPlan, compare_replay_schedules, replay_packed_demand,
+    )
+
+    trace = [PackedDemand(((0, 8),), ids, (8,)) for ids in ((0, 4), (2,))]
+    plan = ReplayPlan(0, 0, 8, 8, lookahead=1, segment_bytes=16, staging_capacity=24,
+                      disk_busy_ms=((1, 3), (3, 4)), link_busy_ms=((4, 6),))
+    result = compare_replay_schedules(trace, [5, 1], plan)
+    assert result.configured.disk_blocked_ms == 3
+    assert result.configured.link_blocked_ms == 1
+    assert result.configured.disk_ms == result.configured.link_ms == 3
+    assert result.configured.total_ms == 14
+    assert result.demand_only.total_ms == 16
+    assert result.known_addresses == result.configured
+    assert result.relaxed_minimum_ms == 11
+    assert result.full_scan.total_ms == 21
+    assert (result.full_scan.disk_requests, result.full_scan.disk_bytes, result.full_scan.link_bytes) == (8, 128, 24)
+    limited = compare_replay_schedules(trace, [5, 1], replace(plan, staging_capacity=16))
+    assert limited.known_addresses.total_ms == limited.demand_only.total_ms
+    cached = compare_replay_schedules(trace[:1] * 2, [5, 1], replace(plan, host_bytes=16, staging_capacity=32))
+    assert cached.full_scan.disk_bytes == 64
+    assert cached.full_scan.link_bytes == 32
+    for bad in (((-1, 2),), ((1, 1),), ((1, 4), (3, 6)), ((0, float("inf")),)):
+        with pytest.raises(ValueError, match="Busy intervals"):
+            replace(plan, disk_busy_ms=bad)
+    for bad in ((), (3,), (10, 4)):
+        with pytest.raises(ValueError, match="physical row count"):
+            replay_packed_demand([replace(trace[0], field_rows=bad)], [1], replace(plan, full_scan=True))
+
+
+def test_replay_schedule_bound_survives_cache_churn_and_busy_intervals():
+    import random
+    from mirai.core.models.compressed_weights.packed.packed_trace import (
+        PackedDemand, ReplayPlan, compare_replay_schedules,
+    )
+
+    rng = random.Random(42)
+    for _ in range(60):
+        trace = [PackedDemand(((0, 8), (1, 4)), tuple(rng.choices(range(6), k=3)), (6, 6)) for _ in range(12)]
+        plan = ReplayPlan(rng.randrange(64), rng.randrange(64), 8, 16, lookahead=rng.randrange(4),
+                          policy=rng.choice(("lru", "value", "next_use")), staging_capacity=48,
+                          disk_busy_ms=((0, 1), (6, 10)), link_busy_ms=((2, 4), (10, 14)))
+        result = compare_replay_schedules(trace, [rng.randrange(6) for _ in trace], plan)
+        assert result.relaxed_minimum_ms <= result.known_addresses.total_ms
+        assert result.known_addresses.total_ms <= result.configured.total_ms <= result.demand_only.total_ms
+        assert result.configured.disk_bytes <= result.full_scan.disk_bytes
+        assert result.configured.total_ms <= result.full_scan.total_ms
 
 
 def test_offline_value_policy_prefers_more_saved_requests_per_byte():

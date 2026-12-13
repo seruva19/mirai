@@ -1037,9 +1037,22 @@ call) and candidate `ReplayPlan` objects to `choose_replay_plan` with
 `staging_bytes` and an optional `max_pause_ms`. Supply calibrated disk and
 link bytes per millisecond. Each plan models serial disk and link lanes,
 an initially empty pair of row caches, and ideal lookahead in units of
-calls. The staging limit covers the rolling sum of link payloads. Allocator
-overhead, contention, packing kernels and reader-specific bypasses are
-excluded. These estimates do not change runtime settings.
+calls. The staging limit covers the rolling sum of link payloads. Set
+`disk_busy_ms` and `link_busy_ms` to ordered, disjoint pairs of start and
+end times in milliseconds from trace start. Each interval pauses the lane
+while competing work occupies its full bandwidth. Blocked time is reported
+separately from transfer service. Partial contention, allocator overhead,
+packing kernels and reader-specific bypasses are excluded.
+
+`compare_replay_schedules(trace, compute_ms, plan)` compares demand-only,
+configured lookahead, full scans and known future addresses under the same
+staging limit. Full scans charge one sequential read of each field with a
+miss per call. Only demanded rows enter the caches and cross the link.
+Captured records include physical row counts for this comparison. The
+relaxed minimum allows simultaneous disk and link service from time zero,
+with no request overhead or evictions. It bounds the time needed to supply
+each prefix of the trace and may be unattainable. These estimates do not
+change runtime settings.
 
 Use `policy="lru"` for recency, `"next_use"` for future distance or
 `"value"` to rank by remaining uses times estimated service time per byte.
