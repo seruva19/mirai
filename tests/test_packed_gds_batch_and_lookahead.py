@@ -1671,8 +1671,58 @@ def test_replica_extents_overlap_and_preserve_order(tmp_path, monkeypatch, cache
         assert snap["replica_inflight_bytes"] == 0
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows IOCP")
+def test_windows_iocp_wave_order_and_cancellation(tmp_path, monkeypatch):
+    import mmap
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import DirectPackedShardReader
+    from mirai.core.models.compressed_weights.packed.packed_stream_windows import WindowsDirectFile
+
+    path = tmp_path / "aligned.safetensors"
+    save_safetensors_with_storage_alignment(
+        save_file, {"w": torch.arange(4096, dtype=torch.int32)}, path, metadata=None, alignment_bytes=4096,
+    )
+    raw = path.read_bytes()
+    monkeypatch.setenv("MIRAI_PACKED_IOCP_DEPTH", "65")
+    with pytest.raises(ValueError, match="IOCP_DEPTH"):
+        WindowsDirectFile(path)
+    monkeypatch.setenv("MIRAI_PACKED_IOCP_DEPTH", "3")
+    reader = DirectPackedShardReader(path, persistent_wave_arena=True, zero_copy_reads=True)
+    file = reader._windows_file
+    try:
+        targets = [memoryview(bytearray(n)) for n in (15, 70, 5, 23)]
+        offsets = [8193, 4095, 17, 8194]
+        requests = list(zip(targets, offsets, strict=True))
+        assert reader.readinto_batch(requests) == [4096, 8192, 4096, 4096]
+        for target, offset in requests:
+            assert target == raw[offset:offset + len(target)]
+        assert reader.read_bytes == 5 * 4096
+        with mmap.mmap(-1, 8192) as buf, memoryview(buf) as view:
+            first, second = view[:4096], view[4096:]
+            try:
+                assert reader.readinto_batch([(first, 8192), (second, 4096)]) == [4096, 4096]
+                assert reader.zero_copy_bytes == 8192
+                assert first == raw[8192:12288] and second == raw[4096:8192]
+                assert reader.readinto_batch([(second, 4096), (second, 8192)]) == [4096, 4096]
+                assert second == raw[8192:12288]
+                with mock.patch.object(file, "_cancel", wraps=file._cancel) as cancel:
+                    with pytest.raises(OSError):
+                        file.read_wave([(first, 0), (second, 1)])
+                    cancel.assert_called_once()
+                assert file.read_wave([(second, 4096)]) == [4096]
+                assert second == raw[4096:8192]
+            finally:
+                first.release()
+                second.release()
+    finally:
+        reader.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        file.read_wave([(targets[0], 0)])
+
+
+@pytest.mark.parametrize("depth", [0, 4])
 @pytest.mark.skipif(sys.platform != "win32" or not torch.cuda.is_available(), reason="requires Windows CUDA")
-def test_replica_windows_direct_pinned_reads(tmp_path):
+def test_replica_windows_direct_pinned_reads(tmp_path, monkeypatch, depth):
+    monkeypatch.setenv("MIRAI_PACKED_IOCP_DEPTH", str(depth))
     index, _, weight = _striped_source(tmp_path, aligned=True)
     with StreamingPackedTensorMapping(
         index, backend="direct_io", zero_copy_reads=True, staging_capacity_bytes=3 * 524288,

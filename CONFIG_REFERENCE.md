@@ -7283,6 +7283,12 @@ with `cache_compacted_bytes` and monitor the live count `cache_shared_rows`.
 `direct_io` opens 4 KiB-aligned exports with Linux `O_DIRECT` and `preadv`
 or Windows `FILE_FLAG_NO_BUFFERING` and positional `ReadFile` on a synchronous
 read-only handle. Packed workers perform the reads into aligned host memory.
+On Windows, experimental `MIRAI_PACKED_IOCP_DEPTH` (0 by default, 1–64
+to enable) selects overlapped ReadFile with a private completion port per
+shard. Each wave drains before returning its buffers, including on failure.
+Overlapping destinations and waves needing more than 32 MiB of scratch
+use sequential reads. Compare direct read bytes, CPU, peak pinned memory,
+queue latency and step time against depth zero on the same aligned export.
 Unsupported platforms, unaligned artifacts,
 and failed direct reads raise an error.
 The reader reports aligned bytes as `direct_io_read_bytes` and bytes read

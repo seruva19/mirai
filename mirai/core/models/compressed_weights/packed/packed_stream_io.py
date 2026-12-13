@@ -14,7 +14,7 @@ import time
 from bisect import bisect_right
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1392,7 +1392,47 @@ class DirectPackedShardReader:
     ) -> list[int]:
         if priority not in {"high", "low"}:
             raise ValueError("Packed batch read priority must be 'high' or 'low'.")
+        depth = getattr(getattr(self, "_windows_file", None), "depth", 0)
+        if depth and len(requests) > 1:
+            results = []
+            for start in range(0, len(requests), depth):
+                results.extend(self._windows_wave(requests[start:start + depth]))
+            return results
         return [int(self.readinto(buffer, offset)) for buffer, offset in requests]
+
+    def _windows_wave(self, requests):
+        from .packed_storage_alignment import plan_aligned_read
+
+        targets = [buffer.cast("B") for buffer, _ in requests]
+        if not all(targets):
+            return [self.readinto(buffer, offset) for buffer, offset in requests]
+        ranges = sorted((buffer_address(t), len(t)) for t in targets)
+        if any(a + size > b for (a, size), (b, _) in zip(ranges, ranges[1:])):
+            # Overlapping destinations have sequential last-writer semantics.
+            return [self.readinto(buffer, offset) for buffer, offset in requests]
+        alignment = self.alignment.alignment_bytes
+        windows = [plan_aligned_read(offset=offset, nbytes=buffer.nbytes, file_size=self.alignment.file_size,
+                                     alignment_bytes=alignment) for buffer, offset in requests]
+        direct = [self._zero_copy_reads and not w.payload_offset and w.read_bytes == len(target)
+                  and is_aligned_buffer(target, alignment) for w, target in zip(windows, targets, strict=True)]
+        sizes = [w.read_bytes for w, use in zip(windows, direct, strict=True) if not use]
+        if sum(sizes) > 32 << 20:
+            return [self.readinto(buffer, offset) for buffer, offset in requests]
+        with self._scratch_wave(sizes) if sizes else nullcontext([]) as buffers:
+            scratch = iter(buffers)
+            reads = [(target if use else next(scratch)[0], w.file_offset)
+                     for target, use, w in zip(targets, direct, windows, strict=True)]
+            counts = self._windows_file.read_wave(reads)
+            for (source, _), target, use, w in zip(reads, targets, direct, windows, strict=True):
+                if use:
+                    self._record_zero_copy(len(target))
+                else:
+                    target[:] = source[w.payload_offset:w.payload_offset + len(target)]
+                    if self._zero_copy_reads:
+                        with self._count_lock:
+                            self.zero_copy_fallbacks += 1
+            self._record_read(sum(counts))
+            return counts
 
     def _read_aligned(self, buffer: memoryview, offset: int) -> int:
         if getattr(self, "_windows_file", None) is not None:
