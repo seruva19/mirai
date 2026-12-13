@@ -41,11 +41,13 @@ def _kernels():
         block = tl.program_id(0)
         slot = block * B + tl.arange(0, B)
         expert = tl.load(Indices + slot, mask=slot < S, other=0)
-        # Bin E counts invalid input; padded lanes lie outside the histogram.
-        expert = tl.where(slot < S, tl.where((expert >= 0) & (expert < E), expert, E), H)
+        # Some histogram implementations wrap an out-of-range bin into bin zero.
+        # Count padding in the valid sentinel bin, then remove only padded lanes.
+        expert = tl.where((slot < S) & (expert >= 0) & (expert < E), expert, E)
         hist = tl.histogram(expert.to(tl.int32), H)
         cumulative = tl.cumsum(hist, axis=0)
         e = tl.arange(0, H)
+        cumulative -= tl.where(e == E, tl.maximum((block + 1) * B - S, 0), 0)
         tl.store(Prefix + e * NB + block, cumulative, mask=e <= E)
 
     @triton.jit

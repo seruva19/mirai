@@ -501,6 +501,27 @@ class CountingSortDispatchTests(unittest.TestCase):
             counting_sort_blocks(3072, 1048576)
 
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA required")
+    def test_counting_sort_partial_histogram_excludes_padding_but_counts_bad_ids(self):
+        from mirai.core.models.compressed_weights.execution.counting_sort_triton import (
+            BLOCK_SLOTS, _kernels, counting_sort_blocks,
+        )
+
+        if torch.cuda.get_device_capability() < (8, 0):
+            self.skipTest("counting sort requires SM80+")
+        triton, histogram, _, _ = _kernels()
+        for experts, slots in ((1, 3), (19, 1036), (31, 129), (32, 127), (3072, 514)):
+            ids = torch.arange(slots) % experts
+            ids[-2:] = torch.tensor([-1, experts])
+            blocks = counting_sort_blocks(experts, slots)
+            prefix = torch.empty((experts + 1, blocks), device="cuda", dtype=torch.int32)
+            histogram[(blocks,)](ids.cuda(), prefix, slots, experts, blocks, BLOCK_SLOTS,
+                                 triton.next_power_of_2(experts + 1))
+            ids[-2:] = experts
+            expected = torch.stack([torch.bincount(group, minlength=experts + 1).cumsum(0)
+                                    for group in ids.split(BLOCK_SLOTS)], 1)
+            torch.testing.assert_close(prefix.cpu(), expected.int(), rtol=0, atol=0)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA required")
     def test_counting_sort_gpu_metadata_gradients_and_no_stream_sync(self) -> None:
         from mirai.core.models.compressed_weights.execution.dispatch_preprocess import build_dispatch_plan
 
