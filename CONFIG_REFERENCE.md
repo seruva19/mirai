@@ -6748,7 +6748,25 @@ differ; this is not a bitwise placement-invariance guarantee.
 
 - **Type:** string path
 - **Default:** `""`
-- **Allowed / range:** empty with `static_tokens`; a `mirai.hetero_expert_profile.v1` JSON file with `roofline`
+- **Allowed / range:** empty with `static_tokens`, a `mirai.hetero_expert_profile.v1` or `mirai.hetero_expert_profile.v2` JSON file with `roofline`
+
+For training, add `--training-lora-rank N` to the calibration command below.
+Use the configured adapter rank (1 to 256) or 0 without an adapter. This
+produces v2 and adds `training_lora_rank` and `training_seconds`. Each
+`[rows, CPU seconds, GPU seconds]` entry compares synchronized wall-clock
+medians on identical BF16 inputs with host FP8 weights. The two placements
+alternate order. Both include activation and weight transfers as needed,
+an upstream low-rank projection when enabled, a single routed slot, FP32
+combination, loss, input, score and adapter gradients. The probe uses one
+expert in RAM. It excludes SSD misses and optimizer work.
+
+With v2, CPU execution requires a strictly faster measured CPU time at
+the exact group row count and all six FP8 fields in the host cache at
+placement. Other groups stay on GPU. The ordinary roofline search can
+further restrict CPU placement. Use unrotated FP8, torch activation and
+`bmm` for both forward and input gradients. Routed expert LoRA and the
+native inference-only CPU library are unsupported. Confirm end-to-end
+step time and quality on the intended dataset before enabling this policy.
 
 Loads one bounded, fixed-shape profile per policy configuration. Fields are
 `schema`, `gpu_name`, `cpu_name`, `expert_format`, `cpu_backend`, `cpu_threads`,

@@ -17,6 +17,7 @@ from mirai.core.models.compressed_weights.quantization.blockwise_fp8 import (
 )
 from mirai.core.moe.runtime.hetero_cpu_gpu_balance import (
     HeteroExpertProfile,
+    TrainingExpertProfile,
     canonical_slot_reduce,
     hetero_checkpoint_source,
     load_hetero_expert_profile,
@@ -62,7 +63,7 @@ def _write_fp8_checkpoint_fixture(path, *, invalid_scales=False, second_code=2):
     return manifest
 
 
-def _bound_checkpoint_pipeline(path):
+def _bound_checkpoint_pipeline(path, *, cache_bytes=0):
     from mirai.core.models.magi2_preview.packed_experts import load_magi2_nf4_packed_state
     from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
     from mirai.vendors.magi2_preview.model.magi2_preview import CoreMultiHeadMoE, CoreMultiHeadMoEConfig
@@ -75,7 +76,7 @@ def _bound_checkpoint_pipeline(path):
     transformer.block = torch.nn.Module()
     transformer.block.moe = layer
     stores = load_magi2_nf4_packed_state(path, transformer, blocksize=64, quant_format="fp8",
-                                         range_read_backend="staged")
+                                         range_read_backend="staged", stream_cache_bytes=cache_bytes)
     pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.transformer = transformer
@@ -297,6 +298,130 @@ def test_calibration_rejects_gpu_without_bf16_support(tmp_path, monkeypatch):
                      max_fit_relative_error=1.0, device="cuda:0", output=tmp_path / "profile.json")
     with pytest.raises(ValueError, match="SM80"):
         calibration.calibrate(args)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_training_placement_skips_missing_scale_and_rechecks_after_invalidation(tmp_path, device, monkeypatch):
+    from mirai.core.models.magi2_preview import grouped_moe
+
+    path = tmp_path / "weights"
+    _write_fp8_checkpoint_fixture(path)
+    pipeline, _ = _bound_checkpoint_pipeline(path, cache_bytes=4096)
+    store = pipeline._expert_stores["block.moe"]
+    view = store._packed_range_reader
+    data = asdict(profile())
+    del data["schema"]
+    measured = TrainingExpertProfile(**data, training_lora_rank=0, training_seconds=[(1, 0.1, 0.2)])
+    rows = torch.randn(4, 4, device=device, dtype=torch.bfloat16, requires_grad=True)
+    offsets = torch.tensor([1, 4], device=device, dtype=torch.int32)
+    submitted = []
+    executor = grouped_moe._cold_expert_executor()
+    submit = executor.submit
+
+    def observe(*args, **kwargs):
+        submitted.append(True)
+        return submit(*args, **kwargs)
+
+    def run():
+        out = grouped_moe._hybrid_expert_features(
+            rows, offsets, store, cpu_max_tokens=0, forward_backend="bmm", dx_backend="bmm",
+            activation_backend="torch", roofline_profile=measured,
+        )
+        return out, torch.autograd.grad(out.sum(), rows)[0]
+
+    monkeypatch.setattr(executor, "submit", observe)
+    with view.reader as reader:
+        for field in view:
+            if field != "W_gate_scales":
+                view.get_slices_to_device(field, [0], device="cpu")
+        expected = run()
+        assert not submitted
+        actual = run()
+        assert submitted == [True]
+        torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.01)
+        reader.invalidate_cache()
+        run()
+        assert submitted == [True]
+
+
+def test_training_profile_rejects_mismatched_adapter_rank_in_both_orders(tmp_path):
+    from types import SimpleNamespace
+
+    path = tmp_path / "weights"
+    _write_fp8_checkpoint_fixture(path)
+    pipeline, _ = _bound_checkpoint_pipeline(path, cache_bytes=4096)
+    data = asdict(profile())
+    del data["schema"]
+    measured = TrainingExpertProfile(**data, training_lora_rank=4, training_seconds=[(1, 0.1, 0.2)])
+    filename = tmp_path / "profile.json"
+    filename.write_text(json.dumps(asdict(measured)), encoding="utf-8")
+    with pipeline._expert_stores["block.moe"]._packed_range_reader.reader:
+        pipeline._cpu_roofline_profile = measured
+        with pytest.raises(ValueError, match="training profile rank"):
+            pipeline.set_adapter_config(SimpleNamespace(rank=2))
+        pipeline._cpu_roofline_profile = None
+        pipeline._configured_lora_rank = 2
+        with pytest.raises(ValueError, match="training profile rank"):
+            pipeline.configure_moe_optimization_policy(_roofline_policy(filename))
+
+
+def test_training_comparisons_alternate_order_and_ignore_warmup(monkeypatch):
+    from scripts.agent import calibrate_hetero_experts as calibration
+
+    calls = []
+    monkeypatch.setattr(calibration, "_training_pair", lambda *args: calls.append)
+    timestamps = iter((0, 0, 1, 3, 4, 5, 6, 9, 11, 15))
+    with monkeypatch.context() as timing:
+        timing.setattr(calibration.time, "perf_counter", lambda: next(timestamps))
+        result = calibration._training_comparisons(None, torch.device("cpu"), [4], 4, 2, None, 1, 2)
+    assert calls == [False, True, True, False, False, True]
+    assert result == ((4, 3.0, 2.0),)
+
+
+def test_training_placement_requires_a_local_exact_row_win(tmp_path):
+    data = asdict(profile())
+    del data["schema"]
+    measured = TrainingExpertProfile(**data, training_lora_rank=8, training_seconds=[
+        [1, 0.4, 0.5], [2, 0.5, 0.5], [4, 0.7, 0.6],
+    ])
+    path = tmp_path / "training.json"
+    path.write_text(json.dumps(asdict(measured)), encoding="utf-8")
+    assert load_hetero_expert_profile(path) == measured
+    counts = (1, 1, 2, 3, 4, 1)
+    cached = (False, False, False, False, False, True)
+    assert not plan_hetero_experts(counts, cached, measured).cpu
+    placement = plan_hetero_experts(counts, cached, measured, host_ready=frozenset({0, 2, 3, 4, 5}))
+    assert placement.cpu == (0,)
+    assert placement.cached_gpu == (5,)
+    assert set(placement.transferred_gpu) == {1, 2, 3, 4}
+    for bad in ([], [[1, 0, 1]], [[1, 1, float("nan")]], [[2, 1, 1], [1, 1, 1]], [[1, 1]]):
+        with pytest.raises(ValueError):
+            replace(measured, training_seconds=bad)
+    with pytest.raises(ValueError):
+        replace(measured, training_lora_rank=True)
+    with pytest.raises(ValueError):
+        replace(measured, cpu_backend="avx512_fp8")
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_training_calibration_uses_same_weights_and_adapter_gradients(device, rank):
+    from mirai.core.models.magi2_preview.quantized_experts import Magi2PackedExpertStore
+    from scripts.agent.calibrate_hetero_experts import _training_pair
+
+    generator = torch.Generator().manual_seed(7)
+    with torch.inference_mode():
+        store = Magi2PackedExpertStore(num_groups=1, quant_format="fp8")
+        for key in ("W_gate", "W_up", "W_down"):
+            store.quantize_dense(key, torch.randn((1, 128, 128), generator=generator).mul_(0.1))
+        step = _training_pair(store, torch.device(device), 4, 128, rank, generator)
+        cold, hot = step(True), step(False)
+    assert len(cold) == (6 if rank else 4)
+    for a, b in zip(cold, hot, strict=True):
+        assert torch.isfinite(a).all() and a.count_nonzero()
+        torch.testing.assert_close(a, b, atol=1e-6, rtol=0.05)
 
 
 def test_prefix_search_handles_residency_ties_and_empty_groups():

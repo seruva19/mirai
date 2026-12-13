@@ -16,13 +16,17 @@ from typing import Callable
 import torch
 
 from mirai.core.models.compressed_weights.execution.fp8_cpu import NativeCpuFp8
-from mirai.core.models.magi2_preview.grouped_moe import _SegmentedQuantizedExpertMlp, _swiglu7_forward
+from mirai.core.models.magi2_preview.grouped_moe import (
+    _SegmentedQuantizedExpertMlp, _hybrid_expert_features, _swiglu7_forward,
+)
 from mirai.core.models.magi2_preview.packed_experts import (
     load_magi2_fp8_checkpoint_group as _load_checkpoint_expert,
     validate_magi2_fp8_calibration_shape as _validate_shape,
 )
 from mirai.core.models.magi2_preview.quantized_experts import Magi2PackedExpertStore
-from mirai.core.moe.runtime.hetero_cpu_gpu_balance import HeteroExpertProfile, _interpolate
+from mirai.core.moe.runtime.hetero_cpu_gpu_balance import (
+    HeteroExpertProfile, TrainingExpertProfile, _interpolate, canonical_slot_reduce,
+)
 from mirai.core.training.runtime.gpu_lease import acquire_gpu_lease, resolve_lease_lock_path
 
 
@@ -70,7 +74,59 @@ def _monotone_curve(points: tuple[int, ...], values: list[float]) -> tuple[tuple
     return tuple(result)
 
 
+@torch.inference_mode(False)
+def _training_pair(store, device, rows, width, rank, generator):
+    """Keep weights on the host for both placements and reuse identical inputs."""
+    def tensor(*shape):
+        return torch.randn(shape, generator=generator).mul_(0.1).to(device=device, dtype=torch.bfloat16)
+
+    x = tensor(rows, width).requires_grad_()
+    scores = tensor(rows, 1).requires_grad_()
+    offsets = torch.tensor([rows], dtype=torch.int32, device=device)
+    trainable = (x, scores)
+    if rank:
+        a = tensor(width, rank).requires_grad_()
+        b = tensor(rank, width).requires_grad_()
+        trainable += (a, b)
+
+    @torch.inference_mode(False)
+    def step(cpu):
+        features = _hybrid_expert_features(
+            x + (x @ a) @ b if rank else x, offsets, store, cpu_max_tokens=rows if cpu else 0,
+            forward_backend="bmm", dx_backend="bmm", activation_backend="torch",
+        )
+        merged = canonical_slot_reduce(features.unsqueeze(1), scores)
+        loss = merged.float().square().mean()
+        gradients = torch.autograd.grad(loss, trainable)
+        if x.is_cuda:
+            torch.cuda.current_stream(device).synchronize()
+        return merged.detach(), loss.detach(), *gradients
+
+    return step
+
+
+def _training_comparisons(store, device, points, width, rank, generator, warmup, samples):
+    result = []
+    for rows in sorted(points):
+        step = _training_pair(store, device, rows, width, rank, generator)
+        if device.type == "cuda":
+            torch.cuda.current_stream(device).synchronize()
+        # Alternate order to avoid assigning every first run to the same lane.
+        times = {True: [], False: []}
+        for i in range(warmup + samples):
+            for cpu in (bool(i % 2), not bool(i % 2)):
+                started = time.perf_counter()
+                step(cpu)
+                if i >= warmup:
+                    times[cpu].append(time.perf_counter() - started)
+        result.append((rows, statistics.median(times[True]), statistics.median(times[False])))
+    return tuple(result)
+
+
 def calibrate(args: argparse.Namespace) -> HeteroExpertProfile:
+    rank = getattr(args, "training_lora_rank", None)
+    if rank is not None and (type(rank) is not int or not 0 <= rank <= 256 or args.cpu_fp8_library):
+        raise ValueError("Training requires rank 0 to 256 and the torch_bf16 CPU backend.")
     points = _points(args.rows)
     holdout = _points(args.holdout_rows)
     if args.packed_state is None:
@@ -196,7 +252,13 @@ def calibrate(args: argparse.Namespace) -> HeteroExpertProfile:
                     "overheads_and_transfer_cpu_fraction": "zero; not independently measured",
                     "cpu_threads": threads,
                 }, sort_keys=True, separators=(",", ":"))
-                return HeteroExpertProfile(
+                training = {}
+                if rank is not None:
+                    training = dict(training_lora_rank=rank, training_seconds=_training_comparisons(
+                        cpu, device, points + holdout, width, rank, generator, args.warmup, args.samples,
+                    ))
+                profile_type = TrainingExpertProfile if training else HeteroExpertProfile
+                return profile_type(
                     gpu_name=torch.cuda.get_device_name(device), cpu_name=platform.processor() or platform.machine(),
                     expert_format="fp8", cpu_backend="avx512_fp8" if native is not None else "torch_bf16",
                     cpu_threads=threads, projection_shapes=shapes, expert_bytes=expert_bytes,
@@ -204,6 +266,7 @@ def calibrate(args: argparse.Namespace) -> HeteroExpertProfile:
                     cpu_read_bytes_per_second=copy_bytes / copy_seconds,
                     cpu_curve=cpu_curve, gpu_curve=gpu_curve,
                     cpu_overhead_seconds=0, gpu_overhead_seconds=0, transfer_cpu_fraction=0, protocol=protocol,
+                    **training,
                 )
     finally:
         if torch.get_num_threads() != prior_threads:
@@ -225,6 +288,8 @@ def main() -> int:
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--cpu-threads", type=int, default=0, help="0 preserves the current PyTorch setting")
     parser.add_argument("--cpu-fp8-library", type=Path)
+    parser.add_argument("--training-lora-rank", type=int,
+                        help="also measure full backward with an upstream LoRA of rank 1 to 256, or 0 without LoRA")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     profile = calibrate(args)

@@ -1762,6 +1762,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             )
 
             profile = load_hetero_expert_profile(policy.expert_cpu_roofline_profile_path)
+            configured_rank = getattr(self, "_configured_lora_rank", None)
+            if configured_rank is not None and getattr(profile, "training_lora_rank", configured_rank) != configured_rank:
+                raise ValueError("MAGI-2 training profile rank does not match adapter.rank.")
             source = hetero_checkpoint_source(profile.protocol)
             if source is not None:
                 from mirai.core.models.magi2_preview.packed_experts import verify_magi2_fp8_checkpoint_group
@@ -2119,6 +2122,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         alpha = float(getattr(adapter_config, "alpha", rank))
         if rank <= 0:
             raise ValueError("adapter.rank must be > 0 for MAGI-2.")
+        if getattr(getattr(self, "_cpu_roofline_profile", None), "training_lora_rank", rank) != rank:
+            raise ValueError("MAGI-2 training profile rank does not match adapter.rank.")
         expert_targets = preset == "attn_router_routed_experts"
         if getattr(self, "_expert_lora_overlap", False) and not expert_targets:
             raise ValueError("MAGI-2 expert_lora_overlap requires routed expert LoRA.")
@@ -2218,6 +2223,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if not matched:
             raise ValueError(f"MAGI-2 LoRA preset '{preset}' matched no parameters.")
         self._sparse_expert_export = sparse_export
+        self._configured_lora_rank = rank
         self._adapter_configured = True
 
     def expert_selection_layers(self):

@@ -21,7 +21,8 @@ from mirai.core.moe.runtime.hetero_cpu_gpu_balance import canonical_slot_reduce,
     os.environ.get("MIRAI_REMOTE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires the configured exclusive remote CUDA environment",
 )
-def test_checkpoint_calibration_writes_loadable_measured_profile(tmp_path, monkeypatch):
+@pytest.mark.parametrize("training", [False, True])
+def test_checkpoint_calibration_writes_loadable_measured_profile(tmp_path, monkeypatch, training):
     from scripts.agent import calibrate_hetero_experts as calibration
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -35,11 +36,15 @@ def test_checkpoint_calibration_writes_loadable_measured_profile(tmp_path, monke
         "--layer", "block.moe", "--group", "1", "--rows", "1,4,16", "--holdout-rows", "2,8",
         "--warmup", "1", "--samples", "3", "--cpu-threads", "1",
         "--max-fit-relative-error", "10", "--output", str(output),
+        *(["--training-lora-rank", "2"] if training else []),
     ])
     previous_threads = torch.get_num_threads()
     assert calibration.main() == 0
     assert torch.get_num_threads() == previous_threads
     result = load_hetero_expert_profile(output)
+    if training:
+        assert result.training_lora_rank == 2
+        assert [point[0] for point in result.training_seconds] == [1, 2, 4, 8, 16]
     protocol = json.loads(result.protocol)
     _, source = calibration._load_checkpoint_expert(path, "block.moe", 1, max_rows=16)
     assert protocol["source"] == source

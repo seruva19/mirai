@@ -67,6 +67,7 @@ from mirai.core.models.magi2_preview.quantized_experts import (
     MAGI2_ROUTED_EXPERT_TENSOR_NAMES,
     Magi2Nf4ExpertStore,
     Magi2PackedExpertStore,
+    PackedExpertRangeView,
     magi2_expert_store,
     observe_expert_gemm,
     overlap_before_expert_checkpoint,
@@ -1586,11 +1587,21 @@ def _hybrid_expert_features(
     cold, hot = [], []
     cpu_groups = None
     if roofline_profile is not None:
-        from mirai.core.moe.runtime.hetero_cpu_gpu_balance import plan_hetero_experts
+        from mirai.core.moe.runtime.hetero_cpu_gpu_balance import TrainingExpertProfile, plan_hetero_experts
 
         counts = tuple(stop - start for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True))
         # This store has a host cache, but does not expose a GPU expert cache.
-        cpu_groups = set(plan_hetero_experts(counts, (False,) * len(counts), roofline_profile).cpu)
+        ready = frozenset()
+        if isinstance(roofline_profile, TrainingExpertProfile):
+            view = getattr(store, "_packed_range_reader", None)
+            if (isinstance(view, PackedExpertRangeView) and isinstance(store, Magi2PackedExpertStore)
+                    and store.quant_format == "fp8" and store.rotation_mode == "off"
+                    and forward_backend == dx_backend == "bmm" and activation_backend == "torch"):
+                fields = tuple(view.prefix + name for key in ("W_gate", "W_up", "W_down")
+                               for name in store._buffer_names(key))
+                winning = roofline_profile.winning_rows()
+                ready = view.reader.host_ready_groups(fields, (i for i, count in enumerate(counts) if count in winning))
+        cpu_groups = set(plan_hetero_experts(counts, (False,) * len(counts), roofline_profile, host_ready=ready).cpu)
     for group, (start, stop) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
         if start < stop:
             use_cpu = group in cpu_groups if cpu_groups is not None else stop - start <= cpu_max_tokens
@@ -3384,7 +3395,7 @@ def validate_grouped_moe_backend_support(
 
 def attach_grouped_moe_backend(transformer: Any, backend: Magi2GroupedMoEBackend | None) -> int:
     """Bind (or clear) the grouped execution seam on every vendored MoE module."""
-    from .quantized_experts import PackedExpertRangeView, overlap_shared_experts
+    from .quantized_experts import overlap_shared_experts
     from mirai.vendors.magi2_preview.model.magi2_preview import CoreMultiHeadMoE
 
     attached = 0

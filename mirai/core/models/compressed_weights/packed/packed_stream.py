@@ -1910,6 +1910,15 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def prediction_epoch(self):
         return self._cache_epoch, self._cache.generation
 
+    def host_ready_groups(self, fields, groups):
+        """Snapshot complete local groups without starting reads or changing LRU state."""
+        if not fields or not self._cache_expert_slices:
+            return frozenset()
+        return frozenset(group for group in groups if all(
+            self._cache.contains(packed_stream_cache_key(field, (group,), access="slice"))
+            for field in fields
+        ))
+
     def ready_segment_order(self, fields, segments):
         """Prioritize complete host hits without reserving or touching LRU state."""
         epoch = self.prediction_epoch

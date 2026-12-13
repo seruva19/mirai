@@ -728,7 +728,10 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   `memory.expert_cpu_roofline_profile_path` (optional FP8 CPU library is
   inference-only). Requires host-backed packed stream, `segmented_recompute`,
   `moe_routed_gemm = "disabled"`, and BF16/`bmm`; canonical FP32 slot-order
-  accumulation preserves combine ordering.
+  accumulation preserves combine ordering. For training, generate a v2
+  profile with `--training-lora-rank` matching the upstream adapter rank.
+  Only locally cached groups with a measured full-path win at their exact
+  row count can run on CPU. This excludes routed expert adapters.
 - **INT8 activation checkpointing (experimental):** Requires packed experts,
   `segmented_recompute`, and `expert_cpu_max_tokens = 0`.
   `family_params.expert_int8_checkpoint = true` saves routed activations as

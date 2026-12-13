@@ -17,6 +17,7 @@ from typing import Any, Mapping
 
 
 _SCHEMA = "mirai.hetero_expert_profile.v1"
+_TRAINING_SCHEMA = "mirai.hetero_expert_profile.v2"
 _MAX_CURVE_POINTS = 32
 _MAX_EXPERTS = 65536
 
@@ -80,7 +81,7 @@ class HeteroExpertProfile:
     schema: str = _SCHEMA
 
     def __post_init__(self) -> None:
-        if self.schema != _SCHEMA:
+        if self.schema != type(self).schema:
             raise ValueError("Unsupported heterogeneous expert profile schema.")
         for name in ("gpu_name", "cpu_name", "expert_format", "protocol"):
             if (not isinstance(getattr(self, name), str) or not getattr(self, name).strip()
@@ -112,11 +113,45 @@ class HeteroExpertProfile:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> HeteroExpertProfile:
+        if cls is HeteroExpertProfile and value.get("schema") == _TRAINING_SCHEMA:
+            return TrainingExpertProfile.from_dict(value)
         fields = set(cls.__dataclass_fields__)
         if set(value) != fields:
             raise ValueError(f"Profile fields differ: missing={sorted(fields - set(value))}, "
                              f"unknown={sorted(set(value) - fields)}.")
         return cls(**dict(value))
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrainingExpertProfile(HeteroExpertProfile):
+    """Paired wall times for the complete single-expert training path."""
+
+    schema: str = _TRAINING_SCHEMA
+    training_lora_rank: int
+    training_seconds: tuple[tuple[int, float, float], ...]
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.cpu_backend != "torch_bf16" or self.expert_format != "fp8":
+            raise ValueError("Training profiles require torch_bf16 and FP8 experts.")
+        if type(self.training_lora_rank) is not int or not 0 <= self.training_lora_rank <= 256:
+            raise ValueError("training_lora_rank must be an integer in [0, 256].")
+        points = self.training_seconds
+        if not isinstance(points, (tuple, list)) or not 1 <= len(points) <= _MAX_CURVE_POINTS:
+            raise ValueError("training_seconds requires 1 to 32 paired measurements.")
+        result = []
+        previous = 0
+        for item in points:
+            if (not isinstance(item, (list, tuple)) or len(item) != 3 or type(item[0]) is not int
+                    or not previous < item[0] <= 512):
+                raise ValueError("training_seconds requires increasing row counts in [1, 512] and two times.")
+            previous = item[0]
+            result.append((previous, _number("CPU seconds", item[1], positive=True),
+                           _number("GPU seconds", item[2], positive=True)))
+        object.__setattr__(self, "training_seconds", tuple(result))
+
+    def winning_rows(self):
+        return {rows for rows, cpu, gpu in self.training_seconds if cpu < gpu}
 
 
 def load_hetero_expert_profile(path: str | Path) -> HeteroExpertProfile:
@@ -212,6 +247,7 @@ class HeteroPlacement:
 
 def plan_hetero_experts(
     counts: tuple[int, ...], cached: tuple[bool, ...], profile: HeteroExpertProfile,
+    *, host_ready: frozenset[int] = frozenset(),
 ) -> HeteroPlacement:
     """Choose a hottest-first transfer prefix in O(E log E) time and O(E) space.
 
@@ -226,6 +262,12 @@ def plan_hetero_experts(
     resident = tuple(i for i, count in enumerate(counts) if count and cached[i])
     pending = sorted((i for i, count in enumerate(counts) if count and not cached[i]),
                      key=lambda i: (-counts[i], i))
+    forced = 0
+    if isinstance(profile, TrainingExpertProfile):
+        winning = profile.winning_rows()
+        eligible = {i for i in pending if i in host_ready and counts[i] in winning}
+        pending.sort(key=eligible.__contains__)
+        forced = len(pending) - len(eligible)
     remaining = sum(counts[i] for i in pending)
     gpu_kernels = sum(_interpolate(profile.gpu_curve, counts[i]) for i in resident)
     read_time = profile.expert_bytes / profile.cpu_read_bytes_per_second
@@ -242,7 +284,7 @@ def plan_hetero_experts(
         gpu = (profile.gpu_overhead_seconds + max(transfer_time * prefix + last_kernel, gpu_kernels)
                if resident or prefix else 0.0)
         cost = max(cpu, gpu)
-        if cost < best:
+        if prefix >= forced and cost < best:
             best, best_prefix = cost, prefix
         if prefix < len(pending):
             count = counts[pending[prefix]]
