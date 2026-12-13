@@ -1788,6 +1788,40 @@ def test_adaptive_oracle_uses_cuda_consumer_deadline(tmp_path, monkeypatch, late
         assert reader.snapshot()["backward_gpu_timely_bytes"] == 0
 
 
+@pytest.mark.parametrize("prefetch", [False, True])
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_storage_counter_includes_compressed_misses_and_skips_cache_hits(tmp_path, prefetch, trace, device):
+    from contextlib import nullcontext
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+    from mirai.core.models.compressed_weights.packed.packed_trace import PackedStorageCounter, capture_packed_traffic
+
+    source = torch.zeros((4, 2048), dtype=torch.int32)
+    path = tmp_path / "weights.safetensors"
+    save_file({"w": source}, path)
+    prepare_packed_pages(path, rows_per_page=2, min_saving=0)
+    with StreamingPackedTensorMapping(
+        path, cache_expert_slices=True, cache_capacity_bytes=65536, lossless_pages=True, prefetch_depth=2,
+    ) as reader:
+        size = reader._shards[path.name].pages[0][3]
+        assert 0 < size < source[0].nbytes
+        cold, warm = PackedStorageCounter(), PackedStorageCounter()
+        context = capture_packed_traffic(max_rows=8, include_prefetch=True) if trace else nullcontext()
+        with context as events:
+            for counter in (cold, warm):
+                with counter.measure():
+                    if prefetch:
+                        assert reader.prefetch_slices_to_device("w", [0], device=device)
+                    with reader.borrow_packed_fields(["w"], [0], device=device) as fields:
+                        assert torch.equal(fields[0].cpu(), source[:1])
+        assert cold.mean_bytes() == size
+        assert warm.mean_bytes() == 0
+        if trace:
+            assert sum(event.storage_bytes for event in events) == size
+            assert len(events) == (4 if prefetch else 2)
+
+
 def test_backward_feedback_bounds_rate_and_depth_without_wall_clock():
     from mirai.core.models.compressed_weights.packed.packed_stream_cache import _BackwardWindow
 

@@ -2401,10 +2401,12 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.training.layerwise_checkpoint_interval, 2)
         self.assertEqual(cfg.training.layerwise_replay_costs_ms, [2.0, 0.1])
         self.assertEqual(cfg.training.layerwise_replay_read_ms_per_mib, 0)
+        self.assertEqual(cfg.training.layerwise_replay_read_basis, "logical")
         adaptive = TrainingConfig.from_dict({
             "training": {
                 "grad_accum_schedule": "layerwise", "layerwise_checkpoint_interval": 2,
                 "layerwise_replay_costs_ms": [2, 0.1], "layerwise_replay_read_ms_per_mib": 0.2,
+                "layerwise_replay_read_basis": "storage",
             },
             "memory": {
                 "weight_residency_strategy": "stream_disk", "packed_state_preload": "off",
@@ -2412,11 +2414,14 @@ class ConfigTests(unittest.TestCase):
             },
         })
         self.assertEqual(adaptive.training.layerwise_replay_read_ms_per_mib, 0.2)
+        self.assertEqual(adaptive.training.layerwise_replay_read_basis, "storage")
 
     def test_layerwise_microbatch_config_rejects_invalid_values(self) -> None:
         invalid_cases = (
             ({"grad_accum_schedule": "parallel"}, "grad_accum_schedule"),
             ({"layerwise_replay_read_ms_per_mib": True}, "layerwise_replay_read_ms_per_mib"),
+            ({"layerwise_replay_read_basis": "storage"}, "layerwise_replay_read_basis"),
+            ({"layerwise_replay_read_basis": "invalid"}, "layerwise_replay_read_basis"),
             ({"layerwise_replay_read_ms_per_mib": -1}, "layerwise_replay_read_ms_per_mib"),
             ({"layerwise_replay_read_ms_per_mib": math.inf}, "layerwise_replay_read_ms_per_mib"),
             ({"layerwise_replay_read_ms_per_mib": 1}, "layerwise_replay_read_ms_per_mib"),

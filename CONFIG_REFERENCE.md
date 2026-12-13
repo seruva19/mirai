@@ -3484,6 +3484,21 @@ the chosen cache and window size. The number of checkpoints stays fixed.
 Inspect `layerwise_window_checkpoints` for each window and
 `layerwise_replay_packed_bytes` for the final estimate in layer order.
 
+### `layerwise_replay_read_basis`
+
+Default `"logical"` uses distinct forward rows as described above.
+`"storage"` requires positive `layerwise_replay_read_ms_per_mib` and uses
+the mean completed storage bytes per reconstruction of each layer in the
+previous window. Layers without a reconstruction use that window's forward
+reads. `layerwise_reconstruction_passes` reports the final window's count
+per layer. The two modes keep separate histories.
+
+Storage counts include page compression, alignment, repeated misses and
+segment prefetch submitted during these passes and completed by the window
+cutoff. Packed cache hits have no read cost. Independent host warm-up and
+other traffic are excluded. This measures reader requests, not drive traffic
+after OS caching. Calibrate the coefficient against the exposed I/O time.
+
 ### `layerwise_backward_lookahead`
 
 Positive integer, default `1`. Number of upcoming backward layers to offer

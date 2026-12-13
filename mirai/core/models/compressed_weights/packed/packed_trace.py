@@ -15,6 +15,7 @@ from weakref import WeakKeyDictionary
 
 
 _traffic = ContextVar("packed_traffic", default=None)
+_storage = ContextVar("packed_storage", default=None)
 _row_observer = ContextVar("packed_row_observer", default=None)
 _route_counts = ContextVar("packed_route_counts", default=None)
 _request = ContextVar("packed_request", default=None)
@@ -212,20 +213,64 @@ class PackedRequest:
 
 @dataclass
 class _Capture:
-    record: PackedRequest
+    record: PackedRequest | None
     shards: dict
     budget: Any
+    storage_counter: PackedStorageCounter | None = None
 
     def read(self, shard, offset, payload, storage, started, *, page=False, replica_lane=None):
+        if self.storage_counter is not None:
+            self.storage_counter.add(storage)
+        if self.record is None:
+            return
         self.budget(self.record, PackedRead(
             self.shards[shard], offset, payload, storage,
             max(0, int((time.perf_counter() - started) * 1e9)), page, replica_lane,
         ))
 
 
+class PackedStorageCounter:
+    """Aggregate completed storage bytes without retaining requests or CUDA events."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._bytes = 0
+        self.passes = 0
+
+    @contextmanager
+    def measure(self):
+        self.passes += 1
+        token = _storage.set(self)
+        try:
+            yield
+        finally:
+            _storage.reset(token)
+
+    def mean_bytes(self):
+        with self._lock:
+            return self._bytes // self.passes if self.passes else 0
+
+    def add(self, size):
+        with self._lock:
+            self._bytes += size
+
+    @contextmanager
+    def acquire(self, reader, keys, indices, device, trace, *, origin=None):
+        # Preserve the enclosing diagnostic's row/read limits and phase.
+        context = trace(reader, keys, indices, device, origin=origin) if trace is not None else nullcontext()
+        with context as record:
+            parent = _request.get() if trace is not None else None
+            shards = parent.shards if parent else {reader._region(key).shard: 0 for key in keys}
+            token = _request.set(_Capture(record, shards, parent.budget if parent else None, self))
+            try:
+                yield record
+            finally:
+                _request.reset(token)
+
+
 def _upload(size, ops):
     request = _request.get()
-    if request is not None:
+    if request is not None and request.record is not None:
         request.record.h2d_bytes += size
         request.record.h2d_ops += ops
 
@@ -268,15 +313,20 @@ def trace_warm_read(reader, key, rows):
 def trace_prefetch(reader, key, rows, target, loader, *, cancellation=()):
     """Attribute executed transfers to their submission phase, including unused results."""
     scope = _traffic.get()
-    if scope is None or not scope.include_prefetch or not hasattr(reader, "_region"):
+    storage = _storage.get()
+    if (storage is None and (scope is None or not scope.include_prefetch)) or not hasattr(reader, "_region"):
         return loader
     origin = _phase.get()
 
     def run(*args):
-        acquire = scope.callback
-        if acquire is None:
+        acquire = scope.callback if scope is not None and scope.include_prefetch else None
+        if acquire is None and storage is None:
             return loader(*args)
-        with acquire(reader, (key,), rows, target, origin=origin) as record:
+        context = (storage.acquire(reader, (key,), rows, target, acquire, origin=origin) if storage is not None
+                   else acquire(reader, (key,), rows, target, origin=origin))
+        with context as record:
+            if record is None:
+                return loader(*args)
             try:
                 result = loader(*args)
             except cancellation:

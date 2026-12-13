@@ -548,6 +548,7 @@ class TrainingSection:
     layerwise_checkpoint_interval: int = 1
     layerwise_replay_costs_ms: list[float] = field(default_factory=list)
     layerwise_replay_read_ms_per_mib: float = 0.0
+    layerwise_replay_read_basis: str = "logical"
     layerwise_pinned_boundary_layers: int = -1
     layerwise_skip_frozen_prefix: bool = False
     layerwise_packed_reuse_mib: int = 0
@@ -1907,6 +1908,7 @@ class TrainingConfig:
             "layerwise_checkpoint_interval",
             "layerwise_replay_costs_ms",
             "layerwise_replay_read_ms_per_mib",
+            "layerwise_replay_read_basis",
             "layerwise_pinned_boundary_layers",
             "layerwise_skip_frozen_prefix",
             "layerwise_packed_reuse_mib",
@@ -2103,6 +2105,9 @@ class TrainingConfig:
         ):
             raise ConfigError("training.layerwise_replay_read_ms_per_mib requires a finite non-negative cost "
                               "and populated layerwise_replay_costs_ms when enabled.")
+        replay_basis = training_table.get("layerwise_replay_read_basis", "logical")
+        if replay_basis not in ("logical", "storage") or (replay_basis == "storage" and not replay_read):
+            raise ConfigError("training.layerwise_replay_read_basis must be logical or storage with a positive read cost.")
         if type(pinned_layers) is not int or pinned_layers < -1 or (
             pinned_layers != -1 and grad_accum_schedule != "layerwise"
         ):
@@ -3923,6 +3928,7 @@ class TrainingConfig:
             layerwise_checkpoint_interval=interval,
             layerwise_replay_costs_ms=[float(c) for c in replay_costs],
             layerwise_replay_read_ms_per_mib=float(replay_read),
+            layerwise_replay_read_basis=replay_basis,
             layerwise_pinned_boundary_layers=pinned_layers,
             layerwise_skip_frozen_prefix=skip_prefix,
             layerwise_packed_reuse_mib=reuse_mib,

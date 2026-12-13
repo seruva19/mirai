@@ -17,7 +17,7 @@ from typing import Any
 
 from .packed_stream_layout import PackedTensorRegion
 from .packed_trace import (
-    _request, _row_observer, _run_read, _traffic, _upload, trace_prefetch, trace_warm_job, trace_warm_read,
+    _request, _row_observer, _run_read, _storage, _traffic, _upload, trace_prefetch, trace_warm_job, trace_warm_read,
 )
 from .packed_stream_layout import load_packed_regions
 from .packed_stream_layout import load_packed_shard_replicas
@@ -1138,18 +1138,20 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             observer = observer.callback
         if trace is not None:
             trace = trace.callback
-        if cache is not None or observer is not None or trace is not None:
+        storage = _storage.get()
+        if cache is not None or observer is not None or trace is not None or storage is not None:
             keys, indices = tuple(keys), tuple(indices)
             if self._closed:
                 raise RuntimeError("Packed stream mapping is closed.")
             if observer is not None and keys and indices:
                 observer(self, keys, indices)
-            if trace is not None and keys and indices:
+            if (trace is not None or storage is not None) and keys and indices:
                 borrow = cache.borrow(self, keys, indices, device) if cache is not None else (
                     self._borrow_fields_uncached(keys, indices, device=device)
                 )
                 with ExitStack() as leases:
-                    with trace(self, keys, indices, device):
+                    with (storage.acquire(self, keys, indices, device, trace) if storage is not None
+                          else trace(self, keys, indices, device)):
                         values = leases.enter_context(borrow)
                     yield values
                 return

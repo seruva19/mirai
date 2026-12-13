@@ -621,7 +621,8 @@ def test_layerwise_replay_avoids_expensive_layer():
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
-def test_replay_replans_distinct_packed_reads_across_windows_and_steps(tmp_path, device):
+@pytest.mark.parametrize("basis", ["logical", "storage"])
+def test_replay_replans_distinct_packed_reads_across_windows_and_steps(tmp_path, device, basis):
     from safetensors.torch import save_file
 
     from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
@@ -637,8 +638,11 @@ def test_replay_replans_distinct_packed_reads_across_windows_and_steps(tmp_path,
             self.expensive = 0 if has_next else 2
 
         def forward_layer(self, layer, *args, **kwargs):
-            if kwargs.get("record_routing"):
-                ids = [*range(8), -1] if layer == self.expensive else [0]
+            forward = kwargs.get("record_routing")
+            if forward or (basis == "storage" and not torch.is_grad_enabled()):
+                # Only reconstruction has costly reads in storage mode.
+                expensive = layer == self.expensive and (basis == "logical" or not forward)
+                ids = [*range(8), -1] if expensive else [0]
                 with reader.borrow_packed_fields(["field"], ids, device="cpu"):
                     pass
             return super().forward_layer(layer, *args, **kwargs)
@@ -650,6 +654,7 @@ def test_replay_replans_distinct_packed_reads_across_windows_and_steps(tmp_path,
                 "layerwise_microbatch_window": 2, "layerwise_checkpoint_interval": 2,
                 "layerwise_rng_mode": "per_microbatch_fork", "layerwise_replay_costs_ms": [1] * 4,
                 "layerwise_replay_read_ms_per_mib": rate,
+                "layerwise_replay_read_basis": basis if rate else "logical",
             },
             "memory": {
                 "weight_residency_strategy": "stream_disk", "packed_state_preload": "off",
@@ -667,12 +672,14 @@ def test_replay_replans_distinct_packed_reads_across_windows_and_steps(tmp_path,
     def run(trainer, model):
         zero_grads(model)
         torch.manual_seed(123)
-        with capture_packed_demand(max_rows=48) as demands:
+        with capture_packed_demand(max_rows=48 if basis == "logical" else 128) as demands:
             result = accumulate_training_gradients(
                 trainer=trainer, grad_accum=4, build_batch=batches.__getitem__,
                 params=model.trainable_parameters(), gradient_cpu_offload=False,
             )
-        assert not result.non_finite_loss and len(demands) == 16
+        assert not result.non_finite_loss
+        extra = result.last_metrics["diagnostics"]["layerwise_reconstruction_calls"] if basis == "storage" else 0
+        assert len(demands) == 16 + extra
         return result.last_metrics, torch.rand(8, device=device)
 
     baseline = trainer_for(reference, 0)
@@ -686,17 +693,23 @@ def test_replay_replans_distinct_packed_reads_across_windows_and_steps(tmp_path,
             assert_parameter_gradients_equal(reference, candidate)
             stats = actual["diagnostics"]
             assert stats["layerwise_window_checkpoints"] == [first, [0, 1]]
-            assert stats["layerwise_replay_packed_bytes"] == [1024, 1024, 8192, 1024]
+            if basis == "storage":
+                assert stats["layerwise_reconstruction_passes"] == [0, 2, 1, 0]
+                assert stats["layerwise_replay_packed_bytes"] == [2048, 2048, 16384, 2048]
+                assert not hasattr(adaptive.pipeline, "_layerwise_replay_bytes")
+            else:
+                assert stats["layerwise_replay_packed_bytes"] == [1024, 1024, 8192, 1024]
             assert stats["layerwise_peak_boundary_host_bytes"] == expected["diagnostics"]["layerwise_peak_boundary_host_bytes"]
             assert "layerwise_window_checkpoints" not in expected["diagnostics"]
             assert not hasattr(baseline.pipeline, "_layerwise_replay_bytes")
-        previous = adaptive.pipeline._layerwise_replay_bytes
+        history_key = "_layerwise_storage_bytes" if basis == "storage" else "_layerwise_replay_bytes"
+        previous = getattr(adaptive.pipeline, history_key)
         batches[0]["x"].fill_(float("nan"))
         failed = accumulate_training_gradients(
             trainer=adaptive, grad_accum=4, build_batch=batches.__getitem__,
             params=candidate.trainable_parameters(), gradient_cpu_offload=False,
         )
-        assert failed.non_finite_loss and adaptive.pipeline._layerwise_replay_bytes is previous
+        assert failed.non_finite_loss and getattr(adaptive.pipeline, history_key) is previous
         assert all(p.grad is None for p in candidate.trainable_parameters())
 
 

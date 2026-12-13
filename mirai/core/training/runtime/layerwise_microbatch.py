@@ -12,7 +12,9 @@ from typing import Any, Protocol, runtime_checkable
 
 import torch
 
-from mirai.core.models.compressed_weights.packed.packed_trace import capture_unique_packed_bytes, packed_phase
+from mirai.core.models.compressed_weights.packed.packed_trace import (
+    PackedStorageCounter, capture_unique_packed_bytes, packed_phase,
+)
 
 ALLOWED_GRAD_ACCUM_SCHEDULES = frozenset({"sequential", "layerwise"})
 ALLOWED_LAYERWISE_BOUNDARY_CODECS = frozenset({"bf16", "int8_block256"})
@@ -42,6 +44,7 @@ class LayerwiseMicrobatchConfig:
     checkpoint_interval: int = 1
     replay_costs_ms: tuple[float, ...] = ()
     replay_read_ms_per_mib: float = 0.0
+    replay_read_basis: str = "logical"
 
     def resolve_window(self, grad_accum: int) -> int:
         if type(self.checkpoint_interval) is not int or self.checkpoint_interval < 1:
@@ -51,6 +54,8 @@ class LayerwiseMicrobatchConfig:
         rate = self.replay_read_ms_per_mib
         if type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0 or (rate and not self.replay_costs_ms):
             raise ValueError("Replay read cost must be finite and non-negative and requires per-layer replay costs.")
+        if self.replay_read_basis not in ("logical", "storage") or (self.replay_read_basis == "storage" and not rate):
+            raise ValueError("Storage-based replay planning requires a positive read cost and a valid basis.")
         g = int(grad_accum)
         if g < 1:
             raise ValueError("grad_accum must be >= 1.")
@@ -1046,14 +1051,19 @@ def execute_layerwise_microbatches(
                 [None] * window_size for _ in range(num_layers)
             ]
 
-            demand_bytes = [0] * num_layers if read_cost else None
+            storage = config.replay_read_basis == "storage"
+            forward_reads = [PackedStorageCounter() for _ in range(num_layers)] if storage else None
+            rebuild_reads = [PackedStorageCounter() for _ in range(num_layers)] if storage else None
+            demand_bytes = [0] * num_layers if read_cost and not storage else None
             with torch.no_grad():
                 for layer_idx in range(num_layers):
                     metrics.layer_residency_entries += 1
-                    count_rows = (
-                        capture_unique_packed_bytes(demand_bytes, layer_idx)
-                        if demand_bytes is not None and first_layer <= layer_idx < store.tail_start else nullcontext()
-                    )
+                    count_rows = nullcontext()
+                    if first_layer <= layer_idx < store.tail_start:
+                        if storage:
+                            count_rows = forward_reads[layer_idx].measure()
+                        elif demand_bytes is not None:
+                            count_rows = capture_unique_packed_bytes(demand_bytes, layer_idx)
                     with adapter.enter_layer_residency(layer_idx, None), count_rows:
                         for local_m in range(window_size):
                             h_in = hidden_states[local_m]
@@ -1197,7 +1207,7 @@ def execute_layerwise_microbatches(
                         rebuilt = [store.reload_anchor(anchor, m) for m in range(window_size)]
                         for source in range(anchor, layer_idx):
                             metrics.layer_residency_entries += 1
-                            with hold(source):
+                            with hold(source), (rebuild_reads[source].measure() if storage else nullcontext()):
                                 for m in range(window_size):
                                     device = rebuilt[m].device
                                     saved = rng_table[source][m]
@@ -1320,6 +1330,13 @@ def execute_layerwise_microbatches(
                     on_microstep_completed(window_start + local_m)
 
             boundary_hits += store.prefetch_hits
+            if storage:
+                # Only reconstruction adds extra passes to a sparse plan.
+                # Use forward as a proxy until a layer was actually rebuilt.
+                previous_replay_bytes = tuple(
+                    (rebuild if rebuild.passes else forward).mean_bytes()
+                    for forward, rebuild in zip(forward_reads, rebuild_reads, strict=True)
+                )
             window_start += window_size
             if joint_bytes:
                 saved_rng = None
@@ -1341,6 +1358,8 @@ def execute_layerwise_microbatches(
             if read_cost:
                 diagnostics["layerwise_window_checkpoints"] = checkpoint_history
                 diagnostics["layerwise_replay_packed_bytes"] = list(previous_replay_bytes)
+                if storage:
+                    diagnostics["layerwise_reconstruction_passes"] = [counter.passes for counter in rebuild_reads]
         if config.skip_frozen_prefix:
             diagnostics["layerwise_skipped_prefix_layers"] = first_layer
         if getattr(adapter, "packed_reuse_hits", 0):
