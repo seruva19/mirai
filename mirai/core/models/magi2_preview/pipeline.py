@@ -2603,6 +2603,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         quantization = str(self._frozen_weight_quantization).strip().lower()
         validate_expert_transfer_profile_identity(
             load_expert_transfer_profile(profile_path),
+            device=index, volume_path=getattr(self, "_packed_expert_state_path", None),
             gpu_name=torch.cuda.get_device_name(index),
             compute_capability=f"{capability[0]}.{capability[1]}",
             expert_format=(

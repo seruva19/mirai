@@ -2471,6 +2471,44 @@ def test_magi2_refiner_noise_index_addresses_the_released_sigma_table() -> None:
             magi2_refiner_renoise_sigma(index)
 
 
+def test_checked_transfer_profile_checks_packed_artifact_before_device_placement(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from mirai.core.moe.runtime import expert_transfer_profile as runtime
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(uuid="test"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 6))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "gpu")
+    monkeypatch.setattr(runtime.subprocess, "check_output", lambda *args, **kwargs: "123")
+    calls = []
+
+    def probe(device):
+        calls.append(device)
+        return 12
+
+    monkeypatch.setattr(runtime, "_probe_h2d", probe)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(b'{"version":1}')
+    profile = runtime.build_expert_transfer_profile(
+        gpu_name="gpu", compute_capability="8.6", expert_format="nf4", expert_bytes=512,
+        working_set_experts=8, cache_budget_gib=1, h2d_gib_per_second=10,
+        routed_compute_gib_per_second=20, benchmark_protocol={}, checked_device=0,
+        volume_path=tmp_path, minimum_probe_ratio=0.8,
+    )
+    path = tmp_path / "profile.json"
+    runtime.save_expert_transfer_profile(path, profile)
+    pipeline = object.__new__(Magi2PreviewPipeline)
+    pipeline._moe_optimization_policy = SimpleNamespace(expert_transfer_profile_path=str(path))
+    pipeline._frozen_weight_quantization = "nf4"
+    pipeline._packed_expert_state_path = str(tmp_path)
+    pipeline.validate_device_placement(device="cuda:0")
+    manifest.write_bytes(b'{"version":2}')
+    with pytest.raises(ValueError, match="packed layout"):
+        pipeline.validate_device_placement(device="cuda:0")
+    assert calls == [0, 0]
+
+
 def test_magi2_refiner_resolves_the_released_refinement_profile() -> None:
     """``--refine`` alone must run the shipped profile, not the generic CLI values.
 

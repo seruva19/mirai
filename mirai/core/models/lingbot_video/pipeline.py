@@ -1893,6 +1893,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             if memory_config is not None
             else ""
         )
+        self._transfer_volume_path = packed_state_path
         router_repair_artifact_path = str(
             getattr(model_config.params, "router_repair_artifact_path", "") or ""
         ).strip()
@@ -6344,6 +6345,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         )
         validate_expert_transfer_profile_identity(
             load_expert_transfer_profile(profile_path),
+            device=index, volume_path=getattr(self, "_transfer_volume_path", None),
             gpu_name=torch.cuda.get_device_name(index),
             compute_capability=f"{capability[0]}.{capability[1]}",
             expert_format=expert_format,

@@ -6594,7 +6594,7 @@ saving. The cache exposes demand and prefetch transfer bytes separately.
 
 - **Type:** string path
 - **Default:** `""`
-- **Allowed / range:** empty or a `mirai.expert_transfer_profile.v1` JSON artifact
+- **Allowed / range:** empty or a `mirai.expert_transfer_profile.v1` or `mirai.expert_transfer_profile.v2` JSON artifact
 
 Loads hardware calibration recommendations for `expert_device_cache_gib` and
 `packed_stream_prefetch_depth` only when their explicit values remain zero.
@@ -6608,6 +6608,22 @@ when the GPU or expert storage format changes
 with `scripts/agent/probe_moe_runtime.py --expert-transfer-profile-out <path>`
 on an explicitly leased GPU
 ([`expert_transfer_profile.py`](mirai/core/moe/runtime/expert_transfer_profile.py)).
+
+For MAGI-2 Preview and LingBot Video, add `--expert-minimum-probe-ratio`
+with a value in (0, 1] when generating a profile to opt into v2. For example,
+`0.75` requires at least 75% of the calibration probe's pinned H2D rate at
+device placement. Both probes use one warmup and the median of five 4 MiB
+copies. A busy bus can trigger rejection. Retry on an idle machine before
+recalibrating. This check covers H2D only and does not measure storage speed.
+The profile binds the GPU UUID, NVIDIA driver (requires `nvidia-smi`), PyTorch
+and CUDA build to a digest. Optionally add `--expert-packed-path <path>` with
+the MAGI-2 packed directory or LingBot index or safetensors file. Placement
+checks the configured artifact's filesystem device and filesystem ID where
+available, plus the exact manifest, index or header and its enclosing file
+size. Metadata is limited to 100 MB. Changes to tensor contents alone are
+not detected. Use the same artifact representation at placement.
+Remounting can change these identifiers. They do not identify individual
+physical drives behind a shared volume. Omit both flags to retain v1 behavior.
 
 ### `expert_cpu_offload_policy`
 

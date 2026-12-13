@@ -516,6 +516,8 @@ def emit_expert_transfer_profile(
     cache_budget_gib: float,
     h2d: dict[str, object],
     routed_gemm: dict[str, object],
+    minimum_probe_ratio: float = 0.0,
+    volume_path: Path | None = None,
 ) -> dict[str, object]:
     """Derive and atomically persist a profile from measured probe results."""
 
@@ -546,6 +548,8 @@ def emit_expert_transfer_profile(
         h2d_gib_per_second=float(h2d["gib_per_second"]),
         routed_compute_gib_per_second=compute_gib_per_second,
         benchmark_protocol=protocol,
+        checked_device=device if minimum_probe_ratio else None,
+        minimum_probe_ratio=minimum_probe_ratio, volume_path=volume_path,
     )
     save_expert_transfer_profile(output, profile)
     return {"path": str(output), "profile": profile.to_dict(), "protocol": protocol}
@@ -630,6 +634,9 @@ def main() -> int:
     parser.add_argument("--benchmark-warmup", type=int, default=10)
     parser.add_argument("--benchmark-iterations", type=int, default=50)
     parser.add_argument("--expert-transfer-profile-out", type=Path)
+    parser.add_argument("--expert-minimum-probe-ratio", type=float, default=0.0,
+                        help="Require this fraction of calibrated pinned H2D throughput at placement (0 disables).")
+    parser.add_argument("--expert-packed-path", type=Path, help="Bind a checked profile to this packed artifact layout and volume.")
     parser.add_argument("--expert-format", default="int8")
     parser.add_argument("--expert-bytes", type=int, default=64 * 1024 * 1024)
     parser.add_argument("--expert-working-set", type=int, default=32)
@@ -640,6 +647,14 @@ def main() -> int:
         default="quadratic_descending",
     )
     args = parser.parse_args()
+    if not 0 <= args.expert_minimum_probe_ratio <= 1:
+        parser.error("--expert-minimum-probe-ratio must be in [0, 1]")
+    if args.expert_packed_path and not args.expert_minimum_probe_ratio:
+        parser.error("--expert-packed-path requires a positive --expert-minimum-probe-ratio")
+    if args.packed_stream_probe_dir is not None and args.expert_transfer_profile_out is not None:
+        parser.error("Run the packed stream probe separately from transfer profile generation.")
+    if args.expert_minimum_probe_ratio and not args.expert_transfer_profile_out:
+        parser.error("--expert-minimum-probe-ratio requires --expert-transfer-profile-out")
     device = torch.device(args.device)
     if args.packed_stream_probe_dir is not None:
         def packed_probe():
@@ -691,6 +706,7 @@ def main() -> int:
             )
             report["expert_transfer"] = emit_expert_transfer_profile(
                 output=args.expert_transfer_profile_out,
+                minimum_probe_ratio=args.expert_minimum_probe_ratio, volume_path=args.expert_packed_path,
                 device=device,
                 expert_format=args.expert_format,
                 expert_bytes=args.expert_bytes,
