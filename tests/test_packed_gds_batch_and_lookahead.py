@@ -2461,6 +2461,61 @@ def test_rolling_zero_submit_quarantines_until_completion_or_close(completion):
         ring.close()
 
 
+@pytest.mark.parametrize("backend", ["staged", "direct_io"])
+def test_storage_matrix_verified_bytes_and_group_geometry(tmp_path, monkeypatch, backend):
+    import itertools
+    from scripts.agent import probe_packed_storage as probe
+
+    if backend == "direct_io" and sys.platform != "win32":
+        pytest.skip("local direct read contract requires a Windows volume")
+    ticks = itertools.count()
+    monkeypatch.setattr(probe, "time", SimpleNamespace(perf_counter_ns=lambda: next(ticks)))
+    path = tmp_path / "aligned.safetensors"
+    save_safetensors_with_storage_alignment(
+        save_file, {"codes": torch.arange(16 * 16384).byte().reshape(16, 16384),
+                    "scales": torch.arange(16 * 64).float().reshape(16, 64)},
+        path, metadata=None, alignment_bytes=4096,
+    )
+    before = path.read_bytes()
+    report = probe.storage_matrix(path, {
+        "modes": [backend], "sample_mib": 1, "depths": [1, 4], "blocks_kib": [64, 512],
+        "trace": [[4095, 90], [32, 3], [4095, 90]], "fields": ["codes", "scales"],
+        "expert_ids": [0, 1, 1, 9], "rounds": 2, "warmup": 1,
+    })
+    assert path.read_bytes() == before
+    assert len(report["cells"]) == 20
+    for cell in report["cells"]:
+        if cell["kind"] == "block":
+            assert cell["skipped"] == "block exceeds shard size"
+            continue
+        assert cell["verified"] and cell["backend"] == backend
+        assert cell["reader_bytes"] >= cell["requested_bytes"]
+        if cell["kind"] == "experts":
+            stride = 16384 if cell["field"] == "codes" else 256
+            assert cell["useful_bytes"] == 6 * stride
+            assert cell["requested_bytes"] == (16 if cell["span"] == 4 else 32) * stride
+        elif cell["kind"] == "trace":
+            assert cell["requested_bytes"] == 366
+        else:
+            assert cell["requested_bytes"] == 2 << 20
+            assert cell["waves"] == 32 // cell["requested_depth"]
+
+
+def test_storage_matrix_refuses_invalid_requests_and_caps_allocations(tmp_path):
+    from scripts.agent import probe_packed_storage as probe
+
+    path = tmp_path / "test.safetensors"
+    save_file({"w": torch.ones(8, 65536)}, path)
+    for plan in ({"depths": [0]}, {"blocks_kib": [True]}, {"trace": [[-1, 8]]},
+                 {"trace": [[2 << 20, 2000]]}, {"fields": ["w"], "expert_ids": [8]}, {"typo": 1}):
+        with pytest.raises(ValueError):
+            probe.storage_matrix(path, {"blocks_kib": [4096], "depths": [1], **plan})
+    report = probe.storage_matrix(path, {
+        "blocks_kib": [1024], "depths": [2], "max_wave_mib": 1, "sample_mib": 2,
+    })
+    assert all(case["skipped"] == "destination byte limit" for case in report["cells"])
+
+
 def test_packed_cpu_locality_limits_and_topology(tmp_path, monkeypatch):
     from mirai.core.training.residency import worker_affinity as affinity
 

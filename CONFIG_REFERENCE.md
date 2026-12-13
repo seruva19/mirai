@@ -7342,6 +7342,26 @@ Compare CPU profiles, queue stalls, `rolling_dispatch_batches`,
 `rolling_dispatch_peak` and `rolling_stale_cqes` with the same depth.
 An older rolling bridge without the dispatch symbol rejects native mode.
 
+Run `python -m scripts.agent.probe_packed_storage shard.safetensors plan.json`
+for a read-only sweep. The plan selects a single file and can include
+absolute `trace` pairs of byte offset and length. To compare expert groups
+add `fields` (tensor names with an expert axis first), `expert_ids` and
+`spans` (default 4, 8, 16). For example, on an aligned shard use
+
+```json
+{"modes":["staged","direct_io"],"depths":[1,2,4,8],"blocks_kib":[64,1024,4096],"sample_mib":128,"rounds":3}
+```
+
+Linux also supports `sequential` and `willneed` buffered advice and
+`io_uring` with the bridge settings above. Requested depth is the maximum
+number of requests per wave. Actual native concurrency depends on the
+reader. The default destination limit is 256 MiB per wave. Set
+`max_wave_mib` up to 1024 for larger cases. Reader scratch and registered
+slots are separate. The report distinguishes requested payload, aligned
+reader bytes and bytes through registered slots. It verifies an extra
+pass after timing. Cache state is uncontrolled. Use independent device
+counters for physical SSD traffic and compare p95/p99 per wave.
+
 
 `MIRAI_PACKED_IO_URING_MODE` is `legacy` by default. `fixed`, `fixed_sqpoll`, and `fixed_sqpoll_hugepages` retain the existing single registered window. `batch`, `batch_sqpoll`, and `batch_sqpoll_hugepages` use bounded split submit/finish read waves with one registered fixed slot per queue entry. `MIRAI_PACKED_IO_URING_DEPTH` selects the clamped queue depth in `2..256` and defaults to `64`. Batch reads label demand traffic as best-effort priority level 0 and cache warm-up as best-effort priority level 7 through unprivileged Linux `IOPRIO_CLASS_BE` bits; neither mode changes file offsets, payload trimming, or tensor values. These environment variables only select the optional Linux transport implementation and are not training configuration keys.
 

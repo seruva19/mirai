@@ -1566,6 +1566,14 @@
       ]
     },
     {
+      "path": "scripts/agent/probe_packed_storage.py",
+      "checks": [
+        "compressed_weights",
+        "residency",
+        "static"
+      ]
+    },
+    {
       "path": "scripts/agent/probe_moe_runtime.py",
       "checks": [
         "compressed_weights",
