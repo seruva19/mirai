@@ -765,10 +765,12 @@
       ],
       "config_keys": [
         "inference.sparse_attention_mode",
-        "inference.sparse_attention_density"
+        "inference.sparse_attention_density",
+        "inference.spade_mass_target"
       ],
       "disabled_config": {
-        "inference.sparse_attention_mode": "dense"
+        "inference.sparse_attention_mode": "dense",
+        "inference.spade_mass_target": 0.0
       },
       "contract_paths": [
         "mirai/core/inference/contracts/block_sparse_video_attention.py"

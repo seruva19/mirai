@@ -1789,6 +1789,21 @@ HVA cluster merging can retain additional blocks beyond the selected budget.
 This setting has no effect for `dense` or `basa`. At `1.0` the reference keeps
 all sample-local visual and valid global keys.
 
+### `spade_mass_target`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** `[0, 1]`
+
+Experimental inference option for `spade` with selector `none`. Zero keeps
+the standard picker. At density below one, each query block retains itself
+and reserves up to half its rounded block budget (rounded up, including
+itself) for face neighbors in time, height and width. Remaining blocks
+are added by estimated attention mass until the target or the budget
+is reached. The estimate uses scaled block-mean dot products weighted
+by valid block size. It does not bound output error. Global keys stay
+visible and density one still uses full attention.
+
 ### `sparse_attention_selector`
 
 - **Type:** str

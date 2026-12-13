@@ -428,6 +428,7 @@ class InferenceConfig:
     sparse_attention_mode: str = "dense"
     hva_anchor_backend: str = "torch"
     sparse_attention_density: float = 0.5
+    spade_mass_target: float = 0.0
     sparse_attention_selector: str = "none"
     sparse_attention_west_prior_path: str = ""
     bsa_execution_planner: str = "off"
@@ -1273,6 +1274,7 @@ class TrainingConfig:
                 "sparse_attention_mode",
                 "hva_anchor_backend",
                 "sparse_attention_density",
+                "spade_mass_target",
                 "sparse_attention_selector",
                 "sparse_attention_west_prior_path",
                 "bsa_execution_planner",
@@ -1605,6 +1607,7 @@ class TrainingConfig:
         sparse_mode = str(inference_table.get("sparse_attention_mode", "dense")).strip().lower()
         hva_anchor_backend = inference_table.get("hva_anchor_backend", "torch")
         sparse_density = inference_table.get("sparse_attention_density", 0.5)
+        spade_mass = inference_table.get("spade_mass_target", 0.0)
         selector = inference_table.get("sparse_attention_selector", "none")
         west_prior = inference_table.get("sparse_attention_west_prior_path", "")
         bsa_planner = inference_table.get("bsa_execution_planner", "off")
@@ -1647,6 +1650,10 @@ class TrainingConfig:
             )
         if type(sparse_density) not in {int, float} or not 0 < sparse_density <= 1:
             raise ConfigError("inference.sparse_attention_density must be in (0, 1].")
+        if type(spade_mass) not in {int, float} or not 0 <= spade_mass <= 1:
+            raise ConfigError("inference.spade_mass_target must be in [0, 1].")
+        if spade_mass and (sparse_mode != "spade" or selector != "none"):
+            raise ConfigError("inference.spade_mass_target requires spade without an additional selector.")
         if selector not in ("none", *SELECTORS):
             raise ConfigError("Unknown inference sparse-attention selector.")
         if bsa_planner not in {"off", "wavealign", "tessera", "flex", "triton_csr"}:
@@ -5369,6 +5376,7 @@ class TrainingConfig:
                 sparse_attention_mode=sparse_mode,
                 hva_anchor_backend=hva_anchor_backend,
                 sparse_attention_density=float(sparse_density),
+                spade_mass_target=float(spade_mass),
                 sparse_attention_selector=selector,
                 sparse_attention_west_prior_path=west_prior,
                 bsa_execution_planner=bsa_planner,

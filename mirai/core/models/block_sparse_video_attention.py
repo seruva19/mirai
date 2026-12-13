@@ -29,6 +29,7 @@ class BlockSparsePolicy:
     execution_planner: str = "off"
     execution_profile_path: str = ""
     hva_anchor_backend: str = "torch"
+    spade_mass_target: float = 0.0
 
     def __post_init__(self) -> None:
         if self.mode not in {"ab_sparse", "hva", "spade"}:
@@ -51,6 +52,9 @@ class BlockSparsePolicy:
             raise ValueError("Unknown HVA anchor assignment backend.")
         if self.hva_anchor_backend == "triton" and (self.mode != "hva" or self.selector != "none"):
             raise ValueError("Triton HVA anchors require HVA mode without a selector.")
+        if (type(self.spade_mass_target) not in {int, float} or not 0 <= self.spade_mass_target <= 1
+                or self.spade_mass_target and (self.mode != "spade" or self.selector != "none")):
+            raise ValueError("spade_mass_target must be in [0, 1] and requires SPADE without a selector.")
 
 
 @dataclass(frozen=True)
@@ -309,15 +313,52 @@ class SpadePolicyFunction(Protocol):
     def __call__(self, *, head: int, score: float, request: BlockSparseRequest) -> SpadeHeadPolicy: ...
 
 
+def _spade_mass_rows(request, blocks, shape, grid, head, key_summary, target):
+    """Reserve 3-D neighbors, then fill a bounded prefix by estimated visual mass."""
+    count = len(blocks)
+    budget = math.ceil(request.density * count)
+    if request.density == 1 or budget == 1:
+        for i in range(count):
+            yield range(count) if request.density == 1 else [i]
+        return
+    scale = request.scale if request.scale is not None else request.query.shape[-1] ** -0.5
+    sizes = key_summary.new_tensor([b.numel() for b in blocks]).log_()
+    _, height, width = (math.ceil(n / tile) for n, tile in zip(grid, shape, strict=True))
+    ids = torch.arange(count, device=key_summary.device)
+    coords = (ids // (height * width), ids // width % height, ids % width)
+    local_limit = min(7, (budget + 1) // 2)
+    # Bound score workspace even when the spatial grid is large.
+    chunk = max(1, min(128, 262144 // count))
+    for start in range(0, count, chunk):
+        part = slice(start, start + chunk)
+        q = torch.stack([request.query[b, head].float().mean(0) for b in blocks[part]])
+        mass = ((q @ key_summary.T) * scale + sizes).softmax(-1)
+        distance = sum((axis[part, None] - axis).abs() for axis in coords)
+        priority = mass.masked_fill(distance > 1, -1).masked_fill_(distance == 0, 2)
+        neighbors = priority.argsort(descending=True, stable=True)[:, :local_limit]
+        local = torch.zeros_like(mass, dtype=torch.bool)
+        local.scatter_(1, neighbors, priority.gather(1, neighbors) >= 0)
+        ranked = (mass + 2 * local).argsort(descending=True, stable=True)[:, :budget]
+        ordered = mass.gather(1, ranked)
+        keep = local.gather(1, ranked)
+        keep[:, 1:] |= ordered.cumsum(1)[:, :-1] < target
+        for row in ranked.masked_fill(~keep, -1).tolist():
+            yield sorted(j for j in row if j >= 0)
+
+
 @dataclass(frozen=True)
 class SPADEPicker:
     candidates: tuple[tuple[int, int, int], ...] = ((1, 4, 4), (2, 2, 4), (4, 2, 2))
     policy: SpadePolicyFunction | None = None
+    mass_target: float = 0.0
 
     def __call__(self, request: BlockSparseRequest) -> BlockSparsePlan:
         request.validate()
         if not self.candidates:
             raise ValueError("SPADE requires at least one 3-D blocking candidate.")
+        if (type(self.mass_target) not in {int, float} or not 0 <= self.mass_target <= 1
+                or self.mass_target and self.policy is not None):
+            raise ValueError("Adaptive SPADE requires a valid mass target and no custom head policy.")
         rows = []
         for sample_id, sample in enumerate(request.layout.samples):
             candidates = [_blocks(sample.video, sample.grid, shape) for shape in self.candidates]
@@ -337,6 +378,14 @@ class SPADEPicker:
                     raise ValueError("SPADE policy must return a valid per-head sparsity scheme.")
                 kh = head // (request.query.shape[1] // request.key.shape[1])
                 key_summary = torch.stack([request.key[b, kh].float().mean(0) for b in blocks])
+                if self.mass_target:
+                    selections = _spade_mass_rows(request, blocks, self.candidates[winner], sample.grid,
+                                                  head, key_summary, self.mass_target)
+                    for queries, indices in zip(blocks, selections, strict=True):
+                        video_keys = torch.cat([blocks[j] for j in indices])
+                        rows.append(_row(sample_id, head, queries, torch.cat((video_keys, sample.global_keys))))
+                    rows.extend(_global_row(sample_id, head, sample))
+                    continue
                 for i, queries in enumerate(blocks):
                     q_summary = request.query[queries, head].float().mean(0)
                     importance = key_summary @ q_summary
@@ -959,7 +1008,7 @@ class BlockSparseRun:
             else:
                 picker = HVAPicker(self.state, anchor_backend=self.policy.hva_anchor_backend)
         else:
-            picker = SPADEPicker()
+            picker = SPADEPicker(mass_target=self.policy.spade_mass_target)
         try:
             return block_sparse_attention(request, value, picker, scheduler=self.scheduler,
                                           sink_logits=sink_logits, softcap=softcap)

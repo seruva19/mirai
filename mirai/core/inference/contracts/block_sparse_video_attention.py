@@ -376,6 +376,49 @@ def test_hva_triton_policy_uses_mocked_anchor_dispatch_and_matches_torch(monkeyp
         BlockSparsePolicy("hva", selector="park", hva_anchor_backend="triton")
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))])
+def test_spade_adaptive_mass_reserves_true_neighbors_and_caps_rows(device):
+    video = torch.arange(12, device=device)
+    global_ids = torch.tensor([12], device=device)
+    layout = BasaLayout((BasaSample(video, global_ids, global_ids, (2, 2, 3)),), 13)
+    q = torch.zeros(13, 1, 1, device=device)
+    k = torch.zeros_like(q)
+    q[2] = 1
+    k[3] = 10  # Next flattened token starts a new row.
+    k[8] = 20  # Same spatial point in the next frame.
+    request = BlockSparseRequest(q, k, layout, density=1/3)
+    picker = SPADEPicker(candidates=((1, 1, 1),), mass_target=0.9)
+    rows = picker(request).rows
+    assert rows[2].keys.tolist() == [2, 8, 12]
+    assert rows[0].keys.tolist() == [0, 1, 2, 3, 12]
+    assert rows[-1].keys.tolist() == list(range(13))
+    for i, row in enumerate(rows[:-1]):
+        assert i in row.keys and row.keys[-1] == 12 and len(row.keys) <= 5
+    v = torch.arange(13, device=device, dtype=torch.float32).view_as(q)
+    actual = block_sparse_attention(request, v, picker)
+    for row in rows:
+        logits = q[row.queries, 0] @ k[row.keys, 0].T
+        torch.testing.assert_close(actual[row.queries, 0], logits.softmax(-1) @ v[row.keys, 0])
+
+
+def test_spade_adaptive_mass_runtime_preserves_full_density_and_rejects_conflicts():
+    from mirai.core.models.block_sparse_video_attention import BlockSparseRun
+
+    q, k, v = _inputs()
+    layout = _layout()
+    run = BlockSparseRun(BlockSparsePolicy("spade", density=1, spade_mass_target=0.01), seed=13)
+    run.begin_branch(0, "cond")
+    try:
+        torch.testing.assert_close(run.attention(q, k, v, layout=layout, layer=0), _dense(q, k, v, layout))
+    finally:
+        run.end_branch()
+    with pytest.raises(ValueError, match="spade_mass_target"):
+        BlockSparsePolicy("hva", spade_mass_target=0.8)
+    with pytest.raises(ValueError, match="spade_mass_target"):
+        BlockSparsePolicy("spade", selector="park", spade_mass_target=0.8)
+
+
 def test_hva_triton_dispatch_fails_closed_and_picker_rolls_back(monkeypatch):
     import builtins
 
@@ -1240,6 +1283,29 @@ def test_magi2_binding_rejects_bad_geometry_and_parallel_layout():
         with pytest.raises(ValueError, match="1024"):
             attention._mirai_basa_execute(attention, oversized, oversized, oversized, large, torch.tensor([1025]))
         run.end_branch()
+
+
+def test_magi2_spade_mass_budget_keeps_local_window_and_global_conditioning():
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.basa import (
+        bind_magi2_block_sparse, bind_magi2_block_sparse_run, magi2_basa_layout,
+    )
+
+    coords = torch.tensor([[0, 0, i, 1, 1, 48] for i in range(48)] + [[0, 0, 0, 1, 1, 1]] * 2)
+    layout = magi2_basa_layout(coords, torch.tensor([0] * 48 + [1, 2]), torch.tensor([0, 50]))
+    q, k = torch.zeros(1, 50, 2, 4), torch.zeros(1, 50, 1, 4)
+    v = torch.arange(50.).view(1, 50, 1, 1).expand_as(k).contiguous()
+    attention = SimpleNamespace(_mirai_attention_backend=None, sinks=torch.zeros(1, 2),
+                                config=SimpleNamespace(attn_softcap=-1.0))
+    transformer = SimpleNamespace(block=SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+    bind_magi2_block_sparse(transformer, BlockSparsePolicy("spade", density=1/3, spade_mass_target=0.1))
+    with torch.inference_mode(), bind_magi2_block_sparse_run(transformer, 3) as run:
+        run.begin_branch(0, "cond")
+        out = attention._mirai_basa_execute(attention, q, k, v, layout, torch.tensor([50]))
+        run.end_branch()
+    # First two four-token blocks, two global keys and the softmax sink.
+    torch.testing.assert_close(out[0], torch.full_like(out[0], (sum(range(8)) + 48 + 49) / 11))
 
 
 def test_magi2_binding_keeps_audio_and_text_sample_local():

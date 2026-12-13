@@ -729,7 +729,8 @@ class InferenceSession:
                                            cfg.inference.sparse_attention_west_prior_path,
                                            cfg.inference.bsa_execution_planner,
                                            cfg.inference.bsa_execution_profile_path,
-                                           hva_anchor_backend=cfg.inference.hva_anchor_backend)
+                                           hva_anchor_backend=cfg.inference.hva_anchor_backend,
+                                           spade_mass_target=cfg.inference.spade_mass_target)
             trainer.pipeline.configure_sparse_attention(policy)
 
         if getattr(cfg.inference, "sparse_cache_coupling", "off") != "off":

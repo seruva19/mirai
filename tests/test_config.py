@@ -84,6 +84,15 @@ class ConfigTests(unittest.TestCase):
                 {"inference": {"task": "a2v", "input_audio": 3}}
             )
 
+    def test_spade_mass_target_is_explicit_and_scoped(self) -> None:
+        self.assertEqual(TrainingConfig.from_dict({}).inference.spade_mass_target, 0)
+        options = {"sparse_attention_mode": "spade", "spade_mass_target": 0.9}
+        self.assertEqual(TrainingConfig.from_dict({"inference": options}).inference.spade_mass_target, 0.9)
+        for change in ({"spade_mass_target": True}, {"spade_mass_target": 1.1},
+                       {"sparse_attention_mode": "hva"}, {"sparse_attention_selector": "park"}):
+            with self.assertRaisesRegex(ConfigError, "spade_mass_target"):
+                TrainingConfig.from_dict({"inference": {**options, **change}})
+
     def test_hva_anchor_backend_is_explicit_and_hva_scoped(self) -> None:
         self.assertEqual(TrainingConfig.from_dict({}).inference.hva_anchor_backend, "torch")
         cfg = TrainingConfig.from_dict(
