@@ -585,6 +585,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 "memory.packed_stream_backend='gds'."
             )
         self._shards = {}
+        self._page_stripes = set()
         self._replica_readers: list[Any] = []
         self._shard_candidates: dict[str, tuple[tuple[int, Path, Any], ...]] = {}
         self._profiled_primary = {}
@@ -662,12 +663,17 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                         rep_dev, rep_reader = _open_shard_reader(replica_path)
                         if lossless_pages:
                             rep_reader.trace_shard = name
+                            rep_reader.share_decodes(reader)
                         self._replica_readers.append(rep_reader)
                         if plan is not None:
                             rep_dev = plan.lane_id(replica_path)
                         candidates.append((rep_dev, replica_path, rep_reader))
                 if len(candidates) > 1:
                     if plan is not None and lossless_pages:
+                        if all(candidate.starts == reader.starts and all(
+                            a[2] == b[2] for a, b in zip(candidate.pages, reader.pages, strict=True)
+                        ) for _, _, candidate in candidates[1:]):
+                            self._page_stripes.add(name)
                         for lane, _, candidate in candidates:
                             candidate.trace_lane = lane
                     self._shard_candidates[name] = tuple(candidates)
@@ -2575,6 +2581,21 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             yield by_path[chosen_path]
 
     def _read_striped(self, name, requests, priority):
+        if name in self._page_stripes:
+            # Dispatch all fragments of a page together, even across extent
+            # boundaries. Each lane can use its own physical page ordering.
+            shard = self._shards[name]
+            grouped = {}
+            for buffer, offset in requests:
+                for page in shard.covering_pages(offset, buffer.nbytes):
+                    start = max(page[0], offset)
+                    end = min(page[0] + page[2], offset + buffer.nbytes)
+                    grouped.setdefault(page, []).append((buffer[start - offset:end - offset], start))
+            pages = iter(grouped.items())
+            storage = 0
+            while wave := list(islice(pages, 256)):
+                storage += self._read_stripe_wave(name, wave, priority, shard=shard)
+            return len(grouped), storage
         extent = self._replica_dispatcher.plan.extent_bytes
         parts = (
             (buffer[start:start + extent], offset + start)
@@ -2587,7 +2608,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             count += len(wave)
         return count, storage
 
-    def _read_stripe_wave(self, name, wave, priority):
+    def _read_stripe_wave(self, name, wave, priority, *, shard=None):
         dispatcher = self._replica_dispatcher
         candidates = self._shard_candidates[name]
         choices = [(dev, path) for dev, path, _ in candidates]
@@ -2595,9 +2616,16 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         trace = _request.get()
         groups = {}
         with ExitStack() as reservations:
-            for view, offset in wave:
-                _, path = reservations.enter_context(dispatcher.dispatch(choices, view.nbytes))
-                groups.setdefault(path, []).append((view, offset))
+            if shard is None:
+                for view, offset in wave:
+                    _, path = reservations.enter_context(dispatcher.dispatch(choices, view.nbytes))
+                    groups.setdefault(path, []).append((view, offset))
+            else:
+                for page, fragments in wave:
+                    # Encoded prefixes belong to the primary file only.
+                    lanes = choices[:1] if shard.has_prefix(page) else choices
+                    _, path = reservations.enter_context(dispatcher.dispatch(lanes, page[3]))
+                    groups.setdefault(path, []).extend(fragments)
 
             def read_group(path, parts):
                 lane, reader = readers[path]

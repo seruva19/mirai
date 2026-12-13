@@ -383,10 +383,25 @@ class PackedPageReader(PackedShardReader):
             yield page
             offset = page[0] + page[2]
 
+    def share_decodes(self, primary):
+        """Join verified logical pages across replicas before any I/O workers start."""
+        self._prefix_lock = primary._prefix_lock
+        self._decoding = primary._decoding
+
+    @staticmethod
+    def _decode_key(page):
+        # Replica offsets, compressed sizes and physical order are independent.
+        logical, _, raw, _, checksum = page
+        return logical, raw, checksum
+
+    def has_prefix(self, page):
+        with self._prefix_lock:
+            return page in self._prefixes
+
     def reserve_prefix(self, page, token):
         size = page[3] // 2
         with self._prefix_lock:
-            if not size or page in self._prefixes:
+            if not size or page in self._prefixes or self._decode_key(page) in self._decoding:
                 return False
             self._prefixes[page] = (token, Future())
             self.prefix_reserved += size
@@ -482,10 +497,11 @@ class PackedPageReader(PackedShardReader):
     def _read_page(self, page):
         # Only join synchronous decodes already owned by a running reader.
         # Never wait on work queued on the caller's own executor.
+        key = self._decode_key(page)
         with self._prefix_lock:
-            pending = self._decoding.get(page)
+            pending = self._decoding.get(key)
             if pending is None:
-                self._decoding[page] = future = Future()
+                self._decoding[key] = future = Future()
         if pending is not None:
             return pending.result(), 0
         try:
@@ -499,8 +515,8 @@ class PackedPageReader(PackedShardReader):
             raise
         finally:
             with self._prefix_lock:
-                if self._decoding.get(page) is future:
-                    del self._decoding[page]
+                if self._decoding.get(key) is future:
+                    del self._decoding[key]
 
     def readinto(self, buffer, offset):
         return self.readinto_batch([(buffer, offset)])[0]

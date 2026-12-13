@@ -1672,6 +1672,96 @@ def test_replica_page_reads_reassemble_independent_physical_layouts(tmp_path):
         assert trace[0].storage_bytes == reader.snapshot()["storage_read_bytes"] - before["storage_read_bytes"]
         assert all(r.page for r in trace[0].reads)
         assert {read.replica_lane for read in trace[0].reads} == {0, 1}
+        assert len(trace[0].reads) == 4
+        assert reader.snapshot()["page_decoded_bytes"] == weight.numel() * weight.element_size()
+
+
+@pytest.mark.parametrize("invalidate", [False, True])
+def test_replica_page_decode_shares_only_matching_generations(tmp_path, monkeypatch, invalidate):
+    from concurrent.futures import ThreadPoolExecutor
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+
+    index, _, weight = _striped_source(tmp_path)
+    prepare_packed_pages(tmp_path / "weights.safetensors", rows_per_page=2)
+    prepare_packed_pages(tmp_path / "mirror" / "weights.safetensors", rows_per_page=2, order=[3, 1, 0, 2])
+    with StreamingPackedTensorMapping(index, lossless_pages=True) as reader:
+        primary = reader._shards["weights.safetensors"]
+        replica, = reader._replica_readers
+        page = primary.pages[0]
+        assert page[1] != replica.pages[0][1]
+        decode = replica.decode
+        started, release, joined = threading.Event(), threading.Event(), threading.Event()
+
+        def delayed(page):
+            started.set()
+            assert release.wait(5)
+            return decode(page)
+
+        monkeypatch.setattr(replica, "decode", delayed)
+        first, second = memoryview(bytearray(65536)), memoryview(bytearray(65536))
+        with ThreadPoolExecutor(2) as pool:
+            owner = pool.submit(replica.readinto, first, page[0])
+            try:
+                assert started.wait(5)
+                assert not primary.reserve_prefix(page, object())
+                pending = primary._decoding[primary._decode_key(page)]
+                result = pending.result
+
+                def join():
+                    joined.set()
+                    return result(timeout=5)
+
+                monkeypatch.setattr(pending, "result", join)
+                if invalidate:
+                    reader.invalidate_cache()
+                demand = pool.submit(primary.readinto, second, page[0] + 65536)
+                if invalidate:
+                    assert demand.result(timeout=5) == page[3]
+                    assert not joined.is_set()
+                else:
+                    assert joined.wait(5)
+            finally:
+                release.set()
+            assert owner.result(timeout=5) == replica.pages[0][3]
+            assert demand.result(timeout=5) == (page[3] if invalidate else 0)
+        assert first.tobytes() == weight[0].numpy().tobytes()
+        assert second.tobytes() == weight[1].numpy().tobytes()
+        assert not primary._decoding
+
+
+def test_replica_page_different_boundaries_preserve_extent_dispatch(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+
+    index, _, weight = _striped_source(tmp_path)
+    prepare_packed_pages(tmp_path / "weights.safetensors", rows_per_page=2)
+    prepare_packed_pages(tmp_path / "mirror" / "weights.safetensors", rows_per_page=4)
+    with StreamingPackedTensorMapping(index, lossless_pages=True, cache_expert_slices=True,
+                                      cache_capacity_bytes=2**20) as reader:
+        ids = [6, 1, 0, 7, 3, 5]
+        assert torch.equal(reader.get_slices_to_device("w", ids, device="cpu"), weight[ids])
+        assert reader.snapshot()["replica_dispatches"] == len(ids)
+        assert reader.snapshot()["replica_inflight_bytes"] == 0
+
+
+def test_replica_page_prefix_uses_primary_and_disjoint_rows_decode_once(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_pages import prepare_packed_pages
+
+    index, _, weight = _striped_source(tmp_path)
+    prepare_packed_pages(tmp_path / "weights.safetensors", rows_per_page=4)
+    prepare_packed_pages(tmp_path / "mirror" / "weights.safetensors", rows_per_page=4, order=[1, 0])
+    with StreamingPackedTensorMapping(index, lossless_pages=True, cache_expert_slices=True,
+                                      cache_capacity_bytes=2**20) as reader:
+        primary = reader._shards["weights.safetensors"]
+        page = primary.pages[1]
+        token = object()
+        assert primary.reserve_prefix(page, token)
+        primary.read_prefix(page, token)
+        ids = [0, 2, 4, 6]
+        assert torch.equal(reader.get_slices_to_device("w", ids, device="cpu"), weight[ids])
+        stats = reader.snapshot()
+        assert stats["page_prefix_used_bytes"] == page[3] // 2
+        assert stats["page_decoded_bytes"] == sum(p[2] for p in primary.pages)
+        assert stats["replica_inflight_bytes"] == 0
 
 
 def test_replica_failures_drain_reservations_and_validate_before_dispatch(tmp_path, monkeypatch):

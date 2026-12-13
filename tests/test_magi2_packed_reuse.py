@@ -2220,7 +2220,7 @@ def test_concurrent_page_rows_share_only_live_decodes(tmp_path, monkeypatch, act
                 if action == "invalidate":
                     reader.invalidate_cache()
                 else:
-                    pending = shard._decoding[page]
+                    pending = shard._decoding[shard._decode_key(page)]
                     result = pending.result
 
                     def join():
