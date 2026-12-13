@@ -4624,6 +4624,39 @@ def test_grouped_gguf_projection_matches_dequantized_reference(fmt: str, persist
 
 
 @pytest.mark.skipif(not _CUDA, reason="requires CUDA")
+def test_packed_pipeline_depths_preserve_fp8_forward_and_dx(monkeypatch):
+    pytest.importorskip("triton")
+    from mirai.core.models.compressed_weights.quantization import grouped_fp4_triton as kernels
+
+    depths = {}
+    for config in kernels._PACKED_CONFIGS:
+        geometry = (*sorted(config.kwargs.items()), config.num_warps)
+        depths.setdefault(geometry, set()).add(config.num_stages)
+    assert depths and all(values == {1, 2, 3} for values in depths.values())
+    class SelectedConfigs(dict):
+        def get(self, key):
+            return self.pop(key)
+
+    tuned = SelectedConfigs()
+    monkeypatch.setattr(kernels, "_PACKED_TUNED_CONFIGS", tuned)
+    shape = (96, 128)
+    codes = (torch.arange(3 * 96 * 128, device="cuda") % 72).to(torch.uint8).reshape(3, *shape)
+    scales = torch.ones(3, 1, 1, device="cuda")
+    ends = torch.tensor([13, 13, 32], device="cuda", dtype=torch.int32)
+    for transposed in (False, True):
+        k, n = shape[::-1] if transposed else shape
+        x = torch.eye(32, k, device="cuda", dtype=torch.bfloat16)
+        kwargs = dict(columns=n, max_group_rows=19, transposed=transposed, persistent=True)
+        reference = kernels.grouped_fp8_projection(x, codes, scales, ends, **kwargs)
+        key = (x.device, x.dtype, 3, k, n, 1, 128, transposed, False, 0, False, True, 32)
+        for config in kernels._PACKED_CONFIGS:
+            tuned[key, 2] = config
+            actual = kernels.grouped_fp8_projection(x, codes, scales, ends, use_tuned=True, **kwargs)
+            assert not tuned
+            assert torch.equal(actual, reference)
+
+
+@pytest.mark.skipif(not _CUDA, reason="requires CUDA")
 @pytest.mark.parametrize("persistent", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_grouped_fp8_single_storage_grid_forward_and_dx(persistent, dtype):

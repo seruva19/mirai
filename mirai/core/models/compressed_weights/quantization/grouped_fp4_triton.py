@@ -317,7 +317,9 @@ def _persistent_grouped_packed(
 _PACKED_TUNED_CONFIGS = {}
 _PACKED_CONFIGS = [
     triton.Config({"BM": 16, "BN": bn, "BK": bk}, num_warps=warps, num_stages=stages)
-    for bn, bk, warps, stages in ((32, 32, 4, 2), (64, 32, 4, 3), (32, 32, 2, 3), (64, 64, 8, 2))
+    for bn, bk, warps in ((32, 32, 4), (64, 32, 4), (32, 32, 2), (64, 64, 8))
+    # Keep tile geometry fixed while probing compiler pipeline depth.
+    for stages in (1, 2, 3)
 ]
 @lru_cache(maxsize=None)
 def _packed_autotuner(device, bucket, distribution):

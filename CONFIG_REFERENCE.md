@@ -8092,7 +8092,10 @@ and paged expert graphs.
 Defaults to `false`. Tunes persistent packed expert projections at trainer startup
 with skewed and sparse synthetic routes for both projection directions. A positive
 `moe_autotune_warmup_rows` selects a power-of-two bucket. Otherwise warmup uses
-16, 64, and 256 rows.
+16, 64, and 256 rows. For each tile shape and warp count the warmup tries
+one, two and three Triton pipeline stages independently of disk and host
+prefetch depth. This adds startup work. The compiler decides which loads
+can overlap. Untuned launches keep their default pipeline settings.
 
 ### `moe_capture_packed_compute_island`
 
