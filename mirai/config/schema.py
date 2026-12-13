@@ -549,6 +549,7 @@ class TrainingSection:
     layerwise_replay_costs_ms: list[float] = field(default_factory=list)
     layerwise_replay_read_ms_per_mib: float = 0.0
     layerwise_replay_read_basis: str = "logical"
+    layerwise_moe_reconstruction_mib: int = 0
     layerwise_pinned_boundary_layers: int = -1
     layerwise_skip_frozen_prefix: bool = False
     layerwise_packed_reuse_mib: int = 0
@@ -1909,6 +1910,7 @@ class TrainingConfig:
             "layerwise_replay_costs_ms",
             "layerwise_replay_read_ms_per_mib",
             "layerwise_replay_read_basis",
+            "layerwise_moe_reconstruction_mib",
             "layerwise_pinned_boundary_layers",
             "layerwise_skip_frozen_prefix",
             "layerwise_packed_reuse_mib",
@@ -2213,6 +2215,12 @@ class TrainingConfig:
             raise ConfigError(
                 "training.layerwise_rng_mode must be 'strict_rng_free' or 'per_microbatch_fork'."
             )
+        moe_reconstruction = training_table.get("layerwise_moe_reconstruction_mib", 0)
+        if type(moe_reconstruction) is not int or moe_reconstruction < 0 or (
+            moe_reconstruction and (replay_basis != "storage" or layerwise_rng_mode != "strict_rng_free")
+        ):
+            raise ConfigError("training.layerwise_moe_reconstruction_mib requires non-negative integer MiB, "
+                              "storage replay planning and strict_rng_free when enabled.")
 
         optimizer_table = _expect_table("optimizer", payload.get("optimizer", {}))
         optimizer_allowed = {
@@ -3929,6 +3937,7 @@ class TrainingConfig:
             layerwise_replay_costs_ms=[float(c) for c in replay_costs],
             layerwise_replay_read_ms_per_mib=float(replay_read),
             layerwise_replay_read_basis=replay_basis,
+            layerwise_moe_reconstruction_mib=moe_reconstruction,
             layerwise_pinned_boundary_layers=pinned_layers,
             layerwise_skip_frozen_prefix=skip_prefix,
             layerwise_packed_reuse_mib=reuse_mib,

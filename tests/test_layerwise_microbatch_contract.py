@@ -713,6 +713,81 @@ def test_replay_replans_distinct_packed_reads_across_windows_and_steps(tmp_path,
         assert all(p.grad is None for p in candidate.trainable_parameters())
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_packed_moe_reconstruction_skips_disk_only_for_no_grad_passes(tmp_path, device):
+    from mirai.core.models.compressed_weights.packed.packed_trace import capture_packed_traffic
+    from mirai.core.models.magi2_preview.grouped_moe import Magi2GroupedMoEPlan, Magi2QuantizedGroupedMoEBackend
+    from mirai.core.models.magi2_preview.packed_experts import load_magi2_nf4_packed_state, save_magi2_nf4_packed_state
+    from mirai.core.models.magi2_preview.quantized_experts import quantize_magi2_experts_in_place
+    from mirai.vendors.magi2_preview.model.magi2_preview import CoreMultiHeadMoE, CoreMultiHeadMoEConfig
+
+    def make_experts():
+        root = nn.Module()
+        root.mlp = nn.Module()
+        moe = root.mlp.moe_mlp = CoreMultiHeadMoE(CoreMultiHeadMoEConfig(
+            hidden_size=16, num_heads=2, num_experts=4, top_k=2, expert_intermediate_size=16,
+            num_layers=1, params_dtype=torch.float32, score_func="sigmoid", route_norm=True, route_scale=1.0,
+        ))
+        with torch.no_grad():
+            for value in (moe.gate, moe.W_gate, moe.W_up, moe.W_down, moe.router.expert_bias):
+                value.normal_(std=0.1)
+        return root.requires_grad_(False)
+
+    torch.manual_seed(12)
+    source = make_experts()
+    quantize_magi2_experts_in_place(source, quant_format="int4")
+    path = save_magi2_nf4_packed_state(tmp_path / "weights", source)
+    target = make_experts().to(device)
+    stores = load_magi2_nf4_packed_state(
+        path, target, blocksize=64, quant_format="int4", range_read_backend="staged", stream_cache_bytes=0,
+    )
+    moe = target.mlp.moe_mlp
+    backend = Magi2QuantizedGroupedMoEBackend(
+        Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"), expert_autograd="segmented_recompute",
+    )
+
+    class PackedAdapter(SyntheticLayerwiseAdapter):
+        def forward_layer(self, layer_idx, hidden, cond_state, **kwargs):
+            output, route = super().forward_layer(layer_idx, hidden, cond_state, **kwargs)
+            rows = output.reshape(-1, 2, 8)
+            probs, ids = moe._route(rows)
+            return output + backend.execute(moe, rows, probs, ids).reshape_as(output), route
+
+    batches = [{k: v.to(device) for k, v in batch.items()} for batch in make_batches(2)]
+
+    def run(model, budget):
+        adapter = PackedAdapter(model.to(device))
+        adapter.prologue_device = torch.device(device)
+        with capture_packed_traffic(max_rows=8192) as events:
+            metrics, aborted, _ = execute_layerwise_microbatches(
+                adapter=adapter, grad_accum=2, build_batch=batches.__getitem__, params=model.trainable_parameters(),
+                config=LayerwiseMicrobatchConfig(
+                    window=2, checkpoint_interval=4, replay_costs_ms=(1,) * 4, replay_read_ms_per_mib=1,
+                    replay_read_basis="storage", moe_reconstruction_mib=budget,
+                ),
+            )
+        assert not aborted
+        volume = {phase: sum(e.storage_bytes for e in events if e.phase == phase)
+                  for phase in ("forward", "reconstruct", "replay", "backward")}
+        return metrics, volume
+
+    reference, candidate = make_model_pair()
+    with next(iter(stores.values()))._packed_range_reader.reader:
+        expected, reads = run(reference, 0)
+        actual, cached = run(candidate, 1)
+    assert reads["reconstruct"] > 0 and cached["reconstruct"] == 0
+    for phase in ("forward", "replay", "backward"):
+        assert reads[phase] == cached[phase] > 0
+    assert actual["loss_values"] == expected["loss_values"]
+    assert_parameter_gradients_equal(reference, candidate)
+    stats = actual["diagnostics"]
+    assert stats["layerwise_moe_reconstruction_hits"] == 12
+    assert stats["layerwise_moe_reconstruction_mismatches"] == 0
+    assert 0 < stats["layerwise_moe_reconstruction_peak_bytes"] <= 1 << 20
+    assert "layerwise_moe_reconstruction_hits" not in expected["diagnostics"]
+
+
 def test_packed_traffic_identifies_layerwise_phases_and_windows(tmp_path):
     from safetensors.torch import save_file
 

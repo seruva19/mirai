@@ -19,6 +19,84 @@ PackedStreamCacheKey = tuple[str, str, tuple[int, ...]]
 PackedStreamCacheValue = tuple[Any, ...]
 
 
+_moe_reconstruction = ContextVar("moe_reconstruction", default=None)
+
+
+class MoEReconstructionCache:
+    """Keep exact grouped results within a single deterministic accumulation window."""
+
+    def __init__(self, budget, anchors):
+        self.budget = budget
+        self.repeats = [0] * len(anchors)
+        for i in range(len(anchors) - 2, -1, -1):
+            if anchors[i] == anchors[i + 1]:
+                self.repeats[i] = self.repeats[i + 1] + 1
+        self.entries = {}
+        self.used = self.peak = self.hits = self.mismatches = 0
+        self.hit_layers = set()
+
+    @contextmanager
+    def bind(self, layer, micro, reads=None):
+        if not self.repeats[layer]:
+            yield
+            return
+        token = _moe_reconstruction.set((self, layer, micro, reads))
+        try:
+            yield
+        finally:
+            _moe_reconstruction.reset(token)
+
+    def release(self, layer):
+        for key in [key for key in self.entries if key[0] == layer]:
+            self.used -= self.entries.pop(key)[1]
+
+    def execute(self, layer, micro, reads, backend, module, inputs):
+        import torch
+
+        key = (layer, micro, module)
+        if reads is None:
+            entry = self.entries.get(key)
+            if entry is not None:
+                _, _, saved, result = entry
+                if all(
+                    x.device == y.device and x.dtype == y.dtype and x.shape == y.shape
+                    and torch.equal(x.contiguous().view(torch.uint8), y.view(torch.uint8))
+                    for x, y in zip(inputs, saved, strict=True)
+                ):
+                    self.hits += 1
+                    self.hit_layers.add(layer)
+                    return result.clone()
+                self.mismatches += 1
+            return backend(module, *inputs)
+
+        before = reads.mean_bytes()
+        result = backend(module, *inputs)
+        size = result.nbytes + sum(x.nbytes for x in inputs)
+        benefit = (reads.mean_bytes() - before) * self.repeats[layer]
+        if not size or size > self.budget or benefit <= 0 or key in self.entries:
+            return result
+        score = benefit / size
+        if self.used + size > self.budget:
+            victims = []
+            freed = 0
+            for victim in sorted(self.entries, key=lambda k: self.entries[k][0]):
+                value, cost = self.entries[victim][:2]
+                if value >= score:
+                    return result
+                victims.append(victim)
+                freed += cost
+                if self.used + size - freed <= self.budget:
+                    break
+            for victim in victims:
+                del self.entries[victim]
+            self.used -= freed
+        copies = tuple(x.clone(memory_format=torch.contiguous_format) for x in inputs)
+        self.entries[key] = (score, size, copies, result.clone(memory_format=torch.contiguous_format))
+        self.used += size
+        self.peak = max(self.peak, self.used)
+        return result
+
+
 def _tensors_retained_bytes(tensors: Sequence[Any]) -> int:
     total = 0
     seen_storages: set[int] = set()

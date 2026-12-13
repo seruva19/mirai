@@ -1822,6 +1822,40 @@ def test_storage_counter_includes_compressed_misses_and_skips_cache_hits(tmp_pat
             assert len(events) == (4 if prefetch else 2)
 
 
+def test_moe_reconstruction_rank_budget_and_exact_inputs():
+    from mirai.core.models.compressed_weights.packed.packed_stream_cache import MoEReconstructionCache
+    from mirai.core.models.compressed_weights.packed.packed_trace import PackedStorageCounter
+
+    cache = MoEReconstructionCache(20, [0, 0, 0, 3])
+    assert cache.repeats == [2, 1, 0, 0]
+    reads = PackedStorageCounter()
+    inputs = (torch.tensor([0.0]), torch.tensor([1.0]), torch.tensor([3]))
+    calls = []
+
+    def compute(module, x, probs, ids):
+        calls.append(module)
+        reads.add(16)
+        return x + probs + ids
+
+    with torch.no_grad(), reads.measure():
+        for layer in (2, 1, 0, 1):
+            cache.execute(layer, 0, reads, compute, "experts", inputs)
+        assert list(cache.entries) == [(0, 0, "experts")]
+        assert cache.used == cache.peak == 20
+        out = cache.execute(0, 0, None, compute, "experts", inputs)
+        out.zero_()
+        assert cache.execute(0, 0, None, compute, "experts", inputs).item() == 4
+        assert len(calls) == 4 and cache.hits == 2
+        for i, changed in enumerate((torch.tensor([-0.0]), torch.tensor([0.5]), torch.tensor([1]))):
+            other = (*inputs[:i], changed, *inputs[i + 1:])
+            cache.execute(0, 0, None, compute, "experts", other)
+        assert len(calls) == 7 and cache.mismatches == 3
+        cache.release(0)
+        assert cache.used == 0 and not cache.entries
+        cache.execute(0, 0, reads, lambda *args: torch.ones(2), "experts", inputs)
+        assert not cache.entries
+
+
 def test_backward_feedback_bounds_rate_and_depth_without_wall_clock():
     from mirai.core.models.compressed_weights.packed.packed_stream_cache import _BackwardWindow
 

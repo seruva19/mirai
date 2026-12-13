@@ -12,6 +12,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import torch
 
+from mirai.core.models.compressed_weights.packed.packed_stream_cache import MoEReconstructionCache
 from mirai.core.models.compressed_weights.packed.packed_trace import (
     PackedStorageCounter, capture_unique_packed_bytes, packed_phase,
 )
@@ -45,6 +46,7 @@ class LayerwiseMicrobatchConfig:
     replay_costs_ms: tuple[float, ...] = ()
     replay_read_ms_per_mib: float = 0.0
     replay_read_basis: str = "logical"
+    moe_reconstruction_mib: int = 0
 
     def resolve_window(self, grad_accum: int) -> int:
         if type(self.checkpoint_interval) is not int or self.checkpoint_interval < 1:
@@ -56,6 +58,10 @@ class LayerwiseMicrobatchConfig:
             raise ValueError("Replay read cost must be finite and non-negative and requires per-layer replay costs.")
         if self.replay_read_basis not in ("logical", "storage") or (self.replay_read_basis == "storage" and not rate):
             raise ValueError("Storage-based replay planning requires a positive read cost and a valid basis.")
+        if type(self.moe_reconstruction_mib) is not int or self.moe_reconstruction_mib < 0 or (
+            self.moe_reconstruction_mib and (self.replay_read_basis != "storage" or self.rng_mode != "strict_rng_free")
+        ):
+            raise ValueError("MoE reconstruction caching requires storage planning and strict_rng_free.")
         g = int(grad_accum)
         if g < 1:
             raise ValueError("grad_accum must be >= 1.")
@@ -958,6 +964,7 @@ def execute_layerwise_microbatches(
         planned = None
         read_cost = config.replay_read_ms_per_mib
         checkpoint_history = []
+        moe_hits = moe_mismatches = moe_peak = 0
         if read_cost and previous_replay_bytes and (
             len(previous_replay_bytes) != num_layers or any(type(n) is not int or n < 0 for n in previous_replay_bytes)
         ):
@@ -1052,6 +1059,10 @@ def execute_layerwise_microbatches(
             ]
 
             storage = config.replay_read_basis == "storage"
+            moe_cache = None
+            if config.moe_reconstruction_mib:
+                anchors = [store.anchor(i, first_layer) if i >= first_layer else i for i in range(num_layers)]
+                moe_cache = MoEReconstructionCache(config.moe_reconstruction_mib << 20, anchors)
             forward_reads = [PackedStorageCounter() for _ in range(num_layers)] if storage else None
             rebuild_reads = [PackedStorageCounter() for _ in range(num_layers)] if storage else None
             demand_bytes = [0] * num_layers if read_cost and not storage else None
@@ -1076,7 +1087,9 @@ def execute_layerwise_microbatches(
                                 rng_table[layer_idx][local_m] = rng_before
                             if layer_idx >= first_layer and store.anchor(layer_idx, first_layer) == layer_idx:
                                 store.save(layer_idx, local_m, h_in)
-                            with packed_phase("forward", layer_idx, window_start + local_m):
+                            cache_scope = (moe_cache.bind(layer_idx, local_m, forward_reads[layer_idx])
+                                           if moe_cache is not None else nullcontext())
+                            with packed_phase("forward", layer_idx, window_start + local_m), cache_scope:
                                 h_out, routing_rec = adapter.forward_layer(
                                     layer_idx,
                                     h_in,
@@ -1200,6 +1213,8 @@ def execute_layerwise_microbatches(
             prefetched_layers: set[int] = set()
             for layer_idx in range(num_layers - 1, first_layer - 1, -1):
                 anchor = store.anchor(layer_idx, first_layer)
+                if moe_cache is not None:
+                    moe_cache.release(layer_idx)
                 rebuilt = None
                 if anchor != layer_idx:
                     hold = getattr(adapter, "reconstruct_layer_residency", adapter.enter_layer_residency)
@@ -1215,7 +1230,8 @@ def execute_layerwise_microbatches(
                                     try:
                                         if saved is not None:
                                             _restore_rng_state(saved, device)
-                                        with packed_phase("reconstruct", source, window_start + m):
+                                        cache_scope = moe_cache.bind(source, m) if moe_cache is not None else nullcontext()
+                                        with packed_phase("reconstruct", source, window_start + m), cache_scope:
                                             rebuilt[m], _ = adapter.forward_layer(
                                                 source, rebuilt[m], cond_states[m], record_routing=False,
                                                 replay_routing=routing_table[source][m],
@@ -1330,12 +1346,17 @@ def execute_layerwise_microbatches(
                     on_microstep_completed(window_start + local_m)
 
             boundary_hits += store.prefetch_hits
+            if moe_cache is not None:
+                moe_hits += moe_cache.hits
+                moe_mismatches += moe_cache.mismatches
+                moe_peak = max(moe_peak, moe_cache.peak)
             if storage:
                 # Only reconstruction adds extra passes to a sparse plan.
                 # Use forward as a proxy until a layer was actually rebuilt.
                 previous_replay_bytes = tuple(
-                    (rebuild if rebuild.passes else forward).mean_bytes()
-                    for forward, rebuild in zip(forward_reads, rebuild_reads, strict=True)
+                    (rebuild if rebuild.passes and (moe_cache is None or i not in moe_cache.hit_layers)
+                     else forward).mean_bytes()
+                    for i, (forward, rebuild) in enumerate(zip(forward_reads, rebuild_reads, strict=True))
                 )
             window_start += window_size
             if joint_bytes:
@@ -1348,6 +1369,10 @@ def execute_layerwise_microbatches(
 
         diagnostics = dict(last_metrics.get("diagnostics") or {})
         diagnostics["layerwise_microbatch_windows"] = metrics.windows
+        if config.moe_reconstruction_mib:
+            diagnostics["layerwise_moe_reconstruction_hits"] = moe_hits
+            diagnostics["layerwise_moe_reconstruction_mismatches"] = moe_mismatches
+            diagnostics["layerwise_moe_reconstruction_peak_bytes"] = moe_peak
         window_metrics = getattr(adapter, "window_prefetch_metrics", None)
         if callable(window_metrics):
             diagnostics.update(window_metrics())

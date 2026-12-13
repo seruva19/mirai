@@ -3499,6 +3499,23 @@ cutoff. Packed cache hits have no read cost. Independent host warm-up and
 other traffic are excluded. This measures reader requests, not drive traffic
 after OS caching. Calibrate the coefficient against the exposed I/O time.
 
+### `layerwise_moe_reconstruction_mib`
+
+Non-negative integer, default `0` (disabled). Requires
+`layerwise_replay_read_basis = "storage"` and `layerwise_rng_mode = "strict_rng_free"`.
+For packed MAGI-2 grouped experts, reserve up to this many MiB of tensor
+payload on the execution device for exact reconstruction within one window.
+The cache ranks forward results by observed read bytes times expected
+reuses per retained byte. It stores copies of the activation, routing
+probabilities, indices and output. Entries expire before their layer's
+gradient replay. Layers with hits use forward reads for the next cost estimate.
+
+Only no-grad reconstruction can reuse a result. Bitwise input comparison
+can synchronize CUDA, so benchmark against the extra storage reads avoided.
+Grad-enabled replay always recomputes the experts. Inspect
+`layerwise_moe_reconstruction_hits`, `layerwise_moe_reconstruction_mismatches`
+and `layerwise_moe_reconstruction_peak_bytes` before increasing the cap.
+
 ### `layerwise_backward_lookahead`
 
 Positive integer, default `1`. Number of upcoming backward layers to offer

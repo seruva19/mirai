@@ -2407,6 +2407,7 @@ class ConfigTests(unittest.TestCase):
                 "grad_accum_schedule": "layerwise", "layerwise_checkpoint_interval": 2,
                 "layerwise_replay_costs_ms": [2, 0.1], "layerwise_replay_read_ms_per_mib": 0.2,
                 "layerwise_replay_read_basis": "storage",
+                "layerwise_moe_reconstruction_mib": 32,
             },
             "memory": {
                 "weight_residency_strategy": "stream_disk", "packed_state_preload": "off",
@@ -2415,6 +2416,7 @@ class ConfigTests(unittest.TestCase):
         })
         self.assertEqual(adaptive.training.layerwise_replay_read_ms_per_mib, 0.2)
         self.assertEqual(adaptive.training.layerwise_replay_read_basis, "storage")
+        self.assertEqual(adaptive.training.layerwise_moe_reconstruction_mib, 32)
 
     def test_layerwise_microbatch_config_rejects_invalid_values(self) -> None:
         invalid_cases = (
@@ -2422,6 +2424,8 @@ class ConfigTests(unittest.TestCase):
             ({"layerwise_replay_read_ms_per_mib": True}, "layerwise_replay_read_ms_per_mib"),
             ({"layerwise_replay_read_basis": "storage"}, "layerwise_replay_read_basis"),
             ({"layerwise_replay_read_basis": "invalid"}, "layerwise_replay_read_basis"),
+            ({"layerwise_moe_reconstruction_mib": 1}, "layerwise_moe_reconstruction_mib"),
+            ({"layerwise_moe_reconstruction_mib": True}, "layerwise_moe_reconstruction_mib"),
             ({"layerwise_replay_read_ms_per_mib": -1}, "layerwise_replay_read_ms_per_mib"),
             ({"layerwise_replay_read_ms_per_mib": math.inf}, "layerwise_replay_read_ms_per_mib"),
             ({"layerwise_replay_read_ms_per_mib": 1}, "layerwise_replay_read_ms_per_mib"),
