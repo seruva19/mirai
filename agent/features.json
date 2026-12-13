@@ -1608,7 +1608,8 @@
         "documentation"
       ],
       "symbols": [
-        "DiffusionPredictionCache"
+        "DiffusionPredictionCache",
+        "BlockResidualReplay"
       ],
       "config_keys": [
         "inference.diffusion_cache_threshold",

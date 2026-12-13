@@ -512,6 +512,9 @@ def test_magi2_provider_is_native_sparse_moe() -> None:
     assert provider.supports_batched_cfg_inference()
     assert provider.require_pipeline_type().__name__ == "Magi2PreviewPipeline"
     assert provider.validate_family_params({"audio_tokens": 1}) == []
+    assert provider.validate_family_params({"block_residual_cache": [1, 4, 256]}) == []
+    for spec in (True, [1, 1, 5], [-1, 3, 10], [1, 3, 0], [1, 3, False], [1, 2]):
+        assert provider.validate_family_params({"block_residual_cache": spec})
     for tile in (0, 1, 128, 1024):
         assert provider.validate_family_params({"attention_tile_size": tile}) == []
     for tile in (True, -1, 1025, 64.0):
@@ -1999,6 +2002,92 @@ def test_magi2_native_sampler_rejects_policies_it_does_not_implement() -> None:
     pipeline._expert_feature_cache = object()
     with pytest.raises(ValueError, match="expert_feature_cache"):
         pipeline.sample_native_preview(**call, cfg_mode="paired")
+
+
+def test_magi2_block_residual_cache_runs_prefix_suffix_and_forces_final_step(monkeypatch):
+    from mirai.core.inference.diffusion_cache import BlockResidualReplay, DiffusionPredictionCache
+    from mirai.vendors.magi2_preview.model.magi2_preview import TransformerBlock
+    from mirai.vendors.magi2_preview.pipeline.sampler import Magi2PreviewSampler
+
+    calls = []
+
+    class Layer(torch.nn.Module):
+        def __init__(self, index):
+            super().__init__()
+            self.index = index
+
+        def forward(self, x, *args):
+            calls.append(self.index)
+            return x + self.index + 1
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block = TransformerBlock.__new__(TransformerBlock)
+            torch.nn.Module.__init__(self.block)
+            self.block.layers = torch.nn.ModuleList(Layer(i) for i in range(4))
+            self.block.gradient_checkpointing = False
+
+        def forward(self, x, *, residual_replay):
+            dispatcher = types.SimpleNamespace(_permute=lambda t: t, _inv_permute=lambda t: t)
+            return self.block(x, None, None, dispatcher, None, residual_replay=residual_replay)
+
+    pipeline = _bare_pipeline()
+    pipeline._block_residual_cache = (1, 3, 1)
+    pipeline.transformer = Model().eval()
+    pipeline.data_proxy = types.SimpleNamespace(process_input=lambda x: (x.x_t,), process_output=lambda x: x)
+    pipeline.options = types.SimpleNamespace(audio_tokens=0)
+    evaluation = types.SimpleNamespace(
+        shift=1, use_cfg_trick=False, cfg_trick_start_frame=0, cfg_trick_value=0,
+        use_dynamic_cfg=False, dynamic_cfg_start_t=0, dynamic_cfg_cutoff_value=0,
+        audio_txt_guidance_scale=1, use_ref_for_uncond=False, use_skimmed_cfg_linear=False,
+        skimmed_cfg_scale=1, cfg_rescale=0,
+    )
+    pipeline.runtime_config = types.SimpleNamespace(evaluation_config=evaluation)
+    cache = DiffusionPredictionCache(threshold=0.2, max_reuse=1)
+    args = dict(noise=torch.zeros(48, 1, 1, 1), context=torch.zeros(1, 1, 5120),
+                context_null=torch.zeros(1, 1, 5120), denoise_steps=4, guidance_scale=1,
+                generator=torch.Generator(), diffusion_cache=cache)
+
+    def sample(self, request):
+        for i in range(4):
+            data = types.SimpleNamespace(t=torch.tensor([100 - i]), x_t=torch.full((2, 4), 10. + i))
+            value = self.forward(data)
+            assert torch.all(value == 20 + i)
+        return request.latent, request.audio_latent
+
+    monkeypatch.setattr(Magi2PreviewSampler, "sample", sample)
+    pipeline.sample_native_preview(**args)
+    assert calls == [0, 1, 2, 3, 0, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+    assert cache.reused == 1 and cache.computed == 3 and cache._prediction is None
+    with pytest.raises(ValueError, match="batched CFG"):
+        pipeline.sample_native_preview(**args, cfg_mode="paired")
+    with BlockResidualReplay(cache, (1, 3, 1), layers=4, steps=4) as replay:
+        with pytest.raises(RuntimeError, match="inference mode"):
+            replay.begin_step(torch.ones(1))
+        with torch.inference_mode(), pytest.raises(MemoryError, match="capacity"):
+            replay.begin_step(torch.ones(1))
+            replay.lookup(torch.ones(1024, 1024))
+
+
+@torch.inference_mode()
+def test_block_replay_discards_large_anchor_on_failed_clip():
+    from mirai.core.inference.diffusion_cache import BlockResidualReplay, DiffusionPredictionCache
+
+    cache = DiffusionPredictionCache(threshold=0.1, max_reuse=2)
+    replay = BlockResidualReplay(cache, (0, 1, 16), layers=1, steps=4)
+    x = torch.ones(1025, 1024)
+    with pytest.raises(RuntimeError, match="abort"), replay:
+        replay.begin_step(torch.ones(1))
+        assert replay.lookup(x) is None
+        replay.finish(x + 2)
+        replay.begin_step(torch.ones(1))
+        torch.testing.assert_close(replay.lookup(x + 0.05), x + 2.05)
+        raise RuntimeError("abort")
+    assert cache._prediction is None and not cache._inputs
+    with replay:
+        replay.begin_step(torch.ones(1))
+        assert replay.index == 1 and replay.lookup(x) is None
 
 
 def test_magi2_diffusion_cache_skips_whole_prediction_and_refreshes_on_time_drift() -> None:

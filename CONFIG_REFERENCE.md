@@ -2445,6 +2445,14 @@ timestep against the last computed anchor. A hit skips the denoiser for that
 step and reuses its prediction. Requires a compatible single-denoiser path,
 default CFG scheduling, and expert-feature caching off.
 
+For MAGI-2 Preview, optional `model.params.family_params.block_residual_cache = [2, 12, 512]`
+switches fixed-threshold reuse to the residual of layers 2 through 11
+with a 512 MiB persistent anchor and residual budget. Omit the key to
+retain whole-prediction reuse. The prefix and suffix still run on hits.
+The first and last steps always run all layers. Requires batched native
+CFG, fixed top-k, sampler graph off and no adaptive threshold or forecast.
+This changes sampling results. No cached state is shared across clips.
+
 ### `diffusion_cache_stable_threshold`
 
 - **Type:** nonnegative float

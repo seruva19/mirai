@@ -23,6 +23,9 @@ class DiffusionPredictionCache:
         self.invalidated = 0
 
     def lookup(self, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...] | None:
+        return self._lookup(inputs, chunked=False)
+
+    def _lookup(self, inputs, *, chunked):
         if self._prediction is None:
             return None
         compatible = len(inputs) == len(self._inputs) and all(
@@ -33,6 +36,16 @@ class DiffusionPredictionCache:
             distances = []
             for new, old in zip(inputs, self._inputs, strict=True):
                 if new.numel():
+                    if chunked and new.numel() > 2**20:
+                        rows = max(1, 2**20 // new[0].numel())
+                        error = new.new_zeros((), dtype=torch.float32)
+                        scale = torch.zeros_like(error)
+                        for a, b in zip(new.split(rows), old.split(rows), strict=True):
+                            base = b.float()
+                            error.add_((a.float() - base).abs_().sum())
+                            scale.add_(base.abs().sum())
+                        distances.append(error / scale.clamp_min(1e-6 * new.numel()))
+                        continue
                     anchor = old.float()
                     distances.append((new.float() - anchor).abs().mean() / anchor.abs().mean().clamp_min(1e-6))
             if distances and bool(torch.stack(distances).amax() <= self.threshold):
@@ -45,8 +58,12 @@ class DiffusionPredictionCache:
         return None
 
     def store(self, inputs: tuple[torch.Tensor, ...], prediction: tuple[torch.Tensor, ...]) -> None:
-        self._inputs = tuple(value.detach().clone() for value in inputs)
-        self._prediction = tuple(value.detach().clone() for value in prediction)
+        self._store_owned(tuple(value.detach().clone() for value in inputs),
+                          tuple(value.detach().clone() for value in prediction))
+
+    def _store_owned(self, inputs, prediction):
+        self._inputs = inputs
+        self._prediction = prediction
         self._span = 0
         self.computed += 1
 
@@ -60,6 +77,67 @@ class DiffusionPredictionCache:
 
     def snapshot(self) -> dict[str, int]:
         return {"reused": self.reused, "computed": self.computed, "invalidated": self.invalidated}
+
+
+class BlockResidualReplay:
+    """Clip-local, inference-only reuse of a contiguous block range."""
+
+    def __init__(self, cache, layer_range, *, layers, steps):
+        self.start, self.stop, capacity_mib = layer_range
+        if type(cache) is not DiffusionPredictionCache or not 0 <= self.start < self.stop <= layers:
+            raise ValueError("Block residual replay needs a fixed diffusion threshold and valid layer range.")
+        self.capacity = capacity_mib << 20
+        self.cache = cache
+        self.steps = steps
+        self.index = 0
+        self.time = self.anchor = None
+
+    def __enter__(self):
+        self.index = 0
+        self.cache.invalidate()
+        return self
+
+    def __exit__(self, *_):
+        self.time = self.anchor = None
+        self.cache.invalidate()
+
+    def begin_step(self, timestep):
+        if not torch.is_inference_mode_enabled():
+            raise RuntimeError("Block residual replay requires inference mode.")
+        self.index += 1
+        self.time = timestep.reshape(-1)
+        if self.index >= self.steps:
+            self.cache.invalidate()
+
+    def lookup(self, hidden):
+        if not torch.is_inference_mode_enabled() or self.time is None:
+            raise RuntimeError("Block residual replay requires an active inference step.")
+        if hidden.nbytes * 2 + self.time.nbytes > self.capacity:
+            raise MemoryError("Block residual anchor and delta exceed the configured cache capacity.")
+        self.time = self.time.to(hidden.device)
+        result = self.cache._lookup((hidden, self.time), chunked=True)
+        if result is not None:
+            return result[0].add_(hidden)
+        if self.index < self.steps:
+            self.anchor = hidden.clone()
+        return None
+
+    def finish(self, hidden):
+        if self.anchor is not None:
+            self.cache._store_owned((self.anchor, self.time.clone()), (hidden - self.anchor,))
+            self.anchor = None
+        elif self.index >= self.steps:
+            self.cache.computed += 1
+
+
+def residual_cache_range(value):
+    """Validate a half-open layer range with a positive persistent storage cap."""
+    if value is None:
+        return None
+    if (not isinstance(value, (tuple, list)) or len(value) != 3 or any(type(v) is not int for v in value)
+            or not 0 <= value[0] < value[1] or value[2] <= 0):
+        raise ValueError("block_residual_cache requires [first_layer, exclusive_stop, capacity_mib].")
+    return tuple(value)
 
 
 class AdaptivePredictionCache(DiffusionPredictionCache):

@@ -3622,11 +3622,23 @@ class TransformerBlock(nn.Module):
         varlen_handler: VarlenHandler,
         modality_dispatcher: ModalityDispatcher,
         cp_split_sizes: torch.Tensor,
+        *,
+        residual_replay=None,
     ) -> torch.Tensor:
         x = x.to(torch.bfloat16)
         x = modality_dispatcher._permute(x)
         lookahead = getattr(self, "_mirai_expert_lookahead", None)
+        skip_until = 0
         for index, layer in enumerate(self.layers):
+            if residual_replay is not None:
+                if index == residual_replay.start:
+                    reused = residual_replay.lookup(x)
+                    if reused is not None:
+                        x = reused
+                        del reused
+                        skip_until = residual_replay.stop
+                if index < skip_until:
+                    continue
             if lookahead is not None:
                 lookahead(index, x)
             if self.gradient_checkpointing and torch.is_grad_enabled():
@@ -3641,6 +3653,8 @@ class TransformerBlock(nn.Module):
                 x = checkpoint(run, x, use_reentrant=False)
             else:
                 x = layer(x, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+            if residual_replay is not None and index + 1 == residual_replay.stop:
+                residual_replay.finish(x)
         x = modality_dispatcher._inv_permute(x)
         return x
 
@@ -3737,12 +3751,15 @@ class Transformer(nn.Module):
         modality_mapping: torch.Tensor,
         varlen_handler: VarlenHandler,
         time_token_sequence: Optional[torch.Tensor] = None,
+        *,
+        residual_replay=None,
     ) -> torch.Tensor:
         scheduler = ulysses_scheduler()
         branch, video_idx, audio_idx = self._prepare_forward(
             scheduler, x, coords_mapping, modality_mapping, varlen_handler, time_token_sequence
         )
-        return self._finish_forward(scheduler, self.block(*branch), video_idx, audio_idx)
+        result = self.block(*branch) if residual_replay is None else self.block(*branch, residual_replay=residual_replay)
+        return self._finish_forward(scheduler, result, video_idx, audio_idx)
 
     def _prepare_forward(
         self,

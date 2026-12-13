@@ -26,7 +26,7 @@ from mirai.core.inference.conditioning import (
     InferenceConditioningRequest,
     PreparedInferenceConditioning,
 )
-from mirai.core.inference.diffusion_cache import DiffusionPredictionCache
+from mirai.core.inference.diffusion_cache import BlockResidualReplay, DiffusionPredictionCache, residual_cache_range
 
 from mirai.core.models.base import (
     MemoryFeatureCapabilities,
@@ -433,6 +433,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if type(self._paged_graph_input_workspace_pages) is not int or self._paged_graph_input_workspace_pages < 0:
             raise ValueError("MAGI-2 paged_graph_input_workspace_pages must be a non-negative integer.")
         self._sampler_graph_mode = family.get("sampler_graph", "off")
+        self._block_residual_cache = residual_cache_range(family.get("block_residual_cache"))
         self._attention_tile_size = family.get("attention_tile_size", 0)
         if type(self._attention_tile_size) is not int or not 0 <= self._attention_tile_size <= 1024:
             raise ValueError("MAGI-2 attention_tile_size must be an integer in [0, 1024].")
@@ -2981,6 +2982,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             or getattr(self, "_expert_feature_cache", None) is not None
         ):
             raise ValueError("Diffusion caching requires default CFG scheduling and expert-feature caching off.")
+        replay_range = getattr(self, "_block_residual_cache", None)
+        replay = None
+        if replay_range is not None:
+            if (requested_cfg_mode != "batched" or type(diffusion_cache) is not DiffusionPredictionCache
+                    or getattr(self, "_inference_decoupled_topk_schedule", None) is not None):
+                raise ValueError("MAGI-2 block residual cache requires batched CFG, fixed diffusion cache and fixed top-k.")
+            replay = BlockResidualReplay(diffusion_cache, replay_range, layers=len(transformer.block.layers),
+                                         steps=int(denoise_steps))
         from mirai.vendors.magi2_preview.pipeline.preview_data_proxy import (
             CFGConfig,
             SamplerInput,
@@ -3041,7 +3050,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         def resident_forward(model_input):
             packed = self.data_proxy.process_input(model_input)
             with self._inference_decoupled_topk_timestep(model_input.t):
-                output = self.transformer(*packed)
+                if replay is not None:
+                    replay.begin_step(model_input.t)
+                    output = self.transformer(*packed, residual_replay=replay)
+                else:
+                    output = self.transformer(*packed)
             return self.data_proxy.process_output(output)
 
         if requested_cfg_mode == "paired":
@@ -3058,7 +3071,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             sampler.prediction_step = self._block_sparse_preview_prediction(
                 block_sparse_run, first_proxy, second_proxy
             )
-        if diffusion_cache is not None:
+        if diffusion_cache is not None and replay is None:
             sampler.forward = self._cached_preview_prediction(diffusion_cache, sampler.forward)
         schedule_enabled = cfg_schedule is not None and cfg_schedule.enabled
         if schedule_enabled and getattr(self, "_expert_feature_cache", None) is not None:
@@ -3072,7 +3085,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 self, max_pinned_bytes=self._sampler_graph_pinned_bytes,
                 allow_conditional=schedule_enabled,
             )
-        with graph_scope as graph_forward:
+        with graph_scope as graph_forward, (replay if replay is not None else nullcontext()):
             if graph_forward is not None:
                 sampler.forward = graph_forward.pair_forward
                 pair_forward = graph_forward.pair_forward
@@ -3652,6 +3665,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_persistent_packed",
         "expert_packed_graph_cache_size",
         "sampler_graph",
+        "block_residual_cache",
         "attention_tile_size",
         "sampler_graph_pinned_gib",
         "paged_graph_input_workspace_pages",
@@ -3791,6 +3805,11 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         if type(graph_input_pages) is not int or graph_input_pages < 0:
             errors.append("MAGI-2 paged_graph_input_workspace_pages must be a non-negative integer.")
         graph_mode = params.get("sampler_graph", "off")
+        try:
+            if residual_cache_range(params.get("block_residual_cache")) and graph_mode != "off":
+                errors.append("MAGI-2 block_residual_cache requires sampler_graph off.")
+        except ValueError as exc:
+            errors.append(str(exc))
         tile_size = params.get("attention_tile_size", 0)
         if type(tile_size) is not int or not 0 <= tile_size <= 1024:
             errors.append("MAGI-2 attention_tile_size must be an integer in [0, 1024].")
