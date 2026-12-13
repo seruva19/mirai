@@ -3721,6 +3721,19 @@ integer in layerwise mode pins only the last N host layers before the VRAM
 tail. Earlier layers use synchronous pageable offload. Zero selects pageable
 host storage throughout. Both kinds count against the same host budget.
 
+### `layerwise_route_local_replay`
+
+- **Type:** bool
+- **Default:** `False`
+
+Experimental layerwise replay ordering. Within each existing accumulation
+window, compare captured expert sets in groups of at most 32 microbatches
+per layer. Reorder recomputation only when adjacent expert overlap increases.
+The first item stays fixed. Batch construction, noise, timesteps, forward
+order and optimizer boundaries remain unchanged. Floating point gradient
+accumulation order can change. Check `layerwise_reordered_layer_windows`
+and actual packed reads before enabling for a workload.
+
 ### `layerwise_boundary_prefetch`
 
 - **Type / default:** bool / `false`

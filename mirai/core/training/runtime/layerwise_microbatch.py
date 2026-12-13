@@ -46,6 +46,7 @@ class LayerwiseMicrobatchConfig:
     backward_oracle_lookahead: int = 1
     joint_host_budget_gib: float = 0.0
     boundary_prefetch: bool = False
+    route_local_replay: bool = False
     auto_window: bool = False
     pinned_boundary_layers: int = -1
     skip_frozen_prefix: bool = False
@@ -183,6 +184,36 @@ class BackwardOraclePlan:
         return [key for key, _meta in ranked]
 
 
+def _route_replay_order(records):
+    """Minimize new expert IDs between adjacent replays in bounded groups."""
+    order = list(range(len(records)))
+    # Keep the first boundary prefetch and deterministic tie order intact.
+    for start in range(0, len(records), 32):
+        group = records[start:start + 32]
+        if len(group) < 3 or any(rec is None or not rec.union_experts for rec in group):
+            continue
+        masks = [experts_to_bitset(rec.union_experts) for rec in group]
+        path = [0]
+        remaining = list(range(1, len(group)))
+        while remaining:
+            previous = masks[path[-1]]
+            selected = max(remaining, key=lambda i, previous=previous: (previous & masks[i]).bit_count())
+            path.append(selected)
+            remaining.remove(selected)
+        # Compare whole-window adjacency, including the next fixed start.
+        next_start = start + len(group)
+
+        def hits(indices, masks=masks, following=next_start):
+            count = sum((masks[i] & masks[j]).bit_count() for i, j in zip(indices, indices[1:]))
+            if following < len(records) and records[following] is not None:
+                count += (masks[indices[-1]] & experts_to_bitset(records[following].union_experts)).bit_count()
+            return count
+
+        if hits(path) > hits(range(len(group))):
+            order[start:start + len(group)] = [start + i for i in path]
+    return tuple(order)
+
+
 def build_backward_oracle_plan(
     routing_table: Sequence[Sequence[RoutingRecord | None]],
     *,
@@ -202,7 +233,7 @@ def build_backward_oracle_plan(
         for rec in records:
             if rec is not None and rec.union_experts:
                 if track_first_use:
-                    # Replay visits microbatches in forward order within each reversed layer.
+                    # The caller supplies records in the layer's replay order.
                     first_use.extend(sorted(rec.union_experts.difference(merged)))
                 merged.update(int(e) for e in rec.union_experts)
         frozen = frozenset(merged)
@@ -1118,6 +1149,7 @@ def execute_layerwise_microbatches(
         params_device = next((p.device for p in params if isinstance(p, torch.Tensor)), torch.device("cpu"))
         prologue_device = torch.device(getattr(adapter, "prologue_device", params_device))
         window_start = 0
+        reordered_layers = 0
         planned = None
         read_cost = config.replay_read_ms_per_mib
         checkpoint_history = []
@@ -1327,8 +1359,13 @@ def execute_layerwise_microbatches(
             finish_window_forward = getattr(adapter, "finish_window_forward", None)
             if callable(finish_window_forward):
                 finish_window_forward(has_next_window)
+            natural = tuple(range(window_size))
+            orders = ([_route_replay_order(records) for records in routing_table]
+                      if config.route_local_replay else [natural] * num_layers)
+            reordered_layers += sum(order != natural for order in orders)
             backward_oracle = build_backward_oracle_plan(
-                routing_table,
+                [[records[i] for i in order] for records, order in zip(routing_table, orders, strict=True)]
+                if config.route_local_replay else routing_table,
                 num_layers=num_layers,
                 vram_tail_layers=config.vram_tail_layers,
                 track_first_use=getattr(adapter, "track_backward_first_use", False),
@@ -1410,6 +1447,7 @@ def execute_layerwise_microbatches(
             lookahead_depth = max(1, int(config.backward_oracle_lookahead))
             prefetched_layers: set[int] = set()
             for layer_idx in range(num_layers - 1, first_layer - 1, -1):
+                order = orders[layer_idx]
                 anchor = store.anchor(layer_idx, first_layer)
                 if moe_cache is not None:
                     moe_cache.release(layer_idx)
@@ -1421,7 +1459,7 @@ def execute_layerwise_microbatches(
                         for source in range(anchor, layer_idx):
                             metrics.layer_residency_entries += 1
                             with hold(source), (rebuild_reads[source].measure() if storage else nullcontext()):
-                                for m in range(window_size):
+                                for m in orders[source]:
                                     device = rebuilt[m].device
                                     saved = rng_table[source][m]
                                     caller = _capture_rng_state(device) if saved is not None else None
@@ -1438,7 +1476,10 @@ def execute_layerwise_microbatches(
                                     finally:
                                         if caller is not None:
                                             _restore_rng_state(caller, device)
-                        rebuilt.reverse()
+                        if order == natural:
+                            rebuilt.reverse()
+                        else:
+                            rebuilt = [rebuilt[m] for m in reversed(order)]
                 active_for_layer = backward_oracle.active_experts_for(layer_idx)
                 if config.scoped_weight_borrow:
                     adapter.prefetch_layer(layer_idx, active_for_layer)
@@ -1458,12 +1499,12 @@ def execute_layerwise_microbatches(
                                 prefetch_window = getattr(adapter, "prefetch_next_window", None)
                                 if callable(prefetch_window):
                                     prefetch_window()
-                            for local_m in range(window_size):
+                            for position, local_m in enumerate(order):
                                 boundary = store.pop(layer_idx, local_m) if rebuilt is None else rebuilt.pop()
                                 if config.boundary_prefetch:
-                                    if local_m + 1 < window_size:
+                                    if position + 1 < window_size:
                                         if rebuilt is None:
-                                            store.prefetch(layer_idx, local_m + 1)
+                                            store.prefetch(layer_idx, order[position + 1])
                                     elif layer_idx > first_layer:
                                         store.prefetch(store.anchor(layer_idx - 1, first_layer), 0)
                                 grad_out = grad_hidden[local_m]
@@ -1604,6 +1645,8 @@ def execute_layerwise_microbatches(
             diagnostics["layerwise_peak_input_host_bytes"] = metrics.peak_input_host_bytes
         if config.boundary_prefetch:
             diagnostics["layerwise_boundary_prefetch_hits"] = boundary_hits
+        if config.route_local_replay:
+            diagnostics["layerwise_reordered_layer_windows"] = reordered_layers
         diagnostics["layerwise_prologue_replays"] = metrics.prologue_replays
         diagnostics["backward_oracle_active_expert_reads"] = metrics.backward_oracle_active_expert_reads
         diagnostics["backward_oracle_tail_layers"] = metrics.backward_oracle_tail_layers

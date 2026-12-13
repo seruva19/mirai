@@ -2337,6 +2337,12 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(defaults.training.layerwise_device_return_costs, [])
         self.assertEqual(defaults.training.layerwise_window_prefetch_mib, 0)
         self.assertFalse(defaults.training.layerwise_boundary_prefetch)
+        self.assertFalse(defaults.training.layerwise_route_local_replay)
+        self.assertTrue(TrainingConfig.from_dict({"training": {
+            "grad_accum_schedule": "layerwise", "layerwise_route_local_replay": True,
+        }}).training.layerwise_route_local_replay)
+        with self.assertRaisesRegex(ConfigError, "layerwise_route_local_replay"):
+            TrainingConfig.from_dict({"training": {"layerwise_route_local_replay": True}})
         self.assertEqual(defaults.training.layerwise_vram_tail_layers, 0)
         self.assertEqual(defaults.training.layerwise_host_head_layers, 0)
         head = TrainingConfig.from_dict({

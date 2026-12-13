@@ -544,6 +544,7 @@ class TrainingSection:
     layerwise_boundary_budget_gib: float = 0.0
     layerwise_joint_host_budget_gib: float = 0.0
     layerwise_boundary_prefetch: bool = False
+    layerwise_route_local_replay: bool = False
     layerwise_auto_window: bool = False
     layerwise_checkpoint_interval: int = 1
     layerwise_replay_costs_ms: list[float] = field(default_factory=list)
@@ -1906,6 +1907,7 @@ class TrainingConfig:
             "layerwise_boundary_budget_gib",
             "layerwise_joint_host_budget_gib",
             "layerwise_boundary_prefetch",
+            "layerwise_route_local_replay",
             "layerwise_auto_window",
             "layerwise_checkpoint_interval",
             "layerwise_replay_costs_ms",
@@ -2091,6 +2093,9 @@ class TrainingConfig:
         if type(joint) not in {int, float} or not 0 <= joint < 2**33 or 0 < joint < 2**-30:
             raise ConfigError("training.layerwise_joint_host_budget_gib must be zero or a positive byte budget below 8 EiB.")
         boundary_prefetch = training_table.get("layerwise_boundary_prefetch", False)
+        route_local = training_table.get("layerwise_route_local_replay", False)
+        if type(route_local) is not bool or (route_local and grad_accum_schedule != "layerwise"):
+            raise ConfigError("training.layerwise_route_local_replay requires a boolean and layerwise accumulation.")
         auto_window = training_table.get("layerwise_auto_window", False)
         interval = training_table.get("layerwise_checkpoint_interval", 1)
         if type(interval) is not int or interval < 1 or (
@@ -3945,6 +3950,7 @@ class TrainingConfig:
             layerwise_boundary_budget_gib=layerwise_boundary_budget_gib,
             layerwise_joint_host_budget_gib=float(joint),
             layerwise_boundary_prefetch=boundary_prefetch,
+            layerwise_route_local_replay=route_local,
             layerwise_auto_window=auto_window,
             layerwise_checkpoint_interval=interval,
             layerwise_replay_costs_ms=[float(c) for c in replay_costs],

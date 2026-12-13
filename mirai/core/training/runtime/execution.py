@@ -191,6 +191,7 @@ def accumulate_training_gradients(
                             boundary_budget_gib=float(getattr(config_training, "layerwise_boundary_budget_gib", 0.0)),
                             joint_host_budget_gib=float(getattr(config_training, "layerwise_joint_host_budget_gib", 0.0)),
                             boundary_prefetch=bool(getattr(config_training, "layerwise_boundary_prefetch", False)),
+                            route_local_replay=bool(getattr(config_training, "layerwise_route_local_replay", False)),
                             auto_window=bool(getattr(config_training, "layerwise_auto_window", False)),
                             checkpoint_interval=int(getattr(config_training, "layerwise_checkpoint_interval", 1)),
                             replay_costs_ms=tuple(getattr(config_training, "layerwise_replay_costs_ms", ())),

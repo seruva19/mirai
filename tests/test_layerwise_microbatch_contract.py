@@ -383,6 +383,50 @@ def test_strict_rng_free_rejects_stochastic_layers_and_fork_is_deterministic() -
         assert torch.equal(first_grad, dict(second.named_parameters())[name].grad), name
 
 
+@pytest.mark.parametrize("interval", [1, 2])
+def test_route_local_replay_preserves_windows_rng_and_reconstruction(interval):
+    baseline, candidate = make_model_pair(stochastic=True)
+    batches = make_batches(7)
+    built, finished, replay, forward = [], [], [], []
+
+    class Routed(SyntheticLayerwiseAdapter):
+        track_backward_first_use = True
+
+        def forward_layer(self, layer_idx, hidden, cond_state, *, record_routing=False, replay_routing=None):
+            output, _ = super().forward_layer(layer_idx, hidden, cond_state, record_routing=record_routing,
+                                              replay_routing=replay_routing)
+            if record_routing:
+                micro = sum(idx == layer_idx for idx in forward)
+                forward.append(layer_idx)
+                return output, RoutingRecord(layer_idx, micro, union_experts=frozenset({micro % 2, micro + 3}))
+            if torch.is_grad_enabled():
+                replay.append((layer_idx, replay_routing.microbatch_idx))
+            return output, None
+
+        def set_backward_oracle_plan(self, plan):
+            self.first_use = plan.layer(0).first_use
+
+    torch.manual_seed(343)
+    run_layerwise(baseline, batches, window=4, rng_mode="per_microbatch_fork")
+    expected_rng = torch.get_rng_state()
+    adapter = Routed(candidate)
+    torch.manual_seed(343)
+    results, nonfinite, _ = execute_layerwise_microbatches(
+        adapter=adapter, grad_accum=7, params=candidate.trainable_parameters(),
+        build_batch=lambda i: built.append(i) or batches[i], on_microstep_completed=finished.append,
+        config=LayerwiseMicrobatchConfig(window=4, rng_mode="per_microbatch_fork", route_local_replay=True,
+                                         checkpoint_interval=interval, boundary_prefetch=True),
+    )
+    assert not nonfinite and built == finished == list(range(7))
+    assert torch.equal(expected_rng, torch.get_rng_state())
+    assert results["diagnostics"]["layerwise_reordered_layer_windows"] == 2 * adapter.num_layers()
+    assert adapter.first_use == (0, 7, 9, 1, 8)
+    for layer in range(adapter.num_layers()):
+        assert [m for idx, m in replay if idx == layer] == [0, 2, 1, 3, 4, 6, 5]
+    for actual, expected in zip(candidate.trainable_parameters(), baseline.trainable_parameters(), strict=True):
+        torch.testing.assert_close(actual.grad, expected.grad, rtol=2e-5, atol=1e-6)
+
+
 def test_boundary_budget_fails_closed_for_explicit_and_cgroup_caps() -> None:
     batches = make_batches(2)
     with pytest.raises(ValueError, match="boundary store requires"):
