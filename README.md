@@ -310,6 +310,7 @@ configuration and compatibility rules are documented in
 - **Packed-stream overlap telemetry** — Deferred I/O wait and block compute overlap telemetry reporting exposed wait and ratio-of-sums stall ratio (experimental).
 - **Persistent wave arena and zero-copy O_DIRECT reads** — Reusable aligned read-wave mmap slab and aligned zero-copy O_DIRECT destinations for packed shard streaming (experimental).
 - **Scan-resistant packed-stream cache eviction** — Optional pinned-fraction and schedule-guided Belady-OPT eviction policies for cyclic packed-stream host caches (experimental).
+- **Experimental cache-ready MAGI-2 expert substitution** can redirect a bounded share of routing mass to similar experts already in host memory during preview sampling.
 - **Shared expert overlap with packed transfers** — MAGI-2 can run shared projections while fetching the first routed expert weights (experimental, opt-in).
 - **Packed LoRA projection fusion** — MAGI-2 can apply grouped LoRA updates inside the CUDA weight decoding kernel (experimental, opt-in).
 - **Segment-major expert training** — MAGI-2 can reuse each streamed FP8 or NF4 expert across a bounded window of layerwise forward microbatches (experimental, opt-in).

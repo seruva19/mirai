@@ -479,14 +479,21 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._packed_stream_staging_bytes = None if staging_gib is None else int(staging_gib * 1024**3)
         self._expert_read_gap_bytes = family.get("expert_read_gap_bytes", 0)
         self._expert_ready_window = family.get("expert_ready_window", 0)
+        self._ready_surrogate = None
+        if family.get("inference_ready_surrogate") is not None:
+            from .grouped_moe import ready_surrogate_policy
+
+            self._ready_surrogate = ready_surrogate_policy(family["inference_ready_surrogate"])
+            if self._sampler_graph_mode != "off":
+                raise ValueError("MAGI-2 inference_ready_surrogate requires sampler_graph off.")
         if type(self._expert_ready_window) is not int or self._expert_ready_window not in (0, *range(2, 33)):
             raise ValueError("MAGI-2 expert_ready_window must be 0 or an integer in [2, 32].")
-        if self._expert_ready_window and (
+        if (self._expert_ready_window or self._ready_surrogate) and (
             not self._stream_expert_artifact or not self._packed_expert_state_path
             or self._packed_stream_cache_bytes <= 0
             or self._packed_stream_backend not in {"staged", "direct_io", "io_uring"}
         ):
-            raise ValueError("MAGI-2 expert_ready_window requires a cached host-backed packed stream.")
+            raise ValueError("MAGI-2 expert_ready_window or inference_ready_surrogate requires a cached host-backed packed stream.")
         if self._packed_lossless_pages and (
             not self._stream_expert_artifact or not self._packed_expert_state_path
             or self._packed_stream_backend != "staged"
@@ -1444,6 +1451,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             yield
         finally:
             self._inference_decoupled_topk_timestep_bucket = previous
+
+    def get_ready_surrogate_report(self):
+        """Per-layer dispatch counts from the latest completed preview."""
+        return {k: dict(v) for k, v in getattr(self, "_ready_surrogate_report", {}).items()}
 
     def get_inference_decoupled_topk_report(self) -> dict[str, Any]:
         telemetry = getattr(self, "_inference_decoupled_topk_telemetry", {}) or {}
@@ -2994,6 +3005,17 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         ):
             raise ValueError("Diffusion caching requires default CFG scheduling and expert-feature caching off.")
         replay_range = getattr(self, "_block_residual_cache", None)
+        surrogate = getattr(self, "_ready_surrogate", None)
+        surrogate_scope = nullcontext()
+        if surrogate is not None:
+            from .grouped_moe import ready_surrogate_scope
+
+            if (graph_required or diffusion_cache is not None or requested_cfg_mode != "batched"
+                    or getattr(self, "_expert_feature_cache", None) is not None
+                    or getattr(self, "_paged_expert_binding", None) is not None):
+                raise ValueError("Ready surrogates require batched CFG without prediction caches or graphs.")
+            self._ready_surrogate_report = {}
+            surrogate_scope = ready_surrogate_scope(transformer, surrogate, self._ready_surrogate_report)
         replay = None
         if replay_range is not None:
             if (requested_cfg_mode != "batched" or type(diffusion_cache) is not DiffusionPredictionCache
@@ -3096,7 +3118,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 self, max_pinned_bytes=self._sampler_graph_pinned_bytes,
                 allow_conditional=schedule_enabled,
             )
-        with graph_scope as graph_forward, (replay if replay is not None else nullcontext()):
+        with graph_scope as graph_forward, (replay if replay is not None else nullcontext()), surrogate_scope:
             if graph_forward is not None:
                 sampler.forward = graph_forward.pair_forward
                 pair_forward = graph_forward.pair_forward
@@ -3653,6 +3675,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_cpu_max_tokens",
         "expert_read_gap_bytes",
         "expert_ready_window",
+        "inference_ready_surrogate",
         "expert_contextual_lookahead",
         "expert_prefetch_lookahead",
         "expert_router_backend",
@@ -3909,6 +3932,15 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         cpu_max = params.get("expert_cpu_max_tokens", 0)
         gap = params.get("expert_read_gap_bytes", 0)
         window = params.get("expert_ready_window", 0)
+        if params.get("inference_ready_surrogate") is not None:
+            from .grouped_moe import ready_surrogate_policy
+
+            try:
+                ready_surrogate_policy(params["inference_ready_surrogate"])
+            except ValueError as exc:
+                errors.append(str(exc))
+            if graph_mode != "off":
+                errors.append("MAGI-2 inference_ready_surrogate requires sampler_graph off.")
         if type(params.get("expert_contextual_lookahead", False)) is not bool:
             errors.append("MAGI-2 expert_contextual_lookahead must be a boolean.")
         if type(window) is not int or window not in (0, *range(2, 33)):

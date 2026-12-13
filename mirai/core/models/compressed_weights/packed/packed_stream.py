@@ -1923,6 +1923,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
     def prediction_epoch(self):
         return self._cache_epoch, self._cache.generation
 
+    @property
+    def host_slice_cache_enabled(self):
+        return self._cache_expert_slices and self._cache.enabled and self._gds is None
+
     def host_ready_groups(self, fields, groups):
         """Snapshot complete local groups without starting reads or changing LRU state."""
         if not fields or not self._cache_expert_slices:

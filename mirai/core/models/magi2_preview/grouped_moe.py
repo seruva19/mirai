@@ -37,7 +37,8 @@ import atexit
 import os
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field as dataclass_field, fields
 from threading import Lock
 from typing import Any, Callable, ContextManager
@@ -70,6 +71,7 @@ from mirai.core.models.magi2_preview.quantized_experts import (
     Magi2Nf4ExpertStore,
     Magi2PackedExpertStore,
     PackedExpertRangeView,
+    iter_magi2_moe_layers,
     magi2_expert_store,
     observe_expert_gemm,
     overlap_before_expert_checkpoint,
@@ -97,6 +99,85 @@ _DEFAULT_KERNEL_BACKENDS = ("auto", "torch")
 
 class Magi2GroupedMoEPolicyError(ValueError):
     """Raised when a requested MoE policy is not implementable for MAGI-2."""
+
+
+_ready_surrogates = ContextVar("magi2_ready_surrogates", default=None)
+
+
+def ready_surrogate_policy(value):
+    if value is None:
+        return None
+    from mirai.core.moe.adaptation.cache_aware_router import ReadySurrogatePolicy
+
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        raise ValueError("inference_ready_surrogate requires [max_mass_fraction, minimum_gate_cosine].")
+    return ReadySurrogatePolicy(*value)
+
+
+def _stream_fields(store, view, key=None):
+    keys = (MAGI2_FUSED_GATE_UP, "W_down") if store.has_fused_gate_up else ("W_gate", "W_up", "W_down")
+    if key is not None:
+        keys = (MAGI2_FUSED_GATE_UP if store.has_fused_gate_up and key in ("W_gate", "W_up") else key,)
+    if isinstance(store, Magi2PackedExpertStore):
+        return tuple(view.prefix + name for k in keys for name in store._buffer_names(k))
+    return tuple(view.prefix + k + "_" + suffix for k in keys for suffix in MAGI2_NF4_GROUP_FIELDS)
+
+
+@contextmanager
+def ready_surrogate_scope(model, policy, report):
+    """Only this sampler call can substitute a cold expert at the dispatch deadline."""
+    if not torch.is_inference_mode_enabled() or model.training or _ready_surrogates.get() is not None:
+        raise ValueError("Ready surrogates require a single eval-only inference scope.")
+    layers = {}
+    for name, module in iter_magi2_moe_layers(model):
+        backend = getattr(module, "_mirai_moe_kernel_backend", None)
+        store = magi2_expert_store(module)
+        view = getattr(store, "_packed_range_reader", None)
+        if (module.training or not isinstance(backend, Magi2QuantizedGroupedMoEBackend)
+                or type(store) not in (Magi2Nf4ExpertStore, Magi2PackedExpertStore)
+                or not isinstance(view, PackedExpertRangeView) or not view.reader.host_slice_cache_enabled
+                or store.expert_weight_access != "active_group_dequant"
+                or getattr(module, "_mirai_expert_aliases", None) is not None
+                or getattr(module, "_mirai_experts_pruned", False)
+                or getattr(module, "_mirai_int8_router_executor", None) is not None
+                or getattr(module, "_mirai_router_lora_executor", None) is not None
+                or getattr(module, "_mirai_importance_observer", None) is not None
+                or module.get_expert_output_observer() is not None):
+            raise ValueError("Ready surrogates require unmodified gates and cached active grouped expert slices.")
+        layers[module] = (name, view.reader, _stream_fields(store, view))
+    if not layers:
+        raise ValueError("Ready surrogates require at least one packed MoE layer.")
+    totals = {}
+    token = _ready_surrogates.set((layers, policy, totals))
+    try:
+        yield
+    finally:
+        _ready_surrogates.reset(token)
+    for name, values in totals.items():
+        report[name] = dict(zip(("assignments", "replaced", "avoided_groups"), values.tolist(), strict=True))
+
+
+def _substitute_ready(module, probs, ids, scope):
+    layers, policy, totals = scope
+    if module not in layers:
+        return ids
+    if module.training or not torch.is_inference_mode_enabled():
+        raise ValueError("Ready surrogates cannot run in training.")
+    name, reader, fields = layers[module]
+    heads = ids.shape[0]
+    experts = module.num_experts
+    ready = reader.host_ready_groups(fields, range(heads * experts))
+    if name not in totals:
+        totals[name] = ids.new_zeros(3, dtype=torch.long)
+    totals[name][0].add_(ids.numel())
+    if not ready or len(ready) == heads * experts:
+        return ids
+    gate = module.gate.view(heads, experts, -1)
+    available = torch.tensor([i in ready for i in range(heads * experts)],
+                             device=ids.device, dtype=torch.bool).view(heads, experts)
+    mapped, metrics = policy.substitute(gate, available, probs, ids)
+    totals[name][1:].add_(metrics)
+    return mapped
 
 
 @dataclass(frozen=True)
@@ -992,6 +1073,8 @@ class Magi2GroupedMoEBackend:
         topk_probs: torch.Tensor,
         topk_indices: torch.Tensor,
     ) -> torch.Tensor:
+        if (surrogates := _ready_surrogates.get()) is not None:
+            topk_indices = _substitute_ready(module, topk_probs, topk_indices, surrogates)
         if (not torch.is_grad_enabled() and (scope := _moe_reconstruction.get()) is not None
                 and isinstance(self, Magi2QuantizedGroupedMoEBackend)):
             cache, layer, micro, reads = scope
@@ -1376,13 +1459,7 @@ def _segment_schedule(segments, store, key=None):
         view = getattr(base, "_packed_range_reader", None)
         if view is None or type(base) not in (Magi2Nf4ExpertStore, Magi2PackedExpertStore):
             raise Magi2GroupedMoEPolicyError("expert_ready_window requires a uniform packed range reader.")
-        keys = (MAGI2_FUSED_GATE_UP, "W_down") if base.has_fused_gate_up else ("W_gate", "W_up", "W_down")
-        if key is not None:
-            keys = (MAGI2_FUSED_GATE_UP if base.has_fused_gate_up and key in ("W_gate", "W_up") else key,)
-        if isinstance(base, Magi2PackedExpertStore):
-            names = tuple(view.prefix + name for k in keys for name in base._buffer_names(k))
-        else:
-            names = tuple(view.prefix + k + "_" + suffix for k in keys for suffix in MAGI2_NF4_GROUP_FIELDS)
+        names = _stream_fields(base, view, key)
         ids = store.group_ids.tolist() if isinstance(store, _ActiveExpertGroups) else None
         for start in range(0, len(segments), window):
             batch = segments[start:start + window]

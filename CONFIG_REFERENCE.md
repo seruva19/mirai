@@ -7574,6 +7574,20 @@ MAGI-2 Preview also supports independent host-cache scheduling with
 `family_params.expert_ready_window` (default 0, or 2–32 nonempty segments).
 This can run with depth zero. See the MAGI-2 model guide for scope.
 
+MAGI-2 Preview experimental `family_params.inference_ready_surrogate = [0.1, 0.95]`
+allows up to 10% of each token's absolute routing mass per head to move
+to a host-cached expert with gate cosine at least 0.95. Omit for exact dispatch.
+The first value is in (0,1], the second in [0,1]. At grouped dispatch, only
+complete host slice hits are candidates. A cold expert stays unchanged if any
+of its assignments would exceed the budget. The nearest eligible gate in the
+same head receives the original coefficients, including repeated destinations.
+Cache readiness can vary across runs. Similar gates do not guarantee similar
+expert outputs. Requires a cached host-backed packed stream, active_group_dequant,
+unmodified gates, batched CFG, no prediction or feature caching and no graphs.
+Training never applies substitutions. `get_ready_surrogate_report()` returns
+assignment, replacement and avoided group counts per layer for the last clip.
+These counts do not measure physical reads, since prefetch can race dispatch.
+
 For MAGI-2 Preview, `family_params.shared_expert_overlap = true` (default
 false) queues the exact first routed fields and computes the shared and
 modality-specific projections before waiting for them. Requires positive

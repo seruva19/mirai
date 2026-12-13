@@ -31,6 +31,47 @@ PhysicalKey = tuple[str, int, str]
 
 
 @dataclass(frozen=True)
+class ReadySurrogatePolicy:
+    """Redirect whole unavailable groups with a per-token routed mass ceiling."""
+
+    max_mass: float
+    minimum_cosine: float
+
+    def __post_init__(self):
+        if (any(type(n) not in (int, float) for n in (self.max_mass, self.minimum_cosine))
+                or not 0 < self.max_mass <= 1 or not 0 <= self.minimum_cosine <= 1):
+            raise ValueError("inference_ready_surrogate requires mass in (0,1] and cosine in [0,1].")
+
+    def substitute(self, gate, available, probs, ids):
+        if (not torch.is_inference_mode_enabled() or gate.ndim != 3 or ids.ndim != 3
+                or gate.shape[:2] != available.shape or gate.shape[0] != ids.shape[0]
+                or available.dtype != torch.bool or probs.shape != ids.shape):
+            raise ValueError("Ready substitution requires compatible inference gates and routes.")
+        heads, experts = available.shape
+        with torch.autocast(ids.device.type, enabled=False):
+            gate = gate.float()
+            unit = torch.nn.functional.normalize(gate, dim=-1)
+            valid = gate.norm(dim=-1) > 0
+            scores = torch.bmm(unit, unit.transpose(1, 2))
+            similarity, nearest = scores.masked_fill(~(available & valid)[:, None], -torch.inf).max(-1)
+            eligible = ~available & valid & (similarity >= self.minimum_cosine)
+            flat = ids.flatten(1).long()
+            candidate = eligible.gather(1, flat).view_as(ids)
+            mass = probs.float().abs()
+            # Spend the per-token budget on the lightest eligible slots first.
+            ordered, order = mass.masked_fill(~candidate, torch.inf).sort(stable=True)
+            within = ordered.cumsum(-1) <= self.max_mass * mass.sum(-1, keepdim=True)
+            allowed = torch.zeros_like(candidate).scatter_(-1, order, within) & candidate
+            # Keep a group unchanged if even one protected token still needs it.
+            counts = torch.zeros_like(nearest).scatter_add_(1, flat, torch.ones_like(flat))
+            moved = torch.zeros_like(nearest).scatter_add_(1, flat, allowed.flatten(1).long())
+            replace = (counts == moved) & (counts > 0)
+            metrics = torch.stack((counts.masked_fill(~replace, 0).sum(), replace.sum()))
+            mapping = torch.where(replace, nearest, torch.arange(experts, device=ids.device))
+            return mapping.gather(1, flat).view_as(ids).to(ids.dtype), metrics
+
+
+@dataclass(frozen=True)
 class ExpertCacheLayout:
     """Map each logical router expert to its physical projections."""
 

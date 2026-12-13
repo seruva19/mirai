@@ -2886,6 +2886,103 @@ def test_ready_segments_restore_native_output_and_backward_order(tmp_path, monke
         assert reader.snapshot()["ready_segment_bypasses"] >= 4
 
 
+def test_ready_surrogate_respects_mass_per_head_and_whole_groups():
+    policy = grouped_moe.ready_surrogate_policy([0.25, 0.9])
+    for bad in ([True, 1], [1, -0.01], [0, 0], [1.01, 0], [1, float("nan")], [1]):
+        with pytest.raises(ValueError, match="inference_ready_surrogate"):
+            grouped_moe.ready_surrogate_policy(bad)
+    gates = torch.tensor([[[1., 0.], [1., 0.], [1., 0.], [0., 1.]]] * 2)
+    available = torch.tensor([[True, False, False, False], [False] * 4])
+    ids = torch.tensor([[[0, 1, 2], [1, 2, 3]]] * 2)
+    probs = torch.tensor([[[0.6, 0.23, 0.17], [0.7, 0.1, 0.2]]] * 2)
+    with pytest.raises(ValueError, match="inference"):
+        policy.substitute(gates, available, probs, ids)
+    with torch.inference_mode():
+        mapped, metrics = policy.substitute(gates, available, probs, ids)
+        assert mapped[0].tolist() == [[0, 1, 0], [1, 0, 3]]
+        assert torch.equal(mapped[1], ids[1])
+        assert metrics.tolist() == [2, 1]
+        assert torch.all((probs * (mapped != ids)).sum(-1) <= 0.25)
+        probs[0, 0] = torch.tensor([0.8, 0.1, 0.1])
+        # The second token protects expert 1 even though both slots now fit on the first.
+        assert torch.equal(policy.substitute(gates, available, probs, ids)[0], mapped)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_ready_surrogate_skips_cold_packed_reads_and_restores_exact_routes(tmp_path, device, monkeypatch):
+    from types import SimpleNamespace
+
+    from mirai.vendors.magi2_preview.pipeline.sampler import Magi2PreviewSampler
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    source = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32))
+    quantize_magi2_experts_in_place(source, quant_format="fp8")
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source)
+    module = _reduced_moe(device=torch.device(device), dtype=torch.float32)
+    model = _container(module).eval()
+    stores = load_magi2_nf4_packed_state(
+        path, model, blocksize=64, quant_format="fp8", range_read_backend="staged",
+        stream_cache_bytes=16 << 20,
+    )
+    store = stores["mlp.moe_mlp"]
+    store.set_expert_weight_access_policy(expert_weight_access="active_group_dequant", expert_dequant_chunk_size=1)
+    backend = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"))
+    attach_grouped_moe_backend(model, backend)
+    policy = grouped_moe.ready_surrogate_policy([0.2, 0.99])
+    report = {}
+    with pytest.raises(ValueError, match="inference scope"), grouped_moe.ready_surrogate_scope(model, policy, report):
+        pytest.fail("unexpected surrogate binding")
+    view = store._packed_range_reader
+    with view.reader as reader, torch.inference_mode():
+        gate = module.gate.view(2, 4, -1)
+        gate[:, 1].copy_(gate[:, 0])
+        rows = torch.randn(4, 2, module.d_head, device=device)
+        probs = torch.tensor([[[0.9, 0.1]] * 4] * 2, device=device)
+        ids = torch.tensor([[[0, 1]] * 4] * 2, device=device)
+        assert reader.warm_expert_cache({name: (0, 4) for name in grouped_moe._stream_fields(store, view)})
+        reader._warm_future.result(timeout=5)
+        before = reader.snapshot()["read_bytes"]
+        pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+        torch.nn.Module.__init__(pipeline)
+        pipeline.transformer = model
+        pipeline._ready_surrogate = policy
+        pipeline.options = SimpleNamespace(audio_tokens=0)
+        pipeline.data_proxy = SimpleNamespace()
+        pipeline.runtime_config = SimpleNamespace(evaluation_config=SimpleNamespace(
+            shift=1, use_cfg_trick=False, cfg_trick_start_frame=0, cfg_trick_value=0,
+            use_dynamic_cfg=False, dynamic_cfg_start_t=0, dynamic_cfg_cutoff_value=0,
+            audio_txt_guidance_scale=1, use_ref_for_uncond=False, use_skimmed_cfg_linear=False,
+            skimmed_cfg_scale=1, cfg_rescale=0,
+        ))
+
+        def sample(self, request):
+            return backend.execute(module, rows, probs, ids).unsqueeze(0), request.audio_latent
+
+        monkeypatch.setattr(Magi2PreviewSampler, "sample", sample)
+        args = dict(noise=torch.zeros(48, 1, 1, 1), context=torch.zeros(1, 1, 5120),
+                    context_null=torch.zeros(1, 1, 5120), denoise_steps=2, guidance_scale=1,
+                    generator=torch.Generator())
+        with pytest.raises(ValueError, match="batched CFG"):
+            pipeline.sample_native_preview(**args, cfg_mode="paired")
+        output = pipeline.sample_native_preview(**args)
+        report = pipeline.get_ready_surrogate_report()
+        assert report["mlp.moe_mlp"] == dict(assignments=16, replaced=8, avoided_groups=2)
+        assert reader.snapshot()["read_bytes"] == before
+        expected = backend.execute(module, rows, probs, torch.zeros_like(ids))
+        torch.testing.assert_close(output, expected)
+        with pytest.raises(RuntimeError, match="abort"), grouped_moe.ready_surrogate_scope(model, policy, {}):
+            raise RuntimeError("abort")
+        pipeline._ready_surrogate = None
+        exact = pipeline.sample_native_preview(**args)
+        torch.testing.assert_close(exact, backend.execute(module, rows, probs, ids))
+        assert reader.snapshot()["read_bytes"] > before
+        assert not torch.equal(output, exact)
+        with grouped_moe.ready_surrogate_scope(model, policy, report):
+            torch.testing.assert_close(backend.execute(module, rows, probs, ids), exact)
+        assert report["mlp.moe_mlp"]["replaced"] == 0
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("hot_scales", [False, True])
 def test_shared_host_runs_preserve_expert_training_and_replay(tmp_path, device, hot_scales):
