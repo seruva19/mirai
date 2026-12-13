@@ -8187,6 +8187,17 @@ projection. The queue resets on each launch and graph replay. Compare
 kernel duration, competing stream progress, output and gradient parity
 against `distribution` under uniform and skewed routing.
 
+Use `scripts/agent/probe_moe_runtime.py --benchmark-routed-layouts` on
+CUDA to compare indexed, distribution and persistent launches with
+explicit token buffers, indirect gather or indirect scatter. Optionally
+pass `--benchmark-group-counts` followed by one nonnegative count per
+expert summing to tokens times top-k. Counts determine a synthetic route
+histogram, not the original token order. Each comparison includes sorting,
+prefix construction and restoring assignment order. Forward and dX
+projections report weight strides and memory peaks. The dX probe stops
+before the token reduction. Standalone gather and restore bandwidth uses
+logical input plus output bytes and excludes index traffic.
+
 Selects the routed-kernel architecture sub-capability. `indexed` uses pointer
 loads and stores for routing indirection. `tma_regular` is an explicit profiling
 path for non-indexed contiguous forward projections and requires a Hopper target

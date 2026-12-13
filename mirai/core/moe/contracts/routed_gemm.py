@@ -106,6 +106,48 @@ def test_persistent_distribution_queue_resets_for_graph_replay():
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def test_layout_probe_validates_supplied_counts_before_cuda():
+    from scripts.agent.probe_moe_runtime import benchmark_routed_layouts
+
+    for counts in ([2, 0], [1, -1, 4], [1, 2, 0], [2, True, 1]):
+        with pytest.raises(ValueError, match="Group counts"):
+            benchmark_routed_layouts(torch.device("cpu"), tokens=2, top_k=2, groups=3, k_size=64,
+                                     n_size=32, warmup=0, iterations=1, counts=counts)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+                    reason="requires SM80+")
+def test_layout_probe_runs_every_projection_without_timing(monkeypatch):
+    pytest.importorskip("triton")
+    from scripts.agent import probe_moe_runtime as probe
+
+    calls = []
+
+    def check(operation, **options):
+        output = operation()
+        calls.append(output)
+        return {"latency": {"median_ms": None}}
+
+    monkeypatch.setattr(probe, "_measure_operation", check)
+    counts = [0, 5, 45, 70, 72]
+    report = probe.benchmark_routed_layouts(torch.device("cuda"), tokens=96, top_k=2, groups=5,
+                                            k_size=64, n_size=128, warmup=0, iterations=1, counts=counts)
+    assert len(calls) == 23
+    assert report["counts"] == counts
+    assert [report[key] for key in ("empty", "narrow", "medium", "large")] == [1, 1, 1, 2]
+    for phase, width, stride in (("forward", 64, [8192, 128, 1]), ("dx", 128, [8192, 1, 128])):
+        result = report["phases"][phase]
+        assert result["weight_stride"] == stride
+        assert result["gather"]["logical_read_write_bytes"] == 2 * 192 * width * 2
+        assert {(r["architecture"], r["addressing"]) for r in result["comparisons"]} == {
+            (arch, mode) for arch in ("indexed", "distribution", "persistent")
+            for mode in ("materialized", "gather", "scatter")
+        }
+        for r in result["comparisons"]:
+            assert (r["explicit_gather_bytes"] == 0) == (r["addressing"] == "gather")
+            assert (r["explicit_restore_bytes"] == 0) == (r["addressing"] == "scatter")
+
+
 def _layout() -> RoutedGroupLayout:
     return RoutedGroupLayout(
         boundaries=torch.tensor([1, 1, 4], dtype=torch.int32),

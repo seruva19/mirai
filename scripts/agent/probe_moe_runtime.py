@@ -735,6 +735,121 @@ def _measure_operation(
     }
 
 
+def benchmark_routed_layouts(
+    device, *, tokens, top_k, groups, k_size, n_size, warmup, iterations,
+    distribution="quadratic_descending", counts=None,
+):
+    """Compare address modes including sorting and restoration at a fixed route histogram."""
+    from mirai.core.moe.runtime.routed_gemm_autotune import (
+        build_routed_gemm_environment_fingerprint,
+        routing_distribution_statistics,
+    )
+    from mirai.core.moe.runtime.routed_gemm_triton import triton_routed_grouped_mm
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy, active_moe_optimization_policy
+
+    if min(tokens, top_k, groups, k_size, n_size, iterations) <= 0 or warmup < 0:
+        raise ValueError("Invalid routed layout benchmark dimensions or iteration counts.")
+    rows = tokens * top_k
+    rng = torch.Generator().manual_seed(31)
+    if counts is not None:
+        if len(counts) != groups or any(type(n) is not int or n < 0 for n in counts) or sum(counts) != rows:
+            raise ValueError("Group counts must be nonnegative integers summing to tokens times top-k.")
+        distribution = "provided"
+        assignments = torch.repeat_interleave(torch.arange(groups), torch.tensor(counts))
+        assignments = assignments[torch.randperm(rows, generator=rng)]
+    elif distribution == "balanced":
+        assignments = torch.arange(rows) % groups
+    elif distribution == "quadratic_descending":
+        assignments = torch.multinomial(torch.arange(groups, 0, -1, dtype=torch.float64).square(),
+                                        rows, replacement=True, generator=rng)
+    else:
+        raise ValueError("Unknown routed layout distribution.")
+    counts = torch.bincount(assignments, minlength=groups).tolist()
+    ids = assignments.to(device)
+    generator = torch.Generator(device=device).manual_seed(31)
+    args = dict(device=device, dtype=torch.bfloat16, generator=generator)
+    weight = torch.randn(groups, k_size, n_size, **args)
+    measures = dict(warmup=warmup, iterations=iterations, device=device)
+
+    def layout():
+        order = ids.argsort(stable=True)
+        histogram = torch.zeros(groups, dtype=torch.int32, device=device)
+        histogram.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
+        return order, histogram.cumsum(0, dtype=torch.int32)
+
+    def restore(grouped, order):
+        return torch.empty_like(grouped).index_copy_(0, order, grouped)
+
+    # Reference grouping is independent of the device sort and prefix kernel.
+    permutation = assignments.argsort(stable=True).to(device)
+
+    def profile_phase(phase):
+        w = weight if phase == "forward" else weight.transpose(1, 2)
+        source = torch.randn(tokens if phase == "forward" else rows, w.shape[1], **args)
+        positions = permutation // top_k if phase == "forward" else permutation
+        sorted_source = source.index_select(0, positions)
+        parts = sorted_source.split(counts)
+        grouped = torch.cat([part @ w[i] for i, part in enumerate(parts) if part.numel()])
+        expected = grouped.index_select(0, permutation.argsort())
+
+        def project(mode):
+            order, ends = layout()
+            take = order // top_k if phase == "forward" else order
+            indirect = mode == "gather"
+            inputs = source if indirect else source.index_select(0, take)
+            result = triton_routed_grouped_mm(
+                inputs, w, ends, output_rows=rows, role=phase, top_k=top_k,
+                gather_rows=take if indirect else None,
+                scatter_rows=order if mode == "scatter" else None,
+            )
+            return result if mode == "scatter" else restore(result, order)
+
+        comparisons = []
+        for architecture in ("indexed", "distribution", "persistent"):
+            policy = MoEOptimizationPolicy(moe_routed_gemm="triton", moe_routed_gemm_architecture=architecture)
+            with active_moe_optimization_policy(policy):
+                for mode in ("materialized", "gather", "scatter"):
+                    def run(mode=mode):
+                        return project(mode)
+
+                    actual = run()
+                    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+                    max_error = (actual.float() - expected.float()).abs().max().item()
+                    del actual
+                    report = _measure_operation(run, **measures)
+                    comparisons.append({
+                        "architecture": architecture, "addressing": mode,
+                        "max_absolute_error": max_error,
+                        "explicit_gather_bytes": 0 if mode == "gather" else sorted_source.nbytes,
+                        "explicit_restore_bytes": 0 if mode == "scatter" else grouped.nbytes,
+                        "measurement": report,
+                    })
+        def movement(operation, size):
+            report = _measure_operation(operation, **measures)
+            ms = report["latency"]["median_ms"]
+            return {**report, "logical_read_write_bytes": 2 * size,
+                    "logical_gb_per_second": 2 * size / (ms * 1e6) if ms else None}
+
+        return {
+            "weight_stride": list(w.stride()), "input_stride": list(source.stride()),
+            "input_width": w.shape[1], "output_width": w.shape[2],
+            "gather": movement(lambda: source.index_select(0, positions), sorted_source.nbytes),
+            "restore": movement(lambda: restore(grouped, permutation), grouped.nbytes),
+            "comparisons": comparisons,
+        }
+
+    phases = {phase: profile_phase(phase) for phase in ("forward", "dx")}
+    fingerprint = build_routed_gemm_environment_fingerprint(weight, kernel_abi_fingerprint="routed-layouts-v1")
+    return {
+        "schema": "mirai.routed_layouts.v1", "environment": fingerprint.to_dict(),
+        "tokens": tokens, "top_k": top_k, "seed": 31, "distribution": distribution,
+        "counts": counts, "empty": counts.count(0), "narrow": sum(0 < n <= 16 for n in counts),
+        "medium": sum(16 < n <= 64 for n in counts), "large": sum(n > 64 for n in counts),
+        "routing": routing_distribution_statistics(counts),
+        "sort_and_prefix": _measure_operation(layout, **measures), "phases": phases,
+    }
+
+
 def benchmark_routed_gemm(
     device: torch.device,
     *,
@@ -1035,6 +1150,8 @@ def main() -> int:
                         help="Positive partial cache budget enables matched resident, partial and full RAM controls.")
     parser.add_argument("--routed-gemm-warmup-cache", type=Path)
     parser.add_argument("--benchmark-routed-gemm", action="store_true")
+    parser.add_argument("--benchmark-routed-layouts", action="store_true")
+    parser.add_argument("--benchmark-group-counts", type=int, nargs="+")
     parser.add_argument("--benchmark-tokens", type=int, default=1024)
     parser.add_argument("--benchmark-top-k", type=int, default=2)
     parser.add_argument("--benchmark-groups", type=int, default=8)
@@ -1056,6 +1173,10 @@ def main() -> int:
         default="quadratic_descending",
     )
     args = parser.parse_args()
+    if args.benchmark_group_counts is not None and not args.benchmark_routed_layouts:
+        parser.error("--benchmark-group-counts requires --benchmark-routed-layouts")
+    if args.benchmark_routed_layouts and args.packed_stream_probe_dir is not None:
+        parser.error("Run the routed layout and packed stream probes separately.")
     if args.packed_stream_calibration is not None and args.packed_stream_probe_dir is None:
         parser.error("--packed-stream-calibration requires --packed-stream-probe-dir")
     if args.packed_stream_disk and args.packed_stream_probe_dir is None:
@@ -1104,7 +1225,18 @@ def main() -> int:
         lock_path=resolve_lease_lock_path(Path.cwd()),
         timeout_seconds=0.0,
     ):
-        report = run_probe(device)
+        layout_only = args.benchmark_routed_layouts and not (
+            args.routed_gemm_warmup_cache or args.benchmark_routed_gemm or args.expert_transfer_profile_out
+        )
+        report = {} if layout_only else run_probe(device)
+        if args.benchmark_routed_layouts:
+            with torch.cuda.device(device):
+                report["routed_layouts"] = benchmark_routed_layouts(
+                    device, tokens=args.benchmark_tokens, top_k=args.benchmark_top_k,
+                    groups=args.benchmark_groups, k_size=args.benchmark_k, n_size=args.benchmark_n,
+                    warmup=args.benchmark_warmup, iterations=args.benchmark_iterations,
+                    counts=args.benchmark_group_counts, distribution=args.benchmark_routing_distribution,
+                )
         if args.routed_gemm_warmup_cache is not None:
             report.update(warmup_routed_gemm(device, args.routed_gemm_warmup_cache))
         routed_gemm_report = None
