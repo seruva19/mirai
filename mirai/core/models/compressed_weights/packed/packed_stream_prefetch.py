@@ -319,11 +319,21 @@ class PackedCudaSlotTransfer:
     ready: Any
     producer: Any
     release: Callable[[], None]
+    slot_lease: Any = None
 
     @contextmanager
     def borrow(self):
         import torch
 
+        if self.slot_lease is not None:
+            try:
+                consumer = torch.cuda.current_stream(self.tensor.device)
+                consumer.wait_event(self.ready)
+                self.slot_lease.finish_on(consumer)
+                yield self.tensor
+            finally:
+                self.release()
+            return
         consumer = torch.cuda.current_stream(self.tensor.device)
         try:
             consumer.wait_event(self.ready)

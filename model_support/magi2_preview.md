@@ -625,7 +625,10 @@ python scripts/tools/export_compressed_weights_packed_state.py \
   - `gds`: GPUDirect Storage (KvikIO `raw_read_async`, `gds_async_read_ops`)
     into bounded aligned CUDA slots bypassing host RAM; optional
     `MIRAI_PACKED_CUDA_ARENA=raw` backs slots outside the PyTorch caching
-    allocator (requires CuPy).
+    allocator (requires CuPy). Raw packed prefetch slots record completion
+    on the consuming CUDA stream. The next upload prefers a completed slot
+    before waiting on a busy one. Host staging slots can be refilled after
+    their own H2D transfers complete.
 - **Stream tuning & synthetic probe:** `memory.packed_stream_cache_gib`,
   `memory.packed_stream_prefetch_depth`, `memory.expert_transfer_profile_path`,
   `family_params.expert_pinned_staging_gib` (`0..6`), and experimental

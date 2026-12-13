@@ -20,6 +20,14 @@ class ArenaSlotLease:
     generation: int
     storage: Any
     released: bool = False
+    completion_stream: Any = None
+
+    def finish_on(self, consumer) -> None:
+        """Transfer the release fence after the consumer has waited on the producer."""
+        self.assert_valid("stream handoff")
+        if self.completion_stream is not None:
+            raise RuntimeError("CUDA arena slot already has a consumer.")
+        self.completion_stream = consumer
 
     def is_valid(self) -> bool:
         return not self.released and self.arena.verify_generation(self.slot_index, self.generation)
@@ -115,7 +123,7 @@ class FixedCudaArena:
             yield None if lease is None else lease.storage
 
     @contextmanager
-    def lease_checked(self, stream, *, wait: bool = True):
+    def lease_checked(self, stream, *, wait: bool = True, prefer_ready: bool = False):
         """Borrow a slot for reads and writes enqueued on the given stream."""
         import torch
 
@@ -124,7 +132,15 @@ class FixedCudaArena:
                 self._leases.wait_for(lambda: self._failed or bool(self._available))
             if self._failed:
                 raise RuntimeError("CUDA arena slot completion could not be verified.")
-            index = self._available.pop(0) if self._available else None
+            position = 0
+            if prefer_ready and len(self._available) > 1:
+                # Only stall a producer on a busy consumer when every slot is busy.
+                for pos, candidate in enumerate(self._available):
+                    event = self._release_events.get(candidate)
+                    if event is None or event.query():
+                        position = pos
+                        break
+            index = self._available.pop(position) if self._available else None
             previous = self._release_events.get(index)
             if index is not None:
                 self._generations[index] += 1
@@ -134,16 +150,25 @@ class FixedCudaArena:
         if index is None:
             yield None
             return
+        if previous is not None:
+            try:
+                stream.wait_event(previous)
+            except BaseException:
+                # No use was submitted. Retain the original fence for the next borrower.
+                with self._leases:
+                    self._active_generations.pop(index)
+                self._return_slot(index, previous)
+                raise
         lease = None
         try:
-            if previous is not None:
-                stream.wait_event(previous)
             lease = ArenaSlotLease(self, index, generation, self.slot(index))
             yield lease
         finally:
             with self._leases:
                 if lease is not None:
                     lease.released = True
+                    if lease.completion_stream is not None:
+                        stream = lease.completion_stream
                 self._active_generations.pop(index)
             try:
                 released = torch.cuda.Event()

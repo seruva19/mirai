@@ -1318,13 +1318,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 raise ValueError("Packed CUDA prefetch slots are bound to one device.")
             arena = self._prefetch_packed_arena
         with torch.cuda.stream(producer), ExitStack() as ownership:
-            slot = ownership.enter_context(arena.lease(producer, wait=False))
-            if slot is None:
+            lease = ownership.enter_context(arena.lease_checked(producer, wait=False, prefer_ready=True))
+            if lease is None:
                 return None
-            tensor = self._fill_packed_slot(key, region, indices, slot, target, nbytes)
+            tensor = self._fill_packed_slot(key, region, indices, lease.storage, target, nbytes)
             ready = torch.cuda.Event()
             ready.record(producer)
-            return PackedCudaSlotTransfer(tensor, ready, producer, ownership.pop_all().close)
+            return PackedCudaSlotTransfer(tensor, ready, producer, ownership.pop_all().close, lease)
 
     def _try_borrow_gds_field_group(self, keys, indices, target, leases: ExitStack):
         """Atomically borrow zero-D2D GDS batch slots for an entire field group."""

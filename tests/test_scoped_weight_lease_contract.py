@@ -195,6 +195,127 @@ def test_fixed_cuda_arena_generations_invalidate_reused_leases() -> None:
     assert snapshot["available_slots"] == 1
 
 
+@pytest.mark.parametrize("outcome", ["success", "abort", "discard", "wait_error"])
+def test_packed_slot_fences_only_the_consumed_slot(outcome):
+    from contextlib import ExitStack
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedCudaSlotTransfer
+
+    arena = make_cpu_backed_arena(slots=2)
+    producer, consumer = make_stream(), make_stream()
+    with patched_cuda_events() as events, mock.patch("torch.cuda.current_stream", return_value=consumer):
+        stack = ExitStack()
+        lease = stack.enter_context(arena.lease_checked(producer, wait=False, prefer_ready=True))
+        ready = mock.Mock()
+        transfer = PackedCudaSlotTransfer(lease.storage, ready, producer, stack.close, lease)
+        if outcome == "discard":
+            transfer.release()
+        elif outcome == "wait_error":
+            consumer.wait_event.side_effect = SentinelStepError("wait")
+            with pytest.raises(SentinelStepError), transfer.borrow():
+                pytest.fail("A failed wait cannot yield the slot.")
+        else:
+            with pytest.raises(SentinelStepError) if outcome == "abort" else nullcontext():
+                with transfer.borrow() as value:
+                    assert value is lease.storage
+                    if outcome == "abort":
+                        raise SentinelStepError()
+            consumer.wait_event.assert_called_once_with(ready)
+        assert not lease.is_valid()
+        events[0].record.assert_called_once_with(consumer if outcome in ("abort", "success") else producer)
+        events[0].query.return_value = False
+        with arena.lease_checked(producer, prefer_ready=True) as second:
+            assert second.slot_index == 1
+        with arena.lease_checked(producer, prefer_ready=True) as third:
+            assert third.slot_index == 1
+        producer.wait_event.assert_called_once_with(events[1])
+        events[0].synchronize.assert_not_called()
+        assert arena.active_leases == 0
+        arena.synchronize()
+        events[0].synchronize.assert_called_once()
+
+
+def test_failed_slot_wait_preserves_prior_consumer_fence():
+    arena = make_cpu_backed_arena(slots=1)
+    producer, consumer = make_stream(), make_stream()
+    with patched_cuda_events() as events:
+        with arena.lease_checked(producer) as lease:
+            lease.finish_on(consumer)
+        producer.wait_event.side_effect = SentinelStepError("wait")
+        with pytest.raises(SentinelStepError), arena.lease_checked(producer):
+            pytest.fail("Unsafe reuse after a failed stream wait.")
+        assert not arena.active_leases and len(events) == 1
+        producer.wait_event.side_effect = None
+        with arena.lease_checked(producer) as next_lease:
+            assert next_lease.is_valid()
+        assert producer.wait_event.call_args_list == [mock.call(events[0]), mock.call(events[0])]
+
+
+@pytest.mark.parametrize("fatal", [False, True])
+def test_packed_slot_record_failure_drains_last_consumer_or_disables_arena(fatal):
+    arena = make_cpu_backed_arena(slots=1)
+    producer, consumer = make_stream(), make_stream()
+    if fatal:
+        consumer.synchronize.side_effect = SentinelStepError("unverified")
+    with mock.patch("torch.cuda.Event") as event:
+        event.return_value.record.side_effect = SentinelStepError("record")
+        with pytest.raises(SentinelStepError, match="unverified" if fatal else "record"):
+            with arena.lease_checked(producer) as lease:
+                lease.finish_on(consumer)
+        consumer.synchronize.assert_called_once()
+        producer.synchronize.assert_not_called()
+        if fatal:
+            with pytest.raises(RuntimeError, match="could not be verified"), arena.lease_checked(producer):
+                pytest.fail("A failed drain cannot release an unverified slot.")
+        else:
+            assert arena.snapshot()["available_slots"] == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("abort", [False, True])
+def test_packed_slot_delayed_gpu_reader_survives_host_wrap_and_exit(tmp_path, monkeypatch, abort):
+    pytest.importorskip("cupy")
+    from safetensors.torch import save_file
+    from mirai.core.models.compressed_weights.packed import packed_stream
+
+    monkeypatch.setenv("MIRAI_PACKED_CUDA_ARENA", "raw")
+    monkeypatch.setattr(packed_stream, "_CUDA_STAGING_SLOTS", 2)
+    monkeypatch.setattr(packed_stream, "_MAX_RANGE_BYTES", 4096)
+    source = torch.arange(8 * 1024, dtype=torch.float32).reshape(8, 1024)
+    path = tmp_path / "slots.safetensors"
+    save_file({"w": source}, path)
+    device = torch.device("cuda", torch.cuda.current_device())
+    consumer = torch.cuda.Stream(device=device)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=8192, cache_expert_slices=True, prefetch_depth=2, staging_capacity_bytes=8192,
+    ) as reader:
+        def upload(index):
+            return reader._load_prefetched_slot("w", reader._region("w"), (index,), device, 4096)
+
+        first = upload(0)
+        with torch.cuda.stream(consumer), pytest.raises(SentinelStepError) if abort else nullcontext():
+            transform = torch.eye(32, device=device).flip(1)
+            torch.mm(transform, transform)
+            with first.borrow() as field:
+                torch.cuda._sleep(12_000_000)
+                result = torch.mm(field.view(32, 32), transform)
+                if abort:
+                    raise SentinelStepError("abort after enqueue")
+        observed = []
+        for i in range(1, 8):
+            transfer = upload(i)
+            if i % 2:
+                transfer.release()
+            else:
+                with transfer.borrow() as field:
+                    observed.append((i, field.clone()))
+        assert reader._staging_pool.pinned_bytes == 8192
+        assert reader._prefetch_packed_arena.active_leases == 0
+    consumer.synchronize()
+    torch.testing.assert_close(result.cpu(), source[0].view(32, 32).flip(1), rtol=0, atol=0)
+    for i, value in observed:
+        torch.testing.assert_close(value.cpu(), source[i:i + 1], rtol=0, atol=0)
+
+
 def test_fixed_cuda_arena_releases_slot_after_exception() -> None:
     arena = make_cpu_backed_arena(slots=1, slot_bytes=64)
     stream = make_stream()
