@@ -1679,6 +1679,115 @@ def test_partial_hits_read_only_new_rows_and_reassemble_across_batches(tmp_path,
             assert [ids for key, ids in reads if key == field] == [(0, 3), (5,), (2,)]
 
 
+@pytest.mark.parametrize("failure", ["begin", "finish"])
+def test_gpu_feedback_failure_releases_claimed_transfer(failure):
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
+        PackedCudaSlotTransfer, PackedStreamPrefetchRing,
+    )
+
+    class Feedback:
+        def begin_gpu_demand(self, identity):
+            if failure == "begin":
+                raise RuntimeError("marker creation")
+            return object()
+
+        def finish_gpu_demand(self, marker, value):
+            raise RuntimeError("marker storage")
+
+    released = []
+    transfer = PackedCudaSlotTransfer(None, None, None, lambda: released.append(1))
+    ring = PackedStreamPrefetchRing(1, inline=True, backward_cache=Feedback())
+    try:
+        for i in range(2):
+            assert ring.submit(i, lambda: transfer, discard=lambda value: value.release())
+            with pytest.raises(RuntimeError, match="marker"):
+                ring.take(i)
+    finally:
+        ring.close()
+    assert released == [1, 1]
+
+
+def test_backward_gpu_feedback_uses_only_completed_pairs_and_preserves_eviction_priority():
+    from mirai.core.models.compressed_weights.packed.packed_stream_cache import _BackwardWindow
+
+    class Stamp:
+        def __init__(self, ms, done=True):
+            self.ms, self.done = ms, done
+
+        def query(self):
+            return self.done
+
+        def elapsed_time(self, other):
+            assert self.done and other.done
+            return other.ms - self.ms
+
+    feedback = _BackwardWindow()
+    waiting = Stamp(9, False)
+    feedback.samples.extend([(Stamp(3), waiting, 64), (Stamp(8), Stamp(1), 32)])
+    feedback.late = 32
+    assert feedback.plan(1, 512, 3) == (1, 512)
+    assert feedback.snapshot()["backward_gpu_pending"] == 1
+    waiting.done = True
+    assert feedback.snapshot()["backward_gpu_lag_ms"] == 6
+    assert feedback.plan(2, 512, 3) == (2, 512)
+    assert feedback.plan(3, 512, 3) == (2, 512)
+    feedback.samples.append((Stamp(10), Stamp(11), 128))
+    feedback.evicted = 128
+    assert feedback.plan(4, 512, 3) == (1, 512)
+    assert feedback.gpu_late == 192 and feedback.gpu_timely == 32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("late", [True, False])
+def test_adaptive_oracle_uses_cuda_consumer_deadline(tmp_path, monkeypatch, late):
+    from threading import Event
+
+    path = tmp_path / "feedback.safetensors"
+    source = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    save_file({"w": source, "v": source.clone()}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=1024, cache_expert_slices=True, adaptive_backward=True, prefetch_depth=2,
+    ) as reader:
+        layers = [{"w": [0]}, {"v": [0]}]
+        assert reader.warm_backward_layers(layers)
+        reader._warm_future.result(timeout=5)
+        proceed = Event()
+        begin = reader._cache.begin_gpu_demand
+        loader = reader._prefetch_loader
+
+        def mark(identity):
+            marker = begin(identity)
+            if late:
+                marker[1].synchronize()
+                proceed.set()
+            return marker
+
+        def wrap(key, requested, target, load):
+            def execute():
+                if late:
+                    assert proceed.wait(5)
+                return load()
+            return loader(key, requested, target, execute)
+
+        monkeypatch.setattr(reader._cache, "begin_gpu_demand", mark)
+        monkeypatch.setattr(reader, "_prefetch_loader", wrap)
+        assert reader.prefetch_slices_to_device("w", [0], device="cuda")
+        if not late:
+            entry = next(iter(reader._prefetch._entries.values()))
+            entry.future.result(timeout=5).ready.synchronize()
+        assert torch.equal(reader.get_slices_to_device("w", [0], device="cuda").cpu(), source[[0]])
+        stats = reader.snapshot()
+        assert stats["backward_gpu_pending"] == 0
+        assert stats["backward_gpu_late_bytes"] == (32 if late else 0)
+        assert stats["backward_gpu_timely_bytes"] == (0 if late else 32)
+        assert reader.warm_backward_layers([{"w": [1]}, {"v": [0]}])
+        reader._warm_future.result(timeout=5)
+        assert reader.snapshot()["backward_warm_depth"] == (2 if late else 1)
+        reader.invalidate_cache()
+        assert reader.snapshot()["backward_gpu_late_bytes"] == 0
+        assert reader.snapshot()["backward_gpu_timely_bytes"] == 0
+
+
 def test_backward_feedback_bounds_rate_and_depth_without_wall_clock():
     from mirai.core.models.compressed_weights.packed.packed_stream_cache import _BackwardWindow
 

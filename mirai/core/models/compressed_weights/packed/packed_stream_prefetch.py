@@ -26,11 +26,12 @@ class _PrefetchEntry:
 class PackedStreamPrefetchRing:
     """Keep a bounded number of packed requests in flight until consumption."""
 
-    def __init__(self, depth: int, *, inline: bool = False) -> None:
+    def __init__(self, depth: int, *, inline: bool = False, backward_cache=None) -> None:
         resolved = int(depth)
         if resolved <= 0 or resolved > 16:
             raise ValueError("Packed stream prefetch depth must be between 1 and 16.")
         self._depth = resolved
+        self._backward_cache = backward_cache
         self._queue_limit = resolved * 4
         self._inline = bool(inline)
         self._executor = (
@@ -202,11 +203,25 @@ class PackedStreamPrefetchRing:
                 if retired.discard is not None and not future.cancelled() and future.exception() is None:
                     retired.discard(future.result())
                 return False, None
+            cache = self._backward_cache
+            try:
+                marker = cache.begin_gpu_demand(identity) if cache is not None else None
+            except BaseException:
+                # The ring already transferred ownership to this consumer.
+                self._discard_active(entry)
+                raise
             value = future.result()
             if generation != self._generation:
                 if entry.discard is not None:
                     entry.discard(value)
                 raise RuntimeError("Packed prefetch invalidated during demand.")
+            if marker is not None and isinstance(value, (PackedCudaTransfer, PackedCudaSlotTransfer)):
+                try:
+                    cache.finish_gpu_demand(marker, value)
+                except BaseException:
+                    if entry.discard is not None:
+                        entry.discard(value)
+                    raise
         finally:
             elapsed = time.perf_counter() - started
             with self._lock:

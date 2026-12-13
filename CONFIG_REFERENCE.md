@@ -7413,14 +7413,26 @@ under `[memory]` with a positive `packed_stream_backward_budget_mib` and
 The host reader starts with one bundle, increases lookahead on late demand,
 and reduces it when unused evictions dominate. Completed payload throughput
 and intervals between offers bound the next byte allowance. One full group
-can be probed within the configured maximum and half-cache limit. Host demand
-is a proxy for the deadline, not a GPU execution timestamp.
+can be probed within the configured maximum and half-cache limit.
+
+With CUDA segment prefetch, the reader samples the first active ring claim
+per field from the nearest bundle of the last two offers. It compares the
+producer ready event with a timestamp on the consumer stream before joining
+the worker. This measures readiness at the dependency, which can precede
+the GEMM launch. Completed samples take precedence over host lateness.
+If more sampled bytes are late than timely, the next offer grows by one
+layer unless eviction pressure calls for a reduction. Without completed
+samples, host demand drives the decision. There is no wait for timing data.
 
 Reader counters `backward_warm_useful_bytes`, `backward_warm_late_bytes`
 and `backward_warm_evicted_bytes` count first demand after admission,
 first demand during active warm-up and eviction before use. The current
 limits are `backward_warm_depth` and `backward_warm_budget_bytes`.
-Feedback is local to the reader and resets on invalidation.
+`backward_gpu_timely_bytes` and `backward_gpu_late_bytes` count sampled
+device tensor bytes. `backward_gpu_lag_ms` sums positive time differences
+across fields, which may overlap. `backward_gpu_pending` counts outstanding
+samples and `backward_gpu_dropped` counts samples skipped at the 64-pair
+limit. Feedback is local to the reader and resets on invalidation.
 
 ### `packed_stream_timestep_warmup_bins`
 

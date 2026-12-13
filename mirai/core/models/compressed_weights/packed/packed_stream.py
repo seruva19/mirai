@@ -750,7 +750,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._warm_failed = 0
         self._prefetch: Any | None = None
         if depth:
-            self._prefetch = PackedStreamPrefetchRing(depth)
+            self._prefetch = PackedStreamPrefetchRing(depth, backward_cache=self._cache if adaptive_backward else None)
         self._uring_fixed_bytes = sum(
             int(reader.fixed_buffer_bytes) for reader in fixed_readers_by_dev.values()
         )
@@ -920,7 +920,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             with torch.cuda.stream(stream):
                 direct = self._direct_pinned_run(str(key), unique_indices, target, stream)
                 if direct is not None:
-                    event = torch.cuda.Event()
+                    event = torch.cuda.Event(enable_timing=self._cache.adaptive_backward)
                     event.record(stream)
                     return PackedCudaTransfer(direct, event)
         if self._cache_expert_slices and self._cache.enabled:
@@ -954,7 +954,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                             restore_order, device=target, dtype=torch.long
                         )
                     stacked = stacked.index_select(0, restore_idx)
-                event = torch.cuda.Event()
+                event = torch.cuda.Event(enable_timing=self._cache.adaptive_backward)
                 event.record(stream)
             transferred = sum(
                 int(tensor.numel()) * int(tensor.element_size())
@@ -1005,7 +1005,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                         dtype=torch.long,
                     ),
                 )
-            event = torch.cuda.Event()
+            event = torch.cuda.Event(enable_timing=self._cache.adaptive_backward)
             event.record(stream)
         transferred = sum(
             int(tensor.numel()) * int(tensor.element_size())
@@ -1323,7 +1323,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if lease is None:
                 return None
             tensor = self._fill_packed_slot(key, region, indices, lease.storage, target, nbytes)
-            ready = torch.cuda.Event()
+            ready = torch.cuda.Event(enable_timing=self._cache.adaptive_backward)
             ready.record(producer)
             return PackedCudaSlotTransfer(tensor, ready, producer, ownership.pop_all().close, lease)
 
@@ -2015,7 +2015,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if budget_bytes:
             remaining = min(remaining, budget_bytes)
         ceiling = remaining
-        depth, remaining = self._cache.backward_window(ceiling, len(layers))
+        depth, remaining = self._cache.backward_window(ceiling, len(layers), layers[0])
         requests = {}
         for fields in layers[:depth]:
             if not fields:

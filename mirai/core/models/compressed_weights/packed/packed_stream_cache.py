@@ -38,7 +38,7 @@ def _tensors_retained_bytes(tensors: Sequence[Any]) -> int:
 
 
 class _BackwardWindow:
-    """Budget warm reads from host demand cadence and completed read throughput."""
+    """Budget warm reads from demand cadence, read throughput and CUDA readiness."""
 
     def __init__(self):
         self.transferred = 0
@@ -50,6 +50,26 @@ class _BackwardWindow:
         self.depth = 1
         self.previous = (0, 0, 0)
         self.budget = 0
+        self.fields = deque(maxlen=2)
+        self.samples = deque()
+        self.gpu_timely = self.gpu_late = self.gpu_dropped = 0
+        self.gpu_previous = (0, 0)
+        self.gpu_lag_ms = 0.0
+
+    def collect(self):
+        # Never synchronize a stream or wait for an earlier unfinished sample.
+        for _ in range(len(self.samples)):
+            sample = self.samples.popleft()
+            demand, ready, size = sample
+            if not demand.query() or not ready.query():
+                self.samples.append(sample)
+                continue
+            delta = demand.elapsed_time(ready)
+            if delta > 0:
+                self.gpu_late += size
+                self.gpu_lag_ms += delta
+            else:
+                self.gpu_timely += size
 
     def plan(self, now, cap, depth):
         if self.last is not None:
@@ -65,9 +85,13 @@ class _BackwardWindow:
             self.useful - self.previous[0], self.late - self.previous[1], self.evicted - self.previous[2],
         )
         self.previous = self.useful, self.late, self.evicted
+        self.collect()
+        timely = self.gpu_timely - self.gpu_previous[0]
+        delayed = self.gpu_late - self.gpu_previous[1]
+        self.gpu_previous = self.gpu_timely, self.gpu_late
         if evicted > useful:
             self.depth = max(1, self.depth - 1)
-        elif late > useful or (self.pending and not useful):
+        elif delayed > timely or (not timely and (late > useful or (self.pending and not useful))):
             self.depth = min(depth, self.depth + 1)
         self.depth = min(self.depth, depth)
         self.budget = cap
@@ -89,7 +113,13 @@ class _BackwardWindow:
         self.evicted += self.ready.pop(key, 0)
 
     def snapshot(self):
+        self.collect()
         return {
+            "backward_gpu_timely_bytes": self.gpu_timely,
+            "backward_gpu_late_bytes": self.gpu_late,
+            "backward_gpu_lag_ms": self.gpu_lag_ms,
+            "backward_gpu_pending": len(self.samples),
+            "backward_gpu_dropped": self.gpu_dropped,
             "backward_warm_useful_bytes": self.useful,
             "backward_warm_late_bytes": self.late,
             "backward_warm_evicted_bytes": self.evicted,
@@ -243,11 +273,44 @@ class PackedStreamHostCache:
     def adaptive_backward(self) -> bool:
         return self._feedback is not None
 
-    def backward_window(self, cap: int, depth: int) -> tuple[int, int]:
+    def backward_window(self, cap: int, depth: int, fields=()) -> tuple[int, int]:
         if self._feedback is None:
             return depth, cap
         with self._lock:
+            self._feedback.fields.append(set(fields))
             return self._feedback.plan(time.monotonic(), cap, depth)
+
+    def begin_gpu_demand(self, identity):
+        key, _, device, _ = identity
+        if not device.startswith("cuda"):
+            return None
+        with self._lock:
+            feedback = self._feedback
+            if not any(key in fields for fields in feedback.fields):
+                return None
+            for fields in feedback.fields:
+                fields.discard(key)
+            if len(feedback.samples) >= 64:
+                feedback.gpu_dropped += 1
+                return None
+        import torch
+
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            demand = torch.cuda.Event(enable_timing=True)
+            demand.record()
+        return feedback, demand
+
+    def finish_gpu_demand(self, marker, transfer):
+        feedback, demand = marker
+        with self._lock:
+            if self._feedback is not feedback:
+                return
+            if len(feedback.samples) >= 64:
+                feedback.gpu_dropped += 1
+                return
+            feedback.samples.append((demand, transfer.ready, transfer.tensor.nbytes))
 
     @contextmanager
     def track_backward_reads(self, sizes: Mapping[PackedStreamCacheKey, int]):
