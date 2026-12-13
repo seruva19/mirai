@@ -521,6 +521,8 @@ def test_magi2_provider_is_native_sparse_moe() -> None:
     })
     assert provider.validate_family_params({"expert_lora_overlap": True}) == []
     assert provider.validate_family_params({"expert_lora_overlap": 1})
+    assert provider.validate_family_params({"shared_expert_overlap": True}) == []
+    assert provider.validate_family_params({"shared_expert_overlap": 1})
     assert provider.validate_family_params({"expert_lora_padding_percent": 1})
     for padding in (0, 12, 100, -1, 101, True, 2.0):
         errors = provider.validate_family_params({"expert_lora_group_size": 2, "expert_lora_padding_percent": padding})

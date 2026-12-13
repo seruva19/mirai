@@ -2809,6 +2809,120 @@ def test_streamed_expert_lora_overlap_preserves_projection_gradients(tmp_path, m
         assert stats["prefetch_consumed"] == stats["prefetch_submitted"] >= 12
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
+@pytest.mark.parametrize("fmt,expert_lora", [("fp8", False), ("fp8", True), ("nf4", False)])
+def test_streamed_shared_experts_run_during_read_and_preserve_gradients(
+    tmp_path, monkeypatch, device, autograd, fmt, expert_lora,
+):
+    import threading
+    from types import SimpleNamespace
+    from mirai.core.models.magi2_preview.grouped_moe import attach_grouped_moe_backend
+    from mirai.vendors.magi2_preview.model.magi2_preview import (
+        MLPActivationType, ModalityDispatcher, MultiHeadMoELayer, MultiHeadMoELayerConfig, layerwise_training_math,
+    )
+
+    source = _container(_reduced_moe(device=torch.device("cpu"), dtype=torch.float32))
+    quantize_magi2_experts_in_place(source, quant_format=fmt)
+    path = save_magi2_nf4_packed_state(tmp_path / "packed", source, fuse_gate_up=fmt == "nf4")
+    model = torch.nn.Module()
+    model.mlp = MultiHeadMoELayer(MultiHeadMoELayerConfig(
+        hidden_size=256, num_modality=3, num_layers=1, activation_type=MLPActivationType.SWIGLU7,
+        params_dtype=torch.float32, shared_expert_intermediate_sizes=32, modality_specific_expert_intermediate_sizes=32,
+        shared_expert_params_dtype=torch.float32, split_merge_intermediate_size=None,
+        moe_config=SimpleNamespace(num_heads=2, num_experts=4, top_k=2, expert_intermediate_size=128,
+                                   score_func="sigmoid", route_norm=True, route_scale=4.9),
+    ))
+    model.mlp.moe_mlp = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
+    model.to(device)
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.requires_grad:
+                p.normal_(std=0.03)
+    stores = load_magi2_nf4_packed_state(
+        path, model, blocksize=64, quant_format=fmt, range_read_backend="staged", stream_prefetch_depth=2,
+    )
+    if expert_lora:
+        pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+        torch.nn.Module.__init__(pipeline)
+        pipeline.transformer = model
+        pipeline._expert_stores = stores
+        pipeline.set_adapter_config(SimpleNamespace(target_preset="attn_router_routed_experts", rank=2, alpha=2.0))
+        adapters = model.mlp.moe_mlp._mirai_expert_lora.to(device)
+        with torch.no_grad():
+            for adapter in adapters.values():
+                adapter.lora_b.normal_(std=0.01)
+    model.mlp.moe_mlp.gate.requires_grad_(True)
+    plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+    dispatcher = ModalityDispatcher(torch.tensor([0, 0, 1, 1, 2, 2], device=device), 3)
+    x = torch.randn(6, 256, device=device, requires_grad=True)
+    inputs = (x, *(p for p in model.parameters() if p.requires_grad))
+
+    def run(enabled, grad=True):
+        backend = Magi2QuantizedGroupedMoEBackend(
+            plan, expert_autograd=autograd, shared_expert_overlap=enabled, expert_lora_overlap=expert_lora,
+        )
+        attach_grouped_moe_backend(model, backend)
+        with layerwise_training_math(), torch.set_grad_enabled(grad):
+            output = model.mlp(x, dispatcher)
+            if not grad:
+                return output
+            loss = output.square().mean()
+            return output, loss, *torch.autograd.grad(loss, inputs)
+
+    with stores["mlp.moe_mlp"]._packed_range_reader.reader as reader:
+        expected = run(False)
+        frozen = run(False, False)
+        started, release = threading.Event(), threading.Event()
+        read = reader._get_slices_to_device_now
+        calls = []
+
+        def delayed(*args, **kwargs):
+            started.set()
+            assert release.wait(5)
+            return read(*args, **kwargs)
+
+        def shared(*args):
+            calls.append(torch.is_grad_enabled())
+            assert started.wait(5)
+            release.set()
+
+        monkeypatch.setattr(reader, "_get_slices_to_device_now", delayed)
+        handle = model.mlp.shared_expert_fc2.register_forward_hook(shared)
+        actual = run(True)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(run(True, False), frozen, rtol=0, atol=0)
+        assert calls == [True, False]
+        handle.remove()
+        if not expert_lora and autograd == "standard":
+            def fail(*args):
+                raise RuntimeError("shared projection failed")
+
+            handle = model.mlp.shared_expert_fc1.register_forward_pre_hook(fail)
+            with pytest.raises(RuntimeError, match="shared projection failed"):
+                run(True)
+            handle.remove()
+            assert quantized_experts._pending_shared.get() is None
+            torch.testing.assert_close(run(True), expected, rtol=0, atol=0)
+        attach_grouped_moe_backend(model, None)
+        assert not hasattr(model.mlp.moe_mlp, "_mirai_shared_overlap")
+        if not expert_lora and autograd == "standard" and device == "cpu":
+            pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+            torch.nn.Module.__init__(pipeline)
+            pipeline.transformer = model
+            pipeline._expert_stores = stores
+            policy = MoEOptimizationPolicy(kernel_backend="grouped", moe_gemm_backend="bmm")
+            pipeline._shared_expert_overlap = True
+            pipeline.configure_moe_optimization_policy(policy)
+            assert model.mlp.moe_mlp._mirai_shared_overlap is quantized_experts.overlap_shared_experts
+            with layerwise_training_math(), torch.no_grad():
+                torch.testing.assert_close(model.mlp(x, dispatcher), frozen, rtol=0, atol=0)
+            pipeline._shared_expert_overlap = False
+            pipeline.configure_moe_optimization_policy(policy)
+            assert not hasattr(model.mlp.moe_mlp, "_mirai_shared_overlap")
+
+
 def test_packed_probe_workstation_limits_and_worker_cleanup():
     import threading
     import time

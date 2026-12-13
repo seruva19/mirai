@@ -23,6 +23,7 @@ rather than retaining a dense copy.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 import re
 from math import prod
 from typing import Callable, Iterator, Mapping, Sequence
@@ -85,6 +86,50 @@ MAGI2_ROUTED_EXPERT_TENSOR_NAMES: tuple[str, ...] = tuple(
 
 # Child-module name the store is attached under on a vendored MoE layer.
 MAGI2_NF4_STORE_ATTR = "mirai_nf4_experts"
+_pending_shared = ContextVar("magi2_pending_shared", default=None)
+
+
+def overlap_shared_experts(layer, moe_input, norm_output, dispatcher):
+    """Run the shared branch exactly once, falling back when no fields are borrowed."""
+    store = magi2_expert_store(layer.moe_mlp)
+    grad = torch.is_grad_enabled()
+    shared = None
+
+    def compute():
+        nonlocal shared
+        # The field borrow can occur inside the no-grad forward of an
+        # autograd.Function. Preserve the enclosing layer's autograd mode.
+        with torch.set_grad_enabled(grad):
+            shared = layer._shared_expert_forward(norm_output, dispatcher)
+
+    token = _pending_shared.set((store, compute))
+    try:
+        routed = layer.moe_mlp(moe_input)
+    finally:
+        _pending_shared.reset(token)
+    routed = layer.merge_linear(routed)
+    if shared is None:
+        compute()
+    return routed + shared
+
+
+def _submit_before_shared(store, reader, fields, ids, device):
+    pending = _pending_shared.get()
+    if pending is None or pending[0] is not store:
+        return
+    _pending_shared.set(None)
+    reader.prefetch_packed_fields(fields, ids, device=device)
+    pending[1]()
+
+
+def overlap_before_expert_checkpoint(store, groups, device):
+    """Keep shared activations outside the routed LoRA checkpoint's save hooks."""
+    if _pending_shared.get() is not None:
+        key = MAGI2_FUSED_GATE_UP if store.has_fused_gate_up else "W_gate"
+        names = (tuple(f"{key}_{suffix}" for suffix in MAGI2_NF4_GROUP_FIELDS)
+                 if store.quant_format == "nf4" else store._buffer_names(key))
+        _submit_before_shared(store, store._packed_range_reader, names, groups, device)
+
 
 # Access policies the quantized MAGI-2 expert path implements. ``active_dequant``
 # and ``fused_kernel`` describe per-routed-expert operations that the flattened
@@ -860,6 +905,7 @@ class Magi2Nf4ExpertStore(nn.Module):
             nested_code = self._shared_buffer(f"{storage_key}_nf4_ncode", device=target)
             if reader is not None:
                 names = tuple(f"{storage_key}_nf4{suffix}" for suffix in suffixes)
+                _submit_before_shared(self, reader, names, ids, target)
                 streamed = dict(zip(suffixes, leases.enter_context(
                     reader.borrow_packed_fields(names, ids, device=target)
                 ), strict=True))
@@ -1335,7 +1381,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
                 decode_dtype if self.rotation_mode == "off" else torch.float32, fused=fused, ends=ends,
             )
         if reader is not None and leases is not None:
-            return leases.enter_context(reader.borrow_packed_fields(self._buffer_names(key), ids, device=device))
+            names = self._buffer_names(key)
+            _submit_before_shared(self, reader, names, ids, device)
+            return leases.enter_context(reader.borrow_packed_fields(names, ids, device=device))
         for name in self._buffer_names(key):
             if reader is not None:
                 fields.append(reader.get_slices_to_device(name, ids, device=device))

@@ -310,6 +310,7 @@ configuration and compatibility rules are documented in
 - **Packed-stream overlap telemetry** — Deferred I/O wait and block compute overlap telemetry reporting exposed wait and ratio-of-sums stall ratio (experimental).
 - **Persistent wave arena and zero-copy O_DIRECT reads** — Reusable aligned read-wave mmap slab and aligned zero-copy O_DIRECT destinations for packed shard streaming (experimental).
 - **Scan-resistant packed-stream cache eviction** — Optional pinned-fraction and schedule-guided Belady-OPT eviction policies for cyclic packed-stream host caches (experimental).
+- **Shared expert overlap with packed transfers** — MAGI-2 can run shared projections while fetching the first routed expert weights (experimental, opt-in).
 - **Device-side MoE group offset tables** — Device-built MoE group offsets and tile maps with a single asynchronous pinned host boundary copy per layer (experimental).
 - **Cache-coverage auxiliary training** — Temporal or spatial-temporal scorers trained alongside native Top-K MoE routing (experimental).
 - **CECAR baseline trace calibration** — Records native expert accesses and fits a lineage-bound reuse predictor for experimental routing (experimental). [(paper)](https://arxiv.org/abs/2611.20119)

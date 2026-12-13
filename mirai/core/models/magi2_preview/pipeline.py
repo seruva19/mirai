@@ -535,6 +535,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 training prefetch requires a host-backed packed stream and a positive host cache.")
         self._compact_expert_lora = family.get("expert_compact_lora", False)
         self._expert_lora_overlap = family.get("expert_lora_overlap", False)
+        self._shared_expert_overlap = family.get("shared_expert_overlap", False)
+        if type(self._shared_expert_overlap) is not bool or (
+            self._shared_expert_overlap and self._packed_stream_prefetch_depth <= 0
+        ):
+            raise ValueError("MAGI-2 shared_expert_overlap requires a boolean and positive packed_stream_prefetch_depth when enabled.")
         self._expert_lora_group_size = family.get("expert_lora_group_size", 0)
         if type(self._expert_lora_group_size) is not int or self._expert_lora_group_size not in (0, *range(2, 33)):
             raise ValueError("MAGI-2 expert_lora_group_size must be 0 or an integer in [2, 32].")
@@ -1827,6 +1832,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 for store in self._expert_stores.values()
             ),
         )
+        if getattr(self, "_shared_expert_overlap", False) and (plan is None or not quantized):
+            raise Magi2GroupedMoEPolicyError("MAGI-2 shared_expert_overlap requires grouped packed experts.")
         if plan is not None:
             validate_grouped_moe_backend_support(
                 plan, device=self._transformer_device()
@@ -1852,6 +1859,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 int8_expert_checkpoint_lz4=getattr(self, "_int8_expert_checkpoint_lz4", False),
                 int8_expert_checkpoint_bitpack=getattr(self, "_int8_expert_checkpoint_bitpack", False),
                 expert_lora_overlap=getattr(self, "_expert_lora_overlap", False),
+                shared_expert_overlap=getattr(self, "_shared_expert_overlap", False),
                 expert_lora_group_size=getattr(self, "_expert_lora_group_size", 0),
                 expert_lora_padding_percent=getattr(self, "_expert_lora_padding_percent", 0),
                 fused_fp4=getattr(self, "_fused_fp4_experts", False),
@@ -1876,6 +1884,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             )
         cache = getattr(self, "_expert_feature_cache", None)
         if cache is not None and getattr(cache, "enabled", False):
+            if getattr(self, "_shared_expert_overlap", False):
+                raise Magi2GroupedMoEPolicyError("shared_expert_overlap cannot use the inference expert feature cache.")
             if getattr(policy, "moe_expert_autograd", "standard") == "relay_per_expert":
                 raise Magi2GroupedMoEPolicyError("Relay does not support expert feature caching.")
             from mirai.core.moe.runtime.expert_feature_cache import (
@@ -3608,6 +3618,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_pinned_staging_gib",
         "expert_compact_lora",
         "expert_lora_overlap",
+        "shared_expert_overlap",
         "expert_lora_group_size",
         "expert_lora_padding_percent",
         "expert_int8_checkpoint",
@@ -3782,6 +3793,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             errors.append("MAGI-2 expert_compact_lora must be a boolean.")
         if type(params.get("expert_lora_overlap", False)) is not bool:
             errors.append("MAGI-2 expert_lora_overlap must be a boolean.")
+        if type(params.get("shared_expert_overlap", False)) is not bool:
+            errors.append("MAGI-2 shared_expert_overlap must be a boolean.")
         group_size = params.get("expert_lora_group_size", 0)
         if type(group_size) is not int or group_size not in (0, *range(2, 33)):
             errors.append("MAGI-2 expert_lora_group_size must be 0 or an integer in [2, 32].")

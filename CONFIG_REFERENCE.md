@@ -7409,6 +7409,14 @@ MAGI-2 Preview also supports independent host-cache scheduling with
 `family_params.expert_ready_window` (default 0, or 2–32 nonempty segments).
 This can run with depth zero. See the MAGI-2 model guide for scope.
 
+For MAGI-2 Preview, `family_params.shared_expert_overlap = true` (default
+false) queues the exact first routed fields and computes the shared and
+modality-specific projections before waiting for them. Requires positive
+prefetch depth and grouped disk-streamed experts. Supports standard and
+segmented recompute autograd. Excludes CPU expert execution, relay, INT8
+expert checkpoints, graph modes and inference expert feature caching.
+Check peak VRAM because the shared result stays live during routed work.
+
 For MAGI-2 Preview with routed expert LoRA, a positive depth also permits
 `family_params.expert_lora_overlap = true` (default false). This overlaps
 independent adapter work with frozen projection reads in the grouped path.

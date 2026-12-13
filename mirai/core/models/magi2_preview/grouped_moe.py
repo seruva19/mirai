@@ -68,6 +68,7 @@ from mirai.core.models.magi2_preview.quantized_experts import (
     Magi2Nf4ExpertStore,
     Magi2PackedExpertStore,
     magi2_expert_store,
+    overlap_before_expert_checkpoint,
 )
 from mirai.core.moe.runtime.specs import (
     MoEOptimizationPolicy,
@@ -2314,6 +2315,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         int8_expert_checkpoint_lz4: bool = False,
         int8_expert_checkpoint_bitpack: bool = False,
         expert_lora_overlap: bool = False,
+        shared_expert_overlap: bool = False,
         expert_lora_group_size: int = 0,
         expert_lora_padding_percent: int = 0,
         fused_fp4: bool = False,
@@ -2351,6 +2353,13 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         self.int8_expert_checkpoint_lz4 = int8_expert_checkpoint_lz4
         self.int8_expert_checkpoint_bitpack = int8_expert_checkpoint_bitpack
         self.expert_lora_overlap = expert_lora_overlap
+        self.shared_expert_overlap = shared_expert_overlap
+        if type(shared_expert_overlap) is not bool or (shared_expert_overlap and (
+            self.expert_autograd == "relay_per_expert" or cpu_expert_max_tokens or cpu_roofline_profile is not None
+            or paged_graph_provider is not None or packed_graph_cache_size or plan.moe_capture_packed_compute_island
+            or int8_expert_checkpoint
+        )):
+            raise Magi2GroupedMoEPolicyError("shared_expert_overlap requires streamed grouped expert execution.")
         if type(expert_lora_group_size) is not int or expert_lora_group_size not in (0, *range(2, 33)):
             raise Magi2GroupedMoEPolicyError("expert_lora_group_size must be 0 or an integer in [2, 32].")
         self.expert_lora_group_size = expert_lora_group_size
@@ -3110,6 +3119,9 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
 
             group_rows = rows[start:stop]
             if torch.is_grad_enabled() and self.expert_autograd == "segmented_recompute":
+                if self.shared_expert_overlap and not outputs:
+                    first = min(len(groups), _expert_group_span(subset, group_rows))
+                    overlap_before_expert_checkpoint(store, groups[:first], group_rows.device)
                 context = (
                     int8_saved_rows_context(
                         offload=self.int8_expert_checkpoint_offload, lz4=self.int8_expert_checkpoint_lz4,
@@ -3356,6 +3368,7 @@ def validate_grouped_moe_backend_support(
 
 def attach_grouped_moe_backend(transformer: Any, backend: Magi2GroupedMoEBackend | None) -> int:
     """Bind (or clear) the grouped execution seam on every vendored MoE module."""
+    from .quantized_experts import PackedExpertRangeView, overlap_shared_experts
     from mirai.vendors.magi2_preview.model.magi2_preview import CoreMultiHeadMoE
 
     attached = 0
@@ -3363,6 +3376,14 @@ def attach_grouped_moe_backend(transformer: Any, backend: Magi2GroupedMoEBackend
         if isinstance(module, CoreMultiHeadMoE):
             if backend is not None:
                 backend.inspect_expert_layout(module)
+            if getattr(backend, "shared_expert_overlap", False):
+                store = magi2_expert_store(module)
+                view = getattr(store, "_packed_range_reader", None)
+                if not isinstance(view, PackedExpertRangeView) or not view.prefetch_enabled:
+                    raise Magi2GroupedMoEPolicyError("shared_expert_overlap requires packed stream prefetch.")
+                module._mirai_shared_overlap = overlap_shared_experts
+            elif hasattr(module, "_mirai_shared_overlap"):
+                del module._mirai_shared_overlap
             module._mirai_moe_kernel_backend = backend
             attached += 1
     if backend is not None and attached == 0:

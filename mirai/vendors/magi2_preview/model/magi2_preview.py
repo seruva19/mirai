@@ -3253,6 +3253,11 @@ class MultiHeadMoELayer(nn.Module):
             video_rows = modality_dispatcher.inv_permute_mapping.index_select(0, original_rows)
             for capture in diet_callbacks.values():
                 capture(moe_input, video_rows)
+        # Mirai edit: the optional packed backend can submit the independent
+        # shared branch while its first routed weight transfer is pending.
+        overlap = getattr(self.moe_mlp, "_mirai_shared_overlap", None)
+        if overlap is not None:
+            return overlap(self, moe_input, norm_output, modality_dispatcher)
         moe_out = self.moe_mlp(moe_input)
         moe_out = self.merge_linear(moe_out)
         return moe_out + self._shared_expert_forward(norm_output, modality_dispatcher)
