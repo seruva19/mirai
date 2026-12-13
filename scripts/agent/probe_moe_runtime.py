@@ -992,6 +992,82 @@ def benchmark_routed_gemm(
     }
 
 
+def benchmark_managed_pages(device, *, size_bytes, warmup, iterations):
+    """Compare CPU-written bytes consumed once on the current GPU stream.
+
+    Includes host-to-device prefetch or copy and the first GPU read. CPU
+    repopulation and byte checks are outside the measured interval.
+    """
+    import ctypes as ct
+    import sys
+    from types import SimpleNamespace
+
+    if not 0 < size_bytes <= 2**30 or iterations <= 0 or warmup < 0:
+        raise ValueError("Managed probe needs 1..2^30 bytes and positive iterations.")
+    driver = ct.WinDLL("nvcuda.dll") if sys.platform == "win32" else ct.CDLL("libcuda.so.1")
+
+    def check(fn, *args):
+        status = fn(*args)
+        if status:
+            raise RuntimeError(f"{fn.__name__} failed with driver status {status}.")
+
+    def attribute(index):
+        result = ct.c_int()
+        check(driver.cuDeviceGetAttribute, ct.byref(result), index, device_id)
+        return bool(result.value)
+
+    with torch.cuda.device(device):
+        stream = torch.cuda.current_stream()
+        device_id = torch.cuda.current_device()
+        if not attribute(83):  # CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY
+            return {"supported": False}
+        can_prefetch = attribute(89) and hasattr(driver, "cuMemPrefetchAsync")
+        target = torch.empty(size_bytes, dtype=torch.uint8, device=device)
+        output = torch.empty_like(target)
+        pinned = torch.empty(size_bytes, dtype=torch.uint8, pin_memory=True)
+        ptr = ct.c_uint64()
+        size = ct.c_size_t(size_bytes)
+        check(driver.cuMemAllocManaged, ct.byref(ptr), size, 1)
+        try:
+            exported = SimpleNamespace(__cuda_array_interface__={
+                "version": 3, "typestr": "|u1", "shape": (size_bytes,),
+                "data": (ptr.value, False), "strides": None,
+            })
+            managed = torch.as_tensor(exported, device=device)
+            if managed.data_ptr() != ptr.value:
+                raise RuntimeError("Managed probe requires a zero-copy import.")
+            report = {"supported": True, "bytes": size_bytes, "prefetch_supported": can_prefetch}
+            modes = ["pinned", "managed"]
+            if can_prefetch:
+                modes.append("prefetch")
+            for mode in modes:
+                samples = []
+                for i in range(warmup + iterations):
+                    # Basic managed memory forbids CPU access during any GPU work.
+                    torch.cuda.synchronize(device)
+                    value = (i + 11) % 256
+                    ct.memset(pinned.data_ptr() if mode == "pinned" else ptr.value, value, size_bytes)
+                    start = time.perf_counter_ns()
+                    if mode == "pinned":
+                        target.copy_(pinned, non_blocking=True)
+                    elif mode == "prefetch":
+                        check(driver.cuMemPrefetchAsync, ptr, size, device_id, ct.c_void_p(stream.cuda_stream))
+                    torch.bitwise_not(target if mode == "pinned" else managed, out=output)
+                    stream.synchronize()
+                    elapsed = time.perf_counter_ns() - start
+                    if not torch.all(output == 255 - value).item():
+                        raise AssertionError(f"Incorrect bytes for {mode}.")
+                    if i >= warmup:
+                        samples.append(elapsed / 1e6)
+                report[mode] = _summarize_latency(samples)
+            return report
+        finally:
+            try:
+                stream.synchronize()
+            finally:
+                check(driver.cuMemFree_v2, ptr)
+
+
 def benchmark_expert_h2d(
     device: torch.device,
     *,
@@ -1137,6 +1213,8 @@ def run_probe(device: torch.device) -> dict[str, float | int | bool]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--benchmark-managed-bytes", type=int,
+                        help="Standalone pinned vs managed first-read comparison, in bytes.")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--packed-stream-probe-dir", type=Path)
     parser.add_argument("--packed-stream-calibration", type=Path,
@@ -1173,6 +1251,11 @@ def main() -> int:
         default="quadratic_descending",
     )
     args = parser.parse_args()
+    if args.benchmark_managed_bytes is not None and (
+        args.packed_stream_probe_dir is not None or args.benchmark_routed_layouts
+        or args.benchmark_routed_gemm or args.expert_transfer_profile_out or args.routed_gemm_warmup_cache
+    ):
+        parser.error("Run the managed memory comparison separately.")
     if args.benchmark_group_counts is not None and not args.benchmark_routed_layouts:
         parser.error("--benchmark-group-counts requires --benchmark-routed-layouts")
     if args.benchmark_routed_layouts and args.packed_stream_probe_dir is not None:
@@ -1225,6 +1308,11 @@ def main() -> int:
         lock_path=resolve_lease_lock_path(Path.cwd()),
         timeout_seconds=0.0,
     ):
+        if args.benchmark_managed_bytes is not None:
+            comparison = benchmark_managed_pages(device, size_bytes=args.benchmark_managed_bytes,
+                                                 warmup=args.benchmark_warmup, iterations=args.benchmark_iterations)
+            print(json.dumps({"managed_pages": comparison}, indent=2, sort_keys=True))
+            return 0
         layout_only = args.benchmark_routed_layouts and not (
             args.routed_gemm_warmup_cache or args.benchmark_routed_gemm or args.expert_transfer_profile_out
         )

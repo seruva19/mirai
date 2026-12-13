@@ -22,6 +22,23 @@ from mirai.core.training.residency.unified_paged_pool import PageKind, UnifiedPa
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
+def test_managed_first_read_checks_each_byte_without_timing():
+    from scripts.agent import probe_moe_runtime as probe
+
+    with mock.patch.object(probe, "time") as clock:
+        clock.perf_counter_ns.side_effect = range(0, 18_000_000, 1_000_000)
+        report = probe.benchmark_managed_pages(torch.device("cuda"), size_bytes=65537,
+                                               warmup=1, iterations=2)
+    if not report["supported"]:
+        pytest.skip("CUDA managed memory unavailable")
+    for mode in ("pinned", "managed", "prefetch"):
+        if mode == "prefetch" and not report["prefetch_supported"]:
+            assert mode not in report
+        else:
+            assert report[mode]["samples"] == 2
+            assert report[mode]["median_ms"] == 1
+
+
 def test_virtual_workspace_alias_and_fenced_retirement():
     page = 2 ** 21
     planner = DeviceResidencyPlanner(3 * page)
