@@ -66,9 +66,11 @@ def test_direct_paged_fp4_arena_omits_padded_gather_rows(format: str, native_lay
 
 def test_direct_paged_fp4_rejects_required_sampler_graph_before_binding() -> None:
     from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+    from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
 
     pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline._moe_optimization_policy = MoEOptimizationPolicy()
     pipeline._sampler_graph_mode = "required"
     with pytest.raises(ValueError, match="sequential staging"):
         pipeline.prepare_inference_paged_experts(
