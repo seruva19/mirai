@@ -620,6 +620,141 @@ def test_refiner_attention_chunking_preserves_projection_and_rotary_outputs(
     torch.testing.assert_close(observed, expected, rtol=0.0, atol=0.0)
 
 
+@pytest.mark.parametrize("head_chunk_size", [0, 2, 4])
+@pytest.mark.parametrize("cpu_activations", [False, True])
+def test_refiner_head_chunking_and_cpu_activations_preserve_gqa_outputs_and_bound_buffers(
+    vendored_refiner_module,
+    head_chunk_size: int,
+    cpu_activations: bool,
+) -> None:
+    config = vendored_refiner_module.AttentionConfig(
+        hidden_size=32,
+        num_heads_q=4,
+        num_heads_kv=2,
+        head_dim=8,
+        params_dtype=torch.bfloat16,
+        checkpoint_qk_layernorm_rope=False,
+        num_modality=3,
+        num_layers=1,
+        use_local_attn=True,
+        enable_attn_gating=True,
+    )
+    attention = vendored_refiner_module.Attention(config).eval()
+    with torch.no_grad():
+        for parameter in attention.parameters():
+            parameter.copy_(
+                torch.linspace(
+                    -0.04,
+                    0.04,
+                    parameter.numel(),
+                    dtype=parameter.dtype,
+                ).reshape_as(parameter)
+            )
+
+    observed_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    inner_backend = Magi2RefinerFlexAttentionBackend(
+        compile_kernel=False, compile_block_mask=False
+    )
+
+    class RecordingBackend:
+        @staticmethod
+        def execute(query, key, value, **kwargs):
+            observed_calls.append((tuple(query.shape), tuple(key.shape)))
+            return inner_backend.execute(query, key, value, **kwargs)
+
+    attention._mirai_refiner_attention_backend = RecordingBackend()
+    mapping = torch.tensor([2, 0, 1, 0, 2, 0, 1, 2, 0, 1, 0, 2])
+    dispatcher = vendored_refiner_module.ModalityDispatcher(mapping, 3)
+    hidden = torch.randn(12, 32, generator=torch.Generator().manual_seed(53)).to(
+        torch.bfloat16
+    )[dispatcher.permute_mapping]
+    rope = torch.randn(12, 8, generator=torch.Generator().manual_seed(59))
+    handler = types.SimpleNamespace(
+        q_ranges=_ranges([(0, 6), (6, 12)]),
+        k_ranges=_ranges([(0, 8), (4, 12)]),
+        attn_type_map=torch.zeros(2, dtype=torch.int32),
+        max_seqlen_q=6,
+        auto_range_merge=False,
+        sparse_load=False,
+    )
+    args = (
+        hidden,
+        rope,
+        dispatcher.permute_mapping,
+        dispatcher.inv_permute_mapping,
+        None,
+        handler,
+        dispatcher,
+        [],
+    )
+    with torch.inference_mode():
+        expected = attention(*args)
+        observed_calls.clear()
+        assert (
+            attach_refiner_attention_chunking(
+                attention,
+                chunk_tokens=4,
+                head_chunk_size=head_chunk_size,
+                cpu_activations=cpu_activations,
+            )
+            == 1
+        )
+        observed = attention(*args)
+    assert observed.dtype == torch.bfloat16
+    torch.testing.assert_close(observed, expected, rtol=0.0, atol=0.0)
+    if head_chunk_size == 2:
+        assert observed_calls == [((12, 2, 8), (12, 1, 8)), ((12, 2, 8), (12, 1, 8))]
+    else:
+        assert observed_calls == [((12, 4, 8), (12, 2, 8))]
+    if head_chunk_size == 0 and not cpu_activations:
+        assert attention._mirai_head_chunk_size is None
+        assert attention._mirai_cpu_activations is None
+
+
+def test_refiner_head_chunking_rejects_invalid_group_multiple_and_cuda_graph_conflicts(
+    vendored_refiner_module,
+) -> None:
+    from mirai.core.models.magi2_preview.refiner import Magi2Refiner
+
+    config = vendored_refiner_module.AttentionConfig(
+        hidden_size=32,
+        num_heads_q=4,
+        num_heads_kv=2,
+        head_dim=8,
+        params_dtype=torch.bfloat16,
+        checkpoint_qk_layernorm_rope=False,
+        num_modality=3,
+        num_layers=1,
+        use_local_attn=True,
+        enable_attn_gating=False,
+    )
+    attention = vendored_refiner_module.Attention(config).eval()
+    with pytest.raises(ValueError, match="multiple of the GQA group size"):
+        attach_refiner_attention_chunking(attention, head_chunk_size=3)
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        attach_refiner_attention_chunking(attention, head_chunk_size=-1)
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        attach_refiner_attention_chunking(attention, head_chunk_size=True)
+    with pytest.raises(ValueError, match="boolean"):
+        attach_refiner_attention_chunking(attention, cpu_activations="yes")  # type: ignore[arg-type]
+
+    model_cfg = types.SimpleNamespace(path=".")
+    with pytest.raises(ValueError, match="CUDA graphs fail closed"):
+        Magi2Refiner(
+            model_cfg,
+            config_path="unused.json",
+            head_chunk_size=2,
+            cuda_graph="staged",
+        )
+    with pytest.raises(ValueError, match="CUDA graphs fail closed"):
+        Magi2Refiner(
+            model_cfg,
+            config_path="unused.json",
+            cpu_activations=True,
+            cuda_graph="resident",
+        )
+
+
 # --------------------------------------------------------------------------- #
 # Explicit rejections
 # --------------------------------------------------------------------------- #
@@ -868,3 +1003,112 @@ def test_refine_probe_rejects_an_unknown_environment_override(
     monkeypatch.setenv(probe.MAGI2_REFINER_ATTENTION_BACKEND_ENV, "magi_attention")
     with pytest.raises(Magi2RefinerAttentionUnsupported, match="must be one of"):
         probe._requested_attention_backend()
+
+
+def test_fixed_window_attention_supports_partial_final_head_chunk(
+    vendored_refiner_module,
+) -> None:
+    from types import SimpleNamespace
+
+    from mirai.core.models.magi2_preview.refiner import (
+        attach_refiner_attention_chunking,
+    )
+    from mirai.core.models.magi2_preview.refiner_fixed_attention import (
+        _PreparedWindowKernel,
+        _RefinerBranchLayout,
+        _WindowExecution,
+        build_range_union_mask,
+    )
+
+    tokens = 16
+    q_ranges = _ranges([(0, 8), (8, 16)])
+    k_ranges = _ranges([(0, 12), (4, 16)])
+    mask = build_range_union_mask(q_ranges, k_ranges, query_tokens=tokens, key_tokens=tokens)
+    block_mask = mask.block_mask(query_start=0, query_tokens=tokens)
+    layout = _RefinerBranchLayout(
+        signature=(),
+        total_tokens=tokens,
+        device=torch.device("cpu"),
+        coords_mapping=torch.zeros(tokens, 9),
+        modality_mapping=torch.zeros(tokens, dtype=torch.int64),
+        token_order=torch.arange(tokens),
+        varlen_handler=None,
+        local_attn_handler=None,
+        query_offsets=(0, tokens),
+        key_offsets=(0, tokens),
+        range_mask=mask,
+        range_chunks=((0, tokens, block_mask),),
+        empty_rows=~mask.query_has_keys,
+        has_empty_rows=bool((~mask.query_has_keys).any()),
+        query_chunk_size=tokens,
+        max_seqlen_q=tokens,
+    )
+    execution = _WindowExecution(layout)
+
+    torch.manual_seed(77)
+    q_full = torch.randn(tokens, 12, HEAD_DIM, dtype=torch.bfloat16)
+    k_full = torch.randn(tokens, 6, HEAD_DIM, dtype=torch.bfloat16)
+    v_full = torch.randn(tokens, 6, HEAD_DIM, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        # Chunk 1: 8 query heads / 4 kv heads; Chunk 2: partial tail 4 query heads / 2 kv heads.
+        out_first, lse_first = execution.execute(q_full[:, :8], k_full[:, :4], v_full[:, :4])
+        out_tail, lse_tail = execution.execute(q_full[:, 8:], k_full[:, 4:], v_full[:, 4:])
+        expected, expected_lse = _PreparedWindowKernel(layout, q_full, k_full, v_full).execute(
+            q_full, k_full, v_full
+        )
+    assert len(execution.kernels) == 2
+    torch.testing.assert_close(torch.cat([out_first, out_tail], dim=1), expected, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(torch.cat([lse_first, lse_tail], dim=1), expected_lse, rtol=1e-3, atol=1e-3)
+
+    # Invalid geometry must fail closed when cpu_activations alone activates head slicing.
+    fake_attn = vendored_refiner_module.Attention.__new__(vendored_refiner_module.Attention)
+    torch.nn.Module.__init__(fake_attn)
+    fake_attn.config = SimpleNamespace(num_heads_q=0, num_heads_kv=2)
+    with pytest.raises(ValueError, match="positive heads_q"):
+        attach_refiner_attention_chunking(fake_attn, head_chunk_size=0, cpu_activations=True)
+    fake_attn.config = SimpleNamespace(num_heads_q=5, num_heads_kv=2)
+    with pytest.raises(ValueError, match="whole multiple"):
+        attach_refiner_attention_chunking(fake_attn, head_chunk_size=0, cpu_activations=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for cross-device CPU staging parity")
+def test_refiner_cpu_activations_cuda_parity_and_paired_cfg(
+    vendored_refiner_module,
+) -> None:
+    from mirai.core.models.magi2_preview.refiner import (
+        Magi2RefinerFlexAttentionBackend,
+        attach_refiner_attention_chunking,
+        attach_refiner_attention_backend,
+    )
+
+    device = torch.device("cuda:0")
+    cfg = vendored_refiner_module.ModelConfig(
+        num_layers=1,
+        hidden_size=128,
+        head_dim=32,
+        num_heads_q=4,
+        num_heads_kv=2,
+        num_query_groups=2,
+        enable_attn_gating=True,
+        local_attn_layers=[],
+    )
+    attn_ref = vendored_refiner_module.Attention(cfg, 0).to(device=device, dtype=torch.bfloat16).eval()
+    attn_cpu = vendored_refiner_module.Attention(cfg, 0).to(device=device, dtype=torch.bfloat16).eval()
+    attn_cpu.load_state_dict(attn_ref.state_dict())
+    attach_refiner_attention_backend(attn_ref, Magi2RefinerFlexAttentionBackend())
+    attach_refiner_attention_backend(attn_cpu, Magi2RefinerFlexAttentionBackend())
+    attach_refiner_attention_chunking(attn_cpu, chunk_tokens=8, head_chunk_size=2, cpu_activations=True)
+
+    torch.manual_seed(91)
+    tokens = 16
+    x = torch.randn(tokens, 128, device=device, dtype=torch.bfloat16)
+    rope = torch.randn(tokens, 32, device=device, dtype=torch.float32)
+    perm = torch.arange(tokens, device=device, dtype=torch.int64)
+    dispatcher = vendored_refiner_module.ModalityDispatcher(
+        torch.zeros(tokens, device=device, dtype=torch.int64), num_modalities=1
+    )
+    with torch.inference_mode():
+        y_ref = attn_ref(x, rope, perm, dispatcher, None, [])
+        y_cpu = attn_cpu(x, rope, perm, dispatcher, None, [])
+    assert y_cpu.device == device
+    torch.testing.assert_close(y_cpu, y_ref, rtol=3e-2, atol=3e-2)

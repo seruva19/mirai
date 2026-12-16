@@ -3527,6 +3527,23 @@ def test_magi2_provider_accepts_and_validates_refiner_family_params() -> None:
     }) == []
     assert provider.validate_family_params({"refiner_query_chunk_size": 17})
     assert provider.validate_family_params({"refiner_query_chunk_size": True})
+    assert provider.validate_family_params({"refiner_head_chunk_size": 0}) == []
+    assert provider.validate_family_params({"refiner_head_chunk_size": 8}) == []
+    assert provider.validate_family_params({"refiner_head_chunk_size": -1})
+    assert provider.validate_family_params({"refiner_head_chunk_size": True})
+    assert provider.validate_family_params({"refiner_cpu_activations": False}) == []
+    assert provider.validate_family_params({"refiner_cpu_activations": True}) == []
+    assert provider.validate_family_params({"refiner_cpu_activations": "yes"})
+    assert provider.validate_family_params({
+        "refiner_cuda_graph": "staged",
+        "refiner_attention_backend": "native_flex",
+        "refiner_head_chunk_size": 8,
+    })
+    assert provider.validate_family_params({
+        "refiner_cuda_graph": "resident",
+        "refiner_attention_backend": "native_flex",
+        "refiner_cpu_activations": True,
+    })
     assert provider.validate_family_params({"refiner_cuda_graph": "off"}) == []
     assert provider.validate_family_params({
         "refiner_cuda_graph": "staged",
@@ -4263,3 +4280,143 @@ def test_magi2_native_cache_forwards_text_encoder_weight_quantization(tmp_path, 
         max_frames=17,
     )
     assert Magi2PreviewNativeCacheEncoder(default_cfg).status().text_mode == "qwen35_hidden_state"
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize("with_sink", (False, True))
+def test_magi2_sage2_backend_matches_sink_softmax_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, with_sink: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from mirai.core.models import attention_backends
+    from mirai.core.models.magi2_preview.flex_attention import (
+        Magi2FlexAttentionUnsupported,
+        Magi2Sage2AttentionBackend,
+        resolve_magi2_flex_attention,
+    )
+
+    def fake_sageattn(q_hnd, k_hnd, v_hnd, *, tensor_layout, is_causal, return_lse):
+        assert tensor_layout == "HND" and not is_causal and return_lse is True
+        group = q_hnd.shape[1] // k_hnd.shape[1]
+        k_exp = k_hnd.repeat_interleave(group, dim=1).float()
+        v_exp = v_hnd.repeat_interleave(group, dim=1).float()
+        logits = (q_hnd.float() @ k_exp.mT) * (q_hnd.shape[-1] ** -0.5)
+        return (logits.softmax(dim=-1) @ v_exp).to(q_hnd.dtype), logits.logsumexp(dim=-1)
+
+    backend = resolve_magi2_flex_attention(SimpleNamespace(attention_backend="sage2"))
+    assert isinstance(backend, Magi2Sage2AttentionBackend)
+
+    torch.manual_seed(149)
+    q = torch.randn(1, 12, 4, 16, dtype=dtype, requires_grad=True)
+    k = torch.randn(1, 12, 2, 16, dtype=dtype)
+    v = torch.randn(1, 12, 2, 16, dtype=dtype)
+    sink = torch.randn(2, 4, dtype=torch.float32) if with_sink else None
+    cu = torch.tensor([0, 5, 12], dtype=torch.int32)
+
+    with pytest.raises(Magi2FlexAttentionUnsupported, match="inference-only"):
+        backend.execute(q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, softcap=-1.0, sink=sink)
+
+    with torch.inference_mode(), pytest.raises(RuntimeError, match="unavailable"):
+        backend.execute(q.detach(), k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, softcap=-1.0, sink=sink)
+
+    monkeypatch.setattr(attention_backends, "_require_backend", lambda *args, **kwargs: "sage2")
+    monkeypatch.setattr(attention_backends, "_load_external_function", lambda *args, **kwargs: fake_sageattn)
+
+    with torch.inference_mode():
+        with pytest.raises(Magi2FlexAttentionUnsupported, match="softcap"):
+            backend.execute(q.detach(), k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, softcap=2.0, sink=sink)
+        actual = backend.execute(q.detach(), k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, softcap=-1.0, sink=sink)
+
+    # Closed-form reference per packed document with exact unscaled sink denominator.
+    expected_parts = []
+    k_exp = k[0].repeat_interleave(2, dim=1).float()
+    v_exp = v[0].repeat_interleave(2, dim=1).float()
+    for start, stop in ((0, 5), (5, 12)):
+        logits = (q.detach()[0, start:stop].transpose(0, 1).float() @ k_exp[start:stop].transpose(0, 1).mT) * (16 ** -0.5)
+        if sink is not None:
+            sink_logits = sink.transpose(0, 1).unsqueeze(1).expand(-1, stop - start, -1)
+            probs = torch.cat([logits, sink_logits], dim=-1).softmax(dim=-1)[..., : stop - start]
+        else:
+            probs = logits.softmax(dim=-1)
+        expected_parts.append((probs @ v_exp[start:stop].transpose(0, 1)).transpose(0, 1).to(dtype))
+    expected = torch.cat(expected_parts, dim=0)
+    tol = 2e-2 if dtype is torch.bfloat16 else 3e-3
+    assert actual.dtype == dtype
+    torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
+
+
+def test_magi2_sage2_rejects_frozen_grad_and_training_entrypoints_and_restores_fp32_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mirai.config.runtime_policy import (
+        shared_inference_model_constructor,
+        validate_runtime_compatibility,
+    )
+    from mirai.config.schema import TrainingConfig
+    from mirai.core.builtins import register_builtin_components
+    from mirai.core.models import attention_backends
+    from mirai.core.models.magi2_preview.flex_attention import (
+        Magi2FlexAttentionUnsupported,
+        Magi2Sage2AttentionBackend,
+    )
+    from mirai.core.models.magi2_preview.pipeline import (
+        Magi2PreviewPipeline,
+        Magi2RuntimeOptions,
+    )
+
+    register_builtin_components()
+    cfg = TrainingConfig.from_dict(
+        {
+            "model": {
+                "type": "magi2-preview",
+                "path": "models/magi2",
+                "attention_backend": "sage2",
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="inference-only"):
+        validate_runtime_compatibility(cfg, entrypoint="trainer")
+    with pytest.raises(ValueError, match="inference-only"):
+        Magi2PreviewPipeline.from_training_config(cfg)
+    with shared_inference_model_constructor(entrypoint="infer"):
+        validate_runtime_compatibility(cfg, entrypoint="trainer")
+    validate_runtime_compatibility(cfg, entrypoint="infer")
+
+    with pytest.raises(ValueError, match="refiner_cpu_activations"):
+        Magi2RuntimeOptions(config_path="c.json", refiner_cpu_activations="false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="refiner_head_chunk_size"):
+        Magi2RuntimeOptions(config_path="c.json", refiner_head_chunk_size=2.5)  # type: ignore[arg-type]
+
+    backend = Magi2Sage2AttentionBackend()
+    cu = torch.tensor([0, 4], dtype=torch.int32)
+    q_fp32 = torch.randn(1, 4, 2, 16, dtype=torch.float32)
+    k_fp32 = torch.randn(1, 4, 2, 16, dtype=torch.float32)
+    v_bf16 = torch.randn(1, 4, 2, 16, dtype=torch.bfloat16)
+    sink = torch.randn(1, 2, dtype=torch.float32)
+
+    # Grad-enabled execution with frozen inputs must fail closed.
+    with torch.enable_grad(), pytest.raises(Magi2FlexAttentionUnsupported, match="inference-only"):
+        backend.execute(q_fp32, k_fp32, v_bf16, cu_seqlens_q=cu, cu_seqlens_k=cu, softcap=-1.0, sink=sink)
+
+    def fake_sageattn(q_hnd, k_hnd, v_hnd, *, tensor_layout, is_causal, return_lse):
+        assert q_hnd.dtype is torch.bfloat16 and k_hnd.dtype is torch.bfloat16 and v_hnd.dtype is torch.bfloat16
+        logits = (q_hnd.float() @ k_hnd.float().mT) * (q_hnd.shape[-1] ** -0.5)
+        return (logits.softmax(dim=-1) @ v_hnd.float()).to(q_hnd.dtype), logits.logsumexp(dim=-1)
+
+    monkeypatch.setattr(attention_backends, "_require_backend", lambda *args, **kwargs: "sage2")
+    monkeypatch.setattr(attention_backends, "_load_external_function", lambda *args, **kwargs: fake_sageattn)
+
+    with torch.inference_mode():
+        actual = backend.execute(
+            q_fp32, k_fp32, v_bf16, cu_seqlens_q=cu, cu_seqlens_k=cu, softcap=-1.0, sink=sink
+        )
+    assert actual.dtype is torch.float32
+    logits = (
+        q_fp32[0].to(torch.bfloat16).transpose(0, 1).float()
+        @ k_fp32[0].to(torch.bfloat16).transpose(0, 1).float().mT
+    ) * (16 ** -0.5)
+    sink_logits = sink.transpose(0, 1).unsqueeze(1).expand(-1, 4, -1)
+    probs = torch.cat([logits, sink_logits], dim=-1).softmax(dim=-1)[..., :4]
+    expected = (probs @ v_bf16[0].transpose(0, 1).float()).transpose(0, 1)
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)

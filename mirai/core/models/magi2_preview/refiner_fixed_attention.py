@@ -656,15 +656,21 @@ class _PreparedWindowKernel:
 class _WindowExecution:
     def __init__(self, layout: _RefinerBranchLayout) -> None:
         self.layout = layout
-        self.kernel: _PreparedWindowKernel | None = None
+        self.kernels: dict[tuple[Any, ...], _PreparedWindowKernel] = {}
 
     def execute(
         self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.kernel is None:
+        identity = tuple(
+            (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype, tensor.device)
+            for tensor in (query, key, value)
+        )
+        kernel = self.kernels.get(identity)
+        if kernel is None:
             _reject_capture(query.device)
-            self.kernel = _PreparedWindowKernel(self.layout, query, key, value)
-        return self.kernel.execute(query, key, value)
+            kernel = _PreparedWindowKernel(self.layout, query, key, value)
+            self.kernels[identity] = kernel
+        return kernel.execute(query, key, value)
 
 
 class _DenseExecution:

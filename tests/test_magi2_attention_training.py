@@ -288,6 +288,112 @@ def test_preview_flash4_preserves_packed_sink_denominators(monkeypatch, softcap)
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("with_sink", [False, True])
+def test_preview_sage2_preserves_packed_sink_denominators_and_fails_closed(
+    monkeypatch, dtype: torch.dtype, with_sink: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from mirai.core.models import attention_backends
+    from mirai.core.models.magi2_preview.flex_attention import Magi2Sage2AttentionBackend
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+    calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def fake_sageattn(q_hnd, k_hnd, v_hnd, *, tensor_layout, is_causal, return_lse):
+        assert tensor_layout == "HND" and not is_causal and return_lse is True
+        calls.append((tuple(q_hnd.shape), tuple(k_hnd.shape)))
+        group = q_hnd.shape[1] // k_hnd.shape[1]
+        k_exp = k_hnd.repeat_interleave(group, dim=1).float()
+        v_exp = v_hnd.repeat_interleave(group, dim=1).float()
+        logits = (q_hnd.float() @ k_exp.mT) * (q_hnd.shape[-1] ** -0.5)
+        lse = logits.logsumexp(dim=-1)
+        out = (logits.softmax(dim=-1) @ v_exp).to(q_hnd.dtype)
+        return out, lse
+
+    monkeypatch.setattr(attention_backends, "_require_backend", lambda *args, **kwargs: "sage2")
+    monkeypatch.setattr(attention_backends, "_load_external_function", lambda *args, **kwargs: fake_sageattn)
+
+    backend = resolve_magi2_flex_attention(SimpleNamespace(attention_backend="sage2"))
+    assert isinstance(backend, Magi2Sage2AttentionBackend)
+
+    q, k, v, sink = _packed_inputs(heads_q=4, heads_kv=2, head_dim=16, tokens=12, sink_tokens=2, dtype=dtype, seed=43)
+    sink_arg = sink if with_sink else None
+    options = dict(cu_seqlens_q=CU_SEQLENS, cu_seqlens_k=CU_SEQLENS, softcap=-1.0, sink=sink_arg)
+
+    with pytest.raises(Magi2FlexAttentionUnsupported, match="inference-only"):
+        backend.execute(q, k, v, **options)
+
+    with torch.inference_mode():
+        with pytest.raises(Magi2FlexAttentionUnsupported, match="softcap"):
+            backend.execute(q.detach(), k.detach(), v.detach(), **{**options, "softcap": 4.0})
+
+        actual = backend.execute(q.detach(), k.detach(), v.detach(), **options)
+        expected = _torch_varlen_attention_with_sink(
+            q.detach(),
+            k.detach().repeat_interleave(2, dim=2),
+            v.detach().repeat_interleave(2, dim=2),
+            **options,
+        )
+    assert calls == [((1, 4, 5, 16), (1, 2, 5, 16)), ((1, 4, 7, 16), (1, 2, 7, 16))]
+    tol = 2e-2 if dtype is torch.bfloat16 else 3e-3
+    assert actual.dtype == dtype
+    torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
+
+    # Empty key span in a packed batch must yield zeros without NaN.
+    with torch.inference_mode():
+        k_empty = k.detach()[:, :7]
+        v_empty = v.detach()[:, :7]
+        empty_opts = dict(
+            cu_seqlens_q=torch.tensor([0, 5, 12], dtype=torch.int32),
+            cu_seqlens_k=torch.tensor([0, 0, 7], dtype=torch.int32),
+            softcap=-1.0,
+            sink=sink_arg,
+        )
+        actual_empty = backend.execute(q.detach(), k_empty, v_empty, **empty_opts)
+        expected_empty = _torch_varlen_attention_with_sink(
+            q.detach(),
+            k_empty.repeat_interleave(2, dim=2),
+            v_empty.repeat_interleave(2, dim=2),
+            **empty_opts,
+        )
+    assert torch.isfinite(actual_empty).all()
+    assert not actual_empty[:5].count_nonzero()
+    torch.testing.assert_close(actual_empty, expected_empty, rtol=tol, atol=tol)
+
+    # Malformed LSE return from upstream sageattn fails closed.
+    monkeypatch.setattr(
+        attention_backends,
+        "_load_external_function",
+        lambda *args, **kwargs: (lambda q_hnd, *_a, **_kw: (q_hnd, torch.zeros(1, q_hnd.shape[2]))),
+    )
+    with torch.inference_mode(), pytest.raises(RuntimeError, match="natural-log LSE"):
+        backend.execute(q.detach(), k.detach(), v.detach(), **options)
+
+    # Pipeline wiring attaches Magi2Sage2AttentionBackend for sage2 and still rejects sage.
+    pipe = object.__new__(Magi2PreviewPipeline)
+    pipe.model_config = SimpleNamespace(attention_backend="sage2")
+    module = _attention_stub()
+    pipe._configure_attention_backend(module)
+    assert isinstance(module._mirai_attention_backend, Magi2Sage2AttentionBackend)
+    pipe.model_config = SimpleNamespace(attention_backend="sage")
+    with pytest.raises(ValueError, match="sink logits"):
+        pipe._configure_attention_backend(module)
+
+
+def test_preview_sage2_fails_closed_when_sageattention_unavailable() -> None:
+    from types import SimpleNamespace
+
+    backend = resolve_magi2_flex_attention(SimpleNamespace(attention_backend="sage2"))
+    q, k, v, sink = _packed_inputs(heads_q=4, heads_kv=2, head_dim=16, tokens=12, sink_tokens=1, dtype=torch.bfloat16)
+    with torch.inference_mode(), pytest.raises(RuntimeError, match="unavailable"):
+        backend.execute(
+            q.detach(), k.detach(), v.detach(),
+            cu_seqlens_q=CU_SEQLENS, cu_seqlens_k=CU_SEQLENS, softcap=-1.0, sink=sink.detach(),
+        )
+
+
 @pytest.mark.parametrize("capability, expected", [((8, 6), "reference"), ((9, 0), "fa3"), ((10, 0), "reference"), ((12, 0), "reference")])
 @torch.inference_mode()
 def test_preview_automatic_fa3_dispatch_is_hopper_only(monkeypatch, capability, expected):

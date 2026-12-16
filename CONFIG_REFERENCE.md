@@ -396,6 +396,8 @@ SM80, SM86, SM89, and SM90. `sage2` uses upstream hardware dispatch on SM89,
 SM90, SM120, and SM121 and evaluates packed documents separately. Its
 SageAttention build must include the CUDA kernels for the requested device. These
 backends require maskless attention and reject execution during CUDA graph capture.
+For MAGI-2 Preview, `sage2` applies natural-log LSE sink correction after packed
+document execution (`softcap <= 0` only, inference-only); `sage` remains rejected.
 
 `flashinfer_nvfp4_sm120` is an experimental inference-only option for shared
 attention dispatch. It requires FlashInfer 0.7.6 and SM120 (compute capability
@@ -496,6 +498,16 @@ MAGI-2 `model.params.family_params.refiner_strict_parity` is a boolean
 (default `false`). At refiner CFG scale 1, the conditional prediction is used
 directly. Set this option to `true` for bitwise replay of the two-branch
 subtraction and addition, including their floating-point rounding.
+
+MAGI-2 `model.params.family_params.refiner_head_chunk_size` is an experimental
+nonnegative integer (default `0`, disabled). When positive, refiner attention
+evaluates disjoint GQA head groups of that width (must be a multiple of
+`num_heads_q // num_heads_kv`) and reuses the query buffer under inference mode.
+MAGI-2 `model.params.family_params.refiner_cpu_activations` is an experimental
+boolean (default `false`). When enabled, refiner attention stages full-sequence
+Q/K/V/gate buffers and inactive paired-CFG branch states in host CPU memory,
+copying active chunks to the compute device on demand. Both options fail closed
+when `refiner_cuda_graph != "off"`.
 
 The separate experimental MAGI-2 `refiner_cuda_graph` family parameter accepts
 `"off"` (default), `"resident"`, or `"staged"`. Both graph modes require

@@ -235,6 +235,8 @@ class Magi2RuntimeOptions:
     refiner_subfolder: str = MAGI2_REFINER_SUBFOLDER
     refiner_attention_backend: str = MAGI2_REFINER_ATTENTION_BACKEND_DEFAULT
     refiner_query_chunk_size: int = 0
+    refiner_head_chunk_size: int = 0
+    refiner_cpu_activations: bool = False
     refiner_strict_parity: bool = False
     refiner_weight_quantization: str = "none"
     refiner_cuda_graph: Magi2RefinerGraphMode = Magi2RefinerGraphMode.OFF
@@ -242,6 +244,16 @@ class Magi2RuntimeOptions:
     vae_decode_chunk_size: int = 0
     vae_decode_tile_size: int = 0
     vae_decode_tile_overlap: int = 4
+
+    def __post_init__(self) -> None:
+        if type(self.refiner_head_chunk_size) is not int or self.refiner_head_chunk_size < 0:
+            raise ValueError(
+                "MAGI-2 family_params.refiner_head_chunk_size must be a nonnegative integer."
+            )
+        if type(self.refiner_cpu_activations) is not bool:
+            raise ValueError(
+                "MAGI-2 family_params.refiner_cpu_activations must be a boolean."
+            )
 
 
 @dataclass(frozen=True)
@@ -765,6 +777,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 family.get("refiner_attention_backend")
             ),
             refiner_query_chunk_size=int(family.get("refiner_query_chunk_size", 0)),
+            refiner_head_chunk_size=family.get("refiner_head_chunk_size", 0),
+            refiner_cpu_activations=family.get("refiner_cpu_activations", False),
             refiner_strict_parity=family.get("refiner_strict_parity", False),
             refiner_weight_quantization=str(family.get("refiner_weight_quantization", "none")).strip().lower(),
             refiner_cuda_graph=parse_refiner_cuda_graph_mode(
@@ -869,6 +883,20 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     @classmethod
     def from_training_config(cls, config: Any) -> "Magi2PreviewPipeline":
+        from mirai.config.runtime_policy import (
+            _INFERENCE_ONLY_ENTRYPOINTS,
+            _SHARED_CONSTRUCTOR_ENTRYPOINT,
+        )
+
+        requested = str(getattr(config.model, "attention_backend", "auto")).strip().lower()
+        if (
+            requested == "sage2"
+            and _SHARED_CONSTRUCTOR_ENTRYPOINT.get() not in _INFERENCE_ONLY_ENTRYPOINTS
+        ):
+            raise ValueError(
+                "model.attention_backend='sage2' is inference-only for MAGI-2 "
+                "and cannot be used for training."
+            )
         pipeline = cls(
             config.model,
             config.memory,
@@ -1116,7 +1144,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 for index, layer in enumerate(transformer.block.layers):
                     layer.attention._mirai_training_window = (window, index)
             return
-        if requested in {"sage", "sage2", "flashinfer_nvfp4_sm120"}:
+        if requested in {"sage", "flashinfer_nvfp4_sm120"}:
             raise ValueError("MAGI-2 attention requires sink logits, which the selected backend does not support.")
         backend = resolve_magi2_flex_attention(self.model_config)
         if requested == "flex":
@@ -3265,6 +3293,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 subfolder=self.options.refiner_subfolder,
                 attention_backend=self.options.refiner_attention_backend,
                 query_chunk_size=self.options.refiner_query_chunk_size,
+                head_chunk_size=self.options.refiner_head_chunk_size,
+                cpu_activations=self.options.refiner_cpu_activations,
                 weight_quantization=self.options.refiner_weight_quantization,
                 cuda_graph=self.options.refiner_cuda_graph,
                 graph_host_limits=getattr(self, "_refiner_graph_host_limits", (12.0, 0.0)),
@@ -3749,6 +3779,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "refiner_subfolder",
         "refiner_attention_backend",
         "refiner_query_chunk_size",
+        "refiner_head_chunk_size",
+        "refiner_cpu_activations",
         "refiner_strict_parity",
         "refiner_weight_quantization",
         "refiner_cuda_graph",
@@ -4029,8 +4061,14 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
                 errors.append(f"MAGI-2 family_params.{name} must be a string.")
         attention = params.get("refiner_attention_backend")
         chunk = params.get("refiner_query_chunk_size", 0)
+        head_chunk = params.get("refiner_head_chunk_size", 0)
+        cpu_activations = params.get("refiner_cpu_activations", False)
         if type(params.get("refiner_strict_parity", False)) is not bool:
             errors.append("MAGI-2 family_params.refiner_strict_parity must be a boolean.")
+        if type(head_chunk) is not int or head_chunk < 0:
+            errors.append("MAGI-2 family_params.refiner_head_chunk_size must be a nonnegative integer.")
+        if type(cpu_activations) is not bool:
+            errors.append("MAGI-2 family_params.refiner_cpu_activations must be a boolean.")
         quantization = params.get("refiner_weight_quantization", "none")
         if not isinstance(quantization, str) or quantization.strip().lower() not in {"none", "fp8", "nf4"}:
             errors.append("MAGI-2 family_params.refiner_weight_quantization must be 'none', 'fp8', or 'nf4'.")
@@ -4045,6 +4083,12 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         ):
             errors.append(
                 "MAGI-2 family_params.refiner_cuda_graph requires refiner_weight_quantization='none'."
+            )
+        if parsed_graph_mode is not Magi2RefinerGraphMode.OFF and (
+            (type(head_chunk) is int and head_chunk > 0) or cpu_activations is True
+        ):
+            errors.append(
+                "MAGI-2 family_params.refiner_cuda_graph rejects refiner_head_chunk_size and refiner_cpu_activations."
             )
         if parsed_graph_mode is not Magi2RefinerGraphMode.OFF and isinstance(attention, str) and (
             attention.strip().lower() in {"vendor_eager", "range_flash4"}
@@ -4121,6 +4165,19 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             height=MAGI2_RELEASED_PREVIEW_HEIGHT,
             frames=MAGI2_RELEASED_FRAMES,
         )
+
+    def validate_runtime_compatibility(
+        self, cfg: Any, *, entrypoint: str = "trainer"
+    ) -> list[str]:
+        errors = list(super().validate_runtime_compatibility(cfg))
+        requested = str(getattr(cfg.model, "attention_backend", "auto")).strip().lower()
+        normalized = str(entrypoint).strip().lower().replace("_", "-")
+        if requested == "sage2" and normalized not in {"infer", "inference", "eval-generate"}:
+            errors.append(
+                "model.attention_backend='sage2' is inference-only for MAGI-2 "
+                "and cannot be used for training."
+            )
+        return errors
 
     def validate_native_backend_availability(self, cfg: Any) -> list[str]:
         root = Path(str(cfg.model.path)).expanduser()

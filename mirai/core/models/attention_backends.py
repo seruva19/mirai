@@ -548,7 +548,12 @@ def flex_document_block_mask(
 
 
 def _validate_sage_inputs(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, ndim: int
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    ndim: int,
+    allow_empty_tokens: bool = False,
 ) -> None:
     tensors = (query, key, value)
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
@@ -569,7 +574,7 @@ def _validate_sage_inputs(
         or query.shape[-1] != key.shape[-1]
         or not 0 < query.shape[-1] <= 128
         or (ndim == 4 and query.shape[0] != key.shape[0])
-        or min(query.shape[-3], key.shape[-3]) == 0
+        or (not allow_empty_tokens and min(query.shape[-3], key.shape[-3]) == 0)
     ):
         raise ValueError("SageAttention requires compatible Q/K/V head, batch, and token dimensions.")
 
@@ -745,6 +750,98 @@ def flash4_varlen_with_lse(query, key, value, *, cu_seqlens_q, cu_seqlens_k, sof
     ):
         raise RuntimeError("FlashAttention-4 must return packed LSE in heads-by-tokens layout.")
     return result[0], result[1].transpose(0, 1)
+
+
+def sage2_varlen_with_lse(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return packed SageAttention-2 values and natural-log LSE in token-head order."""
+    _require_backend("sage2", device=query.device, varlen=True)
+    _validate_sage_inputs(query, key, value, ndim=3, allow_empty_tokens=True)
+    for offsets, tensor in ((cu_seqlens_q, query), (cu_seqlens_k, key)):
+        if (
+            offsets.ndim != 1
+            or offsets.numel() < 2
+            or offsets.device != tensor.device
+            or offsets.dtype not in {torch.int32, torch.int64}
+        ):
+            raise ValueError(
+                "SageAttention needs integer cumulative lengths on the Q/K/V device."
+            )
+    q_offsets = [int(value) for value in cu_seqlens_q.tolist()]
+    k_offsets = [int(value) for value in cu_seqlens_k.tolist()]
+    if len(q_offsets) != len(k_offsets):
+        raise ValueError("SageAttention packed query and key batches must have equal size.")
+    if (
+        q_offsets[0] != 0
+        or q_offsets[-1] != int(query.shape[0])
+        or k_offsets[0] != 0
+        or k_offsets[-1] != int(key.shape[0])
+        or any(right < left for left, right in zip(q_offsets, q_offsets[1:]))
+        or any(right < left for left, right in zip(k_offsets, k_offsets[1:]))
+    ):
+        raise ValueError(
+            "SageAttention packed lengths must be nondecreasing and span the packed tensors."
+        )
+    function = _load_external_function("sage2", varlen=False)
+    heads_q = int(query.shape[1])
+    head_dim = int(query.shape[2])
+    outputs: list[torch.Tensor] = []
+    lses: list[torch.Tensor] = []
+    for qs, qe, ks, ke in zip(
+        q_offsets[:-1], q_offsets[1:], k_offsets[:-1], k_offsets[1:], strict=True
+    ):
+        q_len = qe - qs
+        k_len = ke - ks
+        if q_len == 0:
+            continue
+        if k_len == 0:
+            outputs.append(
+                query.new_zeros((q_len, heads_q, head_dim))
+            )
+            lses.append(
+                query.new_full((q_len, heads_q), float("-inf"), dtype=torch.float32)
+            )
+            continue
+        q_doc = query[qs:qe].transpose(0, 1).unsqueeze(0).contiguous()
+        k_doc = key[ks:ke].transpose(0, 1).unsqueeze(0).contiguous()
+        v_doc = value[ks:ke].transpose(0, 1).unsqueeze(0).contiguous()
+        result = function(
+            q_doc,
+            k_doc,
+            v_doc,
+            tensor_layout="HND",
+            is_causal=False,
+            return_lse=True,
+        )
+        expected_out_shape = (1, heads_q, q_len, head_dim)
+        expected_lse_shape = (1, heads_q, q_len)
+        if (
+            not isinstance(result, tuple)
+            or len(result) != 2
+            or not isinstance(result[0], torch.Tensor)
+            or not isinstance(result[1], torch.Tensor)
+            or tuple(result[0].shape) != expected_out_shape
+            or tuple(result[1].shape) != expected_lse_shape
+        ):
+            raise RuntimeError(
+                "SageAttention-2 must return (output, lse) in HND output and "
+                "[1, heads, tokens] natural-log LSE layout."
+            )
+        out_doc, lse_doc = result
+        outputs.append(out_doc.squeeze(0).transpose(0, 1))
+        lses.append(lse_doc.squeeze(0).transpose(0, 1).float())
+    if not outputs:
+        return (
+            query.new_empty((0, heads_q, head_dim)),
+            query.new_empty((0, heads_q), dtype=torch.float32),
+        )
+    return torch.cat(outputs, dim=0), torch.cat(lses, dim=0)
 
 
 def dispatch_varlen_attention(
@@ -930,5 +1027,6 @@ __all__ = [
     "flex_document_ids",
     "normalize_attention_backend",
     "probe_attention_backends",
+    "sage2_varlen_with_lse",
     "varlen_attention_backward_status",
 ]

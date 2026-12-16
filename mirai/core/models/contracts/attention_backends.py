@@ -383,3 +383,115 @@ def test_masked_sdpa_distinguishes_bias_and_visibility():
         assert result.item() == 2.
     with pytest.raises(ValueError, match="only 0 and 1"):
         attention.dispatch_attention(q, k, v, attn_mask=torch.tensor([[0, -1]]))
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_sage2_varlen_with_lse_returns_packed_values_and_lse(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def fake_sageattn(
+        q_hnd: torch.Tensor,
+        k_hnd: torch.Tensor,
+        v_hnd: torch.Tensor,
+        *,
+        tensor_layout: str,
+        is_causal: bool,
+        return_lse: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert tensor_layout == "HND" and not is_causal and return_lse is True
+        calls.append((tuple(q_hnd.shape), tuple(k_hnd.shape)))
+        group = q_hnd.shape[1] // k_hnd.shape[1]
+        k_exp = k_hnd.repeat_interleave(group, dim=1).float()
+        v_exp = v_hnd.repeat_interleave(group, dim=1).float()
+        logits = (q_hnd.float() @ k_exp.mT) * (q_hnd.shape[-1] ** -0.5)
+        return (logits.softmax(dim=-1) @ v_exp).to(q_hnd.dtype), logits.logsumexp(dim=-1)
+
+    monkeypatch.setattr(attention, "_require_backend", lambda *args, **kwargs: "sage2")
+    monkeypatch.setattr(attention, "_load_external_function", lambda *args, **kwargs: fake_sageattn)
+
+    torch.manual_seed(131)
+    q = torch.randn(9, 4, 16, dtype=dtype)
+    k = torch.randn(7, 2, 16, dtype=dtype)
+    v = torch.randn(7, 2, 16, dtype=dtype)
+    cq = torch.tensor([0, 4, 9], dtype=torch.int32)
+    ck = torch.tensor([0, 0, 7], dtype=torch.int32)
+
+    out, lse = attention.sage2_varlen_with_lse(q, k, v, cu_seqlens_q=cq, cu_seqlens_k=ck)
+    assert calls == [((1, 4, 5, 16), (1, 2, 7, 16))]
+    assert out.shape == (9, 4, 16) and out.dtype == dtype
+    assert lse.shape == (9, 4) and lse.dtype == torch.float32
+    assert not out[:4].count_nonzero()
+    assert torch.isneginf(lse[:4]).all()
+
+    k_exp = k.repeat_interleave(2, dim=1).transpose(0, 1).float()
+    v_exp = v.repeat_interleave(2, dim=1).transpose(0, 1).float()
+    logits = (q[4:].transpose(0, 1).float() @ k_exp.mT) * (16 ** -0.5)
+    expected_out = (logits.softmax(dim=-1) @ v_exp).transpose(0, 1).to(dtype)
+    expected_lse = logits.logsumexp(dim=-1).transpose(0, 1)
+    torch.testing.assert_close(out[4:], expected_out)
+    torch.testing.assert_close(lse[4:], expected_lse)
+
+    monkeypatch.setattr(
+        attention,
+        "_load_external_function",
+        lambda *args, **kwargs: (lambda q_hnd, *_a, **_kw: (q_hnd, torch.zeros(1, q_hnd.shape[2]))),
+    )
+    with pytest.raises(RuntimeError, match="natural-log LSE"):
+        attention.sage2_varlen_with_lse(q, k, v, cu_seqlens_q=cq, cu_seqlens_k=ck)
+
+
+def test_sage2_varlen_with_lse_handles_empty_packed_tensors_and_docs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[int, int]] = []
+
+    def fake_sageattn(q_hnd, k_hnd, v_hnd, *, tensor_layout, is_causal, return_lse):
+        calls.append((int(q_hnd.shape[2]), int(k_hnd.shape[2])))
+        logits = (q_hnd.float() @ k_hnd.float().mT) * (q_hnd.shape[-1] ** -0.5)
+        return (logits.softmax(dim=-1) @ v_hnd.float()).to(q_hnd.dtype), logits.logsumexp(dim=-1)
+
+    monkeypatch.setattr(attention, "_require_backend", lambda *args, **kwargs: "sage2")
+    monkeypatch.setattr(attention, "_load_external_function", lambda *args, **kwargs: fake_sageattn)
+
+    # Fully empty query tensor with non-empty KV.
+    q_zero = torch.empty((0, 2, 16), dtype=torch.bfloat16)
+    k_non = torch.randn((5, 2, 16), dtype=torch.bfloat16)
+    v_non = torch.randn((5, 2, 16), dtype=torch.bfloat16)
+    out_q0, lse_q0 = attention.sage2_varlen_with_lse(
+        q_zero,
+        k_non,
+        v_non,
+        cu_seqlens_q=torch.tensor([0, 0], dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, 5], dtype=torch.int32),
+    )
+    assert out_q0.shape == (0, 2, 16) and lse_q0.shape == (0, 2)
+    assert calls == []
+
+    # Fully empty KV tensors with non-empty query.
+    q_non = torch.randn((5, 2, 16), dtype=torch.bfloat16)
+    k_zero = torch.empty((0, 2, 16), dtype=torch.bfloat16)
+    v_zero = torch.empty((0, 2, 16), dtype=torch.bfloat16)
+    out_k0, lse_k0 = attention.sage2_varlen_with_lse(
+        q_non,
+        k_zero,
+        v_zero,
+        cu_seqlens_q=torch.tensor([0, 5], dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, 0], dtype=torch.int32),
+    )
+    assert out_k0.shape == (5, 2, 16) and not out_k0.count_nonzero()
+    assert lse_k0.shape == (5, 2) and torch.isneginf(lse_k0).all()
+    assert calls == []
+
+    # Mixed empty Q-doc, empty K-doc, both-empty doc, and active doc.
+    out_mix, lse_mix = attention.sage2_varlen_with_lse(
+        q_non,
+        k_non,
+        v_non,
+        cu_seqlens_q=torch.tensor([0, 0, 2, 2, 5], dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, 2, 2, 2, 5], dtype=torch.int32),
+    )
+    assert calls == [(3, 3)]
+    assert not out_mix[:2].count_nonzero() and torch.isneginf(lse_mix[:2]).all()
+    assert torch.isfinite(out_mix[2:]).all() and torch.isfinite(lse_mix[2:]).all()

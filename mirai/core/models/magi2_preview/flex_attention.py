@@ -56,6 +56,7 @@ from mirai.core.models.attention_backends import (
     flash4_varlen_with_lse,
     flex_attention_function,
     flex_document_block_mask,
+    sage2_varlen_with_lse,
 )
 
 
@@ -445,6 +446,34 @@ class Magi2Flash4AttentionBackend:
         return output.to(q.dtype)
 
 
+class Magi2Sage2AttentionBackend:
+    """Apply the MAGI-2 sink denominator to packed SageAttention-2 output."""
+
+    def execute(self, q, k, v, *, cu_seqlens_q, cu_seqlens_k, softcap, sink):
+        if torch.is_grad_enabled():
+            raise Magi2FlexAttentionUnsupported("MAGI-2 SageAttention-2 is inference-only.")
+        if float(softcap) > 0.0:
+            raise Magi2FlexAttentionUnsupported(
+                "MAGI-2 SageAttention-2 does not support positive attention softcap."
+            )
+        query_dtype = q.dtype
+        if q.ndim == 4 and k.ndim == 4 and v.ndim == 4:
+            q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+        if any(tensor.ndim != 3 for tensor in (q, k, v)):
+            raise Magi2FlexAttentionUnsupported("MAGI-2 SageAttention-2 requires packed Q/K/V.")
+        sink_logits = (
+            _sink_log_denominator(sink, heads=int(q.shape[1]))
+            if sink is not None and sink.numel() else None
+        )
+        output, lse = sage2_varlen_with_lse(
+            q.to(v.dtype), k.to(v.dtype), v,
+            cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+        )
+        if sink_logits is not None:
+            output = output.float() * torch.sigmoid(lse.float() - sink_logits.view(1, -1)).unsqueeze(-1)
+        return output.to(query_dtype)
+
+
 @dataclass(frozen=True)
 class Magi2LowBitAttentionBackend:
     name: str
@@ -475,10 +504,18 @@ class Magi2LowBitAttentionBackend:
         return output.to(query_dtype)
 
 
-def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend | Magi2Flash4AttentionBackend | Magi2LowBitAttentionBackend | None:
+def resolve_magi2_flex_attention(
+    model_config: Any,
+) -> (
+    Magi2FlexAttentionBackend
+    | Magi2Flash4AttentionBackend
+    | Magi2Sage2AttentionBackend
+    | Magi2LowBitAttentionBackend
+    | None
+):
     """Return the flex backend when ``model.attention_backend`` selects it.
 
-    FlashAttention-4 applies the same sink denominator in inference.
+    FlashAttention-4 and SageAttention-2 apply the same sink denominator in inference.
     Other values keep the vendored dispatch.
     """
     requested = str(getattr(model_config, "attention_backend", "auto")).strip().lower()
@@ -496,6 +533,8 @@ def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend
         return Magi2LowBitAttentionBackend(requested)
     if requested == "flash4":
         return Magi2Flash4AttentionBackend()
+    if requested == "sage2":
+        return Magi2Sage2AttentionBackend()
     if requested != "flex":
         return None
     return Magi2FlexAttentionBackend()
@@ -503,7 +542,14 @@ def resolve_magi2_flex_attention(model_config: Any) -> Magi2FlexAttentionBackend
 
 def attach_flex_attention_backend(
     transformer: Any,
-    backend: Magi2FlexAttentionBackend | Magi2Flash4AttentionBackend | Magi2LowBitAttentionBackend | Magi2TiledAttentionBackend | None,
+    backend: (
+        Magi2FlexAttentionBackend
+        | Magi2Flash4AttentionBackend
+        | Magi2Sage2AttentionBackend
+        | Magi2LowBitAttentionBackend
+        | Magi2TiledAttentionBackend
+        | None
+    ),
 ) -> int:
     """Bind (or clear) the attention execution seam on every vendored module."""
     from mirai.vendors.magi2_preview.model.magi2_preview import Attention
@@ -525,6 +571,7 @@ __all__ = [
     "Magi2FlexAttentionBackend",
     "Magi2FlexAttentionUnsupported",
     "Magi2LowBitAttentionBackend",
+    "Magi2Sage2AttentionBackend",
     "PreparedMagi2FlexAttention",
     "attach_flex_attention_backend",
     "flex_varlen_attention_with_sink",

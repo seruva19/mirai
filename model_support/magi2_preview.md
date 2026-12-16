@@ -263,9 +263,10 @@ rejects NF4 and targets the fused `fp4`/`gguf`/`int4` families instead.
 - **Attention & sparse modes:** `model.attention_backend` supports `auto`
   (Hopper FA3 with local sink correction when installed, else portable
   FlexAttention), `flex` (sink-aware trainable backward), experimental `flash4`
-  (packed FA4 with LSE), and experimental low-bit inference backends `vc_fp8*`,
-  `mx_fp4*`, `qk4v8_mpfa*` (rejects `sage`, `sage2`, `open_vc`,
-  `flashinfer_nvfp4_sm120`, and VSQA). Experimental `sparse_attention_mode`
+  (packed FA4 with LSE), experimental `sage2` (inference-only packed
+  SageAttention-2 with natural-log LSE sink correction, `softcap <= 0`), and
+  experimental low-bit inference backends `vc_fp8*`, `mx_fp4*`, `qk4v8_mpfa*`
+  (rejects `sage`, `open_vc`, `flashinfer_nvfp4_sm120`, and VSQA). Experimental `sparse_attention_mode`
   (`basa`, `ab_sparse`, `hva`, `spade`) requires `cfg_mode = "batched"`,
   `attention_backend = "auto"`, and `sampler_graph = "off"`;
   `sparse_attention_mode = "basa"` rejects `--refine`.
@@ -1230,7 +1231,7 @@ schemas and shared keys live in [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md).
 |---|---|
 | `model.type` | `magi2-preview` (alias `magi-2-preview`). |
 | `model.path` | Snapshot root (`preview/`, `text_encoder/`, `vae/`, `turbo_vae/`, optional `refiner/`) or `preview/` directly. |
-| `model.attention_backend` | `auto`, `flex` (sink-aware training), experimental `flash4` (packed FA4 with LSE), or inference low-bit `vc_fp8*` / `mx_fp4*` / `qk4v8_mpfa*`. Rejects `sage`, `sage2`, `open_vc`, `flashinfer_nvfp4_sm120`, and VSQA. |
+| `model.attention_backend` | `auto`, `flex` (sink-aware training), experimental `flash4` (packed FA4 with LSE), experimental `sage2` (inference-only SageAttention-2 with LSE sink correction, `softcap <= 0`), or inference low-bit `vc_fp8*` / `mx_fp4*` / `qk4v8_mpfa*`. Rejects `sage`, `open_vc`, `flashinfer_nvfp4_sm120`, and VSQA. |
 | `model.params.variant` | `magi2-preview-114b-a6b`. |
 | `model.params.strict_native_assets` | Requires complete validated native assets (`true` in shipped preset). |
 | `model.params.flow_shift` | Preset `7.0` (matches release `evaluation_config.shift`). |
@@ -1269,6 +1270,8 @@ schemas and shared keys live in [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md).
 | `family_params.refiner_subfolder` | Snapshot subdirectory for refiner shards (`refiner` default; relative path only). |
 | `family_params.refiner_attention_backend` | `auto` (`torch.ops.magi2` -> Hopper MagiAttention -> portable FlexAttention), `native_flex`, `vendor_eager`, or experimental `range_flash4` (packed FA4 with LSE, up to 16,384 K / 8,192 Q rows). |
 | `family_params.refiner_query_chunk_size` | Experimental query chunk bound for `refiner_attention_backend = "native_flex"` (`0` default). |
+| `family_params.refiner_head_chunk_size` | Experimental GQA head chunk width for refiner attention (`0` default; multiple of `num_heads_q // num_heads_kv`; incompatible with `refiner_cuda_graph`). |
+| `family_params.refiner_cpu_activations` | Experimental host CPU staging for refiner Q/K/V/gate buffers and inactive paired-CFG branch states (`false` default; incompatible with `refiner_cuda_graph`). |
 | `family_params.refiner_weight_quantization` | Experimental `none` (default), `fp8`, or `nf4` Refiner linear storage. |
 | `family_params.refiner_block_swap_mode` | `sync` (default) or `async`, independent of `inference.block_swap_mode`. |
 | `family_params.refiner_cuda_graph` | Experimental `off` (default), `resident`, or `staged` Refiner CUDA graph capture (`refiner_weight_quantization = "none"`, no refiner swap; pair with `MIRAI_MAGI2_REFINER_FIXED_ATTENTION=1`). |

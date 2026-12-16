@@ -279,27 +279,50 @@ def _chunked_refiner_attention_forward(
 
     tokens = int(hidden_states.shape[0])
     chunk_tokens = int(module._mirai_chunk_tokens)
+    head_chunk_size = int(getattr(module, "_mirai_head_chunk_size", None) or 0)
+    cpu_activations = bool(getattr(module, "_mirai_cpu_activations", False))
     modalities = int(module.pre_norm.num_modality)
     group_sizes = (
         [int(size) for size in modality_dispatcher.group_size_cpu]
         if modalities > 1
         else [tokens]
     )
+    heads_q = int(module.config.num_heads_q)
+    heads_kv = int(module.config.num_heads_kv)
+    if head_chunk_size > 0 or cpu_activations:
+        if heads_q <= 0 or heads_kv <= 0 or heads_q % heads_kv != 0:
+            raise ValueError(
+                f"MAGI-2 refiner head chunking requires positive heads_q ({heads_q}) "
+                f"to be a whole multiple of positive heads_kv ({heads_kv})."
+            )
+        group_size = heads_q // heads_kv
+        if head_chunk_size > 0 and head_chunk_size % group_size != 0:
+            raise ValueError(
+                f"MAGI-2 refiner head chunk size ({head_chunk_size}) must be a "
+                f"multiple of the GQA group size ({group_size})."
+            )
+    else:
+        group_size = heads_q // heads_kv if heads_kv > 0 else 1
+
+    compute_device = hidden_states.device
+    staging_device = torch.device("cpu") if cpu_activations else compute_device
+    offloaded = staging_device != compute_device
+
     q = torch.empty(
-        (tokens, int(module.config.num_heads_q), int(module.config.head_dim)),
-        device=hidden_states.device,
+        (tokens, heads_q, int(module.config.head_dim)),
+        device=staging_device,
         dtype=torch.bfloat16,
     )
     k = torch.empty(
-        (tokens, int(module.config.num_heads_kv), int(module.config.head_dim)),
-        device=hidden_states.device,
+        (tokens, heads_kv, int(module.config.head_dim)),
+        device=staging_device,
         dtype=torch.bfloat16,
     )
     v = torch.empty_like(k)
     gate = (
         torch.empty(
-            (tokens, int(module.config.num_heads_q), 1),
-            device=hidden_states.device,
+            (tokens, heads_q, 1),
+            device=staging_device,
             dtype=torch.float32,
         )
         if bool(module.config.enable_attn_gating)
@@ -330,13 +353,13 @@ def _chunked_refiner_attention_forward(
                 qkv, [module.q_size, module.kv_size, module.kv_size], dim=1
             )
             q_chunk = q_chunk.view(
-                -1, module.config.num_heads_q, module.config.head_dim
+                -1, heads_q, module.config.head_dim
             )
             k_chunk = k_chunk.view(
-                -1, module.config.num_heads_kv, module.config.head_dim
+                -1, heads_kv, module.config.head_dim
             )
             v_chunk = v_chunk.view(
-                -1, module.config.num_heads_kv, module.config.head_dim
+                -1, heads_kv, module.config.head_dim
             )
             q_chunk = module.q_norm(
                 q_chunk, modality_dispatcher=dispatcher
@@ -355,44 +378,81 @@ def _chunked_refiner_attention_forward(
                 cos_emb[original_positions],
                 sin_emb[original_positions],
             ).squeeze(0)
-            q.index_copy_(0, original_positions, q_chunk.to(torch.bfloat16))
-            k.index_copy_(0, original_positions, k_chunk.to(torch.bfloat16))
-            v.index_copy_(0, original_positions, v_chunk.to(torch.bfloat16))
+            positions_staging = (
+                original_positions.to(staging_device) if offloaded else original_positions
+            )
+            q.index_copy_(
+                0, positions_staging, q_chunk.to(device=staging_device, dtype=torch.bfloat16)
+            )
+            k.index_copy_(
+                0, positions_staging, k_chunk.to(device=staging_device, dtype=torch.bfloat16)
+            )
+            v.index_copy_(
+                0, positions_staging, v_chunk.to(device=staging_device, dtype=torch.bfloat16)
+            )
             if gate is not None:
                 gate[start:end].copy_(
                     module.linear_g(
                         normalized, modality_dispatcher=dispatcher
-                    ).to(torch.float32).unsqueeze(-1)
+                    ).to(device=staging_device, dtype=torch.float32).unsqueeze(-1)
                 )
         group_offset = group_end
     del normalized, qkv, q_chunk, k_chunk, v_chunk
-    if module.config.use_local_attn:
-        attended = flex_flash_attn_with_cp(
-            q.unsqueeze(0),
-            k.unsqueeze(0),
-            v.unsqueeze(0),
-            local_attn_handler.q_ranges,
-            local_attn_handler.k_ranges,
-            local_attn_handler.attn_type_map,
-            local_attn_handler.max_seqlen_q,
-            bool(getattr(local_attn_handler, "auto_range_merge", False)),
-            bool(getattr(local_attn_handler, "sparse_load", False)),
-            cp_split_sizes,
-            module._mirai_refiner_attention_backend,
-        )
-    else:
-        attended = flash_attn_with_cp(
-            q.unsqueeze(0),
-            k.unsqueeze(0),
-            v.unsqueeze(0),
+
+    def _run_attention(
+        q_in: torch.Tensor, k_in: torch.Tensor, v_in: torch.Tensor
+    ) -> torch.Tensor:
+        if module.config.use_local_attn:
+            return flex_flash_attn_with_cp(
+                q_in.unsqueeze(0),
+                k_in.unsqueeze(0),
+                v_in.unsqueeze(0),
+                local_attn_handler.q_ranges,
+                local_attn_handler.k_ranges,
+                local_attn_handler.attn_type_map,
+                local_attn_handler.max_seqlen_q,
+                bool(getattr(local_attn_handler, "auto_range_merge", False)),
+                bool(getattr(local_attn_handler, "sparse_load", False)),
+                cp_split_sizes,
+                module._mirai_refiner_attention_backend,
+            )
+        return flash_attn_with_cp(
+            q_in.unsqueeze(0),
+            k_in.unsqueeze(0),
+            v_in.unsqueeze(0),
             cp_split_sizes,
             getattr(module, "_mirai_refiner_dense_attention_backend", None),
         )
-    del q, k, v
+
+    if head_chunk_size == 0 and not offloaded:
+        attended = _run_attention(q, k, v)
+        del q, k, v
+    else:
+        step_q = min(head_chunk_size, heads_q) if head_chunk_size > 0 else heads_q
+        inplace_reuse = not torch.is_grad_enabled()
+        attended = q if inplace_reuse else torch.empty_like(q)
+        for q_start in range(0, heads_q, step_q):
+            q_end = min(q_start + step_q, heads_q)
+            kv_start = q_start // group_size
+            kv_end = q_end // group_size
+            if step_q < heads_q or offloaded:
+                q_in = q[:, q_start:q_end, :].to(device=compute_device).contiguous()
+                k_in = k[:, kv_start:kv_end, :].to(device=compute_device).contiguous()
+                v_in = v[:, kv_start:kv_end, :].to(device=compute_device).contiguous()
+            else:
+                q_in, k_in, v_in = q, k, v
+            chunk_attended = _run_attention(q_in, k_in, v_in)
+            attended[:, q_start:q_end, :].copy_(
+                chunk_attended.to(device=staging_device, dtype=attended.dtype)
+            )
+            del q_in, k_in, v_in, chunk_attended
+        del k, v
+        if not inplace_reuse:
+            del q
 
     output = torch.empty(
         (tokens, int(module.linear_proj.out_features)),
-        device=hidden_states.device,
+        device=compute_device,
         dtype=torch.bfloat16,
     )
     group_offset = 0
@@ -410,11 +470,19 @@ def _chunked_refiner_attention_forward(
                 else modality_dispatcher
             )
             original_positions = permute_mapping[start:end]
-            attended_chunk = attended[original_positions]
+            positions_staging = (
+                original_positions.to(staging_device) if offloaded else original_positions
+            )
+            attended_chunk = attended[positions_staging]
+            if offloaded:
+                attended_chunk = attended_chunk.to(device=compute_device)
             if gate is not None:
-                attended_chunk = attended_chunk * torch.sigmoid(gate[start:end])
+                gate_chunk = gate[start:end]
+                if offloaded:
+                    gate_chunk = gate_chunk.to(device=compute_device)
+                attended_chunk = attended_chunk * torch.sigmoid(gate_chunk)
             attended_chunk = attended_chunk.reshape(
-                -1, module.config.num_heads_q * module.config.head_dim
+                -1, heads_q * module.config.head_dim
             ).to(torch.bfloat16)
             output[start:end].copy_(
                 module.linear_proj(
@@ -427,19 +495,45 @@ def _chunked_refiner_attention_forward(
 
 
 def attach_refiner_attention_chunking(
-    transformer: Any, *, chunk_tokens: int = MAGI2_REFINER_MLP_CHUNK_TOKENS
+    transformer: Any,
+    *,
+    chunk_tokens: int = MAGI2_REFINER_MLP_CHUNK_TOKENS,
+    head_chunk_size: int = 0,
+    cpu_activations: bool = False,
 ) -> int:
-    """Arm bounded QKV/rotary projections on every refiner attention layer."""
+    """Arm bounded QKV/rotary projections and optional head/CPU chunking on refiner attention."""
     from mirai.vendors.magi2_preview.model.magi2_refiner import Attention
 
-    resolved = int(chunk_tokens)
-    if resolved < 1:
+    if isinstance(chunk_tokens, bool) or int(chunk_tokens) < 1:
         raise ValueError("MAGI-2 refiner attention chunk size must be >= 1 token.")
+    if type(head_chunk_size) is not int or head_chunk_size < 0:
+        raise ValueError("MAGI-2 refiner head chunk size must be a nonnegative integer.")
+    if type(cpu_activations) is not bool:
+        raise ValueError("MAGI-2 refiner cpu_activations must be a boolean.")
+    resolved = int(chunk_tokens)
     attached = 0
     for module in transformer.modules():
         if not isinstance(module, Attention):
             continue
+        if head_chunk_size > 0 or cpu_activations:
+            heads_q = int(module.config.num_heads_q)
+            heads_kv = int(module.config.num_heads_kv)
+            if heads_q <= 0 or heads_kv <= 0 or heads_q % heads_kv != 0:
+                raise ValueError(
+                    f"MAGI-2 refiner head chunking requires positive heads_q ({heads_q}) "
+                    f"to be a whole multiple of positive heads_kv ({heads_kv})."
+                )
+            group_size = heads_q // heads_kv
+            if head_chunk_size > 0 and head_chunk_size % group_size != 0:
+                raise ValueError(
+                    f"MAGI-2 refiner head chunk size ({head_chunk_size}) must be a "
+                    f"multiple of the GQA group size ({group_size})."
+                )
         module._mirai_chunk_tokens = resolved
+        # Leave optional attributes as None when disabled so refiner weight staging
+        # keeps its strict extension allowlist unchanged on the default path.
+        module._mirai_head_chunk_size = head_chunk_size if head_chunk_size > 0 else None
+        module._mirai_cpu_activations = True if cpu_activations else None
         module.forward = MethodType(_chunked_refiner_attention_forward, module)
         attached += 1
     return attached
@@ -650,6 +744,8 @@ class Magi2Refiner:
         subfolder: str = MAGI2_REFINER_SUBFOLDER,
         attention_backend: str = MAGI2_REFINER_ATTENTION_BACKEND_DEFAULT,
         query_chunk_size: int = 0,
+        head_chunk_size: int = 0,
+        cpu_activations: bool = False,
         weight_quantization: str = "none",
         cuda_graph: Any = Magi2RefinerGraphMode.OFF,
         graph_host_limits: tuple[float, float] | None = None,
@@ -659,6 +755,12 @@ class Magi2Refiner:
         self.subfolder = str(subfolder or MAGI2_REFINER_SUBFOLDER)
         self.attention_backend = normalize_refiner_attention_backend(attention_backend)
         self.query_chunk_size = query_chunk_size
+        if type(head_chunk_size) is not int or head_chunk_size < 0:
+            raise ValueError("MAGI-2 refiner head_chunk_size must be a nonnegative integer.")
+        if type(cpu_activations) is not bool:
+            raise ValueError("MAGI-2 refiner cpu_activations must be a boolean.")
+        self.head_chunk_size = head_chunk_size
+        self.cpu_activations = cpu_activations
         if weight_quantization not in {"none", "fp8", "nf4"}:
             raise ValueError("Refiner weight quantization must be 'none', 'fp8', or 'nf4'.")
         self.weight_quantization = weight_quantization
@@ -668,6 +770,13 @@ class Magi2Refiner:
             raise ValueError(
                 "MAGI-2 refiner CUDA graphs fail closed for compressed refiner weights; "
                 "use refiner_weight_quantization='none' or refiner_cuda_graph='off'."
+            )
+        if self.cuda_graph_mode is not Magi2RefinerGraphMode.OFF and (
+            self.head_chunk_size > 0 or self.cpu_activations
+        ):
+            raise ValueError(
+                "MAGI-2 refiner CUDA graphs fail closed for refiner head chunking or "
+                "CPU activation staging; set refiner_cuda_graph='off'."
             )
         self._attention_backend_is_native_flex = False
         self._cuda_graph_owner: Any | None = None
@@ -883,6 +992,11 @@ class Magi2Refiner:
                 _prepare_refiner_branch(transformer, frozen[0]),
                 _prepare_refiner_branch(transformer, frozen[1]),
             ]
+            compute_device = branches[0].x.device
+            stage_x_on_cpu = self.cpu_activations and compute_device.type != "cpu"
+            if stage_x_on_cpu:
+                for branch in branches:
+                    branch.x = branch.x.to(device="cpu")
             manager = self._block_swap_manager
             self._paired_staging = True
             try:
@@ -890,8 +1004,13 @@ class Magi2Refiner:
                     if manager is not None:
                         manager.before_block(index)
                     for branch in branches:
-                        branch.x = layer(
-                            branch.x,
+                        x_in = (
+                            branch.x.to(device=compute_device)
+                            if stage_x_on_cpu
+                            else branch.x
+                        )
+                        x_out = layer(
+                            x_in,
                             branch.rope,
                             permute_mapping=branch.permute_mapping,
                             inv_permute_mapping=branch.inv_permute_mapping,
@@ -900,10 +1019,24 @@ class Magi2Refiner:
                             modality_dispatcher=branch.modality_dispatcher,
                             cp_split_sizes=branch.cp_split_sizes,
                         )
+                        del x_in
+                        if stage_x_on_cpu:
+                            branch.x = x_out.to(device="cpu")
+                            del x_out
+                        else:
+                            branch.x = x_out
                     if manager is not None:
                         manager.after_block(index)
             finally:
                 self._paired_staging = False
+        if stage_x_on_cpu:
+            branches[0].x = branches[0].x.to(device=compute_device)
+            first_out = _finish_refiner_branch(transformer, branches[0])
+            branches[0].x = torch.empty(0, device="cpu")
+            branches[1].x = branches[1].x.to(device=compute_device)
+            second_out = _finish_refiner_branch(transformer, branches[1])
+            branches[1].x = torch.empty(0, device="cpu")
+            return first_out, second_out
         return (
             _finish_refiner_branch(transformer, branches[0]),
             _finish_refiner_branch(transformer, branches[1]),
@@ -991,7 +1124,11 @@ class Magi2Refiner:
             )
         attach_refiner_mlp_chunking(self._transformer)
         attach_refiner_attention_backend(self._transformer, backend)
-        attach_refiner_attention_chunking(self._transformer)
+        attach_refiner_attention_chunking(
+            self._transformer,
+            head_chunk_size=self.head_chunk_size,
+            cpu_activations=self.cpu_activations,
+        )
         try:
             self._place(device=device, residency=residency)
             if self.cuda_graph_enabled:
