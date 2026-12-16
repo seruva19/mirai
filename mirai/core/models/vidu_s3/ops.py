@@ -104,17 +104,106 @@ def _tensors_share_values(tensors, cache_owner, cache_attr):
     return all(torch.equal(t, first) for t in tensors[1:])
 
 
-def _build_grouped_tile_schedule(counts, num_experts, total_rows):
+def _build_grouped_tile_schedule(counts, num_experts, total_rows, block_m: int = 16):
     offsets = F.pad(counts.cumsum(0), (1, 0))
-    tiles_per_expert = (counts + 15) // 16
+    tiles_per_expert = (counts + (block_m - 1)) // block_m
     tile_offsets = F.pad(tiles_per_expert.cumsum(0), (1, 0))
-    max_tiles = total_rows // 16 + min(num_experts, total_rows)
+    max_tiles = total_rows // block_m + min(num_experts, total_rows)
     tile_ids = torch.arange(max_tiles, device=counts.device, dtype=torch.int64)
     tile_segment = torch.searchsorted(tile_offsets[1:], tile_ids, right=True)
     return offsets, tile_offsets, tile_segment, max_tiles
 
 
+_VALID_W4A8_TILE_SHAPES: tuple[tuple[int, int], ...] = (
+    (16, 32),
+    (16, 64),
+    (32, 32),
+    (32, 64),
+    (64, 64),
+    (64, 128),
+    (128, 64),
+)
+
+
+def select_w4a8_tile_config(
+    m: int,
+    n: int,
+    *,
+    packed: bool = True,
+    tile_override: tuple[int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    """Choose (block_m, block_n, num_warps, num_stages) for W4A8 / INT8 dots."""
+    if tile_override is not None:
+        bm, bn = int(tile_override[0]), int(tile_override[1])
+        if (bm, bn) not in _VALID_W4A8_TILE_SHAPES:
+            raise ValueError(f"Unsupported W4A8 tile shape {(bm, bn)}")
+        num_warps = 8 if bm * bn > 4096 else 4
+        return bm, bn, num_warps, 2
+    if not packed:
+        if m >= 32 and n >= 64:
+            return 32, 64, 4, 2
+        return 16, 32, 4, 2
+    if m <= 16:
+        return (16, 64, 4, 2) if n >= 64 else (16, 32, 4, 2)
+    if m <= 32:
+        return (32, 64, 4, 2) if n >= 64 else (32, 32, 4, 2)
+    if m <= 64:
+        return (64, 128, 8, 2) if n >= 128 else (64, 64, 4, 2)
+    if n >= 128:
+        return 64, 128, 8, 2
+    if m >= 128 and n >= 64:
+        return 128, 64, 8, 2
+    return (64, 64, 4, 2) if n >= 64 else (32, 32, 4, 2)
+
+
+def select_grouped_w4a8_tile_config(n: int) -> tuple[int, int, int, int]:
+    """Choose (block_m, block_n, num_warps, num_stages) for grouped expert dots."""
+    if n >= 64:
+        return 16, 64, 4, 2
+    return 16, 32, 4, 2
+
+
 if triton is not None:
+
+    @triton.jit
+    def _w4a8_int64_dot_accum(
+        X,
+        W,
+        G,
+        rows,
+        end,
+        cols,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        lanes = tl.arange(0, 128)
+        rows64 = rows.to(tl.int64)
+        cols64 = cols.to(tl.int64)
+        accum = tl.full((BLOCK_M, BLOCK_N), 0, tl.int64)
+        for block in range(K // 128):
+            ks = block * 128 + lanes
+            a = tl.load(X + rows64[:, None] * K + ks[None, :], rows[:, None] < end, 0)
+            packed = tl.load(
+                W + cols64[None, :] * (K // 2) + (block * 64 + lanes[:, None] % 64),
+                cols[None, :] < N,
+                0,
+            ).to(tl.int32)
+            nibble = tl.where(lanes[:, None] < 64, packed & 15, packed >> 4)
+            magnitude = nibble & 7
+            signed = tl.where((nibble & 8) == 0, magnitude, -magnitude)
+            scale = tl.load(
+                G + cols64[None, :] * (K // 16) + ks[:, None] // 16,
+                cols[None, :] < N,
+                0,
+            ).to(tl.int32)
+            low = tl.dot(a, (signed * (scale & 15)).to(tl.int8))
+            high = tl.dot(a, (signed * (scale >> 4)).to(tl.int8))
+            # Each 128-column integer dot fits INT32; accumulate exactly in INT64
+            # to avoid FP32 cancellation across K tiles, converting once at exit.
+            accum = accum + low.to(tl.int64) + high.to(tl.int64) * 16
+        return accum.to(tl.float32)
 
     @triton.jit
     def _quantized_dot_tile(
@@ -128,40 +217,18 @@ if triton is not None:
         K: tl.constexpr,
         GROUP: tl.constexpr,
         PACKED: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
     ):
-        rows = tile_start + tl.arange(0, 16)
-        cols = tl.program_id(1) * 32 + tl.arange(0, 32)
+        rows = tile_start.to(tl.int64) + tl.arange(0, BLOCK_M).to(tl.int64)
+        cols = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
         if PACKED:
-            lanes = tl.arange(0, 128)
-            accum = tl.full((16, 32), 0, tl.float32)
-            correction = tl.full((16, 32), 0, tl.float32)
-            for block in range(K // 128):
-                ks = block * 128 + lanes
-                a = tl.load(X + rows[:, None] * K + ks[None, :], rows[:, None] < end, 0)
-                packed = tl.load(
-                    W + cols[None, :] * (K // 2) + (block * 64 + lanes[:, None] % 64),
-                    cols[None, :] < N,
-                    0,
-                ).to(tl.int32)
-                nibble = tl.where(lanes[:, None] < 64, packed & 15, packed >> 4)
-                magnitude = nibble & 7
-                signed = tl.where((nibble & 8) == 0, magnitude, -magnitude)
-                scale = tl.load(
-                    G + cols[None, :] * (K // 16) + ks[:, None] // 16,
-                    cols[None, :] < N,
-                    0,
-                ).to(tl.int32)
-                low = tl.dot(a, (signed * (scale & 15)).to(tl.int8))
-                high = tl.dot(a, (signed * (scale >> 4)).to(tl.int8))
-                # Each 128-column integer dot fits INT32. Compensate for
-                # rounding as the tiles accumulate into FP32.
-                tile = (low + 16 * high).to(tl.float32) - correction
-                updated = accum + tile
-                correction = (updated - accum) - tile
-                accum = updated
+            accum = _w4a8_int64_dot_accum(
+                X, W, G, rows, end, cols, N, K, BLOCK_M, BLOCK_N
+            )
         else:
             lanes = tl.arange(0, triton.next_power_of_2(max(GROUP, 32)))
-            accum = tl.full((16, 32), 0, tl.float32)
+            accum = tl.full((BLOCK_M, BLOCK_N), 0, tl.float32)
             for group in range(K // GROUP):
                 ks = group * GROUP + lanes
                 a = tl.load(
@@ -188,13 +255,205 @@ if triton is not None:
         W,
         G,
         Y,
-        M: tl.constexpr,
+        M,
         N: tl.constexpr,
         K: tl.constexpr,
         GROUP: tl.constexpr,
         PACKED: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
     ):
-        _quantized_dot_tile(X, W, G, Y, tl.program_id(0) * 16, M, N, K, GROUP, PACKED)
+        _quantized_dot_tile(
+            X,
+            W,
+            G,
+            Y,
+            tl.program_id(0).to(tl.int64) * BLOCK_M,
+            M,
+            N,
+            K,
+            GROUP,
+            PACKED,
+            BLOCK_M,
+            BLOCK_N,
+        )
+
+    @triton.jit
+    def _quantized_dot_scaled_store(
+        X,
+        W,
+        G,
+        RS,
+        CS,
+        Y,
+        tile_start,
+        end,
+        col_offset,
+        STRIDE_Y: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        rows = tile_start.to(tl.int64) + tl.arange(0, BLOCK_M).to(tl.int64)
+        cols = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        accum = _w4a8_int64_dot_accum(
+            X, W, G, rows, end, cols, N, K, BLOCK_M, BLOCK_N
+        )
+        row_scale = tl.load(RS + rows, rows < end, 0.0).to(tl.float32)
+        chan_scale = tl.load(CS + cols, cols < N, 0.0).to(tl.float32)
+        out = accum * (row_scale[:, None] * chan_scale[None, :])
+        tl.store(
+            Y + rows[:, None] * STRIDE_Y + (col_offset + cols[None, :]),
+            out.to(Y.dtype.element_ty),
+            (rows[:, None] < end) & (cols[None, :] < N),
+        )
+
+    @triton.jit
+    def _quantized_dot_tp4_col(
+        X,
+        RS,
+        W0,
+        G0,
+        CS0,
+        W1,
+        G1,
+        CS1,
+        W2,
+        G2,
+        CS2,
+        W3,
+        G3,
+        CS3,
+        Y,
+        M,
+        LOCAL_N: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        tile_start = tl.program_id(0).to(tl.int64) * BLOCK_M
+        rank = tl.program_id(2)
+        stride_y: tl.constexpr = 4 * LOCAL_N
+        if rank == 0:
+            _quantized_dot_scaled_store(
+                X, W0, G0, RS, CS0, Y, tile_start, M, 0, stride_y, LOCAL_N, K, BLOCK_M, BLOCK_N
+            )
+        elif rank == 1:
+            _quantized_dot_scaled_store(
+                X,
+                W1,
+                G1,
+                RS,
+                CS1,
+                Y,
+                tile_start,
+                M,
+                LOCAL_N,
+                stride_y,
+                LOCAL_N,
+                K,
+                BLOCK_M,
+                BLOCK_N,
+            )
+        elif rank == 2:
+            _quantized_dot_scaled_store(
+                X,
+                W2,
+                G2,
+                RS,
+                CS2,
+                Y,
+                tile_start,
+                M,
+                2 * LOCAL_N,
+                stride_y,
+                LOCAL_N,
+                K,
+                BLOCK_M,
+                BLOCK_N,
+            )
+        else:
+            _quantized_dot_scaled_store(
+                X,
+                W3,
+                G3,
+                RS,
+                CS3,
+                Y,
+                tile_start,
+                M,
+                3 * LOCAL_N,
+                stride_y,
+                LOCAL_N,
+                K,
+                BLOCK_M,
+                BLOCK_N,
+            )
+
+    @triton.jit
+    def _quantized_dot_tp4_row(
+        Q0,
+        RS0,
+        W0,
+        G0,
+        CS0,
+        Q1,
+        RS1,
+        W1,
+        G1,
+        CS1,
+        Q2,
+        RS2,
+        W2,
+        G2,
+        CS2,
+        Q3,
+        RS3,
+        W3,
+        G3,
+        CS3,
+        Y,
+        M,
+        N: tl.constexpr,
+        K_LOCAL: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        cols = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        row_mask = rows < M
+        col_mask = cols < N
+
+        rs0 = tl.load(RS0 + rows, row_mask, 0.0).to(tl.float32)
+        cs0 = tl.load(CS0 + cols, col_mask, 0.0).to(tl.float32)
+        total = _w4a8_int64_dot_accum(
+            Q0, W0, G0, rows, M, cols, N, K_LOCAL, BLOCK_M, BLOCK_N
+        ) * (rs0[:, None] * cs0[None, :])
+
+        rs1 = tl.load(RS1 + rows, row_mask, 0.0).to(tl.float32)
+        cs1 = tl.load(CS1 + cols, col_mask, 0.0).to(tl.float32)
+        total = total + _w4a8_int64_dot_accum(
+            Q1, W1, G1, rows, M, cols, N, K_LOCAL, BLOCK_M, BLOCK_N
+        ) * (rs1[:, None] * cs1[None, :])
+
+        rs2 = tl.load(RS2 + rows, row_mask, 0.0).to(tl.float32)
+        cs2 = tl.load(CS2 + cols, col_mask, 0.0).to(tl.float32)
+        total = total + _w4a8_int64_dot_accum(
+            Q2, W2, G2, rows, M, cols, N, K_LOCAL, BLOCK_M, BLOCK_N
+        ) * (rs2[:, None] * cs2[None, :])
+
+        rs3 = tl.load(RS3 + rows, row_mask, 0.0).to(tl.float32)
+        cs3 = tl.load(CS3 + cols, col_mask, 0.0).to(tl.float32)
+        total = total + _w4a8_int64_dot_accum(
+            Q3, W3, G3, rows, M, cols, N, K_LOCAL, BLOCK_M, BLOCK_N
+        ) * (rs3[:, None] * cs3[None, :])
+
+        tl.store(
+            Y + rows[:, None] * N + cols[None, :],
+            total,
+            row_mask[:, None] & col_mask[None, :],
+        )
 
     @triton.jit
     def _quantized_dot_grouped_tiles(
@@ -210,6 +469,8 @@ if triton is not None:
         N: tl.constexpr,
         K: tl.constexpr,
         HAS_EXPERT_IDS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
     ):
         tile_id = tl.program_id(0)
         segment = tl.load(TILE_SEGMENT + tile_id).to(tl.int64)
@@ -225,12 +486,152 @@ if triton is not None:
                 W + expert * N * (K // 2),
                 G + expert * N * (K // 16),
                 Y,
-                start + local_tile * 16,
+                start + local_tile * BLOCK_M,
                 end,
                 N,
                 K,
                 16,
                 True,
+                BLOCK_M,
+                BLOCK_N,
+            )
+
+    @triton.jit
+    def _quantized_dot_grouped_tp4_col(
+        X,
+        RS,
+        W0,
+        G0,
+        CS0,
+        W1,
+        G1,
+        CS1,
+        W2,
+        G2,
+        CS2,
+        W3,
+        G3,
+        CS3,
+        Y,
+        OFFSETS,
+        TILE_OFFSETS,
+        TILE_SEGMENT,
+        RANK_STRIDE,
+        NUM_SEGMENTS: tl.constexpr,
+        LOCAL_N: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        tile_id = tl.program_id(0)
+        segment = tl.load(TILE_SEGMENT + tile_id).to(tl.int64)
+        if segment < NUM_SEGMENTS:
+            expert = segment
+            local_tile = tile_id - tl.load(TILE_OFFSETS + segment).to(tl.int64)
+            start = tl.load(OFFSETS + segment).to(tl.int64)
+            end = tl.load(OFFSETS + segment + 1).to(tl.int64)
+            tile_start = start + local_tile * BLOCK_M
+            rank = tl.program_id(2)
+            rank_stride64 = RANK_STRIDE.to(tl.int64)
+            w_off = expert * LOCAL_N * (K // 2)
+            g_off = expert * LOCAL_N * (K // 16)
+            cs_off = expert * LOCAL_N
+            if rank == 0:
+                _quantized_dot_scaled_store(
+                    X, W0 + w_off, G0 + g_off, RS, CS0 + cs_off, Y,
+                    tile_start, end, 0, LOCAL_N, LOCAL_N, K, BLOCK_M, BLOCK_N,
+                )
+            elif rank == 1:
+                _quantized_dot_scaled_store(
+                    X, W1 + w_off, G1 + g_off, RS, CS1 + cs_off, Y + rank_stride64,
+                    tile_start, end, 0, LOCAL_N, LOCAL_N, K, BLOCK_M, BLOCK_N,
+                )
+            elif rank == 2:
+                _quantized_dot_scaled_store(
+                    X, W2 + w_off, G2 + g_off, RS, CS2 + cs_off, Y + 2 * rank_stride64,
+                    tile_start, end, 0, LOCAL_N, LOCAL_N, K, BLOCK_M, BLOCK_N,
+                )
+            else:
+                _quantized_dot_scaled_store(
+                    X, W3 + w_off, G3 + g_off, RS, CS3 + cs_off, Y + 3 * rank_stride64,
+                    tile_start, end, 0, LOCAL_N, LOCAL_N, K, BLOCK_M, BLOCK_N,
+                )
+
+    @triton.jit
+    def _quantized_dot_grouped_tp4_row(
+        Q0,
+        RS0,
+        W0,
+        G0,
+        CS0,
+        Q1,
+        RS1,
+        W1,
+        G1,
+        CS1,
+        Q2,
+        RS2,
+        W2,
+        G2,
+        CS2,
+        Q3,
+        RS3,
+        W3,
+        G3,
+        CS3,
+        Y,
+        OFFSETS,
+        TILE_OFFSETS,
+        TILE_SEGMENT,
+        NUM_SEGMENTS: tl.constexpr,
+        N: tl.constexpr,
+        K_LOCAL: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        tile_id = tl.program_id(0)
+        segment = tl.load(TILE_SEGMENT + tile_id).to(tl.int64)
+        if segment < NUM_SEGMENTS:
+            expert = segment
+            local_tile = tile_id - tl.load(TILE_OFFSETS + segment).to(tl.int64)
+            start = tl.load(OFFSETS + segment).to(tl.int64)
+            end = tl.load(OFFSETS + segment + 1).to(tl.int64)
+            rows = start + local_tile * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+            cols = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            row_mask = rows < end
+            col_mask = cols < N
+            w_off = expert * N * (K_LOCAL // 2)
+            g_off = expert * N * (K_LOCAL // 16)
+            cs_off = expert * N
+
+            rs0 = tl.load(RS0 + rows, row_mask, 0.0).to(tl.float32)
+            cs0 = tl.load(CS0 + cs_off + cols, col_mask, 0.0).to(tl.float32)
+            total = _w4a8_int64_dot_accum(
+                Q0, W0 + w_off, G0 + g_off, rows, end, cols, N, K_LOCAL, BLOCK_M, BLOCK_N
+            ) * (rs0[:, None] * cs0[None, :])
+
+            rs1 = tl.load(RS1 + rows, row_mask, 0.0).to(tl.float32)
+            cs1 = tl.load(CS1 + cs_off + cols, col_mask, 0.0).to(tl.float32)
+            total = total + _w4a8_int64_dot_accum(
+                Q1, W1 + w_off, G1 + g_off, rows, end, cols, N, K_LOCAL, BLOCK_M, BLOCK_N
+            ) * (rs1[:, None] * cs1[None, :])
+
+            rs2 = tl.load(RS2 + rows, row_mask, 0.0).to(tl.float32)
+            cs2 = tl.load(CS2 + cs_off + cols, col_mask, 0.0).to(tl.float32)
+            total = total + _w4a8_int64_dot_accum(
+                Q2, W2 + w_off, G2 + g_off, rows, end, cols, N, K_LOCAL, BLOCK_M, BLOCK_N
+            ) * (rs2[:, None] * cs2[None, :])
+
+            rs3 = tl.load(RS3 + rows, row_mask, 0.0).to(tl.float32)
+            cs3 = tl.load(CS3 + cs_off + cols, col_mask, 0.0).to(tl.float32)
+            total = total + _w4a8_int64_dot_accum(
+                Q3, W3 + w_off, G3 + g_off, rows, end, cols, N, K_LOCAL, BLOCK_M, BLOCK_N
+            ) * (rs3[:, None] * cs3[None, :])
+
+            tl.store(
+                Y + rows[:, None] * N + cols[None, :],
+                total,
+                row_mask[:, None] & col_mask[None, :],
             )
 
 
@@ -240,17 +641,29 @@ def _integer_dot(x, w):
     return (x.double() @ w.double().transpose(-1, -2)).to(torch.int64).to(torch.int32)
 
 
-def _quant_matmul(x, weight, scales, group_size, *, packed, use_triton):
+def _quant_matmul(
+    x,
+    weight,
+    scales,
+    group_size,
+    *,
+    packed,
+    use_triton,
+    tile_override: tuple[int, int] | None = None,
+):
     k = x.shape[-1]
     n = weight.shape[0]
     flat = x.reshape(-1, k).contiguous()
     if flat.shape[0] and _triton_enabled(x, use_triton):
+        bm, bn, num_warps, num_stages = select_w4a8_tile_config(
+            flat.shape[0], n, packed=packed, tile_override=tile_override
+        )
         result = torch.empty(
             (flat.shape[0], n),
             device=x.device,
             dtype=torch.float32,
         )
-        _quantized_dot[(triton.cdiv(flat.shape[0], 16), triton.cdiv(n, 32))](
+        _quantized_dot[(triton.cdiv(flat.shape[0], bm), triton.cdiv(n, bn))](
             flat,
             weight.contiguous(),
             scales.contiguous(),
@@ -260,6 +673,10 @@ def _quant_matmul(x, weight, scales, group_size, *, packed, use_triton):
             k,
             group_size,
             packed,
+            bm,
+            bn,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
     elif packed:
         # Keep the unsigned scale in integer arithmetic without narrowing scaled W4 to INT8.
@@ -512,6 +929,35 @@ class _TP4ColumnW4A8LinearFn(torch.autograd.Function):
         return grad_x, None, None
 
 
+class _TP4RowW4A8LinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, projection, use_triton):
+        ctx.save_for_backward(
+            *(
+                tensor
+                for shard in projection.shards
+                for tensor in (
+                    shard.qweight, shard.group_scale, shard.channel_scale, shard.inv_smooth
+                )
+            )
+        )
+        ctx.group_sizes = tuple(shard.group_size for shard in projection.shards)
+        ctx.input_dtype = x.dtype
+        return projection._forward_merged_row(x, use_triton)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        packed = ctx.saved_tensors
+        grad_parts = [
+            _w4_input_grad(
+                grad_output, packed[index * 4 : index * 4 + 4], ctx.group_sizes[index]
+            ).to(ctx.input_dtype)
+            for index in range(len(ctx.group_sizes))
+        ]
+        return torch.cat(grad_parts, dim=-1), None, None
+
+
 class SignMagW4A8Linear(_SignMagProjection):
     def __init__(
         self,
@@ -740,8 +1186,9 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
             prequantized = self._quantize(x, self.inv_smooth.index_select(0, row_experts))
         quantized, row_scale = prequantized
         n = self.out_features
+        bm, bn, num_warps, num_stages = select_grouped_w4a8_tile_config(n)
         dots = torch.empty((x.shape[0], n), device=x.device, dtype=torch.float32)
-        _quantized_dot_grouped_tiles[(max_tiles, triton.cdiv(n, 32))](
+        _quantized_dot_grouped_tiles[(max_tiles, triton.cdiv(n, bn))](
             quantized.contiguous(),
             self.qweight.contiguous(),
             self.group_scale.contiguous(),
@@ -754,6 +1201,10 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
             n,
             self.qweight.shape[-1] * 2,
             expert_ids is not None,
+            bm,
+            bn,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
         output = dots * (row_scale * self.channel_scale.index_select(0, row_experts))
         output = (
@@ -876,11 +1327,74 @@ class TP4EmulatedW4A8Linear(_SharedSmoothing, _FP32ScaleModule):
                 else self._forward_shared_column(x, use_triton)
             )
             return self._finish(result, output_dtype or x.dtype)
+        if self.tp_mode == "row" and self._can_merge_tp4_triton(x, use_triton):
+            result = (
+                _TP4RowW4A8LinearFn.apply(x, self, use_triton)
+                if torch.is_grad_enabled() and x.requires_grad
+                else self._forward_merged_row(x, use_triton)
+            )
+            return self._finish(result, output_dtype or x.dtype)
         return self.forward_reference(x, use_triton=use_triton, output_dtype=output_dtype)
+
+    def _can_merge_tp4_triton(self, x, use_triton) -> bool:
+        if len(self.shards) != 4 or not x.numel():
+            return False
+        first = self.shards[0]
+        effective = first.use_triton if use_triton is None else use_triton
+        if not _triton_enabled(x, effective):
+            return False
+        return all(
+            shard.group_size == 16
+            and shard.bias is None
+            and shard.out_features == first.out_features
+            and shard.in_features == first.in_features
+            and shard.in_features > 0
+            and shard.in_features % 128 == 0
+            and shard.qweight.shape[-1] * 2 == shard.in_features
+            for shard in self.shards
+        )
 
     def _forward_shared_column(self, x, use_triton):
         first = self.shards[0]
         quantized, row_scale = first._quantize(x, first.inv_smooth)
+        if self._can_merge_tp4_triton(x, use_triton):
+            flat_q = quantized.reshape(-1, quantized.shape[-1]).contiguous()
+            flat_rs = row_scale.reshape(-1).contiguous()
+            local_n = first.out_features
+            bm, bn, num_warps, num_stages = select_w4a8_tile_config(
+                flat_q.shape[0], local_n, packed=True
+            )
+            out = torch.empty(
+                (flat_q.shape[0], 4 * local_n), device=x.device, dtype=torch.float32
+            )
+            s0, s1, s2, s3 = self.shards
+            _quantized_dot_tp4_col[
+                (triton.cdiv(flat_q.shape[0], bm), triton.cdiv(local_n, bn), 4)
+            ](
+                flat_q,
+                flat_rs,
+                s0.qweight.contiguous(),
+                s0.group_scale.contiguous(),
+                s0.channel_scale.contiguous(),
+                s1.qweight.contiguous(),
+                s1.group_scale.contiguous(),
+                s1.channel_scale.contiguous(),
+                s2.qweight.contiguous(),
+                s2.group_scale.contiguous(),
+                s2.channel_scale.contiguous(),
+                s3.qweight.contiguous(),
+                s3.group_scale.contiguous(),
+                s3.channel_scale.contiguous(),
+                out,
+                flat_q.shape[0],
+                local_n,
+                flat_q.shape[-1],
+                bm,
+                bn,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
+            return out.reshape(*x.shape[:-1], 4 * local_n)
         return torch.cat(
             [
                 shard.forward_quantized(
@@ -890,6 +1404,56 @@ class TP4EmulatedW4A8Linear(_SharedSmoothing, _FP32ScaleModule):
             ],
             dim=-1,
         )
+
+    def _forward_merged_row(self, x, use_triton):
+        del use_triton
+        parts = x.chunk(4, dim=-1)
+        quantized_parts = [
+            shard._quantize(part, shard.inv_smooth)
+            for shard, part in zip(self.shards, parts)
+        ]
+        k_local = quantized_parts[0][0].shape[-1]
+        m = quantized_parts[0][0].numel() // k_local
+        n = self.out_features
+        q_flats = [q.reshape(m, k_local).contiguous() for q, _ in quantized_parts]
+        rs_flats = [rs.reshape(m).contiguous() for _, rs in quantized_parts]
+        bm, bn, num_warps, num_stages = select_w4a8_tile_config(
+            min(m, 64), min(n, 64), packed=True
+        )
+        out = torch.empty((m, n), device=x.device, dtype=torch.float32)
+        s0, s1, s2, s3 = self.shards
+        _quantized_dot_tp4_row[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
+            q_flats[0],
+            rs_flats[0],
+            s0.qweight.contiguous(),
+            s0.group_scale.contiguous(),
+            s0.channel_scale.contiguous(),
+            q_flats[1],
+            rs_flats[1],
+            s1.qweight.contiguous(),
+            s1.group_scale.contiguous(),
+            s1.channel_scale.contiguous(),
+            q_flats[2],
+            rs_flats[2],
+            s2.qweight.contiguous(),
+            s2.group_scale.contiguous(),
+            s2.channel_scale.contiguous(),
+            q_flats[3],
+            rs_flats[3],
+            s3.qweight.contiguous(),
+            s3.group_scale.contiguous(),
+            s3.channel_scale.contiguous(),
+            out,
+            m,
+            n,
+            k_local,
+            bm,
+            bn,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            enable_fp_fusion=False,
+        )
+        return out.reshape(*x.shape[:-1], n)
 
     def forward_reference(self, x, *, use_triton=None, output_dtype=None):
         if x.shape[-1] != self.in_features:
@@ -1156,6 +1720,33 @@ class TP4EmulatedGroupedW4A8MLP(_SharedSmoothing, nn.Module):
                     device_schedule=schedule[:-1],
                 )
                 return self._combine(x, flat, rows, order, result, topk_weights)
+            if (
+                len(self.shards) == 4
+                and routed.shape[0] > 0
+                and not (torch.is_grad_enabled() and routed.requires_grad)
+                and 4 * routed.shape[0] * self.shards[0].fc1.out_features <= 256 * 1024 * 1024
+                and all(
+                    shard.fc1.group_size == 16
+                    and shard.fc2.group_size == 16
+                    and shard.fc1.bias is None
+                    and shard.fc2.bias is None
+                    and shard.fc1.out_features == self.shards[0].fc1.out_features
+                    and shard.fc1.in_features == self.shards[0].fc1.in_features
+                    and shard.fc2.out_features == self.shards[0].fc2.out_features
+                    and shard.fc2.in_features == self.shards[0].fc2.in_features
+                    and shard.fc1.in_features > 0
+                    and shard.fc1.in_features % 128 == 0
+                    and shard.fc1.qweight.shape[-1] * 2 == shard.fc1.in_features
+                    and shard.fc2.in_features > 0
+                    and shard.fc2.in_features % 128 == 0
+                    and shard.fc2.qweight.shape[-1] * 2 == shard.fc2.in_features
+                    for shard in self.shards
+                )
+            ):
+                result = self._forward_merged_tp4_triton(
+                    routed, schedule, prequantized, x.dtype
+                )
+                return self._combine(x, flat, rows, order, result, topk_weights)
             result = sum(
                 shard.fc2._triton_grouped_scheduled(
                     F.gelu(
@@ -1171,6 +1762,120 @@ class TP4EmulatedGroupedW4A8MLP(_SharedSmoothing, nn.Module):
         return self._forward_host(
             x, topk_idx, topk_weights, use_triton, share=True, adapter=adapter
         )
+
+    def _forward_merged_tp4_triton(self, routed, schedule, prequantized, act_dtype):
+        row_experts, offsets, tile_offsets, tile_segment, max_tiles = schedule
+        s0, s1, s2, s3 = self.shards
+        total_rows = routed.shape[0]
+        num_segments = offsets.numel() - 1
+        local_n = s0.fc1.out_features
+        if prequantized is not None:
+            q_fc1, rs_fc1 = prequantized
+            q_fc1_c = q_fc1.contiguous()
+            rs_fc1_c = rs_fc1.reshape(total_rows).contiguous()
+            bm1, bn1, warps1, stages1 = select_grouped_w4a8_tile_config(local_n)
+            if bm1 != 16:
+                raise RuntimeError(f"Expected grouped schedule block_m=16, got {bm1}")
+            fc1_buf = torch.empty(
+                (4, total_rows, local_n), device=routed.device, dtype=act_dtype
+            )
+            _quantized_dot_grouped_tp4_col[
+                (max_tiles, triton.cdiv(local_n, bn1), 4)
+            ](
+                q_fc1_c,
+                rs_fc1_c,
+                s0.fc1.qweight.contiguous(),
+                s0.fc1.group_scale.contiguous(),
+                s0.fc1.channel_scale.contiguous(),
+                s1.fc1.qweight.contiguous(),
+                s1.fc1.group_scale.contiguous(),
+                s1.fc1.channel_scale.contiguous(),
+                s2.fc1.qweight.contiguous(),
+                s2.fc1.group_scale.contiguous(),
+                s2.fc1.channel_scale.contiguous(),
+                s3.fc1.qweight.contiguous(),
+                s3.fc1.group_scale.contiguous(),
+                s3.fc1.channel_scale.contiguous(),
+                fc1_buf,
+                offsets,
+                tile_offsets,
+                tile_segment,
+                total_rows * local_n,
+                num_segments,
+                local_n,
+                s0.fc1.qweight.shape[-1] * 2,
+                bm1,
+                bn1,
+                num_warps=warps1,
+                num_stages=stages1,
+            )
+            q2 = []
+            rs2 = []
+            for rank_idx, shard in enumerate(self.shards):
+                act = F.gelu(fc1_buf[rank_idx])
+                q_part, rs_part = shard.fc2._quantize(
+                    act, shard.fc2.inv_smooth.index_select(0, row_experts)
+                )
+                del act
+                q2.append(q_part.contiguous())
+                rs2.append(rs_part.reshape(total_rows).contiguous())
+            del fc1_buf
+        else:
+            q2 = []
+            rs2 = []
+            for shard in self.shards:
+                act = F.gelu(
+                    shard.fc1._triton_grouped_scheduled(
+                        routed, *schedule, prequantized=None, output_dtype=act_dtype
+                    )
+                )
+                q_part, rs_part = shard.fc2._quantize(
+                    act, shard.fc2.inv_smooth.index_select(0, row_experts)
+                )
+                del act
+                q2.append(q_part.contiguous())
+                rs2.append(rs_part.reshape(total_rows).contiguous())
+        out_n = s0.fc2.out_features
+        k2 = s0.fc2.qweight.shape[-1] * 2
+        bm2, bn2, warps2, stages2 = select_grouped_w4a8_tile_config(out_n)
+        if bm2 != 16:
+            raise RuntimeError(f"Expected grouped schedule block_m=16, got {bm2}")
+        result = torch.empty((total_rows, out_n), device=routed.device, dtype=torch.float32)
+        _quantized_dot_grouped_tp4_row[(max_tiles, triton.cdiv(out_n, bn2))](
+            q2[0],
+            rs2[0],
+            s0.fc2.qweight.contiguous(),
+            s0.fc2.group_scale.contiguous(),
+            s0.fc2.channel_scale.contiguous(),
+            q2[1],
+            rs2[1],
+            s1.fc2.qweight.contiguous(),
+            s1.fc2.group_scale.contiguous(),
+            s1.fc2.channel_scale.contiguous(),
+            q2[2],
+            rs2[2],
+            s2.fc2.qweight.contiguous(),
+            s2.fc2.group_scale.contiguous(),
+            s2.fc2.channel_scale.contiguous(),
+            q2[3],
+            rs2[3],
+            s3.fc2.qweight.contiguous(),
+            s3.fc2.group_scale.contiguous(),
+            s3.fc2.channel_scale.contiguous(),
+            result,
+            offsets,
+            tile_offsets,
+            tile_segment,
+            num_segments,
+            out_n,
+            k2,
+            bm2,
+            bn2,
+            num_warps=warps2,
+            num_stages=stages2,
+            enable_fp_fusion=False,
+        )
+        return result
 
     def forward_reference(self, x, topk_idx, topk_weights, *, use_triton=None):
         return self._forward_host(x, topk_idx, topk_weights, use_triton, share=False)

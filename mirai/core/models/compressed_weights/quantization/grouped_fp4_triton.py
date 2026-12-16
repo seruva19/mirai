@@ -83,7 +83,8 @@ def _fp4_value(nibble):
     mantissa = (nibble & 1).to(tl.float32)
     power = ((exponent.to(tl.uint32) + 126) << 23).to(tl.float32, bitcast=True)
     value = tl.where(exponent == 0, 0.5 * mantissa, (1.0 + 0.5 * mantissa) * power)
-    return tl.where((nibble & 8) != 0, -value, value)
+    sign_bit = (nibble.to(tl.uint32) & 8) << 28
+    return (value.to(tl.uint32, bitcast=True) | sign_bit).to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -96,7 +97,10 @@ def _fp4_scale(code, global_scale, MX: tl.constexpr):
     mantissa = (code & 7).to(tl.float32)
     power = ((exponent + 120) << 23).to(tl.float32, bitcast=True)
     value = tl.where(exponent == 0, mantissa * 0.001953125, (1.0 + mantissa * 0.125) * power)
-    return tl.where((code & 128) != 0, -value, value) * global_scale
+    value = tl.where((code & 127) == 127, float("nan"), value)
+    sign_bit = (code.to(tl.uint32) & 128) << 24
+    signed = (value.to(tl.uint32, bitcast=True) | sign_bit).to(tl.float32, bitcast=True)
+    return signed * global_scale
 
 
 @triton.jit

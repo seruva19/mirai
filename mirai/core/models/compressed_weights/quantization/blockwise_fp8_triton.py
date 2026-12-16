@@ -13,7 +13,8 @@ def _decode_e4m3_value(code):
     power = ((exponent + 120) << 23).to(tl.float32, bitcast=True)
     magnitude = tl.where(exponent == 0, mantissa * 0.001953125, (1.0 + mantissa * 0.125) * power)
     magnitude = tl.where((code & 127) == 127, float("nan"), magnitude)
-    return tl.where((code & 128) != 0, -magnitude, magnitude)
+    sign_bit = (code.to(tl.uint32) & 128) << 24
+    return (magnitude.to(tl.uint32, bitcast=True) | sign_bit).to(tl.float32, bitcast=True)
 
 
 @triton.jit

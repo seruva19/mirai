@@ -138,6 +138,7 @@ def test_grouped_tile_schedule(counts):
     [
         ops.GroupedSignMagW4A8Linear._triton_grouped_scheduled,
         ops.GroupedSignMagW4A8Linear._triton_grouped,
+        ops.TP4EmulatedGroupedW4A8MLP._forward_merged_tp4_triton,
         ops._route_assignments_device,
     ],
 )
@@ -281,3 +282,216 @@ def test_grouped_forward_rejects_non_integer_indices():
             torch.tensor([0.0, 3.0]),
             use_triton=False,
         )
+
+
+def test_w4a8_tile_selector_shapes_and_overrides():
+    assert ops.select_w4a8_tile_config(8, 32, packed=True)[:2] == (16, 32)
+    assert ops.select_w4a8_tile_config(8, 128, packed=True)[:2] == (16, 64)
+    assert ops.select_w4a8_tile_config(32, 64, packed=True)[:2] == (32, 64)
+    assert ops.select_w4a8_tile_config(64, 64, packed=True) == (64, 64, 4, 2)
+    assert ops.select_w4a8_tile_config(64, 64, packed=True, tile_override=(64, 64)) == (
+        64,
+        64,
+        4,
+        2,
+    )
+    assert ops.select_w4a8_tile_config(1024, 3072, packed=True)[:2] == (64, 128)
+    assert ops.select_w4a8_tile_config(256, 64, packed=True)[:2] == (128, 64)
+    assert ops.select_w4a8_tile_config(16, 32, packed=False)[:2] == (16, 32)
+    assert ops.select_w4a8_tile_config(64, 128, packed=False)[:2] == (32, 64)
+    assert ops.select_w4a8_tile_config(128, 128, packed=True, tile_override=(16, 32))[:2] == (16, 32)
+    assert ops.select_w4a8_tile_config(128, 128, packed=True, tile_override=(64, 128))[:2] == (
+        64,
+        128,
+    )
+    assert ops.select_grouped_w4a8_tile_config(32)[:2] == (16, 32)
+    assert ops.select_grouped_w4a8_tile_config(128)[:2] == (16, 64)
+    with pytest.raises(ValueError, match="Unsupported W4A8 tile shape"):
+        ops.select_w4a8_tile_config(64, 64, packed=True, tile_override=(24, 48))
+
+
+def test_grouped_tile_schedule_custom_block_m():
+    counts = torch.tensor([0, 1, 32, 33], dtype=torch.int64)
+    offsets, tile_offsets, segments, max_tiles = ops._build_grouped_tile_schedule(
+        counts, 4, 66, block_m=32
+    )
+    assert offsets.tolist() == [0, 0, 1, 33, 66]
+    assert tile_offsets.tolist() == [0, 0, 1, 2, 4]
+    assert max_tiles == 66 // 32 + 4
+    assert segments[:4].tolist() == [1, 2, 3, 3]
+    assert all(seg == 4 for seg in segments[4:].tolist())
+
+
+def test_tp4_row_backward_matches_reference_on_cpu():
+    rng = torch.Generator().manual_seed(73)
+    model = ops.TP4EmulatedW4A8Linear(64, 24, "row", bias=True)
+    model.bias.copy_(torch.randn(24, generator=rng))
+    for i, shard in enumerate(model.shards):
+        _fill(shard, rng)
+        shard.inv_smooth.copy_(torch.rand(16, generator=rng) + 0.5 + i * 0.25)
+    x_ref = torch.randn(5, 64, generator=rng, dtype=torch.float32, requires_grad=True)
+    x_fn = x_ref.detach().clone().requires_grad_(True)
+    # Give each TP rank a distinct dynamic scale to verify independent quantization.
+    with torch.no_grad():
+        x_ref[:, 16:32].mul_(15.0)
+        x_ref[:, 48:64].mul_(0.05)
+        x_fn.copy_(x_ref)
+    out_ref = model.forward_reference(x_ref, output_dtype=torch.float32)
+    out_ref.sum().backward()
+    out_fwd = model(x_fn, output_dtype=torch.float32)
+    out_fwd.sum().backward()
+    _assert_exact(out_fwd, out_ref)
+    assert torch.allclose(x_fn.grad, x_ref.grad, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("tile_override", [(16, 32), (32, 64), (64, 64), (64, 128), (128, 64)])
+def test_cuda_w4a8_tile_overrides_bit_exact(cuda_device, tile_override):
+    rng = torch.Generator().manual_seed(91)
+    proj = ops.SignMagW4A8Linear.from_float(torch.randn(195, 256, generator=rng)).to(cuda_device)
+    x = torch.randn(137, 256, generator=rng).to(cuda_device)
+    q, rs = proj._quantize(x, proj.inv_smooth)
+    ref = ops._quant_matmul(
+        q, proj.qweight, proj.group_scale, proj.group_size, packed=True, use_triton=False
+    )
+    actual = ops._quant_matmul(
+        q,
+        proj.qweight,
+        proj.group_scale,
+        proj.group_size,
+        packed=True,
+        use_triton=True,
+        tile_override=tile_override,
+    )
+    _assert_exact(actual, ref)
+
+
+@pytest.mark.parametrize("mode", ["column", "row"])
+def test_cuda_tp4_merged_linear_matches_reference_with_outliers(cuda_device, mode):
+    rng = torch.Generator().manual_seed(103)
+    in_dim = 512 if mode == "row" else 256
+    out_dim = 256 if mode == "column" else 192
+    model = ops.TP4EmulatedW4A8Linear(in_dim, out_dim, mode, bias=True)
+    model.bias.copy_(torch.randn(out_dim, generator=rng))
+    for i, shard in enumerate(model.shards):
+        _fill(shard, rng)
+        shard.inv_smooth.copy_(torch.rand(shard.in_features, generator=rng) + 0.5 + i * 0.2)
+    if mode == "column":
+        shared = model.shards[0].inv_smooth.clone()
+        for shard in model.shards:
+            shard._buffers["inv_smooth"] = shared
+    model.to(cuda_device)
+    x = torch.randn(73, in_dim, generator=rng, dtype=torch.bfloat16).to(cuda_device)
+    if mode == "row":
+        chunk = in_dim // 4
+        x[:, chunk : 2 * chunk] *= 25.0
+        x[:, 3 * chunk :] *= 0.02
+    ref = model.forward_reference(x, use_triton=False, output_dtype=torch.float32)
+    actual = model(x, use_triton=True, output_dtype=torch.float32)
+    _assert_exact(actual, ref)
+
+    # Verify autograd input gradients match reference under merged TP4 forward.
+    x_ref = x.detach().float().requires_grad_(True)
+    x_opt = x.detach().float().requires_grad_(True)
+    loss_ref = model.forward_reference(x_ref, use_triton=False, output_dtype=torch.float32).pow(2).mean()
+    loss_ref.backward()
+    loss_opt = model(x_opt, use_triton=True, output_dtype=torch.float32).pow(2).mean()
+    loss_opt.backward()
+    assert torch.allclose(x_opt.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_tp4_merge_guard_rejects_unaligned_k_local(monkeypatch):
+    # in_features=1152 -> k_local=288 (not divisible by 128): must reject merged TP4 kernel.
+    model = ops.TP4EmulatedW4A8Linear(1152, 64, "row", bias=False)
+    x = torch.zeros(4, 1152, dtype=torch.bfloat16)
+    monkeypatch.setattr(ops, "_triton_enabled", lambda *_args, **_kwargs: True)
+    assert model._can_merge_tp4_triton(x, True) is False
+
+
+def test_cuda_w4a8_int64_accum_exact_cancellation_counterexample(cuda_device):
+    # Codex P0-2 counterexample: first 128-col tile = +17,002,125 (exceeds FP32 exact integer
+    # range 2^24 = 16,777,216), second tile = -17,002,124; exact integer sum = +1, whereas
+    # FP32 Kahan rounds the first tile before subtracting and returns 0.
+    x = torch.zeros((1, 256), dtype=torch.int8, device=cuda_device)
+    x[0, :75] = 127
+    x[0, 128 : 128 + 75] = -127
+    x[0, 128 + 75] = 1
+
+    # Construct nibbles: +7 everywhere in active columns (nibble=7), +1 at col 128+75.
+    nibbles = torch.zeros((1, 256), dtype=torch.uint8, device=cuda_device)
+    nibbles[0, :75] = 7
+    nibbles[0, 128 : 128 + 75] = 7
+    nibbles[0, 128 + 75] = 1
+    low, high = nibbles.unflatten(-1, (-1, 128)).chunk(2, dim=-1)
+    qweight = (low | (high << 4)).flatten(-2).contiguous()
+
+    # Group scales: 255 on active groups (cols 0..79 and 128..207), 1 on col 128+75's group?
+    # Col 128+75 = 203 is in group 12 (cols 192..207), so put +1 at col 208 (group 13, scale=1).
+    x[0, 128 + 75] = 0
+    nibbles[0, 128 + 75] = 0
+    x[0, 208] = 1
+    nibbles[0, 208] = 1
+    low, high = nibbles.unflatten(-1, (-1, 128)).chunk(2, dim=-1)
+    qweight = (low | (high << 4)).flatten(-2).contiguous()
+
+    group_scale = torch.full((1, 16), 255, dtype=torch.uint8, device=cuda_device)
+    group_scale[0, 13] = 1
+
+    ref = ops._quant_matmul(x, qweight, group_scale, 16, packed=True, use_triton=False)
+    actual = ops._quant_matmul(x, qweight, group_scale, 16, packed=True, use_triton=True)
+    assert ref.item() == 1.0
+    _assert_exact(actual, ref)
+
+
+@pytest.mark.parametrize("output_dtype", [torch.float32, torch.bfloat16])
+def test_cuda_tp4_merged_row_bf16_and_cancellation(cuda_device, output_dtype):
+    rng = torch.Generator().manual_seed(209)
+    model = ops.TP4EmulatedW4A8Linear(512, 128, "row", bias=True)
+    model.bias.copy_(torch.randn(128, generator=rng))
+    for i, shard in enumerate(model.shards):
+        _fill(shard, rng)
+        shard.inv_smooth.copy_(torch.rand(shard.in_features, generator=rng) + 0.5 + i * 0.1)
+    model.to(cuda_device)
+    x = torch.randn(37, 512, generator=rng, dtype=torch.bfloat16).to(cuda_device)
+    # Create opposing magnitudes across TP4 ranks to stress FMA vs non-FMA rounding.
+    x[:, 0:128] *= 40.0
+    x[:, 128:256] = -x[:, 0:128]
+    ref = model.forward_reference(x, use_triton=False, output_dtype=output_dtype)
+    actual = model(x, use_triton=True, output_dtype=output_dtype)
+    assert actual.dtype == output_dtype
+    _assert_exact(actual, ref)
+
+
+@pytest.mark.parametrize("shared_smooth", [True, False])
+def test_cuda_grouped_tp4_merged_matches_reference(cuda_device, shared_smooth):
+    rng = torch.Generator().manual_seed(311 if shared_smooth else 317)
+    mlp = ops.TP4EmulatedGroupedW4A8MLP(
+        hidden_size=256,
+        intermediate_size=512,
+        num_experts=8,
+        tp_size=4,
+    )
+    for i, shard in enumerate(mlp.shards):
+        _fill(shard.fc1, rng)
+        _fill(shard.fc2, rng)
+        shard.fc1.inv_smooth.copy_(torch.rand(8, 256, generator=rng) + 0.5 + i * 0.1)
+        shard.fc2.inv_smooth.copy_(torch.rand(8, 128, generator=rng) + 0.5 + i * 0.1)
+    if shared_smooth:
+        shared = mlp.shards[0].fc1.inv_smooth.clone()
+        for shard in mlp.shards:
+            shard.fc1._buffers["inv_smooth"] = shared
+    mlp.to(cuda_device)
+
+    x = torch.randn(29, 256, generator=rng, dtype=torch.bfloat16).to(cuda_device)
+    # Skewed routing with empty experts (experts 0, 4, 7 unused; expert 2 heavy).
+    topk_idx = torch.tensor(
+        [[1, 2], [2, 3], [2, 5], [2, 6]] * 7 + [[2, 2]],
+        dtype=torch.int64,
+        device=cuda_device,
+    )
+    topk_idx[-1, 1] = 3
+    topk_weights = torch.softmax(torch.randn(29, 2, generator=rng), dim=-1).to(cuda_device)
+    ref = mlp.forward_reference(x, topk_idx, topk_weights, use_triton=False)
+    actual = mlp(x, topk_idx, topk_weights, use_triton=True)
+    assert actual.dtype == x.dtype
+    _assert_exact(actual, ref)
+

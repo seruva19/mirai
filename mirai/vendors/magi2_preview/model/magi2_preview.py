@@ -2067,7 +2067,58 @@ class MHCHandler:
         phi_fused: torch.Tensor,
     ) -> MHCTensorTuple:
         self._check_flatten_mstream_shape(x)
-        h_fused = torch.matmul(norm_fn(x).to(self.dtype), phi_fused)
+        h_fused = None
+        if _use_triton_backend(x, self.backend) and not torch.is_grad_enabled():
+            norm_mod = norm_fn.func if isinstance(norm_fn, partial) else norm_fn
+            norm_kw = norm_fn.keywords if isinstance(norm_fn, partial) else {}
+            if (
+                isinstance(norm_mod, MultiModalityRMSNorm)
+                and self.dtype == torch.float32
+                and norm_mod.num_patterns == 1
+                and norm_mod.backend in ("triton", "auto")
+                and x.ndim == 2
+                and phi_fused.ndim == 2
+                and x.shape[1] == phi_fused.shape[0]
+                and phi_fused.shape[1] <= 128
+                and phi_fused.dtype == self.dtype
+                and (norm_mod.out_dtype or x.dtype) == self.dtype
+            ):
+                from mirai.core.models.magi2_preview.fused_norm_ops import (
+                    fused_mhc_norm_project,
+                    fused_norm_ops_enabled,
+                )
+
+                if fused_norm_ops_enabled(x, backend=self.backend):
+                    dispatcher = norm_kw.get("modality_dispatcher")
+                    mod_map = (
+                        None
+                        if dispatcher is None
+                        else dispatcher.permuted_modality_mapping
+                    )
+                    norm_weight = norm_mod._weight_for_compute()
+                    if (
+                        norm_weight.numel() == norm_mod.num_modality * x.shape[1]
+                        and (
+                            norm_mod.num_modality == 1
+                            or (
+                                mod_map is not None
+                                and mod_map.ndim == 1
+                                and mod_map.shape[0] == x.shape[0]
+                            )
+                        )
+                    ):
+                        h_fused = fused_mhc_norm_project(
+                            x,
+                            norm_weight,
+                            phi_fused,
+                            num_modality=norm_mod.num_modality,
+                            permuted_modality_mapping=mod_map,
+                            eps=norm_mod.eps,
+                            weight_bias=norm_mod.weight_bias,
+                            out_dtype=self.dtype,
+                        )
+        if h_fused is None:
+            h_fused = torch.matmul(norm_fn(x).to(self.dtype), phi_fused)
         h_pre, h_post, h_res = torch.split(
             h_fused, [self.n, self.n, self.n * self.n], dim=-1
         )
@@ -2633,16 +2684,70 @@ class Attention(nn.Module):
         v = v.view(hidden_states.size(0), self.num_heads_kv, self.head_dim)
         g = g.view(hidden_states.size(0), self.num_heads_q, 1)
 
-        q = self.q_norm(q, modality_dispatcher=modality_dispatcher)
-        k = self.k_norm(k, modality_dispatcher=modality_dispatcher)
-
-        q = modality_dispatcher._inv_permute(q).unsqueeze(0)
-        k = modality_dispatcher._inv_permute(k).unsqueeze(0)
-        v = modality_dispatcher._inv_permute(v).unsqueeze(0)
-
         sin_emb, cos_emb = rope.tensor_split(2, -1)
-        q = apply_rotary_emb_torch(q, cos_emb, sin_emb)
-        k = apply_rotary_emb_torch(k, cos_emb, sin_emb)
+        inv_perm = (
+            None if modality_dispatcher is None else modality_dispatcher.inv_permute_mapping
+        )
+        mod_map = None if modality_dispatcher is None else modality_dispatcher.modality_mapping
+        half_ro = cos_emb.shape[-1]
+        use_fused_qk = (
+            q.is_cuda
+            and not _use_training_math()
+            and not torch.is_grad_enabled()
+            and self.q_norm.backend in ("triton", "auto")
+            and self.k_norm.backend in ("triton", "auto")
+            and self.q_norm.num_patterns == 1
+            and self.k_norm.num_patterns == 1
+            and self.q_norm.num_modality == self.k_norm.num_modality
+            and self.q_norm.eps == self.k_norm.eps
+            and self.q_norm.weight_bias == self.k_norm.weight_bias
+            and self.q_norm.out_dtype == torch.float32
+            and self.k_norm.out_dtype == torch.float32
+            and inv_perm is not None
+            and inv_perm.ndim == 1
+            and inv_perm.shape[0] == q.shape[0]
+            and (
+                self.q_norm.num_modality == 1
+                or (mod_map is not None and mod_map.ndim == 1 and mod_map.shape[0] == q.shape[0])
+            )
+            and half_ro > 0
+            and half_ro * 2 <= self.head_dim
+            and cos_emb.numel() == q.shape[0] * half_ro
+            and sin_emb.numel() == q.shape[0] * half_ro
+        )
+        if use_fused_qk:
+            from mirai.core.models.magi2_preview.fused_norm_ops import (
+                fused_norm_ops_enabled,
+                fused_qk_norm_inv_permute_rope,
+            )
+
+            use_fused_qk = fused_norm_ops_enabled(q, backend="triton")
+        if use_fused_qk:
+            q, k = fused_qk_norm_inv_permute_rope(
+                q,
+                k,
+                self.q_norm._weight_for_compute(),
+                self.k_norm._weight_for_compute(),
+                modality_dispatcher.inv_permute_mapping,
+                modality_dispatcher.modality_mapping,
+                cos_emb,
+                sin_emb,
+                num_modality=self.q_norm.num_modality,
+                eps=self.q_norm.eps,
+                weight_bias=self.q_norm.weight_bias,
+                out_dtype=torch.float32,
+            )
+            v = modality_dispatcher._inv_permute(v).unsqueeze(0)
+        else:
+            q = self.q_norm(q, modality_dispatcher=modality_dispatcher)
+            k = self.k_norm(k, modality_dispatcher=modality_dispatcher)
+
+            q = modality_dispatcher._inv_permute(q).unsqueeze(0)
+            k = modality_dispatcher._inv_permute(k).unsqueeze(0)
+            v = modality_dispatcher._inv_permute(v).unsqueeze(0)
+
+            q = apply_rotary_emb_torch(q, cos_emb, sin_emb)
+            k = apply_rotary_emb_torch(k, cos_emb, sin_emb)
         west_capture = getattr(self, "_mirai_west_capture_run", None)
         if west_capture is not None:
             west_capture.observe(q, k, v, layout=modality_dispatcher._mirai_basa_layout,
