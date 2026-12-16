@@ -495,3 +495,205 @@ def test_cuda_grouped_tp4_merged_matches_reference(cuda_device, shared_smooth):
     assert actual.dtype == x.dtype
     _assert_exact(actual, ref)
 
+
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_nvfp4_linear_cpu_parity_and_autograd(with_bias):
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+        dequantize_microscaling,
+        quantize_microscaling,
+    )
+
+    rng = torch.Generator().manual_seed(401 if with_bias else 403)
+    weight = torch.randn(48, 64, generator=rng) * 0.25
+    bias = torch.randn(48, generator=rng) * 0.1 if with_bias else None
+    layer = ops.NVFP4Linear.from_float(weight, bias=bias)
+
+    x = (torch.randn(2, 5, 64, generator=rng) * 0.5).requires_grad_(True)
+    out = layer(x, use_native=False)
+    assert out.shape == (2, 5, 48)
+    assert out.dtype == x.dtype
+
+    # Exact parity against explicit microscaling quantize/dequantize matmul.
+    x_q = dequantize_microscaling(
+        *quantize_microscaling("nvfp4", x.detach().reshape(-1, 64)),
+        dtype=torch.float32,
+        device=x.device,
+    )
+    w_q = layer.dequantize(dtype=torch.float32)
+    expected = (x_q @ w_q.t() + (bias.float() if bias is not None else 0.0)).reshape(2, 5, 48)
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
+
+    # Bounded quantization error vs unquantized float linear.
+    float_ref = torch.nn.functional.linear(x.detach(), weight, bias)
+    cos = torch.nn.functional.cosine_similarity(out.detach().flatten(), float_ref.flatten(), dim=0)
+    assert float(cos) > 0.96
+
+    # Input gradient matches exact frozen-weight STE without storing FP weights in autograd.
+    grad_out = torch.randn_like(out)
+    out.backward(grad_out)
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    torch.testing.assert_close(x.grad, grad_out @ w_q, rtol=1e-5, atol=1e-5)
+
+    # Device/dtype conversion must preserve FP32 scale/bias buffers and skip None bias.
+    layer_bf16 = layer.to("cpu").to(dtype=torch.bfloat16)
+    assert layer_bf16.global_scale.dtype == torch.float32
+    if with_bias:
+        assert layer_bf16.bias is not None and layer_bf16.bias.dtype == torch.float32
+    else:
+        assert layer_bf16.bias is None
+
+    # Empty batch and guardrails.
+    empty = layer(torch.empty(0, 64))
+    assert empty.shape == (0, 48)
+    with pytest.raises(ValueError, match="divisible by 16"):
+        ops.NVFP4Linear(24, 32)
+    with pytest.raises(RuntimeError):
+        layer(x.detach(), use_native=True)
+
+
+def test_grouped_nvfp4_mlp_cpu_parity_empty_and_autograd():
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+        dequantize_microscaling,
+        quantize_microscaling,
+    )
+
+    rng = torch.Generator().manual_seed(409)
+    num_experts, hidden, expert_dim = 6, 32, 48
+    fc1 = torch.randn(num_experts, expert_dim, hidden, generator=rng) * 0.25
+    fc2 = torch.randn(num_experts, hidden, expert_dim, generator=rng) * 0.25
+    mlp = ops.GroupedNVFP4MLP.from_float(fc1, fc2)
+
+    x = (torch.randn(2, 7, hidden, generator=rng) * 0.5).requires_grad_(True)
+    # Skewed routing with empty experts (0, 4 unused) and multi-token experts.
+    topk_idx = torch.tensor(
+        [[[1, 2], [2, 3], [5, 1], [3, 5], [2, 5], [1, 3], [5, 2]],
+         [[2, 1], [3, 2], [5, 3], [1, 5], [2, 3], [3, 1], [5, 5]]],
+        dtype=torch.int64,
+    )
+    topk_idx[1, -1, 1] = 2
+    topk_weights = torch.softmax(torch.randn(2, 7, 2, generator=rng), dim=-1)
+
+    out = mlp(x, topk_idx, topk_weights, use_native=False)
+    assert out.shape == x.shape and out.dtype == x.dtype
+
+    # Independent per-expert NVFP4 reference.
+    flat = x.detach().reshape(-1, hidden)
+    idx_flat = topk_idx.reshape(-1, 2)
+    w_flat = topk_weights.reshape(-1, 2)
+    ref_flat = torch.zeros_like(flat)
+    for expert in range(num_experts):
+        token_pos, slot_pos = (idx_flat == expert).nonzero(as_tuple=True)
+        if token_pos.numel() == 0:
+            continue
+        tok = flat.index_select(0, token_pos)
+        tok_q = dequantize_microscaling(
+            *quantize_microscaling("nvfp4", tok), dtype=torch.float32, device=x.device
+        )
+        w1_q = dequantize_microscaling(
+            mlp.fc1_codes[expert],
+            mlp.fc1_scales[expert],
+            mlp.fc1_global_scales[expert],
+            mlp.fc1_meta,
+            dtype=torch.float32,
+            device=x.device,
+        )
+        h = torch.nn.functional.gelu(tok_q @ w1_q.t())
+        h_q = dequantize_microscaling(
+            *quantize_microscaling("nvfp4", h), dtype=torch.float32, device=x.device
+        )
+        w2_q = dequantize_microscaling(
+            mlp.fc2_codes[expert],
+            mlp.fc2_scales[expert],
+            mlp.fc2_global_scales[expert],
+            mlp.fc2_meta,
+            dtype=torch.float32,
+            device=x.device,
+        )
+        y = h_q @ w2_q.t()
+        ref_flat.index_add_(0, token_pos, y * w_flat[token_pos, slot_pos].unsqueeze(-1))
+    torch.testing.assert_close(out.detach(), ref_flat.reshape_as(x), rtol=1e-5, atol=1e-5)
+
+    # Autograd STE check.
+    out.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert float(x.grad.abs().max()) > 0.0
+
+    # Device/dtype conversion preserves FP32 global scales.
+    mlp_bf16 = mlp.to("cpu").to(dtype=torch.bfloat16)
+    assert mlp_bf16.fc1_global_scales.dtype == torch.float32
+    assert mlp_bf16.fc2_global_scales.dtype == torch.float32
+
+    # Empty input and validation checks.
+    empty = mlp(torch.empty(0, hidden), torch.empty(0, 2, dtype=torch.int64), torch.empty(0, 2))
+    assert empty.shape == (0, hidden)
+    with pytest.raises(TypeError, match="integer"):
+        mlp(x.detach(), topk_idx.float(), topk_weights)
+    with pytest.raises(IndexError, match="out of range"):
+        bad_idx = topk_idx.clone()
+        bad_idx[0, 0, 0] = num_experts
+        mlp(x.detach(), bad_idx, topk_weights)
+    with pytest.raises(RuntimeError):
+        mlp(x.detach(), topk_idx, topk_weights, use_native=True)
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_cuda_nvfp4_linear_native_parity(cuda_device, with_bias: bool):
+    from mirai.core.moe.runtime.gemm import probe_backend
+
+    if not probe_backend("scaled_mm_fp4", device=cuda_device).available:
+        pytest.skip("Native scaled_mm_fp4 backend unavailable on this CUDA device")
+    rng = torch.Generator().manual_seed(419 if with_bias else 421)
+    weight = torch.randn(128, 128, generator=rng, dtype=torch.bfloat16).to(cuda_device) * 0.25
+    bias = (
+        torch.randn(128, generator=rng, dtype=torch.float32).to(cuda_device) * 0.1
+        if with_bias
+        else None
+    )
+    linear = ops.NVFP4Linear.from_float(weight, bias=bias).to(cuda_device)
+    x_ref = (torch.randn(16, 128, generator=rng, dtype=torch.bfloat16).to(cuda_device) * 0.5).requires_grad_(True)
+    x_nat = x_ref.detach().clone().requires_grad_(True)
+    ref_linear = linear(x_ref, use_native=False)
+    actual_linear = linear(x_nat, use_native=True)
+    assert actual_linear.dtype == x_nat.dtype
+    torch.testing.assert_close(actual_linear, ref_linear, rtol=2e-2, atol=2e-2)
+    grad_out = torch.randn_like(actual_linear)
+    ref_linear.backward(grad_out)
+    actual_linear.backward(grad_out)
+    assert x_nat.grad is not None and torch.isfinite(x_nat.grad).all()
+    torch.testing.assert_close(x_nat.grad, x_ref.grad, rtol=2e-2, atol=2e-2)
+    empty = linear(torch.empty(0, 128, dtype=torch.bfloat16, device=cuda_device), use_native=True)
+    assert empty.shape == (0, 128)
+
+
+def test_cuda_grouped_nvfp4_mlp_native_parity(cuda_device):
+    from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import (
+        probe_sm120_native_fp4_support,
+    )
+
+    if not probe_sm120_native_fp4_support(cuda_device).flashinfer_nvfp4_available:
+        pytest.skip("Native SM120 FlashInfer grouped NVFP4 kernel unavailable on this CUDA device")
+    rng = torch.Generator().manual_seed(423)
+    fc1 = torch.randn(4, 128, 128, generator=rng, dtype=torch.bfloat16).to(cuda_device) * 0.25
+    fc2 = torch.randn(4, 128, 128, generator=rng, dtype=torch.bfloat16).to(cuda_device) * 0.25
+    mlp = ops.GroupedNVFP4MLP.from_float(fc1, fc2).to(cuda_device)
+    x_ref = (torch.randn(16, 128, generator=rng, dtype=torch.bfloat16).to(cuda_device) * 0.5).requires_grad_(True)
+    x_nat = x_ref.detach().clone().requires_grad_(True)
+    topk_idx = torch.tensor([[0, 2], [2, 3], [1, 2], [3, 0]] * 4, dtype=torch.int64, device=cuda_device)
+    topk_w = torch.softmax(torch.randn(16, 2, generator=rng), dim=-1).to(cuda_device)
+    ref_mlp = mlp(x_ref, topk_idx, topk_w, use_native=False)
+    actual_mlp = mlp(x_nat, topk_idx, topk_w, use_native=True)
+    assert actual_mlp.dtype == x_nat.dtype
+    torch.testing.assert_close(actual_mlp, ref_mlp, rtol=2e-2, atol=2e-2)
+    grad_out = torch.randn_like(actual_mlp)
+    ref_mlp.backward(grad_out)
+    actual_mlp.backward(grad_out)
+    assert x_nat.grad is not None and torch.isfinite(x_nat.grad).all()
+    torch.testing.assert_close(x_nat.grad, x_ref.grad, rtol=5e-2, atol=5e-2)
+    empty = mlp(
+        torch.empty(0, 128, dtype=torch.bfloat16, device=cuda_device),
+        torch.empty(0, 2, dtype=torch.int64, device=cuda_device),
+        torch.empty(0, 2, dtype=torch.float32, device=cuda_device),
+        use_native=True,
+    )
+    assert empty.shape == (0, 128)
+

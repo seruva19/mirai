@@ -26,6 +26,8 @@ from mirai.core.models.compressed_weights.execution.active_expert_lora import Ac
 
 from .backbone import ViduS3MoEBackbone, _FloatExperts
 from .ops import (
+    GroupedNVFP4MLP,
+    NVFP4Linear,
     SignMagW4A8Linear,
     TP4EmulatedGroupedW4A8MLP,
     TP4EmulatedRouter,
@@ -258,6 +260,12 @@ class ViduS3ExpertLoRA(nn.Module):
             local = base_layer.logical_local_hidden
             padded_local = base_layer.padded_local_hidden
             shards, device = len(base_layer.shards), first.qweight.device
+        elif isinstance(base_layer, GroupedNVFP4MLP):
+            experts = base_layer.num_experts
+            local = base_layer.expert_hidden_dim
+            padded_local = local
+            hidden = base_layer.hidden_size
+            shards, device = 1, base_layer.fc1_codes.device
         else:
             experts, local, hidden = base_layer.fc1.shape
             padded_local = local
@@ -426,9 +434,11 @@ def inject_vidu_s3_qlora(
         selected = {t for t in targets if name == t or name.endswith("." + t)}
         if isinstance(module, TP4EmulatedRouter) and (train_router or selected):
             wrapper = ViduS3RouterLoRA
-        elif selected and isinstance(module, (TP4EmulatedGroupedW4A8MLP, _FloatExperts)):
+        elif selected and isinstance(module, (TP4EmulatedGroupedW4A8MLP, GroupedNVFP4MLP, _FloatExperts)):
             wrapper = ViduS3ExpertLoRA
-        elif selected and isinstance(module, (SignMagW4A8Linear, TP4EmulatedW4A8Linear, nn.Linear)):
+        elif selected and isinstance(
+            module, (SignMagW4A8Linear, TP4EmulatedW4A8Linear, NVFP4Linear, nn.Linear)
+        ):
             wrapper = ViduS3LoRALinear
         else:
             continue
@@ -528,6 +538,23 @@ def compute_vidu_s3_checkpoint_fingerprint(backbone: nn.Module) -> str:
     return digest.hexdigest()
 
 
+_INFERENCE_ONLY_ARCHITECTURE_KEYS = frozenset({"kv_cache_quantization"})
+
+
+def normalize_vidu_s3_lineage_architecture(architecture: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize serialized backbone architecture for lineage identity checks."""
+    if not isinstance(architecture, Mapping):
+        raise ValueError("Invalid Vidu-S3 adapter lineage architecture")
+    normalized = json.loads(_json(dict(architecture)))
+    for key in _INFERENCE_ONLY_ARCHITECTURE_KEYS:
+        normalized.pop(key, None)
+    if normalized.get("gemm_backend") != "nvfp4":
+        normalized.pop("nvfp4_scale_rule", None)
+    elif not normalized.get("nvfp4_scale_rule"):
+        normalized["nvfp4_scale_rule"] = "standard"
+    return normalized
+
+
 def compute_vidu_s3_backbone_lineage(
     backbone,
     *,
@@ -549,7 +576,7 @@ def compute_vidu_s3_backbone_lineage(
         "schema_version": 1,
         "family": "vidu-s3",
         "variant": variant,
-        "architecture": json.loads(_json(asdict(backbone.config))),
+        "architecture": normalize_vidu_s3_lineage_architecture(asdict(backbone.config)),
         "structure_sha256": hashlib.sha256(_json(structure).encode()).hexdigest(),
         "checkpoint_fingerprint": resolved_fingerprint,
     }
@@ -628,7 +655,17 @@ def validate_vidu_s3_adapter_payload(
             "structure_sha256",
             "checkpoint_fingerprint",
         ):
-            if _json(lineage[key]) != _json(expected[key]):
+            actual_val = (
+                normalize_vidu_s3_lineage_architecture(lineage[key])
+                if key == "architecture"
+                else lineage[key]
+            )
+            expected_val = (
+                normalize_vidu_s3_lineage_architecture(expected[key])
+                if key == "architecture"
+                else expected[key]
+            )
+            if _json(actual_val) != _json(expected_val):
                 raise ValueError(f"Vidu-S3 adapter lineage mismatch: {key}")
     except (KeyError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("Invalid Vidu-S3 adapter lineage") from error

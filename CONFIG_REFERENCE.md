@@ -509,6 +509,19 @@ Q/K/V/gate buffers and inactive paired-CFG branch states in host CPU memory,
 copying active chunks to the compute device on demand. Both options fail closed
 when `refiner_cuda_graph != "off"`.
 
+Vidu-S3 `model.params.family_params.gemm_backend` accepts `"w4a8"` (default),
+`"bf16"`, or experimental `"nvfp4"` (frozen NVFP4 microscaling projections and
+grouped MoE experts built on Mirai's native FP4 primitives; requires hidden and
+FFN dimensions divisible by `16`, requires a separately converted NVFP4
+checkpoint produced via `quantize_vidu_s3_backbone_nvfp4` and exported with
+`save_vidu_s3_checkpoint` rather than the published W4A8 checkpoint whose tensor
+keys are incompatible, and preserves fail-closed distilled training guards).
+Vidu-S3 `model.params.family_params.kv_cache_quantization` is an
+experimental inference-only option accepting `"disabled"` (default, bitwise
+uncompressed KV storage), `"int8"`, or `"int4"` (symmetric per-token-per-head
+KV cache compression across static context, source KV, and frame history; fails
+closed during training).
+
 The separate experimental MAGI-2 `refiner_cuda_graph` family parameter accepts
 `"off"` (default), `"resident"`, or `"staged"`. Both graph modes require
 CUDA and `refiner_weight_quantization = "none"`, and reject refiner block

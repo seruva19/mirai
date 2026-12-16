@@ -119,9 +119,15 @@ def backbone_config_from_checkpoint_dict(
     attention_backend: str = "auto",
     sink_frames: int | None = None,
     cache_frames: int | None = None,
+    kv_cache_quantization: str | None = None,
 ) -> ViduS3BackboneConfig:
     """Build a validated ViduS3BackboneConfig from published or native config.json fields."""
     resolved_backend = str(gemm_backend or payload.get("gemm_backend", "w4a8")).strip().lower()
+    resolved_kv_quant = str(
+        payload.get("kv_cache_quantization", "disabled")
+        if kv_cache_quantization is None
+        else kv_cache_quantization
+    ).strip().lower()
     hidden_size = int(payload.get("hidden_size", 4096))
     num_heads = int(payload.get("num_attention_heads", payload.get("num_heads", 32)))
     head_dim = int(payload.get("head_dim", hidden_size // max(num_heads, 1)))
@@ -152,8 +158,10 @@ def backbone_config_from_checkpoint_dict(
         patch_size=patch_size,
         tp_size=int(payload.get("tp_size", 4)),
         gemm_backend=resolved_backend,
+        nvfp4_scale_rule=str(payload.get("nvfp4_scale_rule", "standard")),
         sink_frames=resolved_sink,
         cache_frames=resolved_cache,
+        kv_cache_quantization=resolved_kv_quant,
         euler_timesteps=euler_timesteps,
         attention_backend=str(attention_backend),
         router_hidden=None if router_hidden is None else int(router_hidden),
@@ -474,6 +482,7 @@ def load_vidu_s3_backbone(
     attention_backend: str = "auto",
     sink_frames: int | None = None,
     cache_frames: int | None = None,
+    kv_cache_quantization: str | None = None,
     stream_disk_dir: str | Path | None = None,
     stream_disk_direct_shards: bool = False,
     device: str | torch.device = "cpu",
@@ -487,6 +496,7 @@ def load_vidu_s3_backbone(
         attention_backend=attention_backend,
         sink_frames=sink_frames,
         cache_frames=cache_frames,
+        kv_cache_quantization=kv_cache_quantization,
     )
     allow_deshard = config.gemm_backend == "bf16"
 
@@ -595,6 +605,8 @@ def save_vidu_s3_checkpoint(
     root.mkdir(parents=True, exist_ok=True)
     cfg = model.config
     cfg_dict = {k: list(v) if isinstance(v, tuple) else v for k, v in cfg.__dict__.items()}
+    if cfg.gemm_backend != "nvfp4":
+        cfg_dict.pop("nvfp4_scale_rule", None)
     (root / "config.json").write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
     (root / "export_manifest.json").write_text(
         json.dumps({"format": "vidu_s3_native", "gemm_backend": cfg.gemm_backend}, indent=2),

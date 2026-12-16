@@ -1,4 +1,4 @@
-"""Packed W4A8 and groupwise W8A8 projections."""
+"""Packed W4A8, NVFP4, and groupwise W8A8 projections."""
 
 from __future__ import annotations
 
@@ -8,6 +8,13 @@ import torch
 from torch import nn
 from torch.autograd.function import once_differentiable
 from torch.nn import functional as F
+
+from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+    MicroscalingMeta,
+    dequantize_microscaling,
+    normalize_nvfp4_scale_rule,
+    quantize_microscaling,
+)
 
 try:
     import triton
@@ -703,10 +710,12 @@ class _FP32ScaleModule(nn.Module):
     _fp32_buffers: tuple[str, ...] = ()
 
     def _apply(self, fn, recurse=True):
-        originals = {name: self._buffers[name] for name in self._fp32_buffers}
+        originals = {name: self._buffers.get(name) for name in self._fp32_buffers}
         super()._apply(fn, recurse=recurse)
         for name, original in originals.items():
-            converted = self._buffers[name]
+            converted = self._buffers.get(name)
+            if converted is None or original is None:
+                continue
             if converted.dtype != torch.float32:
                 self._buffers[name] = (
                     converted.float() if original.is_meta else original.to(converted.device)
@@ -2032,3 +2041,324 @@ class GroupInt8Linear(_FP32ScaleModule):
         if self.bias is not None:
             output = output + self.bias.float()
         return output.to(output_dtype or x.dtype)
+
+
+class _NVFP4LinearReference(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, codes, scales, global_scale, bias, meta, nvfp4_scale_rule, output_dtype):
+        out_features, in_features = meta.shape
+        ctx.save_for_backward(codes, scales, global_scale)
+        ctx.meta = meta
+        ctx.input_dtype = x.dtype
+        rows = x.numel() // in_features
+        if rows == 0:
+            return x.new_empty((*x.shape[:-1], out_features), dtype=output_dtype)
+        flat = x.reshape(rows, in_features)
+        x_codes, x_scales, x_global, x_meta = quantize_microscaling(
+            "nvfp4", flat, nvfp4_scale_rule=nvfp4_scale_rule
+        )
+        x_q = dequantize_microscaling(
+            x_codes, x_scales, x_global, x_meta, dtype=torch.float32, device=x.device
+        )
+        w_q = dequantize_microscaling(
+            codes, scales, global_scale, meta, dtype=torch.float32, device=x.device
+        )
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            out = x_q @ w_q.t()
+            if bias is not None:
+                out = out + bias.to(device=x.device, dtype=torch.float32)
+        return out.reshape(*x.shape[:-1], out_features).to(output_dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        codes, scales, global_scale = ctx.saved_tensors
+        weight = dequantize_microscaling(
+            codes, scales, global_scale, ctx.meta, dtype=torch.float32, device=grad_output.device
+        )
+        with torch.autocast(device_type=grad_output.device.type, enabled=False):
+            dx = grad_output.float() @ weight
+        return dx.to(ctx.input_dtype), None, None, None, None, None, None, None
+
+
+class NVFP4Linear(_FP32ScaleModule):
+    """Frozen NVFP4 linear projection backed by Mirai microscaling primitives."""
+
+    _fp32_buffers = ("global_scale", "bias")
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bias: bool = False,
+        *,
+        nvfp4_scale_rule: str = "standard",
+        device=None,
+        use_native: bool | None = None,
+    ):
+        super().__init__()
+        if in_features <= 0 or out_features <= 0 or in_features % 16:
+            raise ValueError("NVFP4Linear requires positive dimensions and in_features divisible by 16")
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.nvfp4_scale_rule = normalize_nvfp4_scale_rule(nvfp4_scale_rule)
+        self.use_native = use_native
+        self.meta = MicroscalingMeta("nvfp4", 16, (self.out_features, self.in_features), 0)
+        blocks = self.out_features * (self.in_features // 16)
+        self.register_buffer("codes", torch.zeros((blocks, 8), dtype=torch.uint8, device=device))
+        self.register_buffer("scales", torch.zeros((blocks,), dtype=torch.uint8, device=device))
+        self.register_buffer("global_scale", torch.ones((), dtype=torch.float32, device=device))
+        self.register_buffer(
+            "bias",
+            torch.zeros(self.out_features, dtype=torch.float32, device=device) if bias else None,
+        )
+
+    @classmethod
+    def from_float(
+        cls,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        nvfp4_scale_rule: str = "standard",
+        use_native: bool | None = None,
+    ) -> NVFP4Linear:
+        if weight.ndim != 2:
+            raise ValueError("NVFP4Linear.from_float expects a 2D weight matrix")
+        out_features, in_features = weight.shape
+        module = cls(
+            in_features,
+            out_features,
+            bias is not None,
+            nvfp4_scale_rule=nvfp4_scale_rule,
+            device=weight.device,
+            use_native=use_native,
+        )
+        with torch.no_grad():
+            codes, scales, global_scale, _ = quantize_microscaling(
+                "nvfp4", weight, nvfp4_scale_rule=module.nvfp4_scale_rule
+            )
+            module.codes.copy_(codes)
+            module.scales.copy_(scales)
+            module.global_scale.copy_(global_scale)
+            if bias is not None and module.bias is not None:
+                module.bias.copy_(bias.detach().float())
+        return module
+
+    def dequantize(self, *, dtype: torch.dtype = torch.float32, device=None) -> torch.Tensor:
+        return dequantize_microscaling(
+            self.codes,
+            self.scales,
+            self.global_scale,
+            self.meta,
+            dtype=dtype,
+            device=self.codes.device if device is None else device,
+        )
+
+    def forward(self, x: torch.Tensor, *, use_native: bool | None = None, output_dtype=None) -> torch.Tensor:
+        if x.shape[-1] != self.in_features:
+            raise ValueError("Activation width must match in_features")
+        target_dtype = output_dtype or x.dtype
+        native_mode = self.use_native if use_native is None else use_native
+        if native_mode is not False and x.is_cuda:
+            from mirai.core.models.compressed_weights.quantization.native_fp4 import native_fp4_linear
+            from mirai.core.moe.runtime.gemm import probe_backend
+
+            if native_mode is True or probe_backend("scaled_mm_fp4", device=x.device).available:
+                out = native_fp4_linear(
+                    x,
+                    self.codes,
+                    self.scales,
+                    self.global_scale,
+                    self.meta,
+                    nvfp4_scale_rule=self.nvfp4_scale_rule,
+                )
+                if self.bias is not None:
+                    out = (out.float() + self.bias.to(device=x.device, dtype=torch.float32)).to(target_dtype)
+                elif out.dtype != target_dtype:
+                    out = out.to(target_dtype)
+                return out
+        elif native_mode is True:
+            from mirai.core.models.compressed_weights.quantization.native_fp4 import native_fp4_linear
+
+            return native_fp4_linear(
+                x,
+                self.codes,
+                self.scales,
+                self.global_scale,
+                self.meta,
+                nvfp4_scale_rule=self.nvfp4_scale_rule,
+            )
+        return _NVFP4LinearReference.apply(
+            x,
+            self.codes,
+            self.scales,
+            self.global_scale,
+            self.bias,
+            self.meta,
+            self.nvfp4_scale_rule,
+            target_dtype,
+        )
+
+
+class GroupedNVFP4MLP(_FP32ScaleModule):
+    """Frozen routed MoE expert MLP using Mirai grouped NVFP4 primitives."""
+
+    _fp32_buffers = ("fc1_global_scales", "fc2_global_scales")
+
+    def __init__(
+        self,
+        hidden_size: int,
+        expert_hidden_dim: int,
+        num_experts: int,
+        *,
+        nvfp4_scale_rule: str = "standard",
+        device=None,
+        use_native: bool | None = None,
+    ):
+        super().__init__()
+        if (
+            hidden_size <= 0
+            or expert_hidden_dim <= 0
+            or num_experts <= 0
+            or hidden_size % 16
+            or expert_hidden_dim % 16
+        ):
+            raise ValueError(
+                "GroupedNVFP4MLP requires positive dimensions with hidden_size and "
+                "expert_hidden_dim divisible by 16"
+            )
+        self.hidden_size = int(hidden_size)
+        self.expert_hidden_dim = int(expert_hidden_dim)
+        self.num_experts = int(num_experts)
+        self.nvfp4_scale_rule = normalize_nvfp4_scale_rule(nvfp4_scale_rule)
+        self.use_native = use_native
+        self.fc1_meta = MicroscalingMeta("nvfp4", 16, (self.expert_hidden_dim, self.hidden_size), 0)
+        self.fc2_meta = MicroscalingMeta("nvfp4", 16, (self.hidden_size, self.expert_hidden_dim), 0)
+        fc1_blocks = self.expert_hidden_dim * (self.hidden_size // 16)
+        fc2_blocks = self.hidden_size * (self.expert_hidden_dim // 16)
+        self.register_buffer(
+            "fc1_codes", torch.zeros((self.num_experts, fc1_blocks, 8), dtype=torch.uint8, device=device)
+        )
+        self.register_buffer(
+            "fc1_scales", torch.zeros((self.num_experts, fc1_blocks), dtype=torch.uint8, device=device)
+        )
+        self.register_buffer(
+            "fc1_global_scales", torch.ones((self.num_experts,), dtype=torch.float32, device=device)
+        )
+        self.register_buffer(
+            "fc2_codes", torch.zeros((self.num_experts, fc2_blocks, 8), dtype=torch.uint8, device=device)
+        )
+        self.register_buffer(
+            "fc2_scales", torch.zeros((self.num_experts, fc2_blocks), dtype=torch.uint8, device=device)
+        )
+        self.register_buffer(
+            "fc2_global_scales", torch.ones((self.num_experts,), dtype=torch.float32, device=device)
+        )
+
+    @classmethod
+    def from_float(
+        cls,
+        fc1_weight: torch.Tensor,
+        fc2_weight: torch.Tensor,
+        *,
+        nvfp4_scale_rule: str = "standard",
+        use_native: bool | None = None,
+    ) -> GroupedNVFP4MLP:
+        if fc1_weight.ndim != 3 or fc2_weight.ndim != 3:
+            raise ValueError("GroupedNVFP4MLP.from_float expects 3D [E, out, in] expert tensors")
+        num_experts, expert_hidden_dim, hidden_size = fc1_weight.shape
+        if tuple(fc2_weight.shape) != (num_experts, hidden_size, expert_hidden_dim):
+            raise ValueError("fc2_weight shape must be [num_experts, hidden_size, expert_hidden_dim]")
+        module = cls(
+            hidden_size,
+            expert_hidden_dim,
+            num_experts,
+            nvfp4_scale_rule=nvfp4_scale_rule,
+            device=fc1_weight.device,
+            use_native=use_native,
+        )
+        with torch.no_grad():
+            for expert in range(num_experts):
+                c1, s1, g1, _ = quantize_microscaling(
+                    "nvfp4", fc1_weight[expert], nvfp4_scale_rule=module.nvfp4_scale_rule
+                )
+                module.fc1_codes[expert].copy_(c1)
+                module.fc1_scales[expert].copy_(s1)
+                module.fc1_global_scales[expert].copy_(g1)
+                c2, s2, g2, _ = quantize_microscaling(
+                    "nvfp4", fc2_weight[expert], nvfp4_scale_rule=module.nvfp4_scale_rule
+                )
+                module.fc2_codes[expert].copy_(c2)
+                module.fc2_scales[expert].copy_(s2)
+                module.fc2_global_scales[expert].copy_(g2)
+        return module
+
+    def _project(self, x: torch.Tensor, payload, boundaries: torch.Tensor, *, use_native=None) -> torch.Tensor:
+        from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import (
+            grouped_nvfp4_flashinfer_sm120,
+            grouped_nvfp4_reference,
+            probe_sm120_native_fp4_support,
+        )
+
+        native_mode = self.use_native if use_native is None else use_native
+        if native_mode is True:
+            return grouped_nvfp4_flashinfer_sm120(x, payload, boundaries)
+        if (
+            native_mode is None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and payload.meta.shape[1] % 128 == 0
+            and not torch.cuda.is_current_stream_capturing()
+            and probe_sm120_native_fp4_support(x.device).flashinfer_nvfp4_available
+        ):
+            return grouped_nvfp4_flashinfer_sm120(x, payload, boundaries)
+        return grouped_nvfp4_reference(x, payload, boundaries)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        adapter=None,
+        use_native: bool | None = None,
+    ) -> torch.Tensor:
+        if topk_idx.dtype not in _INTEGER_DTYPES:
+            raise TypeError("topk_idx must have an integer dtype")
+        flat = x.reshape(-1, x.shape[-1])
+        if flat.shape[0] == 0 or topk_idx.numel() == 0:
+            return x * 0 if (torch.is_grad_enabled() and x.requires_grad) else x.new_zeros(x.shape)
+        rows, order, ids, offsets = _route_assignments(topk_idx)
+        host_ids, bounds = ids.tolist(), offsets.tolist()
+        if host_ids and (host_ids[0] < 0 or host_ids[-1] >= self.num_experts):
+            raise IndexError("Expert ID out of range")
+        routed = flat.index_select(0, rows)
+        counts = torch.zeros(self.num_experts, device=x.device, dtype=torch.int64)
+        counts.scatter_add_(
+            0,
+            topk_idx.reshape(-1).to(device=x.device, dtype=torch.int64),
+            torch.ones(topk_idx.numel(), device=x.device, dtype=torch.int64),
+        )
+        boundaries = counts.cumsum(0)
+        from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import GroupedFP4Payload
+
+        fc1_payload = GroupedFP4Payload(
+            self.fc1_codes,
+            self.fc1_scales,
+            self.fc1_global_scales,
+            self.fc1_meta,
+            nvfp4_scale_rule=self.nvfp4_scale_rule,
+        )
+        fc2_payload = GroupedFP4Payload(
+            self.fc2_codes,
+            self.fc2_scales,
+            self.fc2_global_scales,
+            self.fc2_meta,
+            nvfp4_scale_rule=self.nvfp4_scale_rule,
+        )
+        fc1_fn = partial(self._project, payload=fc1_payload, boundaries=boundaries, use_native=use_native)
+        fc2_fn = partial(self._project, payload=fc2_payload, boundaries=boundaries, use_native=use_native)
+        if adapter is None:
+            result = fc2_fn(F.gelu(fc1_fn(routed)))
+        else:
+            result = adapter(routed, ((fc1_fn, fc2_fn),), host_segments=(host_ids, bounds))
+        return TP4EmulatedGroupedW4A8MLP._combine(x, flat, rows, order, result.float(), topk_weights)

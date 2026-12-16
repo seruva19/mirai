@@ -769,3 +769,329 @@ def test_staged_encoder_offload_follows_last_reference(monkeypatch):
     staged = pipe.prepare_inference_conditioning(request)
     assert events == ["reference"] * 4 + ["offload"]
     torch.testing.assert_close(resident.source_latent, staged.source_latent, rtol=0, atol=0)
+
+
+def test_vidu_s3_nvfp4_backbone_parity_checkpoint_qlora_and_guards(tmp_path: Path) -> None:
+    from mirai.core.models.vidu_s3 import (
+        GroupedNVFP4MLP,
+        NVFP4Linear,
+        quantize_vidu_s3_backbone_nvfp4,
+    )
+    from mirai.core.models.vidu_s3.qlora import inject_vidu_s3_qlora
+
+    torch.manual_seed(501)
+    bf16_cfg = _toy_backbone_cfg(gemm_backend="bf16", tp_size=1)
+    bf16_model = ViduS3MoEBackbone(bf16_cfg, dtype=torch.float32).eval()
+    nvfp4_model = quantize_vidu_s3_backbone_nvfp4(bf16_model)
+
+    assert nvfp4_model.config.gemm_backend == "nvfp4"
+    assert isinstance(nvfp4_model.vidu_blocks[0].self_attention.x_qkv, NVFP4Linear)
+    assert isinstance(nvfp4_model.vidu_blocks[0].x_mlp.linear_fc1, NVFP4Linear)
+    assert isinstance(nvfp4_model.vidu_blocks[1].x_mlp.experts, GroupedNVFP4MLP)
+
+    hidden = torch.randn(1, 4, 2, 2, 2)
+    source = torch.randn(1, 4, 2, 2, 2)
+    caption = torch.randn(1, 3, bf16_cfg.caption_dim)
+    with torch.no_grad():
+        out_bf16 = bf16_model(hidden, 0.75, caption, source_latents=source)
+        out_nvfp4 = nvfp4_model(hidden, 0.75, caption, source_latents=source)
+    assert torch.isfinite(out_nvfp4).all()
+    cos = torch.nn.functional.cosine_similarity(out_nvfp4.flatten(), out_bf16.flatten(), dim=0)
+    assert float(cos) > 0.90
+
+    # Causal editing chunk rollout parity.
+    ref = [torch.randn(1, 4, 1, 2, 2)]
+    gen_a = torch.Generator().manual_seed(77)
+    gen_b = torch.Generator().manual_seed(77)
+    chunks_bf16 = bf16_model.generate_editing_chunks(source, ref, caption, generator=gen_a)
+    chunks_nvfp4 = nvfp4_model.generate_editing_chunks(source, ref, caption, generator=gen_b)
+    assert torch.isfinite(chunks_nvfp4).all()
+    cos_chunks = torch.nn.functional.cosine_similarity(
+        chunks_nvfp4.flatten(), chunks_bf16.flatten(), dim=0
+    )
+    assert float(cos_chunks) > 0.90
+
+    # Save/load checkpoint roundtrip preserves exact NVFP4 output and custom scale rule.
+    nvfp4_4o6 = quantize_vidu_s3_backbone_nvfp4(bf16_model, nvfp4_scale_rule="4over6_mse")
+    assert nvfp4_4o6.config.nvfp4_scale_rule == "4over6_mse"
+    nvfp4_4o6.to("cpu")  # Exercises _FP32ScaleModule._apply with bias=None projections.
+    ckpt_dir = tmp_path / "nvfp4_ckpt"
+    save_vidu_s3_checkpoint(nvfp4_4o6, ckpt_dir, sharded=True)
+    reloaded = load_vidu_s3_backbone(ckpt_dir, gemm_backend="nvfp4", dtype=torch.float32)
+    assert reloaded.config.nvfp4_scale_rule == "4over6_mse"
+    assert reloaded.vidu_blocks[0].self_attention.x_qkv.nvfp4_scale_rule == "4over6_mse"
+    assert reloaded.vidu_blocks[1].x_mlp.experts.nvfp4_scale_rule == "4over6_mse"
+    with torch.no_grad():
+        out_4o6 = nvfp4_4o6(hidden, 0.75, caption, source_latents=source)
+        out_reloaded = reloaded(hidden, 0.75, caption, source_latents=source)
+    torch.testing.assert_close(out_reloaded, out_4o6, rtol=0, atol=0)
+
+    # Provider validation and fail-closed training guard preserved under nvfp4.
+    provider = get_model_family_provider("vidu-s3")
+    assert provider is not None
+    assert provider.validate_family_params({"gemm_backend": "nvfp4"}) == []
+    cfg = load_config("configs/vidu_s3/inference_editing_pro_offload.toml")
+    cfg.model.params.family_params["gemm_backend"] = "nvfp4"
+    validate_runtime_compatibility(cfg, entrypoint="infer")
+    with pytest.raises(ValueError):
+        validate_runtime_compatibility(cfg, entrypoint="train")
+    pipe = ViduS3Pipeline.from_training_config(cfg)
+    assert pipe.has_quantized_frozen_weights()
+
+    # Invalid unaligned NVFP4 dimension fails closed.
+    with pytest.raises(ValueError, match="divisible by 16"):
+        ViduS3BackboneConfig(
+            hidden_size=24,
+            num_heads=4,
+            head_dim=6,
+            num_layers=2,
+            dense_ffn_dim=32,
+            num_experts=4,
+            top_k=2,
+            expert_hidden_dim=32,
+            caption_dim=16,
+            latent_channels=4,
+            tp_size=1,
+            gemm_backend="nvfp4",
+        )
+
+    # Opt-in QLoRA over frozen NVFP4 base computes finite gradients across attention, dense, and experts.
+    nvfp4_train = quantize_vidu_s3_backbone_nvfp4(bf16_model)
+    inject_vidu_s3_qlora(nvfp4_train, rank=4, alpha=4.0, target_preset="all_with_experts")
+    nvfp4_train.train()
+    pred = nvfp4_train(hidden.requires_grad_(True), 0.75, caption)
+    loss = pred.square().mean()
+    loss.backward()
+    trainable_params = [p for p in nvfp4_train.parameters() if p.requires_grad]
+    assert trainable_params
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in trainable_params)
+    assert any(float(p.grad.abs().max()) > 0.0 for p in trainable_params)
+
+
+def test_vidu_s3_kv_cache_quantization_bitwise_disabled_savings_and_parity(tmp_path: Path) -> None:
+    from mirai.core.models.vidu_s3 import (
+        QuantizedKVTensor,
+        ViduS3KVCache,
+        dequantize_kv_tensor,
+        quantize_kv_tensor,
+    )
+
+    torch.manual_seed(607)
+    # Direct quantize/dequantize checks on BF16 production-like head_dim=128 plus edge cases.
+    sample = torch.randn(1, 16, 4, 128, dtype=torch.bfloat16)
+    raw_bytes = sample.numel() * sample.element_size()
+    q8 = quantize_kv_tensor(sample, 8)
+    q4 = quantize_kv_tensor(sample, 4)
+    assert isinstance(q8, QuantizedKVTensor) and isinstance(q4, QuantizedKVTensor)
+    assert q8.nbytes < raw_bytes * 0.55
+    assert q4.nbytes < q8.nbytes * 0.55
+    assert q4.nbytes < raw_bytes * 0.30
+    dq8 = dequantize_kv_tensor(q8)
+    dq4 = dequantize_kv_tensor(q4)
+    assert dq8.dtype == sample.dtype and dq8.shape == sample.shape
+    assert dq4.dtype == sample.dtype and dq4.shape == sample.shape
+    assert float(torch.nn.functional.cosine_similarity(dq8.float().flatten(), sample.float().flatten(), dim=0)) > 0.999
+    assert float(torch.nn.functional.cosine_similarity(dq4.float().flatten(), sample.float().flatten(), dim=0)) > 0.985
+
+    # Edge cases: zeros, empty sequence, odd last_dim, invalid bits.
+    zeros = torch.zeros(1, 2, 2, 16, dtype=torch.bfloat16)
+    for bits in (8, 4):
+        torch.testing.assert_close(dequantize_kv_tensor(quantize_kv_tensor(zeros, bits)), zeros, rtol=0, atol=0)
+        empty = torch.empty(1, 0, 2, 16, dtype=torch.bfloat16)
+        rt_empty = dequantize_kv_tensor(quantize_kv_tensor(empty, bits))
+        assert rt_empty.shape == empty.shape and rt_empty.dtype == empty.dtype
+        odd = torch.randn(1, 3, 2, 15, dtype=torch.float32)
+        rt_odd = dequantize_kv_tensor(quantize_kv_tensor(odd, bits))
+        assert rt_odd.shape == odd.shape
+    with pytest.raises(ValueError, match="4 or 8"):
+        quantize_kv_tensor(sample, 2)
+
+    # Full causal chunk rollout past eviction with disabled, int8, and int4 KV caches.
+    cfg = ViduS3BackboneConfig(
+        hidden_size=128,
+        num_heads=4,
+        head_dim=32,
+        num_layers=2,
+        dense_ffn_dim=128,
+        condition_ffn_hidden_size=128,
+        num_experts=4,
+        top_k=2,
+        expert_hidden_dim=64,
+        caption_dim=64,
+        latent_channels=4,
+        tp_size=1,
+        gemm_backend="bf16",
+        sink_frames=1,
+        cache_frames=3,
+        kv_cache_quantization="disabled",
+    )
+    model = ViduS3MoEBackbone(cfg, dtype=torch.bfloat16).eval()
+    source = torch.randn(1, 4, 5, 2, 2, dtype=torch.bfloat16)
+    refs = [torch.randn(1, 4, 1, 2, 2, dtype=torch.bfloat16)]
+    caption = torch.randn(1, 4, cfg.caption_dim, dtype=torch.bfloat16)
+
+    cache_default = ViduS3KVCache(cfg.num_layers, cfg.sink_frames, cfg.cache_frames)
+    cache_disabled = ViduS3KVCache(
+        cfg.num_layers, cfg.sink_frames, cfg.cache_frames, quantization="disabled"
+    )
+    cache_int8 = ViduS3KVCache(
+        cfg.num_layers, cfg.sink_frames, cfg.cache_frames, quantization="int8"
+    )
+    cache_int4 = ViduS3KVCache(
+        cfg.num_layers, cfg.sink_frames, cfg.cache_frames, quantization="int4"
+    )
+
+    out_default = model.generate_editing_chunks(
+        source, refs, caption, generator=torch.Generator().manual_seed(91), cache=cache_default
+    )
+    out_disabled = model.generate_editing_chunks(
+        source, refs, caption, generator=torch.Generator().manual_seed(91), cache=cache_disabled
+    )
+    out_int8 = model.generate_editing_chunks(
+        source, refs, caption, generator=torch.Generator().manual_seed(91), cache=cache_int8
+    )
+    out_int4 = model.generate_editing_chunks(
+        source, refs, caption, generator=torch.Generator().manual_seed(91), cache=cache_int4
+    )
+
+    # Disabled path is bitwise identical.
+    torch.testing.assert_close(out_default, out_disabled, rtol=0, atol=0)
+    assert cache_default.eviction_count == cache_int8.eviction_count == cache_int4.eviction_count == 2
+
+    # Memory reduction strictly holds: int4 < int8 < disabled.
+    bytes_disabled = cache_disabled.kv_memory_bytes()
+    bytes_int8 = cache_int8.kv_memory_bytes()
+    bytes_int4 = cache_int4.kv_memory_bytes()
+    assert bytes_int8 < bytes_disabled * 0.65
+    assert bytes_int4 < bytes_int8 * 0.65
+    assert bytes_int4 < bytes_disabled * 0.40
+
+    # Numerical accuracy tolerance on end-to-end rollout.
+    assert torch.isfinite(out_int8).all() and torch.isfinite(out_int4).all()
+    cos8 = torch.nn.functional.cosine_similarity(
+        out_int8.float().flatten(), out_disabled.float().flatten(), dim=0
+    )
+    cos4 = torch.nn.functional.cosine_similarity(
+        out_int4.float().flatten(), out_disabled.float().flatten(), dim=0
+    )
+    assert float(cos8) > 0.995
+    assert float(cos4) > 0.95
+
+    # Fail-closed training and validation guards for quantized KV cache (including under no_grad).
+    q_cache = ViduS3KVCache(cfg.num_layers, cfg.sink_frames, cfg.cache_frames, quantization="int8")
+    k_grad = torch.randn(1, 4, 4, 32, requires_grad=True)
+    v_grad = torch.randn(1, 4, 4, 32, requires_grad=True)
+    with pytest.raises(ValueError, match="inference-only"):
+        q_cache.commit_frame(0, k_grad, v_grad, frame_index=0, detach=False)
+    with torch.no_grad(), pytest.raises(ValueError, match="inference-only"):
+        q_cache.commit_frame(0, torch.randn(1, 4, 4, 32), torch.randn(1, 4, 4, 32), frame_index=0, detach=False)
+
+    q_cfg = ViduS3BackboneConfig(
+        hidden_size=128,
+        num_heads=4,
+        head_dim=32,
+        num_layers=2,
+        dense_ffn_dim=128,
+        condition_ffn_hidden_size=128,
+        num_experts=4,
+        top_k=2,
+        expert_hidden_dim=64,
+        caption_dim=64,
+        latent_channels=4,
+        tp_size=1,
+        gemm_backend="bf16",
+        kv_cache_quantization="int4",
+    )
+    q_model = ViduS3MoEBackbone(q_cfg, dtype=torch.float32)
+    with pytest.raises(ValueError, match="inference-only"):
+        q_model.forward_causal_euler(
+            torch.randn(1, 4, 2, 2, 2, requires_grad=True),
+            torch.randn(1, 2, 64),
+        )
+    with torch.no_grad(), pytest.raises(ValueError, match="inference-only"):
+        q_model.forward_causal_euler(
+            torch.randn(1, 4, 2, 2, 2),
+            torch.randn(1, 2, 64),
+        )
+
+    # Checkpoint-inherited quantized KV cache fails closed in both validation and 1-step forward.
+    q_ckpt_dir = tmp_path / "kv_quant_ckpt"
+    save_vidu_s3_checkpoint(q_model, q_ckpt_dir, sharded=True)
+    inherited_train_cfg = load_config("configs/vidu_s3/train_qlora_w4a8_disk_stream.toml")
+    inherited_train_cfg.model.params.family_params.pop("kv_cache_quantization", None)
+    inherited_train_cfg.model.params.family_params["backbone_path"] = str(q_ckpt_dir)
+    with pytest.raises(ValueError, match="inference-only"):
+        validate_runtime_compatibility(inherited_train_cfg, entrypoint="train")
+
+    q_pipe = ViduS3Pipeline(model_path=str(tmp_path), dtype=torch.float32, family_params={"backbone_path": str(q_ckpt_dir)})
+    q_pipe.transformer = q_model
+    with pytest.raises(ValueError, match="inference-only"):
+        q_pipe.forward(
+            torch.randn(1, 4, 2, 2, 2),
+            torch.tensor([0.75]),
+            torch.randn(1, 2, 64),
+            vidu_s3_objective="grid_velocity_1step",
+        )
+
+    # Inference-only kv_cache_quantization must not invalidate existing QLoRA adapter lineage.
+    from mirai.core.models.vidu_s3.qlora import (
+        build_vidu_s3_adapter_lineage,
+        extract_vidu_s3_adapter_state,
+        inject_vidu_s3_qlora,
+        validate_vidu_s3_adapter_payload,
+    )
+
+    train_backbone = ViduS3MoEBackbone(cfg, dtype=torch.float32).eval()
+    base_state = {k: v.clone() for k, v in train_backbone.state_dict().items()}
+    spec = inject_vidu_s3_qlora(train_backbone, rank=4, alpha=4.0, target_preset="attention_only")
+    lineage = build_vidu_s3_adapter_lineage(train_backbone, spec)
+    assert "kv_cache_quantization" not in lineage["architecture"]
+    assert "nvfp4_scale_rule" not in lineage["architecture"]
+    payload = extract_vidu_s3_adapter_state(train_backbone, lineage=lineage)
+
+    infer_q_cfg = ViduS3BackboneConfig(
+        hidden_size=128,
+        num_heads=4,
+        head_dim=32,
+        num_layers=2,
+        dense_ffn_dim=128,
+        condition_ffn_hidden_size=128,
+        num_experts=4,
+        top_k=2,
+        expert_hidden_dim=64,
+        caption_dim=64,
+        latent_channels=4,
+        tp_size=1,
+        gemm_backend="bf16",
+        sink_frames=1,
+        cache_frames=3,
+        kv_cache_quantization="int8",
+    )
+    infer_backbone = ViduS3MoEBackbone(infer_q_cfg, dtype=torch.float32).eval()
+    infer_backbone.load_state_dict(base_state, strict=True)
+    infer_pipe = ViduS3Pipeline(
+        model_path=str(tmp_path),
+        dtype=torch.float32,
+        family_params={"kv_cache_quantization": "int8"},
+    )
+    infer_pipe.transformer = infer_backbone
+    validated = infer_pipe.validate_adapter_payload(payload)
+    assert validated
+
+    # Legacy/explicit kv_cache_quantization field in serialized lineage also normalizes cleanly.
+    lineage_with_kv = dict(lineage)
+    lineage_with_kv["architecture"] = dict(lineage["architecture"], kv_cache_quantization="disabled")
+    payload_with_kv = extract_vidu_s3_adapter_state(train_backbone, lineage=lineage_with_kv)
+    assert validate_vidu_s3_adapter_payload(payload_with_kv, expected_lineage=infer_pipe._adapter_lineage)
+
+    provider = get_model_family_provider("vidu-s3")
+    assert provider is not None
+    assert provider.validate_family_params({"kv_cache_quantization": "int8"}) == []
+    assert provider.validate_family_params({"kv_cache_quantization": "int4"}) == []
+    assert provider.validate_family_params({"kv_cache_quantization": "fp8"}) != []
+    assert provider.validate_family_params({"kv_cache_quantization": True}) != []
+
+    train_cfg = load_config("configs/vidu_s3/train_qlora_w4a8_disk_stream.toml")
+    train_cfg.model.params.family_params["kv_cache_quantization"] = "int8"
+    with pytest.raises(ValueError, match="inference-only"):
+        validate_runtime_compatibility(train_cfg, entrypoint="train")

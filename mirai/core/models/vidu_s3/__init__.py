@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 from .assets import ViduS3Assets
-from .backbone import CaptionEmbedding, ViduS3BackboneConfig, ViduS3KVCache, ViduS3MoEBackbone
+from .backbone import (
+    CaptionEmbedding,
+    QuantizedKVTensor,
+    ViduS3BackboneConfig,
+    ViduS3KVCache,
+    ViduS3MoEBackbone,
+    dequantize_kv_tensor,
+    quantize_kv_tensor,
+    quantize_vidu_s3_backbone_nvfp4,
+)
 from .checkpoints import (
     ViduS3CheckpointError,
     ViduS3CheckpointSpec,
@@ -14,8 +23,10 @@ from .checkpoints import (
     save_vidu_s3_checkpoint,
 )
 from .ops import (
+    GroupedNVFP4MLP,
     GroupedSignMagW4A8Linear,
     GroupInt8Linear,
+    NVFP4Linear,
     SignMagW4A8Linear,
     TP4EmulatedGroupedW4A8MLP,
     TP4EmulatedRouter,
@@ -48,9 +59,12 @@ from .vae import (
 __all__ = [
     "CaptionEmbedding",
     "GroupInt8Linear",
+    "GroupedNVFP4MLP",
     "GroupedSignMagW4A8Linear",
     "LatentUpscaler",
     "LightVAEDecoder",
+    "NVFP4Linear",
+    "QuantizedKVTensor",
     "RefinerBlock",
     "SignMagW4A8Linear",
     "TP4EmulatedGroupedW4A8MLP",
@@ -70,6 +84,7 @@ __all__ = [
     "Wan22VideoEncoder",
     "apply_rotary_emb_3d",
     "build_video_rope_freqs",
+    "dequantize_kv_tensor",
     "deshard_tp4_column",
     "deshard_tp4_expert_fc1",
     "deshard_tp4_expert_fc2",
@@ -83,6 +98,8 @@ __all__ = [
     "materialize_block_to_disk_shard",
     "pack_signmag_w4_planar_k128",
     "pad_video_frames_4k_plus_1",
+    "quantize_kv_tensor",
+    "quantize_vidu_s3_backbone_nvfp4",
     "save_vidu_s3_checkpoint",
     "trim_video_frames",
     "unpack_signmag_w4_planar_k128",

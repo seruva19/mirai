@@ -100,13 +100,21 @@ python scripts/infer.py \
   reference and caption KV states once; per-frame chunks reuse source KV across
   Euler steps and retain `sink_frames = 1` pinned frame plus a FIFO sliding
   window of `cache_frames - sink_frames = 6` frames with dynamic window RoPE.
+  Optional inference-only compression is controlled by
+  `family_params.kv_cache_quantization` (`"disabled"` default, `"int8"`, or
+  `"int4"`).
 - **Refiner (`--refine`):** 1-step `t = 0.5` 4-block FP32 `LatentUpscaler`
   (2x Conv3d + 2D pixel-shuffle + bilinear skip) followed by the 24-layer
   `GroupInt8Linear` windowed refiner (`hidden_size = 4096`, `ffn_hidden_size = 10880`,
   SwiGLU `21760`) over `[previous_lr, current_lr]` with high-resolution
   reference conditioning.
 - **Precision & residency:** Supports single-GPU TP4-emulated planar K128 W4A8
-  weights (FP32 accumulation across ranks) or unsharded BF16 weights.
+  weights (FP32 accumulation across ranks), unsharded BF16 weights, or
+  experimental frozen NVFP4 projections and grouped experts
+  (`family_params.gemm_backend = "nvfp4"`). NVFP4 requires a separately
+  converted NVFP4 backbone checkpoint (from a BF16 backbone via
+  `quantize_vidu_s3_backbone_nvfp4` and `save_vidu_s3_checkpoint`); the
+  published W4A8 checkpoint uses incompatible tensor keys.
   `memory.weight_residency_strategy = "stream_disk"` with
   `memory.stream_disk_direct_shards = true` streams read-only mmap slices
   directly from the published safetensors shards without duplicating per-block

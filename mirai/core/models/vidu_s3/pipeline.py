@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ from .qlora import (
     extract_vidu_s3_adapter_state,
     inject_vidu_s3_qlora,
     load_vidu_s3_adapter_state,
+    normalize_vidu_s3_lineage_architecture,
     parse_vidu_s3_adapter_lineage,
     remove_vidu_s3_qlora,
     set_vidu_s3_adapter_runtime,
@@ -64,6 +66,7 @@ VIDU_S3_ALLOWED_FAMILY_PARAMS = frozenset(
         "fps",
         "sink_frames",
         "cache_frames",
+        "kv_cache_quantization",
         "text_encoder_weight_quantization",
     }
 )
@@ -207,6 +210,7 @@ class ViduS3Pipeline(NativeVideoPipeline):
             attention_backend=self.attention_backend,
             sink_frames=self.options.get("sink_frames"),
             cache_frames=self.options.get("cache_frames"),
+            kv_cache_quantization=self.options.get("kv_cache_quantization"),
             stream_disk_dir=None if self._stream_disk_direct_shards else stream_dir,
             stream_disk_direct_shards=self._stream_disk_direct_shards,
             device="cpu",
@@ -271,6 +275,14 @@ class ViduS3Pipeline(NativeVideoPipeline):
         if sink is not None and cache is not None and int(sink) > int(cache):
             errors.append(
                 f"Vidu-S3 requires sink_frames ({sink}) <= cache_frames ({cache})."
+            )
+        kv_quant = self.options.get("kv_cache_quantization")
+        if kv_quant is not None and (
+            isinstance(kv_quant, bool)
+            or str(kv_quant).strip().lower() not in {"disabled", "int8", "int4"}
+        ):
+            errors.append(
+                "Vidu-S3 family_params.kv_cache_quantization must be 'disabled', 'int8', or 'int4'."
             )
         return errors
 
@@ -473,6 +485,11 @@ class ViduS3Pipeline(NativeVideoPipeline):
                 device=noisy_latents.device,
                 dtype=noisy_latents.dtype,
             )
+        if self.transformer.config.kv_cache_quantization != "disabled":
+            raise ValueError(
+                "Vidu-S3 family_params.kv_cache_quantization is inference-only and must be "
+                "'disabled' during training."
+            )
         if objective_mode == "euler_2step":
             return self.transformer.forward_causal_euler(
                 noisy_latents,
@@ -668,7 +685,12 @@ class ViduS3Pipeline(NativeVideoPipeline):
             "structure_sha256",
             "checkpoint_fingerprint",
         ):
-            if lineage.get(key) != expected_backbone[key]:
+            actual_val = (
+                normalize_vidu_s3_lineage_architecture(lineage.get(key))
+                if key == "architecture"
+                else lineage.get(key)
+            )
+            if actual_val != expected_backbone[key]:
                 raise ValueError(f"Vidu-S3 adapter lineage mismatch: {key}")
         spec = inject_vidu_s3_qlora(self.transformer, **candidate)
         try:
@@ -1313,8 +1335,18 @@ class ViduS3ModelFamilyProvider(ModelFamilyProvider):
         unknown = set(params) - VIDU_S3_ALLOWED_FAMILY_PARAMS
         if unknown:
             errors.append(f"Unknown Vidu-S3 family parameters: {', '.join(sorted(unknown))}.")
-        if "gemm_backend" in params and str(params["gemm_backend"]).lower() not in {"w4a8", "bf16"}:
-            errors.append("Vidu-S3 family_params.gemm_backend must be 'w4a8' or 'bf16'.")
+        if "gemm_backend" in params and (
+            isinstance(params["gemm_backend"], bool)
+            or str(params["gemm_backend"]).strip().lower() not in {"w4a8", "bf16", "nvfp4"}
+        ):
+            errors.append("Vidu-S3 family_params.gemm_backend must be 'w4a8', 'bf16', or 'nvfp4'.")
+        if "kv_cache_quantization" in params and (
+            isinstance(params["kv_cache_quantization"], bool)
+            or str(params["kv_cache_quantization"]).strip().lower() not in {"disabled", "int8", "int4"}
+        ):
+            errors.append(
+                "Vidu-S3 family_params.kv_cache_quantization must be 'disabled', 'int8', or 'int4'."
+            )
         if "refiner_gemm_backend" in params and str(params["refiner_gemm_backend"]).lower() not in {"int8", "bf16"}:
             errors.append("Vidu-S3 family_params.refiner_gemm_backend must be 'int8' or 'bf16'.")
         if "text_encoder_weight_quantization" in params:
@@ -1375,6 +1407,33 @@ class ViduS3ModelFamilyProvider(ModelFamilyProvider):
                     f"Vidu-S3 training with memory.weight_residency_strategy='{residency_strategy}' "
                     "requires training.gradient_checkpointing enabled so evicted W4A8/router blocks "
                     "do not remain pinned in autograd."
+                )
+            family_params = getattr(getattr(getattr(cfg, "model", None), "params", None), "family_params", None) or {}
+            raw_kv_quant = family_params.get("kv_cache_quantization")
+            if raw_kv_quant is None:
+                backbone_raw = family_params.get("backbone_path")
+                model_path_raw = getattr(getattr(cfg, "model", None), "path", None)
+                ckpt_dir = (
+                    Path(str(backbone_raw)).expanduser()
+                    if backbone_raw
+                    else (
+                        Path(str(model_path_raw)).expanduser() / "editing-pro/backbone/quantized"
+                        if model_path_raw
+                        else None
+                    )
+                )
+                if ckpt_dir is not None and (ckpt_dir / "config.json").is_file():
+                    try:
+                        ckpt_cfg = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+                        if isinstance(ckpt_cfg, Mapping):
+                            raw_kv_quant = ckpt_cfg.get("kv_cache_quantization")
+                    except (OSError, json.JSONDecodeError):
+                        pass
+            kv_quant = str(raw_kv_quant or "disabled").strip().lower()
+            if kv_quant != "disabled":
+                errors.append(
+                    "Vidu-S3 family_params.kv_cache_quantization is inference-only and must be "
+                    "'disabled' during training."
                 )
         if inference is not None and not exempt_inference_checks:
             task = str(getattr(inference, "task", VIDEO_TO_VIDEO) or VIDEO_TO_VIDEO).strip().lower()

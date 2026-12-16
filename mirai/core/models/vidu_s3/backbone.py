@@ -14,6 +14,8 @@ from torch.nn import functional as F
 from mirai.core.models.attention_backends import dispatch_attention
 
 from .ops import (
+    GroupedNVFP4MLP,
+    NVFP4Linear,
     SignMagW4A8Linear,
     TP4EmulatedGroupedW4A8MLP,
     TP4EmulatedRouter,
@@ -23,12 +25,80 @@ from .ops import (
     _route_assignments,
     _route_assignments_device,
     _triton_enabled,
+    normalize_nvfp4_scale_rule,
     pad_w4_shard_width,
 )
 from .rotary import apply_rotary_emb_3d, build_temporal_rope_phases, build_video_rope_phases
 
 KV = tuple[torch.Tensor, torch.Tensor]
 _ADALN_TIMESTEPS = (0.0, 0.75, 1.0)
+_KV_CACHE_QUANT_MODES = frozenset({"disabled", "int8", "int4"})
+
+
+@dataclass(frozen=True)
+class QuantizedKVTensor:
+    """Compact symmetric per-token-per-head quantized KV tensor."""
+
+    data: torch.Tensor
+    scale: torch.Tensor
+    dtype: torch.dtype
+    bits: int
+    last_dim: int
+
+    @property
+    def nbytes(self) -> int:
+        return (
+            self.data.numel() * self.data.element_size()
+            + self.scale.numel() * self.scale.element_size()
+        )
+
+
+_StoredKV = tuple[torch.Tensor, torch.Tensor] | tuple[QuantizedKVTensor, QuantizedKVTensor]
+
+
+def quantize_kv_tensor(tensor: torch.Tensor, bits: int) -> QuantizedKVTensor:
+    """Quantize a KV tensor along its head dimension using symmetric int8 or packed int4."""
+    if bits not in {4, 8}:
+        raise ValueError(f"KV cache quantization bits must be 4 or 8; got {bits}.")
+    if tensor.ndim < 1 or tensor.shape[-1] == 0:
+        raise ValueError("KV cache quantization requires a non-empty head dimension.")
+    last_dim = int(tensor.shape[-1])
+    if tensor.numel() == 0:
+        if bits == 8:
+            data = torch.empty(tensor.shape, dtype=torch.int8, device=tensor.device)
+        else:
+            packed_dim = (last_dim + 1) // 2
+            data = torch.empty((*tensor.shape[:-1], packed_dim), dtype=torch.uint8, device=tensor.device)
+        scale = torch.empty((*tensor.shape[:-1], 1), dtype=torch.float32, device=tensor.device)
+        return QuantizedKVTensor(data=data, scale=scale, dtype=tensor.dtype, bits=bits, last_dim=last_dim)
+    fp32 = tensor.detach().float()
+    amax = fp32.abs().amax(dim=-1, keepdim=True)
+    if bits == 8:
+        scale = (amax / 127.0).clamp_min(1e-8).contiguous()
+        q = torch.round(fp32 / scale).clamp(-127.0, 127.0).to(torch.int8).contiguous()
+        return QuantizedKVTensor(data=q, scale=scale, dtype=tensor.dtype, bits=8, last_dim=last_dim)
+    scale = (amax / 7.0).clamp_min(1e-8).contiguous()
+    q = torch.round(fp32 / scale).clamp(-7.0, 7.0).to(torch.int16) + 8
+    if last_dim % 2:
+        q = F.pad(q, (0, 1), value=8)
+    packed = ((q[..., 0::2] & 0x0F) | ((q[..., 1::2] & 0x0F) << 4)).to(torch.uint8).contiguous()
+    return QuantizedKVTensor(data=packed, scale=scale, dtype=tensor.dtype, bits=4, last_dim=last_dim)
+
+
+def dequantize_kv_tensor(value: QuantizedKVTensor) -> torch.Tensor:
+    """Restore a QuantizedKVTensor to its original floating-point dtype."""
+    if value.data.numel() == 0:
+        return torch.empty(
+            (*value.data.shape[:-1], value.last_dim), dtype=value.dtype, device=value.data.device
+        )
+    if value.bits == 8:
+        return (value.data.float() * value.scale).to(value.dtype)
+    if value.bits == 4:
+        lo = (value.data & 0x0F).to(torch.int8) - 8
+        hi = ((value.data >> 4) & 0x0F).to(torch.int8) - 8
+        unpacked = torch.stack((lo, hi), dim=-1).flatten(-2)[..., : value.last_dim]
+        return (unpacked.float() * value.scale).to(value.dtype)
+    raise ValueError(f"Unsupported QuantizedKVTensor bit width: {value.bits}.")
 
 
 @dataclass
@@ -46,8 +116,10 @@ class ViduS3BackboneConfig:
     patch_size: tuple[int, int, int] = (1, 1, 1)
     tp_size: int = 4
     gemm_backend: str = "w4a8"
+    nvfp4_scale_rule: str = "standard"
     sink_frames: int = 1
     cache_frames: int = 7
+    kv_cache_quantization: str = "disabled"
     euler_timesteps: tuple[float, ...] = (1.0, 0.75, 0.0)
     attention_backend: str = "auto"
     router_hidden: int | None = None
@@ -67,8 +139,23 @@ class ViduS3BackboneConfig:
             self.head_dim = self.hidden_size // self.num_heads
         if self.num_heads * self.head_dim != self.hidden_size or self.head_dim % 2:
             raise ValueError("Expected an even head_dim and hidden_size = num_heads * head_dim")
-        if self.gemm_backend not in {"bf16", "w4a8"}:
-            raise ValueError("Expected a bf16 or w4a8 GEMM backend")
+        self.gemm_backend = str(self.gemm_backend).strip().lower()
+        if self.gemm_backend not in {"bf16", "w4a8", "nvfp4"}:
+            raise ValueError("Expected a bf16, w4a8, or nvfp4 GEMM backend")
+        self.nvfp4_scale_rule = normalize_nvfp4_scale_rule(self.nvfp4_scale_rule)
+        self.kv_cache_quantization = str(self.kv_cache_quantization or "disabled").strip().lower()
+        if self.kv_cache_quantization not in _KV_CACHE_QUANT_MODES:
+            raise ValueError("Expected kv_cache_quantization in {'disabled', 'int8', 'int4'}")
+        if self.gemm_backend == "nvfp4" and any(
+            dim % 16
+            for dim in (
+                self.hidden_size,
+                self.dense_ffn_dim,
+                self.condition_ffn_hidden_size,
+                self.expert_hidden_dim,
+            )
+        ):
+            raise ValueError("NVFP4 backend requires hidden and FFN dimensions divisible by 16")
         if self.tp_size < 1 or self.gemm_backend == "w4a8" and self.num_heads % self.tp_size:
             raise ValueError("Quantized attention requires evenly distributed heads across ranks")
         if self.router_hidden is None:
@@ -86,20 +173,114 @@ class ViduS3BackboneConfig:
 class ViduS3KVCache:
     """Static per-layer context plus committed video frames, in chronological order."""
 
-    def __init__(self, num_layers: int, sink_frames: int = 1, cache_frames: int = 7):
+    def __init__(
+        self,
+        num_layers: int,
+        sink_frames: int = 1,
+        cache_frames: int = 7,
+        *,
+        quantization: str = "disabled",
+    ):
         if num_layers < 1 or not 0 <= sink_frames <= cache_frames:
             raise ValueError("Invalid cache layer count or frame limits")
+        resolved_quant = str(quantization or "disabled").strip().lower()
+        if resolved_quant not in _KV_CACHE_QUANT_MODES:
+            raise ValueError("Expected KV cache quantization in {'disabled', 'int8', 'int4'}")
         self.sink_frames = sink_frames
         self.cache_frames = cache_frames
-        self.reference_kv: list[KV | None] = [None] * num_layers
-        self.caption_kv: list[KV | None] = [None] * num_layers
-        self.history: list[list[KV]] = [[] for _ in range(num_layers)]
+        self.quantization = resolved_quant
+        self._quant_bits = 8 if resolved_quant == "int8" else (4 if resolved_quant == "int4" else 0)
+        self.reference_kv: list[_StoredKV | None] = [None] * num_layers
+        self.caption_kv: list[_StoredKV | None] = [None] * num_layers
+        self.history: list[list[_StoredKV]] = [[] for _ in range(num_layers)]
         self._frame_ids: list[list[int]] = [[] for _ in range(num_layers)]
         self._last_frame_ids = [-1] * num_layers
         self._evictions = [0] * num_layers
         self._prefilled = False
         self._source_frame: int | None = None
-        self._source_kv: list[KV] = []
+        self._source_kv: list[_StoredKV] = []
+
+    def _pack_kv(self, k: torch.Tensor, v: torch.Tensor, *, detach: bool = True) -> _StoredKV:
+        if self._quant_bits:
+            if not detach:
+                raise ValueError(
+                    "Quantized KV cache is inference-only and cannot preserve autograd graphs"
+                )
+            return (quantize_kv_tensor(k, self._quant_bits), quantize_kv_tensor(v, self._quant_bits))
+        k_stored = k.detach().contiguous() if detach else k.contiguous()
+        v_stored = (v.detach() if detach else v).clone(memory_format=torch.contiguous_format)
+        return (k_stored, v_stored)
+
+    @staticmethod
+    def _unpack_kv(entry: _StoredKV) -> KV:
+        k, v = entry
+        if isinstance(k, QuantizedKVTensor):
+            return (dequantize_kv_tensor(k), dequantize_kv_tensor(v))
+        return (k, v)
+
+    @staticmethod
+    def _entry_nbytes(entry: _StoredKV) -> int:
+        k, v = entry
+        if isinstance(k, QuantizedKVTensor):
+            return k.nbytes + v.nbytes
+        return k.numel() * k.element_size() + v.numel() * v.element_size()
+
+    def kv_memory_bytes(self) -> int:
+        total = 0
+        for slot in self.reference_kv:
+            if slot is not None:
+                total += self._entry_nbytes(slot)
+        for slot in self.caption_kv:
+            if slot is not None:
+                total += self._entry_nbytes(slot)
+        for layer_frames in self.history:
+            for slot in layer_frames:
+                total += self._entry_nbytes(slot)
+        for slot in self._source_kv:
+            total += self._entry_nbytes(slot)
+        return total
+
+    def set_static_kv(
+        self,
+        layer_idx: int,
+        reference_kv: KV | None,
+        caption_kv: KV | None,
+    ) -> None:
+        self.reference_kv[layer_idx] = (
+            None if reference_kv is None else self._pack_kv(*reference_kv, detach=True)
+        )
+        self.caption_kv[layer_idx] = (
+            None if caption_kv is None else self._pack_kv(*caption_kv, detach=True)
+        )
+
+    def get_static_kv(self, layer_idx: int) -> list[KV]:
+        result: list[KV] = []
+        for slot in (self.reference_kv[layer_idx], self.caption_kv[layer_idx]):
+            if slot is not None:
+                result.append(self._unpack_kv(slot))
+        return result
+
+    def set_source_kv(self, frame_index: int, source_kvs: Sequence[KV]) -> None:
+        self._source_frame = frame_index
+        if self._quant_bits:
+            self._source_kv = [self._pack_kv(*kv, detach=True) for kv in source_kvs]
+        else:
+            self._source_kv = list(source_kvs)
+
+    def clear_source_kv(self) -> None:
+        self._source_frame = None
+        self._source_kv = []
+
+    def get_source_kv(self, layer_idx: int) -> KV | None:
+        if layer_idx >= len(self._source_kv):
+            return None
+        return self._unpack_kv(self._source_kv[layer_idx])
+
+    def get_history_kv(self, layer_idx: int, start: int = 0, stop: int | None = None) -> list[KV]:
+        entries = self.history[layer_idx][start:stop]
+        if not self._quant_bits:
+            return list(entries)  # type: ignore[arg-type]
+        return [self._unpack_kv(entry) for entry in entries]
 
     @property
     def eviction_count(self) -> int:
@@ -126,12 +307,11 @@ class ViduS3KVCache:
         index = previous + 1 if frame_index is None else frame_index
         if index <= previous:
             raise ValueError("Frame commits must be strictly chronological")
+        stored = self._pack_kv(k, v, detach=detach)
         self._last_frame_ids[layer_idx] = index
         frames = self.history[layer_idx]
         indices = self._frame_ids[layer_idx]
-        k_stored = k.detach().contiguous() if detach else k.contiguous()
-        v_stored = (v.detach() if detach else v).clone(memory_format=torch.contiguous_format)
-        frames.append((k_stored, v_stored))
+        frames.append(stored)
         indices.append(index)
         if len(frames) > self.cache_frames:
             del frames[self.sink_frames]
@@ -257,6 +437,13 @@ class _DenseMLP(nn.Module):
             def linear(in_features, out_features):
                 if config.gemm_backend == "w4a8":
                     return SignMagW4A8Linear(in_features, out_features, device=device)
+                if config.gemm_backend == "nvfp4":
+                    return NVFP4Linear(
+                        in_features,
+                        out_features,
+                        nvfp4_scale_rule=config.nvfp4_scale_rule,
+                        device=device,
+                    )
                 return nn.Linear(in_features, out_features, bias=False, device=device, dtype=dtype)
 
             self.linear_fc1 = linear(hidden, width)
@@ -356,6 +543,20 @@ class _VideoSelfAttention(nn.Module):
             self.x_proj = SignMagW4A8Linear(hidden, hidden, device=device)
             if update_caption:
                 self.c_proj = SignMagW4A8Linear(hidden, hidden, device=device)
+        elif config.gemm_backend == "nvfp4":
+            self.x_qkv = NVFP4Linear(
+                hidden, 3 * hidden, nvfp4_scale_rule=config.nvfp4_scale_rule, device=device
+            )
+            self.c_qkv = NVFP4Linear(
+                hidden, 3 * hidden, nvfp4_scale_rule=config.nvfp4_scale_rule, device=device
+            )
+            self.x_proj = NVFP4Linear(
+                hidden, hidden, nvfp4_scale_rule=config.nvfp4_scale_rule, device=device
+            )
+            if update_caption:
+                self.c_proj = NVFP4Linear(
+                    hidden, hidden, nvfp4_scale_rule=config.nvfp4_scale_rule, device=device
+                )
         else:
             self.x_qkv = nn.Linear(hidden, 3 * hidden, bias=False, device=device, dtype=dtype)
             self.c_qkv = nn.Linear(hidden, 3 * hidden, bias=False, device=device, dtype=dtype)
@@ -383,6 +584,14 @@ class _MoEMLP(nn.Module):
         if config.gemm_backend == "w4a8":
             self.experts = TP4EmulatedGroupedW4A8MLP(
                 hidden, config.expert_hidden_dim, config.num_experts, config.tp_size, device=device
+            )
+        elif config.gemm_backend == "nvfp4":
+            self.experts = GroupedNVFP4MLP(
+                hidden,
+                config.expert_hidden_dim,
+                config.num_experts,
+                nvfp4_scale_rule=config.nvfp4_scale_rule,
+                device=device,
             )
         else:
             self.experts = _FloatExperts(config, device=device, dtype=dtype)
@@ -770,6 +979,10 @@ class ViduS3MoEBackbone(nn.Module):
     ):
         if not cache._prefilled or len(cache.history) != self.config.num_layers:
             raise ValueError("Chunk execution requires a cache prefilled for this layer count")
+        if cache.quantization != "disabled":
+            raise ValueError(
+                "Quantized KV cache is inference-only and cannot be used in differentiable chunk execution"
+            )
         if self.config.patch_size[0] != 1 or target_latent.shape[-3] != 1:
             raise ValueError(
                 "Causal editing requires one latent frame per temporal patch and chunk"
@@ -868,6 +1081,10 @@ class ViduS3MoEBackbone(nn.Module):
         if self.config.patch_size[0] != 1:
             raise ValueError("Causal editing requires patch_size[0] == 1")
         cfg = self.config
+        if cfg.kv_cache_quantization != "disabled":
+            raise ValueError(
+                "Quantized KV cache is inference-only and cannot be used in differentiable causal Euler training"
+            )
         cache = ViduS3KVCache(cfg.num_layers, cfg.sink_frames, cfg.cache_frames)
         checkpoint_blocks = self.gradient_checkpointing and torch.is_grad_enabled()
         caption = self.c_embed(caption_embeds)
@@ -933,7 +1150,12 @@ class ViduS3MoEBackbone(nn.Module):
     ) -> ViduS3KVCache:
         cfg = self.config
         if cache is None:
-            cache = ViduS3KVCache(cfg.num_layers, cfg.sink_frames, cfg.cache_frames)
+            cache = ViduS3KVCache(
+                cfg.num_layers,
+                cfg.sink_frames,
+                cfg.cache_frames,
+                quantization=cfg.kv_cache_quantization,
+            )
         if (
             len(cache.history) != cfg.num_layers
             or cache._prefilled
@@ -952,7 +1174,6 @@ class ViduS3MoEBackbone(nn.Module):
         segment = build_temporal_rope_phases(
             2, 1, cfg.head_dim, caption.device, dtype=caption.dtype
         )
-        references, captions = [], []
         for i, block in enumerate(self.vidu_blocks):
             refs, caption, reference_kv, caption_kv = block(
                 refs,
@@ -963,10 +1184,7 @@ class ViduS3MoEBackbone(nn.Module):
                 update_context=i + 1 < cfg.num_layers,
                 table_index=self.timestep_embed.table_index(0.0),
             )
-            references.append(tuple(x.contiguous() for x in reference_kv))
-            captions.append(tuple(x.contiguous() for x in caption_kv))
-        cache.reference_kv[:] = references
-        cache.caption_kv[:] = captions
+            cache.set_static_kv(i, reference_kv, caption_kv)
         cache._prefilled = True
         return cache
 
@@ -1000,12 +1218,12 @@ class ViduS3MoEBackbone(nn.Module):
         )
         pending, source_kvs = [], []
         for i, block in enumerate(self.vidu_blocks):
-            history = cache.history[i][:rolling_start]
-            rolling = cache.history[i][rolling_start:]
+            history = cache.get_history_kv(i, 0, rolling_start)
+            rolling = cache.get_history_kv(i, rolling_start)
             if rolling:
                 keys, values = (torch.cat(parts, dim=1) for parts in zip(*rolling))
                 history.append((apply_rotary_emb_3d(keys, window), values))
-            static = [kv for kv in (cache.reference_kv[i], cache.caption_kv[i]) if kv is not None]
+            static = cache.get_static_kv(i)
             x, current, source, source_kv = block(
                 x,
                 condition,
@@ -1015,7 +1233,7 @@ class ViduS3MoEBackbone(nn.Module):
                 table_index=table_index,
                 source=source,
                 source_segment=segment,
-                source_kv=cache._source_kv[i] if reuse_source else None,
+                source_kv=cache.get_source_kv(i) if reuse_source else None,
                 clean_condition=clean,
                 clean_table_index=clean_index,
                 cache_rotated=frame_index < cache.sink_frames,
@@ -1026,11 +1244,11 @@ class ViduS3MoEBackbone(nn.Module):
                 pending.append(current)
         output = self._unpatch(x, grid, condition, target_latent.dtype, table_index)
         for i, (k, v) in enumerate(pending):
-            cache.commit_frame(i, k, v, frame_index=frame_index, detach=False)
+            cache.commit_frame(i, k, v, frame_index=frame_index, detach=True)
         if commit_kv:
-            cache._source_frame, cache._source_kv = None, []
+            cache.clear_source_kv()
         elif source_latent is not None:
-            cache._source_frame, cache._source_kv = frame_index, source_kvs
+            cache.set_source_kv(frame_index, source_kvs)
         return output
 
     @torch.no_grad()
@@ -1072,3 +1290,95 @@ class ViduS3MoEBackbone(nn.Module):
                 source = None
             frames.append(target)
         return torch.cat(frames, dim=2)
+
+
+@torch.no_grad()
+def quantize_vidu_s3_backbone_nvfp4(
+    backbone: ViduS3MoEBackbone,
+    *,
+    nvfp4_scale_rule: str = "standard",
+) -> ViduS3MoEBackbone:
+    """Convert a floating-point ViduS3MoEBackbone into an equivalent NVFP4 backbone."""
+    if backbone.config.gemm_backend != "bf16":
+        raise ValueError("quantize_vidu_s3_backbone_nvfp4 requires a gemm_backend='bf16' source backbone")
+    resolved_scale_rule = normalize_nvfp4_scale_rule(nvfp4_scale_rule)
+    src_cfg = backbone.config
+    nvfp4_cfg = ViduS3BackboneConfig(
+        hidden_size=src_cfg.hidden_size,
+        num_heads=src_cfg.num_heads,
+        head_dim=src_cfg.head_dim,
+        num_layers=src_cfg.num_layers,
+        dense_ffn_dim=src_cfg.dense_ffn_dim,
+        num_experts=src_cfg.num_experts,
+        top_k=src_cfg.top_k,
+        expert_hidden_dim=src_cfg.expert_hidden_dim,
+        caption_dim=src_cfg.caption_dim,
+        latent_channels=src_cfg.latent_channels,
+        patch_size=src_cfg.patch_size,
+        tp_size=src_cfg.tp_size,
+        gemm_backend="nvfp4",
+        nvfp4_scale_rule=resolved_scale_rule,
+        sink_frames=src_cfg.sink_frames,
+        cache_frames=src_cfg.cache_frames,
+        kv_cache_quantization=src_cfg.kv_cache_quantization,
+        euler_timesteps=src_cfg.euler_timesteps,
+        attention_backend=src_cfg.attention_backend,
+        router_hidden=src_cfg.router_hidden,
+        condition_ffn_hidden_size=src_cfg.condition_ffn_hidden_size,
+        caption_length=src_cfg.caption_length,
+    )
+    ref_param = backbone.patch_embed[0].weight
+    target = ViduS3MoEBackbone(nvfp4_cfg, device=ref_param.device, dtype=ref_param.dtype)
+    target.patch_embed.load_state_dict(backbone.patch_embed.state_dict())
+    target.c_embed.load_state_dict(backbone.c_embed.state_dict())
+    target.timestep_embed.load_state_dict(backbone.timestep_embed.state_dict())
+    target.final_layer.load_state_dict(backbone.final_layer.state_dict())
+    for dst_block, src_block in zip(target.vidu_blocks, backbone.vidu_blocks):
+        dst_block.x_adamod.load_state_dict(src_block.x_adamod.state_dict())
+        dst_block.c_adamod.load_state_dict(src_block.c_adamod.state_dict())
+        for norm_name in ("q_layernorm", "k_layernorm", "c_q_layernorm", "c_k_layernorm"):
+            getattr(dst_block.self_attention, norm_name).load_state_dict(
+                getattr(src_block.self_attention, norm_name).state_dict()
+            )
+        for proj_name in ("x_qkv", "c_qkv", "x_proj", "c_proj"):
+            if hasattr(src_block.self_attention, proj_name):
+                src_linear = getattr(src_block.self_attention, proj_name)
+                setattr(
+                    dst_block.self_attention,
+                    proj_name,
+                    NVFP4Linear.from_float(
+                        src_linear.weight, src_linear.bias, nvfp4_scale_rule=nvfp4_scale_rule
+                    ),
+                )
+        if hasattr(src_block, "c_mlp"):
+            dst_block.c_mlp.linear_fc1 = NVFP4Linear.from_float(
+                src_block.c_mlp.linear_fc1.weight,
+                src_block.c_mlp.linear_fc1.bias,
+                nvfp4_scale_rule=nvfp4_scale_rule,
+            )
+            dst_block.c_mlp.linear_fc2 = NVFP4Linear.from_float(
+                src_block.c_mlp.linear_fc2.weight,
+                src_block.c_mlp.linear_fc2.bias,
+                nvfp4_scale_rule=nvfp4_scale_rule,
+            )
+        if isinstance(src_block.x_mlp, _DenseMLP):
+            dst_block.x_mlp.linear_fc1 = NVFP4Linear.from_float(
+                src_block.x_mlp.linear_fc1.weight,
+                src_block.x_mlp.linear_fc1.bias,
+                nvfp4_scale_rule=nvfp4_scale_rule,
+            )
+            dst_block.x_mlp.linear_fc2 = NVFP4Linear.from_float(
+                src_block.x_mlp.linear_fc2.weight,
+                src_block.x_mlp.linear_fc2.bias,
+                nvfp4_scale_rule=nvfp4_scale_rule,
+            )
+        else:
+            dst_block.x_mlp.router.load_state_dict(src_block.x_mlp.router.state_dict())
+            dst_block.x_mlp.experts = GroupedNVFP4MLP.from_float(
+                src_block.x_mlp.experts.fc1,
+                src_block.x_mlp.experts.fc2,
+                nvfp4_scale_rule=nvfp4_scale_rule,
+            )
+    target.requires_grad_(False)
+    target.train(backbone.training)
+    return target
