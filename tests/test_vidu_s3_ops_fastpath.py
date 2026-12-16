@@ -466,7 +466,7 @@ def test_cuda_grouped_tp4_merged_matches_reference(cuda_device, shared_smooth):
     rng = torch.Generator().manual_seed(311 if shared_smooth else 317)
     mlp = ops.TP4EmulatedGroupedW4A8MLP(
         hidden_size=256,
-        intermediate_size=512,
+        expert_hidden_dim=512,
         num_experts=8,
         tp_size=4,
     )

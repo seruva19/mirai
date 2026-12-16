@@ -382,7 +382,7 @@ def test_cuda_fused_mhc_and_qk_rope_parity():
         q_raw, k_raw, _ = torch.split(qkv, [8 * 128, 2 * 128, 2 * 128], dim=1)
         q = q_raw.view(num_tokens, 8, 128)
         k = k_raw.view(num_tokens, 2, 128)
-        rope = torch.randn(1, num_tokens, 1, ro_dim, generator=rng, dtype=torch.float32).to(device)
+        rope = torch.randn(1, num_tokens, ro_dim, generator=rng, dtype=torch.float32).to(device)
         sin_e, cos_e = rope.tensor_split(2, -1)
         with torch.no_grad():
             q_ref = apply_rotary_emb_torch(
