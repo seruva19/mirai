@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any, Iterable
 
@@ -13,6 +13,16 @@ from mirai.core.moe.runtime.gemm import (
 )
 from mirai.core.moe.runtime.kernels import normalize_moe_kernel_backend
 from mirai.core.moe.runtime.routed_gemm import normalize_routed_gemm_mode
+
+
+def validate_cache_hysteresis(ratio: float, margin: float, policy: str, capacity_gib: float) -> None:
+    for name, value, minimum in (("ratio", ratio, 1.0), ("margin", margin, 0.0)):
+        if type(value) not in (int, float) or not math.isfinite(value) or value < minimum:
+            raise ValueError(f"memory.expert_device_cache_hysteresis_{name} must be finite and >= {minimum}.")
+    if ratio > 1 or margin > 0:
+        if (policy not in {"routing_frequency", "oled_temporal", "mira_hot_stage"}
+                or not math.isfinite(capacity_gib) or capacity_gib < 1 / (1 << 30)):
+            raise ValueError("Cache hysteresis requires a positive cache and score-based admission.")
 
 
 MOE_DISPATCH_MODES = ("vectorized", "legacy", "triton", "triton_persistent")
@@ -242,6 +252,8 @@ class MoEOptimizationPolicy:
     expert_dequant_chunk_size: int = 0
     expert_device_cache_gib: float = 0.0
     expert_device_cache_policy: str = "lru"
+    expert_device_cache_hysteresis_ratio: float = field(default=1.0, kw_only=True)
+    expert_device_cache_hysteresis_margin: float = field(default=0.0, kw_only=True)
     expert_device_cache_hot_fraction: float = 0.5
     expert_device_cache_cost_profile_path: str = ""
     expert_cpu_offload_policy: str = "static_tokens"
@@ -377,6 +389,10 @@ class MoEOptimizationPolicy:
         chunk = int(self.expert_dequant_chunk_size)
         device_cache_gib = float(self.expert_device_cache_gib)
         device_cache_policy = str(self.expert_device_cache_policy).strip().lower()
+        validate_cache_hysteresis(
+            self.expert_device_cache_hysteresis_ratio, self.expert_device_cache_hysteresis_margin,
+            device_cache_policy, device_cache_gib,
+        )
         hot_fraction = float(self.expert_device_cache_hot_fraction)
         cost_profile_path = str(self.expert_device_cache_cost_profile_path).strip()
         cpu_offload_policy = str(self.expert_cpu_offload_policy).strip().lower()
@@ -538,6 +554,8 @@ class MoEOptimizationPolicy:
             expert_device_cache_policy=getattr(
                 memory, "expert_device_cache_policy", "lru"
             ),
+            expert_device_cache_hysteresis_ratio=getattr(memory, "expert_device_cache_hysteresis_ratio", 1.0),
+            expert_device_cache_hysteresis_margin=getattr(memory, "expert_device_cache_hysteresis_margin", 0.0),
             expert_device_cache_hot_fraction=float(getattr(memory, "expert_device_cache_hot_fraction", 0.5)),
             expert_device_cache_cost_profile_path=getattr(memory, "expert_device_cache_cost_profile_path", ""),
             expert_cpu_offload_policy=getattr(memory, "expert_cpu_offload_policy", "static_tokens"),

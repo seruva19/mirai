@@ -2859,6 +2859,30 @@ cache hit rate, latency, peak VRAM and peak host RAM
 ([`expert_feature_cache.py`](mirai/core/moe/runtime/expert_feature_cache.py),
 [`temporal_expert_cache.py`](mirai/core/moe/runtime/temporal_expert_cache.py)).
 
+### `temporal_expert_lookahead_layers`
+
+- **Type:** int
+- **Default:** `1`
+- **Allowed / range:** `1`, `2`
+
+`1` keeps branch-wide previous-visit ranking at branch entry. Experimental
+`2` requires `memory.expert_device_cache_policy="oled_temporal"`, sequential
+text-to-video inference and disabled weight residency. It excludes learned,
+speculative and CECAR predictors, expert miss recovery, sparse cache coupling
+and MoE token chunking. It uses
+the preceding step of the same CFG branch to stage the first two expert
+layers at entry, then the next two in execution order. Nearer projections
+take priority within the device-cache byte capacity. Each scheduling call
+queues up to 64 new projection transfers. Resident rows use no transfer slots.
+Read-ahead protects the current layer until the next visit or branch exit.
+Only consumed rows lose speculative status. Unused rows retire after protection
+ends and outstanding transfers and readers finish.
+A packed ring transfers admitted rows to the cache at their predicted
+distance. Dispatch requests only missing rows for each projection. Branch
+exit cancels outstanding lookahead at both distances.
+Compare both settings at fixed seed, geometry and capacity, checking output
+parity, weight hits, latency and peak device and host memory.
+
 ### `temporal_expert_cpu_max_misses`
 
 - **Type:** int
@@ -6775,6 +6799,45 @@ ragged intermediate-width layouts are unsupported.
 Compare identical seeds and geometry with `lru` and `oled_temporal`, recording
 output parity, transferred bytes, hit rate, latency, peak VRAM and host RAM.
 
+### `expert_device_cache_hysteresis_ratio`
+
+- **Type:** float
+- **Default:** `1.0`
+- **Allowed / range:** finite, at least `1.0`
+
+Experimental multiplier on each victim's score. A positive cache and
+`routing_frequency`, `oled_temporal` or `mira_hot_stage` are required for
+nondefault thresholds. Both defaults preserve the policy's native tie rules.
+
+### `expert_device_cache_hysteresis_margin`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** finite, nonnegative
+
+Additive threshold in policy units (observations, predicted tokens or savings
+per byte). With either threshold enabled, admission requires a score strictly
+above `ratio * victim_score + margin` for every displaced row, including
+across lookahead layers. L+2 cannot displace L+1. With default thresholds,
+L+1 takes precedence over L+2 regardless of token counts. With hysteresis,
+L+1 must also clear the threshold using predicted tokens for both rows.
+Scoring covers predicted rows independently of the transfer limit. The cache
+reserves metadata for predicted residents first, then for the highest-ranked
+remaining candidates, up to 4,096 rows by default. Scheduling fails explicitly
+if predicted residents alone exceed this metadata capacity.
+The current layer remains protected during budget lending. For example,
+compare ratio `1.25` and margin `4` against defaults on identical route traces,
+checking output parity, evictions, transferred bytes, latency and peak memory.
+
+The explicit `cache.lend_vram_budget(owner, lend_bytes, planner=planner,
+cache_reservation="expert_device_cache")` context temporarily reduces effective
+capacity. Route overlapping loans through the same cache, planner and
+reservation. The base `capacity_bytes` stays fixed. Exit restores budget
+without refilling evicted rows. Cache snapshots always include
+`effective_capacity_bytes`, `lent_bytes`, `active_lends`, `lend_count`,
+`hysteresis_ratio`, `hysteresis_margin` and `hysteresis_rejections`, including
+when thresholds are at their defaults and no loans are active.
+
 ### `expert_device_cache_hot_fraction`
 
 - **Type:** float
@@ -7780,7 +7843,7 @@ order can differ. The extra registers can outweigh the saved memory traffic.
 - **Default:** `0`
 - **Allowed / range:** `0..16`
 
-Bounded asynchronous request slots for canonical packed expert weights. `0` preserves the established disk or RAM demand path without allocating a ring or emitting prefetch telemetry. A positive depth submits the exact `w1`/`w3`/`w2` fields for the current routed expert chunk, keeps at most `depth` transfers active, queues at most `4 × depth` identities without allocating their payloads, deduplicates identical requests, and consumes them through the established device-transfer result. Packed export and import reject provider layouts that do not use this canonical SwiGLU tensor schema. Disk mode composes with staged or GDS transport. Pageable `ram` preload gathers fields into `depth` reusable contiguous host slots and issues one side-stream H2D per field; slots are reused only after their copy event completes and page locking stays inside the residual `max_pinned_host_gib` budget. `pinned` preload directly coalesces contiguous expert runs; fully fragmented requests bypass prefetch and preserve the per-expert transfer path. Preloaded H2D is enqueued inline to avoid worker-thread overhead. This is exact schedule-aware prefetch, not predicted routing, and creates no artifact writes or SSD cache.
+Bounded asynchronous request slots for canonical packed expert weights. `0` preserves the established disk or RAM demand path without allocating a ring or emitting prefetch telemetry. A positive depth submits the exact `w1`/`w3`/`w2` fields for the current routed expert chunk, keeps at most `depth` transfers active, queues at most `4 × depth` identities without allocating their payloads, deduplicates identical requests, and consumes them through the established device-transfer result. Packed export and import reject provider layouts that do not use this canonical SwiGLU tensor schema. Disk mode composes with staged or GDS transport. Pageable `ram` preload gathers fields into `depth` reusable contiguous host slots and issues one side-stream H2D per field; slots are reused only after their copy event completes and page locking stays inside the residual `max_pinned_host_gib` budget. `pinned` preload directly coalesces contiguous expert runs; fully fragmented requests bypass prefetch and preserve the per-expert transfer path. Preloaded H2D is enqueued inline to avoid worker-thread overhead. With two-layer temporal lookahead, the ring also serves predictions admitted by the device cache. Demand fetches only missing rows. Neither path writes artifacts or creates an SSD cache.
 
 ### `packed_stream_backward_oracle_depth`
 

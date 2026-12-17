@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .packed_stream_prefetch import PackedCudaTransfer, PackedStreamPrefetchHost
-from .packed_stream_prefetch import PackedStreamPrefetchRing
+from .packed_stream_prefetch import PackedStreamPrefetchRing, _SpeculativeClaim
 
 try:
     import torch
@@ -246,11 +246,14 @@ class PrefetchedPreloadedPackedTensorMapping(
         device: Any,
         dtype: Any | None = None,
         lookahead: bool = False,
+        lookahead_distance: int | None = None,
+        claim: _SpeculativeClaim | None = None,
     ) -> bool:
         requested = self._normalize_indices(str(key), indices)
         target = torch.device(device)
         return PackedStreamPrefetchHost.prefetch_slices_to_device(
-            self, str(key), requested, device=target, dtype=dtype, lookahead=lookahead
+            self, str(key), requested, device=target, dtype=dtype, lookahead=lookahead,
+            lookahead_distance=lookahead_distance, claim=claim,
         )
 
     def get_slices_to_device(
@@ -260,11 +263,12 @@ class PrefetchedPreloadedPackedTensorMapping(
         *,
         device: Any,
         dtype: Any | None = None,
+        claim: _SpeculativeClaim | None = None,
     ) -> Any:
         requested = self._normalize_indices(str(key), indices)
         target = torch.device(device)
         return PackedStreamPrefetchHost.get_slices_to_device(
-            self, str(key), requested, device=target, dtype=dtype
+            self, str(key), requested, device=target, dtype=dtype, claim=claim
         )
 
     def _get_slices_to_device_now(

@@ -5103,6 +5103,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             warmup_pruning=use_pruning,
             version_module=self.transformer if use_pruning else None,
             route_history=not use_learned,
+            lookahead_layers=getattr(inference, "temporal_expert_lookahead_layers", 1),
             tier_profile_path=policy.expert_device_cache_cost_profile_path,
         )
         learned_run = None
@@ -5714,6 +5715,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         self._expert_device_cache = ExpertDeviceCache(
             int(policy.expert_device_cache_gib * (1024**3)),
             admission_policy=policy.expert_device_cache_policy,
+            hysteresis_ratio=policy.expert_device_cache_hysteresis_ratio,
+            hysteresis_margin=policy.expert_device_cache_hysteresis_margin,
             hot_fraction=policy.expert_device_cache_hot_fraction,
         )
         self._device_residency_planner.replace(

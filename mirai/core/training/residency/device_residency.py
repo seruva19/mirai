@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import RLock
-from typing import Mapping
+from typing import Iterator, Mapping
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,8 @@ class DeviceResidencyPlanner:
         self._reservations: dict[str, int] = {}
         self._peak_reserved_bytes = 0
         self._lock = RLock()
+        self._loans: dict[str, str] = {}
+        self._coordinators: dict[str, object | None] = {}
 
     @property
     def enabled(self) -> bool:
@@ -38,12 +41,51 @@ class DeviceResidencyPlanner:
 
     def replace_many(self, reservations: Mapping[str, int]) -> None:
         with self._lock:
+            for owner in reservations:
+                self._check_unlocked(str(owner).strip())
             self._replace_many(reservations)
+
+    def _check_unlocked(self, name: str) -> None:
+        if name in self._loans or name in self._loans.values():
+            raise ValueError(f"Reservation '{name}' participates in an active loan.")
+
+    @contextmanager
+    def lend_reservation(
+        self, source: str, owner: str, amount: int, *, expected: int, coordinator: object | None = None,
+    ) -> Iterator[None]:
+        """Protect both names across the loan, including a fully lent source."""
+        if (not isinstance(source, str) or not source.strip() or not isinstance(owner, str)
+                or not owner.strip() or type(amount) is not int or not 0 < amount <= expected):
+            raise ValueError("Invalid device reservation loan.")
+        source, owner = source.strip(), owner.strip()
+        with self._lock:
+            self._check_unlocked(owner)
+            if source in self._coordinators and (
+                coordinator is None or self._coordinators[source] is not coordinator
+            ):
+                raise ValueError("Overlapping loans require the same cache coordinator.")
+            if owner == source or owner in self._reservations or source in self._loans:
+                raise ValueError("Device loan owner already reserved or source borrowed.")
+            if self._reservations.get(source) != expected:
+                raise ValueError("Device loan source does not match effective cache capacity.")
+            self._replace_many({source: expected - amount, owner: amount})
+            self._loans[owner] = source
+            self._coordinators[source] = coordinator
+        try:
+            yield
+        finally:
+            with self._lock:
+                restored = self._reservations.get(source, 0) + amount
+                self._replace_many({source: restored, owner: 0})
+                del self._loans[owner]
+                if source not in self._loans.values():
+                    del self._coordinators[source]
 
     def reserve_new(self, owner: str, size_bytes: int) -> None:
         """Reserve a previously unused owner without a check-then-act race."""
         name = str(owner).strip()
         with self._lock:
+            self._check_unlocked(name)
             if name in self._reservations:
                 raise ValueError(f"Device residency reservation '{name}' is already in use.")
             if int(size_bytes) <= 0:
@@ -80,6 +122,7 @@ class DeviceResidencyPlanner:
 
     def release(self, owner: str) -> None:
         with self._lock:
+            self._check_unlocked(str(owner).strip())
             self._reservations.pop(str(owner), None)
 
     def snapshot(self) -> dict[str, object]:

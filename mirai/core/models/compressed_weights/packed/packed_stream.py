@@ -1378,13 +1378,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             ]
             yield items if return_ownership else [t for t, _ in items]
 
-    def get_slices_to_device(self, key, indices, *, device, dtype=None):
+    def get_slices_to_device(self, key, indices, *, device, dtype=None, claim=None):
         if self._raw_staging and self.prefetch_enabled:
             with self._prefetch_dense_lock:
                 if self._closed:
                     raise RuntimeError("Packed stream mapping is closed.")
-                return super().get_slices_to_device(key, indices, device=device, dtype=dtype)
-        return super().get_slices_to_device(key, indices, device=device, dtype=dtype)
+                return super().get_slices_to_device(key, indices, device=device, dtype=dtype, claim=claim)
+        return super().get_slices_to_device(key, indices, device=device, dtype=dtype, claim=claim)
 
     def prefetch_packed_fields(self, keys, indices, *, device):
         """Match the exact residual request that scoped borrow will consume."""
@@ -1408,17 +1408,25 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         for key in keys:
             self.prefetch_slices_to_device(key, rows, device=target)
 
-    def prefetch_slices_to_device(self, key, indices, *, device, dtype=None, lookahead=False):
+    def prefetch_slices_to_device(
+        self, key, indices, *, device, dtype=None, lookahead=False, lookahead_distance: int | None = None, claim=None,
+    ):
         target = torch.device(device)
         if not self._raw_staging or self._prefetch is None or target.type != "cuda" or dtype is not None:
-            return super().prefetch_slices_to_device(key, indices, device=device, dtype=dtype, lookahead=lookahead)
+            return super().prefetch_slices_to_device(
+                key, indices, device=device, dtype=dtype, lookahead=lookahead,
+                lookahead_distance=lookahead_distance, claim=claim,
+            )
         requested = self._normalize_indices(str(key), indices)
         if not requested:
             raise ValueError("Packed stream prefetch requires at least one expert.")
         region = self._region(str(key))
         nbytes = region.nbytes // region.shape[0] * len(requested)
         if nbytes > _MAX_RANGE_BYTES:
-            return super().prefetch_slices_to_device(key, indices, device=device, dtype=dtype, lookahead=lookahead)
+            return super().prefetch_slices_to_device(
+                key, indices, device=device, dtype=dtype, lookahead=lookahead,
+                lookahead_distance=lookahead_distance, claim=claim,
+            )
         return self._prefetch.submit(
             packed_prefetch_identity(str(key), requested, device=target, dtype=None),
             self._prefetch_loader(
@@ -1426,7 +1434,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 lambda: self._load_prefetched_slot(str(key), region, requested, target, nbytes),
             ),
             discard=lambda transfer: transfer.release() if transfer is not None else None,
-            lookahead=lookahead,
+            lookahead=lookahead, lookahead_distance=lookahead_distance, claim=claim,
         )
 
     def _load_prefetched_slot(self, key, region, indices, target, nbytes):

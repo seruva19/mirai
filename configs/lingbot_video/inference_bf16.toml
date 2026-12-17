@@ -7,10 +7,15 @@ path = "./models/lingbot-video-moe-30b-a3b"
 variant = "lingbot-video-moe-30b-a3b"
 strict_native_assets = true
 
+[memory]
+expert_device_cache_hysteresis_ratio = 1.0
+expert_device_cache_hysteresis_margin = 0.0
+
 [inference]
 task = "text_to_video"
 denoising_strength = 1.0
 cfg_mode = "batched"
+# temporal_expert_lookahead_layers = 1 # 2 requires sequential CFG and oled_temporal INT8 weights.
 # flashinfer_dit_ops = true # Experimental; use sequential CFG for dense grids.
 # sparse_attention_mode = "basa" # Experimental shifted windows; default is "dense".
 # bsa_execution_planner = "wavealign" # Experimental; requires a block-sparse mode and sequential CFG.

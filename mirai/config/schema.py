@@ -461,6 +461,7 @@ class InferenceConfig:
     temporal_expert_feature_cache_max_reuse_span: int = 2
     temporal_expert_feature_cache_capacity_gib: float = 0.0
     temporal_expert_cpu_max_misses: int = 0
+    temporal_expert_lookahead_layers: int = field(default=1, kw_only=True)
     expert_miss_surrogate_path: str = ""
     expert_folding_mode: str = "off"
     expert_folding_bundle_path: str = ""
@@ -898,6 +899,8 @@ class MemoryConfig:
     expert_dequant_chunk_size: int = 0
     expert_device_cache_gib: float = 0.0
     expert_device_cache_policy: str = "lru"
+    expert_device_cache_hysteresis_ratio: float = field(default=1.0, kw_only=True)
+    expert_device_cache_hysteresis_margin: float = field(default=0.0, kw_only=True)
     expert_device_cache_hot_fraction: float = 0.5
     expert_device_cache_cost_profile_path: str = ""
     expert_cpu_offload_policy: str = "static_tokens"
@@ -1309,6 +1312,7 @@ class TrainingConfig:
                 "temporal_expert_feature_cache_max_reuse_span",
                 "temporal_expert_feature_cache_capacity_gib",
                 "temporal_expert_cpu_max_misses",
+                "temporal_expert_lookahead_layers",
                 "expert_miss_surrogate_path",
                 "expert_folding_mode",
                 "expert_folding_bundle_path",
@@ -1423,6 +1427,9 @@ class TrainingConfig:
             or inference_moe_token_chunk_size > 0
         ):
             raise ConfigError("Learned expert prefetch excludes feature reuse, pruning and token chunking.")
+        temporal_lookahead = inference_table.get("temporal_expert_lookahead_layers", 1)
+        if type(temporal_lookahead) is not int or temporal_lookahead not in (1, 2):
+            raise ConfigError("inference.temporal_expert_lookahead_layers must be 1 or 2.")
         temporal_cpu_max_misses = inference_table.get("temporal_expert_cpu_max_misses", 0)
         if type(temporal_cpu_max_misses) is not int or not 0 <= temporal_cpu_max_misses <= 10:
             raise ConfigError("inference.temporal_expert_cpu_max_misses must be an integer in [0, 10].")
@@ -2547,6 +2554,8 @@ class TrainingConfig:
             "expert_dequant_chunk_size",
             "expert_device_cache_gib",
             "expert_device_cache_policy",
+            "expert_device_cache_hysteresis_ratio",
+            "expert_device_cache_hysteresis_margin",
             "expert_device_cache_hot_fraction",
             "expert_device_cache_cost_profile_path",
             "expert_cpu_offload_policy",
@@ -4729,6 +4738,8 @@ class TrainingConfig:
             expert_device_cache_policy=str(
                 memory_table.get("expert_device_cache_policy", "lru")
             ),
+            expert_device_cache_hysteresis_ratio=memory_table.get("expert_device_cache_hysteresis_ratio", 1.0),
+            expert_device_cache_hysteresis_margin=memory_table.get("expert_device_cache_hysteresis_margin", 0.0),
             expert_device_cache_hot_fraction=float(memory_table.get("expert_device_cache_hot_fraction", 0.5)),
             expert_device_cache_cost_profile_path=_validate_no_control_path(
                 "memory.expert_device_cache_cost_profile_path",
@@ -4902,6 +4913,15 @@ class TrainingConfig:
         if memory_cfg.expert_cpu_fp8_library_path.strip() and memory_cfg.expert_cpu_offload_policy != "roofline":
             raise ConfigError("memory.expert_cpu_fp8_library_path requires roofline scheduling.")
         temporal_device_policy = memory_cfg.expert_device_cache_policy.strip().lower()
+        from mirai.core.moe.runtime.specs import validate_cache_hysteresis
+
+        try:
+            validate_cache_hysteresis(
+                memory_cfg.expert_device_cache_hysteresis_ratio, memory_cfg.expert_device_cache_hysteresis_margin,
+                temporal_device_policy, memory_cfg.expert_device_cache_gib,
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
         hot_fraction = memory_cfg.expert_device_cache_hot_fraction
         tier_profile = memory_cfg.expert_device_cache_cost_profile_path.strip()
         if not math.isfinite(hot_fraction) or not 0 < hot_fraction < 1:
@@ -4924,6 +4944,17 @@ class TrainingConfig:
             or cecar_predictor_path
         ):
             raise ConfigError("Speculative expert prefetch requires oled_temporal and excludes competing expert policies.")
+        if temporal_lookahead == 2 and (
+            temporal_device_policy != "oled_temporal" or learned_expert_prefetch or spec_prefetch_path
+            or recovery_path or cecar_predictor_path or inference_moe_token_chunk_size
+            or cfg_mode != "sequential" or inference_task != "text_to_video" or coupling_mode != "off"
+            or memory_cfg.weight_residency_strategy.strip().lower() != "disabled"
+        ):
+            raise ConfigError(
+                "inference.temporal_expert_lookahead_layers=2 requires oled_temporal route history, "
+                "sequential text-to-video inference, disabled weight residency and no competing "
+                "predictors, cache coupling, token chunking or miss recovery."
+            )
         if temporal_cpu_max_misses and temporal_device_policy != "oled_temporal":
             raise ConfigError("inference.temporal_expert_cpu_max_misses requires oled_temporal weights.")
         if recovery_path and temporal_device_policy != "oled_temporal":
@@ -5447,6 +5478,7 @@ class TrainingConfig:
                 temporal_expert_feature_cache_max_reuse_span=temporal_max_reuse_span,
                 temporal_expert_feature_cache_capacity_gib=temporal_capacity,
                 temporal_expert_cpu_max_misses=temporal_cpu_max_misses,
+                temporal_expert_lookahead_layers=temporal_lookahead,
                 expert_miss_surrogate_path=recovery_path,
                 expert_folding_mode=expert_folding_mode,
                 expert_folding_bundle_path=folding_bundle,

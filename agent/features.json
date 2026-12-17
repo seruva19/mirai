@@ -8136,7 +8136,8 @@
         "inference.temporal_expert_feature_cache_cosine_threshold",
         "inference.temporal_expert_feature_cache_max_reuse_span",
         "inference.temporal_expert_feature_cache_capacity_gib",
-        "inference.temporal_expert_cpu_max_misses"
+        "inference.temporal_expert_cpu_max_misses",
+        "inference.temporal_expert_lookahead_layers"
       ],
       "disabled_config": {
         "memory.expert_device_cache_policy": "lru",
@@ -8144,7 +8145,8 @@
         "inference.temporal_expert_feature_cache_cosine_threshold": 0.99,
         "inference.temporal_expert_feature_cache_max_reuse_span": 2,
         "inference.temporal_expert_feature_cache_capacity_gib": 0.0,
-        "inference.temporal_expert_cpu_max_misses": 0
+        "inference.temporal_expert_cpu_max_misses": 0,
+        "inference.temporal_expert_lookahead_layers": 1
       },
       "contract_paths": [
         "mirai/core/moe/contracts/temporal_expert_cache.py"
@@ -10225,6 +10227,41 @@
       "optimized": true,
       "reference_path": "mirai/core/training/optim/optimizer.py",
       "readme_claim": "Asynchronous CPU AdamW",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "expert_cache_hysteresis",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/execution/expert_device_cache.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ExpertDeviceCache"
+      ],
+      "config_keys": [
+        "memory.expert_device_cache_hysteresis_ratio",
+        "memory.expert_device_cache_hysteresis_margin"
+      ],
+      "disabled_config": {
+        "memory.expert_device_cache_hysteresis_ratio": 1.0,
+        "memory.expert_device_cache_hysteresis_margin": 0.0
+      },
+      "contract_paths": [
+        "mirai/core/training/residency/contracts/device_residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Expert cache hysteresis",
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""

@@ -1968,7 +1968,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             )
         if self._quant_format == "nf4":
             return self._nf4_dequantize_expert(key, int(expert_idx), dtype=dtype, device=device)
-        if self._packed_source is not None and not hasattr(self, f"{key}_int8"):
+        if self._expert_device_cache.enabled:
+            weights, scales = self._quantized_expert_batch(key, [int(expert_idx)], device=device)
+            quantized, scale = weights[0], scales[0]
+        elif self._packed_source is not None and not hasattr(self, f"{key}_int8"):
             quantized = self._packed_source.get_slice(
                 self._packed_tensor_names[f"{key}_int8"], int(expert_idx)
             )
@@ -3117,7 +3120,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 "Expert whitening calibration must use the per-expert reference path."
             )
         prefetch = getattr(self._packed_source, "prefetch_expert_tensors", None)
-        if callable(prefetch):
+        # Cached projections submit their exact miss sets after resolving pending transfers.
+        if callable(prefetch) and not self._expert_device_cache.enabled:
             prefetch(
                 self._packed_tensor_names,
                 quant_format=self._quant_format,
@@ -3754,6 +3758,12 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             missing_keys[expert] = cache_key
 
         missing_experts = list(missing_positions)
+        prefetch = getattr(self._packed_source, "prefetch_expert_tensors", None)
+        if missing_experts and callable(prefetch) and not hasattr(self, f"{key}_int8"):
+            prefetch(
+                self._packed_tensor_names, quant_format=self._quant_format, keys=(key,),
+                expert_indices=missing_experts, device=device,
+            )
         gathered = (
             self._quantized_expert_batch_gather(
                 key, missing_experts, device=device
@@ -4285,13 +4295,19 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             return None
         if rotation_a is not None and not torch.equal(rotation_a, rotation_b):
             return None
-        s_a = getattr(self, f"{key_a}_scale")
-        s_b = getattr(self, f"{key_b}_scale")
-        index_a = torch.as_tensor(expert_indices, device=q_a.device, dtype=torch.long)
-        index_b = torch.as_tensor(expert_indices, device=q_b.device, dtype=torch.long)
+        if self._expert_device_cache.enabled:
+            q_a, s_a = self._quantized_expert_batch(key_a, list(expert_indices), device=device)
+            q_b, s_b = self._quantized_expert_batch(key_b, list(expert_indices), device=device)
+        else:
+            index_a = torch.as_tensor(expert_indices, device=q_a.device, dtype=torch.long)
+            index_b = torch.as_tensor(expert_indices, device=q_b.device, dtype=torch.long)
+            q_a = q_a.index_select(0, index_a)
+            q_b = q_b.index_select(0, index_b)
+            s_a = getattr(self, f"{key_a}_scale").index_select(0, index_a)
+            s_b = getattr(self, f"{key_b}_scale").index_select(0, index_b)
         num_selected = len(expert_indices)
-        quantized = torch.cat([q_a.index_select(0, index_a), q_b.index_select(0, index_b)], dim=0)
-        scale = torch.cat([s_a.index_select(0, index_a), s_b.index_select(0, index_b)], dim=0)
+        quantized = torch.cat([q_a, q_b], dim=0)
+        scale = torch.cat([s_a, s_b], dim=0)
         weight = _dequantize_weight(
             quantized,
             scale,

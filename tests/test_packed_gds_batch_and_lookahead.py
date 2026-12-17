@@ -1083,8 +1083,31 @@ def test_packed_experts_threads_gds_options_into_stream_mapping(tmp_path, monkey
     from mirai.core.models.magi2_preview.packed_experts import load_magi2_nf4_packed_state, save_magi2_nf4_packed_state
     from mirai.core.models.magi2_preview.quantized_experts import quantize_magi2_experts_in_place
 
-    source = _container(_reduced_moe())
-    quantize_magi2_experts_in_place(source, quant_format="fp8")
+    from importlib.util import find_spec
+
+    if find_spec("triton") is not None:
+        source = _container(_reduced_moe())
+        quantize_magi2_experts_in_place(source, quant_format="fp8")
+        target = _container(_reduced_moe())
+    else:
+        from mirai.core.models.magi2_preview import packed_experts
+        from mirai.core.models.magi2_preview.quantized_experts import (
+            MAGI2_NF4_STORE_ATTR, MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore,
+        )
+
+        def layer():
+            module = torch.nn.Module()
+            module.local_num_heads = module.num_experts = 2
+            module.local_flatten_num_experts = 4
+            module.d_head = module.d_expert = 16
+            return module
+
+        monkeypatch.setattr(packed_experts, "iter_magi2_moe_layers", lambda m: [("mlp.moe_mlp", m.mlp.moe_mlp)])
+        source, target = _container(layer()), _container(layer())
+        store = Magi2PackedExpertStore(num_groups=4, quant_format="fp8")
+        for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES:
+            store.quantize_dense(key, torch.ones(4, 16, 16))
+        source.mlp.moe_mlp.add_module(MAGI2_NF4_STORE_ATTR, store)
     artifact = save_magi2_nf4_packed_state(tmp_path / "packed", source, storage_alignment_bytes=4096)
     captured = {}
 
@@ -1099,7 +1122,7 @@ def test_packed_experts_threads_gds_options_into_stream_mapping(tmp_path, monkey
     monkeypatch.setattr(packed_stream, "StreamingPackedTensorMapping", FakeStreamingMapping)
     load_magi2_nf4_packed_state(
         artifact,
-        _container(_reduced_moe()),
+        target,
         blocksize=64,
         quant_format="fp8",
         range_read_backend="gds",
@@ -2617,7 +2640,8 @@ def test_packed_cpu_locality_limits_and_topology(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             affinity.worker_affinity("IO")
     monkeypatch.setattr(affinity.sys, "platform", "linux")
-    monkeypatch.setattr(os, "major", lambda dev: 8, raising=False)
+    # A single character followed by a colon can be parsed as a Windows drive.
+    monkeypatch.setattr(os, "major", lambda dev: 80, raising=False)
     monkeypatch.setattr(os, "minor", lambda dev: dev, raising=False)
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {1, 3, 5}, raising=False)
     monkeypatch.setenv("MIRAI_PACKED_IO_CPUS", "local")
@@ -2632,7 +2656,7 @@ def test_packed_cpu_locality_limits_and_topology(tmp_path, monkeypatch):
     monkeypatch.setattr(type(tmp_path), "resolve", device_path)
     for i, mask in enumerate(("0-3", "4-7")):
         (tmp_path / f"devices/system/node/node{i}").mkdir(parents=True)
-        device = tmp_path / f"dev/block/8_{i}"
+        device = tmp_path / f"dev/block/80_{i}"
         device.mkdir(parents=True)
         (device / "local_cpulist").write_text(mask)
         if i == 0:
@@ -2886,3 +2910,296 @@ def test_rolling_abi_fallback_separates_large_windows(monkeypatch, tmp_path, mod
     assert calls == [(1, [(0, 8192)]), (0, [(16384, 12288)])]
     for target, offset in requests:
         assert bytes(target) == data[offset:offset + len(target)]
+
+
+def test_packed_distance_reserves_demand_and_near_slots_and_retires_far():
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    loaded, released = [], []
+    ring = PackedStreamPrefetchRing(3, inline=True)
+
+    def offer(name, distance):
+        return ring.submit(name, lambda: loaded.append(name) or name,
+                           discard=released.append, lookahead_distance=distance)
+
+    try:
+        for bad in (-1, 3, True, "2"):
+            with pytest.raises(ValueError, match="distance"):
+                offer("invalid", bad)
+        for i in range(10):
+            assert offer(i, 2)
+        assert not offer(10, 2)
+        assert offer("near", 1)
+        assert offer("demand", 0)
+        assert loaded == [0, "near", "demand"]
+        ring.cancel_lookahead()
+        assert released == [0]
+        assert ring.take("demand") == (True, "demand")
+        assert ring.take("near") == (True, "near")
+        snapshot = ring.snapshot()
+        assert snapshot["prefetch_far_cancelled"] == 10
+        assert snapshot["prefetch_cancelled_pending"] == 9
+        assert snapshot["prefetch_far_outstanding"] == 0
+        assert snapshot["prefetch_active"] == snapshot["prefetch_queued"] == 0
+        assert offer("next", 0) and ring.take("next") == (True, "next")
+    finally:
+        ring.close()
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_packed_discard_cannot_wait_on_its_own_claim(inline):
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(3, inline=inline)
+    try:
+        assert ring.submit("far", lambda: 1, discard=lambda _: ring.close(), lookahead_distance=2)
+        with pytest.raises(RuntimeError, match="own discard callback"):
+            ring.cancel_lookahead()
+        stats = ring.snapshot()
+        assert stats["prefetch_active"] == stats["prefetch_queued"] == 0
+        assert ring.submit("current", lambda: 2)
+        assert ring.take("current") == (True, 2)
+    finally:
+        ring.close()
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_packed_close_waits_for_detached_cancellation(inline, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(3, inline=inline)
+    entered, release, closing = threading.Event(), threading.Event(), threading.Event()
+    wait = ring._drained.wait
+
+    def observe_wait(*args, **kwargs):
+        closing.set()
+        return wait(*args, **kwargs)
+
+    def discard(value):
+        assert value == 1 and ring.snapshot()["prefetch_active"] == 1
+        entered.set()
+        assert release.wait(5)
+
+    def close():
+        ring.close()
+        stats = ring.snapshot()
+        closing.set()
+        return stats
+
+    monkeypatch.setattr(ring._drained, "wait", observe_wait)
+    assert ring.submit("far", lambda: 1, discard=discard, lookahead_distance=2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        cancel = pool.submit(ring.cancel_lookahead)
+        try:
+            assert entered.wait(5)
+            closed = pool.submit(close)
+            assert closing.wait(5)
+            assert not closed.done()
+        finally:
+            release.set()
+        cancel.result(timeout=5)
+        stats = closed.result(timeout=5)
+    assert stats["prefetch_active"] == stats["prefetch_queued"] == 0
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_packed_loader_cannot_wait_on_its_own_cancellation(inline, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(3, inline=inline)
+    entered, detached, closing = threading.Event(), threading.Event(), threading.Event()
+    released = []
+    wait = ring._drained.wait
+
+    def load():
+        nonlocal loader_thread
+        loader_thread = threading.current_thread()
+        entered.set()
+        assert closing.wait(5)
+        assert ring._closed and ring._claimed == 1
+        with pytest.raises(RuntimeError, match="loader callback"):
+            ring.close()
+        return 1
+
+    def observe_wait(*args, **kwargs):
+        if threading.current_thread() is loader_thread:
+            pytest.fail("Loader waited on its own cancellation")
+        closing.set()
+        return wait(*args, **kwargs)
+
+    loader_thread = None
+    monkeypatch.setattr(ring._drained, "wait", observe_wait)
+    if not inline:
+        shutdown = ring._executor.shutdown
+
+        def observe_shutdown(**kwargs):
+            closing.set()
+            return shutdown(**kwargs)
+
+        monkeypatch.setattr(ring._executor, "shutdown", observe_shutdown)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        submitted = pool.submit(ring.submit, "far", load, discard=released.append, lookahead_distance=2)
+        assert entered.wait(5)
+        with ring._lock:
+            future = ring._entries["far"].future
+        result = future.result
+
+        def observe_result():
+            detached.set()
+            return result()
+
+        monkeypatch.setattr(future, "result", observe_result)
+        cancel = pool.submit(ring.cancel_lookahead)
+        assert detached.wait(5)
+        closed = pool.submit(ring.close)
+        assert submitted.result(timeout=5)
+        cancel.result(timeout=5)
+        closed.result(timeout=5)
+    assert released == [1]
+    stats = ring.snapshot()
+    assert stats["prefetch_active"] == stats["prefetch_queued"] == 0
+
+
+@pytest.mark.parametrize("inline", [True, False])
+@pytest.mark.parametrize("operation", ["cancel_lookahead", "discard_many", "take"])
+def test_packed_loader_cannot_wait_on_its_own_entry(inline, operation, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(3, inline=inline)
+    entered, ready, rejected, closing = (threading.Event() for _ in range(4))
+    released = []
+
+    def check_rejection():
+        with pytest.raises(RuntimeError, match="loader callback"):
+            if operation == "cancel_lookahead":
+                ring.cancel_lookahead()
+            elif operation == "discard_many":
+                ring.discard_many(["far"])
+            else:
+                ring.take("far")
+
+    def load():
+        entered.set()
+        assert ready.wait(5)
+        check_rejection()
+        rejected.set()
+        assert closing.wait(5)
+        # Close has detached the entry but still waits for this loader.
+        if operation == "take":
+            assert ring.take("far") == (False, None)
+        else:
+            check_rejection()
+        return 1
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        submitted = pool.submit(ring.submit, "far", load, discard=released.append, lookahead_distance=2)
+        assert entered.wait(5)
+        with ring._lock:
+            future = ring._entries["far"].future
+        result = future.result
+        wait_for_loader = future.exception if inline else ring._executor.shutdown
+
+        def checked_result():
+            assert future.done(), "Loader waited on its own future"
+            return result()
+
+        def observe_wait(**kwargs):
+            closing.set()
+            return wait_for_loader(**kwargs)
+
+        monkeypatch.setattr(future, "result", checked_result)
+        if inline:
+            monkeypatch.setattr(future, "exception", observe_wait)
+        else:
+            monkeypatch.setattr(ring._executor, "shutdown", observe_wait)
+        before = ring.snapshot()
+        ready.set()
+        try:
+            if not rejected.wait(5):
+                result(timeout=1)
+                pytest.fail("Loader did not reject the nested wait")
+            assert ring.snapshot() == before and ring._claimed == 0
+        finally:
+            closed = pool.submit(ring.close)
+        assert submitted.result(timeout=5)
+        closed.result(timeout=5)
+    assert released == [1]
+    stats = ring.snapshot()
+    assert stats["prefetch_active"] == stats["prefetch_queued"] == ring._claimed == 0
+
+
+def test_packed_distance_promotes_queued_and_active_without_reload():
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(3, inline=True)
+    loaded = []
+    try:
+        for name in ("active", "pending"):
+            assert ring.submit(name, lambda name=name: loaded.append(name) or name, lookahead_distance=2)
+        assert ring.submit("pending", lambda: pytest.fail("duplicate near"), lookahead=True)
+        assert ring.submit("active", lambda: pytest.fail("duplicate demand"))
+        ring.cancel_lookahead()
+        assert ring.take("pending") == (True, "pending")
+        assert ring.take("active") == (True, "active")
+        assert loaded == ["active", "pending"]
+        assert ring.snapshot()["prefetch_promoted"] == 2
+        assert ring.snapshot()["prefetch_queued"] == 0
+    finally:
+        ring.close()
+
+
+def test_preloaded_mapping_distance_and_branch_cleanup():
+    from mirai.core.models.compressed_weights.packed.packed_preload_ring import PrefetchedPreloadedPackedTensorMapping
+
+    tensor = torch.arange(8).view(4, 2)
+    with PrefetchedPreloadedPackedTensorMapping({"w": tensor}, prefetch_depth=3, pin_budget_bytes=None) as mapping:
+        assert mapping.prefetch_slices_to_device("w", [0], device="cpu", lookahead=True, lookahead_distance=2)
+        assert mapping.prefetch_slices_to_device("w", [0], device="cpu", lookahead=True)
+        mapping.cancel_lookahead()
+        assert torch.equal(mapping.get_slices_to_device("w", [0], device="cpu"), tensor[:1])
+        assert mapping.prefetch_slices_to_device("w", [1], device="cpu", lookahead_distance=2)
+        mapping.cancel_lookahead(minimum_distance=1)
+        snapshot = mapping.snapshot()
+        assert snapshot["prefetch_submitted"] == 2
+        assert snapshot["prefetch_consumed"] == snapshot["prefetch_far_cancelled"] == 1
+        assert snapshot["prefetch_active"] == snapshot["prefetch_queued"] == 0
+
+
+def test_queued_demand_retires_farthest_completed_request_first():
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(4, inline=True)
+    released = []
+    try:
+        for name, distance in (("current A", 0), ("far", 2), ("near", 1), ("current B", 0), ("current C", 0)):
+            assert ring.submit(name, lambda name=name: name, discard=released.append, lookahead_distance=distance)
+        assert ring.take("current C") == (False, None)
+        assert released == ["far"]
+        assert ring.take("far") == (False, None)
+        for name in ("current A", "near", "current B"):
+            assert ring.take(name) == (True, name)
+    finally:
+        ring.close()
+
+
+def test_single_layer_promotion_counts_only_queued_requests():
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchRing
+
+    ring = PackedStreamPrefetchRing(2, inline=True)
+    try:
+        for key in ("active", "queued"):
+            assert ring.submit(key, lambda: 1, lookahead=True)
+        assert ring.submit("active", lambda: 2)
+        assert ring.snapshot().get("prefetch_promoted", 0) == 0
+        assert ring.submit("queued", lambda: 2)
+        assert ring.snapshot()["prefetch_promoted"] == 1
+        assert ring.take("active") == ring.take("queued") == (True, 1)
+    finally:
+        ring.close()

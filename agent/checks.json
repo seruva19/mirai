@@ -2143,6 +2143,7 @@
       "invariants": [
         "host and device ownership never overlap unexpectedly",
         "resident bytes remain within configured bounds",
+        "temporal read-ahead protects current weights and packed demand slots, prioritizes nearer layers and retires stale requests",
         "offload preserves outputs and trainable gradients"
       ],
       "cost": "gpu",

@@ -214,6 +214,527 @@ def lineage(**changes):
     return replace(TemporalExpertLineage("clip", "model", "layer", "cond", "cpu", "v1", "slots"), **changes)
 
 
+@pytest.mark.parametrize("depth", [0, -1, 3, True, "2", 2.0])
+def test_invalid_temporal_lookahead(depth):
+    with pytest.raises(ValueError, match="lookahead_layers"):
+        TemporalRouteHistory(max_layers=2, max_experts=3, lookahead_layers=depth)
+    with pytest.raises(ConfigError, match="lookahead_layers"):
+        TrainingConfig.from_dict({"inference": {"temporal_expert_lookahead_layers": depth}})
+
+
+def test_temporal_lookahead_config_and_history():
+    option = {"temporal_expert_lookahead_layers": 2}
+    assert TrainingConfig.from_dict({}).inference.temporal_expert_lookahead_layers == 1
+    with pytest.raises(ConfigError, match="oled_temporal"):
+        TrainingConfig.from_dict({"inference": option})
+    memory = {
+        "expert_device_cache_policy": "oled_temporal", "expert_device_cache_gib": 1,
+        "frozen_weight_quantization": "int8", "expert_weight_access": "chunked_dequant",
+        "expert_dequant_chunk_size": 2, "moe_kernel_backend": "torch",
+    }
+    cfg = TrainingConfig.from_dict({"memory": memory, "inference": option})
+    assert cfg.inference.temporal_expert_lookahead_layers == 2
+    with pytest.raises(ConfigError, match="sequential"):
+        TrainingConfig.from_dict({"memory": memory, "inference": {**option, "cfg_mode": "batched"}})
+    order = ("z", "b", "a")
+    for kwargs in ({}, {"lookahead_layers": 1}, {"lookahead_layers": 2}):
+        history = TemporalRouteHistory(max_layers=3, max_experts=2, **kwargs)
+        history.begin_clip("clip")
+        for name in reversed(order):
+            history.observe(lineage(layer=name), 0, (1, 5))
+        if history.lookahead_layers == 1:
+            assert history.predict(step=1, branch="cond") == {
+                lineage(layer=name): ((1, 5), (0, 1)) for name in order
+            }
+    for i, current in enumerate(order):
+        args = dict(current_layer=current, layer_order=order)
+        assert [x.layer for x in history.predict(step=1, branch="cond", **args)] == list(order[i + 1:])
+        assert not history.predict(step=2, branch="cond", **args)
+        assert not history.predict(step=1, branch="uncond", **args)
+    for invalid in (None, (), ("z", "z"), ("a", "b")):
+        with pytest.raises(ValueError, match="layer order"):
+            history.predict(step=1, branch="cond", current_layer="z", layer_order=invalid)
+
+
+def _cpu_prefetch(cache, depth, limit):
+    scheduler = TemporalWeightPrefetcher(
+        cache, DeviceResidencyPlanner(cache.snapshot()["capacity_bytes"]),
+        lookahead_layers=depth, max_prefetch=limit,
+    )
+    scheduler.begin_clip("clip")
+    calls = []
+    prefetch = cache.prefetch
+
+    def enqueue(key, source, *, device, stream):
+        if cache.contains(key):
+            return False
+        calls.append(key)
+        pair = source()
+        return prefetch(key, lambda: pair, device=device, stream=stream, transfer=lambda: pair)
+
+    cache.prefetch = enqueue
+    return scheduler, calls
+
+
+def test_temporal_window_priority_promotion_and_stale_release():
+    cache = ExpertDeviceCache(24, admission_policy="oled_temporal")
+    scheduler, calls = _cpu_prefetch(cache, 2, 2)
+    pair = (torch.ones(1), torch.ones(1))
+    current, near, far = (lineage(layer=name) for name in ("current", "near", "far"))
+
+    def key(layer, expert, projection):
+        return cache.key(layer.layer, expert, "cpu")
+
+    args = dict(projections=("w",), key_for=key, source=lambda *_: pair, stream=None)
+    assert cache.put(key(current, 0, "w"), pair)
+    predictions = {near: ((0, 1),), far: ((1, 1000), (0, 900))}
+    assert scheduler.schedule(predictions, protected_projections=("current",), **args) == 2
+    assert calls == [key(near, 0, "w"), key(far, 1, "w")]
+    assert scheduler.schedule({far: ((1, 1),)}, protected_projections=("near",), **args) == 0
+    assert len(calls) == 2
+    assert cache.get(key(near, 0, "w")) is not None
+    from unittest.mock import Mock
+
+    fence = Mock()
+    cache._pending[key(far, 1, "w")] = (fence, pair)
+    scheduler.end_branch()
+    fence.synchronize.assert_called_once_with()
+    assert cache.snapshot()["temporal_pending_transfers"] == 0
+    assert not cache.contains(key(far, 1, "w"))
+    assert cache.contains(key(near, 0, "w"))
+    assert cache.snapshot()["resident_bytes"] == 16
+
+    cache = ExpertDeviceCache(16, admission_policy="oled_temporal")
+    scheduler, calls = _cpu_prefetch(cache, 2, 2)
+    assert cache.put(key(current, 0, "w"), pair)
+    assert scheduler.schedule(predictions, protected_projections=("current",), **args) == 1
+    assert cache.contains(key(current, 0, "w")) and cache.contains(key(near, 0, "w"))
+    assert not cache.contains(key(far, 1, "w"))
+    scheduler.schedule({}, protected_projections=("current",), **args)
+    assert cache.snapshot()["resident_bytes"] == 8
+
+
+@pytest.mark.parametrize("unused", ["ready", "leased", "fenced", "pending"])
+@pytest.mark.parametrize("demand", ["get", "lease"])
+def test_current_layer_only_retains_demanded_predictions(unused, demand):
+    from unittest.mock import Mock
+
+    cache = ExpertDeviceCache(16, admission_policy="oled_temporal")
+    scheduler, _ = _cpu_prefetch(cache, 2, 2)
+    pair = (torch.ones(1), torch.ones(1))
+    args = dict(projections=("w",), key_for=lambda layer, e, p: cache.key(p, e, "cpu"),
+                source=lambda *_: pair, stream=None)
+    demanded, untouched = (cache.key("w", e, "cpu") for e in range(2))
+    assert scheduler.schedule({lineage(): ((0, 2), (1, 1))}, **args) == 2
+    fence = Mock()
+    fence.query.return_value = False
+    if unused == "pending":
+        cache._pending[untouched] = (fence, pair)
+    scheduler.schedule({}, protected_projections=("w",), **args)
+    assert cache.contains(untouched)
+    if demand == "get":
+        assert cache.get(demanded) is not None
+    else:
+        reader = cache.acquire(demanded)
+        assert reader is not None and reader.value == pair
+        reader.release()
+    cache.discard_temporal_prefetch({demanded})
+    assert cache.contains(demanded)
+    if unused in ("leased", "fenced"):
+        lease = cache.acquire(untouched)
+        assert lease is not None
+    scheduler.end_branch()
+    if unused in ("leased", "fenced"):
+        assert cache.contains(untouched)
+        lease.release(fence if unused == "fenced" else None)
+        if unused == "fenced":
+            assert cache.contains(untouched)
+            fence.query.return_value = True
+    if unused == "pending":
+        fence.synchronize.assert_called_once_with()
+    assert cache.snapshot()["temporal_pending_transfers"] == 0
+    assert not cache.contains(untouched)
+    assert cache.contains(demanded)
+
+
+def test_temporal_transfer_budget_counts_only_new_rows():
+    cache = ExpertDeviceCache(32, admission_policy="oled_temporal")
+    scheduler, calls = _cpu_prefetch(cache, 2, 1)
+    pair = (torch.ones(1), torch.ones(1))
+    args = dict(projections=("w",), key_for=lambda layer, e, p: cache.key(p, e, "cpu"),
+                source=lambda *_: pair, stream=None)
+    resident, predicted, skipped = (cache.key("w", e, "cpu") for e in range(3))
+    assert cache.put(resident, pair)
+    assert scheduler.schedule({lineage(): ((0, 3), (1, 2), (2, 1))}, **args) == 1
+    assert calls == [predicted] and not cache.contains(skipped)
+    scheduler.schedule({}, protected_projections=("w",), **args)
+    assert cache.contains(predicted)
+    scheduler.schedule({}, protected_projections=("next",), **args)
+    assert cache.contains(resident) and not cache.contains(predicted)
+
+
+@pytest.mark.parametrize("score,margin,admitted", [(1000, 4, True), (1, 1, False)])
+@pytest.mark.parametrize("projections", [("w",), ("w", "up", "down")])
+def test_temporal_hysteresis_uses_token_counts(score, margin, admitted, projections):
+    cache = ExpertDeviceCache(8, admission_policy="oled_temporal", hysteresis_margin=margin)
+    scheduler, _ = _cpu_prefetch(cache, 2, 6)
+    pair = (torch.ones(1), torch.ones(1))
+    resident = cache.key("old", 0, "cpu")
+    assert cache.put(resident, pair)
+    scheduler.schedule(
+        {lineage(): ((0, score),)}, projections=projections,
+        key_for=lambda layer, e, p: cache.key(p, e, "cpu"), source=lambda *_: pair, stream=None,
+    )
+    assert cache.contains(cache.key("w", 0, "cpu")) is admitted
+    assert cache.contains(resident) is not admitted
+
+
+@pytest.mark.parametrize("margin,near_score,admitted", [(0, 1, True), (1, 11, False), (1, 12, True)])
+def test_near_priority_and_cross_layer_threshold(margin, near_score, admitted):
+    cache = ExpertDeviceCache(8, admission_policy="oled_temporal", hysteresis_margin=margin)
+    near, far = (cache.key(name, 0, "cpu") for name in ("near", "far"))
+    pair = (torch.ones(1), torch.ones(1))
+    assert cache.put(far, pair)
+    cache.set_temporal_demand({near: near_score, far: 10}, distances={near: 1, far: 2})
+    assert cache.put(near, pair) is admitted
+    if admitted:
+        cache.set_temporal_demand({near: 1, far: 1000}, distances={near: 1, far: 2})
+        assert not cache.put(far, pair)
+        assert cache.contains(near)
+
+
+def test_temporal_budget_loan_protects_current_layer_atomically():
+    cache = ExpertDeviceCache(16, admission_policy="oled_temporal")
+    scheduler, _ = _cpu_prefetch(cache, 2, 2)
+    planner = DeviceResidencyPlanner(16)
+    planner.replace("expert_device_cache", 16)
+    current, far = (cache.key(name, 0, "cpu") for name in ("current", "far"))
+    pair = (torch.ones(1), torch.ones(1))
+    assert cache.put(current, pair)
+    assert scheduler.schedule(
+        {lineage(layer="near"): (), lineage(layer="far"): ((0, 1000),)}, projections=("w",),
+        key_for=lambda layer, e, p: cache.key(layer.layer, e, "cpu"), source=lambda *_: pair,
+        stream=None, protected_projections=("current",),
+    ) == 1
+    before = cache.snapshot(), planner.snapshot()
+    with pytest.raises(MemoryError):
+        with cache.lend_vram_budget("attention", 9, planner=planner):
+            pytest.fail("Loan displaced the current layer")
+    assert before == (cache.snapshot(), planner.snapshot())
+    assert cache.contains(current) and cache.contains(far)
+    with cache.lend_vram_budget("attention", 8, planner=planner):
+        assert cache.contains(current) and not cache.contains(far)
+
+
+@pytest.mark.parametrize("promotion", ["never", "before", "after"])
+@pytest.mark.parametrize("fenced", [False, True])
+def test_leased_temporal_cancellation_survives_branch_end(promotion, fenced):
+    from unittest.mock import Mock
+
+    cache = ExpertDeviceCache(8, admission_policy="oled_temporal")
+    scheduler, _ = _cpu_prefetch(cache, 2, 1)
+    key = cache.key("w", 0, "cpu")
+    pair = (torch.ones(1), torch.ones(1))
+    assert scheduler.schedule({lineage(): ((0, 1),)}, projections=("w",), key_for=lambda *_: key,
+                              source=lambda *_: pair, stream=None) == 1
+    lease = cache.acquire(key)
+    if promotion == "before":
+        assert cache.get(key) is not None
+    scheduler.end_branch()
+    assert cache.contains(key)
+    if promotion == "after":
+        assert cache.get(key) is not None
+    if fenced:
+        event = Mock()
+        event.query.return_value = False
+        lease.release(event)
+        assert cache.contains(key)
+        event.query.return_value = True
+    else:
+        lease.release()
+    assert cache.contains(key) is (promotion != "never")
+
+
+def _packed_predictions(cache, mapping, projections):
+    from types import SimpleNamespace
+
+    scheduler = TemporalWeightPrefetcher(
+        cache, DeviceResidencyPlanner(cache.snapshot()["capacity_bytes"]), lookahead_layers=2,
+        max_prefetch=TemporalExpertRun.PREFETCH_LIMIT,
+    )
+    scheduler.begin_clip("clip")
+    for layer in ("near", "far"):
+        names = {f"{p}_{s}": f"{layer}.{p}_{s}" for p in projections for s in ("int8", "scale")}
+        scheduler.bind_packed_layer(layer, SimpleNamespace(_packed_source=mapping, _packed_tensor_names=names))
+
+    def source(layer, expert, projection):
+        return tuple(mapping[f"{layer.layer}.{projection}_{suffix}"][expert] for suffix in ("int8", "scale"))
+
+    return scheduler, dict(projections=projections, stream=None, source=source,
+                           key_for=lambda layer, e, p: cache.key(f"{layer.layer}:{p}", e, "cpu"))
+
+
+def test_rejected_far_prediction_preserves_full_demand_ring():
+    from mirai.core.models.compressed_weights.packed.packed_preload_ring import PrefetchedPreloadedPackedTensorMapping
+
+    tensors = {"current": torch.arange(12).view(12, 1), "far.w_int8": torch.ones(1, 4, dtype=torch.int8),
+               "far.w_scale": torch.ones(1, 1)}
+    cache = ExpertDeviceCache(8, admission_policy="oled_temporal")
+    with PrefetchedPreloadedPackedTensorMapping(tensors, prefetch_depth=3, pin_budget_bytes=None) as mapping:
+        scheduler, args = _packed_predictions(cache, mapping, ("w",))
+        for expert in range(12):
+            assert mapping.prefetch_slices_to_device("current", [expert], device="cpu")
+        queued = scheduler.schedule({lineage(layer="near"): (), lineage(layer="far"): ((0, 1),)}, **args)
+        stats = mapping.snapshot()
+        assert stats["prefetch_rejected"] > 0
+        assert stats["prefetch_evicted"] == 0
+        assert stats["prefetch_queued"] == 12 and stats["prefetch_active"] == 3
+        assert queued == 0 and not cache.contains(cache.key("far:w", 0, "cpu"))
+        assert torch.equal(mapping.get_slices_to_device("current", [0], device="cpu"), tensors["current"][:1])
+        assert mapping.snapshot()["prefetch_consumed"] == 1
+        scheduler.end_branch()
+
+
+@pytest.mark.parametrize("loss", ["cancel_refill", "displace", "cancel", "replace", "invalidate"])
+def test_lost_packed_prediction_preserves_demand_and_cache(loss, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from unittest.mock import Mock
+
+    from mirai.core.models.compressed_weights.packed.packed_preload_ring import PrefetchedPreloadedPackedTensorMapping
+
+    tensors = {"current": torch.arange(12).view(12, 1), "far.w_int8": torch.ones(1, 4, dtype=torch.int8),
+               "far.w_scale": torch.ones(1, 1)}
+    cache = ExpertDeviceCache(8, admission_policy="oled_temporal")
+    with PrefetchedPreloadedPackedTensorMapping(tensors, prefetch_depth=3, pin_budget_bytes=None) as mapping:
+        scheduler, args = _packed_predictions(cache, mapping, ("w",))
+        accepted, resume = threading.Event(), threading.Event()
+        submit = mapping.prefetch_slices_to_device
+
+        def pause_after_acceptance(*args, **kwargs):
+            result = submit(*args, **kwargs)
+            if not accepted.is_set():
+                assert result
+                accepted.set()
+                assert resume.wait(5)
+            return result
+
+        monkeypatch.setattr(mapping, "prefetch_slices_to_device", pause_after_acceptance)
+        predictions = {lineage(layer="near"): (), lineage(layer="far"): ((0, 1),)}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            scheduled = pool.submit(scheduler.schedule, predictions, **args)
+            try:
+                assert accepted.wait(5)
+                if loss == "invalidate":
+                    mapping._prefetch.invalidate()
+                elif loss != "displace":
+                    mapping.cancel_lookahead()
+                if loss in ("cancel_refill", "displace"):
+                    for expert in range(11):
+                        assert submit("current", [expert], device="cpu")
+                    if loss == "displace":
+                        mapping.get_slices_to_device("current", [11], device="cpu")
+                    assert submit("current", [11], device="cpu")
+                elif loss == "replace":
+                    assert submit("far.w_int8", [0], device="cpu", lookahead_distance=2)
+                before = mapping.snapshot()
+                assert before["prefetch_evicted"] == 1
+                load = Mock(wraps=mapping._get_slices_to_device_now)
+                monkeypatch.setattr(mapping, "_get_slices_to_device_now", load)
+            finally:
+                resume.set()
+            assert scheduled.result(timeout=5) == 0
+        after = mapping.snapshot()
+        assert after["prefetch_evicted"] == before["prefetch_evicted"]
+        assert after["prefetch_queued"] == before["prefetch_queued"]
+        assert not cache.contains(cache.key("far:w", 0, "cpu"))
+        load.assert_not_called()
+        if loss in ("cancel_refill", "displace"):
+            assert after["prefetch_queued"] == 12
+            assert torch.equal(mapping.get_slices_to_device("current", [0], device="cpu"), tensors["current"][:1])
+            assert mapping.snapshot()["prefetch_consumed"] == 1
+        elif loss == "replace":
+            assert after["prefetch_far_outstanding"] == 1
+        scheduler.end_branch()
+
+
+@pytest.mark.parametrize("near_count", [21, 22])
+@pytest.mark.parametrize("metadata_limit", [4096, 8])
+def test_temporal_resident_score_survives_transfer_limit(near_count, metadata_limit):
+    from mirai.core.models.compressed_weights.packed.packed_preload_ring import PrefetchedPreloadedPackedTensorMapping
+
+    projections = ("w1", "w3", "w2")
+    cache = ExpertDeviceCache(8, admission_policy="oled_temporal", hysteresis_margin=1,
+                              frequency_capacity=metadata_limit)
+    tensors = {}
+    for layer in ("near", "far"):
+        for projection in projections:
+            tensors[f"{layer}.{projection}_int8"] = torch.ones(22, 4, dtype=torch.int8)
+            tensors[f"{layer}.{projection}_scale"] = torch.ones(22, 1)
+    with PrefetchedPreloadedPackedTensorMapping(tensors, prefetch_depth=3, pin_budget_bytes=None) as mapping:
+        scheduler, args = _packed_predictions(cache, mapping, projections)
+        near, far = lineage(layer="near"), lineage(layer="far")
+        resident = cache.key("far:w1", 0, "cpu")
+        assert cache.put(resident, args["source"](far, 0, "w1"))
+        predictions = {near: tuple((e, 2) for e in range(near_count)), far: ((0, 1000),)}
+        assert scheduler.schedule(predictions, **args) == 0
+        assert cache.contains(resident) and not cache.contains(cache.key("near:w1", 0, "cpu"))
+        assert cache.snapshot()["hysteresis_rejections"] == 1
+        assert cache._temporal_demand[resident] == 1000 and cache._distances[resident] == 2
+        assert len(cache._temporal_demand) == min(metadata_limit, (near_count + 1) * 3)
+        assert mapping.snapshot()["prefetch_submitted"] == 0
+        scheduler.end_branch()
+
+
+@pytest.mark.parametrize("paired", [True, False])
+@pytest.mark.parametrize("active", [[1, 0], [1]])
+def test_materialized_int8_chunk_consumes_resident_rows(paired, active):
+    from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
+    from mirai.core.moe.runtime.specs import active_moe_optimization_policy
+
+    owner = CompressedGroupedExperts.from_empty(num_experts=2, expert_weight_access="chunked_dequant",
+                                               expert_dequant_chunk_size=2)
+    cache = ExpertDeviceCache(1024, admission_policy="oled_temporal")
+    for i, key in enumerate(owner.expert_mlp_spec.tensor_names):
+        weights = torch.arange(-4, 4, dtype=torch.int8).reshape(2, 2, 2) + i
+        scales = torch.arange(1, 5).reshape(2, 2, 1).float() / 8
+        owner.load_quantized_weight(key, weight_int8=weights, weight_scale=scales, group_size=0)
+        for expert in range(2):
+            assert cache.put(cache.key(f"layer:{key}", expert, "cpu"), (weights[expert], scales[expert]))
+    x = torch.tensor([[[1., 2.]], [[3., -1.]]])[:len(active)]
+    ids = torch.tensor(active)
+    with active_moe_optimization_policy(MoEOptimizationPolicy(moe_pair_dequant=paired)), torch.inference_mode():
+        expected = owner._run_expert_chunk(x, active, ids, device=x.device)
+        owner.bind_expert_device_cache(cache, namespace="layer")
+        assert cache.snapshot()["entries"] == 6
+        actual = owner._run_expert_chunk(x, active, ids, device=x.device)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert cache.snapshot()["hits"] == 3 * len(active)
+        assert cache.snapshot()["transfer_unique_rows"] == 0
+        cache.clear()
+        torch.testing.assert_close(owner._run_expert_chunk(x, active, ids, device=x.device), expected, rtol=0, atol=0)
+        assert cache.snapshot()["transfer_unique_rows"] == 3 * len(active)
+
+
+def test_temporal_packed_rows_have_one_transfer_owner():
+    from mirai.core.models.compressed_weights.execution.experts import CompressedGroupedExperts
+    from mirai.core.models.compressed_weights.packed.packed_preload_ring import PrefetchedPreloadedPackedTensorMapping
+    from mirai.core.models.compressed_weights.packed.packed_residency import PreloadedPackedTensorMapping
+
+    cache = ExpertDeviceCache(1024, admission_policy="oled_temporal")
+    scheduler = TemporalWeightPrefetcher(cache, DeviceResidencyPlanner(1024), lookahead_layers=2, max_prefetch=6)
+    scheduler.begin_clip("clip")
+    owner = CompressedGroupedExperts.from_empty(num_experts=2, expert_weight_access="chunked_dequant",
+                                               expert_dequant_chunk_size=2)
+    projections = owner.expert_mlp_spec.tensor_names
+    tensors = {}
+    for key in projections:
+        tensors[f"{key}_int8"] = torch.ones(2, 2, 2, dtype=torch.int8)
+        tensors[f"{key}_scale"] = torch.ones(2, 2, 1)
+    base = PreloadedPackedTensorMapping({}, tensors)
+    with PrefetchedPreloadedPackedTensorMapping(base, prefetch_depth=6, pin_budget_bytes=None) as mapping:
+        owner.bind_packed_source(source=mapping, tensor_names={k: k for k in tensors},
+                                 group_sizes=dict.fromkeys(projections, 0), shapes=dict.fromkeys(projections, (2, 2, 2)))
+        owner.bind_expert_device_cache(cache, namespace="layer")
+        scheduler.bind_packed_layer("layer", owner)
+        args = dict(projections=projections, stream=None,
+                    key_for=lambda layer, e, p: cache.key(f"layer:{p}", e, "cpu"),
+                    source=lambda layer, e, p: (tensors[f"{p}_int8"][e], tensors[f"{p}_scale"][e]))
+        assert scheduler.schedule({lineage(layer="near"): (), lineage(): ((0, 2), (1, 1))}, **args) == 6
+        before = mapping.snapshot()
+        assert before["prefetch_far_submitted"] == before["prefetch_consumed"] == 12
+        assert scheduler.schedule({lineage(): ((0, 2), (1, 1))}, **args) == 0
+        scheduler.schedule({}, protected_projections=tuple(f"layer:{p}" for p in projections), **args)
+        x = torch.ones(2, 1, 2)
+        out = owner._run_expert_chunk(x, [0, 1], torch.arange(2), device=x.device)
+        torch.testing.assert_close(out, 4 * torch.nn.functional.silu(2 * x))
+        assert cache.snapshot()["hits"] == 6
+        assert mapping.snapshot()["prefetch_submitted"] == before["prefetch_submitted"]
+        # Model a single missing row alongside an in-flight hit in the same projection.
+        cache._evict([cache.key("layer:w1", 1, "cpu")])
+        from unittest.mock import Mock
+
+        pending = Mock()
+        pending.query.return_value = False
+        cache._pending[cache.key("layer:w1", 0, "cpu")] = (pending, (tensors["w1_int8"], tensors["w1_scale"]))
+        torch.testing.assert_close(owner._run_expert_chunk(x, [0, 1], torch.arange(2), device=x.device), out)
+        assert cache.snapshot()["hits"] == 11
+        assert cache.snapshot()["transfer_unique_rows"] == 1
+        assert mapping.snapshot()["prefetch_submitted"] == mapping.snapshot()["prefetch_consumed"] == 14
+        for distance in (1, 2):
+            assert mapping.prefetch_slices_to_device("w1_int8", [distance - 1], device="cpu",
+                                                     lookahead_distance=distance)
+        assert mapping.snapshot()["prefetch_active"] == 2
+        scheduler.end_branch()
+        after = mapping.snapshot()
+        assert after["prefetch_queued"] == after["prefetch_active"] == 0
+        cache.clear()
+        pending.synchronize.assert_called_once_with()
+
+
+def test_temporal_36_layer_trace():
+    # Model NVFP4 payloads with one scale byte per sixteen four-bit weights.
+    gib = 1 << 30
+    blocks = round(1.858 * gib / (2 * 9))
+    payload = torch.empty(1, dtype=torch.uint8)
+    pair = (payload.expand(blocks * 8), payload.expand(blocks))
+    row_bytes = sum(t.numel() * t.element_size() for t in pair)
+    assert 4 * row_bytes / gib == pytest.approx(3.716, abs=0.001)
+    assert 8 * gib - 4 * row_bytes >= 3.5 * gib
+    order = tuple(f"layer{i}" for i in range(36))
+
+    def replay(depth):
+        history = TemporalRouteHistory(max_layers=36, max_experts=3, lookahead_layers=depth)
+        history.begin_clip("clip")
+        cache = ExpertDeviceCache(8 * gib, admission_policy="oled_temporal")
+        scheduler, calls = _cpu_prefetch(cache, depth, 4)
+        hits = 0
+
+        def schedule(current):
+            window = history.predict(step=step, branch="cond", current_layer=current, layer_order=order)
+            calls.clear()
+            queued = scheduler.schedule(
+                window, projections=("w",), key_for=lambda layer, e, _: cache.key(layer.layer, e, "cpu"),
+                source=lambda *_: pair, stream=None, protected_projections=(current,) if current else (),
+            )
+            assert queued <= 4 and queued * row_bytes <= 8 * gib
+            if depth == 2:
+                assert len(window) <= 2
+                assert [k[0] for k in calls] == sorted((k[0] for k in calls), key=order.index)
+                protected = {key for key in cache._speculative if key[0] == current}
+                future = cache._speculative - protected
+                assert len(protected) <= 2
+                assert {key[0] for key in future} <= {layer.layer for layer in window}
+                assert len(future) * row_bytes <= 4 * row_bytes
+            assert cache.snapshot()["peak_bytes"] <= 8 * gib
+
+        for step in range(4):
+            previous_hits = hits
+            schedule(None)
+            for i, name in enumerate(order):
+                keys = [cache.key(name, e, "cpu") for e in range(3)]
+                if depth == 2:
+                    resident = [k for k in keys if cache.contains(k)]
+                    schedule(name)
+                    assert all(cache.contains(k) for k in resident)
+                counts = (i + 1, 0, i + 1) if i % 6 == 0 and step % 2 else (i + 1, i + 1, 0)
+                for key, count in zip(keys, counts):
+                    if count:
+                        hits += cache.get(key) is not None
+                history.observe(lineage(layer=name), step, counts)
+            scheduler.end_branch()
+            assert not cache._speculative
+            if depth == 1:
+                # Four transfers per call fill eight resident slots over two predictions.
+                assert hits - previous_hits == (0, 4, 8, 8)[step]
+        return hits
+
+    hits = {depth: replay(depth) for depth in (1, 2)}
+    requests = 4 * len(order) * 2
+    print(f"Temporal trace hits {hits} / {requests}, window {4 * row_bytes / gib:.3f} GiB")
+    assert hits == {1: 20, 2: 198}
+
+
 def test_previous_step_demand_is_bounded_and_branch_separated():
     history = TemporalRouteHistory(max_layers=2, max_experts=3)
     history.begin_clip("clip")

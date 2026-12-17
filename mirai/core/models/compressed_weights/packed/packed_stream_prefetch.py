@@ -21,6 +21,14 @@ class _PrefetchEntry:
     loader: Callable[[], Any]
     discard: Callable[[Any], None] | None = None
     future: Future[Any] | None = None
+    distance: int = 0
+
+
+@dataclass
+class _SpeculativeClaim:
+    """Bind a prediction to the exact entry accepted under the ring lock."""
+
+    entry: _PrefetchEntry | None = None
 
 
 class PackedStreamPrefetchRing:
@@ -47,12 +55,15 @@ class PackedStreamPrefetchRing:
         )
         self._lock = threading.Lock()
         self._drained = threading.Condition(self._lock)
+        self._callback = threading.local()
         self._generation = 0
-        self._retiring = 0
         self._retirement_error = None
         self._entries: dict[Hashable, _PrefetchEntry] = {}
         self._pending: deque[Hashable] = deque()
         self._lookahead: deque[Hashable] = deque()
+        self._far: deque[Hashable] = deque()
+        self._queues = (self._pending, self._lookahead, self._far)
+        self._far_submitted = self._far_cancelled = 0
         self._promoted = self._reserved_rejections = self._cancelled_pending = 0
         self._active = 0
         self._claimed = 0
@@ -75,21 +86,33 @@ class PackedStreamPrefetchRing:
 
     def submit(
         self, identity: Hashable, loader: Callable[[], Any], *, discard: Callable[[Any], None] | None = None,
-        lookahead: bool = False,
+        lookahead: bool = False, lookahead_distance: int | None = None,
+        claim: _SpeculativeClaim | None = None,
     ) -> bool:
+        distance = int(bool(lookahead)) if lookahead_distance is None else lookahead_distance
+        if type(distance) is not int or distance not in (0, 1, 2) or (lookahead and not distance):
+            raise ValueError("Packed lookahead distance must be 0 (demand), 1 or 2.")
         with self._lock:
             if self._closed:
                 raise RuntimeError("Packed stream prefetch ring is closed.")
             if identity in self._entries:
                 self._deduplicated += 1
-                if not lookahead and self._lookahead and identity in self._lookahead:
-                    self._lookahead.remove(identity)
-                    self._pending.append(identity)
-                    self._promoted += 1
-                    inline = self._fill_slots_locked()
-                else:
+                entry = self._entries[identity]
+                if claim is not None:
+                    claim.entry = entry
+                if distance >= entry.distance:
                     return True
-            elif lookahead and (self._depth == 1 or len(self._entries) + self._claimed >= self._queue_limit - 1):
+                if entry.future is None or entry.distance == 2 or lookahead_distance is not None:
+                    self._promoted += 1
+                if entry.future is not None:
+                    entry.distance = distance
+                    return True
+                self._queues[entry.distance].remove(identity)
+                entry.distance = distance
+                self._queues[distance].append(identity)
+                inline = self._fill_slots_locked()
+            elif distance and (self._depth <= distance
+                               or len(self._entries) + self._claimed >= self._queue_limit - distance):
                 self._reserved_rejections += 1
                 self._rejected += 1
                 return False
@@ -97,8 +120,12 @@ class PackedStreamPrefetchRing:
                 self._rejected += 1
                 return False
             else:
-                self._entries[identity] = _PrefetchEntry(loader=loader, discard=discard)
-                (self._lookahead if lookahead else self._pending).append(identity)
+                entry = _PrefetchEntry(loader=loader, discard=discard, distance=distance)
+                self._entries[identity] = entry
+                if claim is not None:
+                    claim.entry = entry
+                self._queues[distance].append(identity)
+                self._far_submitted += int(distance == 2)
                 self._submitted += 1
                 self._peak_entries = max(self._peak_entries, len(self._entries) + self._claimed)
                 inline = self._fill_slots_locked()
@@ -115,7 +142,7 @@ class PackedStreamPrefetchRing:
             self._entries.clear()
             self._pending.clear()
             self._lookahead.clear()
-            self._retiring += len(active)
+            self._far.clear()
             self._claimed += len(active)
         for future, discard in active:
             future.add_done_callback(lambda done, release=discard: self._retire(done, release))
@@ -125,14 +152,13 @@ class PackedStreamPrefetchRing:
         error = None
         try:
             if discard is not None and not future.cancelled() and future.exception() is None:
-                discard(future.result())
+                self._run_discard(discard, future.result())
         except Exception as exc:
             error = exc
         finally:
             with self._drained:
                 if error is not None and self._retirement_error is None:
                     self._retirement_error = error
-                self._retiring -= 1
                 self._claimed -= 1
                 self._active -= 1
                 self._drained.notify_all()
@@ -141,14 +167,27 @@ class PackedStreamPrefetchRing:
 
     def discard_many(self, identities: Sequence[Hashable]) -> None:
         """Detach a whole layer before any release can start more of its work."""
+        self._discard(identities)
+
+    def cancel_lookahead(self, *, minimum_distance: int = 2) -> None:
+        """Drop stale speculation atomically with respect to promotion."""
+        if type(minimum_distance) is not int or minimum_distance not in (1, 2):
+            raise ValueError("Minimum lookahead distance must be 1 or 2.")
+        self._discard(None, minimum_distance)
+
+    def _discard(self, identities: Sequence[Hashable] | None, minimum_distance: int = 0) -> None:
+        self._reject_callback_wait("discard entries in")
         active = []
         with self._lock:
+            if identities is None:
+                identities = [key for key, entry in self._entries.items() if entry.distance >= minimum_distance]
             for identity in identities:
                 entry = self._entries.pop(identity, None)
                 if entry is None:
                     continue
+                self._far_cancelled += int(entry.distance == 2)
                 if entry.future is None:
-                    self._remove_pending_locked(identity)
+                    self._queues[entry.distance].remove(identity)
                     self._cancelled_pending += 1
                 else:
                     active.append(entry)
@@ -161,41 +200,64 @@ class PackedStreamPrefetchRing:
                 for entry in active:
                     cleanup.callback(self._discard_active, entry)
         finally:
-            with self._lock:
+            with self._drained:
                 self._active -= len(active)
                 self._claimed -= len(active)
+                self._drained.notify_all()
                 inline = self._fill_slots_locked() if not self._closed else ()
             self._run_inline(inline)
 
-    @staticmethod
-    def _discard_active(entry: _PrefetchEntry) -> None:
+    def _reject_callback_wait(self, action: str) -> None:
+        kind = getattr(self._callback, "kind", None)
+        if kind is not None:
+            raise RuntimeError(f"Cannot {action} a packed prefetch ring from its own {kind} callback.")
+
+    def _run_callback(self, kind: str, callback: Callable[..., Any], *args: Any) -> Any:
+        previous = getattr(self._callback, "kind", None)
+        self._callback.kind = kind
+        try:
+            return callback(*args)
+        finally:
+            self._callback.kind = previous
+
+    def _run_discard(self, discard: Callable[[Any], None], value: Any) -> None:
+        self._run_callback("discard", discard, value)
+
+    def _discard_active(self, entry: _PrefetchEntry) -> None:
         value = entry.future.result()
         if entry.discard is not None:
-            entry.discard(value)
+            self._run_discard(entry.discard, value)
 
-    def take(self, identity: Hashable) -> tuple[bool, Any | None]:
+    def take(self, identity: Hashable, *, claim: _SpeculativeClaim | None = None) -> tuple[bool, Any | None]:
         retired = None
         with self._lock:
             generation = self._generation
-            entry = self._entries.pop(identity, None)
+            entry = self._entries.get(identity)
+            if claim is not None and (entry is None or entry is not claim.entry or not entry.distance):
+                return False, None
+            if entry is not None:
+                if entry.future is not None and not entry.future.done():
+                    self._reject_callback_wait("wait for a request in")
+                del self._entries[identity]
             if entry is None or entry.future is None:
                 self._misses += 1
                 if entry is not None:
-                    if self._lookahead and identity in self._lookahead:
-                        self._lookahead.remove(identity)
+                    self._queues[entry.distance].remove(identity)
+                    if entry.distance:
                         return False, None
-                    self._remove_pending_locked(identity)
                 elif len(self._entries) + self._claimed < self._queue_limit:
                     return False, None
                 # Demand overtook the queue. An unused completed request must
                 # not hold a depth slot indefinitely. Claimed entries are absent.
-                for key, candidate in self._entries.items():
-                    if candidate.future is not None and candidate.future.done():
-                        retired = self._entries.pop(key)
-                        self._evicted += 1
-                        break
-                if retired is None:
+                completed = (
+                    (key, candidate) for key, candidate in self._entries.items()
+                    if candidate.future is not None and candidate.future.done()
+                )
+                victim = max(completed, key=lambda item: item[1].distance, default=None)
+                if victim is None:
                     return False, None
+                retired = self._entries.pop(victim[0])
+                self._evicted += 1
                 future = retired.future
             else:
                 future = entry.future
@@ -204,7 +266,7 @@ class PackedStreamPrefetchRing:
         try:
             if retired is not None:
                 if retired.discard is not None and not future.cancelled() and future.exception() is None:
-                    retired.discard(future.result())
+                    self._run_discard(retired.discard, future.result())
                 return False, None
             cache = self._backward_cache
             try:
@@ -216,20 +278,23 @@ class PackedStreamPrefetchRing:
             value = future.result()
             if generation != self._generation:
                 if entry.discard is not None:
-                    entry.discard(value)
+                    self._run_discard(entry.discard, value)
+                if claim is not None:
+                    return False, None
                 raise RuntimeError("Packed prefetch invalidated during demand.")
             if marker is not None and isinstance(value, (PackedCudaTransfer, PackedCudaSlotTransfer)):
                 try:
                     cache.finish_gpu_demand(marker, value)
                 except BaseException:
                     if entry.discard is not None:
-                        entry.discard(value)
+                        self._run_discard(entry.discard, value)
                     raise
         finally:
             elapsed = time.perf_counter() - started
-            with self._lock:
+            with self._drained:
                 self._active -= 1
                 self._claimed -= 1
+                self._drained.notify_all()
                 self._consumed += int(retired is None)
                 self._wait_seconds += float(elapsed)
                 inline = self._fill_slots_locked() if not self._closed else ()
@@ -252,6 +317,11 @@ class PackedStreamPrefetchRing:
                 "prefetch_peak_queued": self._peak_entries,
                 "prefetch_wait_seconds": self._wait_seconds,
                 **({
+                    "prefetch_far_submitted": self._far_submitted,
+                    "prefetch_far_cancelled": self._far_cancelled,
+                    "prefetch_far_outstanding": sum(entry.distance == 2 for entry in self._entries.values()),
+                } if self._far_submitted else {}),
+                **({
                     "prefetch_promoted": self._promoted,
                     "prefetch_reserved_rejections": self._reserved_rejections,
                     "prefetch_cancelled_pending": self._cancelled_pending,
@@ -264,8 +334,10 @@ class PackedStreamPrefetchRing:
             }
 
     def close(self) -> None:
-        with self._lock:
+        self._reject_callback_wait("close")
+        with self._drained:
             if self._closed:
+                self._drained.wait_for(lambda: not self._claimed)
                 return
             self._closed = True
             entries = tuple(
@@ -275,16 +347,18 @@ class PackedStreamPrefetchRing:
             self._active -= len(entries)
             self._pending.clear()
             self._lookahead.clear()
+            self._far.clear()
         for future, _ in entries:
             future.cancel()
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
         with self._drained:
-            self._drained.wait_for(lambda: not self._retiring)
+            # Detached cancellations, invalidations and consumers still own their slots.
+            self._drained.wait_for(lambda: not self._claimed)
         with ExitStack() as cleanup:
             for future, discard in entries:
                 if not future.cancelled() and future.exception() is None and discard is not None:
-                    cleanup.callback(discard, future.result())
+                    cleanup.callback(self._run_discard, discard, future.result())
             if self._retirement_error is not None:
                 raise RuntimeError("Failed to release invalidated packed prefetch.") from self._retirement_error
 
@@ -295,6 +369,8 @@ class PackedStreamPrefetchRing:
                 identity = self._pending.popleft()
             elif self._lookahead and self._active < self._depth - 1:
                 identity = self._lookahead.popleft()
+            elif self._far and self._active < self._depth - 2:
+                identity = self._far.popleft()
             else:
                 break
             entry = self._entries.get(identity)
@@ -304,25 +380,18 @@ class PackedStreamPrefetchRing:
                 entry.future = Future()
                 inline.append(entry)
             else:
-                entry.future = self._executor.submit(entry.loader)
+                entry.future = self._executor.submit(self._run_callback, "loader", entry.loader)
             self._active += 1
         return inline
 
-    @staticmethod
-    def _run_inline(entries: Sequence[_PrefetchEntry]) -> None:
+    def _run_inline(self, entries: Sequence[_PrefetchEntry]) -> None:
         for entry in entries:
             future = entry.future
             if future is not None and future.set_running_or_notify_cancel():
                 try:
-                    future.set_result(entry.loader())
+                    future.set_result(self._run_callback("loader", entry.loader))
                 except BaseException as exc:
                     future.set_exception(exc)
-
-    def _remove_pending_locked(self, identity: Hashable) -> None:
-        if self._lookahead and identity in self._lookahead:
-            self._lookahead.remove(identity)
-        else:
-            self._pending.remove(identity)
 
 
 @dataclass(frozen=True)
@@ -528,6 +597,29 @@ class PackedStreamPrefetchHost:
     _prefetch: PackedStreamPrefetchRing | None
     _scale_cache = None
 
+    def cancel_lookahead(self, *, minimum_distance: int = 2) -> None:
+        if self._prefetch is not None:
+            self._prefetch.cancel_lookahead(minimum_distance=minimum_distance)
+
+    def temporal_pair(
+        self, names: Mapping[str, str], projection: str, expert: int, *, device: Any, distance: int,
+    ) -> tuple[Any, Any] | None:
+        """Hand both row transfers to the device cache on its producer stream."""
+        rows = []
+        for suffix in ("int8", "scale"):
+            name = names[f"{projection}_{suffix}"]
+            claim = _SpeculativeClaim() if distance else None
+            accepted = self.prefetch_slices_to_device(
+                name, (expert,), device=device, lookahead_distance=distance, claim=claim,
+            )
+            if distance and not accepted:
+                return None
+            batch = self.get_slices_to_device(name, (expert,), device=device, claim=claim)
+            if batch is None:
+                return None
+            rows.append(batch[0])
+        return rows[0], rows[1]
+
     def _prefetch_loader(self, key, requested, target, loader):
         if self._scale_cache is not None:
             loader = self._scale_cache.speculative_loader(loader)
@@ -554,12 +646,13 @@ class PackedStreamPrefetchHost:
         *,
         device: Any,
         dtype: Any | None = None,
+        claim: _SpeculativeClaim | None = None,
     ) -> Any:
-        with self._borrow_slices_to_device(key, indices, device=device, dtype=dtype) as (tensor, borrowed):
+        with self._borrow_slices_to_device(key, indices, device=device, dtype=dtype, claim=claim) as (tensor, borrowed):
             return tensor.clone() if borrowed else tensor
 
     @contextmanager
-    def _borrow_slices_to_device(self, key, indices, *, device, dtype=None, on_miss=None):
+    def _borrow_slices_to_device(self, key, indices, *, device, dtype=None, on_miss=None, claim=None):
         import torch
 
         requested = self._normalize_indices(str(key), indices)
@@ -568,7 +661,7 @@ class PackedStreamPrefetchHost:
             identity = packed_prefetch_identity(
                 str(key), requested, device=torch.device(device), dtype=dtype
             )
-            fields = _layer_fields.get()
+            fields = _layer_fields.get() if claim is None else None
             if fields:
                 field = fields.get((self._prefetch, identity[0], identity[2], identity[3]))
                 if field is not None:
@@ -578,10 +671,13 @@ class PackedStreamPrefetchHost:
                             self._scale_cache.consume_prefetch(str(key), requested)
                         yield selected
                         return
-            found, value = self._prefetch.take(identity)
+            found, value = self._prefetch.take(identity, claim=claim)
             if found and value is not None and self._scale_cache is not None:
                 self._scale_cache.consume_prefetch(str(key), requested)
         if not found or value is None:
+            if claim is not None:
+                yield None, False
+                return
             if on_miss is not None:
                 yield on_miss(str(key), requested), True
                 return
@@ -607,6 +703,8 @@ class PackedStreamPrefetchHost:
         device: Any,
         dtype: Any | None = None,
         lookahead: bool = False,
+        lookahead_distance: int | None = None,
+        claim: _SpeculativeClaim | None = None,
     ) -> bool:
         if self._prefetch is None:
             return False
@@ -625,7 +723,7 @@ class PackedStreamPrefetchHost:
                 str(key), requested, target,
                 lambda: self._get_slices_to_device_now(str(key), requested, device=target, dtype=dtype),
             ),
-            lookahead=lookahead,
+            lookahead=lookahead, lookahead_distance=lookahead_distance, claim=claim,
         )
 
     def prefetch_expert_tensors(

@@ -1497,6 +1497,16 @@ _NON_DEFAULT_POLICY_VALUES: dict[str, dict[str, object]] = {
     "moe_packed_autotune_warmup": {"moe_packed_autotune_warmup": True},
     "moe_capture_packed_compute_island": {"moe_capture_packed_compute_island": True},
     "moe_packed_graph_ring_depth": {"moe_capture_packed_compute_island": True, "moe_packed_graph_ring_depth": 2},
+    "expert_device_cache_hysteresis_ratio": {
+        "expert_device_cache_gib": 1.0,
+        "expert_device_cache_policy": "routing_frequency",
+        "expert_device_cache_hysteresis_ratio": 1.25,
+    },
+    "expert_device_cache_hysteresis_margin": {
+        "expert_device_cache_gib": 1.0,
+        "expert_device_cache_policy": "routing_frequency",
+        "expert_device_cache_hysteresis_margin": 4.0,
+    },
     "expert_device_cache_hot_fraction": {
         "expert_device_cache_gib": 1.0,
         "expert_device_cache_policy": "mira_hot_stage",

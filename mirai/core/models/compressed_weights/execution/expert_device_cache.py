@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 import math
 from threading import RLock
-from typing import Any, Callable
+from typing import Any, Callable, ContextManager, Iterator, Protocol
 
 
 ExpertDeviceCacheKey = tuple[str, int, str]
@@ -33,6 +34,12 @@ def _synchronized(method):
     return wrapped
 
 
+class _BudgetPlanner(Protocol):
+    def lend_reservation(
+        self, source: str, owner: str, amount: int, *, expected: int, coordinator: object | None = None,
+    ) -> ContextManager[None]: ...
+
+
 class ExpertDeviceCache:
     """LRU cache that never exceeds its explicit device-memory capacity."""
 
@@ -43,6 +50,8 @@ class ExpertDeviceCache:
         admission_policy: str = "lru",
         frequency_capacity: int = 4096,
         hot_fraction: float = 0.5,
+        hysteresis_ratio: float = 1.0,
+        hysteresis_margin: float = 0.0,
     ) -> None:
         capacity = int(capacity_bytes)
         if capacity < 0:
@@ -62,7 +71,21 @@ class ExpertDeviceCache:
         frequency_capacity = int(frequency_capacity)
         if frequency_capacity <= 0:
             raise ValueError("Expert device cache frequency capacity must be > 0.")
-        self._capacity_bytes = capacity
+        for name, value, minimum in (("ratio", hysteresis_ratio, 1.0), ("margin", hysteresis_margin, 0.0)):
+            if type(value) not in (int, float) or not math.isfinite(value) or value < minimum:
+                raise ValueError(f"hysteresis_{name} must be finite and >= {minimum}.")
+        self._ratio = float(hysteresis_ratio)
+        self._margin = float(hysteresis_margin)
+        self._hysteresis = self._ratio > 1 or self._margin > 0
+        if self._hysteresis and (policy == "lru" or not capacity):
+            raise ValueError("Cache hysteresis requires a positive cache and score-based admission.")
+        self._hysteresis_rejections = 0
+        self._base_capacity = self._capacity_bytes = capacity
+        self._loans: dict[str, int] = {}
+        self._planner: _BudgetPlanner | None = None
+        self._reservation = ""
+        self._loan_coordinator = object()
+        self._lend_count = 0
         self._admission_policy = policy
         self._frequency_capacity = frequency_capacity
         self._hot_fraction = fraction
@@ -70,7 +93,11 @@ class ExpertDeviceCache:
             ExpertDeviceCacheKey, tuple[ExpertDeviceCacheValue, int]
         ] = OrderedDict()
         self._frequencies: OrderedDict[ExpertDeviceCacheKey, int] = OrderedDict()
+        self._protected_projections: tuple[str, ...] = ()
         self._temporal_demand: dict[ExpertDeviceCacheKey, int] = {}
+        self._distances: dict[ExpertDeviceCacheKey, int] = {}
+        self._deferred_discard: set[ExpertDeviceCacheKey] = set()
+        self._speculative: set[ExpertDeviceCacheKey] = set()
         self._hot_capacity = hot_bytes
         self._tier: dict[ExpertDeviceCacheKey, str] = {}
         self._mira_sizes: dict[ExpertDeviceCacheKey, int] = {}
@@ -102,13 +129,118 @@ class ExpertDeviceCache:
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "ExpertDeviceCache":
         clone = ExpertDeviceCache(
-            self._capacity_bytes,
+            self._base_capacity,
+            hysteresis_ratio=self._ratio,
+            hysteresis_margin=self._margin,
             admission_policy=self._admission_policy,
             frequency_capacity=self._frequency_capacity,
             hot_fraction=self._hot_fraction,
         )
         memo[id(self)] = clone
         return clone
+
+    def _evict(self, victims: list[ExpertDeviceCacheKey]) -> None:
+        for victim in victims:
+            self._resident_bytes -= self._entries.pop(victim)[1]
+            self._tier.pop(victim, None)
+            self._async_entries.discard(victim)
+            self._deferred_discard.discard(victim)
+            self._speculative.discard(victim)
+            self._evictions += 1
+
+    def _temporal_priority(self, key: ExpertDeviceCacheKey) -> tuple[int, int]:
+        return -self._distances.get(key, 3), self._temporal_demand.get(key, 0)
+
+    def _shrink_victims(self, target: int) -> list[ExpertDeviceCacheKey]:
+        # Query fences without changing ownership until the reservation succeeds.
+        readers = self._readers.copy()
+        for key, fence in self._reader_fences:
+            if fence.query():
+                readers[key] -= 1
+        tiers = {None: target}
+        if self._admission_policy == "mira_hot_stage":
+            hot = int(target * self._hot_fraction)
+            tiers = {"stage": target - hot, "hot": hot}
+        selected = []
+        for tier, limit in tiers.items():
+            keys = [k for k in self._entries if self._tier.get(k) == tier]
+            needed = sum(self._entries[k][1] for k in keys) - limit
+            if needed <= 0:
+                continue
+            if tier:
+                keys.sort(key=lambda k: (-self._mira_scores.get(k, 0), k), reverse=True)
+            elif self._admission_policy == "oled_temporal":
+                keys.sort(key=self._temporal_priority)
+            elif self._admission_policy == "routing_frequency":
+                keys.sort(key=lambda k: self._frequencies.get(k, 0))
+            for key in keys:
+                if readers.get(key) or key[0] in self._protected_projections:
+                    continue
+                if key in self._pending and not self._pending[key][0].query():
+                    continue
+                selected.append(key)
+                needed -= self._entries[key][1]
+                if needed <= 0:
+                    break
+            if needed > 0:
+                raise MemoryError("Protected projections, readers or transfers prevent budget lending.")
+        return selected
+
+    @contextmanager
+    def lend_vram_budget(
+        self, owner: str, lend_bytes: int, *, planner: _BudgetPlanner | None = None,
+        cache_reservation: str = "expert_device_cache",
+    ) -> Iterator[None]:
+        """Temporarily shrink the cache. Evicted rows stay cold after repayment."""
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("Loan owner must be a non-empty string.")
+        if type(lend_bytes) is not int or lend_bytes < 0:
+            raise ValueError("Loan bytes must be a nonnegative integer.")
+        if not lend_bytes:
+            yield
+            return
+        if not isinstance(cache_reservation, str) or not cache_reservation.strip():
+            raise ValueError("Cache reservation must be a non-empty string.")
+        owner, source = owner.strip(), cache_reservation.strip()
+        transfer = ExitStack()
+        with self._generation_lock:
+            if owner == source or owner in self._loans or lend_bytes > self._capacity_bytes:
+                raise ValueError("Conflicting borrower or insufficient cache capacity.")
+            if self._loans and (planner is not self._planner or source != self._reservation):
+                raise ValueError("Overlapping loans require the same planner and cache reservation.")
+            target = self._capacity_bytes - lend_bytes
+            victims = self._shrink_victims(target)
+            if planner is not None:
+                transfer.enter_context(planner.lend_reservation(
+                    source, owner, lend_bytes, expected=self._capacity_bytes, coordinator=self._loan_coordinator,
+                ))
+            for key in victims:
+                self._pending.pop(key, None)
+                self._readers.pop(key, None)
+            if self._reader_fences:
+                removed = set(victims)
+                self._reader_fences = [(k, fence) for k, fence in self._reader_fences if k not in removed]
+            self._evict(victims)
+            self._capacity_bytes = target
+            self._hot_capacity = int(target * self._hot_fraction)
+            self._planner, self._reservation = planner, source
+            self._loans[owner] = lend_bytes
+            self._lend_count += 1
+        try:
+            yield
+        finally:
+            with self._generation_lock:
+                transfer.close()
+                self._capacity_bytes += self._loans.pop(owner)
+                self._hot_capacity = int(self._capacity_bytes * self._hot_fraction)
+                if not self._loans:
+                    self._planner, self._reservation = None, ""
+
+    def _blocked(self, candidate: float, victim: float) -> bool:
+        if candidate > self._ratio * victim + self._margin:
+            return False
+        self._hysteresis_rejections += 1
+        return True
 
     def _observe(self, key: ExpertDeviceCacheKey) -> int:
         frequency = min(_MAX_FREQUENCY, self._frequencies.pop(key, 0) + 1)
@@ -125,19 +257,31 @@ class ExpertDeviceCache:
     def admission_policy(self) -> str:
         return self._admission_policy
 
+    @property
+    def frequency_capacity(self) -> int:
+        return self._frequency_capacity
+
     @staticmethod
     def key(namespace: str, expert: int, device: Any) -> ExpertDeviceCacheKey:
         return str(namespace), int(expert), str(device)
 
     @_synchronized
     def get(self, key: ExpertDeviceCacheKey) -> ExpertDeviceCacheValue | None:
+        value = self._lookup(key)
+        if value is not None:
+            self._consume(key)
+        return value
+
+    def _consume(self, key: ExpertDeviceCacheKey) -> None:
+        self._deferred_discard.discard(key)
+        self._speculative.discard(key)
+
+    def _lookup(self, key: ExpertDeviceCacheKey) -> ExpertDeviceCacheValue | None:
         if not self.enabled:
             return None
         self._observe(key)
         if self._admission_policy == "mira_hot_stage" and self._tier.get(key) == "stage":
-            size = self._entries[key][1]
-            if self._mira_room(key, size, "hot"):
-                self._tier[key] = "hot"
+            self._promote_stage(key, self._entries[key][1])
         entry = self._entries.pop(key, None)
         if entry is None:
             self._misses += 1
@@ -158,6 +302,8 @@ class ExpertDeviceCache:
     @_synchronized
     def contains(self, key: ExpertDeviceCacheKey) -> bool:
         """Include transfers still in flight without waiting or updating recency."""
+        if key in self._deferred_discard:
+            self._reap_readers()
         return key in self._entries
 
     def availability_snapshot(self) -> tuple[int, frozenset[ExpertDeviceCacheKey]]:
@@ -205,7 +351,7 @@ class ExpertDeviceCache:
         self._reap_readers()
         if key in self._pending and not wait_for_pending:
             return None
-        value = self.get(key)
+        value = self._lookup(key)
         if value is None:
             return None
         self._readers[key] = self._readers.get(key, 0) + 1
@@ -225,6 +371,8 @@ class ExpertDeviceCache:
             self._readers[key] = remaining
         else:
             del self._readers[key]
+            if key in self._deferred_discard:
+                self._evict([key])
 
     def put_if_generation(
         self, key: ExpertDeviceCacheKey, value: ExpertDeviceCacheValue, *, generation: int,
@@ -241,12 +389,43 @@ class ExpertDeviceCache:
         return ExpertDeviceCacheLoadTicket(self, key, generation)
 
     @_synchronized
-    def set_temporal_demand(self, scores: dict[ExpertDeviceCacheKey, int]) -> None:
+    def discard_temporal_prefetch(self, keys: set[ExpertDeviceCacheKey]) -> None:
+        """Release obsolete transfers only after their pinned sources are safe."""
+        if self._admission_policy != "oled_temporal":
+            raise RuntimeError("Temporal discard requires oled_temporal admission.")
+        self._reap_readers()
+        for key in keys:
+            if key not in self._speculative:
+                continue
+            if key in self._pending:
+                self._pending[key][0].synchronize()
+                del self._pending[key]
+            if key in self._readers:
+                self._speculative.discard(key)
+                self._deferred_discard.add(key)
+            else:
+                self._evict([key])
+
+    @_synchronized
+    def set_temporal_demand(
+        self, scores: dict[ExpertDeviceCacheKey, int], *, protected_projections: tuple[str, ...] = (),
+        distances: dict[ExpertDeviceCacheKey, int] | None = None,
+    ) -> None:
         """Replace predicted next-visit load; the caller owns route lineage."""
         if self._admission_policy != "oled_temporal":
             raise RuntimeError("Temporal demand requires oled_temporal admission.")
         if len(scores) > self._frequency_capacity or any(type(v) is not int or v < 0 for v in scores.values()):
             raise ValueError("Temporal demand must be non-negative and metadata-bounded.")
+        if distances is not None and (distances.keys() != scores.keys() or any(
+            type(d) is not int or d not in (1, 2) for d in distances.values()
+        )):
+            raise ValueError("Temporal distances must match demand and be either 1 or 2.")
+        if self._speculative:
+            self.discard_temporal_prefetch({
+                key for key in self._speculative if key not in scores and key[0] not in protected_projections
+            })
+        self._distances = dict(distances or {})
+        self._protected_projections = protected_projections
         self._temporal_demand = {key: int(value) for key, value in scores.items()}
 
     @_synchronized
@@ -267,7 +446,13 @@ class ExpertDeviceCache:
             raise ValueError("HOT/STAGE savings must be finite and match the physical layout.")
         self._mira_scores = dict(scores)
 
-    def _mira_room(self, key: ExpertDeviceCacheKey, size: int, tier: str) -> bool:
+    def _promote_stage(self, key: ExpertDeviceCacheKey, size: int) -> None:
+        victims = self._mira_victims(key, size, "hot")
+        if victims is not None:
+            self._evict(victims)
+            self._tier[key] = "hot"
+
+    def _mira_victims(self, key: ExpertDeviceCacheKey, size: int, tier: str) -> list[ExpertDeviceCacheKey] | None:
         """Choose all victims before mutating; a failed promotion keeps STAGE intact."""
         if self._mira_sizes.get(key) != size:
             raise ValueError("HOT/STAGE entry does not match the measured physical layout.")
@@ -278,7 +463,7 @@ class ExpertDeviceCache:
                        if self._tier.get(resident) == tier and resident != key)
         needed = occupied + size - limit
         if needed <= 0:
-            return True
+            return []
         candidate = (-self._mira_scores.get(key, 0.0), key)
         victims = sorted(
             (resident for resident in self._entries if resident != key
@@ -289,7 +474,11 @@ class ExpertDeviceCache:
         )
         selected = []
         for victim in victims:
-            if candidate >= (-self._mira_scores.get(victim, 0.0), victim):
+            score = self._mira_scores.get(victim, 0.0)
+            if self._hysteresis:
+                if self._blocked(-candidate[0], score):
+                    break
+            elif candidate >= (-score, victim):
                 break
             selected.append(victim)
             needed -= self._entries[victim][1]
@@ -297,37 +486,44 @@ class ExpertDeviceCache:
                 break
         if needed > 0:
             self._admission_rejections += 1
-            return False
-        for victim in selected:
-            _value, old_size = self._entries.pop(victim)
-            self._resident_bytes -= old_size
-            self._tier.pop(victim)
-            self._async_entries.discard(victim)
-            self._evictions += 1
-        return True
+            return None
+        return selected
 
     def _reap_pending(self) -> None:
         for key, (event, _source) in tuple(self._pending.items()):
             if event.query():
                 del self._pending[key]
 
-    def _temporal_room(self, key: ExpertDeviceCacheKey, size: int) -> bool:
-        """Reserve capacity without evicting an unfinished H2D transfer."""
+    def _score_victims(self, key: ExpertDeviceCacheKey, size: int) -> list[ExpertDeviceCacheKey] | None:
+        """Select all eligible victims without committing an eviction."""
         self._reap_pending()
         self._reap_readers()
         prior_size = self._entries[key][1] if key in self._entries else 0
         needed = self._resident_bytes - prior_size + size - self._capacity_bytes
         if needed <= 0:
-            return True
-        candidate = self._temporal_demand.get(key, 0)
+            return []
+        frequency = self._admission_policy == "routing_frequency"
+        scores = self._frequencies if frequency else self._temporal_demand
+        distance = self._distances.get(key, 3)
+        candidate = scores.get(key, 0)
+        if frequency:
+            candidate = max(1, candidate)
         victims = sorted(
             (resident for resident in self._entries
-             if resident != key and resident not in self._pending and resident not in self._readers),
-            key=lambda resident: self._temporal_demand.get(resident, 0),
+             if resident != key and resident not in self._pending and resident not in self._readers
+             and resident[0] not in self._protected_projections),
+            key=(lambda resident: scores.get(resident, 0)) if frequency else self._temporal_priority,
         )
         selected: list[ExpertDeviceCacheKey] = []
         for victim in victims:
-            if self._temporal_demand.get(victim, 0) >= candidate:
+            score = scores.get(victim, 0)
+            victim_distance = self._distances.get(victim, 3)
+            if distance > victim_distance:
+                break
+            if self._hysteresis:
+                if self._blocked(candidate, score):
+                    break
+            elif distance == victim_distance and score >= candidate:
                 break
             selected.append(victim)
             needed -= self._entries[victim][1]
@@ -335,13 +531,8 @@ class ExpertDeviceCache:
                 break
         if needed > 0:
             self._admission_rejections += 1
-            return False
-        for victim in selected:
-            _value, old_size = self._entries.pop(victim)
-            self._resident_bytes -= old_size
-            self._async_entries.discard(victim)
-            self._evictions += 1
-        return True
+            return None
+        return selected
 
     @_synchronized
     def prefetch(
@@ -351,8 +542,9 @@ class ExpertDeviceCache:
         *,
         device: Any,
         stream: Any,
+        transfer: Callable[[], ExpertDeviceCacheValue | None] | None = None,
     ) -> bool:
-        """Queue one pinned-host pair on a CUDA stream, deduplicating in-flight work."""
+        """Admit one pair before starting its direct or packed transfer."""
         if self._admission_policy not in {"oled_temporal", "mira_hot_stage"}:
             raise RuntimeError("Temporal prefetch requires oled_temporal admission.")
         if not self.enabled or self.contains(key):
@@ -360,29 +552,49 @@ class ExpertDeviceCache:
         import torch
 
         target = torch.device(device)
-        if target.type != "cuda" or torch.device(stream.device) != target or torch.device(key[2]) != target:
+        synchronous = transfer is not None and target.type == "cpu" and stream is None
+        if torch.device(key[2]) != target or not synchronous and (
+            target.type != "cuda" or stream is None or torch.device(stream.device) != target
+        ):
             raise ValueError("Temporal prefetch requires a stream on the target CUDA device.")
         host = source()
-        if len(host) != 2 or any(t.device.type != "cpu" or not t.is_pinned() for t in host):
+        if len(host) != 2 or any(t.device.type != "cpu" or not (synchronous or t.is_pinned()) for t in host):
             raise ValueError("Temporal prefetch requires pinned CPU tensor pairs.")
         size = sum(_tensor_bytes(tensor) for tensor in host)
         if size > self._capacity_bytes:
             self._oversize_rejections += 1
             return False
-        if self._admission_policy == "mira_hot_stage":
-            if not self._mira_room(key, size, "stage"):
-                return False
-        elif not self._temporal_room(key, size):
+        victims = (self._mira_victims(key, size, "stage") if self._admission_policy == "mira_hot_stage"
+                   else self._score_victims(key, size))
+        if victims is None:
             return False
-        with torch.cuda.stream(stream):
-            value = tuple(tensor.detach().to(device=target, non_blocking=True) for tensor in host)
-            event = torch.cuda.Event()
-            event.record(stream)
+        event = None
+        if synchronous:
+            value = transfer()
+        else:
+            with torch.cuda.stream(stream):
+                value = transfer() if transfer is not None else tuple(
+                    tensor.detach().to(device=target, non_blocking=True) for tensor in host
+                )
+                if value is not None:
+                    event = torch.cuda.Event()
+                    event.record(stream)
+        if value is None:
+            return False
+        if transfer is not None and (len(value) != len(host) or any(
+            t.device != target or t.shape != h.shape or t.dtype != h.dtype
+            for t, h in zip(value, host)
+        )):
+            raise ValueError("Packed transfer does not match the admitted expert pair.")
+        self._evict(victims)
         self._entries[key] = (value, size)
+        if key in self._distances:
+            self._speculative.add(key)
         if self._admission_policy == "mira_hot_stage":
             self._tier[key] = "stage"
-        self._pending[key] = (event, host)
-        self._async_entries.add(key)
+        if event is not None:
+            self._pending[key] = (event, host)
+            self._async_entries.add(key)
         self._resident_bytes += size
         self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
         self._prefetch_transferred_bytes += size
@@ -400,11 +612,11 @@ class ExpertDeviceCache:
         if key in self._readers:
             self._admission_rejections += 1
             return False
-        if key not in self._frequencies:
-            self._observe(key)
         immutable_value = tuple(tensor.detach() for tensor in value)
         size = sum(_tensor_bytes(tensor) for tensor in immutable_value)
         if size > self._capacity_bytes:
+            if key not in self._frequencies:
+                self._observe(key)
             self._oversize_rejections += 1
             return False
         if self._admission_policy == "mira_hot_stage":
@@ -414,10 +626,11 @@ class ExpertDeviceCache:
             if key in self._pending:
                 return False
             if key in self._entries:
-                if self._tier[key] == "stage" and self._mira_room(key, size, "hot"):
-                    self._tier[key] = "hot"
+                if self._tier[key] == "stage":
+                    self._promote_stage(key, size)
                 return True
-            if not self._mira_room(key, size, "hot"):
+            victims = self._mira_victims(key, size, "hot")
+            if victims is None:
                 return False
             # Demand rows may be views into a larger batched transfer allocation.
             if any(getattr(tensor.device, "type", None) == "cuda" for tensor in immutable_value):
@@ -430,6 +643,9 @@ class ExpertDeviceCache:
 
                 event = torch.cuda.Event()
                 event.record(torch.cuda.current_stream(device=immutable_value[0].device))
+            if key not in self._frequencies:
+                self._observe(key)
+            self._evict(victims)
             self._entries[key] = (immutable_value, size)
             self._tier[key] = "hot"
             if event is not None:
@@ -438,19 +654,33 @@ class ExpertDeviceCache:
             self._resident_bytes += size
             self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
             return True
-        if self._admission_policy == "oled_temporal":
+        if self._admission_policy == "oled_temporal" or (
+            self._hysteresis and self._admission_policy == "routing_frequency"
+        ):
             self._reap_pending()
-            if key in self._pending or not self._temporal_room(key, size):
+            if key in self._pending:
                 return False
+            victims = self._score_victims(key, size)
+            if victims is None:
+                if key not in self._frequencies:
+                    self._observe(key)
+                return False
+            immutable_value = _compact_rows(immutable_value)
+            if key not in self._frequencies:
+                self._observe(key)
+            self._evict(victims)
             prior = self._entries.pop(key, None)
             if prior is not None:
                 self._resident_bytes -= prior[1]
-            immutable_value = _compact_rows(immutable_value)
             self._async_entries.discard(key)
+            self._consume(key)
             self._entries[key] = (immutable_value, size)
             self._resident_bytes += size
             self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
             return True
+        immutable_value = _compact_rows(immutable_value)
+        if key not in self._frequencies:
+            self._observe(key)
         prior = self._entries.get(key)
         needed = self._resident_bytes - (prior[1] if prior is not None else 0) + size - self._capacity_bytes
         if needed > 0 and self._readers:
@@ -486,7 +716,7 @@ class ExpertDeviceCache:
                 _old_value, old_size = self._entries.pop(old_key)
             self._resident_bytes -= old_size
             self._evictions += 1
-        self._entries[key] = (_compact_rows(immutable_value), size)
+        self._entries[key] = (immutable_value, size)
         self._resident_bytes += size
         self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
         return True
@@ -514,7 +744,11 @@ class ExpertDeviceCache:
             self._frequencies.clear()
             self._pending.clear()
             self._async_entries.clear()
+            self._protected_projections = ()
             self._temporal_demand.clear()
+            self._distances.clear()
+            self._deferred_discard.clear()
+            self._speculative.clear()
             self._tier.clear()
             self._mira_sizes.clear()
             self._mira_scores.clear()
@@ -556,11 +790,19 @@ class ExpertDeviceCache:
         self._coalesced_requests += int(bool(coalesced))
         self._transfer_fallback_requests += int(bool(fallback))
 
+    @_synchronized
     def snapshot(self) -> dict[str, object]:
         result = {
             "enabled": self.enabled,
             "admission_policy": self._admission_policy,
-            "capacity_bytes": self._capacity_bytes,
+            "capacity_bytes": self._base_capacity,
+            "effective_capacity_bytes": self._capacity_bytes,
+            "lent_bytes": self._base_capacity - self._capacity_bytes,
+            "active_lends": len(self._loans),
+            "lend_count": self._lend_count,
+            "hysteresis_ratio": self._ratio,
+            "hysteresis_margin": self._margin,
+            "hysteresis_rejections": self._hysteresis_rejections,
             "resident_bytes": self._resident_bytes,
             "peak_bytes": self._peak_bytes,
             "entries": len(self._entries),
@@ -600,15 +842,23 @@ class ExpertDeviceCacheLease:
                  value: ExpertDeviceCacheValue) -> None:
         self._cache = cache
         self.key = key
-        self.value = value
+        self._value = value
         self._released = False
+
+    @property
+    def value(self) -> ExpertDeviceCacheValue:
+        """Only reading the leased operands converts a speculative pin to demand."""
+        with self._cache._generation_lock:
+            if not self._released:
+                self._cache._consume(self.key)
+            return self._value
 
     def release(self, fence: Any | None = None) -> None:
         with self._cache._generation_lock:
             if self._released:
                 raise RuntimeError("Expert cache lease has already been released.")
             if fence is None:
-                if any(getattr(tensor.device, "type", None) == "cuda" for tensor in self.value):
+                if any(getattr(tensor.device, "type", None) == "cuda" for tensor in self._value):
                     raise RuntimeError("CUDA cache readers require a completion fence.")
                 self._cache._release_reader(self.key)
             else:

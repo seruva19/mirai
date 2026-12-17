@@ -18,6 +18,16 @@ _HOT_CACHE = {
 }
 _ROOFLINE = {"expert_cpu_offload_policy": "roofline", "expert_cpu_roofline_profile_path": "cpu.json"}
 _NON_DEFAULT_POLICY_VALUES = {
+    "expert_device_cache_hysteresis_ratio": {
+        "expert_device_cache_gib": 1.0,
+        "expert_device_cache_policy": "routing_frequency",
+        "expert_device_cache_hysteresis_ratio": 1.25,
+    },
+    "expert_device_cache_hysteresis_margin": {
+        "expert_device_cache_gib": 1.0,
+        "expert_device_cache_policy": "routing_frequency",
+        "expert_device_cache_hysteresis_margin": 4.0,
+    },
     "expert_device_cache_hot_fraction": {**_HOT_CACHE, "expert_device_cache_hot_fraction": .75},
     "expert_device_cache_cost_profile_path": _HOT_CACHE,
     "expert_cpu_offload_policy": _ROOFLINE,

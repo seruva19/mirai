@@ -7,6 +7,7 @@ that consumes a fixed-size device mask and skips the masked expert rows.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Callable
@@ -19,6 +20,7 @@ from mirai.core.models.compressed_weights.execution.expert_device_cache import (
     ExpertDeviceCacheKey,
     ExpertDeviceCacheValue,
 )
+from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedStreamPrefetchHost
 from mirai.core.training.residency.device_residency import DeviceResidencyPlanner
 from mirai.core.moe.storage.physical_weights import PhysicalExpertPairSource
 
@@ -66,10 +68,17 @@ class TemporalExpertLineage:
             raise ValueError("Temporal cache requires a sequential cond or uncond branch.")
 
 
+def _validate_lookahead(layers: int) -> None:
+    if type(layers) is not int or layers not in (1, 2):
+        raise ValueError("lookahead_layers must be 1 or 2.")
+
+
 class TemporalRouteHistory:
     """Bounded host-known route counts, isolated by lineage and clip."""
 
-    def __init__(self, *, max_layers: int, max_experts: int) -> None:
+    def __init__(self, *, max_layers: int, max_experts: int, lookahead_layers: int = 1) -> None:
+        _validate_lookahead(lookahead_layers)
+        self.lookahead_layers = lookahead_layers
         if type(max_layers) is not int or type(max_experts) is not int or max_layers < 1 or max_experts < 1:
             raise ValueError("Temporal route history bounds must be positive.")
         self.max_layers = int(max_layers)
@@ -100,19 +109,35 @@ class TemporalRouteHistory:
         older = previous[1] if previous is not None and previous[0] == step - 1 else ()
         self._visits[lineage] = (step, counts, older)
 
-    def predict(self, *, step: int, branch: str) -> dict[TemporalExpertLineage, tuple[tuple[int, int], ...]]:
+    def predict(
+        self, *, step: int, branch: str, current_layer: str | None = None,
+        layer_order: tuple[str, ...] | list[str] | None = None,
+    ) -> dict[TemporalExpertLineage, tuple[tuple[int, int], ...]]:
         """Predict demand from the immediately preceding visit of each layer."""
         if branch not in {"cond", "uncond"} or type(step) is not int or step < 0:
             raise ValueError("Invalid temporal prediction step or CFG branch.")
+        window = None
+        if self.lookahead_layers == 2:
+            if (not isinstance(layer_order, (tuple, list)) or not layer_order
+                    or any(not isinstance(name, str) or not name.strip() for name in layer_order)
+                    or len(set(layer_order)) != len(layer_order)
+                    or (current_layer is not None and current_layer not in layer_order)):
+                raise ValueError("Two-layer prediction requires a unique layer order and known current layer.")
+            start = 0 if current_layer is None else layer_order.index(current_layer) + 1
+            window = layer_order[start:start + 2]
         result = {}
         for lineage, (last_step, counts, older) in self._visits.items():
             if lineage.branch != branch or last_step != step - 1:
+                continue
+            if window is not None and lineage.layer not in window:
                 continue
             scores = tuple(
                 (expert, count * (2 if expert < len(older) and older[expert] else 1))
                 for expert, count in enumerate(counts) if count
             )
             result[lineage] = tuple(sorted(scores, key=lambda item: (-item[1], item[0])))
+        if window is not None:
+            return dict(sorted(result.items(), key=lambda item: window.index(item[0].layer)))
         return result
 
 
@@ -122,13 +147,14 @@ def rank_temporal_weight_requests(
     projections: tuple[str, ...],
     key_for: Callable[[TemporalExpertLineage, int, str], ExpertDeviceCacheKey],
     known_lineage: dict[ExpertDeviceCacheKey, tuple[str, str, str, str]],
-    limit: int,
+    limit: int | None = None,
+    layer_priority: bool = False,
 ) -> tuple[
     list[tuple[ExpertDeviceCacheKey, tuple[int, TemporalExpertLineage, int, str]]],
     dict[ExpertDeviceCacheKey, tuple[str, str, str, str]],
 ]:
     """Deduplicate and order temporal predictions by physical key and demand."""
-    if type(limit) is not int or limit < 1:
+    if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("Temporal prefetch bound must be positive.")
     if not projections or any(not name for name in projections):
         raise ValueError("Temporal prefetch needs explicit projection identities.")
@@ -146,7 +172,13 @@ def rank_temporal_weight_requests(
                 prior = candidates.get(key)
                 if prior is None or score > prior[0]:
                     candidates[key] = (score, lineage, expert, projection)
-    selected = sorted(candidates.items(), key=lambda item: -item[1][0])[:limit]
+    if layer_priority:
+        order = {lineage: index for index, lineage in enumerate(predictions)}
+        selected = sorted(candidates.items(), key=lambda item: (
+            order[item[1][1]], -item[1][0], item[1][2],
+        ))[:limit]
+    else:
+        selected = sorted(candidates.items(), key=lambda item: -item[1][0])[:limit]
     return selected, candidate_lineage
 
 
@@ -154,7 +186,13 @@ class TemporalWeightPrefetcher:
     """Schedule bounded, deduplicated H2D transfers through the shared cache."""
 
     def __init__(self, cache: ExpertDeviceCache, planner: DeviceResidencyPlanner, *,
-                 reservation: str = "expert_device_cache", max_prefetch: int) -> None:
+                 reservation: str = "expert_device_cache", max_prefetch: int,
+                 lookahead_layers: int = 1) -> None:
+        _validate_lookahead(lookahead_layers)
+        if lookahead_layers == 2 and cache.admission_policy != "oled_temporal":
+            raise ValueError("Two-layer prediction requires oled_temporal admission.")
+        self.lookahead_layers = lookahead_layers
+        self._packed: dict[str, tuple[PackedStreamPrefetchHost, dict[str, str]]] = {}
         if type(max_prefetch) is not int or max_prefetch < 1:
             raise ValueError("Temporal prefetch bound must be positive.")
         if not cache.enabled or cache.admission_policy not in {"oled_temporal", "mira_hot_stage"}:
@@ -165,6 +203,11 @@ class TemporalWeightPrefetcher:
         self._weight_lineage: dict[ExpertDeviceCacheKey, tuple[str, str, str, str]] = {}
         self._tier_profile = None
         planner.replace(reservation, int(cache.snapshot()["capacity_bytes"]))
+
+    def bind_packed_layer(self, layer: str, owner: Any) -> None:
+        mapping = owner._packed_source
+        if self.lookahead_layers == 2 and isinstance(mapping, PackedStreamPrefetchHost):
+            self._packed[layer] = mapping, owner._packed_tensor_names
 
     def configure_tier_profile(self, profile: Any) -> None:
         from .expert_tier_cache import ExpertTierCostProfile
@@ -182,6 +225,13 @@ class TemporalWeightPrefetcher:
         self._tier_profile = None
         self._clip = str(clip)
 
+    def end_branch(self) -> None:
+        if self.lookahead_layers == 2:
+            with ExitStack() as cleanup:
+                for mapping in {id(m): m for m, _ in self._packed.values()}.values():
+                    cleanup.callback(mapping.cancel_lookahead, minimum_distance=1)
+                self.cache.set_temporal_demand({})
+
     def schedule(
         self,
         predictions: dict[TemporalExpertLineage, tuple[tuple[int, int], ...]],
@@ -190,30 +240,46 @@ class TemporalWeightPrefetcher:
         key_for: Callable[[TemporalExpertLineage, int, str], ExpertDeviceCacheKey],
         source: Callable[[TemporalExpertLineage, int, str], ExpertDeviceCacheValue],
         stream: object,
+        protected_projections: tuple[str, ...] = (),
     ) -> int:
         """Use the owning cache's physical keys so CFG branches share weights."""
         if not projections or any(not name for name in projections):
             raise ValueError("Temporal prefetch needs explicit projection identities.")
         if not self._clip or any(lineage.clip != self._clip for lineage in predictions):
             raise ValueError("Temporal prefetch clip lineage does not match.")
+        if self.lookahead_layers == 2 and (
+            len(predictions) > 2 or len({lineage.branch for lineage in predictions}) > 1
+        ):
+            raise ValueError("Two-layer prefetch requires one ordered branch window.")
         self._weight_lineage = {
             key: value for key, value in self._weight_lineage.items() if self.cache.contains(key)
         }
-        limit = self.max_prefetch
-        if self.cache.admission_policy == "mira_hot_stage":
-            if self._tier_profile is None:
-                raise RuntimeError("HOT/STAGE measured-cost profile is not configured.")
-            limit = max(1, sum(len(values) for values in predictions.values()) * len(projections))
+        if self.cache.admission_policy == "mira_hot_stage" and self._tier_profile is None:
+            raise RuntimeError("HOT/STAGE measured-cost profile is not configured.")
         selected, candidate_lineage = rank_temporal_weight_requests(
             predictions, projections=projections, key_for=key_for,
-            known_lineage=self._weight_lineage, limit=limit,
+            known_lineage=self._weight_lineage, layer_priority=self.lookahead_layers == 2,
         )
         if self.cache.admission_policy == "mira_hot_stage":
             scores = self._tier_profile.savings({key: value[0] for key, value in selected})
             self.cache.set_mira_savings(scores)
-            selected = sorted(selected, key=lambda item: (-scores[item[0]], item[0]))[:self.max_prefetch]
+            selected.sort(key=lambda item: (-scores[item[0]], item[0]))
         else:
-            self.cache.set_temporal_demand({key: value[0] for key, value in selected})
+            # Predicted victims need their own scores even beyond the transfer window.
+            if len(selected) > self.cache.frequency_capacity:
+                residents = {key for key, _ in selected if self.cache.contains(key)}
+                if len(residents) > self.cache.frequency_capacity:
+                    raise ValueError("Predicted resident rows exceed temporal metadata capacity.")
+                selected.sort(key=lambda item: item[0] not in residents)
+                del selected[self.cache.frequency_capacity:]
+            scores = {key: value[0] for key, value in selected}
+            distances = None
+            if self.lookahead_layers == 2:
+                layers = {lineage: i for i, lineage in enumerate(predictions, 1)}
+                distances = {key: layers[value[1]] for key, value in selected}
+            self.cache.set_temporal_demand(
+                scores, protected_projections=protected_projections, distances=distances,
+            )
         for key, _value in selected:
             if self.cache.contains(key):
                 self._weight_lineage[key] = candidate_lineage[key]
@@ -221,9 +287,19 @@ class TemporalWeightPrefetcher:
         for key, (_score, lineage, expert, projection) in selected:
             if queued >= self.max_prefetch:
                 break
-            if self.cache.prefetch(key, partial(source, lineage, expert, projection),
-                                   device=lineage.device, stream=stream):
+            load = partial(source, lineage, expert, projection)
+            if self.lookahead_layers == 2 and lineage.layer in self._packed:
+                mapping, names = self._packed[lineage.layer]
+                transfer = partial(
+                    mapping.temporal_pair, names, projection, expert, device=lineage.device, distance=distances[key],
+                )
+                added = self.cache.prefetch(key, load, device=lineage.device, stream=stream, transfer=transfer)
+            else:
+                added = self.cache.prefetch(key, load, device=lineage.device, stream=stream)
+            if added:
                 queued += 1
+            elif self.lookahead_layers == 2 and not self.cache.contains(key):
+                break
             if self.cache.contains(key):
                 self._weight_lineage[key] = candidate_lineage[key]
         return queued
@@ -258,7 +334,13 @@ class TemporalExpertRun:
         version_module: torch.nn.Module | None = None,
         route_history: bool = True,
         tier_profile_path: str = "",
+        lookahead_layers: int = 1,
     ) -> None:
+        _validate_lookahead(lookahead_layers)
+        if lookahead_layers == 2 and (not route_history or prefetch_cache is None
+                                      or prefetch_cache.admission_policy != "oled_temporal"):
+            raise ValueError("Two-layer prediction requires oled_temporal route history.")
+        self.lookahead_layers = lookahead_layers
         if not layers or len({layer.name for layer in layers}) != len(layers):
             raise ValueError("Temporal execution requires uniquely named expert layers.")
         if (type(cpu_max_misses) is not int or not 0 <= cpu_max_misses <= 10
@@ -325,10 +407,12 @@ class TemporalExpertRun:
         if prefetch_cache is not None:
             max_experts = max(int(layer.owner.num_experts) for layer in layers)
             if route_history:
-                self._history = TemporalRouteHistory(max_layers=2 * len(layers), max_experts=max_experts)
+                self._history = TemporalRouteHistory(
+                    max_layers=2 * len(layers), max_experts=max_experts, lookahead_layers=lookahead_layers,
+                )
                 self._history.begin_clip(self.clip)
             self._prefetcher = TemporalWeightPrefetcher(
-                prefetch_cache, planner, max_prefetch=self.PREFETCH_LIMIT
+                prefetch_cache, planner, max_prefetch=self.PREFETCH_LIMIT, lookahead_layers=lookahead_layers,
             )
             self._prefetcher.begin_clip(self.clip)
             for layer in layers:
@@ -343,6 +427,7 @@ class TemporalExpertRun:
                     self._tier_provider_bindings[layer.name] = provider
                 else:
                     pair_source = _PackedInt8PairSource(owner)
+                    self._prefetcher.bind_packed_layer(layer.name, owner)
                 for projection in owner.expert_mlp_spec.tensor_names:
                     pair = pair_source.physical_tensors(projection)
                     for value in pair:
@@ -534,6 +619,7 @@ class TemporalExpertRun:
 
     def schedule_predictions(
         self, predictions: dict[TemporalExpertLineage, tuple[tuple[int, int], ...]],
+        *, current_layer: str | None = None,
     ) -> int:
         """Schedule physical projections for the active generation and branch."""
         if self._prefetcher is None or self._prefetch_stream is None:
@@ -563,6 +649,10 @@ class TemporalExpertRun:
         return self._prefetcher.schedule(
             predictions, projections=projections, key_for=key_for,
             source=source, stream=self._prefetch_stream,
+            protected_projections=tuple(
+                f"{self._layer_by_name[current_layer].owner._expert_device_cache_namespace}:{name}"
+                for name in projections
+            ) if current_layer is not None else (),
         )
 
     def schedule_speculative(self, layer_name: str, experts: tuple[int, ...], window: Any) -> int:
@@ -620,7 +710,9 @@ class TemporalExpertRun:
         if self._history is not None:
             self._consume_counts(branch)
             assert self._prefetcher is not None and self._prefetch_stream is not None
-            predictions = self._history.predict(step=step, branch=branch)
+            predictions = self._history.predict(
+                step=step, branch=branch, layer_order=tuple(self._layer_by_name) if self.lookahead_layers == 2 else None,
+            )
             if predictions:
                 self.schedule_predictions(predictions)
             self._tables[branch].zero_()
@@ -638,6 +730,8 @@ class TemporalExpertRun:
         self._check_recovery_version()
         self._check_tier_source_versions()
         if self._history is not None:
+            if self.lookahead_layers == 2:
+                self._prefetcher.end_branch()
             branch = self._branch
             host = self._hosts[branch]
             host.copy_(self._tables[branch], non_blocking=True)
@@ -664,6 +758,14 @@ class TemporalExpertRun:
         if (tokens.ndim != 2 or indices.ndim != 2 or scores.shape != indices.shape
                 or indices.shape[0] != tokens.shape[0] or indices.shape[1] < 1):
             raise ValueError("Temporal execution requires matching token-major route tensors.")
+        if self.lookahead_layers == 2:
+            if index != len(self._visited):
+                raise RuntimeError("Two-layer prediction requires sequential layer visits.")
+            current = self.layers[index].name
+            predictions = self._history.predict(
+                step=self._step, branch=self._branch, current_layer=current, layer_order=tuple(self._layer_by_name),
+            )
+            self.schedule_predictions(predictions, current_layer=current)
         self._visited.add(index)
         retained = None
         if self._pruner is not None:
@@ -730,11 +832,13 @@ class TemporalExpertRun:
                 if self._recovery_worker is not None:
                     self._recovery_worker.close()
             finally:
-                for _step, _host, event in self._pending.values():
-                    event.synchronize()
-                self._pending.clear()
-                if self._prefetcher is not None:
-                    self._prefetcher.cache.clear()
+                with ExitStack() as cleanup:
+                    if self._prefetcher is not None:
+                        cleanup.callback(self._prefetcher.cache.clear)
+                        cleanup.callback(self._prefetcher.end_branch)
+                    for _step, _host, event in self._pending.values():
+                        event.synchronize()
+                    self._pending.clear()
         finally:
             if self._feature_cache is not None:
                 self._feature_cache.reset(self.clip)

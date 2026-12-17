@@ -286,6 +286,7 @@ configuration and compatibility rules are documented in
 - **Train-state CPU offload** — Independently offloads activations, gradients, optimizer state, and trainable parameters with explicit ownership.
 - **Re-dequantized expert backward** — Reconstructs frozen expert operands during backward instead of retaining dequantized forward tensors in autograd.
 - **Paired and chunked dequantization** — Reconstructs routed expert projections in bounded pairs or chunks per operation.
+- **Expert cache hysteresis** — Experimental score thresholds for expert replacement and explicit temporary cache budget loans.
 - **Routed-expert device cache** — Byte-bounded cache retaining reconstructed INT8 experts with optional frequency-based admission control.
 - **Cache-aware expert miss coalescing** — Resolves cache hits locally, deduplicates misses, and transfers unique miss sets in one coalesced batch. [(paper)](https://arxiv.org/abs/2608.16157)
 - **Hardware-adaptive expert transfer profiles** — Versioned calibration artifact sizing cache and prefetch limits from measured compute and H2D throughput. [(paper)](https://arxiv.org/abs/2608.16157)

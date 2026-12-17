@@ -751,6 +751,16 @@ _QUANTIZED_NON_DEFAULT_POLICY_VALUES: dict[str, dict[str, object]] = {
     "moe_batched_gather": {"moe_batched_gather": True},
     "packed_shard_size_mb": {"packed_shard_size_mb": 512},
     "int8_workspace_mb": {"int8_workspace_mb": 64},
+    "expert_device_cache_hysteresis_ratio": {
+        "expert_device_cache_gib": 1.0,
+        "expert_device_cache_policy": "routing_frequency",
+        "expert_device_cache_hysteresis_ratio": 1.25,
+    },
+    "expert_device_cache_hysteresis_margin": {
+        "expert_device_cache_gib": 1.0,
+        "expert_device_cache_policy": "routing_frequency",
+        "expert_device_cache_hysteresis_margin": 4.0,
+    },
     "expert_device_cache_hot_fraction": {
         "expert_device_cache_gib": 1.0,
         "expert_device_cache_policy": "mira_hot_stage",
