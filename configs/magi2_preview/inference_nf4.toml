@@ -1,8 +1,4 @@
-# MAGI-2 Preview native inference with NF4-packed routed experts.
-#
-# Same storage decision as configs/magi2_preview/train_nf4.toml: only the three
-# routed expert tensors of each MoE layer are packed, and the load path packs
-# them shard by shard so the released BF16 expert stack is never held whole.
+# Inference — 32 GiB VRAM / 96 GiB RAM (unmeasured target).
 preset = "magi2_preview_offload"
 
 [model]
@@ -16,6 +12,8 @@ refiner_subfolder = "refiner"
 refiner_attention_backend = "auto"
 
 [inference]
+blocks_to_swap = 40
+block_swap_mode = "async"
 task = "text_to_video"
 cfg_mode = "batched"
 stage_text_encoder_before_denoiser = true
@@ -34,7 +32,7 @@ moe_activation_backend = "triton"
 weight_residency_strategy = "block_swap"
 block_swap_prefetch_depth = 1
 minimum_system_memory_gib = 12.0
-max_pinned_host_gib = 16.0
+max_pinned_host_gib = 4.0
 
 [logging]
 output_dir = "./outputs/magi2_preview_inference_nf4"

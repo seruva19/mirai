@@ -1,3 +1,4 @@
+# Training — 24 GiB VRAM / 64 GiB RAM (unmeasured target).
 preset = "lingbot_video_offload"
 
 [model]

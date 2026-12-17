@@ -1,3 +1,4 @@
+# Inference — 80–96 GiB VRAM / 384 GiB free RAM reserve plus model and runtime allocations (unmeasured target).
 preset = "magi2_preview_offload"
 
 [model]
@@ -11,6 +12,8 @@ refiner_subfolder = "refiner"
 refiner_attention_backend = "auto"
 
 [inference]
+blocks_to_swap = 40
+block_swap_mode = "async"
 task = "text_to_video"
 cfg_mode = "batched"
 keep_text_encoder_resident = false

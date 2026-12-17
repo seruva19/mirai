@@ -14,22 +14,21 @@ attributed native modules directly; Diffusers is not a runtime dependency.
 | **Scale** | `30B` total / `3B` active parameters (`30B-A3B` sparse-MoE) |
 | **Backbone** | 48 layers (`hidden_size = 2048`, `attention_heads = 16`, `latent_channels = 16`, `patch_size = 2`), `128` routed experts (`top-8`) + `1` shared expert (`w1` gate, `w3` up, `w2` down with SiLU gated-product combiner), native BSHD attention & packed sequence metadata ([`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md)) |
 | **Supported tasks** | `t2v` / `text_to_video`, `t2i`, `ti2v`, `v2v`, optional 1080p Refiner (`--refine`), distilled 4-step LoRA & DMD 8-step student |
-| **Measured hardware envelopes** | `32 GiB` VRAM + `128 GiB` RAM envelope (`train_nf4_32gb.toml`, `inference_nf4_refiner_32gb.toml` on H100 `30.88 GiB` cap & RTX PRO 6000 Blackwell `96 GB`); resident BF16 on `96 GB` Blackwell |
+| **Measured hardware envelopes** | `32 GiB` VRAM + `128 GiB` RAM envelope (`train_nf4_32gb_96gb_ram.toml`, `inference_nf4_refiner_32gb_96gb_ram.toml` on H100 `30.88 GiB` cap & RTX PRO 6000 Blackwell `96 GB`); resident BF16 on `96 GB` Blackwell |
 | **Target VRAM / RAM (GiB)** | NF4 inference targets 24 / 64 with RAM swap or 32 / 96 resident. Resident BF16 targets 80+ / 160+. |
 | **Training** | LoRA / QLoRA (`nf4`, `int8`, experimental `w4a8`), DoRA, LoRA-FA, sparse delta, adaptive ranks / GoRA, timestep rank masks; `text_to_video`, `image_to_video`, `hybrid_conditioning`, staged `multi_task_video` |
 
 **On this page:**
-[Download](#download) ·
-[Presets](#presets) ·
-[Training](#training) ·
+[Checkpoints and dependencies](#checkpoints-and-dependencies) ·
+[Configurations](#configurations) ·
 [Inference](#inference) ·
+[Training](#training) ·
 [Model-specific features](#model-specific-features) ·
-[Model-specific configuration](#model-specific-configuration) ·
-[DIET expert pruning](#diet-expert-pruning)
+[Architecture and tuning](#architecture-and-tuning)
 
 ---
 
-## Download
+## Checkpoints and dependencies
 
 The public teacher checkpoint
 [robbyant/lingbot-video-moe-30b-a3b](https://huggingface.co/robbyant/lingbot-video-moe-30b-a3b)
@@ -54,9 +53,13 @@ models/lingbot-video-moe-30b-a3b/
 └── refiner/                       # Optional 1080p refiner component directory
 ```
 
+Check the teacher and DMD model cards for the license terms of each checkpoint.
+Keep `model.params.strict_native_assets = true` to validate shard indexes and
+component identities. See [model-specific features](#model-specific-features).
+
 ---
 
-## Presets
+## Configurations
 
 Configuration resolves in order: **family defaults → named preset (if selected)
 → user overrides**. Setting `model.type = "lingbot-video"` loads
@@ -97,91 +100,44 @@ presets under `mirai/config/presets/`:
   `prompt_rewriter = "lingbot_json"`, `keep_text_encoder_resident = true`,
   `keep_vae_resident = true`).
 
-### Training profiles
+### Shipped profiles
 
-| Profile | Status / Target | Quantization & Residency | Key Settings |
-|---|---|---|---|
-| [`train_nf4_32gb.toml`](../configs/lingbot_video/train_nf4_32gb.toml) | **Measured** (`128 GiB` RAM / `32 GiB` VRAM envelope) | On-load NF4, `block_swap` (`blocks_to_swap = 20`, `async`), chunk `32`, `phase_aware`, `flat_ring` | Aggressive activation checkpointing, `gradient_accumulation = 2`, `paged_adamw_8bit` (`allow_fallback = false`), rank-32 `attn_router_routed_experts`, `max_pinned_host_gib = 16.0`, `frame_buckets = [17, 33]` |
-| [`train_nf4.toml`](../configs/lingbot_video/train_nf4.toml) | Shipped NF4 offload example | On-load NF4, `block_swap` (`blocks_to_swap = 48`, `async`), chunk `16` | Inherits `lingbot_video_offload`, rank-32 `attn_router_routed_experts`, `frame_buckets = [17, 33]` |
-| [`train_bf16.toml`](../configs/lingbot_video/train_bf16.toml) | Shipped resident BF16 example | BF16, `weight_residency_strategy = "disabled"` (`blocks_to_swap = 0`) | Native routed-expert execution, `gradient_checkpointing = "aggressive"`, `cuda_memory_fraction = 0.95`, rank-32 `attn_router_routed_experts` |
-| [`train_w4a8.toml`](../configs/lingbot_video/train_w4a8.toml) | Experimental W4A8 training example | `frozen_weight_quantization = "w4a8"`, `moe_kernel_backend = "w4a8_int8"`, chunk `4`, `blocks_to_swap = 48` | Requires CUDA SM80+ and Triton; input gradients use high-precision reconstructed weights (`moe_kernel_backend = "torch"` for weight-only reference) |
+Hardware targets list VRAM / host RAM in GiB. Measurements apply only to
+the hardware and workloads described below.
 
-### Inference profiles
-
-| Profile | Status / Target | Quantization & Residency | Key Settings |
-|---|---|---|---|
-| [`inference_nf4_24gb.toml`](../configs/lingbot_video/inference_nf4_24gb.toml) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | On-load NF4, 20 synchronous RAM swaps, chunk 16 | Sequential CFG, non-resident text encoder and VAE |
-| [`inference_nf4_32gb.toml`](../configs/lingbot_video/inference_nf4_32gb.toml) | Target 32 GiB VRAM / 96 GiB RAM (resident NF4) | On-load NF4, `weight_residency_strategy = "disabled"`, chunk `16` | `moe_pad_backend = "vectorized"`, `moe_reorder_backend = "triton_pack"`, `moe_restore_backend = "triton"`, non-resident text encoder and VAE |
-| [`inference_nf4_refiner_32gb.toml`](../configs/lingbot_video/inference_nf4_refiner_32gb.toml) | **Measured** `32 GiB` base + 1080p Refiner profile | On-load NF4 + `refiner_frozen_weight_quantization = "nf4"` | Triton MoE packing and restoration (`moe_pad_backend = "vectorized"`, `moe_reorder_backend = "triton_pack"`, `moe_restore_backend = "triton"`), `vae_tiling = true`, `vae_tile_size = 480`, `vae_tile_stride = 384` (disabled by default in provider) |
-| [`inference_bf16.toml`](../configs/lingbot_video/inference_bf16.toml) | Shipped resident BF16 example | BF16, `weight_residency_strategy = "disabled"` | `cfg_mode = "batched"`, `prompt_rewriter = "lingbot_json"`, resident text encoder and VAE, `denoising_strength = 1.0` |
-| [`inference_bf16_block_swap.toml`](../configs/lingbot_video/inference_bf16_block_swap.toml) | Shipped BF16 RAM offload example | BF16, `block_swap` (`blocks_to_swap = 40`, `async`, prefetch `1`) | Non-resident text encoder and VAE, `cuda_memory_fraction = 0.95`, `minimum_system_memory_gib = 8.0` |
-
----
-
-## Training
-
-Set `model.path`, `dataset.path`, and `logging.output_dir` in your profile,
-then validate and launch:
-
-```bash
-python scripts/train.py --config configs/lingbot_video/train_nf4.toml --dry-run
-python scripts/train.py --config configs/lingbot_video/train_nf4.toml
-python scripts/train.py --config configs/lingbot_video/train_nf4.toml --resume <checkpoint-path>
-```
-
-- **Conditioning strategies (`strategy.type`):** `text_to_video`,
-  `image_to_video` (masks and preserves frame 0; supports
-  `strategy.params = { first_frame_conditioning_p = 1.0 }`),
-  `hybrid_conditioning` (requires precomputed `clip_embed` alongside cached
-  `text_embeds`; native raw-video cache does not synthesize `clip_embed`), and
-  staged `multi_task_video` (T2I:T2V:I2V curriculum; one-frame T2I records
-  require precomputed LingBot-compatible `BCTHW` latents and every registered
-  sample requires canonical `training_task`). Dynamic resolution/frame stages
-  feed actual latent shapes into `model.params.flow_shift_mode = "dynamic"`:
-
-```toml
-[strategy]
-type = "multi_task_video"
-params = { first_frame_conditioning_p = 1.0 }
-
-[training.curriculum]
-enabled = true
-resolution_schedule = { "0" = "256x256", "1000" = "512x512" }
-frame_schedule = { "0" = 1, "1000" = 33 }
-
-[training.curriculum.task_mix_schedule."0"]
-text_to_image = 1
-
-[training.curriculum.task_mix_schedule."1000"]
-text_to_video = 6
-image_to_video = 3
-```
-- **Adapters & frozen-weight formats:** Adapter target presets include
-  `attn_only`, `shared_mlp_only`, `attn_shared_mlp`, `routed_experts_only`,
-  `attn_routed_experts`, `attn_router_routed_experts`, and `all_linear`, plus
-  DoRA, LoRA-FA, sparse delta, adaptive ranks / GoRA, and timestep rank masks.
-  Supported `memory.frozen_weight_quantization` formats: `fp8`, `int8`, `nf4`,
-  `gguf_iq4`, `gguf_iq3`, `gguf_iq2`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`, and
-  expert-only `w4a8` (`memory.refiner_frozen_weight_quantization` supports all
-  packed formats except `w4a8`). Packed artifacts, learned rotations, and
-  FlexMoE transforms explicitly validate the canonical `w1`/`w3`/`w2` SiLU
-  gated-product graph.
-
-### Measured 32 GiB training envelope
-
-All measurements below run `configs/lingbot_video/train_nf4_32gb.toml` (batch
-size `1`, `gradient_accumulation = 2`, rank-32 `attn_router_routed_experts`
-LoRA):
-
-| Hardware & Stack | Workload | Step Time | Peak VRAM | Peak Host RSS |
-|---|---|---:|---:|---:|
-| **H100 80 GB** (`30.88 GiB` allocator cap, `128 GiB` RAM envelope) | `17` frames @ `256×448` (late-step median) | `6.16 s/step` | `32,420 MiB` (process) | `28.93 GiB` |
-| **H100 80 GB** (`30.88 GiB` allocator cap, `128 GiB` RAM envelope) | `33` frames dominated by `384×688` (steps 2–6 median) | `11.35 s/step` | `29,631 MiB` (process) | `29.63 GiB` |
-| **RTX PRO 6000 Blackwell Server Edition (96 GB, `sm_120`)** (`73854b9`, PyTorch `2.14.1+cu130`, Triton `3.8.0`, FlashInfer `0.7.6.post1`, `bitsandbytes 0.49.2`) | `17` frames @ `256×448` (steps 2–5 mean) | `4.00 s/step` | `19,322 MiB` alloc (`20,324 MiB` reserved) | `25.04 GiB` (`29.77 GiB` tracked) |
+| Profile | Mode | Target Hardware | Residency & Precision | Highlights |
+|---|---|---|---|---|
+| [`inference_nf4_24gb_64gb_ram.toml`](../configs/lingbot_video/inference_nf4_24gb_64gb_ram.toml) | Inference | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | On-load NF4, 20 synchronous RAM swaps, chunk 16 | Sequential CFG, non-resident text encoder and VAE |
+| [`inference_nf4_32gb_96gb_ram.toml`](../configs/lingbot_video/inference_nf4_32gb_96gb_ram.toml) | Inference | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | On-load NF4, `weight_residency_strategy = "disabled"`, chunk `16` | `moe_pad_backend = "vectorized"`, `moe_reorder_backend = "triton_pack"`, `moe_restore_backend = "triton"`, non-resident text encoder and VAE |
+| [`inference_nf4_refiner_32gb_96gb_ram.toml`](../configs/lingbot_video/inference_nf4_refiner_32gb_96gb_ram.toml) | Inference | Target 32 / 96. **Measured** with 32 GiB VRAM / 128 GiB RAM | On-load NF4 + `refiner_frozen_weight_quantization = "nf4"` | Triton MoE packing and restoration (`moe_pad_backend = "vectorized"`, `moe_reorder_backend = "triton_pack"`, `moe_restore_backend = "triton"`), `vae_tiling = true`, `vae_tile_size = 480`, `vae_tile_stride = 384` (disabled by default in provider) |
+| [`inference_bf16_80gb_fast.toml`](../configs/lingbot_video/inference_bf16_80gb_fast.toml) | Inference | Target 80–96 GiB VRAM / 160+ GiB RAM (unmeasured) | BF16, `weight_residency_strategy = "disabled"` | `cfg_mode = "batched"`, `prompt_rewriter = "lingbot_json"`, resident text encoder and VAE, `denoising_strength = 1.0` |
+| [`inference_bf16_block_swap.toml`](../configs/lingbot_video/inference_bf16_block_swap.toml) | Inference | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | BF16, `block_swap` (`blocks_to_swap = 40`, `async`, prefetch `1`) | Non-resident text encoder and VAE, `cuda_memory_fraction = 0.95`, `minimum_system_memory_gib = 8.0` |
+| [`inference_distilled_4step_nf4_32gb_96gb_ram.toml`](../configs/lingbot_video/inference_distilled_4step_nf4_32gb_96gb_ram.toml) | Inference | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | Resident NF4, chunk `16` | Rank-128 `attn_shared_mlp` LoRA on the teacher. Pass `--adapter` and `--inference-profile distilled-4step`. |
+| [`train_nf4_32gb_96gb_ram.toml`](../configs/lingbot_video/train_nf4_32gb_96gb_ram.toml) | Training | Target 32 / 96. **Measured** with 32 GiB VRAM / 128 GiB RAM | On-load NF4, `block_swap` (`blocks_to_swap = 20`, `async`), chunk `32`, `phase_aware`, `flat_ring` | Aggressive activation checkpointing, `gradient_accumulation = 2`, `paged_adamw_8bit` (`allow_fallback = false`), rank-32 `attn_router_routed_experts`, `max_pinned_host_gib = 16.0`, `frame_buckets = [17, 33]` |
+| [`train_nf4_24gb_64gb_ram.toml`](../configs/lingbot_video/train_nf4_24gb_64gb_ram.toml) | Training | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | On-load NF4, `block_swap` (`blocks_to_swap = 48`, `async`), chunk `16` | Inherits `lingbot_video_offload`, rank-32 `attn_router_routed_experts`, `frame_buckets = [17, 33]` |
+| [`train_bf16.toml`](../configs/lingbot_video/train_bf16.toml) | Training | Target 80–96 GiB VRAM / 160+ GiB RAM (unmeasured) | BF16, `weight_residency_strategy = "disabled"` (`blocks_to_swap = 0`) | Native routed-expert execution, `gradient_checkpointing = "aggressive"`, `cuda_memory_fraction = 0.95`, rank-32 `attn_router_routed_experts` |
+| [`train_w4a8.toml`](../configs/lingbot_video/train_w4a8.toml) | Training (experimental) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | `frozen_weight_quantization = "w4a8"`, `moe_kernel_backend = "w4a8_int8"`, chunk `4`, `blocks_to_swap = 48` | Requires CUDA SM80+ and Triton; input gradients use high-precision reconstructed weights (`moe_kernel_backend = "torch"` for weight-only reference) |
 
 ---
 
 ## Inference
+
+For resident NF4 on the 32 / 96 target, pass the prompt directly.
+
+```bash
+python scripts/infer.py \
+  --config configs/lingbot_video/inference_nf4_32gb_96gb_ram.toml \
+  --prompt "A sailboat crosses a calm lake at sunset." --frames 17
+```
+
+For a short run on the unmeasured 24 / 64 target, use
+
+```bash
+python scripts/infer.py \
+  --config configs/lingbot_video/inference_nf4_24gb_64gb_ram.toml \
+  --width 448 --height 256 --frames 17 \
+  --prompt "A sailboat crosses a calm lake at sunset."
+```
 
 ### CLI usage and tasks
 
@@ -199,7 +155,7 @@ adapters trained with shipped `train_*.toml` profiles:
 # Text-to-Video with trained adapter
 python inference/lingbot_video/generate.py \
   --prompt @prompt.json \
-  --adapter <adapter-path> \
+  --adapter "$ADAPTER" \
   --adapter-preset attn_router_routed_experts \
   --out outputs/clip.mp4
 
@@ -273,11 +229,11 @@ byte string is the conditioning
   `1` (unconditional pass and negative-prompt encoding skipped), flow shift `3`,
   rank/alpha `128`, unit LoRA scale, and `attn_shared_mlp` target preset
   (explicit CLI flags override defaults). A ready-to-use 32 GiB NF4 config ships
-  at `configs/lingbot_video/inference_distilled_4step_nf4_32gb.toml`:
+  at `configs/lingbot_video/inference_distilled_4step_nf4_32gb_96gb_ram.toml`:
   ```bash
   python inference/lingbot_video/generate.py \
-    --config configs/lingbot_video/inference_distilled_4step_nf4_32gb.toml \
-    --adapter <lightlingbot-v2.safetensors> \
+    --config configs/lingbot_video/inference_distilled_4step_nf4_32gb_96gb_ram.toml \
+    --adapter lightlingbot-v2.safetensors \
     --inference-profile distilled-4step \
     --prompt @prompt.json \
     --out outputs/clip.mp4
@@ -318,8 +274,8 @@ Blackwell Server Edition (`96 GB`, `sm_120`, PyTorch `2.14.1+cu130`, Triton
 
 | Hardware & Stack | Profile / Mode | Shape & Steps | Denoise Time | Decode Time | Total Wall Time | Peak Process VRAM | Peak Host RSS |
 |---|---|---|---:|---:|---:|---:|---:|
-| **H100 80 GB** (`30.88 GiB` cap) | `inference_nf4_refiner_32gb.toml` (base + 1080p Refiner) | `480×832×17` (25) + `1920×1088×17` (8) | `68.31 s` base / `239.72 s` refine | `6.32 s` | `367.19 s` | `23,973 MiB` | `49.13 GiB` |
-| **RTX PRO 6000 Blackwell 96 GB** (`73854b9`) | `inference_nf4_refiner_32gb.toml` | `480×832×17` (25) + `1920×1088×17` (8) | — | — | `386.5 s` | — | — |
+| **H100 80 GB** (`30.88 GiB` cap) | `inference_nf4_refiner_32gb_96gb_ram.toml` (base + 1080p Refiner) | `480×832×17` (25) + `1920×1088×17` (8) | `68.31 s` base / `239.72 s` refine | `6.32 s` | `367.19 s` | `23,973 MiB` | `49.13 GiB` |
+| **RTX PRO 6000 Blackwell 96 GB** (`73854b9`) | `inference_nf4_refiner_32gb_96gb_ram.toml` | `480×832×17` (25) + `1920×1088×17` (8) | — | — | `386.5 s` | — | — |
 | **RTX PRO 6000 Blackwell 96 GB** (`73854b9`) | `distilled-4step` (`LightLingBot-Video` v2) | `480×832×17`, 4 steps | — | — | `27.1 s` | — | — |
 | **RTX PRO 6000 Blackwell 96 GB** (`73854b9`) | `dmd-8step` (`lingbot-video-moe-dmd-30b-a3b`, CFG 1, 24 FPS) | `480×832×121`, 8 steps | — | — | `106.3 s` | — | — |
 
@@ -378,6 +334,71 @@ Resident BF16 `inference/bench.py` matrix on **RTX PRO 6000 Blackwell Server Edi
 
 ---
 
+## Training
+
+For the resume command, set `CHECKPOINT` to a saved training checkpoint.
+
+Set `model.path`, `dataset.path`, and `logging.output_dir` in your profile,
+then validate and launch:
+
+```bash
+python scripts/train.py --config configs/lingbot_video/train_nf4_24gb_64gb_ram.toml --dry-run
+python scripts/train.py --config configs/lingbot_video/train_nf4_24gb_64gb_ram.toml
+python scripts/train.py --config configs/lingbot_video/train_nf4_24gb_64gb_ram.toml --resume "$CHECKPOINT"
+```
+
+- **Conditioning strategies (`strategy.type`):** `text_to_video`,
+  `image_to_video` (masks and preserves frame 0; supports
+  `strategy.params = { first_frame_conditioning_p = 1.0 }`),
+  `hybrid_conditioning` (requires precomputed `clip_embed` alongside cached
+  `text_embeds`; native raw-video cache does not synthesize `clip_embed`), and
+  staged `multi_task_video` (T2I:T2V:I2V curriculum; one-frame T2I records
+  require precomputed LingBot-compatible `BCTHW` latents and every registered
+  sample requires canonical `training_task`). Dynamic resolution/frame stages
+  feed actual latent shapes into `model.params.flow_shift_mode = "dynamic"`:
+
+```toml
+[strategy]
+type = "multi_task_video"
+params = { first_frame_conditioning_p = 1.0 }
+
+[training.curriculum]
+enabled = true
+resolution_schedule = { "0" = "256x256", "1000" = "512x512" }
+frame_schedule = { "0" = 1, "1000" = 33 }
+
+[training.curriculum.task_mix_schedule."0"]
+text_to_image = 1
+
+[training.curriculum.task_mix_schedule."1000"]
+text_to_video = 6
+image_to_video = 3
+```
+- **Adapters & frozen-weight formats:** Adapter target presets include
+  `attn_only`, `shared_mlp_only`, `attn_shared_mlp`, `routed_experts_only`,
+  `attn_routed_experts`, `attn_router_routed_experts`, and `all_linear`, plus
+  DoRA, LoRA-FA, sparse delta, adaptive ranks / GoRA, and timestep rank masks.
+  Supported `memory.frozen_weight_quantization` formats: `fp8`, `int8`, `nf4`,
+  `gguf_iq4`, `gguf_iq3`, `gguf_iq2`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`, and
+  expert-only `w4a8` (`memory.refiner_frozen_weight_quantization` supports all
+  packed formats except `w4a8`). Packed artifacts, learned rotations, and
+  FlexMoE transforms explicitly validate the canonical `w1`/`w3`/`w2` SiLU
+  gated-product graph.
+
+### Measured 32 GiB training envelope
+
+All measurements below run `configs/lingbot_video/train_nf4_32gb_96gb_ram.toml` (batch
+size `1`, `gradient_accumulation = 2`, rank-32 `attn_router_routed_experts`
+LoRA):
+
+| Hardware & Stack | Workload | Step Time | Peak VRAM | Peak Host RSS |
+|---|---|---:|---:|---:|
+| **H100 80 GB** (`30.88 GiB` allocator cap, `128 GiB` RAM envelope) | `17` frames @ `256×448` (late-step median) | `6.16 s/step` | `32,420 MiB` (process) | `28.93 GiB` |
+| **H100 80 GB** (`30.88 GiB` allocator cap, `128 GiB` RAM envelope) | `33` frames dominated by `384×688` (steps 2–6 median) | `11.35 s/step` | `29,631 MiB` (process) | `29.63 GiB` |
+| **RTX PRO 6000 Blackwell Server Edition (96 GB, `sm_120`)** (`73854b9`, PyTorch `2.14.1+cu130`, Triton `3.8.0`, FlashInfer `0.7.6.post1`, `bitsandbytes 0.49.2`) | `17` frames @ `256×448` (steps 2–5 mean) | `4.00 s/step` | `19,322 MiB` alloc (`20,324 MiB` reserved) | `25.04 GiB` (`29.77 GiB` tracked) |
+
+---
+
 ## Model-specific features
 
 - **Intra-block routed expert offload** — Set
@@ -408,7 +429,11 @@ Resident BF16 `inference/bench.py` matrix on **RTX PRO 6000 Blackwell Server Edi
   DiT with native solver, resolution, and optional VAE tiling semantics.
   [(repo)](https://github.com/Robbyant/lingbot-video)
 
-## Model-specific configuration
+---
+
+## Architecture and tuning
+
+### Model-specific configuration
 
 Only keys whose accepted values or behavior are specific to LingBot Video are
 listed here. Shared training, MoE, adapter, memory, and inference keys remain in
@@ -436,7 +461,7 @@ listed here. Shared training, MoE, adapter, memory, and inference keys remain in
 | `dataset.caption_format` | `lingbot_json` resolves and schema-checks each training caption at cache time. |
 | `inference.prompt_rewriter` | `lingbot_json` applies the same caption resolution and schema check to inference prompts. |
 
-## DIET expert pruning
+### DIET expert pruning
 
 DIET is an experimental opt-in offline transform: paired CFG deletion responses
 and cosine-distance ODL select survivors while retaining original router IDs and

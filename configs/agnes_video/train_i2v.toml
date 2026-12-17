@@ -1,3 +1,4 @@
+# Training — 80–96 GiB VRAM / 160+ GiB RAM (unmeasured target).
 [model]
 type = "agnes-video"
 path = "./models/agnes-video"

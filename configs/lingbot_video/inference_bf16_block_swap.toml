@@ -1,7 +1,8 @@
+# Inference — 32 GiB VRAM / 96 GiB RAM (unmeasured target).
 # LingBot Video inference with BF16 weights on a device that cannot hold them.
 #
 # The denoiser keeps its uncompressed BF16 weights, so the sampled result is the
-# one `inference_bf16.toml` produces; only where the block weights live between
+# one `inference_bf16_80gb_fast.toml` produces; only where the block weights live between
 # their forwards differs. Blocks beyond the resident set are staged in host RAM
 # and copied in for their own forward, which trades PCIe bandwidth per denoise
 # step for device capacity.

@@ -23,7 +23,7 @@ from `CONFIG_REFERENCE.md` instead of supplying them.
   swapping, and expert streaming are optional and default-off;
   `weight_residency_strategy` defaults to `disabled`.
   `configs/lingbot_video/train_bf16.toml` runs fully resident and
-  `configs/lingbot_video/train_nf4.toml` runs block-swapped. Evaluate behavior
+  `configs/lingbot_video/train_nf4_24gb_64gb_ram.toml` runs block-swapped. Evaluate behavior
   against the resident path first, and mark anything that only applies under
   swapping as mode-specific rather than general.
 - Base weights are not always frozen. Adapter training is the main path, but

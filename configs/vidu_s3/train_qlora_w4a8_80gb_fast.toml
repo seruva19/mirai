@@ -1,0 +1,42 @@
+# Training — 80–96 GiB VRAM / 160+ GiB RAM (unmeasured target).
+# Experimental Vidu-S3 Editing-Pro QLoRA-W4A8 adapter training with RAM block swapping.
+# Requires local offline weights under ./models/vidu-s3 (see model_support/vidu_s3.md).
+
+[model]
+type = "vidu-s3"
+path = "./models/vidu-s3"
+dtype = "bf16"
+
+[model.params]
+variant = "vidu-s3-editing-pro"
+allow_distilled_training = true
+vidu_s3_training_objective = "euler_2step"
+
+[adapter]
+type = "lora"
+rank = 8
+alpha = 8.0
+target_preset = "all_with_experts"
+train_router = true
+
+[training]
+gradient_checkpointing = "standard"
+max_steps = 100
+batch_size = 1
+gradient_accumulation = 1
+blocks_to_swap = 9
+block_swap_mode = "async"
+
+[optimizer]
+type = "adamw"
+lr = 1e-4
+
+[memory]
+weight_residency_strategy = "block_swap"
+block_swap_prefetch_depth = 1
+
+[dataset]
+path = "./data/videos"
+
+[logging]
+output_dir = "./outputs/vidu_s3_lora_80gb"

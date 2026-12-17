@@ -1,4 +1,4 @@
-# Target: 24 GiB VRAM / 64 GiB RAM.
+# Inference — 24 GiB VRAM / 64 GiB RAM (unmeasured target).
 [model]
 type = "agnes-video"
 path = "./models/agnes-video"

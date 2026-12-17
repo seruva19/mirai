@@ -1,7 +1,4 @@
-# MAGI-2 Preview inference on a 32 GiB device with a 128 GiB host.
-#
-# Denoiser activation size is set by `--height`, `--width`, and `--frames` on
-# `scripts/infer.py`; this profile is measured at 512x512x57.
+# Inference — 32 GiB VRAM / 96 GiB RAM (unmeasured target).
 preset = "magi2_preview_offload"
 
 [model]
@@ -41,7 +38,7 @@ moe_activation_backend = "triton"
 weight_residency_strategy = "block_swap"
 block_swap_prefetch_depth = 1
 minimum_system_memory_gib = 12.0
-max_pinned_host_gib = 48.0
+max_pinned_host_gib = 4.0
 
 [logging]
 output_dir = "./outputs/magi2_preview_inference_32gb"

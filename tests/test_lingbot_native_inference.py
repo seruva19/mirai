@@ -188,7 +188,7 @@ class Distilled4StepInferenceRecipeTests(unittest.TestCase):
             repo_root
             / "configs"
             / "lingbot_video"
-            / "inference_distilled_4step_nf4_32gb.toml"
+            / "inference_distilled_4step_nf4_32gb_96gb_ram.toml"
         )
         cfg = load_config(str(cfg_path))
         self.assertEqual(cfg.model.type, "lingbot-video")

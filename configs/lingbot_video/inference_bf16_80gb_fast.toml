@@ -1,3 +1,4 @@
+# Inference — 80–96 GiB VRAM / 160+ GiB RAM (unmeasured target).
 preset = "lingbot_video_inference_bf16"
 
 [model]

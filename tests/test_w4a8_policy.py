@@ -76,7 +76,11 @@ def test_published_w4a8_config_loads_with_explicit_accelerated_policy() -> None:
         ),
         (
             lambda config: setattr(config.model.params, "expert_quantization_rotation", "learned"),
-            "does not support learned expert rotations",
+            "does not support expert rotations",
+        ),
+        (
+            lambda config: setattr(config.model.params, "expert_quantization_rotation", "hadamard"),
+            "does not support expert rotations",
         ),
         (
             lambda config: setattr(config.memory, "expert_precision_plan_path", "plan.json"),

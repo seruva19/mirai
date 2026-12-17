@@ -537,6 +537,36 @@ def test_magi2_fa3_inference_does_not_require_sink_extension(monkeypatch) -> Non
     assert torch.equal(output, torch.full_like(query, 0.5))
 
 
+def test_audio_token_length_distinguishes_auto_from_zero() -> None:
+    from mirai.core.models.magi2_preview.pipeline import resolve_magi2_audio_tokens
+
+    provider = get_model_family_provider("magi2-preview")
+    assert provider is not None
+    for setting, length in ((-1, 17), (0, 0), (7, 7)):
+        assert provider.validate_family_params({"audio_tokens": setting}) == []
+        assert resolve_magi2_audio_tokens(setting, 3) == length
+    for setting in (-2, -1.5, False, "0"):
+        assert provider.validate_family_params({"audio_tokens": setting})
+        with pytest.raises(ValueError, match="audio_tokens"):
+            resolve_magi2_audio_tokens(setting, 3)
+
+
+@pytest.mark.parametrize("setting", [False, True, "2", 1.5, -1.5, -2])
+def test_invalid_audio_tokens_fail_before_model_build(setting, monkeypatch) -> None:
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline, Magi2RuntimeOptions
+
+    with pytest.raises(ValueError, match="audio_tokens"):
+        Magi2RuntimeOptions(config_path="", audio_tokens=setting)
+
+    config = load_config("configs/magi2_preview/train_offload.toml")
+    config.model.params.family_params["audio_tokens"] = setting
+    monkeypatch.setattr(
+        Magi2PreviewPipeline, "_build_model", lambda self: pytest.fail("Unexpected model build")
+    )
+    with pytest.raises(ValueError, match="audio_tokens"):
+        Magi2PreviewPipeline.from_training_config(config)
+
+
 def test_magi2_provider_is_native_sparse_moe() -> None:
     provider = get_model_family_provider("magi2-preview")
     assert provider is not None

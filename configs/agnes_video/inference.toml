@@ -1,3 +1,4 @@
+# Inference — 80–96 GiB VRAM / 160+ GiB RAM (measured on 96 GB Blackwell).
 [model]
 type = "agnes-video"
 path = "./models/agnes-video"

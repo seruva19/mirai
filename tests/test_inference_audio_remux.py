@@ -80,7 +80,7 @@ def test_new_keys_parse_through_from_dict_and_load_config(tmp_path: Path) -> Non
 
 
 def test_vidu_disk_stream_config_loads_new_defaults() -> None:
-    cfg = load_config(REPO_ROOT / "configs" / "vidu_s3" / "inference_editing_pro_disk_stream.toml")
+    cfg = load_config(REPO_ROOT / "configs" / "vidu_s3" / "inference_editing_pro_disk_stream_32gb_96gb_ram.toml")
     assert cfg.memory.weight_residency_strategy == "stream_disk"
     assert cfg.memory.stream_disk_direct_shards is True
     assert cfg.inference.preserve_input_audio is False

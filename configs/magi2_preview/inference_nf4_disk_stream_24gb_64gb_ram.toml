@@ -1,4 +1,5 @@
-# Experimental MAGI-2 Preview profile for a 32 GiB device and 128 GiB host.
+# Inference — 24 GiB VRAM / 64 GiB RAM (unmeasured target).
+# Requires a packed NF4 artifact. Start with 17 frames at 256x448.
 preset = "magi2_preview_offload"
 
 [model]
@@ -19,32 +20,28 @@ task = "text_to_video"
 # The native sampler packs the conditional and unconditional branches into one
 # B=2 forward; `sequential` is rejected rather than applied.
 cfg_mode = "batched"
-expert_feature_cache = "branch"
-expert_feature_cache_drift_threshold = 0.02
-expert_feature_cache_max_reuse_span = 1
-expert_feature_cache_slots = 1
 # Qwen3.5 does not co-reside with the denoiser at this capacity.
 stage_text_encoder_before_denoiser = true
-text_encoder_weight_quantization = "int8"
+text_encoder_weight_quantization = "nf4"
 keep_text_encoder_resident = false
 keep_vae_resident = false
-blocks_to_swap = 37
-block_swap_mode = "async"
+blocks_to_swap = 40
+block_swap_mode = "sync"
 
 [memory]
 frozen_weight_quantization = "nf4"
 frozen_weight_quantization_strategy = "compressed_weights"
-quantize_experts_on_load = true
+frozen_weight_packed_state_path = "./models/magi2-preview-nf4"
+packed_state_preload = "off"
+packed_stream_cache_gib = 12.0
 moe_kernel_backend = "grouped"
 expert_weight_access = "chunked_dequant"
-expert_dequant_chunk_size = 512
+expert_dequant_chunk_size = 128
 moe_activation_backend = "triton"
-weight_residency_strategy = "block_swap"
+weight_residency_strategy = "stream_disk"
 block_swap_prefetch_depth = 1
-block_swap_transfer_strategy = "flat_ring"
-moe_routed_gemm = "triton"
 minimum_system_memory_gib = 12.0
-max_pinned_host_gib = 48.0
+max_pinned_host_gib = 4.0
 
 [logging]
-output_dir = "./outputs/magi2_preview_inference_32gb_experimental"
+output_dir = "./outputs/magi2_preview_inference_24gb"

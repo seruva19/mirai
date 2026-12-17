@@ -1,4 +1,4 @@
-# Target: 32 GiB VRAM / 96 GiB RAM.
+# Inference — 32 GiB VRAM / 96 GiB RAM (measured on SM120).
 preset = "magi2_preview_offload"
 
 [model]

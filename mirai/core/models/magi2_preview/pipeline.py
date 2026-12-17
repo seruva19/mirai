@@ -111,8 +111,15 @@ MAGI2_VAE_MAX_WINDOW_VOLUME = 32_640
 MAGI2_AUDIO_NOISE_SEED_OFFSET = 20_011
 
 
+def _valid_audio_tokens(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= -1
+
+
 def resolve_magi2_audio_tokens(configured: int, latent_frames: int) -> int:
-    return (latent_frames - 1) * 8 + 1 if configured < 0 else configured
+    """Only -1 selects the frame-derived length. Zero requests an empty track."""
+    if not _valid_audio_tokens(configured):
+        raise ValueError("MAGI-2 audio_tokens must be -1 (auto) or a nonnegative integer.")
+    return (latent_frames - 1) * 8 + 1 if configured == -1 else configured
 
 # The preview transformer is positioned on a 25 fps timeline sampled at
 # temporal stride 8 (``vae_stride[0] = 8``, ``time_pos_fps = 25 / 8 = 3.125``),
@@ -246,6 +253,8 @@ class Magi2RuntimeOptions:
     vae_decode_tile_overlap: int = 4
 
     def __post_init__(self) -> None:
+        if not _valid_audio_tokens(self.audio_tokens):
+            raise ValueError("MAGI-2 audio_tokens must be -1 (auto) or a nonnegative integer.")
         if type(self.refiner_head_chunk_size) is not int or self.refiner_head_chunk_size < 0:
             raise ValueError(
                 "MAGI-2 family_params.refiner_head_chunk_size must be a nonnegative integer."
@@ -766,7 +775,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         default_refiner_config = default_config.with_name("magi2_refiner.json")
         self.options = Magi2RuntimeOptions(
             config_path=str(family.get("config_path") or default_config),
-            audio_tokens=int(family.get("audio_tokens", -1)),
+            audio_tokens=family.get("audio_tokens", -1),
             refiner_config_path=str(
                 family.get("refiner_config_path") or default_refiner_config
             ),
@@ -2919,8 +2928,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 noisy_latents must have shape [B, 48, T, H, W].")
         batch = int(latents.shape[0])
         text, text_lengths = self._text_features(text_embeds, batch=batch, like=latents)
-        configured_audio_tokens = int(self.options.audio_tokens)
-        audio_tokens = resolve_magi2_audio_tokens(configured_audio_tokens, int(latents.shape[2]))
+        audio_tokens = resolve_magi2_audio_tokens(self.options.audio_tokens, int(latents.shape[2]))
         # MAGI-2 ships without an audio encoder, so the audio track carries no
         # user signal; the reference engine feeds it Gaussian noise
         # (`pipeline/inference_engine.py`), once per generation. Those tokens
@@ -3103,7 +3111,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
         device = noise.device
         latent = noise.unsqueeze(0)
-        audio_tokens = resolve_magi2_audio_tokens(int(self.options.audio_tokens), int(noise.shape[1]))
+        audio_tokens = resolve_magi2_audio_tokens(self.options.audio_tokens, int(noise.shape[1]))
         audio_latent = torch.randn(
             1,
             audio_tokens,
@@ -4069,8 +4077,9 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             errors.append("MAGI-2 expert_rotation_group_size must be 0, 4, 16, 64, or 256.")
         if not isinstance(params.get("nf4_fuse_gate_up", False), bool):
             errors.append("MAGI-2 family_params.nf4_fuse_gate_up must be a boolean.")
-        if "audio_tokens" in params and int(params["audio_tokens"]) < -1:
-            errors.append("MAGI-2 family_params.audio_tokens must be -1 (auto) or >= 0.")
+        audio_tokens = params.get("audio_tokens", -1)
+        if not _valid_audio_tokens(audio_tokens):
+            errors.append("MAGI-2 family_params.audio_tokens must be -1 (auto) or a nonnegative integer.")
         for name in (
             "expert_pruning_plan_path",
             "expert_consolidation_plan_path",

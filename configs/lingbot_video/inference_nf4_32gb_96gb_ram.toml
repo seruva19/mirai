@@ -1,3 +1,4 @@
+# Inference — 32 GiB VRAM / 96 GiB RAM (unmeasured target).
 # LingBot Video inference on a 32 GiB device.
 #
 # The NF4-compressed denoiser stays fully resident; nothing is swapped. The

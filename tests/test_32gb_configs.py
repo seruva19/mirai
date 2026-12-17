@@ -1,19 +1,14 @@
-"""The 32 GiB hardware-profile configs state a runnable, self-consistent profile.
-
-The assertions below are the profiles' requirements, not restatements of the
-files: every example must survive the real loader and runtime validators, and
-both training profiles must keep their bounded host-residency plans inside a
-128 GiB machine.
-"""
+"""Release profile coverage, configured memory limits and device tier boundaries."""
 
 from __future__ import annotations
 
+import importlib.util
 import unittest
 from pathlib import Path
 
-from mirai.config.hardware_tiers import (
-    resolve_tier,
-)
+import torch
+
+from mirai.config.hardware_tiers import resolve_tier
 from mirai.config.loader import load_config
 from mirai.config.runtime_policy import (
     apply_runtime_policy,
@@ -27,22 +22,14 @@ from mirai.vendors.magi2_preview.common.magi2_config import ModelConfig as Magi2
 _ROOT = Path(__file__).resolve().parents[1]
 _CONFIGS = _ROOT / "configs"
 
-MAGI2_TRAIN = _CONFIGS / "magi2_preview" / "train_offload_32gb.toml"
-MAGI2_INFER = _CONFIGS / "magi2_preview" / "inference_offload_32gb.toml"
-MAGI2_TRAIN_EXPERIMENTAL = MAGI2_TRAIN.with_stem("train_offload_32gb_experimental")
-MAGI2_INFER_EXPERIMENTAL = MAGI2_INFER.with_stem("inference_offload_32gb_experimental")
-LINGBOT_TRAIN = _CONFIGS / "lingbot_video" / "train_nf4_32gb.toml"
-LINGBOT_INFER = _CONFIGS / "lingbot_video" / "inference_nf4_32gb.toml"
-LINGBOT_REFINER = _CONFIGS / "lingbot_video" / "inference_nf4_refiner_32gb.toml"
+MAGI2_TRAIN = _CONFIGS / "magi2_preview" / "train_offload_32gb_96gb_ram.toml"
+MAGI2_INFER = _CONFIGS / "magi2_preview" / "inference_offload_32gb_96gb_ram.toml"
+LINGBOT_TRAIN = _CONFIGS / "lingbot_video" / "train_nf4_32gb_96gb_ram.toml"
+LINGBOT_INFER = _CONFIGS / "lingbot_video" / "inference_nf4_32gb_96gb_ram.toml"
+LINGBOT_REFINER = _CONFIGS / "lingbot_video" / "inference_nf4_refiner_32gb_96gb_ram.toml"
 
-_TRAIN_CONFIGS = (MAGI2_TRAIN, MAGI2_TRAIN_EXPERIMENTAL, LINGBOT_TRAIN)
-_INFER_CONFIGS = (MAGI2_INFER, MAGI2_INFER_EXPERIMENTAL, LINGBOT_INFER, LINGBOT_REFINER)
-_ALL_CONFIGS = _TRAIN_CONFIGS + _INFER_CONFIGS
-
-PROFILE_HOST_MEMORY_GIB = 128.0
-MAGI2_PACKED_LOAD_PEAK_GIB = 68.0
-# The profile's declared device: 32 GiB of VRAM.
-PROFILE_DEVICE_MEMORY_GIB = 32.0
+_ALL_CONFIGS = sorted(_CONFIGS.glob("*/*.toml"))
+_TRAIN_CONFIGS = [path for path in _ALL_CONFIGS if path.name.startswith("train")]
 
 
 def _resolved(path: Path, *, entrypoint: str):
@@ -54,21 +41,103 @@ def _resolved(path: Path, *, entrypoint: str):
     return config
 
 
-class ThirtyTwoGibProfileConfigTests(unittest.TestCase):
-    def test_every_profile_config_loads_and_validates(self) -> None:
+class ReleaseProfileConfigTests(unittest.TestCase):
+    def test_sm120_capacity_boundary(self) -> None:
+        for minor in range(10):
+            for gib in (24.0, 31.999, 32.0, 32.001, 96.0):
+                with self.subTest(minor=minor, gib=gib):
+                    tier = resolve_tier(profile=((12, minor), gib))
+                    assert tier is not None
+                    expected = "sm120_vram_le_32_gib" if gib <= 32 else "sm120_vram_gt_32_gib"
+                    self.assertEqual(tier["name"], expected)
+        for capability in ((11, 9), (12, 10)):
+            self.assertIsNone(resolve_tier(profile=(capability, 32.0)))
+
+    def test_release_profile_filename_tiers_configured_caps_and_reserve_bounds(self) -> None:
+        coverage = set()
         for path in _ALL_CONFIGS:
-            with self.subTest(config=path.name):
-                self.assertTrue(path.exists(), f"{path} is missing.")
+            with self.subTest(config=path):
                 entrypoint = "train" if path in _TRAIN_CONFIGS else "infer"
                 config = _resolved(path, entrypoint=entrypoint)
-                self.assertIn(
-                    config.model.type, {"magi2-preview", "lingbot-video"}
+                self.assertEqual(config.model.type, path.parent.name.replace("_", "-"))
+                header = path.read_text(encoding="utf-8").splitlines()[0]
+                self.assertTrue(header.startswith("# Training" if entrypoint == "train" else "# Inference"))
+                self.assertRegex(header, r"measured|target")
+                memory = config.memory
+                if config.model.type == "magi2-preview":
+                    self.assertEqual(config.model.params.family_params["audio_tokens"], -1)
+                reserve = memory.minimum_system_memory_gib
+                if path.parent.name == "magi2_preview" and path.name in (
+                    "train_offload.toml", "inference_offload.toml"
+                ):
+                    self.assertEqual(reserve, 384.0)
+                    self.assertIn("384 GiB free RAM reserve plus model and runtime allocations", header)
+                    continue
+                for tier, hardware in (
+                    (24, "24 GiB VRAM / 64 GiB RAM"),
+                    (32, "32 GiB VRAM / 96 GiB RAM"),
+                    (80, "80–96 GiB VRAM / 160+ GiB RAM"),
+                ):
+                    if hardware in header:
+                        coverage.add((path.parent.name, entrypoint, tier))
+                        break
+                else:
+                    self.fail(f"Unknown hardware tier in {header}")
+                if "gb_" in path.stem:
+                    suffix = {24: "_24gb_64gb_ram", 32: "_32gb_96gb_ram", 80: "_80gb_fast"}[tier]
+                    self.assertTrue(path.stem.endswith(suffix), f"{path.name} conflicts with {header}")
+                # Configured caps and free RAM reserves cannot establish peak host RSS or VRAM.
+                self.assertGreaterEqual(reserve, 0.0)
+                self.assertLess(reserve, {24: 64, 32: 96, 80: 160}[tier])
+                if tier == 80:
+                    phase = config.training if entrypoint == "train" else config.inference
+                    if config.model.type == "vidu-s3":
+                        self.assertLess(phase.blocks_to_swap, 15)
+                    else:
+                        self.assertEqual(memory.weight_residency_strategy, "disabled")
+                        self.assertEqual(phase.blocks_to_swap, 0)
+                    continue
+                configured_total = (
+                    reserve
+                    + memory.max_pinned_host_gib
+                    + memory.packed_stream_cache_gib
                 )
+                limit = 60 if tier == 24 else 85
+                if memory.weight_residency_strategy == "stream_disk":
+                    if tier == 32:
+                        limit = 48
+                    if config.model.type == "magi2-preview":
+                        self.assertTrue(memory.frozen_weight_packed_state_path)
+                        self.assertEqual(memory.packed_state_preload, "off")
+                elif config.model.type == "magi2-preview":
+                    self.assertEqual(reserve, 12.0)
+                    self.assertEqual(memory.max_pinned_host_gib, 4.0)
+                    limit = 17
+                self.assertLessEqual(configured_total, limit)
+        for family in ("agnes_video", "lingbot_video", "magi2_preview", "vidu_s3"):
+            for mode in ("train", "infer"):
+                for tier in (24, 32, 80):
+                    self.assertIn((family, mode, tier), coverage)
 
     def test_training_profiles_pass_the_training_runtime_contract(self) -> None:
         for path in _TRAIN_CONFIGS:
-            with self.subTest(config=path.name):
+            with self.subTest(config=path):
                 config = _resolved(path, entrypoint="train")
+                if config.memory.moe_kernel_backend == "w4a8_int8":
+                    unavailable = []
+                    if not torch.cuda.is_available():
+                        unavailable.append("CUDA")
+                    if importlib.util.find_spec("triton") is None:
+                        unavailable.append("Triton")
+                    if unavailable:
+                        with self.assertRaises(ValueError) as error:
+                            validate_training_runtime_config(config)
+                        self.assertEqual(
+                            str(error.exception).splitlines()[1:],
+                            [f"- memory.moe_kernel_backend='w4a8_int8' requires {dep}."
+                             for dep in unavailable],
+                        )
+                        continue
                 validate_training_runtime_config(config)
 
     def test_magi2_training_profile_packs_experts_with_bounded_prefetch(self) -> None:
@@ -104,17 +173,7 @@ class ThirtyTwoGibProfileConfigTests(unittest.TestCase):
         )
         self.assertEqual(config.inference.block_swap_mode, "async")
 
-    def test_magi2_training_host_memory_keys_fit_a_128_gib_machine(self) -> None:
-        memory = _resolved(MAGI2_TRAIN, entrypoint="train").memory
-        self.assertGreater(memory.minimum_system_memory_gib, 0.0)
-        self.assertLessEqual(
-            MAGI2_PACKED_LOAD_PEAK_GIB
-            + memory.minimum_system_memory_gib
-            + memory.max_pinned_host_gib,
-            PROFILE_HOST_MEMORY_GIB,
-        )
-
-    def test_magi2_training_shape_stays_inside_the_profile_budget(self) -> None:
+    def test_magi2_training_profile_shape_and_checkpointing(self) -> None:
         config = _resolved(MAGI2_TRAIN, entrypoint="train")
         self.assertEqual(config.training.batch_size, 1)
         self.assertEqual(config.training.gradient_checkpointing, "standard")
@@ -142,28 +201,6 @@ class ThirtyTwoGibProfileConfigTests(unittest.TestCase):
         self.assertEqual(config.memory.moe_activation_backend, "triton")
         self.assertEqual(config.memory.cuda_memory_fraction, 1.0)
 
-    def test_magi2_experimental_profiles_select_grouped_routed_execution(self) -> None:
-        from mirai.core.models.magi2_preview.grouped_moe import resolve_magi2_moe_execution
-        from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
-
-        for path, entrypoint in (
-            (MAGI2_TRAIN_EXPERIMENTAL, "train"),
-            (MAGI2_INFER_EXPERIMENTAL, "infer"),
-        ):
-            with self.subTest(entrypoint=entrypoint):
-                cfg = _resolved(path, entrypoint=entrypoint)
-                policy = MoEOptimizationPolicy.from_memory_config(cfg.memory)
-                plan = resolve_magi2_moe_execution(policy, quantized_experts=True)
-                self.assertEqual(plan.routed_gemm, "triton")
-                self.assertEqual(cfg.memory.block_swap_transfer_strategy, "flat_ring")
-                self.assertEqual(cfg.memory.block_swap_prefetch_depth, 1)
-        cfg = _resolved(MAGI2_INFER_EXPERIMENTAL, entrypoint="infer")
-        self.assertEqual(int(Magi2ModelConfig().num_layers) - cfg.inference.blocks_to_swap, 3)
-        self.assertEqual(cfg.inference.cfg_mode, "batched")
-        self.assertEqual(cfg.inference.expert_feature_cache, "branch")
-        self.assertEqual(cfg.inference.expert_feature_cache_max_reuse_span, 1)
-        self.assertEqual(cfg.inference.expert_feature_cache_slots, 1)
-
     def test_lingbot_training_profile_uses_bounded_async_residency(self) -> None:
         config = _resolved(LINGBOT_TRAIN, entrypoint="train")
         self.assertEqual(config.memory.frozen_weight_quantization, "nf4")
@@ -185,7 +222,7 @@ class ThirtyTwoGibProfileConfigTests(unittest.TestCase):
         self.assertLessEqual(
             config.memory.max_pinned_host_gib
             + config.memory.minimum_system_memory_gib,
-            PROFILE_HOST_MEMORY_GIB,
+            85.0,
         )
         self.assertLessEqual(config.memory.cuda_memory_fraction, 0.95)
 
@@ -225,17 +262,6 @@ class ThirtyTwoGibProfileConfigTests(unittest.TestCase):
         self.assertEqual(config.model.params.moe_restore_backend, "triton")
 
     def test_profiles_do_not_delegate_to_the_tier_table(self) -> None:
-        """A named hardware profile states its own keys explicitly.
-
-        Even when a matching tier exists in hardware_tiers.toml (including
-        SM120 32 GiB devices), the shipped hardware profile configs leave
-        `hardware_policy = "disabled"` and state explicit values.
-        """
-
-        tier = resolve_tier(profile=((12, 0), PROFILE_DEVICE_MEMORY_GIB))
-        self.assertIsNotNone(tier)
-        assert tier is not None
-        self.assertEqual(tier["name"], "sm120_vram_le_32_gib")
         for path in _ALL_CONFIGS:
             with self.subTest(config=path.name):
                 entrypoint = "train" if path in _TRAIN_CONFIGS else "infer"

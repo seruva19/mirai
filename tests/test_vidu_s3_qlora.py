@@ -55,7 +55,7 @@ def test_schema_validation_and_public_preset():
         with pytest.raises(ConfigError, match="vidu_s3_training_objective"):
             _schema_config({"vidu_s3_training_objective": value})
 
-    preset = load_config("configs/vidu_s3/train_qlora_w4a8_disk_stream.toml")
+    preset = load_config("configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml")
     assert preset.model.type == "vidu-s3"
     assert preset.model.params.allow_distilled_training is True
     assert preset.model.params.vidu_s3_training_objective == "euler_2step"

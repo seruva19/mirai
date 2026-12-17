@@ -569,7 +569,7 @@ class Magi2LayerwiseAdapter:
                 inputs.text_embeds, batch=batch_size, like=latents
             )
             audio_tokens = resolve_magi2_audio_tokens(
-                int(self.pipeline.options.audio_tokens), int(latents.shape[2])
+                self.pipeline.options.audio_tokens, int(latents.shape[2])
             )
             audio = torch.randn(
                 batch_size,

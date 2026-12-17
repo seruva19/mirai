@@ -1,3 +1,4 @@
+# Training — 80–96 GiB VRAM / 384 GiB free RAM reserve plus model and runtime allocations (unmeasured target).
 preset = "magi2_preview_offload"
 
 [model]

@@ -229,7 +229,7 @@ def magi2_west_settings(pipeline):
     flags = (bool(evaluation.use_cfg_trick), int(evaluation.cfg_trick_start_frame),
              int(evaluation.dynamic_cfg_start_t), bool(evaluation.use_negative_prompt))
     return (floats, flags, (parameter.device.type, magi2_west_backend(parameter.device), "bf16"),
-            int(pipeline.options.audio_tokens), repr(pipeline.data_proxy.config),
+            pipeline.options.audio_tokens, repr(pipeline.data_proxy.config),
             int(pipeline.data_proxy.t_patch_size), int(pipeline.data_proxy.patch_size),
             magi2_west_adapter_signature(model))
 

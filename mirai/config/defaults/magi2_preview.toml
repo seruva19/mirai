@@ -7,4 +7,5 @@ strict_native_assets = true
 flow_shift = 7.0
 
 [model.params.family_params]
+# -1 derives the length from latent frames. Zero explicitly omits audio tokens.
 audio_tokens = -1

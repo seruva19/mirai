@@ -13,17 +13,16 @@ loading and execution have no Diffusers dependency.
 | **Backbone** | 40-layer joint audio/video DiT (`hidden_size = 5120`, `40` query heads / `8` KV groups GQA): modality-split layers `0–3`, `36–39` + top-1 3-expert sparse-MoE layers `4–35`; `48`-ch video latents (`[B, 48, T, H, W]`) + `128`-ch audio latents (`[B, L, 128]`), T5Gemma width `3584` (up to `640` tokens), `flow_shift = 5.0`, `fps = 30.0` |
 | **Supported tasks** | `text_to_video`, `image_to_video`, `video_to_video`, `audio_to_video` (joint audio/video) |
 | **Measured hardware envelopes** | RTX PRO 6000 Blackwell `96 GB` resident BF16 (`61,925 MiB` / `~60.47 GiB` VRAM & `60.17 GiB` tracked RSS training; `72,634 MiB` / `~70.93 GiB` VRAM & `54.34 GiB` RSS inference) |
-| **Target VRAM / RAM (GiB)** | BF16 RAM swap for 24 / 64 inference and 32 / 96 inference or training. Resident BF16 targets 80+ / 160+. |
+| **Target VRAM / RAM (GiB)** | BF16 RAM swap for 24 / 64 and 32 / 96 inference or training. Resident BF16 targets 80+ / 160+. |
 | **Training** | LoRA (`adapter.type = "lora"`, `BF16` / `FP16` / `FP32`); frozen-weight quantization and `stream_disk` are **not** declared capabilities |
 
 **On this page:**
 [Checkpoints and dependencies](#checkpoints-and-dependencies) ·
 [Configurations](#configurations) ·
-[Training](#training) ·
 [Inference](#inference) ·
-[Released-weight validation](#released-weight-validation) ·
+[Training](#training) ·
 [Model-specific features](#model-specific-features) ·
-[Family configuration](#family-configuration)
+[Architecture and tuning](#architecture-and-tuning)
 
 ---
 
@@ -82,6 +81,9 @@ Expected layout under `model.path` (`./models/agnes-video` default):
 > **Licenses:** Agnes weights are Apache-2.0 (this does **not** cover external
 > components). T5Gemma 9B is governed by the **Gemma Terms of Use**.
 
+Check the converted shards and encoder and codec paths against the layout above.
+Run [released-weight validation](#released-weight-validation) to test the complete setup.
+
 ---
 
 ## Configurations
@@ -96,55 +98,18 @@ Setting `model.type = "agnes-video"` loads
 
 ### Shipped profiles
 
-| Profile | Mode | Status / Target | Residency & Precision | Key Settings |
+Hardware targets list VRAM / host RAM in GiB. Measurements apply only to
+the hardware and workloads described below.
+
+| Profile | Mode | Target Hardware | Residency & Precision | Highlights |
 |---|---|---|---|---|
-| [`train_bf16.toml`](../configs/agnes_video/train_bf16.toml) | Training (T2V) | **Measured** (`96 GB` Blackwell resident BF16) | BF16, `weight_residency_strategy = "disabled"` (`blocks_to_swap = 0`) | `gradient_checkpointing = "standard"`, rank-32 `attn_mlp` LoRA, `256×448`, `frame_buckets = [17, 33]`, `sample_solver = "unipc"`, `sample_frame_count = 121` |
-| [`train_32gb.toml`](../configs/agnes_video/train_32gb.toml) | Training (T2V) | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | BF16, 30 synchronous RAM swaps | Standard checkpointing, rank-16 LoRA, batch 1, 256×448×17 |
-| [`train_block_swap.toml`](../configs/agnes_video/train_block_swap.toml) | Training (T2V) | Shipped RAM offload *(pending measurement)* | BF16, `weight_residency_strategy = "block_swap"` (`blocks_to_swap = 30`, `sync`) | `gradient_checkpointing = "standard"`, rank-32 `attn_mlp` LoRA, `256×448`, `frame_buckets = [17, 33]` |
-| [`train_i2v.toml`](../configs/agnes_video/train_i2v.toml) | Training (I2V) | Shipped resident I2V example | BF16, `weight_residency_strategy = "disabled"` (`blocks_to_swap = 0`) | `strategy.type = "image_to_video"`, `strategy.params.first_frame_conditioning_p = 1.0`, rank-32 `attn_mlp` LoRA |
-| [`inference_24gb.toml`](../configs/agnes_video/inference_24gb.toml) | Inference (T2V) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | BF16, 40 synchronous RAM swaps | Sequential CFG. Start at 256×448×17 and check host RSS before increasing duration. |
-| [`inference_32gb.toml`](../configs/agnes_video/inference_32gb.toml) | Inference (T2V) | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | BF16, 30 synchronous RAM swaps | Sequential CFG. Start at 256×448×17 and check host RSS before increasing duration. |
+| [`inference_24gb_64gb_ram.toml`](../configs/agnes_video/inference_24gb_64gb_ram.toml) | Inference (T2V) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | BF16, 40 synchronous RAM swaps | Sequential CFG. Start at 256×448×17 and check host RSS before increasing duration. |
+| [`inference_32gb_96gb_ram.toml`](../configs/agnes_video/inference_32gb_96gb_ram.toml) | Inference (T2V) | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | BF16, 30 synchronous RAM swaps | Sequential CFG. Start at 256×448×17 and check host RSS before increasing duration. |
 | [`inference.toml`](../configs/agnes_video/inference.toml) | Inference (T2V) | **Measured** (`96 GB` Blackwell resident BF16) | BF16, `weight_residency_strategy = "disabled"` | `cfg_mode = "sequential"`, non-resident text encoder and VAE |
-
----
-
-## Training
-
-```bash
-python scripts/train.py --config configs/agnes_video/train_bf16.toml --dry-run
-python scripts/train.py --config configs/agnes_video/train_bf16.toml
-```
-
-- **Modalities & loss:** Joint training consumes video latents
-  `[B, 48, T, H, W]`, audio latents `[B, L, 128]`, and T5Gemma hidden states of
-  width `3584` (up to `640` tokens). Audio and video share one corruption sigma
-  with independent Gaussian noise; loss weights both modalities by valid
-  element counts and excludes padded audio tokens.
-- **Strategies & dataset caching:** Supports joint audio/video `text_to_video`
-  and `image_to_video` (pins clean first latent frame and excludes it from
-  video loss while keeping audio loss active; configured via
-  `strategy.params.first_frame_conditioning_p`). Cache preprocessing stores
-  `video_latents` `[48, T, H, W]` (training cache frames retain the `4n + 1`
-  constraint) and `audio_latents` `[L, 128]`.
-- **Adapters & router training:** Only `adapter.type = "lora"` is supported
-  with target presets `attn_only`, `attn_mlp`, and `all` (adds modality
-  embedders and output heads). Modality-split projections use per-modality LoRA
-  factors (`ModalityLoRALinear`, which ignores `init`, `rslora`, and `dora`);
-  runtime adapter merging (`--merge`) and timestep rank schedules are
-  unsupported. Because Top-1 renormalization yields zero task gradient into the
-  router, enabling `adapter.train_router = true` requires positive
-  `model.params.moe_aux_loss_weight` with `model.params.moe_aux_loss_type` in
-  `{"model_native", "switch"}` and `model.params.moe_balance_scope = "microbatch"`;
-  router z-loss, similarity loss, and non-default `[memory]` MoE optimization
-  policies are rejected.
-- **Precision & residency:** `model.dtype` selects BF16, FP16, or FP32 compute
-  without changing adapter base lineage (expert inputs/outputs remain BF16;
-  FP16/BF16 residual additions can promote to FP32; trainable LoRA factors stay
-  FP32; training retains checkpoint storage precision). Residency supports
-  `"disabled"` or RAM `"block_swap"` (`sync` or `async`, with standard
-  `BlockSwapManager` planner, prefetch, and transfer options; backward swapping
-  requires `training.gradient_checkpointing = "standard"`). Frozen-weight
-  quantization and `stream_disk` are not declared capabilities of this provider.
+| [`train_bf16.toml`](../configs/agnes_video/train_bf16.toml) | Training (T2V) | **Measured** (`96 GB` Blackwell resident BF16) | BF16, `weight_residency_strategy = "disabled"` (`blocks_to_swap = 0`) | `gradient_checkpointing = "standard"`, rank-32 `attn_mlp` LoRA, `256×448`, `frame_buckets = [17, 33]`, `sample_solver = "unipc"`, `sample_frame_count = 121` |
+| [`train_32gb_96gb_ram.toml`](../configs/agnes_video/train_32gb_96gb_ram.toml) | Training (T2V) | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | BF16, 30 synchronous RAM swaps | Standard checkpointing, rank-16 LoRA, batch 1, 256×448×17 |
+| [`train_24gb_64gb_ram.toml`](../configs/agnes_video/train_24gb_64gb_ram.toml) | Training (T2V) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | BF16, 40 synchronous swaps | Rank-8 LoRA, 17 frames at 256×448 |
+| [`train_i2v.toml`](../configs/agnes_video/train_i2v.toml) | Training (I2V) | Target 80–96 GiB VRAM / 160+ GiB RAM (unmeasured) | BF16, `weight_residency_strategy = "disabled"` (`blocks_to_swap = 0`) | `strategy.type = "image_to_video"`, `strategy.params.first_frame_conditioning_p = 1.0`, rank-32 `attn_mlp` LoRA |
 
 ---
 
@@ -154,6 +119,15 @@ python scripts/train.py --config configs/agnes_video/train_bf16.toml
 python scripts/infer.py \
   --config configs/agnes_video/inference.toml \
   --prompt "A small sailboat crossing a calm lake at sunset."
+```
+
+For a short run on the unmeasured 24 / 64 target, use
+
+```bash
+python scripts/infer.py \
+  --config configs/agnes_video/inference_24gb_64gb_ram.toml \
+  --width 448 --height 256 --frames 17 \
+  --prompt "A sailboat crosses a calm lake at sunset."
 ```
 
 - **Defaults & tasks:** `448×256`, `121` frames at `30.0` fps, `32` steps,
@@ -214,38 +188,7 @@ python scripts/infer.py \
     `24 GiB` K/V cache budget (synthetic CUDA contract:
     `mirai/core/models/agnes_video/contracts/rhymeflow_gpu.py`).
 
----
-
-## Released-weight validation
-
-Configure `MIRAI_AGNES_TRAIN_CONFIG`, `MIRAI_AGNES_TRAIN_REPORT`,
-`MIRAI_AGNES_INFERENCE_CONFIG`, and `MIRAI_AGNES_INFERENCE_REPORT` (missing
-configs or assets report `incomplete`; `native_inference` also requires
-`adapter.init_from` pointing to an existing adapter artifact such as the
-`.adapter.pt` emitted by `native_train_step`):
-
-```bash
-python -m mirai.core.models.agnes_video.contracts.native_train_step \
-  --config configs/agnes_video/train_bf16.toml --output ./validation/train.json
-
-python -m mirai.core.models.agnes_video.contracts.native_inference \
-  --config "$MIRAI_AGNES_INFERENCE_CONFIG" --output ./validation/inference.json --steps 32 --frames 61
-```
-
-### Measured RTX PRO 6000 Blackwell (SM120) envelopes
-
-Collected at commit `73854b9` on `1×` NVIDIA RTX PRO 6000 Blackwell Server
-Edition (`96 GB`, `sm_120`, PyTorch `2.14.1+cu130`, Triton `3.8.0`, FlashInfer
-`0.7.6.post1`, `bitsandbytes 0.49.2`):
-
-- **Executable correctness contracts (released weights):** `native_train_step`
-  (exact bit-for-bit step-2 checkpoint-resume equivalence under deterministic
-  CUDA execution) passed; `native_inference` (`33` frames @ `256×448`, `8`
-  steps, T5Gemma 9B + `28.7B` DiT + Wan2.2 VAE + OmniVAE DAC + FFmpeg A/V mux +
-  `adapter_scale` `0` vs `1`) passed.
-- **Performance measurement — Resident BF16 LoRA training (`train_bf16.toml`, `256×448×17`, batch `1`, rank-32 `attn_mlp`, `5` steps):**
-  `0.58 s/step` (steps 2–5: `[0.58, 0.58, 0.58, 0.57]`), `61,925 MiB` peak
-  allocated VRAM (`62,096 MiB` reserved), `60.17 GiB` tracked peak host RSS.
+### Measured single-GPU inference on RTX PRO 6000 Blackwell
 
 Resident BF16 `inference/bench.py` matrix (`256×448×61`, `8` steps; `72,634 MiB`
 peak allocated VRAM, `54.34 GiB` peak host RSS across all rows):
@@ -260,13 +203,67 @@ peak allocated VRAM, `54.34 GiB` peak host RSS across all rows):
 
 ---
 
+## Training
+
+Set `model.path`, `dataset.path` and `logging.output_dir` for your run.
+For the resume command, set `CHECKPOINT` to a saved training checkpoint.
+
+```bash
+python scripts/train.py --config configs/agnes_video/train_bf16.toml --dry-run
+python scripts/train.py --config configs/agnes_video/train_bf16.toml
+python scripts/train.py --config configs/agnes_video/train_bf16.toml --resume "$CHECKPOINT"
+```
+
+- **Modalities & loss:** Joint training consumes video latents
+  `[B, 48, T, H, W]`, audio latents `[B, L, 128]`, and T5Gemma hidden states of
+  width `3584` (up to `640` tokens). Audio and video share one corruption sigma
+  with independent Gaussian noise; loss weights both modalities by valid
+  element counts and excludes padded audio tokens.
+- **Strategies & dataset caching:** Supports joint audio/video `text_to_video`
+  and `image_to_video` (pins clean first latent frame and excludes it from
+  video loss while keeping audio loss active; configured via
+  `strategy.params.first_frame_conditioning_p`). Cache preprocessing stores
+  `video_latents` `[48, T, H, W]` (training cache frames retain the `4n + 1`
+  constraint) and `audio_latents` `[L, 128]`.
+- **Adapters & router training:** Only `adapter.type = "lora"` is supported
+  with target presets `attn_only`, `attn_mlp`, and `all` (adds modality
+  embedders and output heads). Modality-split projections use per-modality LoRA
+  factors (`ModalityLoRALinear`, which ignores `init`, `rslora`, and `dora`);
+  runtime adapter merging (`--merge`) and timestep rank schedules are
+  unsupported. Because Top-1 renormalization yields zero task gradient into the
+  router, enabling `adapter.train_router = true` requires positive
+  `model.params.moe_aux_loss_weight` with `model.params.moe_aux_loss_type` in
+  `{"model_native", "switch"}` and `model.params.moe_balance_scope = "microbatch"`;
+  router z-loss, similarity loss, and non-default `[memory]` MoE optimization
+  policies are rejected.
+- **Precision & residency:** `model.dtype` selects BF16, FP16, or FP32 compute
+  without changing adapter base lineage (expert inputs/outputs remain BF16;
+  FP16/BF16 residual additions can promote to FP32; trainable LoRA factors stay
+  FP32; training retains checkpoint storage precision). Residency supports
+  `"disabled"` or RAM `"block_swap"` (`sync` or `async`, with standard
+  `BlockSwapManager` planner, prefetch, and transfer options; backward swapping
+  requires `training.gradient_checkpointing = "standard"`). Frozen-weight
+  quantization and `stream_disk` are not declared capabilities of this provider.
+
+### Measured single-GPU training on RTX PRO 6000 Blackwell
+
+- **Performance measurement — Resident BF16 LoRA training (`train_bf16.toml`, `256×448×17`, batch `1`, rank-32 `attn_mlp`, `5` steps):**
+  `0.58 s/step` (steps 2–5: `[0.58, 0.58, 0.58, 0.57]`), `61,925 MiB` peak
+  allocated VRAM (`62,096 MiB` reserved), `60.17 GiB` tracked peak host RSS.
+
+---
+
 ## Model-specific features
 
 - **Agnes Video 2.0 native integration** — Native multimodal denoising,
   activation-space LoRA, synchronized cache tensors, and joint
   latent/audio-video output contracts.
 
-## Family configuration
+---
+
+## Architecture and tuning
+
+### Family configuration
 
 Keys under `[model.params.family_params]` (shared training, adapter, memory, and
 inference keys are documented in [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md)):
@@ -293,3 +290,38 @@ artifacts preserve the requested timeline (version 1 artifacts remain readable).
 Cache preprocessing resamples video to `fps`, extracts synchronized audio over
 the same interval, binds encoder and source identities into cache lineage, and
 stores `video_latents` `[48, T, H, W]` and `audio_latents` `[L, 128]`.
+
+### Released-weight validation
+
+Configure `MIRAI_AGNES_TRAIN_CONFIG`, `MIRAI_AGNES_TRAIN_REPORT`,
+`MIRAI_AGNES_INFERENCE_CONFIG`, and `MIRAI_AGNES_INFERENCE_REPORT` (missing
+configs or assets report `incomplete`; `native_inference` also requires
+`adapter.init_from` pointing to an existing adapter artifact such as the
+`.adapter.pt` emitted by `native_train_step`):
+
+```bash
+python -m mirai.core.models.agnes_video.contracts.native_train_step \
+  --config configs/agnes_video/train_bf16.toml --output ./validation/train.json
+
+python -m mirai.core.models.agnes_video.contracts.native_inference \
+  --config "$MIRAI_AGNES_INFERENCE_CONFIG" --output ./validation/inference.json --steps 32 --frames 61
+```
+
+#### Measurement environment and correctness checks
+
+Collected at commit `73854b9` on `1×` NVIDIA RTX PRO 6000 Blackwell Server
+Edition (`96 GB`, `sm_120`, PyTorch `2.14.1+cu130`, Triton `3.8.0`, FlashInfer
+`0.7.6.post1`, `bitsandbytes 0.49.2`):
+
+- **Executable correctness contracts (released weights):** `native_train_step`
+  (exact bit-for-bit step-2 checkpoint-resume equivalence under deterministic
+  CUDA execution) passed; `native_inference` (`33` frames @ `256×448`, `8`
+  steps, T5Gemma 9B + `28.7B` DiT + Wan2.2 VAE + OmniVAE DAC + FFmpeg A/V mux +
+  `adapter_scale` `0` vs `1`) passed.
+
+### RAM swap tuning
+
+An unmeasured BF16 training alternative uses 30 synchronous RAM swaps
+(`weight_residency_strategy = "block_swap"`, `blocks_to_swap = 30`,
+`block_swap_mode = "sync"`), `gradient_checkpointing = "standard"`, rank-32
+`attn_mlp` LoRA at `256×448` and `frame_buckets = [17, 33]`.

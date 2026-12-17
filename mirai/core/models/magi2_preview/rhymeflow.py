@@ -297,7 +297,7 @@ def sample_magi2_rhymeflow(pipeline, *, request, prepared, noise, context, conte
     if noise.ndim != 4:
         raise ValueError("MAGI-2 partial RhymeFlow requires CTHW initial noise.")
     video = noise.unsqueeze(0)
-    tokens = resolve_magi2_audio_tokens(int(pipeline.options.audio_tokens), int(noise.shape[1]))
+    tokens = resolve_magi2_audio_tokens(pipeline.options.audio_tokens, int(noise.shape[1]))
     if tokens < 1:
         raise ValueError("MAGI-2 partial RhymeFlow requires a full nonempty audio timeline.")
     audio = torch.randn((1, tokens, 64), device=noise.device, dtype=torch.float32, generator=generator)

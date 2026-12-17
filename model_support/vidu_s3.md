@@ -15,7 +15,7 @@ and no Diffusers dependency.
 | **Backbone** | 29-layer multimodal DiT (`hidden_size = 4096`, `32` attention heads, `head_dim = 128`, `48` latent channels, `patch_size = (1, 1, 1)`, `24` fps): dense GELU FFN (`24576`) on layer `0` + top-8 routed `256`-expert sparse-MoE layers `1–28` (`expert_hidden_dim = 1920`, padded to `512` per TP4 rank in W4A8), 4-chunk tanh AdaMod with sandwich RMSNorm, per-axis 3D video RoPE `(32, 48, 48)` (base `256.0`) + segment RoPE |
 | **Supported tasks** | `video_to_video` (`0..2` ordered `--reference-image`, `--preserve-input-audio`), optional `--refine` |
 | **Measured hardware envelopes** | SM120 (`13.21 GiB` VRAM / `87.21 GiB` VmHWM, `384×384 → 768×768`); A100 `40 GB` / `83 GiB` RAM (`19.91 GiB` VRAM / `57.74 GiB` VmHWM inference `1664×960`, `15.90 GiB` VRAM / `70.63 GiB` VmHWM 29-layer QLoRA) |
-| **Target VRAM / RAM (GiB)** | Direct-shard streaming for 32 / 96 and short 24 / 64 inference trials. RAM swap requires a larger host. |
+| **Target VRAM / RAM (GiB)** | Direct-shard streaming for 24 / 64 and 32 / 96. Partial RAM swap for 80+ / 160+. |
 | **Training** | Fail-closed by default; experimental opt-in QLoRA-W4A8 (`model.params.allow_distilled_training = true`) |
 
 **On this page:**
@@ -23,7 +23,8 @@ and no Diffusers dependency.
 [Configurations](#configurations) ·
 [Inference](#inference) ·
 [Training](#training) ·
-[Model-specific features](#model-specific-features)
+[Model-specific features](#model-specific-features) ·
+[Architecture and tuning](#architecture-and-tuning)
 
 ---
 
@@ -60,6 +61,10 @@ Download sources:
 >   Terms of Use.
 > - **Wan2.2 VAE (`Wan-AI/Wan2.2-TI2V-5B`):** Apache-2.0.
 
+Before running offline, verify that each backbone shard listed in the index
+is present alongside the export manifest. Check the decoder, VAE and tokenizer
+paths separately and include the refiner weights for `--refine`.
+
 ---
 
 ## Configurations
@@ -70,12 +75,17 @@ Setting `model.type = "vidu-s3"` loads the native Vidu-S3 provider and defaults
 
 ### Shipped profiles
 
+Hardware targets list VRAM / host RAM in GiB. Measurements apply only to
+the hardware and workloads described below.
+
 | Profile | Mode | Target Hardware | Residency & Precision | Highlights |
 |---|---|---|---|---|
-| [`inference_editing_pro_24gb.toml`](../configs/vidu_s3/inference_editing_pro_24gb.toml) | Inference (V2V) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | Direct-shard `stream_disk`, 29 synchronous swaps | NF4 text encoder, 8 GiB pinned cap. Start with 9 frames without `--refine`. The cap does not limit total RSS. |
-| [`inference_editing_pro_disk_stream.toml`](../configs/vidu_s3/inference_editing_pro_disk_stream.toml) | Inference (V2V) | Target: `16–32 GiB` VRAM, `96 GiB` RAM *(see measured SM120 & A100 runs below)* | `stream_disk` + `stream_disk_direct_shards = true` | Direct-shard NVMe mmap (0 block copies) + NF4 T5Gemma staging |
-| [`inference_editing_pro_offload.toml`](../configs/vidu_s3/inference_editing_pro_offload.toml) | Inference (V2V) | Target: `24–32 GiB` VRAM, `128+ GiB` RAM *(pending measurement)* | RAM `block_swap` | Host-RAM block swapping without disk streaming |
-| [`train_qlora_w4a8_disk_stream.toml`](../configs/vidu_s3/train_qlora_w4a8_disk_stream.toml) | Training (Experimental) | Target 32 GiB VRAM / 96 GiB RAM. Measured on A100 `40 GB` / `83 GiB` RAM (`15.90 GiB` NVML VRAM, `70.63 GiB` VmHWM) | `stream_disk` + `stream_disk_direct_shards = true` | Opt-in QLoRA-W4A8 (`allow_distilled_training = true`) with standard gradient checkpointing |
+| [`inference_editing_pro_24gb_64gb_ram.toml`](../configs/vidu_s3/inference_editing_pro_24gb_64gb_ram.toml) | Inference (V2V) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | W4A8, Direct-shard `stream_disk`, 29 synchronous swaps | NF4 text encoder, 8 GiB pinned cap. Start with 9 frames without `--refine`. The cap does not limit total RSS. |
+| [`inference_editing_pro_disk_stream_32gb_96gb_ram.toml`](../configs/vidu_s3/inference_editing_pro_disk_stream_32gb_96gb_ram.toml) | Inference (V2V) | Target `16–32 GiB` VRAM, `96 GiB` RAM. **Measured** on SM120 and A100 | W4A8, `stream_disk` + `stream_disk_direct_shards = true` | Direct-shard NVMe mmap (0 block copies) + NF4 T5Gemma staging |
+| [`inference_editing_pro_80gb_fast.toml`](../configs/vidu_s3/inference_editing_pro_80gb_fast.toml) | Inference (V2V) | Target 80–96 GiB VRAM / 160+ GiB RAM (unmeasured) | W4A8, RAM `block_swap` | 7 asynchronous swaps leave 22 backbone blocks resident |
+| [`train_qlora_w4a8_disk_stream_24gb_64gb_ram.toml`](../configs/vidu_s3/train_qlora_w4a8_disk_stream_24gb_64gb_ram.toml) | Training (Experimental) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | W4A8, Direct-shard streaming | Rank-4 attention only, single-step grid loss. Host RSS depends on mapped pages. |
+| [`train_qlora_w4a8_80gb_fast.toml`](../configs/vidu_s3/train_qlora_w4a8_80gb_fast.toml) | Training (Experimental) | Target 80–96 GiB VRAM / 160+ GiB RAM (unmeasured) | W4A8, 9 asynchronous RAM swaps | Rank-8 expert and router adapters, two-step Euler |
+| [`train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml`](../configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml) | Training (Experimental) | Target 32 GiB VRAM / 96 GiB RAM. **Measured** on A100 `40 GB` / `83 GiB` RAM (`15.90 GiB` NVML VRAM, `70.63 GiB` VmHWM) | W4A8, `stream_disk` + `stream_disk_direct_shards = true` | Opt-in QLoRA-W4A8 (`allow_distilled_training = true`) with standard gradient checkpointing |
 
 ---
 
@@ -83,12 +93,21 @@ Setting `model.type = "vidu-s3"` loads the native Vidu-S3 provider and defaults
 
 ```bash
 python scripts/infer.py \
-  --config configs/vidu_s3/inference_editing_pro_disk_stream.toml \
+  --config configs/vidu_s3/inference_editing_pro_disk_stream_32gb_96gb_ram.toml \
   --input-video source.mp4 \
   --reference-image ref1.png \
   --reference-image ref2.png \
   --prompt "Transform the scene into cel-shaded animation" \
   --refine
+```
+
+For a short run on the unmeasured 24 / 64 target, use
+
+```bash
+python scripts/infer.py \
+  --config configs/vidu_s3/inference_editing_pro_24gb_64gb_ram.toml \
+  --input-video source.mp4 --frames 9 \
+  --prompt "Turn the scene into a watercolor painting."
 ```
 
 - **Task & sampling:** `video_to_video` with `denoising_strength = 1.0`,
@@ -135,6 +154,9 @@ experts, `top-8`): zero-sync grouped Triton MoE fast path runs in `70.4 ms` vs
 
 ## Training
 
+Set `model.path`, `dataset.path` and `logging.output_dir` for your run.
+For the resume command, set `CHECKPOINT` to a saved training checkpoint.
+
 > [!WARNING]
 > By default, `vidu-s3` fails closed for training (`supports_training = false`)
 > because the publicly released Editing-Pro weights are a 2-step distilled W4A8
@@ -143,7 +165,13 @@ experts, `top-8`): zero-sync grouped Triton MoE fast path runs in `70.4 ms` vs
 > entrypoints reject `vidu-s3` unless `model.params.allow_distilled_training = true`
 > is explicitly set.
 
-Experimental opt-in QLoRA-W4A8 adapter training (`configs/vidu_s3/train_qlora_w4a8_disk_stream.toml`):
+Experimental opt-in QLoRA-W4A8 adapter training (`configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml`):
+
+```bash
+python scripts/train.py --config configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml --dry-run
+python scripts/train.py --config configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml
+python scripts/train.py --config configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml --resume "$CHECKPOINT"
+```
 
 - **Objectives (`model.params.vidu_s3_training_objective`):**
   - `euler_2step` *(default)*: differentiable 2-step causal Euler rollout
@@ -178,3 +206,13 @@ Experimental opt-in QLoRA-W4A8 adapter training (`configs/vidu_s3/train_qlora_w4
 - **Vidu-S3 QLoRA-W4A8 adapter training** — Experimental opt-in LoRA training
   over the frozen W4A8 Editing-Pro backbone, disabled unless
   `model.params.allow_distilled_training = true`.
+
+---
+
+## Architecture and tuning
+
+### Residency tuning
+
+Host-RAM `block_swap` without disk streaming on a 24–32 GiB GPU targets
+128+ GiB of RAM (unmeasured). The 80+ / 160+ profiles keep more blocks
+resident. For short 24 / 64 trials, use direct-shard streaming.

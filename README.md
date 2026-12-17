@@ -17,28 +17,60 @@
 
 ## Quickstart
 
-1. **Install Mirai** ([Install](#install)).
-2. **Pick a model and config profile** in [Model support](#model-support) — each
-   model page documents its checkpoints, configuration profiles, and
-   model-specific settings.
-3. **Validate and run** using the [Training](#training) or
-   [Inference](#inference) commands below.
+### Install
 
-## Install
-
-Requirements: Python 3.10+, a CUDA GPU with compute capability SM80 or newer,
-and sufficient host RAM and GPU memory for your chosen model profile.
+Use Python 3.10+ and a CUDA GPU with compute capability 8.0 (SM80) or newer.
 
 ```bash
 git clone https://github.com/seruva19/mirai.git
 cd mirai
+```
+
+For SM80–SM90, use the CUDA 12.6 requirements.
+
+```bash
 python -m pip install -r requirements-cu126.txt
 ```
 
-Mirai has one dependency set for its complete supported surface. The requirements
-file selects the CUDA 12.6 Torch wheels and installs the project with that set;
-platform markers select packages such as Triton where a platform-specific wheel
-is required.
+For Blackwell (SM120), use the CUDA 12.8 wheels instead of
+`requirements-cu126.txt`. The PyTorch 2.8 CUDA 12.6 wheels lack SM120 support.
+
+```bash
+python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -e .
+```
+
+Install system `ffmpeg` and put it on your `PATH` for video and audio muxing.
+
+- **Linux** — The install command pulls in `triton` automatically. On Debian
+  or Ubuntu, install `liburing-dev` for the optional `io_uring` disk-streaming
+  fast path with `O_DIRECT`.
+- **Windows** — [`pyproject.toml`](pyproject.toml) installs `triton` only on
+  Linux. For Triton-accelerated MoE or attention kernels, install a
+  `triton-windows` wheel compatible with your Python and PyTorch versions.
+
+### Check your hardware
+
+```bash
+python scripts/tools/probe_hw.py
+```
+
+Check the reported GPU, VRAM and system RAM. For storage benchmarks, add
+`--path` followed by an existing checkpoint shard or directory. On Linux,
+add `--format json` to see the PCIe topology of GPUs and NVMe controllers.
+
+Match the filename suffix to your hardware. These are profile targets,
+not measured memory requirements.
+
+| Config suffix | GPU VRAM | System RAM |
+|---|---:|---:|
+| `*_24gb_64gb_ram.toml` | 24 GiB | 64 GiB |
+| `*_32gb_96gb_ram.toml` | 32 GiB | 96 GiB |
+| `*_80gb_fast.toml` | 80–96 GiB | 160+ GiB |
+
+Fast profiles keep weights on the GPU or offload only part of the model.
+Choose a [model](#model-support) and follow its checkpoint instructions,
+then pick a profile for [training](#training) or [inference](#inference).
 
 ## Model support
 
@@ -49,47 +81,39 @@ Video-to-Video `V2V`, Audio-to-Video `A2V`):
 
 | Model | Scale (Total / Active) | Tasks & Optional Stages | Training | Configs |
 |---|---|---|---|---|
-| [LingBot Video](model_support/lingbot_video.md) | `30B / 3B` sparse-MoE | T2V, TI2V, T2I, V2V; optional 1080p Refiner, distilled 4-step LoRA & DMD 8-step student | LoRA / QLoRA (NF4, INT8, experimental W4A8) | [Profiles](model_support/lingbot_video.md#presets) · [`configs/lingbot_video/`](configs/lingbot_video/) |
-| [MAGI-2 Preview](model_support/magi2_preview.md) | `114B / 6B` sparse-MoE | T2V, first-frame I2V; optional `1920×1088` Refiner | LoRA (`attn_only`, `attn_router`, `attn_router_routed_experts`); PERFT-E & ESFT | [Profiles](model_support/magi2_preview.md#presets-and-profiles) · [`configs/magi2_preview/`](configs/magi2_preview/) |
+| [LingBot Video](model_support/lingbot_video.md) | `30B / 3B` sparse-MoE | T2V, TI2V, T2I, V2V; optional 1080p Refiner, distilled 4-step LoRA & DMD 8-step student | LoRA / QLoRA (NF4, INT8, experimental W4A8) | [Profiles](model_support/lingbot_video.md#configurations) · [`configs/lingbot_video/`](configs/lingbot_video/) |
+| [MAGI-2 Preview](model_support/magi2_preview.md) | `114B / 6B` sparse-MoE | T2V, first-frame I2V; optional `1920×1088` Refiner | LoRA (`attn_only`, `attn_router`, `attn_router_routed_experts`); PERFT-E & ESFT | [Profiles](model_support/magi2_preview.md#configurations) · [`configs/magi2_preview/`](configs/magi2_preview/) |
 | [Agnes Video 2.0](model_support/agnes_video.md) | `28.7B / 15.3B` sparse-MoE | T2V, I2V, V2V, A2V (joint audio/video) | LoRA (`BF16`/`FP16`/`FP32`) | [Profiles](model_support/agnes_video.md#configurations) · [`configs/agnes_video/`](configs/agnes_video/) |
 | [Vidu-S3](model_support/vidu_s3.md) | `125B / 16B` sparse-MoE + `6B` Refiner | V2V (+ ordered refs, audio remux); optional Refiner | Experimental opt-in QLoRA-W4A8 | [Profiles](model_support/vidu_s3.md#configurations) · [`configs/vidu_s3/`](configs/vidu_s3/) |
 
 ## Training
 
-Set `TRAIN_CONFIG` to the training profile path. Edit the model, dataset and
-output paths in that file, then validate and launch:
+Set `TRAIN_CONFIG` to the path of your training TOML file. Edit its model,
+dataset and output paths using the [configuration reference](CONFIG_REFERENCE.md).
+Run one synthetic step before launching training.
 
 ```bash
-# 1. Validate configuration and dry-run setup
 python scripts/train.py --config "$TRAIN_CONFIG" --dry-run
-
-# 2. Launch training
 python scripts/train.py --config "$TRAIN_CONFIG"
-
-# 3. Resume from a saved checkpoint
-python scripts/train.py --config "$TRAIN_CONFIG" \
-  --resume <checkpoint-path>
 ```
 
-Every configuration key is documented in
-[`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md).
+To resume, set `CHECKPOINT` to the saved checkpoint path and run:
+
+```bash
+python scripts/train.py --config "$TRAIN_CONFIG" --resume "$CHECKPOINT"
+```
 
 ## Inference
 
-Set `INFER_CONFIG` to the inference profile path.
-
-Inference is model-provider driven and accepts an optional adapter checkpoint:
+Set `INFER_CONFIG` to a text-to-video profile and update its checkpoint paths.
 
 ```bash
-python scripts/infer.py \
-  --config "$INFER_CONFIG" \
-  --adapter <adapter-path> \
-  --prompt "prompt text" \
-  --out outputs/clip.mp4
+python scripts/infer.py --config "$INFER_CONFIG" --prompt "Waves breaking on a rocky shore" --out outputs/clip.mp4
 ```
 
-Prompt structure, supported solvers, and family-specific arguments are
-documented on each model page.
+To load an adapter, set `ADAPTER` to its checkpoint path and append
+`--adapter "$ADAPTER"`. See the [model guides](#model-support) for tasks
+that require image, video or audio inputs.
 
 ## Features
 

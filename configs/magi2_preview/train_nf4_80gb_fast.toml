@@ -1,3 +1,4 @@
+# Training — 80–96 GiB VRAM / 160+ GiB RAM (unmeasured target).
 # MAGI-2 Preview LoRA training with NF4-packed routed experts.
 #
 # The released BF16 checkpoint is roughly 228 GB, and the routed expert stack is
@@ -19,10 +20,8 @@ path = "./models/MAGI-2-preview"
 [training]
 # The vendored block exposes one whole-block recompute switch.
 gradient_checkpointing = "standard"
-# Packed experts shrink what a swapped block carries, so fewer layers have to
-# stream. Raise this on a smaller device and lower it on a larger one; the
-# packed payload rides with the block exactly as the BF16 parameters did.
-blocks_to_swap = 24
+blocks_to_swap = 0
+block_swap_mode = "sync"
 
 [adapter]
 type = "lora"
@@ -51,8 +50,7 @@ moe_kernel_backend = "grouped"
 # select the value from deployment measurements.
 expert_weight_access = "chunked_dequant"
 expert_dequant_chunk_size = 256
-weight_residency_strategy = "block_swap"
-block_swap_prefetch_depth = 1
+weight_residency_strategy = "disabled"
 # Free-RAM guard, not a total-RAM requirement. Packed experts remove the
 # large-host requirement of the BF16 profile, so this reserve is an operating
 # system margin rather than a checkpoint-sized one.

@@ -164,7 +164,7 @@ def test_w4a8_int8_and_tp4_desharding_contracts(tmp_path: Path) -> None:
     assert tuple(out_mlp.shape) == (3, 128)
     assert grouped.forward_expert(x, 0).shape == (3, 64)
 
-    # Checkpoint TP4 semantic QKV de-sharding load into BF16 backbone (P1 #9)
+    # Checkpoint TP4 semantic QKV de-sharding load into BF16 backbone
     cfg = _toy_backbone_cfg(gemm_backend="bf16", tp_size=2)
     backbone = ViduS3MoEBackbone(cfg, dtype=torch.float32)
     ckpt_dir = tmp_path / "bf16_sharded_ckpt"
@@ -192,7 +192,7 @@ def test_w4a8_int8_and_tp4_desharding_contracts(tmp_path: Path) -> None:
         atol=0,
     )
 
-    # P1 #8: No INT32 overflow at shipped dense FFN width 24576
+    # No INT32 overflow at shipped dense FFN width 24576
     w_wide = torch.ones(2, 24576, dtype=torch.float32)
     x_wide_ones = torch.ones(1, 24576, dtype=torch.float32)
     w4_wide = SignMagW4A8Linear.from_float(w_wide)
@@ -326,7 +326,7 @@ def test_w4a8_block_swap_and_stream_disk_transport_gate(tmp_path: Path) -> None:
     assert (stream_dir / "block_0000.safetensors").is_file()
     assert (stream_dir / "block_0001.safetensors").is_file()
 
-    # Round-trip through BlockSwapManager (both RAM block_swap and SAME-DIR stream_disk P2 #1)
+    # Round-trip through BlockSwapManager (both RAM block_swap and SAME-DIR stream_disk)
     for strategy in ("block_swap", "stream_disk"):
         offload_dir = str(stream_dir) if strategy == "stream_disk" else None
         pipe = ViduS3Pipeline(model_path=".", dtype=torch.float32, transformer=streamed)
@@ -337,10 +337,10 @@ def test_w4a8_block_swap_and_stream_disk_transport_gate(tmp_path: Path) -> None:
             offload_dir=offload_dir,
         )
         pipe.place_offloaded_modules(device=torch.device("cpu"), strategy=strategy)
-        # P1 #7: block_swap_backward must be enabled so after_block actually evicts blocks
+        # block_swap_backward must be enabled so after_block actually evicts blocks
         assert pipe._block_swap_manager is not None
         assert pipe._block_swap_manager.block_swap_backward is True
-        # P1 #6: prefill must fire block forward hooks
+        # prefill must fire block forward hooks
         prefill_hits: list[int] = []
         hook_handles = [
             blk.register_forward_pre_hook(
@@ -372,7 +372,7 @@ def test_w4a8_block_swap_and_stream_disk_transport_gate(tmp_path: Path) -> None:
             assert actual.dtype == exp_dtype
             assert tuple(actual.shape) == exp_shape
             torch.testing.assert_close(actual.cpu(), exp_tensor, rtol=0, atol=0)
-        # Release and rebind on the SAME directory (P2 #1 + P1 #7 hook cleanup)
+        # Release and rebind on the SAME directory (hook cleanup)
         pipe.release_base_transformer()
         assert len(streamed.vidu_blocks[0]._forward_pre_hooks) == 0
         pipe.place_offloaded_modules(device=torch.device("cpu"), strategy=strategy)
@@ -470,7 +470,7 @@ def test_vidu_s3_fail_closed_training_and_operation_guards(tmp_path: Path) -> No
     assert provider.supports_reference_images()
     assert provider.max_reference_images == 2
 
-    cfg = load_config("configs/vidu_s3/inference_editing_pro_offload.toml")
+    cfg = load_config("configs/vidu_s3/inference_editing_pro_80gb_fast.toml")
 
     with patch.object(ViduS3Pipeline, "load_model", side_effect=AssertionError("Loader must not run!")):
         # Allowed declarative inference operations pass
@@ -502,7 +502,7 @@ def test_vidu_s3_fail_closed_training_and_operation_guards(tmp_path: Path) -> No
         with pytest.raises(ValueError):
             create_training_session(
                 config=cfg,
-                config_path="configs/vidu_s3/inference_editing_pro_offload.toml",
+                config_path="configs/vidu_s3/inference_editing_pro_80gb_fast.toml",
                 runtime_policy_notes=[],
                 output_dir=tmp_path,
             )
@@ -571,13 +571,13 @@ def test_codec_4k_plus_1_padding_and_unsupported_sampling_rejections() -> None:
     assert "mirai.core.models.vidu_s3" in rule["target_prefixes"]
 
 
-def test_real_session_constructor_surviving_trainer_guard_and_review_regressions(tmp_path: Path) -> None:
+def test_inference_session_preserves_pipeline_options_and_blocks_training(tmp_path: Path) -> None:
     from mirai.core.inference.session import InferenceSession
 
-    # P1 #1 & #2 & #10: Real InferenceSession.from_config builds ViduS3Pipeline cleanly,
+    # Real InferenceSession.from_config builds ViduS3Pipeline cleanly,
     # preserves model_path/family_params, and surviving session.trainer blocks training/loss!
     session = InferenceSession.from_config(
-        "configs/vidu_s3/inference_editing_pro_offload.toml",
+        "configs/vidu_s3/inference_editing_pro_80gb_fast.toml",
         place_on_device=False,
     )
     assert isinstance(session.pipeline, ViduS3Pipeline)
@@ -591,7 +591,7 @@ def test_real_session_constructor_surviving_trainer_guard_and_review_regressions
     with pytest.raises(ValueError, match="inference-only"):
         session.trainer.dry_run()
 
-    # P2 #5: Unordered set/dict rejected for reference_images at session boundary
+    # Unordered set/dict rejected for reference_images at session boundary
     with pytest.raises(ValueError, match="ordered sequence"):
         session.generate(
             prompt="edit prompt",
@@ -600,7 +600,7 @@ def test_real_session_constructor_surviving_trainer_guard_and_review_regressions
             reference_images={"a.png", "b.png"},  # type: ignore[arg-type]
         )
 
-    # P1 #3 & #4: Published editing-pro & refiner/editing config fields parse to exact dimensions
+    # Published editing-pro & refiner/editing config fields parse to exact dimensions
     pub_b_cfg = backbone_config_from_checkpoint_dict(
         {
             "hidden_size": 4096,
@@ -639,7 +639,7 @@ def test_real_session_constructor_surviving_trainer_guard_and_review_regressions
     )
     assert pub_r_cfg.num_heads == 32 and pub_r_cfg.ffn_dim == 10880 and pub_r_cfg.upscaler_channels == 256
 
-    # P1 #5: Codecs fail closed on incompatible checkpoint files
+    # Codecs fail closed on incompatible checkpoint files
     bad_ckpt = tmp_path / "bad_codec.safetensors"
     save_file({"unrelated.weight": torch.zeros(4)}, str(bad_ckpt))
     with pytest.raises(ValueError, match="incompatible"):
@@ -647,11 +647,11 @@ def test_real_session_constructor_surviving_trainer_guard_and_review_regressions
     with pytest.raises(ValueError, match="incompatible"):
         LightVAEDecoder(latent_channels=4, checkpoint_path=bad_ckpt)
 
-    # P2 #6: Batched RoPE frequencies cannot silently change activation batch size
+    # Batched RoPE frequencies cannot silently change activation batch size
     with pytest.raises(ValueError):
         apply_rotary_emb_3d(torch.randn(1, 2, 1, 4), torch.randn(3, 2, 2))
 
-    # P2 #2: Refiner uses explicit seed passed to refine_inference_latent (not stale context seed=0)
+    # Refiner uses explicit seed passed to refine_inference_latent (not stale context seed=0)
     refiner = ViduS3EditingRefiner(_toy_refiner_cfg(gemm_backend="int8"), dtype=torch.float32).eval()
     pipe = ViduS3Pipeline(
         model_path=".",
@@ -830,7 +830,7 @@ def test_vidu_s3_nvfp4_backbone_parity_checkpoint_qlora_and_guards(tmp_path: Pat
     provider = get_model_family_provider("vidu-s3")
     assert provider is not None
     assert provider.validate_family_params({"gemm_backend": "nvfp4"}) == []
-    cfg = load_config("configs/vidu_s3/inference_editing_pro_offload.toml")
+    cfg = load_config("configs/vidu_s3/inference_editing_pro_80gb_fast.toml")
     cfg.model.params.family_params["gemm_backend"] = "nvfp4"
     validate_runtime_compatibility(cfg, entrypoint="infer")
     with pytest.raises(ValueError):
@@ -1017,7 +1017,7 @@ def test_vidu_s3_kv_cache_quantization_bitwise_disabled_savings_and_parity(tmp_p
     # Checkpoint-inherited quantized KV cache fails closed in both validation and 1-step forward.
     q_ckpt_dir = tmp_path / "kv_quant_ckpt"
     save_vidu_s3_checkpoint(q_model, q_ckpt_dir, sharded=True)
-    inherited_train_cfg = load_config("configs/vidu_s3/train_qlora_w4a8_disk_stream.toml")
+    inherited_train_cfg = load_config("configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml")
     inherited_train_cfg.model.params.family_params.pop("kv_cache_quantization", None)
     inherited_train_cfg.model.params.family_params["backbone_path"] = str(q_ckpt_dir)
     with pytest.raises(ValueError, match="inference-only"):
@@ -1091,7 +1091,7 @@ def test_vidu_s3_kv_cache_quantization_bitwise_disabled_savings_and_parity(tmp_p
     assert provider.validate_family_params({"kv_cache_quantization": "fp8"}) != []
     assert provider.validate_family_params({"kv_cache_quantization": True}) != []
 
-    train_cfg = load_config("configs/vidu_s3/train_qlora_w4a8_disk_stream.toml")
+    train_cfg = load_config("configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml")
     train_cfg.model.params.family_params["kv_cache_quantization"] = "int8"
     with pytest.raises(ValueError, match="inference-only"):
         validate_runtime_compatibility(train_cfg, entrypoint="train")

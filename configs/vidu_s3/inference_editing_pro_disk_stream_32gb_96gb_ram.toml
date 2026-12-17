@@ -1,4 +1,7 @@
-# Target: 24 GiB VRAM / 64 GiB RAM.
+# Inference — 32 GiB VRAM / 96 GiB RAM (target, measured on SM120 and A100).
+# Single-GPU Vidu-S3 Editing-Pro (125B/16B W4A8) + Refiner (6B INT8) disk-streaming inference profile.
+# Requires local offline weights under ./models/vidu-s3 (see model_support/vidu_s3.md).
+
 [model]
 type = "vidu-s3"
 path = "./models/vidu-s3"
@@ -28,7 +31,7 @@ cache_frames = 7
 task = "video_to_video"
 denoising_strength = 1.0
 blocks_to_swap = 29
-block_swap_mode = "sync"
+block_swap_mode = "async"
 stage_text_encoder_before_denoiser = true
 stage_vae_after_denoiser = true
 text_encoder_weight_quantization = "nf4"
@@ -36,8 +39,9 @@ text_encoder_weight_quantization = "nf4"
 [memory]
 weight_residency_strategy = "stream_disk"
 stream_disk_direct_shards = true
+block_swap_prefetch_depth = 1
 minimum_system_memory_gib = 8.0
-max_pinned_host_gib = 8.0
+max_pinned_host_gib = 16.0
 
 [logging]
-output_dir = "./output/vidu_s3_disk_stream_24gb"
+output_dir = "./output/vidu_s3_disk_stream"
