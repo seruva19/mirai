@@ -2564,7 +2564,10 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         """Return the explicit inference residency policy for the refiner stage."""
 
         request = self._refiner_residency_request
-        if request is not None and request.block_swap_transfer_strategy.strip().lower() == "routed_experts":
+        if request is not None and request.block_swap_transfer_strategy.strip().lower() in {
+            "routed_experts",
+            "split_block",
+        }:
             return replace(request, block_swap_transfer_strategy="per_tensor")
         return request
 
@@ -6223,9 +6226,16 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                     "LingBot-Video H2D residency requires training.gradient_checkpointing "
                     "to be standard or aggressive."
                 )
-        self._weight_residency_strategy = resolved
-        self._weight_residency_execution_mode = phase
-        self._block_swap_manager = (
+        resolved_offload_dir = (
+            str(offload_dir).strip()
+            if resolved == "stream_disk" and offload_dir is not None
+            else None
+        )
+        if resolved == "stream_disk" and not resolved_offload_dir:
+            raise ValueError(
+                "LingBot-Video stream_disk requires a non-empty offload_dir."
+            )
+        manager = (
             BlockSwapManager(
                 total_blocks=block_count,
                 blocks_to_swap=swap_count,
@@ -6236,13 +6246,16 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 block_residency_priority=str(block_residency_priority),
                 block_swap_transfer_strategy=str(block_swap_transfer_strategy),
                 block_scores=self._block_residency_scores(),
-                disk_offload_dir=(
-                    str(offload_dir) if resolved == "stream_disk" else None
-                ),
+                disk_offload_dir=resolved_offload_dir,
             )
             if enabled
             else None
         )
+        if self._block_swap_manager is not None:
+            self._block_swap_manager.release_device()
+        self._weight_residency_strategy = resolved
+        self._weight_residency_execution_mode = phase
+        self._block_swap_manager = manager
         if self._block_swap_manager is None:
             self._device_residency_planner.replace_many(
                 {"block_resident_set": 0, "block_transfer_window": 0}
@@ -6255,9 +6268,13 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             "weight_residency_strategy": resolved,
             "weight_residency_execution_mode": phase.value,
             "h2d_only_frozen_base": enabled,
+            "block_residency_planner": str(block_residency_planner),
+            "block_swap_prefetch_depth": int(block_swap_prefetch_depth),
+            "block_residency_priority": str(block_residency_priority),
             "block_swap_transfer_strategy": str(
                 block_swap_transfer_strategy
             ).strip().lower(),
+            "disk_offload_dir": resolved_offload_dir,
             "events": [],
         }
         setattr(self.transformer, "_mirai_block_swap_manager", self._block_swap_manager)
@@ -6394,15 +6411,20 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         block_units = self.get_block_swap_units()
         manager.set_block_scores(self._block_residency_scores())
         routed = None
-        if manager.uses_routed_experts:
+        if manager.uses_intra_block_split:
+            strategy_name = manager.snapshot()["block_swap_transfer_strategy"]
             if torch.device(device).type != "cuda":
-                raise ValueError("routed_experts block swap requires CUDA.")
+                raise ValueError(f"{strategy_name} block swap requires CUDA.")
             if self._trainable_parameter_offload or self._moe_optimization_policy.expert_device_cache_gib:
-                raise ValueError("routed_experts cannot share LingBot expert residency with trainable offload or an expert cache.")
+                raise ValueError(
+                    f"{strategy_name} cannot share LingBot expert residency with trainable offload or an expert cache."
+                )
             if self._runtime_options.moe_expert_backend in {
                 "sglang_triton", "triton", "sglang", "sglang_triton_fp8", "triton_fp8", "sglang_fp8",
             }:
-                raise ValueError("routed_experts cannot share LingBot expert residency with SGLang weight caches.")
+                raise ValueError(
+                    f"{strategy_name} cannot share LingBot expert residency with SGLang weight caches."
+                )
             routed = {
                 index: RoutedSwapRegion(block.ffn.experts, block.ffn)
                 for index, block in block_units if isinstance(block.ffn, LingBotVideoSparseMoeBlock)
@@ -6412,12 +6434,15 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 for index, region in routed.items() if index not in manager.plan.resident_set
                 for module in region.weights.modules()
             ):
-                raise ValueError("routed_experts requires registered expert weight buffers in swapped LingBot blocks.")
+                raise ValueError(
+                    f"{strategy_name} requires registered expert weight buffers in swapped LingBot blocks."
+                )
         reservations = manager.estimate_device_residency_reservations(block_units, routed_units=routed)
         self._device_residency_planner.replace_many(reservations)
         excluded = (
             [region.weights for region in routed.values()]
-            if routed is not None else [module for _, module in block_units]
+            if manager.uses_routed_experts and routed is not None
+            else [module for _, module in block_units]
         )
         self._optimizer_compute_device = torch.device(device)
         if self._trainable_parameter_offload:

@@ -2544,7 +2544,19 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
     ) -> None:
         phase = WeightResidencyExecutionMode.coerce(execution_mode)
         resolved = str(strategy).strip().lower()
-        enabled = resolved != "disabled" and int(blocks_to_swap) > 0
+        count = len(self.transformer.block.layers)
+        requested_swap_count = int(blocks_to_swap)
+        if resolved == "stream_disk" and requested_swap_count <= 0:
+            requested_swap_count = count
+        swap_count = max(0, min(count, requested_swap_count))
+        enabled = resolved != "disabled" and swap_count > 0
+        resolved_offload_dir = (
+            str(offload_dir).strip()
+            if resolved == "stream_disk" and offload_dir is not None
+            else None
+        )
+        if resolved == "stream_disk" and not resolved_offload_dir:
+            raise ValueError("MAGI-2 stream_disk requires a non-empty offload_dir.")
         if enabled and getattr(self, "_packed_graph_cache_size", 0):
             raise ValueError("MAGI-2 packed expert CUDA Graphs require resident layers without block swapping.")
         # The adapter is what keeps the streamed base frozen under a training
@@ -2557,25 +2569,24 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 block residency requires a configured adapter.")
         request = Magi2ResidencyRequest(
             enabled=enabled,
-            blocks_to_swap=int(blocks_to_swap),
+            blocks_to_swap=swap_count,
             mode=str(mode),
             block_residency_planner=str(block_residency_planner),
             block_swap_prefetch_depth=int(block_swap_prefetch_depth),
             block_residency_priority=str(block_residency_priority),
             block_swap_transfer_strategy=str(block_swap_transfer_strategy),
-            offload_dir=offload_dir if resolved == "stream_disk" else None,
+            offload_dir=resolved_offload_dir,
         )
-        count = len(self.transformer.block.layers)
         manager = BlockSwapManager(
             total_blocks=count,
-            blocks_to_swap=min(count, int(blocks_to_swap)),
+            blocks_to_swap=swap_count,
             mode=mode,
             block_swap_backward=block_swap_backward,
             block_residency_planner=block_residency_planner,
             block_swap_prefetch_depth=block_swap_prefetch_depth,
             block_residency_priority=block_residency_priority,
             block_swap_transfer_strategy=block_swap_transfer_strategy,
-            disk_offload_dir=offload_dir if resolved == "stream_disk" else None,
+            disk_offload_dir=resolved_offload_dir,
         ) if enabled else None
         self._release_block_swap_binding()
         self._weight_residency_execution_mode = phase
@@ -2748,9 +2759,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             )
         units = self.get_block_swap_units()
         routed = None
-        if manager is not None and manager.uses_routed_experts:
+        if manager is not None and manager.uses_intra_block_split:
             if torch.device(device).type != "cuda":
-                raise ValueError("routed_experts block swap requires CUDA.")
+                strategy_name = manager.snapshot()["block_swap_transfer_strategy"]
+                raise ValueError(f"{strategy_name} block swap requires CUDA.")
             routed = {
                 index: RoutedSwapRegion(experts, experts)
                 for index, layer in units
@@ -2759,7 +2771,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             manager.estimate_device_residency_reservations(units, routed_units=routed)
         excluded = (
             [region.weights for region in routed.values()]
-            if routed is not None else [module for _, module in units]
+            if manager is not None and manager.uses_routed_experts and routed is not None
+            else [module for _, module in units]
         )
         move_trainable_tensors(self.transformer, device=device)
         move_tensors_outside_modules(self.transformer, excluded_modules=excluded, device=device)
@@ -2794,7 +2807,19 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
     def get_block_swap_state(self) -> dict[str, Any]:
         if self._block_swap_manager is None:
             return {"enabled": False}
-        return {"enabled": True, **self._block_swap_manager.snapshot()}
+        offload_dir = (
+            self._residency_request.offload_dir
+            if self._residency_request is not None
+            else None
+        )
+        strategy = "stream_disk" if offload_dir else "block_swap"
+        return {
+            "enabled": True,
+            "weight_residency_strategy": strategy,
+            "weight_residency_execution_mode": self._weight_residency_execution_mode.value,
+            "disk_offload_dir": offload_dir,
+            **self._block_swap_manager.snapshot(),
+        }
 
     def apply_noise(self, clean_latents: Any, noise: Any, timesteps: Any) -> Any:
         sigma = torch.as_tensor(timesteps, device=clean_latents.device, dtype=clean_latents.dtype)
@@ -3318,7 +3343,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             return None
         mode = str(getattr(self.options, "refiner_block_swap_mode", "sync"))
         transfer = request.block_swap_transfer_strategy
-        if transfer.strip().lower() == "routed_experts":
+        if transfer.strip().lower() in {"routed_experts", "split_block"}:
             transfer = "per_tensor"
         return replace(request, mode=mode, block_swap_transfer_strategy=transfer)
 

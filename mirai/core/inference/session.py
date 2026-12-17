@@ -963,6 +963,21 @@ class InferenceSession:
         if getattr(self, "_paged_arena_bytes", 0):
             self.pipeline.release_inference_paged_experts()
             self._base_placement_dirty = True
+        if getattr(self, "_residency_strategy", "disabled") not in {"", "disabled"}:
+            release_base = getattr(self.pipeline, "release_base_transformer", None)
+            if callable(release_base):
+                try:
+                    release_base()
+                except Exception:
+                    pass
+                self._base_placement_dirty = True
+            else:
+                flush = getattr(self.pipeline, "flush_runtime_offloads", None)
+                if callable(flush):
+                    try:
+                        flush()
+                    except Exception:
+                        pass
         if self._resident_text_encoder:
             del self.pipeline.load_text_encoder
             del self.pipeline.offload_text_encoder
@@ -1449,15 +1464,30 @@ class InferenceSession:
             and not decode_latent_path
         ):
             if task_key == TEXT_TO_VIDEO:
+                from mirai.core.training.preview.preview import pipeline_needs_uncond_context
+
+                needs_uncond_context = pipeline_needs_uncond_context(
+                    self.pipeline,
+                    cfg_scale=float(cfg_scale),
+                    rhymeflow_enabled=(
+                        float(schedule_kwargs.get("rhymeflow_keyframe_density", 1.0)) != 1.0
+                    ),
+                    task=task_key,
+                )
                 with self._stage_media_conditioning(timings):
                     self.pipeline.load_text_encoder(device=str(self._compute_device))
                     try:
-                        encoded_context = (
-                            self.pipeline.encode_prompt(prompt, device=str(self._compute_device)),
+                        cond_embed = self.pipeline.encode_prompt(
+                            prompt, device=str(self._compute_device)
+                        )
+                        uncond_embed = (
                             self.pipeline.encode_prompt(
                                 str(negative_prompt or ""), device=str(self._compute_device)
-                            ),
+                            )
+                            if needs_uncond_context
+                            else None
                         )
+                        encoded_context = (cond_embed, uncond_embed)
                     finally:
                         self.pipeline.offload_text_encoder()
             elif getattr(self.pipeline, "supports_staged_media_conditioning", False):
@@ -1514,28 +1544,38 @@ class InferenceSession:
                     device=self._compute_device, scope=cecar_scope, artifact_path=cecar_path
                 ) if cecar_path else nullcontext(None))
                 with temporal_binding as temporal_run, block_binding as block_run, cecar_binding as cecar_run:
-                    pred, _denoise_stats = run_native_denoise_loop(
-                        pipeline=self.pipeline,
-                        prompt=prompt,
-                        negative_prompt=str(negative_prompt),
-                        cfg_scale=float(cfg_scale),
-                        seed=int(seed),
-                        step=0,
-                        denoise_steps=int(steps),
-                        scheduler=str(scheduler),
-                        frame_count=effective_frames,
-                        height=int(height),
-                        width=int(width),
-                        solver_name=str(scheduler),
-                        cfg_mode=cfg_mode_key,
-                        forward_fn=self._forward_fn,
-                        conditioning=conditioning,
-                        encoded_context=encoded_context,
-                        **({"temporal_expert_run": temporal_run} if temporal_run is not None else {}),
-                        **({"cecar_run": cecar_run} if cecar_run is not None else {}),
-                        **({"block_sparse_run": block_run} if block_run is not None else {}),
-                        **schedule_kwargs,
-                    )
+                    try:
+                        pred, _denoise_stats = run_native_denoise_loop(
+                            pipeline=self.pipeline,
+                            prompt=prompt,
+                            negative_prompt=str(negative_prompt),
+                            cfg_scale=float(cfg_scale),
+                            seed=int(seed),
+                            step=0,
+                            denoise_steps=int(steps),
+                            scheduler=str(scheduler),
+                            frame_count=effective_frames,
+                            height=int(height),
+                            width=int(width),
+                            solver_name=str(scheduler),
+                            cfg_mode=cfg_mode_key,
+                            forward_fn=self._forward_fn,
+                            conditioning=conditioning,
+                            encoded_context=encoded_context,
+                            **({"temporal_expert_run": temporal_run} if temporal_run is not None else {}),
+                            **({"cecar_run": cecar_run} if cecar_run is not None else {}),
+                            **({"block_sparse_run": block_run} if block_run is not None else {}),
+                            **schedule_kwargs,
+                        )
+                    except Exception:
+                        if self._residency_strategy not in {"", "disabled"}:
+                            flush = getattr(self.pipeline, "flush_runtime_offloads", None)
+                            if callable(flush):
+                                try:
+                                    flush()
+                                except Exception:
+                                    pass
+                        raise
             else:
                 if task_key != TEXT_TO_VIDEO:
                     raise ValueError(

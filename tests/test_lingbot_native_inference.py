@@ -98,6 +98,321 @@ class DmdInferenceRecipeTests(unittest.TestCase):
             )
 
 
+class Distilled4StepInferenceRecipeTests(unittest.TestCase):
+    @staticmethod
+    def _load_generate_module():
+        import importlib.util
+
+        repo_root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "lingbot_generate_distilled_test",
+            repo_root / "inference" / "lingbot_video" / "generate.py",
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_distilled_4step_profile_defaults_and_guards(self) -> None:
+        generate = self._load_generate_module()
+        args = generate.parse_args(
+            [
+                "--prompt",
+                '{"scene":"test"}',
+                "--adapter",
+                "lightlingbot-v2.safetensors",
+                "--inference-profile",
+                "distilled-4step",
+            ]
+        )
+        self.assertEqual(args.scheduler, "euler")
+        self.assertEqual(args.steps, 4)
+        self.assertEqual(args.cfg_scale, 1.0)
+        self.assertEqual(generate.DISTILLED_4STEP_PROFILE.flow_shift, 3.0)
+        self.assertEqual(args.adapter_rank, 128)
+        self.assertEqual(args.adapter_alpha, 128.0)
+        self.assertEqual(args.adapter_preset, "attn_shared_mlp")
+
+        # Missing adapter fails closed.
+        with self.assertRaises(SystemExit):
+            generate.parse_args(
+                ["--prompt", '{"scene":"test"}', "--inference-profile", "distilled-4step"]
+            )
+
+        # DMD scheduler is rejected under distilled-4step.
+        with self.assertRaises(SystemExit):
+            generate.parse_args(
+                [
+                    "--prompt",
+                    '{"scene":"test"}',
+                    "--adapter",
+                    "lightlingbot-v2.safetensors",
+                    "--inference-profile",
+                    "distilled-4step",
+                    "--scheduler",
+                    "dmd_student",
+                ]
+            )
+
+        # DMD checkpoint config is rejected under distilled-4step.
+        with tempfile.TemporaryDirectory() as tmp:
+            dmd_cfg = Path(tmp) / "dmd.toml"
+            dmd_cfg.write_text(
+                'preset = "lingbot_video_inference_bf16"\n'
+                "[model]\n"
+                'path = "./models/lingbot-video-moe-dmd-30b-a3b"\n'
+                "[model.params]\n"
+                'variant = "lingbot-video-moe-dmd-30b-a3b"\n'
+                "flow_shift = 3.0\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                generate.parse_args(
+                    [
+                        "--prompt",
+                        '{"scene":"test"}',
+                        "--adapter",
+                        "lightlingbot-v2.safetensors",
+                        "--inference-profile",
+                        "distilled-4step",
+                        "--config",
+                        str(dmd_cfg),
+                    ]
+                )
+
+    def test_public_distilled_4step_config_loads_and_matches_recipe(self) -> None:
+        from mirai.config.loader import load_config
+
+        repo_root = Path(__file__).resolve().parents[1]
+        cfg_path = (
+            repo_root
+            / "configs"
+            / "lingbot_video"
+            / "inference_distilled_4step_nf4_32gb.toml"
+        )
+        cfg = load_config(str(cfg_path))
+        self.assertEqual(cfg.model.type, "lingbot-video")
+        self.assertEqual(cfg.model.params.variant, "lingbot-video-moe-30b-a3b")
+        self.assertEqual(float(cfg.model.params.flow_shift), 3.0)
+        self.assertEqual(cfg.adapter.type, "lora")
+        self.assertEqual(cfg.adapter.target_preset, "attn_shared_mlp")
+        self.assertEqual(int(cfg.adapter.rank), 128)
+        self.assertEqual(float(cfg.adapter.alpha), 128.0)
+
+        generate = self._load_generate_module()
+        args = generate.parse_args(
+            [
+                "--config",
+                str(cfg_path),
+                "--adapter",
+                "lightlingbot-v2.safetensors",
+                "--inference-profile",
+                "distilled-4step",
+                "--prompt",
+                '{"scene":"test"}',
+            ]
+        )
+        self.assertEqual((args.scheduler, args.steps, args.cfg_scale), ("euler", 4, 1.0))
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_distilled_4step_denoise_skips_uncond_and_negative_encoding(self) -> None:
+        from mirai.core.models.base import BasePipeline
+        from mirai.core.training.preview.preview import (
+            pipeline_needs_uncond_context,
+            run_native_denoise_loop,
+        )
+        from mirai.core.training.preview.preview_solvers import (
+            PreviewSolverSpec,
+            resolve_preview_solver,
+        )
+
+        class _StubLingBotPipeline(BasePipeline):
+            def __init__(self) -> None:
+                self.transformer = torch.nn.Linear(2, 2)
+                self.encoded_prompts: list[str] = []
+                self.forward_timesteps: list[float] = []
+                self.forward_batch_sizes: list[int] = []
+                self.flush_calls = 0
+
+            def apply_noise(self, clean_latents, noise, timesteps):
+                _ = clean_latents, timesteps
+                return noise
+
+            def compute_target(self, noise, clean_latents, timesteps):
+                _ = clean_latents, timesteps
+                return noise
+
+            def predict_velocity(self, noisy_latents, timesteps, text_embeds):
+                return self.forward(noisy_latents, timesteps, text_embeds)
+
+            def get_training_model(self):
+                return self.transformer
+
+            def get_text_embedding_dim(self) -> int:
+                return 4
+
+            def load_model(self) -> None:
+                pass
+
+            def get_trainable_parameters(self):
+                return []
+
+            def state_dict(self):
+                return {}
+
+            def load_state_dict(self, state):
+                _ = state
+
+            def validate_config(self) -> None:
+                pass
+
+            def preview_latent_geometry(self, *, frame_count: int, height: int, width: int):
+                _ = frame_count, height, width
+                return (2, 1, 2, 2)
+
+            def resolve_flow_shift_for_latent_shape(self, shape):
+                _ = shape
+                return 3.0
+
+            def load_text_encoder(self, *, device: str) -> None:
+                _ = device
+
+            def offload_text_encoder(self) -> None:
+                pass
+
+            def encode_prompt(self, text: str, *, device: str):
+                self.encoded_prompts.append(text)
+                return torch.ones((1, 4), dtype=torch.float32, device=device)
+
+            def flush_runtime_offloads(self) -> None:
+                self.flush_calls += 1
+
+            def forward(self, sample, timestep, text_embeds, **kwargs):
+                _ = text_embeds, kwargs
+                self.forward_batch_sizes.append(int(sample.shape[0]))
+                self.forward_timesteps.append(float(timestep[0].item()))
+                return torch.zeros_like(sample)
+
+        class _OverrideSamplerPipeline(_StubLingBotPipeline):
+            def sample_native_conditioned_media(self, **kwargs):
+                _ = kwargs
+                return None
+
+        # BasePipeline.sample_native_conditioned_media is a no-op stub and must not force uncond.
+        base_stub = _StubLingBotPipeline()
+        self.assertFalse(
+            pipeline_needs_uncond_context(
+                base_stub, cfg_scale=1.0, rhymeflow_enabled=False, task="text_to_video"
+            )
+        )
+        self.assertTrue(
+            pipeline_needs_uncond_context(
+                _OverrideSamplerPipeline(),
+                cfg_scale=1.0,
+                rhymeflow_enabled=False,
+                task="text_to_video",
+            )
+        )
+
+        # Real LingBotVideoPipeline also skips uncond encoding at CFG <= 1.0.
+        from mirai.core.models.lingbot_video.pipeline import LingBotVideoPipeline
+
+        real_lingbot = LingBotVideoPipeline.__new__(LingBotVideoPipeline)
+        self.assertFalse(
+            pipeline_needs_uncond_context(
+                real_lingbot, cfg_scale=1.0, rhymeflow_enabled=False, task="text_to_video"
+            )
+        )
+        self.assertTrue(
+            pipeline_needs_uncond_context(
+                real_lingbot, cfg_scale=5.0, rhymeflow_enabled=False, task="text_to_video"
+            )
+        )
+
+        # Failed forward flushes runtime offloads on exit.
+        class _FailingStubPipeline(_StubLingBotPipeline):
+            def forward(self, sample, timestep, text_embeds, **kwargs):
+                _ = sample, timestep, text_embeds, kwargs
+                raise RuntimeError("simulated forward error")
+
+        failing = _FailingStubPipeline()
+        with self.assertRaisesRegex(RuntimeError, "simulated forward error"):
+            run_native_denoise_loop(
+                pipeline=failing,
+                prompt="test",
+                negative_prompt="neg",
+                cfg_scale=1.0,
+                seed=1,
+                step=0,
+                denoise_steps=2,
+                scheduler="euler",
+                solver_name="euler",
+                frame_count=17,
+                height=480,
+                width=832,
+            )
+        self.assertEqual(failing.flush_calls, 1)
+
+        expected_solver = resolve_preview_solver(
+            "euler",
+            PreviewSolverSpec(
+                num_inference_steps=4,
+                flow_shift=3.0,
+                device="cpu",
+                num_train_timesteps=1000,
+            ),
+        )
+        expected_timesteps = [float(t.item()) for t in expected_solver.timesteps]
+
+        for cfg_mode in ("sequential", "batched"):
+            with self.subTest(cfg_mode=cfg_mode):
+                pipeline = _StubLingBotPipeline()
+                latent, stats = run_native_denoise_loop(
+                    pipeline=pipeline,
+                    prompt="a red fox running through snow",
+                    negative_prompt="blurry, low quality",
+                    cfg_scale=1.0,
+                    seed=7,
+                    step=0,
+                    denoise_steps=4,
+                    scheduler="euler",
+                    solver_name="euler",
+                    cfg_mode=cfg_mode,
+                    frame_count=17,
+                    height=480,
+                    width=832,
+                )
+                self.assertEqual(tuple(latent.shape), (2, 1, 2, 2))
+                self.assertEqual(len(stats), 4)
+                # Unguided CFG=1 skips negative-prompt encoding and runs exactly 4 cond passes.
+                self.assertEqual(pipeline.encoded_prompts, ["a red fox running through snow"])
+                self.assertEqual(pipeline.forward_batch_sizes, [1, 1, 1, 1])
+                self.assertEqual(len(pipeline.forward_timesteps), 4)
+                for actual, expected in zip(
+                    pipeline.forward_timesteps, expected_timesteps, strict=True
+                ):
+                    self.assertAlmostEqual(actual, expected, places=5)
+
+    def test_lingbot_refiner_residency_translates_split_block_to_per_tensor(self) -> None:
+        from mirai.core.models.lingbot_video.pipeline import LingBotVideoPipeline
+
+        pipe = LingBotVideoPipeline.__new__(LingBotVideoPipeline)
+        pipe._refiner_residency_request = None
+        pipe.set_refiner_weight_residency_strategy(
+            strategy="block_swap",
+            blocks_to_swap=4,
+            mode="async",
+            offload_dir=None,
+            block_swap_prefetch_depth=1,
+            block_residency_priority="index",
+            block_swap_transfer_strategy="split_block",
+        )
+        resolved = pipe.refiner_residency_request()
+        self.assertIsNotNone(resolved)
+        assert resolved is not None
+        self.assertEqual(resolved.block_swap_transfer_strategy, "per_tensor")
+
+
 # --- fake Qwen3-VL processor/encoder for deterministic parity testing --------
 class _FakeBatch(dict):
     def to(self, *args, **kwargs):  # BatchEncoding-like: device move is a no-op
@@ -516,6 +831,71 @@ class LingBotInferModeResolutionTests(unittest.TestCase):
             pipeline = LingBotVideoPipeline(_model_config(tmp))
         self.assertTrue(pipeline.has_native_inference())
         self.assertEqual(resolve_inference_mode(pipeline), "native")
+
+    def test_lingbot_stream_disk_snapshot_preserves_offload_dir_and_planner_fields(self) -> None:
+        from mirai.core.models.lingbot_video.pipeline import LingBotVideoPipeline
+        from mirai.core.training.preview.preview_runtime import (
+            begin_preview_runtime,
+            restore_preview_runtime,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = LingBotVideoPipeline(_model_config(tmp))
+            pipeline.transformer = torch.nn.Module()
+            pipeline.transformer.blocks = torch.nn.ModuleList(
+                [torch.nn.Linear(4, 4, bias=False) for _ in range(3)]
+            )
+            # stream_disk must reject missing or blank offload_dir instead of
+            # silently falling back to RAM backing.
+            for invalid_dir in (None, "", "   "):
+                with self.assertRaisesRegex(ValueError, "non-empty offload_dir"):
+                    pipeline.set_weight_residency_strategy(
+                        strategy="stream_disk",
+                        blocks_to_swap=2,
+                        mode="sync",
+                        block_swap_backward=True,
+                        offload_dir=invalid_dir,
+                        block_residency_planner="phase_aware",
+                        block_swap_prefetch_depth=2,
+                        block_residency_priority="routing_hot",
+                        execution_mode="inference",
+                    )
+
+            # Explicit offload_dir survives preview override and restoration.
+            disk_dir = str(Path(tmp) / "lingbot_disk")
+            pipeline.set_weight_residency_strategy(
+                strategy="stream_disk",
+                blocks_to_swap=2,
+                mode="sync",
+                block_swap_backward=True,
+                offload_dir=disk_dir,
+                block_residency_planner="phase_aware",
+                block_swap_prefetch_depth=2,
+                block_residency_priority="routing_hot",
+                execution_mode="inference",
+            )
+            ctx = begin_preview_runtime(
+                pipeline=pipeline,
+                sample_blocks_to_swap=1,
+                training_blocks_to_swap=2,
+                block_swap_mode="sync",
+                block_swap_backward=True,
+            )
+            self.assertTrue(ctx.block_swap_overridden)
+            preview_snap = pipeline.get_block_swap_state()
+            self.assertEqual(preview_snap["blocks_to_swap"], 1)
+            self.assertEqual(preview_snap["disk_offload_dir"], disk_dir)
+            self.assertEqual(preview_snap["block_residency_planner"], "phase_aware")
+            self.assertEqual(preview_snap["block_swap_prefetch_depth"], 2)
+            self.assertEqual(preview_snap["block_residency_priority"], "routing_hot")
+
+            restore_preview_runtime(ctx)
+            restored_snap = pipeline.get_block_swap_state()
+            self.assertEqual(restored_snap["blocks_to_swap"], 2)
+            self.assertEqual(restored_snap["disk_offload_dir"], disk_dir)
+            self.assertEqual(restored_snap["block_residency_planner"], "phase_aware")
+            self.assertEqual(restored_snap["block_swap_prefetch_depth"], 2)
+            self.assertEqual(restored_snap["block_residency_priority"], "routing_hot")
 
 
 class LingBotCaptionContractTests(unittest.TestCase):

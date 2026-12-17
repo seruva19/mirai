@@ -347,6 +347,294 @@ class PinAmountIsNumericallyInvariantTests(unittest.TestCase):
             manager.release_device()
         self.assertFalse(block[-1]._forward_pre_hooks)
 
+    def test_split_block_reserves_only_active_prelude_and_routed_window(self) -> None:
+        # Three swapped MoE blocks (each 64 B attention + 256 B experts) plus one dense block (64 B).
+        blocks = []
+        routed = {}
+        for idx in range(3):
+            attn = nn.Linear(4, 4, bias=False)
+            experts = nn.Linear(4, 16, bias=False)
+            entry = nn.Sequential(experts)
+            block = nn.Sequential(attn, entry).requires_grad_(False)
+            blocks.append((idx, block))
+            routed[idx] = RoutedSwapRegion(experts, entry)
+        dense = nn.Linear(4, 4, bias=False).requires_grad_(False)
+        blocks.append((3, dense))
+
+        routed_mgr = BlockSwapManager(
+            total_blocks=4, blocks_to_swap=4, mode="async",
+            block_swap_transfer_strategy="routed_experts",
+        )
+        split_mgr = BlockSwapManager(
+            total_blocks=4, blocks_to_swap=4, mode="async",
+            block_swap_transfer_strategy="split_block",
+        )
+        routed_res = routed_mgr.estimate_device_residency_reservations(blocks, routed_units=routed)
+        split_res = split_mgr.estimate_device_residency_reservations(blocks, routed_units=routed)
+        # routed_experts pins all four non-expert companions (4 * 64 = 256 B) resident.
+        self.assertEqual(routed_res, {"block_resident_set": 256, "block_transfer_window": 256})
+        # split_block holds zero steady resident bytes and bounds transfer to 1 expert + 2 preludes.
+        self.assertEqual(split_res, {"block_resident_set": 0, "block_transfer_window": 256 + 128})
+        self.assertLess(split_res["block_resident_set"], routed_res["block_resident_set"])
+        # Sync or disk-backed modes fail closed for split_block.
+        with self.assertRaisesRegex(ValueError, "asynchronous RAM-backed"):
+            BlockSwapManager(
+                total_blocks=4, blocks_to_swap=2, mode="sync",
+                block_swap_transfer_strategy="split_block",
+            )
+        with self.assertRaisesRegex(ValueError, "asynchronous RAM-backed"):
+            BlockSwapManager(
+                total_blocks=4, blocks_to_swap=2, mode="async",
+                block_swap_transfer_strategy="split_block",
+                disk_offload_dir="offload_tmp",
+            )
+
+    def test_split_block_event_order_stages_prelude_overlaps_moe_and_prefetches_next_prelude(self) -> None:
+        calls: list[tuple[object, ...]] = []
+
+        class _Unit:
+            def __init__(self, label: str) -> None:
+                self.label = label
+                self.device = "cpu"
+                self.bytes = 64
+                self.backing_store_bytes = 0
+
+            def load(self, device, *, stream=None):
+                calls.append(("load", self.label, stream))
+                self.device = device.type
+                return f"ready:{self.label}" if stream is not None else None
+
+            def record_stream(self, stream):
+                calls.append(("retain", self.label, stream))
+
+            def offload(self):
+                calls.append(("offload", self.label))
+                self.device = "cpu"
+
+        manager = BlockSwapManager(
+            total_blocks=2, blocks_to_swap=2, mode="async",
+            block_swap_transfer_strategy="split_block",
+        )
+        manager._device = torch.device("cuda")
+        manager._transfer_stream = "transfer"
+        manager._prelude_units = {0: _Unit("attn0"), 1: _Unit("attn1")}
+        manager._units = {0: _Unit("moe0"), 1: _Unit("moe1")}
+        consumer = mock.Mock()
+        consumer.wait_event.side_effect = lambda event: calls.append(("wait", event))
+        retirement = mock.Mock()
+        retirement.record.side_effect = lambda stream: calls.append(("retire", stream))
+        retirement.synchronize.side_effect = lambda: calls.append(("released",))
+        with mock.patch.object(torch.cuda, "current_stream", return_value=consumer), mock.patch.object(
+            torch.cuda, "Event", return_value=retirement,
+        ):
+            # Block 0: stage attn0 first, launch async moe0 during Attention0,
+            # wait for moe0 at entrypoint and prefetch attn1 during Experts0.
+            manager.before_block(0)
+            calls.append(("attention0",))
+            manager._on_routed_entry(0)
+            calls.append(("experts0",))
+            manager.after_block(0)
+            # Block 1: attn1 is already prefetched on transfer stream -> wait_event only, no blocking load!
+            manager.before_block(1)
+            calls.append(("attention1",))
+            manager._on_routed_entry(1)
+            calls.append(("experts1",))
+            manager.after_block(1)
+
+        self.assertEqual(
+            calls,
+            [
+                ("load", "attn0", None),
+                ("load", "moe0", "transfer"),
+                ("attention0",),
+                ("wait", "ready:moe0"),
+                ("retain", "moe0", consumer),
+                ("load", "attn1", "transfer"),
+                ("experts0",),
+                ("retire", consumer),
+                ("offload", "moe0"),
+                ("retire", consumer),
+                ("offload", "attn0"),
+                ("wait", "ready:attn1"),
+                ("retain", "attn1", consumer),
+                ("released",),
+                ("released",),
+                ("load", "moe1", "transfer"),
+                ("attention1",),
+                ("wait", "ready:moe1"),
+                ("retain", "moe1", consumer),
+                ("experts1",),
+                ("retire", consumer),
+                ("offload", "moe1"),
+                ("retire", consumer),
+                ("offload", "attn1"),
+            ],
+        )
+        self.assertEqual(
+            [(e.kind, e.block_idx) for e in manager.events],
+            [
+                ("prelude_swap_in", 0),
+                ("prefetch", 0),
+                ("swap_in", 0),
+                ("prelude_prefetch", 1),
+                ("swap_out", 0),
+                ("prefetch_done", 0),
+                ("prelude_swap_in", 1),
+                ("prefetch", 1),
+                ("swap_in", 1),
+                ("swap_out", 1),
+                ("prefetch_done", 1),
+            ],
+        )
+
+    def test_split_block_backward_hooks_offload_moe_before_prelude(self) -> None:
+        # Verify on CPU via mocked CUDA bind that backward offloads heavy MoE on
+        # entrypoint backward before Attention/prelude offloads on block backward.
+        offload_order: list[tuple[str, str]] = []
+
+        class _Block(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attn = nn.Linear(4, 4, bias=False)
+                self.attn.weight.requires_grad_(False)
+                self.attn_lora = nn.Linear(4, 4, bias=False)
+                self.moe = nn.Sequential(nn.Linear(4, 4, bias=False))
+                self.moe[0].weight.requires_grad_(False)
+
+            def forward(self, x):
+                h = self.attn(x) + self.attn_lora(x)
+                return self.moe(h)
+
+        block = _Block()
+        manager = BlockSwapManager(
+            total_blocks=1, blocks_to_swap=1, mode="async",
+            block_swap_transfer_strategy="split_block",
+        )
+        fake_stream = mock.Mock()
+        fake_event = mock.Mock()
+        orig_load = None
+        from mirai.core.training.residency import tensor_residency as tr
+
+        orig_load = tr.ImmutableModuleResidency.load
+
+        def _cpu_load(self_unit, device, *, stream=None):
+            _ = device, stream
+            return orig_load(self_unit, torch.device("cpu"))
+
+        with mock.patch.object(torch.cuda, "Stream", return_value=fake_stream), mock.patch.object(
+            torch.cuda, "current_stream", return_value=fake_stream
+        ), mock.patch.object(torch.cuda, "Event", return_value=fake_event), mock.patch.object(
+            torch.cuda, "is_available", return_value=False
+        ), mock.patch.object(tr.ImmutableModuleResidency, "load", _cpu_load):
+            manager.bind(
+                [(0, block)],
+                device="cuda",
+                routed_units={0: RoutedSwapRegion(block.moe[0], block.moe)},
+            )
+            routed_unit = manager._units[0]
+            prelude_unit = manager._prelude_units[0]
+            orig_routed_offload = routed_unit.offload
+            orig_prelude_offload = prelude_unit.offload
+
+            def _track_routed_offload():
+                offload_order.append(("moe_offload", prelude_unit.device))
+                orig_routed_offload()
+
+            def _track_prelude_offload():
+                offload_order.append(("prelude_offload", routed_unit.device))
+                orig_prelude_offload()
+
+            routed_unit.offload = _track_routed_offload
+            prelude_unit.offload = _track_prelude_offload
+            try:
+                # Simulate active forward -> backward without after_block offloading early.
+                manager.before_block(0)
+                x = torch.randn(2, 4, requires_grad=True)
+                out = block(x)
+                # Ensure both units are marked non-cpu so backward hooks execute offload.
+                routed_unit._device = torch.device("cuda")
+                prelude_unit._device = torch.device("cuda")
+                out.square().sum().backward()
+                self.assertEqual(
+                    offload_order,
+                    [("moe_offload", "cuda"), ("prelude_offload", "cpu")],
+                )
+                self.assertIsNotNone(block.attn_lora.weight.grad)
+                self.assertIsNotNone(x.grad)
+            finally:
+                manager.release_device()
+        self.assertFalse(block.moe._forward_pre_hooks)
+        self.assertFalse(block.moe._backward_hooks)
+        self.assertFalse(block._backward_hooks)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "requires CUDA")
+    def test_split_block_checkpoint_recompute_matches_resident_gradients(self) -> None:
+        import copy
+        from torch.utils.checkpoint import checkpoint
+
+        class _SplitToyBlock(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attn = nn.Linear(8, 8, bias=False)
+                self.attn.weight.requires_grad_(False)
+                self.adapter = nn.Linear(8, 8, bias=False)
+                self.act = nn.SiLU()
+                self.experts = nn.Linear(8, 8, bias=False)
+                self.experts.weight.requires_grad_(False)
+
+            def forward(self, x):
+                return self.experts(self.act(self.attn(x) + self.adapter(x)))
+
+        torch.manual_seed(17)
+        blocks = nn.ModuleList([_SplitToyBlock().cuda(), _SplitToyBlock().cuda()])
+        reference = copy.deepcopy(blocks)
+        manager = BlockSwapManager(
+            total_blocks=2, blocks_to_swap=2, mode="async",
+            block_swap_transfer_strategy="split_block",
+        )
+        manager.bind(
+            [(0, blocks[0]), (1, blocks[1])],
+            device="cuda",
+            routed_units={
+                0: RoutedSwapRegion(blocks[0].experts, blocks[0].experts),
+                1: RoutedSwapRegion(blocks[1].experts, blocks[1].experts),
+            },
+        )
+        try:
+            # Both prelude (attn) and routed (experts) start offloaded; trainable adapter stays on CUDA.
+            for idx in range(2):
+                self.assertEqual(blocks[idx].attn.weight.device.type, "cpu")
+                self.assertEqual(blocks[idx].experts.weight.device.type, "cpu")
+                self.assertEqual(blocks[idx].adapter.weight.device.type, "cuda")
+
+            def run_block(index, value):
+                manager.before_block(index)
+                return blocks[index](value)
+
+            source = torch.randn(3, 8, device="cuda", requires_grad=True)
+            expected_input = source.detach().clone().requires_grad_()
+            actual = source
+            expected = expected_input
+            for idx in range(2):
+                actual = checkpoint(run_block, idx, actual, use_reentrant=False)
+                manager.after_block(idx)
+                expected = reference[idx](expected)
+            actual.square().sum().backward()
+            expected.square().sum().backward()
+            manager.finish_backward()
+            torch.testing.assert_close(actual, expected)
+            torch.testing.assert_close(source.grad, expected_input.grad)
+            for idx in range(2):
+                torch.testing.assert_close(
+                    blocks[idx].adapter.weight.grad, reference[idx].adapter.weight.grad
+                )
+                self.assertEqual(blocks[idx].attn.weight.device.type, "cpu")
+                self.assertEqual(blocks[idx].experts.weight.device.type, "cpu")
+        finally:
+            manager.release_device()
+        self.assertFalse(blocks[0].experts._forward_pre_hooks)
+        self.assertFalse(blocks[1].experts._forward_pre_hooks)
+
     @unittest.skipUnless(
         torch is not None and torch.cuda.is_available(),
         "pinned host allocation requires an available accelerator",
@@ -449,6 +737,361 @@ class PinAmountIsNumericallyInvariantTests(unittest.TestCase):
         finally:
             manager.release_device()
         self.assertEqual(manager.snapshot()["host_staging_pinned_bytes"], 0)
+
+    def test_split_block_rejects_shared_frozen_tensors_across_regions_and_blocks(self) -> None:
+        from mirai.core.training.residency.block_swap import RoutedSwapRegion
+
+        class _Block(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attn = torch.nn.Linear(4, 4, bias=False)
+                self.mlp = torch.nn.Module()
+                self.mlp.experts = torch.nn.Linear(4, 4, bias=False)
+                for param in self.parameters():
+                    param.requires_grad_(False)
+
+        # Cross-region alias (attention shares frozen parameter with routed experts).
+        tied = _Block()
+        tied.mlp.experts.weight = tied.attn.weight
+        manager = BlockSwapManager(
+            total_blocks=1, blocks_to_swap=1, mode="async",
+            block_swap_transfer_strategy="split_block",
+        )
+        with self.assertRaisesRegex(ValueError, "disjoint frozen tensors"):
+            manager.estimate_device_residency_reservations(
+                [(0, tied)], routed_units={0: RoutedSwapRegion(tied.mlp.experts, tied.mlp)}
+            )
+
+        # Cross-block alias (two swapped blocks share a frozen prelude weight).
+        b0, b1 = _Block(), _Block()
+        b1.attn.weight = b0.attn.weight
+        manager2 = BlockSwapManager(
+            total_blocks=2, blocks_to_swap=2, mode="async",
+            block_swap_transfer_strategy="split_block",
+        )
+        with self.assertRaisesRegex(ValueError, "disjoint frozen tensors"):
+            manager2.estimate_device_residency_reservations(
+                [(0, b0), (1, b1)],
+                routed_units={
+                    0: RoutedSwapRegion(b0.mlp.experts, b0.mlp),
+                    1: RoutedSwapRegion(b1.mlp.experts, b1.mlp),
+                },
+            )
+
+        # Cross-block alias in routed_experts: both directions (experts0 <-> attn1 and attn0 <-> experts1).
+        for share_direction in ("experts0_to_attn1", "attn0_to_experts1"):
+            rb0, rb1 = _Block(), _Block()
+            if share_direction == "experts0_to_attn1":
+                rb1.attn.weight = rb0.mlp.experts.weight
+            else:
+                rb1.mlp.experts.weight = rb0.attn.weight
+            routed_mgr = BlockSwapManager(
+                total_blocks=2, blocks_to_swap=2, mode="async",
+                block_swap_transfer_strategy="routed_experts",
+            )
+            with self.assertRaisesRegex(ValueError, "disjoint frozen tensors"):
+                routed_mgr.estimate_device_residency_reservations(
+                    [(0, rb0), (1, rb1)],
+                    routed_units={
+                        0: RoutedSwapRegion(rb0.mlp.experts, rb0.mlp),
+                        1: RoutedSwapRegion(rb1.mlp.experts, rb1.mlp),
+                    },
+                )
+
+        # Shared submodule registered under both attention and the routed subtree (root and descendant).
+        for strategy in ("split_block", "routed_experts"):
+            same_root = _Block()
+            same_root.attn = same_root.mlp.experts
+            mgr_root = BlockSwapManager(
+                total_blocks=1, blocks_to_swap=1, mode="async",
+                block_swap_transfer_strategy=strategy,
+            )
+            with self.assertRaisesRegex(ValueError, "single path|exclusively"):
+                mgr_root.estimate_device_residency_reservations(
+                    [(0, same_root)],
+                    routed_units={0: RoutedSwapRegion(same_root.mlp.experts, same_root.mlp)},
+                )
+
+            shared_child = _Block()
+            shared_sub = torch.nn.Linear(4, 4, bias=False)
+            shared_sub.weight.requires_grad_(False)
+            shared_child.attn = torch.nn.Sequential(shared_sub)
+            shared_child.mlp.experts = torch.nn.Sequential(shared_sub)
+            mgr_child = BlockSwapManager(
+                total_blocks=1, blocks_to_swap=1, mode="async",
+                block_swap_transfer_strategy=strategy,
+            )
+            with self.assertRaisesRegex(ValueError, "single path|exclusively"):
+                mgr_child.estimate_device_residency_reservations(
+                    [(0, shared_child)],
+                    routed_units={
+                        0: RoutedSwapRegion(shared_child.mlp.experts, shared_child.mlp)
+                    },
+                )
+
+    def test_split_block_retires_abandoned_prelude_prefetch_on_skipped_layers(self) -> None:
+        class _Unit:
+            def __init__(self, label: str) -> None:
+                self.label = label
+                self.device = "cpu"
+                self.bytes = 64
+                self.backing_store_bytes = 0
+
+            def load(self, device, *, stream=None):
+                self.device = device.type
+                return f"ready:{self.label}" if stream is not None else None
+
+            def record_stream(self, stream):
+                _ = stream
+
+            def offload(self):
+                self.device = "cpu"
+
+        class _FakeStream:
+            def wait_event(self, event):
+                _ = event
+
+        class _FakeEvent:
+            def record(self, stream):
+                _ = stream
+
+            def synchronize(self):
+                pass
+
+        # Default uniform/index plan keeps block 0 resident and swaps blocks 1..4.
+        manager = BlockSwapManager(
+            total_blocks=5, blocks_to_swap=4, mode="async",
+            block_swap_transfer_strategy="split_block",
+        )
+        resident = set(manager.plan.resident_set)
+        swapped = [idx for idx in range(5) if idx not in resident]
+        self.assertEqual(resident, {0})
+        self.assertEqual(swapped, [1, 2, 3, 4])
+        manager._device = torch.device("cuda")
+        manager._transfer_stream = "transfer"
+        manager._prelude_units = {i: _Unit(f"attn{i}") for i in range(5)}
+        manager._units = {i: _Unit(f"moe{i}") for i in range(5)}
+        for idx in resident:
+            manager._prelude_units[idx].device = "cuda"
+            manager._units[idx].device = "cuda"
+
+        peak_swapped_preludes = 0
+
+        def _active_swapped_preludes() -> int:
+            return sum(
+                1 for idx in swapped if manager._prelude_units[idx].device != "cpu"
+            )
+
+        with mock.patch.object(
+            torch.cuda, "current_stream", return_value=_FakeStream()
+        ), mock.patch.object(torch.cuda, "Event", _FakeEvent):
+            # Swapped block 1 runs and prefetches prelude 2.
+            manager.before_block(1)
+            manager._on_routed_entry(1)
+            peak_swapped_preludes = max(peak_swapped_preludes, _active_swapped_preludes())
+            manager.after_block(1)
+            self.assertEqual(manager._prelude_units[2].device, "cuda")
+
+            # Residual-cache hit skips block 2, jumping straight to block 3.
+            manager.before_block(3)
+            self.assertEqual(manager._prelude_units[2].device, "cpu")
+            self.assertEqual(manager._prelude_units[3].device, "cuda")
+            peak_swapped_preludes = max(peak_swapped_preludes, _active_swapped_preludes())
+            manager._on_routed_entry(3)
+            peak_swapped_preludes = max(peak_swapped_preludes, _active_swapped_preludes())
+            manager.after_block(3)
+
+            # Jumping from swapped block 1 directly to resident block 0 retires prelude 2
+            # via the resident early-return path.
+            manager.before_block(1)
+            manager._on_routed_entry(1)
+            manager.after_block(1)
+            self.assertEqual(manager._prelude_units[2].device, "cuda")
+            manager.before_block(0)
+            self.assertEqual(manager._prelude_units[2].device, "cpu")
+            self.assertEqual(manager._prelude_units[0].device, "cuda")
+
+        self.assertLessEqual(peak_swapped_preludes, 2)
+
+    def test_enforce_module_pin_budget_demotes_over_budget_pinned_tensors_on_rebind(self) -> None:
+        from mirai.core.training.residency.block_swap import _enforce_module_pin_budget
+
+        mod = torch.nn.Sequential(
+            torch.nn.Linear(4, 4, bias=False),  # 64 bytes
+            torch.nn.Linear(4, 4, bias=False),  # 64 bytes
+        )
+        for param in mod.parameters():
+            param.requires_grad_(False)
+
+        pinned_ptrs = {mod[1].weight.data.data_ptr()}
+        demoted: list[int] = []
+        orig_empty_like = torch.empty_like
+
+        def _fake_is_pinned(tensor):
+            return tensor.data_ptr() in pinned_ptrs
+
+        def _tracking_empty_like(tensor, *args, **kwargs):
+            out = orig_empty_like(tensor, *args, **kwargs)
+            demoted.append(tensor.data_ptr())
+            return out
+
+        with mock.patch.object(
+            torch.Tensor, "is_pinned", _fake_is_pinned
+        ), mock.patch.object(torch, "empty_like", side_effect=_tracking_empty_like):
+            # Budget 80 bytes fits layer 0 (64 B), so already-pinned layer 1 (64 B) must be demoted.
+            _enforce_module_pin_budget(mod, 80)
+        self.assertEqual(len(demoted), 1)
+        self.assertNotIn(mod[1].weight.data.data_ptr(), pinned_ptrs)
+
+    def test_pinned_staging_rebind_demotes_existing_pinned_masters_before_pool_alloc(self) -> None:
+        from mirai.core.training.residency import block_swap as bs_mod
+
+        mod = torch.nn.Sequential(
+            torch.nn.Linear(4, 4, bias=False),  # 64 bytes
+            torch.nn.Linear(4, 4, bias=False),  # 64 bytes
+        )
+        for param in mod.parameters():
+            param.requires_grad_(False)
+
+        pinned_ptrs = {
+            mod[0].weight.data.data_ptr(),
+            mod[1].weight.data.data_ptr(),
+        }
+        pool_budget_cap = 256
+        pool_allocations: list[int] = []
+        observed_pinned_at_pool_init: list[int] = []
+        orig_empty_like = torch.empty_like
+
+        def _fake_is_pinned(tensor):
+            return tensor.data_ptr() in pinned_ptrs
+
+        def _tracking_empty_like(tensor, *args, **kwargs):
+            out = orig_empty_like(tensor, *args, **kwargs)
+            if not kwargs.get("pin_memory", False):
+                pinned_ptrs.discard(tensor.data_ptr())
+            return out
+
+        class _FakeStagingPool:
+            def __init__(self, budget: int) -> None:
+                # Existing pinned masters must already be demoted before staging pool allocation.
+                observed_pinned_at_pool_init.append(len(pinned_ptrs))
+                self.pinned_bytes = int(budget)
+                pool_allocations.append(self.pinned_bytes)
+                self.batch_submissions = 0
+                self.batched_chunks = 0
+                self.write_combined = False
+
+            def close(self) -> None:
+                self.pinned_bytes = 0
+
+        manager = BlockSwapManager(
+            total_blocks=1,
+            blocks_to_swap=1,
+            mode="async",
+            block_swap_transfer_strategy="pinned_staging",
+        )
+        with mock.patch.object(
+            torch.Tensor, "is_pinned", _fake_is_pinned
+        ), mock.patch.object(
+            torch, "empty_like", side_effect=_tracking_empty_like
+        ), mock.patch.object(
+            torch.cuda, "Stream", return_value="fake-stream"
+        ), mock.patch.object(
+            bs_mod, "PinnedHostStagingPool", _FakeStagingPool
+        ), mock.patch.object(
+            manager, "_host_pin_budget_bytes", return_value=pool_budget_cap
+        ):
+            manager.bind([(0, mod)], device="cuda")
+            try:
+                self.assertEqual(observed_pinned_at_pool_init, [0])
+                self.assertEqual(len(pinned_ptrs), 0)
+                self.assertEqual(manager._units[0].pinned_bytes, 0)
+                total_pinned = (
+                    sum(
+                        int(p.numel()) * int(p.element_size())
+                        for p in mod.parameters()
+                        if p.data.data_ptr() in pinned_ptrs
+                    )
+                    + manager.snapshot()["host_staging_pinned_bytes"]
+                )
+                self.assertLessEqual(total_pinned, pool_budget_cap)
+                self.assertEqual(pool_allocations, [pool_budget_cap])
+            finally:
+                manager.release_device()
+
+    def test_intra_block_split_suppresses_external_layerwise_prefetch_within_window(self) -> None:
+        class _Unit:
+            def __init__(self, label: str, size: int = 1024) -> None:
+                self.label = label
+                self.bytes = size
+                self.device = "cpu"
+                self.loads = 0
+
+            def load(self, device, *, stream=None):
+                self.device = device.type
+                self.loads += 1
+                return f"ready:{self.label}" if stream is not None else None
+
+            def record_stream(self, stream):
+                _ = stream
+
+            def offload(self):
+                self.device = "cpu"
+
+        class _FakeStream:
+            def wait_event(self, event):
+                _ = event
+
+        class _FakeEvent:
+            def record(self, stream):
+                _ = stream
+
+            def synchronize(self):
+                pass
+
+        for strategy in ("split_block", "routed_experts"):
+            manager = BlockSwapManager(
+                total_blocks=4,
+                blocks_to_swap=4,
+                mode="async",
+                block_swap_transfer_strategy=strategy,
+            )
+            manager._device = torch.device("cuda")
+            manager._transfer_stream = "transfer"
+            manager._units = {i: _Unit(f"moe{i}", size=2048) for i in range(4)}
+            if strategy == "split_block":
+                manager._prelude_units = {i: _Unit(f"attn{i}", size=512) for i in range(4)}
+            manager._backward_active = True
+
+            peak_routed_bytes = 0
+            reserved = manager.device_residency_reservations()["block_transfer_window"]
+
+            with mock.patch.object(
+                torch.cuda, "current_stream", return_value=_FakeStream()
+            ), mock.patch.object(torch.cuda, "Event", _FakeEvent):
+                # External layerwise lookahead prefetch before entering layer 3 must be suppressed.
+                manager.prefetch_block(2)
+                self.assertEqual(manager._units[2].device, "cpu")
+                self.assertEqual(manager._units[2].loads, 0)
+                self.assertFalse(
+                    any(e.kind == "prefetch" and e.block_idx == 2 for e in manager.events)
+                )
+
+                with manager.hold_layer_residency(3):
+                    # Calling external prefetch while layer 3 is held must not co-locate layer 2 routed weights.
+                    manager.prefetch_block(2)
+                    self.assertEqual(manager._units[2].device, "cpu")
+                    active_routed = sum(
+                        u.bytes for u in manager._units.values() if u.device != "cpu"
+                    )
+                    active_prelude = sum(
+                        u.bytes for u in manager._prelude_units.values() if u.device != "cpu"
+                    )
+                    peak_routed_bytes = max(peak_routed_bytes, active_routed)
+                    self.assertLessEqual(active_routed + active_prelude, reserved)
+
+                self.assertEqual(manager._units[3].device, "cpu")
+                self.assertEqual(peak_routed_bytes, 2048)
 
 
 if __name__ == "__main__":

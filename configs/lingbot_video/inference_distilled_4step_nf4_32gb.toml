@@ -1,0 +1,45 @@
+# LingBot Video 4-step distilled LoRA inference (LightLingBot-Video) on 32 GiB.
+#
+# Targets the base lingbot-video-moe-30b-a3b checkpoint with a rank/alpha=128
+# attn_shared_mlp LoRA (4 Euler steps, CFG=1, flow_shift=3.0). Pass the adapter
+# checkpoint with --adapter <lightlingbot-v2.safetensors> and
+# --inference-profile distilled-4step.
+preset = "lingbot_video_inference_bf16"
+
+[model]
+path = "./models/lingbot-video-moe-30b-a3b"
+
+[model.params]
+variant = "lingbot-video-moe-30b-a3b"
+flow_shift = 3.0
+strict_native_assets = true
+moe_pad_backend = "vectorized"
+moe_reorder_backend = "triton_pack"
+moe_restore_backend = "triton"
+
+[adapter]
+type = "lora"
+target_preset = "attn_shared_mlp"
+rank = 128
+alpha = 128.0
+
+[inference]
+task = "text_to_video"
+denoising_strength = 1.0
+cfg_mode = "sequential"
+prompt_rewriter = "lingbot_json"
+keep_text_encoder_resident = false
+keep_vae_resident = false
+
+[memory]
+frozen_weight_quantization = "nf4"
+frozen_weight_quantization_strategy = "compressed_weights"
+quantize_experts_on_load = true
+expert_weight_access = "chunked_dequant"
+expert_dequant_chunk_size = 16
+weight_residency_strategy = "disabled"
+cuda_memory_fraction = 0.95
+minimum_system_memory_gib = 8.0
+
+[logging]
+output_dir = "./outputs/lingbot_inference_distilled_4step_nf4_32gb"

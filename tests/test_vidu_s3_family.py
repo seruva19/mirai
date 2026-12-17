@@ -1095,3 +1095,312 @@ def test_vidu_s3_kv_cache_quantization_bitwise_disabled_savings_and_parity(tmp_p
     train_cfg.model.params.family_params["kv_cache_quantization"] = "int8"
     with pytest.raises(ValueError, match="inference-only"):
         validate_runtime_compatibility(train_cfg, entrypoint="train")
+
+
+@pytest.mark.parametrize("strategy", ("routed_experts", "split_block"))
+def test_vidu_s3_intra_block_routed_and_split_block_wiring(monkeypatch, strategy: str) -> None:
+    from mirai.core.training.residency.block_swap import BlockSwapManager
+
+    cfg = _toy_backbone_cfg(gemm_backend="bf16", tp_size=1)
+    backbone = ViduS3MoEBackbone(cfg, dtype=torch.float32).eval()
+    pipe = ViduS3Pipeline(model_path=".", dtype=torch.float32)
+    pipe.transformer = backbone
+    pipe.set_weight_residency_strategy(
+        strategy="block_swap",
+        blocks_to_swap=2,
+        mode="async",
+        block_swap_transfer_strategy=strategy,
+    )
+    with pytest.raises(ValueError, match="requires CUDA"):
+        pipe.place_offloaded_modules(device="cpu", strategy="block_swap")
+
+    captured: dict[str, object] = {}
+
+    def _fake_bind(self_mgr, units, *, device, routed_units=None):
+        captured["units"] = units
+        captured["device"] = device
+        captured["routed_units"] = routed_units
+
+    excluded_seen: list[object] = []
+
+    def _fake_move_outside(_mod, *, excluded_modules, device):
+        _ = device
+        excluded_seen.extend(excluded_modules)
+
+    monkeypatch.setattr(BlockSwapManager, "bind", _fake_bind)
+    monkeypatch.setattr(
+        "mirai.core.models.vidu_s3.pipeline.move_trainable_tensors",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        "mirai.core.models.vidu_s3.pipeline.move_tensors_outside_modules",
+        _fake_move_outside,
+    )
+    pipe.place_offloaded_modules(device="cuda", strategy="block_swap")
+    routed_units = captured["routed_units"]
+    assert isinstance(routed_units, dict) and list(routed_units) == [1]
+    moe_block = backbone.vidu_blocks[1]
+    assert routed_units[1].weights is moe_block.x_mlp.experts
+    assert routed_units[1].entrypoint is moe_block.x_mlp
+    if strategy == "routed_experts":
+        assert excluded_seen == [moe_block.x_mlp.experts]
+    else:
+        assert excluded_seen == list(backbone.vidu_blocks)
+
+
+def test_vidu_s3_preview_runtime_guards_and_restores_split_block() -> None:
+    from mirai.core.training.preview.preview_runtime import (
+        begin_preview_runtime,
+        restore_preview_runtime,
+    )
+
+    cfg = _toy_backbone_cfg(gemm_backend="bf16", tp_size=1)
+    backbone = ViduS3MoEBackbone(cfg, dtype=torch.float32).eval()
+    pipe = ViduS3Pipeline(model_path=".", dtype=torch.float32)
+    pipe.transformer = backbone
+    pipe.set_weight_residency_strategy(
+        strategy="block_swap",
+        blocks_to_swap=2,
+        mode="async",
+        block_swap_backward=True,
+        block_swap_transfer_strategy="split_block",
+    )
+    snap = pipe.get_block_swap_state()
+    assert snap["enabled"] is True
+    assert snap["weight_residency_strategy"] == "block_swap"
+    assert snap["block_swap_transfer_strategy"] == "split_block"
+
+    with pytest.raises(ValueError, match="must reuse the training swap count"):
+        begin_preview_runtime(
+            pipeline=pipe,
+            sample_blocks_to_swap=1,
+            training_blocks_to_swap=2,
+            block_swap_mode="async",
+            block_swap_backward=True,
+        )
+
+    # Non-split strategy overrides and restores cleanly without dropping weight_residency_strategy.
+    pipe.set_weight_residency_strategy(
+        strategy="block_swap",
+        blocks_to_swap=2,
+        mode="async",
+        block_swap_backward=True,
+        block_swap_transfer_strategy="per_tensor",
+    )
+    ctx = begin_preview_runtime(
+        pipeline=pipe,
+        sample_blocks_to_swap=1,
+        training_blocks_to_swap=2,
+        block_swap_mode="async",
+        block_swap_backward=True,
+    )
+    assert ctx.block_swap_overridden is True
+    assert pipe.get_block_swap_state()["blocks_to_swap"] == 1
+    restore_preview_runtime(ctx)
+    restored = pipe.get_block_swap_state()
+    assert restored["weight_residency_strategy"] == "block_swap"
+    assert restored["blocks_to_swap"] == 2
+    assert restored["block_swap_transfer_strategy"] == "per_tensor"
+
+
+def test_vidu_s3_preview_runtime_preserves_stream_disk_transport_modes(tmp_path: Path) -> None:
+    from mirai.core.training.preview.preview_runtime import (
+        begin_preview_runtime,
+        restore_preview_runtime,
+    )
+
+    cfg = _toy_backbone_cfg(gemm_backend="bf16", tp_size=1)
+    backbone = ViduS3MoEBackbone(cfg, dtype=torch.float32).eval()
+    pipe = ViduS3Pipeline(model_path=".", dtype=torch.float32)
+    pipe.transformer = backbone
+
+    # Mode 1: explicit disk offload_dir.
+    offload_dir = str(tmp_path / "vidu_offload")
+    pipe.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=2,
+        mode="async",
+        block_swap_backward=True,
+        offload_dir=offload_dir,
+        block_swap_transfer_strategy="per_tensor",
+    )
+    ctx_dir = begin_preview_runtime(
+        pipeline=pipe,
+        sample_blocks_to_swap=1,
+        training_blocks_to_swap=2,
+        block_swap_mode="async",
+        block_swap_backward=True,
+    )
+    assert ctx_dir.block_swap_overridden is True
+    overridden_dir = pipe.get_block_swap_state()
+    assert overridden_dir["weight_residency_strategy"] == "stream_disk"
+    assert overridden_dir["blocks_to_swap"] == 1
+    assert overridden_dir["disk_offload_dir"] == offload_dir
+    restore_preview_runtime(ctx_dir)
+    restored_dir = pipe.get_block_swap_state()
+    assert restored_dir["weight_residency_strategy"] == "stream_disk"
+    assert restored_dir["blocks_to_swap"] == 2
+    assert restored_dir["disk_offload_dir"] == offload_dir
+
+    # Mode 2: direct-shard disk streaming without offload_dir.
+    pipe.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=2,
+        mode="async",
+        block_swap_backward=True,
+        stream_disk_direct_shards=True,
+        block_swap_transfer_strategy="per_tensor",
+    )
+    ctx_shards = begin_preview_runtime(
+        pipeline=pipe,
+        sample_blocks_to_swap=1,
+        training_blocks_to_swap=2,
+        block_swap_mode="async",
+        block_swap_backward=True,
+    )
+    assert ctx_shards.block_swap_overridden is True
+    overridden_shards = pipe.get_block_swap_state()
+    assert overridden_shards["weight_residency_strategy"] == "stream_disk"
+    assert overridden_shards["blocks_to_swap"] == 1
+    assert overridden_shards["stream_disk_direct_shards"] is True
+    restore_preview_runtime(ctx_shards)
+    restored_shards = pipe.get_block_swap_state()
+    assert restored_shards["weight_residency_strategy"] == "stream_disk"
+    assert restored_shards["blocks_to_swap"] == 2
+    assert restored_shards["stream_disk_direct_shards"] is True
+
+
+def test_vidu_s3_preview_runtime_rebinds_live_manager_and_preserves_planner_fields(
+    tmp_path: Path,
+) -> None:
+    from mirai.core.training.preview.preview_runtime import (
+        begin_preview_runtime,
+        restore_preview_runtime,
+    )
+
+    cfg = _toy_backbone_cfg(gemm_backend="bf16", tp_size=1)
+    backbone = ViduS3MoEBackbone(cfg, dtype=torch.float32).eval()
+    pipe = ViduS3Pipeline(model_path=".", dtype=torch.float32)
+    pipe.transformer = backbone
+
+    # Unbound snapshot preserves non-default planner, prefetch depth, and priority.
+    pipe.set_weight_residency_strategy(
+        strategy="block_swap",
+        blocks_to_swap=2,
+        mode="sync",
+        block_swap_backward=True,
+        block_residency_planner="phase_aware",
+        block_swap_prefetch_depth=2,
+        block_residency_priority="routing_hot",
+        block_swap_transfer_strategy="per_tensor",
+    )
+    unbound_snap = pipe.get_block_swap_state()
+    assert unbound_snap["block_residency_planner"] == "phase_aware"
+    assert unbound_snap["block_swap_prefetch_depth"] == 2
+    assert unbound_snap["block_residency_priority"] == "routing_hot"
+    assert unbound_snap.get("bound_device") is None
+
+    # Bound live manager is rebound during preview override and restored afterward.
+    offload_dir = str(tmp_path / "vidu_live_offload")
+    pipe.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=2,
+        mode="sync",
+        block_swap_backward=True,
+        offload_dir=offload_dir,
+        block_residency_planner="phase_aware",
+        block_swap_prefetch_depth=2,
+        block_residency_priority="routing_hot",
+        block_swap_transfer_strategy="per_tensor",
+    )
+    pipe.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    live_before = pipe.get_block_swap_state()
+    assert live_before["active"] is True
+    assert live_before["bound_device"] == "cpu"
+    assert pipe._block_swap_manager is not None
+    assert pipe._block_swap_manager.blocks_to_swap == 2
+
+    ctx = begin_preview_runtime(
+        pipeline=pipe,
+        sample_blocks_to_swap=1,
+        training_blocks_to_swap=2,
+        block_swap_mode="sync",
+        block_swap_backward=True,
+    )
+    assert ctx.block_swap_overridden is True
+    assert ctx.live_residency_device == "cpu"
+    assert pipe._block_swap_manager is not None
+    assert pipe._block_swap_manager.blocks_to_swap == 1
+    live_preview = pipe.get_block_swap_state()
+    assert live_preview["active"] is True
+    assert live_preview["bound_device"] == "cpu"
+    assert live_preview["disk_offload_dir"] == offload_dir
+    assert live_preview["block_residency_planner"] == "phase_aware"
+    assert live_preview["block_swap_prefetch_depth"] == 2
+    assert live_preview["block_residency_priority"] == "routing_hot"
+
+    restore_preview_runtime(ctx)
+    assert pipe._block_swap_manager is not None
+    assert pipe._block_swap_manager.blocks_to_swap == 2
+    live_restored = pipe.get_block_swap_state()
+    assert live_restored["active"] is True
+    assert live_restored["bound_device"] == "cpu"
+    assert live_restored["weight_residency_strategy"] == "stream_disk"
+    assert live_restored["disk_offload_dir"] == offload_dir
+    assert live_restored["block_residency_planner"] == "phase_aware"
+    assert live_restored["block_swap_prefetch_depth"] == 2
+    assert live_restored["block_residency_priority"] == "routing_hot"
+
+
+def test_vidu_s3_stream_disk_zero_training_blocks_allows_preview_overrides(
+    tmp_path: Path,
+) -> None:
+    from mirai.core.training.preview.preview_runtime import (
+        begin_preview_runtime,
+        restore_preview_runtime,
+    )
+
+    cfg = _toy_backbone_cfg(gemm_backend="bf16", tp_size=1)
+    backbone = ViduS3MoEBackbone(cfg, dtype=torch.float32).eval()
+    pipe = ViduS3Pipeline(model_path=".", dtype=torch.float32)
+    pipe.transformer = backbone
+    offload_dir = str(tmp_path / "vidu_stream_all")
+    pipe.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=0,
+        mode="sync",
+        block_swap_backward=True,
+        offload_dir=offload_dir,
+        block_swap_transfer_strategy="per_tensor",
+    )
+    pipe.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    initial = pipe.get_block_swap_state()
+    assert initial["active"] is True
+    assert initial["blocks_to_swap"] == len(backbone.vidu_blocks)
+
+    for sample_swap in (1, 0):
+        ctx = begin_preview_runtime(
+            pipeline=pipe,
+            sample_blocks_to_swap=sample_swap,
+            training_blocks_to_swap=0,
+            block_swap_mode="sync",
+            block_swap_backward=True,
+        )
+        assert ctx.block_swap_overridden is True
+        preview_state = pipe.get_block_swap_state()
+        if sample_swap > 0:
+            assert preview_state["active"] is True
+            assert preview_state["weight_residency_strategy"] == "stream_disk"
+            assert preview_state["blocks_to_swap"] == sample_swap
+            assert preview_state["disk_offload_dir"] == offload_dir
+        else:
+            assert preview_state["active"] is False
+            assert preview_state["weight_residency_strategy"] == "disabled"
+            assert preview_state["blocks_to_swap"] == 0
+
+        restore_preview_runtime(ctx)
+        restored = pipe.get_block_swap_state()
+        assert restored["active"] is True
+        assert restored["weight_residency_strategy"] == "stream_disk"
+        assert restored["blocks_to_swap"] == len(backbone.vidu_blocks)
+        assert restored["disk_offload_dir"] == offload_dir

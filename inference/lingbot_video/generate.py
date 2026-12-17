@@ -500,8 +500,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.adapter_preset = (
             "attn_shared_mlp" if distilled else "attn_routed_experts"
         )
-    if distilled and not str(args.adapter).strip():
-        p.error("--inference-profile distilled-4step requires --adapter")
+    if distilled:
+        if not str(args.adapter).strip():
+            p.error("--inference-profile distilled-4step requires --adapter")
+        if str(args.scheduler).strip().lower() == "dmd_student":
+            p.error(
+                "--inference-profile distilled-4step does not support "
+                "--scheduler dmd_student"
+            )
+        if str(args.config).strip():
+            from mirai.config.loader import load_config
+
+            config = load_config(str(args.config))
+            if str(config.model.params.variant).strip().lower() == DMD_8STEP_PROFILE.variant:
+                p.error(
+                    "--inference-profile distilled-4step requires a base LingBot "
+                    f'checkpoint, not model.params.variant="{DMD_8STEP_PROFILE.variant}"'
+                )
     if dmd:
         expected = (profile.scheduler, profile.steps, profile.cfg_scale)
         actual = (str(args.scheduler), int(args.steps), float(args.cfg_scale))

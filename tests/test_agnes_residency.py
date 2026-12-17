@@ -112,3 +112,140 @@ def test_inference_swap_requires_eval_but_not_adapter_or_checkpoint():
     model.flush_runtime_offloads()
     with pytest.raises(ValueError, match="phase_aware"):
         arm(model, execution_mode="inference", block_residency_planner="phase_aware")
+
+
+@pytest.mark.parametrize("strategy", ("routed_experts", "split_block"))
+def test_agnes_intra_block_routed_and_split_block_wiring(monkeypatch, strategy):
+    from mirai.core.training.residency.block_swap import BlockSwapManager
+
+    model = make_pipeline(False)
+    model.eval()
+    arm(
+        model,
+        execution_mode="inference",
+        mode="async",
+        block_swap_transfer_strategy=strategy,
+    )
+    with pytest.raises(ValueError, match="requires CUDA"):
+        model.place_offloaded_modules(device="cpu", strategy="block_swap")
+
+    captured: dict[str, object] = {}
+
+    def _fake_bind(self_mgr, units, *, device, routed_units=None):
+        captured["units"] = units
+        captured["device"] = device
+        captured["routed_units"] = routed_units
+
+    monkeypatch.setattr(BlockSwapManager, "bind", _fake_bind)
+    monkeypatch.setattr(
+        "mirai.core.models.agnes_video.pipeline.move_trainable_tensors",
+        lambda *a, **k: None,
+    )
+    excluded_seen: list[object] = []
+
+    def _fake_move_outside(_mod, *, excluded_modules, device):
+        _ = device
+        excluded_seen.extend(excluded_modules)
+
+    monkeypatch.setattr(
+        "mirai.core.models.agnes_video.pipeline.move_tensors_outside_modules",
+        _fake_move_outside,
+    )
+    model.place_offloaded_modules(device="cuda", strategy="block_swap")
+    routed_units = captured["routed_units"]
+    assert isinstance(routed_units, dict) and list(routed_units) == [1]
+    sparse_layer = model.transformer.block.layers[1]
+    assert routed_units[1].weights is sparse_layer.mlp.experts
+    assert routed_units[1].entrypoint is sparse_layer.mlp
+    if strategy == "routed_experts":
+        assert excluded_seen == [sparse_layer.mlp.experts]
+    else:
+        assert excluded_seen == list(model.transformer.block.layers)
+
+
+def test_agnes_release_base_transformer_clears_hooks_and_releases_manager():
+    model = make_pipeline(False)
+    model.eval()
+    arm(model, execution_mode="inference", mode="sync", block_swap_backward=True)
+    model.place_offloaded_modules(device="cpu", strategy="block_swap")
+    assert model._block_hook_handles
+    assert model.get_block_swap_state()["weight_residency_strategy"] == "block_swap"
+    model.release_base_transformer()
+    assert model._block_hook_handles == []
+    assert model._block_swap_manager._device is None
+
+
+def test_bound_agnes_preview_runtime_rebinds_and_restores_live_residency():
+    from mirai.core.training.preview.preview_runtime import (
+        begin_preview_runtime,
+        restore_preview_runtime,
+    )
+
+    model = make_pipeline()
+    model.set_gradient_checkpointing("standard")
+    arm(
+        model,
+        blocks_to_swap=2,
+        mode="sync",
+        block_swap_backward=True,
+        block_residency_planner="phase_aware",
+        block_swap_prefetch_depth=2,
+        block_residency_priority="routing_hot",
+    )
+    model.place_offloaded_modules(device="cpu", strategy="block_swap")
+    model.train()
+    initial_state = model.get_block_swap_state()
+    assert initial_state["bound_device"] == "cpu"
+    assert initial_state["blocks_to_swap"] == 2
+    assert initial_state["block_residency_planner"] == "phase_aware"
+    assert initial_state["block_swap_prefetch_depth"] == 2
+    assert initial_state["block_residency_priority"] == "routing_hot"
+    assert len(model._block_hook_handles) == 4
+
+    video, audio, text = (
+        torch.randn(1, 2, 1, 2, 2),
+        torch.randn(1, 3, 4),
+        torch.randn(1, 2, 12),
+    )
+
+    for sample_swap in (1, 0):
+        ctx = begin_preview_runtime(
+            pipeline=model,
+            sample_blocks_to_swap=sample_swap,
+            training_blocks_to_swap=2,
+            block_swap_mode="sync",
+            block_swap_backward=True,
+        )
+        assert ctx.block_swap_overridden is True
+        assert ctx.live_residency_device == "cpu"
+        assert not model.transformer.training
+        preview_state = model.get_block_swap_state()
+        if sample_swap > 0:
+            assert preview_state["enabled"] is True
+            assert preview_state["blocks_to_swap"] == sample_swap
+            assert preview_state["bound_device"] == "cpu"
+            assert len(model._block_hook_handles) == 4
+        else:
+            assert preview_state == {"enabled": False}
+            assert model._block_hook_handles == []
+        with torch.no_grad():
+            preview_out = model(video, torch.tensor([0.5]), {"t5": text}, audio_latents=audio)
+        assert all(torch.isfinite(value).all() for value in preview_out)
+
+        restore_preview_runtime(ctx)
+        assert model.transformer.training
+        restored = model.get_block_swap_state()
+        assert restored["enabled"] is True
+        assert restored["blocks_to_swap"] == 2
+        assert restored["bound_device"] == "cpu"
+        assert restored["block_residency_planner"] == "phase_aware"
+        assert restored["block_swap_prefetch_depth"] == 2
+        assert restored["block_residency_priority"] == "routing_hot"
+        assert len(model._block_hook_handles) == 4
+
+        train_out = model(video, torch.tensor([0.5]), {"t5": text}, audio_latents=audio)
+        sum(value.float().square().mean() for value in train_out).backward()
+        assert any(
+            event["kind"] == "swap_in" for event in model.get_block_swap_state()["events"]
+        )
+        model.finish_backward_offloads()

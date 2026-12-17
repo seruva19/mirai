@@ -270,11 +270,13 @@ byte string is the conditioning
 - **Distilled 4-step LoRA (`--inference-profile distilled-4step`):** Built for
   [lightx2v/LightLingBot-Video](https://huggingface.co/lightx2v/LightLingBot-Video)
   (e.g. v2 `<lightlingbot-v2.safetensors>`). Defaults to `4` Euler steps, CFG
-  `1`, rank/alpha `128`, unit LoRA scale, and `attn_shared_mlp` target preset
-  (explicit CLI flags override defaults):
+  `1` (unconditional pass and negative-prompt encoding skipped), flow shift `3`,
+  rank/alpha `128`, unit LoRA scale, and `attn_shared_mlp` target preset
+  (explicit CLI flags override defaults). A ready-to-use 32 GiB NF4 config ships
+  at `configs/lingbot_video/inference_distilled_4step_nf4_32gb.toml`:
   ```bash
   python inference/lingbot_video/generate.py \
-    --model-root <model-root> \
+    --config configs/lingbot_video/inference_distilled_4step_nf4_32gb.toml \
     --adapter <lightlingbot-v2.safetensors> \
     --inference-profile distilled-4step \
     --prompt @prompt.json \

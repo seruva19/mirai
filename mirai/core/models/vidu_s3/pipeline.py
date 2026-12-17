@@ -26,7 +26,7 @@ from mirai.core.models.providers import (
     ModelFamilyProvider,
     register_model_family_provider,
 )
-from mirai.core.training.residency.block_swap import BlockSwapManager
+from mirai.core.training.residency.block_swap import BlockSwapManager, RoutedSwapRegion
 from mirai.core.training.residency.device_placement import WeightResidencyExecutionMode
 from mirai.core.training.residency.tensor_residency import (
     move_tensors_outside_modules,
@@ -872,11 +872,6 @@ class ViduS3Pipeline(NativeVideoPipeline):
             self.transformer.to(device=target_device)
             return
 
-        swapped_modules = [unit for _, unit in units]
-        move_trainable_tensors(self.transformer, device=target_device)
-        move_tensors_outside_modules(
-            self.transformer, excluded_modules=swapped_modules, device=target_device
-        )
         disk_dir = self._block_offload_dir if resolved == "stream_disk" else None
         manager = BlockSwapManager(
             total_blocks=len(units),
@@ -890,7 +885,27 @@ class ViduS3Pipeline(NativeVideoPipeline):
             disk_offload_dir=None if self._stream_disk_direct_shards else disk_dir,
             stream_disk_direct_shards=self._stream_disk_direct_shards,
         )
-        manager.bind(units, device=target_device)
+        routed = None
+        if manager.uses_intra_block_split:
+            strategy_name = manager.snapshot()["block_swap_transfer_strategy"]
+            if target_device.type != "cuda":
+                raise ValueError(f"{strategy_name} block swap requires CUDA.")
+            routed = {
+                index: RoutedSwapRegion(block.x_mlp.experts, block.x_mlp)
+                for index, block in units
+                if hasattr(block, "x_mlp") and hasattr(block.x_mlp, "experts")
+            }
+            manager.estimate_device_residency_reservations(units, routed_units=routed)
+        excluded = (
+            [region.weights for region in routed.values()]
+            if manager.uses_routed_experts and routed is not None
+            else [unit for _, unit in units]
+        )
+        move_trainable_tensors(self.transformer, device=target_device)
+        move_tensors_outside_modules(
+            self.transformer, excluded_modules=excluded, device=target_device
+        )
+        manager.bind(units, device=target_device, routed_units=routed)
         for idx, block in units:
             self._block_swap_hooks.append(
                 block.register_forward_pre_hook(
@@ -912,12 +927,26 @@ class ViduS3Pipeline(NativeVideoPipeline):
         self.flush_runtime_offloads()
 
     def get_block_swap_state(self) -> dict[str, Any]:
+        enabled = self._block_swap_manager is not None or (
+            self._residency_strategy not in {"", "disabled", "none", "off"}
+            and self._blocks_to_swap > 0
+        )
         state: dict[str, Any] = {
+            "enabled": enabled,
             "strategy": self._residency_strategy,
+            "weight_residency_strategy": self._residency_strategy,
             "blocks_to_swap": self._blocks_to_swap,
+            "mode": self._block_swap_mode,
+            "block_swap_backward": self._block_swap_backward,
+            "block_residency_planner": self._block_residency_planner,
+            "block_swap_prefetch_depth": self._block_swap_prefetch_depth,
+            "block_residency_priority": self._block_residency_priority,
+            "block_swap_transfer_strategy": self._block_swap_transfer_strategy,
             "active": self._block_swap_manager is not None,
             "disk_offload_dir": self._block_offload_dir,
         }
+        if self._block_swap_manager is not None:
+            state.update(self._block_swap_manager.snapshot())
         if self._stream_disk_direct_shards:
             state["stream_disk_direct_shards"] = True
         return state

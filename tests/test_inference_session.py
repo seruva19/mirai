@@ -509,6 +509,136 @@ class InferenceSessionEquivalenceTests(unittest.TestCase):
             )
             self.assertTrue(torch.equal(lat_baseline, lat_staged))
 
+    def test_staged_text_encoding_skips_negative_prompt_at_cfg_one(self) -> None:
+        from mirai.core.inference.session import InferenceSession
+        from mirai.core.models.base import BasePipeline
+        from mirai.core.models.native_video import DecodedMedia
+
+        class _NativeBaseStub(BasePipeline):
+            def __init__(self) -> None:
+                self.transformer = torch.nn.Linear(2, 2)
+                self.encoded: list[str] = []
+
+            def apply_noise(self, clean_latents, noise, timesteps):
+                _ = clean_latents, timesteps
+                return noise
+
+            def compute_target(self, noise, clean_latents, timesteps):
+                _ = clean_latents, timesteps
+                return noise
+
+            def predict_velocity(self, noisy_latents, timesteps, text_embeds):
+                return self.forward(noisy_latents, timesteps, text_embeds)
+
+            def get_training_model(self):
+                return self.transformer
+
+            def get_text_embedding_dim(self) -> int:
+                return 4
+
+            def load_model(self) -> None:
+                pass
+
+            def get_trainable_parameters(self):
+                return []
+
+            def state_dict(self):
+                return {}
+
+            def load_state_dict(self, state):
+                _ = state
+
+            def validate_config(self) -> None:
+                pass
+
+            def preview_latent_geometry(self, *, frame_count: int, height: int, width: int):
+                _ = frame_count, height, width
+                return (2, 1, 2, 2)
+
+            def load_text_encoder(self, *, device: str) -> None:
+                _ = device
+
+            def offload_text_encoder(self) -> None:
+                pass
+
+            def encode_prompt(self, text: str, *, device: str):
+                self.encoded.append(text)
+                return torch.ones((1, 4), dtype=torch.float32, device=device)
+
+            def forward(self, sample, timestep, text_embeds, **kwargs):
+                _ = timestep, text_embeds, kwargs
+                return torch.zeros_like(sample)
+
+            def load_vae(self, *, device: str) -> None:
+                _ = device
+
+            def offload_vae(self) -> None:
+                pass
+
+            def decode_media_native(self, latents):
+                _ = latents
+                return DecodedMedia(frames=torch.zeros(1, 3, 4, 4))
+
+            def release_base_transformer(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            cfg_path = tmpdir / "staged_cfg1.toml"
+            _write_config(cfg_path)
+            session = InferenceSession.from_config(str(cfg_path), place_on_device=False)
+            stub = _NativeBaseStub()
+            session.pipeline = stub
+            session.use_native = True
+            session._stage_text_encoder_before_denoiser = True
+            session._ensure_base_placement = lambda: None  # type: ignore[method-assign]
+            session.generate(
+                prompt="positive only",
+                negative_prompt="blurry, distorted",
+                out_path=tmpdir / "out_cfg1.mp4",
+                seed=7,
+                frames=5,
+                height=64,
+                width=64,
+                steps=2,
+                cfg_scale=1.0,
+            )
+            self.assertEqual(stub.encoded, ["positive only"])
+            stub.encoded.clear()
+            session.generate(
+                prompt="positive guided",
+                negative_prompt="blurry, distorted",
+                out_path=tmpdir / "out_cfg2.mp4",
+                seed=7,
+                frames=5,
+                height=64,
+                width=64,
+                steps=2,
+                cfg_scale=2.0,
+            )
+            self.assertEqual(stub.encoded, ["positive guided", "blurry, distorted"])
+
+    def test_session_close_releases_active_block_swap_residency(self) -> None:
+        from mirai.core.inference.session import InferenceSession
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            _write_config(cfg_path)
+            session = InferenceSession.from_config(str(cfg_path), place_on_device=False)
+            session._residency_strategy = "block_swap"
+            session._base_placement_dirty = False
+            released: list[bool] = []
+            orig_release = session.pipeline.release_base_transformer
+
+            def _record_release() -> None:
+                released.append(True)
+                orig_release()
+
+            session.pipeline.release_base_transformer = _record_release  # type: ignore[method-assign]
+            session.close()
+            self.assertEqual(released, [True])
+            self.assertTrue(session._base_placement_dirty)
+
     def test_merge_request_is_applied_before_reporting_success(self) -> None:
         from mirai.core.inference.session import InferenceSession
 

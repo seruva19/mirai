@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 from fractions import Fraction
 from pathlib import Path
@@ -183,6 +184,46 @@ def _resolve_model_compute_dtype(pipeline: Any) -> "torch.dtype":
     return torch.float32
 
 
+def _has_native_sampler_override(pipeline: Any, method_name: str) -> bool:
+    fn = getattr(pipeline, method_name, None)
+    if not callable(fn):
+        return False
+    if method_name in getattr(pipeline, "__dict__", {}):
+        return True
+    from mirai.core.models.base import BasePipeline
+
+    base_fn = getattr(BasePipeline, method_name, None)
+    cls_fn = getattr(type(pipeline), method_name, None)
+    return cls_fn is not base_fn
+
+
+def pipeline_needs_uncond_context(
+    pipeline: Any,
+    *,
+    cfg_scale: float,
+    rhymeflow_enabled: bool,
+    task: str,
+) -> bool:
+    from mirai.core.inference.conditioning import TEXT_TO_VIDEO
+
+    return (
+        float(cfg_scale) > 1.0
+        or bool(rhymeflow_enabled)
+        or _has_native_sampler_override(pipeline, "sample_native_conditioned_media")
+        or (
+            _has_native_sampler_override(pipeline, "sample_native_preview")
+            and task == TEXT_TO_VIDEO
+        )
+    )
+
+
+def _encode_native_prompt(pipeline, prompt, prepared, device):
+    encode_conditioned = getattr(pipeline, "encode_conditioned_prompt", None)
+    if callable(encode_conditioned):
+        return encode_conditioned(prompt, prepared=prepared, device=device)
+    return pipeline.encode_prompt(prompt, device=device)
+
+
 def _encode_native_prompt_pair(pipeline, prompt, negative_prompt, prepared, device):
     encode_pair = getattr(pipeline, "encode_conditioned_prompt_pair", None)
     if callable(encode_pair):
@@ -199,8 +240,7 @@ def _encode_native_prompt_pair(pipeline, prompt, negative_prompt, prepared, devi
     )
 
 
-@torch.inference_mode()
-def run_native_denoise_loop(
+def _run_native_denoise_loop(
     *,
     pipeline: Any,
     prompt: str,
@@ -382,16 +422,32 @@ def run_native_denoise_loop(
                 or prepared.forward_media):
             raise ValueError("Partial RhymeFlow does not support provider-supplied media conditioning.")
 
+        needs_uncond_context = pipeline_needs_uncond_context(
+            pipeline,
+            cfg_scale=scale,
+            rhymeflow_enabled=rhymeflow_enabled,
+            task=request.task,
+        )
         if encoded_context is None:
             try:
                 pipeline.load_text_encoder(device=str(device) if conditioning_scope else "cpu")
-                encoded_context = _encode_native_prompt_pair(
-                    pipeline, prompt, negative_prompt or "", prepared, str(device),
-                )
+                if needs_uncond_context:
+                    encoded_context = _encode_native_prompt_pair(
+                        pipeline, prompt, negative_prompt or "", prepared, str(device),
+                    )
+                else:
+                    encoded_context = (
+                        _encode_native_prompt(pipeline, prompt, prepared, str(device)),
+                        None,
+                    )
             finally:
                 pipeline.offload_text_encoder()
         context = _as_context_tensor(encoded_context[0], device)
-        context_null = _as_context_tensor(encoded_context[1], device)
+        context_null = (
+            None
+            if encoded_context[1] is None
+            else _as_context_tensor(encoded_context[1], device)
+        )
 
     # Generate initial noise
     noise = torch.randn(target_shape, dtype=torch.float32, device=device, generator=g)
@@ -804,6 +860,22 @@ def run_native_denoise_loop(
         stats = []
 
     return latents[0], stats
+
+
+@torch.inference_mode()
+@functools.wraps(_run_native_denoise_loop)
+def run_native_denoise_loop(*args: Any, **kwargs: Any) -> tuple[Any, list[dict[str, float]]]:
+    pipeline = kwargs.get("pipeline")
+    try:
+        return _run_native_denoise_loop(*args, **kwargs)
+    except Exception:
+        flush = getattr(pipeline, "flush_runtime_offloads", None)
+        if callable(flush):
+            try:
+                flush()
+            except Exception:
+                pass
+        raise
 
 
 def _write_mp4(path: Path, frames: torch.Tensor, fps: float = 8.0) -> bool:

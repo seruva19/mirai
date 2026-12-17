@@ -2941,7 +2941,14 @@ def test_magi2_routed_swap_hooks_are_removed_when_residency_is_disabled(monkeypa
     pipeline.transformer = transformer
     pipeline._block_hook_handles = []
     pipeline._adapter_configured = True
-    manager = Mock(uses_routed_experts=True, block_swap_backward=False)
+    manager = Mock(
+        uses_routed_experts=True,
+        uses_intra_block_split=True,
+        block_swap_backward=False,
+    )
+    manager.snapshot.return_value = {
+        "block_swap_transfer_strategy": "routed_experts",
+    }
     monkeypatch.setattr(pipeline_module, "BlockSwapManager", lambda **_: manager)
     monkeypatch.setattr(pipeline_module, "move_trainable_tensors", Mock())
     move_companions = Mock()
@@ -2963,6 +2970,82 @@ def test_magi2_routed_swap_hooks_are_removed_when_residency_is_disabled(monkeypa
     layer(torch.ones(1))
     manager.before_block.assert_called_once_with(0)
     manager.after_block.assert_called_once_with(0)
+
+
+def test_magi2_stream_disk_zero_training_blocks_supports_preview_overrides_and_restores(
+    tmp_path,
+) -> None:
+    from mirai.core.training.preview.preview_runtime import (
+        begin_preview_runtime,
+        restore_preview_runtime,
+    )
+
+    pipeline = _bare_pipeline()
+    transformer = torch.nn.Module()
+    transformer.block = torch.nn.Module()
+    transformer.block.layers = torch.nn.ModuleList(
+        [torch.nn.Linear(4, 4, bias=False) for _ in range(3)]
+    )
+    for parameter in transformer.parameters():
+        parameter.requires_grad_(False)
+    pipeline.transformer = transformer
+    pipeline._block_hook_handles = []
+    pipeline._adapter_configured = True
+    pipeline._gradient_checkpointing = "standard"
+
+    for invalid_dir in (None, "", "   "):
+        with pytest.raises(ValueError, match="non-empty offload_dir"):
+            pipeline.set_weight_residency_strategy(
+                strategy="stream_disk",
+                blocks_to_swap=0,
+                mode="sync",
+                block_swap_backward=True,
+                offload_dir=invalid_dir,
+            )
+
+    offload_dir = str(tmp_path / "magi2_stream_all")
+    pipeline.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=0,
+        mode="sync",
+        block_swap_backward=True,
+        offload_dir=offload_dir,
+    )
+    pipeline.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    initial = pipeline.get_block_swap_state()
+    assert initial["enabled"] is True
+    assert initial["weight_residency_strategy"] == "stream_disk"
+    assert initial["blocks_to_swap"] == 3
+    assert initial["bound_device"] == "cpu"
+    assert initial["disk_offload_dir"] == offload_dir
+
+    for sample_swap in (1, 0):
+        ctx = begin_preview_runtime(
+            pipeline=pipeline,
+            sample_blocks_to_swap=sample_swap,
+            training_blocks_to_swap=0,
+            block_swap_mode="sync",
+            block_swap_backward=True,
+        )
+        assert ctx.block_swap_overridden is True
+        preview_state = pipeline.get_block_swap_state()
+        if sample_swap > 0:
+            assert preview_state["enabled"] is True
+            assert preview_state["weight_residency_strategy"] == "stream_disk"
+            assert preview_state["blocks_to_swap"] == sample_swap
+            assert preview_state["bound_device"] == "cpu"
+            assert preview_state["disk_offload_dir"] == offload_dir
+        else:
+            assert preview_state == {"enabled": False}
+            assert pipeline._block_hook_handles == []
+
+        restore_preview_runtime(ctx)
+        restored = pipeline.get_block_swap_state()
+        assert restored["enabled"] is True
+        assert restored["weight_residency_strategy"] == "stream_disk"
+        assert restored["blocks_to_swap"] == 3
+        assert restored["bound_device"] == "cpu"
+        assert restored["disk_offload_dir"] == offload_dir
 
 
 def test_magi2_refiner_release_ends_block_residency_binding(

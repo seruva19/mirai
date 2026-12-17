@@ -8597,7 +8597,7 @@ Block-swap residency plan ([`block_swap.py`](mirai/core/training/residency/block
 - **Allowed / range:** in [1, 4]
 
 Asynchronous prefetch ring depth ([`block_swap.py`](mirai/core/training/residency/block_swap.py)). `1` prefetches the next block. `N` permits N swap blocks of transfer lookahead with per-slot events and reserves storage for N resident swap blocks. Applies only to `async` mode and does not change model math.
-The `routed_experts` strategy starts the current block's transfer at block entry.
+The `routed_experts` and `split_block` strategies start the current block's routed-expert transfer at block entry.
 
 ### `block_residency_priority`
 
@@ -8611,7 +8611,7 @@ Selects the resident block set ([`block_swap.py`](mirai/core/training/residency/
 
 - **Type:** str
 - **Default:** `"per_tensor"`
-- **Allowed / range:** `per_tensor`, `flat_ring`, `pinned_staging`, `routed_experts`
+- **Allowed / range:** `per_tensor`, `flat_ring`, `pinned_staging`, `routed_experts`, `split_block`
 
 Frozen-block H2D transfer owner. `per_tensor` preserves the established allocation path. `flat_ring` packs each immutable CPU block into one contiguous master and streams it through `block_swap_prefetch_depth + 1` reusable CUDA slots, reducing copy launches and allocator churn. CUDA-only, opt-in, and compatible only with frozen-base residency.
 
@@ -8634,6 +8634,8 @@ compare CPU staging and H2D time independently on the target machine.
 An allocation failure is reported to the staging pool caller.
 
 `routed_experts` transfers the current block's provider-defined expert region while attention runs. Attention, shared experts, and dense blocks stay resident. It requires provider support and async CUDA block swapping with RAM backing.
+
+`split_block` extends intra-block splitting to two phases so swapped blocks offload both attention/prelude and routed experts: each swapped block stages its lightweight attention/prelude sub-unit first, starts asynchronous H2D transfer of its routed experts while attention executes, prefetches the next block's prelude while experts compute, and offloads both sub-units after completion. It requires provider support and async CUDA block swapping with RAM backing.
 
 ---
 

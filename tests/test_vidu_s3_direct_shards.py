@@ -432,3 +432,85 @@ def test_stream_disk_rejects_same_shape_checkpoint_revision(published_tp4, tmp_p
     tensors[key].add_(1)
     save_file(tensors, str(path))
     torch.testing.assert_close(load().state_dict()[key], tensors[key])
+
+
+def test_bound_direct_shard_preview_runtime_preserves_backing_and_rejects_zero_swap(
+    published_tp4, tmp_path
+) -> None:
+    from mirai.core.training.preview.preview_runtime import (
+        begin_preview_runtime,
+        restore_preview_runtime,
+    )
+
+    pipeline = _pipeline(published_tp4)
+    pipeline.set_weight_residency_strategy(
+        strategy="stream_disk",
+        blocks_to_swap=0,
+        mode="sync",
+        block_swap_backward=True,
+        stream_disk_direct_shards=True,
+    )
+    pipeline.load_model()
+    pipeline.place_offloaded_modules(device="cpu", strategy="stream_disk")
+    manager_before = pipeline._block_swap_manager
+    assert manager_before is not None
+
+    initial_state = pipeline.get_block_swap_state()
+    assert initial_state["enabled"] is True
+    assert initial_state["active"] is True
+    assert initial_state["blocks_to_swap"] == 2
+    assert initial_state["stream_disk_direct_shards"] is True
+
+    block_ptrs_before = {
+        name: tensor.data_ptr()
+        for name, tensor in pipeline.transformer.state_dict().items()
+        if name.startswith("vidu_blocks.")
+    }
+    assert block_ptrs_before
+
+    # Disabling swap completely would move weights off direct-shard mmap masters.
+    with pytest.raises(ValueError, match="stream_disk_direct_shards"):
+        begin_preview_runtime(
+            pipeline=pipeline,
+            sample_blocks_to_swap=0,
+            training_blocks_to_swap=0,
+            block_swap_mode="sync",
+            block_swap_backward=True,
+        )
+    assert pipeline._block_swap_manager is manager_before
+    assert pipeline.get_block_swap_state()["blocks_to_swap"] == 2
+    assert {
+        name: tensor.data_ptr()
+        for name, tensor in pipeline.transformer.state_dict().items()
+        if name.startswith("vidu_blocks.")
+    } == block_ptrs_before
+
+    # Reducing swap count from resolved all-blocks (2) to 1 preserves mmap backing.
+    ctx = begin_preview_runtime(
+        pipeline=pipeline,
+        sample_blocks_to_swap=1,
+        training_blocks_to_swap=0,
+        block_swap_mode="sync",
+        block_swap_backward=True,
+    )
+    assert ctx.block_swap_overridden is True
+    preview_state = pipeline.get_block_swap_state()
+    assert preview_state["active"] is True
+    assert preview_state["blocks_to_swap"] == 1
+    assert preview_state["stream_disk_direct_shards"] is True
+
+    restore_preview_runtime(ctx)
+    restored_state = pipeline.get_block_swap_state()
+    assert restored_state["active"] is True
+    assert restored_state["blocks_to_swap"] == 2
+    assert restored_state["stream_disk_direct_shards"] is True
+    assert {
+        name: tensor.data_ptr()
+        for name, tensor in pipeline.transformer.state_dict().items()
+        if name.startswith("vidu_blocks.")
+    } == block_ptrs_before
+    assert all(
+        unit.pinned_bytes == unit.backing_store_bytes == 0
+        for unit in pipeline._block_swap_manager._units.values()
+    )
+    assert list(tmp_path.rglob("block_*.safetensors")) == []

@@ -16,7 +16,7 @@ from mirai.core.models.agnes_video.checkpoints import iter_agnes_safetensors, lo
 from mirai.core.models.agnes_video.lora import AgnesLoRALinear, ModalityLoRALinear, adapter_modules
 from mirai.core.models.agnes_video.packing import pack_inputs
 from mirai.vendors.agnes_video.dit import AgnesDiT, AgnesDiTConfig, BaseLinear, SparseMoEMLP
-from mirai.core.training.residency.block_swap import BlockSwapManager
+from mirai.core.training.residency.block_swap import BlockSwapManager, RoutedSwapRegion
 from mirai.core.training.residency.device_placement import WeightResidencyExecutionMode
 from mirai.core.training.residency.tensor_residency import move_tensors_outside_modules, move_trainable_tensors
 
@@ -204,17 +204,33 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("Agnes inference block residency requires eval mode.")
         if manager is not None and not inference and manager.block_swap_backward and not self.transformer.gradient_checkpointing:
             raise ValueError("Agnes training backward block swaps require standard gradient checkpointing.")
-        layers = [module for _, module in self.get_block_swap_units()]
+        units = self.get_block_swap_units()
+        routed = None
+        if manager is not None and manager.uses_intra_block_split:
+            strategy_name = manager.snapshot()["block_swap_transfer_strategy"]
+            if torch.device(device).type != "cuda":
+                raise ValueError(f"{strategy_name} block swap requires CUDA.")
+            routed = {
+                index: RoutedSwapRegion(layer.mlp.experts, layer.mlp)
+                for index, layer in units
+                if isinstance(layer.mlp, SparseMoEMLP)
+            }
+            manager.estimate_device_residency_reservations(units, routed_units=routed)
+        excluded = (
+            [region.weights for region in routed.values()]
+            if manager is not None and manager.uses_routed_experts and routed is not None
+            else [module for _, module in units]
+        )
         move_trainable_tensors(self.transformer, device=device)
-        move_tensors_outside_modules(self.transformer, excluded_modules=layers, device=device)
+        move_tensors_outside_modules(self.transformer, excluded_modules=excluded, device=device)
         for handle in self._block_hook_handles:
             handle.remove()
         self._block_hook_handles.clear()
         if manager is None:
             self.transformer.to(device)
             return
-        manager.bind(self.get_block_swap_units(), device=device)
-        for index, layer in self.get_block_swap_units():
+        manager.bind(units, device=device, routed_units=routed)
+        for index, layer in units:
             self._block_hook_handles.append(layer.register_forward_pre_hook(
                 lambda _module, _args, idx=index: manager.before_block(idx)))
             self._block_hook_handles.append(layer.register_forward_hook(
@@ -227,9 +243,28 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
     def finish_backward_offloads(self):
         self.flush_runtime_offloads()
 
+    def release_base_transformer(self) -> None:
+        for handle in self._block_hook_handles:
+            handle.remove()
+        self._block_hook_handles.clear()
+        if self._block_swap_manager is not None:
+            self._block_swap_manager.release_device()
+        if self.transformer is not None:
+            self.transformer.to(device="cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def get_block_swap_state(self):
-        return ({"enabled": False} if self._block_swap_manager is None
-                else {"enabled": True, **self._block_swap_manager.snapshot()})
+        return (
+            {"enabled": False}
+            if self._block_swap_manager is None
+            else {
+                "enabled": True,
+                "weight_residency_strategy": "block_swap",
+                "weight_residency_execution_mode": self._weight_residency_execution_mode.value,
+                **self._block_swap_manager.snapshot(),
+            }
+        )
 
     def get_video_latent_layout(self):
         return VideoLatentLayout(latent_channels=48, temporal_downsample=4,
