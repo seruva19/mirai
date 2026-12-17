@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
@@ -267,9 +268,9 @@ class PinnedHostStagingPool:
 
     def copy_coalesced_into(
         self,
-        sources: list[Any],
+        sources: Sequence[Any],
         flat_target: Any,
-        offsets: list[int],
+        offsets: Sequence[int],
         *,
         stream: Any,
         total_bytes: int | None = None,
@@ -291,14 +292,73 @@ class PinnedHostStagingPool:
         if total_bytes <= 0:
             return 0
 
-        source_views = [
-            (
-                src.contiguous().view(-1).view(torch.uint8),
-                int(offset),
-                int(offset) + int(src.numel()) * int(src.element_size()),
-            )
-            for src, offset in zip(sources, offsets, strict=True)
-        ]
+        source_views: list[tuple[Any, int, int]] = []
+        run_first: Any = None
+        run_storage: Any = None
+        run_storage_ptr = 0
+        run_storage_end = 0
+        run_ptr = 0
+        run_nbytes = 0
+        run_dst_start = 0
+        run_count = 0
+
+        def flush_run() -> None:
+            nonlocal run_first, run_storage, run_count
+            if run_first is None:
+                return
+            if run_count == 1:
+                view = run_first.view(-1).view(torch.uint8)
+            else:
+                view = run_first.new_empty(0, dtype=torch.uint8).set_(
+                    run_storage, run_ptr - run_storage_ptr, (run_nbytes,), (1,)
+                )
+            source_views.append((view, run_dst_start, run_dst_start + run_nbytes))
+            run_first = None
+            run_storage = None
+            run_count = 0
+
+        for src, offset in zip(sources, offsets, strict=True):
+            dst_start = offset if type(offset) is int else int(offset)
+            if isinstance(src, torch.Tensor) and src.device.type == "cpu":
+                nbytes = src.nbytes
+                if nbytes == 0:
+                    continue
+                if not src.is_contiguous():
+                    src = src.contiguous()
+                ptr = src.data_ptr()
+                if (
+                    run_first is not None
+                    and ptr == run_ptr + run_nbytes
+                    and dst_start == run_dst_start + run_nbytes
+                    and ptr + nbytes <= run_storage_end
+                ):
+                    run_nbytes += nbytes
+                    run_count += 1
+                    continue
+                flush_run()
+                storage = src.untyped_storage()
+                storage_ptr = storage.data_ptr()
+                storage_end = storage_ptr + storage.nbytes()
+                run_first = src
+                run_storage = storage
+                run_storage_ptr = storage_ptr
+                run_storage_end = storage_end
+                run_ptr = ptr
+                run_nbytes = nbytes
+                run_dst_start = dst_start
+                run_count = 1
+            else:
+                flush_run()
+                nbytes = int(src.numel()) * int(src.element_size())
+                if nbytes == 0:
+                    continue
+                contig = src if src.is_contiguous() else src.contiguous()
+                source_views.append(
+                    (contig.view(-1).view(torch.uint8), dst_start, dst_start + nbytes)
+                )
+        flush_run()
+        if not source_views:
+            return 0
 
         def chunk_plans():
             idx = 0

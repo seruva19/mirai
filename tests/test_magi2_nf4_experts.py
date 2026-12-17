@@ -6032,3 +6032,130 @@ def test_pruning_calibration_supports_packed_nvfp4_experts_and_matches_dense(
     torch.testing.assert_close(scores_by_chunk[3], scores_by_chunk[0], rtol=1e-5, atol=1e-5)
     assert torch.isfinite(scores_by_chunk[0]).all()
     assert (scores_by_chunk[0] > 0).any()
+
+
+def test_grouped_fp4_triton_keeps_m_and_groups_non_constexpr():
+    import ast
+    from pathlib import Path
+
+    source_path = (
+        Path(__file__).resolve().parents[1]
+        / "mirai"
+        / "core"
+        / "models"
+        / "compressed_weights"
+        / "quantization"
+        / "grouped_fp4_triton.py"
+    )
+    source = source_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    funcs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    for name, non_constexpr in (
+        ("_packed_tile", ("M",)),
+        ("_grouped_fp4", ("M",)),
+        ("_persistent_grouped_packed", ("GROUPS", "M")),
+    ):
+        fn = funcs[name]
+        ann_by_arg = {arg.arg: arg.annotation for arg in fn.args.args}
+        for param in non_constexpr:
+            assert param in ann_by_arg
+            assert ann_by_arg[param] is None, f"{name}.{param} must not be tl.constexpr"
+
+    pytest.importorskip("triton")
+    from mirai.core.models.compressed_weights.quantization import grouped_fp4_triton
+
+    assert grouped_fp4_triton.triton is not None
+    assert "M" in grouped_fp4_triton._grouped_fp4.do_not_specialize
+    assert "GROUPS" in grouped_fp4_triton._persistent_grouped_packed.do_not_specialize
+    assert "M" in grouped_fp4_triton._persistent_grouped_packed.do_not_specialize
+
+
+def test_expert_lora_standard_batches_frozen_gemms_and_avoids_singleton_sync(monkeypatch):
+    pytest.importorskip("triton")
+    from types import SimpleNamespace
+
+    torch.manual_seed(29)
+    module = _reduced_moe(device=torch.device("cpu"), dtype=torch.float32)
+    pipeline = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = _container(module)
+    pipeline._expert_stores = quantize_magi2_experts_in_place(pipeline.transformer, quant_format="fp8")
+    pipeline._compact_expert_lora = False
+    pipeline.set_adapter_config(SimpleNamespace(
+        target_preset="attn_router_routed_experts", rank=4, alpha=3.0, sparse_expert_export=False,
+        expert_selection="routing_topk",
+    ))
+    adapters = module._mirai_expert_lora
+    with torch.no_grad():
+        for adapter in adapters.values():
+            adapter.lora_b.normal_(std=0.05)
+            adapter.set_active_experts([0, 2, 5])
+
+    plan = Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm")
+    rows = torch.randn(6, 2, module.d_head, dtype=torch.float32, requires_grad=True)
+    scores = torch.rand(2, 6, 2, dtype=torch.float32, requires_grad=True)
+    # 4 distinct active experts per head (0..3 -> 8 global groups) with uneven token counts.
+    routes = torch.tensor(
+        [[[0, 1], [0, 2], [2, 3], [1, 3], [0, 2], [2, 3]],
+         [[0, 2], [1, 2], [0, 3], [2, 3], [1, 3], [0, 1]]],
+    )
+    params = (rows, scores, *(p for a in adapters.values() for p in (a.lora_a, a.lora_b)))
+
+    ref_backend = Magi2QuantizedGroupedMoEBackend(plan, expert_autograd="segmented_recompute", expert_lora_group_size=0)
+    ref_out = ref_backend.execute(module, rows, scores, routes)
+    ref_grads = torch.autograd.grad(ref_out.square().mean(), params)
+
+    linear_calls = []
+    orig_apply = grouped_moe._QuantizedGroupedExpertLinear.apply
+
+    def spy_apply(*args, **kwargs):
+        # args[7] is local_rows; verify it is always populated (never triggering ends.tolist()).
+        linear_calls.append((args[3], args[7] if len(args) > 7 else kwargs.get("local_rows")))
+        return orig_apply(*args, **kwargs)
+
+    monkeypatch.setattr(grouped_moe._QuantizedGroupedExpertLinear, "apply", spy_apply)
+    std_backend = Magi2QuantizedGroupedMoEBackend(plan, expert_autograd="standard", expert_lora_group_size=0)
+    std_out = std_backend.execute(module, rows, scores, routes)
+
+    # Walk autograd graph: batched LoRA projections must split once via SplitWithSizesBackward
+    # rather than spawning per-run SliceBackward nodes.
+    def _count_grad_fn(root, prefix):
+        seen = set()
+        stack = [root]
+        hits = 0
+        while stack:
+            fn = stack.pop()
+            if fn is None or fn in seen:
+                continue
+            seen.add(fn)
+            if type(fn).__name__.startswith(prefix):
+                hits += 1
+            for nxt, _ in getattr(fn, "next_functions", ()):
+                if nxt is not None:
+                    stack.append(nxt)
+        return hits
+
+    assert _count_grad_fn(std_out.grad_fn, "SliceBackward") <= _count_grad_fn(ref_out.grad_fn, "SliceBackward")
+    assert _count_grad_fn(std_out.grad_fn, "SplitWithSizesBackward") > 0
+
+    std_grads = torch.autograd.grad(std_out.square().mean(), params)
+
+    # Frozen base projections run once per weight matrix (3 calls), not 3 * 8 singletons.
+    assert [key for key, _ in linear_calls] == ["W_gate", "W_up", "W_down"]
+    assert all(spans is not None for _, spans in linear_calls)
+    torch.testing.assert_close(std_out, ref_out, rtol=1e-5, atol=1e-5)
+    for actual, expected in zip(std_grads, ref_grads, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+    # Singleton fallback (segmented_recompute) also supplies non-None local_rows on every call.
+    linear_calls.clear()
+    _ = ref_backend.execute(module, rows, scores, routes)
+    assert len(linear_calls) == 24
+    assert all(spans is not None for _, spans in linear_calls)
+
+    # Frozen input activations keep per-run execution so non-trainable runs do not trigger
+    # unnecessary W_down backward streaming.
+    linear_calls.clear()
+    frozen_out = std_backend.execute(module, rows.detach(), scores.detach(), routes)
+    torch.testing.assert_close(frozen_out, ref_out, rtol=1e-5, atol=1e-5)
+    assert len(linear_calls) == 24

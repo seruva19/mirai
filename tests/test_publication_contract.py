@@ -259,6 +259,7 @@ class PublicationContractTests(unittest.TestCase):
                 "probe_lowbit_dit_attention.py",
                 "probe_moe_runtime.py",
                 "probe_native_expert_compaction.py",
+                "probe_packed_storage.py",
                 "probe_sparse_cache.py",
                 "run_agent_evaluation.py",
             },

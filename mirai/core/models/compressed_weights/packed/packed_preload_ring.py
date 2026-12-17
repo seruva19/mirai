@@ -274,8 +274,9 @@ class PrefetchedPreloadedPackedTensorMapping(
         *,
         device: Any,
         dtype: Any | None = None,
+        _normalized: bool = False,
     ) -> Any:
-        requested = self._normalize_indices(str(key), indices)
+        requested = indices if _normalized else self._normalize_indices(str(key), indices)
         if not requested:
             raise ValueError("Packed preload batch requires at least one expert.")
         source = self._base[str(key)]

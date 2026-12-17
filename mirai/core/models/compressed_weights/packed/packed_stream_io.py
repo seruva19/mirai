@@ -1253,7 +1253,31 @@ class PackedShardReader:
     ) -> list[int]:
         if priority not in {"high", "low"}:
             raise ValueError("Packed batch read priority must be 'high' or 'low'.")
-        physical: list[int] = []
+        if type(self) is PackedShardReader and hasattr(os, "preadv"):
+            fd = self.file.fileno()
+            preadv = os.preadv
+            physical: list[int] = []
+            total_read = 0
+            for buffer, offset in requests:
+                target = buffer.cast("B")
+                target_len = len(target)
+                position = 0
+                base = int(offset)
+                while position < target_len:
+                    count = preadv(fd, [target[position:]], base + position)
+                    if count <= 0:
+                        if total_read:
+                            self._record_read(total_read)
+                        raise EOFError(
+                            f"Packed tensor read ended at {position} of {target_len} bytes."
+                        )
+                    position += int(count)
+                    total_read += int(count)
+                physical.append(target_len)
+            if total_read:
+                self._record_read(total_read)
+            return physical
+        physical = []
         for buffer, offset in requests:
             result = self.readinto(buffer, offset)
             physical.append(len(buffer.cast("B")) if result is None else int(result))

@@ -2877,3 +2877,191 @@ def test_stalled_speculation_cannot_block_demand(tmp_path):
         assert reader._warm_timeouts == 1
         assert torch.equal(reader.get_slices_to_device("w", [3], device="cpu"), source[[3]])
         assert reader._warm_timeouts == 1
+
+
+def test_reuse_packed_rows_coexists_with_layer_prefetches_and_chains_autograd_bindings(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mirai.core.models.compressed_weights.packed.packed_stream import (
+        _layer_rows,
+        reuse_packed_rows,
+    )
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
+        _layer_fields,
+        packed_prefetch_identity,
+        reuse_layer_prefetches,
+        save_packed_reuse,
+        with_packed_reuse,
+    )
+
+    source_a = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+    source_b = source_a + 100
+    path = tmp_path / "coexist.safetensors"
+    save_file({"block.layers.1.wa": source_a, "block.layers.1.wb": source_b}, path)
+
+    with StreamingPackedTensorMapping(path, prefetch_depth=2) as reader:
+        adapter, _view = _adapter(reader, "cpu")
+        adapter._reuse_bytes = 4096
+        identity_a = packed_prefetch_identity("block.layers.1.wa", (1, 3, 5), device="cpu", dtype=None)
+        assert reader.prefetch_slices_to_device("block.layers.1.wa", (1, 3, 5), device="cpu")
+        reader._prefetch._entries[identity_a].future.result(timeout=5)
+        adapter._packed_prefetches[1].append((reader._prefetch, identity_a))
+
+        ctx = SimpleNamespace()
+        seen_in_worker = []
+
+        @with_packed_reuse
+        def fake_backward(saved_ctx):
+            seen_in_worker.append((_layer_rows.get() is not None, _layer_fields.get() is not None))
+
+        with adapter.enter_layer_residency(1, active_experts=frozenset({1, 3, 5})):
+            # Both layer-level prefetch reuse and row reuse remain active together.
+            assert _layer_rows.get() is not None
+            assert _layer_fields.get() is not None
+            cache = _layer_rows.get()
+            save_packed_reuse(ctx)
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                worker.submit(fake_backward, ctx).result(timeout=5)
+            assert seen_in_worker == [(True, True)]
+
+            # Union-covered key 'wa' comes from _layer_fields (0 row-cache budget);
+            # uncovered key 'wb' is cached in _layer_rows for subsequent reuse.
+            budget_before = cache.remaining
+            with reader.borrow_packed_fields(("block.layers.1.wa", "block.layers.1.wb"), (1, 3), device="cpu") as vals:
+                assert torch.equal(vals[0], source_a[[1, 3]])
+                assert torch.equal(vals[1], source_b[[1, 3]])
+            row_bytes_wb = source_b[[1, 3]].numel() * source_b.element_size()
+            assert budget_before - cache.remaining == row_bytes_wb
+
+            # Second borrow reuses 'wa' from union prefetch and 'wb' from _layer_rows.
+            with reader.borrow_packed_fields(("block.layers.1.wa", "block.layers.1.wb"), (1, 3), device="cpu") as vals:
+                assert torch.equal(vals[0], source_a[[1, 3]])
+                assert torch.equal(vals[1], source_b[[1, 3]])
+            assert cache.hits == 1
+            assert reader.snapshot()["prefetch_layer_reuses"] >= 1
+
+        # After scope exit, retained ctx cannot resurrect either binding on a worker thread.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            worker.submit(fake_backward, ctx).result(timeout=5)
+        assert seen_in_worker == [(True, True), (False, False)]
+
+        # Owned misses (borrowed=False) are retained directly without cloning.
+        with reuse_packed_rows(4096) as cache:
+            with reader.borrow_packed_fields(("block.layers.1.wb",), (2, 4), device="cpu") as first:
+                first_ptr = first[0].data_ptr()
+            with reader.borrow_packed_fields(("block.layers.1.wb",), (2, 4), device="cpu") as second:
+                assert second[0].data_ptr() == first_ptr
+                assert cache.hits == 1
+
+
+def test_host_cache_evict_before_admit_slab_and_overread_share_runs(tmp_path):
+    source = torch.arange(8 * 16, dtype=torch.int32).reshape(8, 16)
+    path = tmp_path / "slab.safetensors"
+    save_file({"w": source}, path)
+
+    row_bytes = 16 * 4
+    # Capacity fits 4 rows; admitting a 2-row slab after 4 rows must evict the
+    # oldest 2-row slab cleanly without exceeding capacity.
+    cache = PackedStreamHostCache(4 * row_bytes, eviction_policy="lru", share_runs=True)
+    gen = cache.generation
+    slab0 = source[0:2].clone()
+    slab1 = source[2:4].clone()
+    slab2 = source[4:6].clone()
+    assert cache.admit_run([("slice", "w", (0,)), ("slice", "w", (1,))], slab0, speculative=False, generation=gen)
+    assert cache.admit_run([("slice", "w", (2,)), ("slice", "w", (3,))], slab1, speculative=False, generation=gen)
+    assert cache.snapshot()["cache_resident_bytes"] == 4 * row_bytes
+    assert cache.admit_run([("slice", "w", (4,)), ("slice", "w", (5,))], slab2, speculative=False, generation=gen)
+    assert cache.snapshot()["cache_resident_bytes"] <= 4 * row_bytes
+    assert not cache.contains(("slice", "w", (0,))) and not cache.contains(("slice", "w", (1,)))
+    assert cache.contains(("slice", "w", (4,))) and cache.contains(("slice", "w", (5,)))
+
+    # Single 4-row slab in a 4-row cache: admitting 2 new rows must stop victim selection
+    # once the 2-row deficit is satisfied and compact only the 2 surviving rows instead of
+    # evicting the entire slab and leaving half the cache empty.
+    single_slab_cache = PackedStreamHostCache(4 * row_bytes, eviction_policy="lru", share_runs=True)
+    single_gen = single_slab_cache.generation
+    full_slab = source[0:4].clone()
+    incoming_slab = source[4:6].clone()
+    assert single_slab_cache.admit_run(
+        [("slice", "w", (i,)) for i in range(4)], full_slab, speculative=False, generation=single_gen
+    )
+    assert single_slab_cache.admit_run(
+        [("slice", "w", (4,)), ("slice", "w", (5,))], incoming_slab, speculative=False, generation=single_gen
+    )
+    snap = single_slab_cache.snapshot()
+    assert snap["cache_resident_bytes"] == 4 * row_bytes
+    assert snap["cache_compacted_bytes"] == 2 * row_bytes
+    assert not single_slab_cache.contains(("slice", "w", (0,)))
+    assert not single_slab_cache.contains(("slice", "w", (1,)))
+    assert single_slab_cache.contains(("slice", "w", (2,)))
+    assert single_slab_cache.contains(("slice", "w", (3,)))
+    assert single_slab_cache.contains(("slice", "w", (4,)))
+    assert single_slab_cache.contains(("slice", "w", (5,)))
+    row2 = single_slab_cache.get(("slice", "w", (2,)))[0]
+    row3 = single_slab_cache.get(("slice", "w", (3,)))[0]
+    assert torch.equal(row2, source[2]) and torch.equal(row3, source[3])
+    assert row2.untyped_storage().nbytes() == row_bytes
+    assert row3.untyped_storage().nbytes() == row_bytes
+
+    # With share_host_runs=True and expert_read_gap_bytes covering 1 row, reading [0, 1, 2, 3, 5]
+    # (1-row gap <= 25% demand budget) overreads row 4 into the shared slab so a follow-up read
+    # of [4] causes 0 storage reads.
+    with StreamingPackedTensorMapping(
+        path,
+        cache_capacity_bytes=8 * row_bytes,
+        cache_expert_slices=True,
+        share_host_runs=True,
+        expert_read_gap_bytes=row_bytes,
+    ) as reader:
+        first = reader.get_slices_to_device("w", [0, 1, 2, 3, 5], device="cpu")
+        assert torch.equal(first, source[[0, 1, 2, 3, 5]])
+        bytes_after_first = reader.snapshot()["storage_read_bytes"]
+        gap = reader.get_slices_to_device("w", [4], device="cpu")
+        assert torch.equal(gap, source[[4]])
+        assert reader.snapshot()["storage_read_bytes"] == bytes_after_first
+        # Warm-hit fast path on strictly increasing indices also does 0 disk reads.
+        warm = reader.get_slices_to_device("w", [0, 2, 4, 5], device="cpu")
+        assert torch.equal(warm, source[[0, 2, 4, 5]])
+        assert reader.snapshot()["storage_read_bytes"] == bytes_after_first
+
+
+@pytest.mark.parametrize("mode", ["lru", "scan_resistant", "schedule_opt", "exclusive_vram"])
+def test_speculative_warmup_overread_respects_gap_admission_policies(tmp_path, mode):
+    source = torch.arange(8 * 16, dtype=torch.int32).reshape(8, 16)
+    path = tmp_path / "speculative_overread.safetensors"
+    save_file({"w": source}, path)
+
+    row_bytes = 16 * 4
+    eviction = mode if mode in {"scan_resistant", "schedule_opt"} else "lru"
+    exclusive_vram = mode == "exclusive_vram"
+    with StreamingPackedTensorMapping(
+        path,
+        cache_capacity_bytes=12 * row_bytes,
+        cache_expert_slices=True,
+        cache_eviction=eviction,
+        cache_exclusive_vram=exclusive_vram,
+        share_host_runs=True,
+        expert_read_gap_bytes=row_bytes,
+    ) as reader:
+        if mode == "schedule_opt":
+            reader.set_cache_access_schedule([("slice", "w", (i,)) for i in range(8)])
+        if exclusive_vram:
+            reader._cache.mark_vram_resident([("slice", "w", (0,))])
+
+        reader._warm_expert_cache({"w": [0, 1, 2, 3, 5]})
+
+        if mode == "lru":
+            assert reader._cache.contains(("slice", "w", (4,)))
+            assert reader.snapshot()["cache_shared_run_bytes"] == 6 * row_bytes
+            for idx in (0, 1, 2, 3, 4, 5):
+                assert torch.equal(reader._cache.get(("slice", "w", (idx,)))[0], source[idx])
+        else:
+            assert not reader._cache.contains(("slice", "w", (4,)))
+            assert reader.snapshot()["cache_shared_run_bytes"] == 0
+            expected_cached = (1, 2, 3, 5) if exclusive_vram else (0, 1, 2, 3, 5)
+            if exclusive_vram:
+                assert not reader._cache.contains(("slice", "w", (0,)))
+            for idx in expected_cached:
+                row = reader._cache.get(("slice", "w", (idx,)))[0]
+                assert torch.equal(row, source[idx])
+                assert row.untyped_storage().nbytes() == row_bytes

@@ -1397,6 +1397,103 @@ class PackedStreamCacheEvictionTests(unittest.TestCase):
         self.assertFalse(cache.put(("s", "k", (0,)), (aligned_small,)))
         self.assertEqual(cache.snapshot()["cache_oversize_rejections"], 1)
 
+    def test_copy_coalesced_into_merges_pointer_contiguous_storage_slices(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        from mirai.core.training.residency.tensor_residency import PinnedHostStagingPool
+
+        class _FakeStream:
+            def synchronize(self) -> None:
+                pass
+
+        class _FakeEvent:
+            def record(self, _stream: object) -> None:
+                pass
+
+            def synchronize(self) -> None:
+                pass
+
+        pool = PinnedHostStagingPool.__new__(PinnedHostStagingPool)
+        pool._batch_copy = None
+        pool.batch_submissions = pool.batched_chunks = 0
+        pool.write_combined = False
+        pool._events = [None, None]
+        pool._buffers = [torch.empty(4096, dtype=torch.uint8), torch.empty(4096, dtype=torch.uint8)]
+        pool._next_slot = 0
+        pool._worker = ThreadPoolExecutor(max_workers=1)
+        try:
+            slab = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+            row_bytes = 8 * 4
+            # 4 pointer-contiguous rows from the same storage + 1 separate tensor.
+            extra = torch.arange(100, 108, dtype=torch.int32)
+            sources = [slab[0], slab[1], slab[2], slab[3], extra]
+            offsets = [i * row_bytes for i in range(5)]
+            target = torch.zeros(5 * row_bytes, dtype=torch.uint8)
+
+            observed_segments: list[int] = []
+            orig_stage = pool._stage_coalesced_chunk
+
+            def spy_stage(slot_idx, segments, chunk_len):
+                observed_segments.append(len(segments))
+                return orig_stage(slot_idx, segments, chunk_len)
+
+            pool._stage_coalesced_chunk = spy_stage
+            with mock.patch("torch.cuda.Event", _FakeEvent):
+                ops = pool.copy_coalesced_into(
+                    sources, target, offsets, stream=_FakeStream(), total_bytes=5 * row_bytes,
+                )
+            self.assertEqual(ops, 1)
+            # 4 contiguous slices collapse to 1 segment + 1 segment for `extra` = 2 segments total.
+            self.assertEqual(observed_segments, [2])
+            expected = torch.cat([slab[:4], extra.unsqueeze(0)], dim=0).view(-1).view(torch.uint8)
+            torch.testing.assert_close(target, expected)
+        finally:
+            pool.close()
+
+    def test_speculative_admit_run_respects_tail_protection_with_active_field(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import PackedStreamHostCache
+
+        row_bytes = 8 * 4
+        cache = PackedStreamHostCache(2 * row_bytes, eviction_policy="lru", share_runs=True)
+        k_tail_0 = ("slice", "layer.0.w", (0,))
+        k_tail_1 = ("slice", "layer.0.w", (1,))
+        self.assertTrue(cache.put(k_tail_0, (torch.arange(8, dtype=torch.int32),)))
+        self.assertTrue(cache.put(k_tail_1, (torch.arange(8, 16, dtype=torch.int32),)))
+        cache.set_tail_protected_keys((k_tail_0, k_tail_1))
+
+        # Keep an unrelated field active while speculatively admitting a 2-row slab.
+        with cache.protect_active_fields(("layer.99.w",)):
+            slab = torch.arange(16, dtype=torch.int32).reshape(2, 8)
+            res = cache.admit_run(
+                (("slice", "layer.1.w", (0,)), ("slice", "layer.1.w", (1,))),
+                slab,
+                speculative=True,
+                generation=cache.generation,
+                fallback=False,
+            )
+            self.assertIsNone(res)
+            self.assertIn(k_tail_0, cache._entries)
+            self.assertIn(k_tail_1, cache._entries)
+            self.assertGreaterEqual(cache.snapshot()["cache_reservation_skips"], 1)
+
+    def test_partial_gap_fallback_does_not_admit_unrequested_gap_rows(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import PackedStreamHostCache
+
+        row_bytes = 8 * 4
+        # Capacity holds 2 rows, so a 3-row gap-bridged slab cannot be admitted whole.
+        cache = PackedStreamHostCache(2 * row_bytes, eviction_policy="lru", share_runs=True)
+        slab = torch.arange(24, dtype=torch.int32).reshape(3, 8)
+        loaded = cache.load_rows(
+            {0: ("slice", "w", (0,)), 2: ("slice", "w", (2,))},
+            row_bytes,
+            lambda _owned: iter(((0, slab),)),
+        )
+        self.assertTrue(torch.equal(loaded[0], slab[0]))
+        self.assertTrue(torch.equal(loaded[2], slab[2]))
+        self.assertIn(("slice", "w", (0,)), cache._entries)
+        self.assertIn(("slice", "w", (2,)), cache._entries)
+        self.assertNotIn(("slice", "w", (1,)), cache._entries)
+
 
 if __name__ == "__main__":
     unittest.main()

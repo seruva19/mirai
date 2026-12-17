@@ -2022,3 +2022,83 @@ def test_tail_hook_failure_still_releases_step_leases() -> None:
             config=LayerwiseMicrobatchConfig(window=1, vram_tail_layers=1),
         )
     assert leases_released == 1
+
+
+def test_boundary_spill_handles_partial_raw_io_and_rejects_short_eof(tmp_path) -> None:
+    from mirai.core.training.runtime.layerwise_microbatch import _BoundarySpill
+
+    class _PartialRawFile:
+        def __init__(self, chunk_limit: int, *, fail_write_zero: bool = False, truncate_read: int | None = None):
+            self.data = bytearray()
+            self.pos = 0
+            self.chunk_limit = chunk_limit
+            self.fail_write_zero = fail_write_zero
+            self.truncate_read = truncate_read
+            self.write_calls = 0
+            self.read_calls = 0
+
+        def seek(self, offset: int) -> int:
+            self.pos = offset
+            return self.pos
+
+        def write(self, buf: memoryview) -> int:
+            self.write_calls += 1
+            if self.fail_write_zero:
+                return 0
+            n = min(len(buf), self.chunk_limit)
+            end = self.pos + n
+            if end > len(self.data):
+                self.data.extend(b"\x00" * (end - len(self.data)))
+            self.data[self.pos:end] = bytes(buf[:n])
+            self.pos = end
+            return n
+
+        def readinto(self, buf: memoryview) -> int:
+            self.read_calls += 1
+            limit = len(self.data) if self.truncate_read is None else min(len(self.data), self.truncate_read)
+            avail = max(0, limit - self.pos)
+            n = min(len(buf), self.chunk_limit, avail)
+            if n == 0:
+                return 0
+            buf[:n] = self.data[self.pos:self.pos + n]
+            self.pos += n
+            return n
+
+        def close(self) -> None:
+            pass
+
+    cfg = LayerwiseMicrobatchConfig(
+        window=2,
+        spill_dir=str(tmp_path),
+        spill_layers=1,
+        spill_window_mib=4,
+        spill_run_mib=16,
+    )
+    src = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)
+    size = src.numel() * src.element_size()
+    spill = _BoundarySpill(cfg, size, size * 2)
+    spill.file.close()
+
+    partial = _PartialRawFile(chunk_limit=19)
+    spill.file = partial
+    spill.save((0, 0), src)
+    assert partial.write_calls > 1
+    restored = spill.restore((0, 0))
+    assert partial.read_calls > 1
+    assert torch.equal(restored, src)
+
+    # Premature EOF must raise OSError
+    partial.truncate_read = size - 7
+    with pytest.raises(OSError, match="Corrupt or incomplete boundary spill"):
+        spill.restore((0, 0))
+
+    # Corrupt byte must fail CRC32 check
+    partial.truncate_read = None
+    partial.data[5] ^= 0xFF
+    with pytest.raises(OSError, match="Corrupt or incomplete boundary spill"):
+        spill.restore((0, 0))
+
+    # Zero-progress raw write must raise OSError
+    spill.file = _PartialRawFile(chunk_limit=19, fail_write_zero=True)
+    with pytest.raises(OSError, match="Short boundary spill write"):
+        spill.save((1, 0), src)

@@ -309,7 +309,7 @@ class PackedStreamHostCache:
         self._reservation_skips = 0
         self._active_fields: Counter[str] = Counter()
         self._reservations: dict[int, tuple[PackedStreamCacheKey, ...]] = {}
-        self._reserved_counts: Counter[PackedStreamCacheKey] = Counter()
+        self._reserved_counts: dict[PackedStreamCacheKey, int] = {}
         self._next_reservation_token = 1
         self._layer_stats: dict[str, dict[str, int]] = {}
         self._lock = threading.RLock()
@@ -546,16 +546,19 @@ class PackedStreamHostCache:
         with self._lock:
             return key in self._entries
 
-    def reserve(self, keys: Sequence[PackedStreamCacheKey]) -> int:
+    def reserve(
+        self, keys: Sequence[PackedStreamCacheKey], *, deduplicated: bool = False
+    ) -> int:
         """Reserve cache keys by reference count without pinning extra memory."""
 
-        unique = tuple(dict.fromkeys(keys))
+        unique = tuple(keys) if deduplicated else tuple(dict.fromkeys(keys))
         with self._lock:
             token = self._next_reservation_token
             self._next_reservation_token += 1
             self._reservations[token] = unique
+            reserved = self._reserved_counts
             for key in unique:
-                self._reserved_counts[key] += 1
+                reserved[key] = reserved.get(key, 0) + 1
             return token
 
     def _evict_for_vram_exclusivity_locked(self, key: PackedStreamCacheKey) -> bool:
@@ -583,22 +586,25 @@ class PackedStreamHostCache:
             keys = self._reservations.pop(int(token), None)
             if keys is None:
                 raise KeyError(f"Unknown packed stream cache reservation token {token!r}.")
+            reserved = self._reserved_counts
             for key in keys:
-                remaining = self._reserved_counts[key] - 1
+                remaining = reserved[key] - 1
                 if remaining:
-                    self._reserved_counts[key] = remaining
+                    reserved[key] = remaining
                 else:
-                    del self._reserved_counts[key]
+                    del reserved[key]
             if self._exclusive_vram:
                 if self._slabs:
-                    self._compact_slabs([key for key in keys if key not in self._reserved_counts
+                    self._compact_slabs([key for key in keys if key not in reserved
                                          and key in self._vram_resident_keys])
                 for key in keys:
                     self._evict_for_vram_exclusivity_locked(key)
 
     @contextmanager
-    def reservation(self, keys: Sequence[PackedStreamCacheKey]) -> Iterator[int]:
-        token = self.reserve(keys)
+    def reservation(
+        self, keys: Sequence[PackedStreamCacheKey], *, deduplicated: bool = False
+    ) -> Iterator[int]:
+        token = self.reserve(keys, deduplicated=deduplicated)
         try:
             yield token
         finally:
@@ -825,7 +831,98 @@ class PackedStreamHostCache:
             self._entries[key] = entry
             self._compacted_bytes += entry[1]
 
-    def admit_run(self, keys, rows, *, speculative, generation):
+    def _evict_for_run_locked(
+        self, incoming_keys: Sequence[PackedStreamCacheKey], total: int, *, speculative: bool
+    ) -> bool:
+        """Evict enough entries in one batch so a shared slab fits without per-row cloning."""
+        needed = self._resident_bytes + total - self._capacity_bytes
+        if needed <= 0:
+            return True
+        if self._scan_resistant:
+            return False
+        policy = self._eviction_policy
+        is_schedule_opt = policy == "schedule_opt" and (self._explicit_schedule or self._layer_schedule)
+        if policy == "pinned_fraction":
+            return False
+
+        victims: list[PackedStreamCacheKey] = []
+        victim_set: set[PackedStreamCacheKey] = set()
+        freed = 0
+        reserved = self._reserved_counts
+        entries = self._entries
+        active_fields = self._active_fields if speculative else None
+        tail_protected = self._tail_protected_keys
+
+        if policy == "hot_scales" or is_schedule_opt:
+            max_new_dist = max((self._next_use_distance(k) for k in incoming_keys), default=0.0) if is_schedule_opt else 0.0
+            with self._candidates(is_schedule_opt, speculative=speculative) as candidates:
+                it = iter(self._prefer_device_copies(candidates, speculative=speculative))
+                for candidate in it:
+                    if candidate in victim_set:
+                        continue
+                    if active_fields and candidate[1] in active_fields:
+                        return False
+                    if reserved.get(candidate, 0) > 0:
+                        continue
+                    if is_schedule_opt and max_new_dist >= self._next_use_distance(candidate) < float("inf"):
+                        return False
+                    victims.append(candidate)
+                    victim_set.add(candidate)
+                    freed += int(entries[candidate][1])
+                    if freed >= needed:
+                        break
+            if freed < needed:
+                return False
+        else:
+            def scan(candidates: Iterator[PackedStreamCacheKey], *, skip_tail: bool) -> bool:
+                nonlocal freed
+                it = iter(candidates)
+                for candidate in it:
+                    if candidate in victim_set:
+                        continue
+                    if active_fields and candidate[1] in active_fields:
+                        return False
+                    if reserved.get(candidate, 0) > 0:
+                        continue
+                    if skip_tail and candidate in tail_protected:
+                        continue
+                    victims.append(candidate)
+                    victim_set.add(candidate)
+                    freed += int(entries[candidate][1])
+                    if freed >= needed:
+                        return True
+                return True
+
+            ok = scan(self._prefer_device_copies(entries, speculative=speculative), skip_tail=True)
+            if not ok:
+                return False
+            if freed < needed and tail_protected and not (speculative and active_fields):
+                ok = scan(iter(entries), skip_tail=False)
+                if not ok:
+                    return False
+            if freed < needed:
+                if speculative and active_fields:
+                    self._reservation_skips += 1
+                return False
+
+        if self._slabs and victims:
+            self._compact_slabs(victims)
+        use_forget = policy == "hot_scales" or is_schedule_opt
+        feedback = self._feedback
+        for victim in victims:
+            evicted_bytes = int(entries[victim][1])
+            self._record_displacement(victim, evicted_bytes)
+            entries.pop(victim)
+            if use_forget:
+                self._forget(victim)
+            elif feedback is not None:
+                feedback.discard(victim)
+            self._resident_bytes -= evicted_bytes
+            self._evictions += 1
+            self._evicted_bytes += evicted_bytes
+        return True
+
+    def admit_run(self, keys, rows, *, speculative, generation, fallback: bool = True):
         """Charge exact, complete contiguous runs by row while keeping one CPU allocation."""
         if self._slabs is None or not keys or len(keys) != len(rows) or len(set(keys)) != len(keys):
             raise ValueError("Shared packed reads require one distinct cache key per row.")
@@ -834,24 +931,150 @@ class PackedStreamHostCache:
         total = len(keys) * size
         with self._lock:
             if self._generation != generation:
-                return values
-            shared = (
-                len(keys) > 1 and self._resident_bytes + total <= self._capacity_bytes
-                and rows.is_contiguous() and rows.untyped_storage().nbytes() == total
-                and all(key not in self._entries and not (self._exclusive_vram and key in self._vram_resident_keys)
-                        for key in keys)
+                return values if fallback else None
+            can_share = (
+                self.enabled
+                and len(keys) > 1
+                and total <= self._capacity_bytes
+                and rows.is_contiguous()
+                and rows.untyped_storage().nbytes() == total
+                and all(
+                    key not in self._entries
+                    and not (self._exclusive_vram and key in self._vram_resident_keys)
+                    for key in keys
+                )
+            )
+            shared = can_share and (
+                self._resident_bytes + total <= self._capacity_bytes
+                or self._evict_for_run_locked(keys, total, speculative=speculative)
             )
             if shared:
-                for key, row in zip(keys, values, strict=True):
-                    self._slabs[key] = keys
-                    self._put(key, (row,), size, speculative=speculative, generation=generation)
+                if (
+                    self._eviction_policy == "lru"
+                    and self._hot is None
+                    and not self._scan_resistant
+                    and not self._displaced
+                    and self._feedback is None
+                ):
+                    entries = self._entries
+                    slabs = self._slabs
+                    for key, row in zip(keys, values, strict=True):
+                        slabs[key] = keys
+                        entries[key] = ((row,), size)
+                    self._resident_bytes += total
+                    if self._resident_bytes > self._peak_bytes:
+                        self._peak_bytes = self._resident_bytes
+                else:
+                    for key, row in zip(keys, values, strict=True):
+                        self._slabs[key] = keys
+                        self._put(key, (row,), size, speculative=speculative, generation=generation)
                 self._shared_bytes += total
+            elif not fallback:
+                return None
             else:
                 if len(keys) > 1:
                     values = tuple(row.clone() for row in values)
                 for key, row in zip(keys, values, strict=True):
                     self.put(key, (row,), speculative=speculative, generation=generation)
         return values
+
+    def admit_speculative_run(
+        self,
+        keys: Sequence[PackedStreamCacheKey],
+        rows: Any,
+        *,
+        requested_offsets: Sequence[int],
+        generation: int | None = None,
+    ) -> bool:
+        """Admit a speculative contiguous or merged-overread run under the cache lock."""
+        if not self.enabled or not keys or not requested_offsets:
+            return False
+        if self._slabs is None or len(keys) != len(rows) or len(set(keys)) != len(keys):
+            raise ValueError("Shared packed reads require one distinct cache key per row.")
+        has_gaps = len(requested_offsets) < len(keys)
+        with self._lock:
+            if generation is not None and generation != self._generation:
+                return False
+            can_admit_whole = (
+                (not has_gaps or (not self._explicit_schedule and not self._scan_resistant))
+                and all(
+                    key not in self._entries
+                    and key not in self._loading
+                    and not (self._exclusive_vram and key in self._vram_resident_keys)
+                    for key in keys
+                )
+            )
+            if can_admit_whole:
+                admitted = self.admit_run(
+                    tuple(keys), rows, speculative=True, generation=generation, fallback=False
+                )
+                if admitted is not None:
+                    return True
+            any_put = False
+            single = len(rows) == 1
+            for offset in requested_offsets:
+                cache_key = keys[offset]
+                if cache_key in self._entries or cache_key in self._loading:
+                    continue
+                row = rows[offset] if single else rows[offset].clone()
+                if self.put(cache_key, (row,), speculative=True, generation=generation):
+                    any_put = True
+            return any_put
+
+    def load_slice_rows(
+        self,
+        tensor_key: str,
+        indices: Sequence[int],
+        row_bytes: int,
+        read: Callable[[tuple[int, ...]], Iterator[tuple[int, Any]]],
+        *,
+        mark_demand: bool = False,
+    ) -> tuple[Any, ...]:
+        """Batch-load single-row slices for one tensor key with a lock-amortized warm fast path."""
+        key_str = str(tensor_key)
+        if not indices:
+            return ()
+        with self._lock:
+            if (
+                self.enabled
+                and self._eviction_policy == "lru"
+                and self._hot is None
+                and self._feedback is None
+                and not self._scan_resistant
+                and not self._displaced
+                and not self._loading
+            ):
+                entries = self._entries
+                entries_get = entries.get
+                move_to_end = entries.move_to_end
+                out: list[Any] = []
+                hit_bytes = 0
+                all_hit = True
+                for idx in indices:
+                    entry = entries_get(("slice", key_str, (idx,)))
+                    if entry is None:
+                        all_hit = False
+                        break
+                    out.append(entry[0][0])
+                    hit_bytes += int(entry[1])
+                if all_hit:
+                    for idx in indices:
+                        move_to_end(("slice", key_str, (idx,)))
+                    count = len(indices)
+                    self._hits += count
+                    self._hit_bytes += hit_bytes
+                    stats = self._layer_stats.setdefault(
+                        key_str, {"hits": 0, "misses": 0, "hit_bytes": 0, "miss_bytes": 0}
+                    )
+                    stats["hits"] += count
+                    stats["hit_bytes"] += hit_bytes
+                    return tuple(out)
+        cache_keys = {idx: ("slice", key_str, (idx,)) for idx in indices}
+        with self.reservation(tuple(cache_keys.values()), deduplicated=True):
+            if mark_demand and self._feedback is not None:
+                self.mark_demand(cache_keys.values())
+            tensors = self.load_rows(cache_keys, row_bytes, read)
+            return tuple(tensors[idx] for idx in indices)
 
     def load_rows(
         self, keys: Mapping[int, PackedStreamCacheKey], row_bytes: int,
@@ -864,17 +1087,68 @@ class PackedStreamHostCache:
         owned = []
         with self._lock:
             generation = self._generation
-            for index, key in keys.items():
-                peer = self._loading.get(key)
-                if self._feedback is not None:
-                    self._feedback.demand(key)
-                hit = self.get(key, miss_bytes=row_bytes, shared=peer is not None)
-                if hit is not None:
-                    ready[index] = hit[0]
-                elif peer is not None:
-                    joined[index] = peer
-                else:
-                    owned.append(index)
+            fast_lru = (
+                self.enabled
+                and self._eviction_policy == "lru"
+                and self._hot is None
+                and self._feedback is None
+                and not self._scan_resistant
+                and not self._displaced
+            )
+            if fast_lru:
+                entries = self._entries
+                entries_get = entries.get
+                move_to_end = entries.move_to_end
+                loading = self._loading
+                has_loading = bool(loading)
+                miss_step = max(0, int(row_bytes))
+                stats_by_field = self._layer_stats
+                last_field = None
+                stats = None
+                total_hits = 0
+                total_hit_bytes = 0
+                total_misses = 0
+                for index, key in keys.items():
+                    field = str(key[1])
+                    if field != last_field:
+                        last_field = field
+                        stats = stats_by_field.setdefault(
+                            field, {"hits": 0, "misses": 0, "hit_bytes": 0, "miss_bytes": 0}
+                        )
+                    peer = loading.get(key) if has_loading else None
+                    entry = entries_get(key)
+                    if entry is not None:
+                        move_to_end(key)
+                        tensors_val, nbytes = entry
+                        ready[index] = tensors_val[0]
+                        nbytes_int = int(nbytes)
+                        total_hits += 1
+                        total_hit_bytes += nbytes_int
+                        stats["hits"] += 1
+                        stats["hit_bytes"] += nbytes_int
+                    else:
+                        total_misses += 1
+                        stats["misses"] += 1
+                        stats["miss_bytes"] += miss_step
+                        if peer is not None:
+                            joined[index] = peer
+                        else:
+                            owned.append(index)
+                self._hits += total_hits
+                self._hit_bytes += total_hit_bytes
+                self._misses += total_misses
+            else:
+                for index, key in keys.items():
+                    peer = self._loading.get(key)
+                    if self._feedback is not None:
+                        self._feedback.demand(key)
+                    hit = self.get(key, miss_bytes=row_bytes, shared=peer is not None)
+                    if hit is not None:
+                        ready[index] = hit[0]
+                    elif peer is not None:
+                        joined[index] = peer
+                    else:
+                        owned.append(index)
             self._joined_rows += len(joined)
             if owned:
                 flight = Future()
@@ -886,7 +1160,14 @@ class PackedStreamHostCache:
                 if self.share_runs:
                     runs = deque(read(tuple(owned)))
                     fetched = {}
-                    if [start + i for start, rows in runs for i in range(len(rows))] != owned:
+                    owned_set = set(owned)
+                    covered = [
+                        start + i
+                        for start, rows in runs
+                        for i in range(len(rows))
+                        if start + i in owned_set
+                    ]
+                    if covered != owned:
                         raise OSError("Incomplete packed expert row read.")
                 else:
                     fetched = dict(read(tuple(owned)))
@@ -896,12 +1177,53 @@ class PackedStreamHostCache:
                     if generation != self._generation:
                         raise RuntimeError("Packed cache invalidated during row read.")
                     if self.share_runs:
+                        tensor_key = str(keys[owned[0]][1])
                         while runs:
                             start, rows = runs.popleft()
-                            indices = range(start, start + len(rows))
-                            group = tuple(keys[index] for index in indices)
-                            values = self.admit_run(group, rows, speculative=speculative, generation=generation)
-                            fetched.update(zip(indices, values, strict=True))
+                            count = len(rows)
+                            indices = range(start, start + count)
+                            if all(index in owned_set for index in indices):
+                                group = tuple(keys[index] for index in indices)
+                                values = self.admit_run(
+                                    group, rows, speculative=speculative, generation=generation
+                                )
+                                fetched.update(zip(indices, values, strict=True))
+                            else:
+                                full_group = tuple(
+                                    keys[index] if index in owned_set else ("slice", tensor_key, (index,))
+                                    for index in indices
+                                )
+                                can_admit_whole = (
+                                    not self._explicit_schedule
+                                    and not self._scan_resistant
+                                    and count * row_bytes <= self._capacity_bytes
+                                    and all(
+                                        k not in self._entries
+                                        and k not in self._loading
+                                        and not (self._exclusive_vram and k in self._vram_resident_keys)
+                                        for index, k in zip(indices, full_group, strict=True)
+                                        if index not in owned_set
+                                    )
+                                )
+                                values = (
+                                    self.admit_run(
+                                        full_group, rows, speculative=speculative, generation=generation, fallback=False
+                                    )
+                                    if can_admit_whole
+                                    else None
+                                )
+                                if values is not None:
+                                    for offset, index in enumerate(indices):
+                                        if index in owned_set:
+                                            fetched[index] = values[offset]
+                                else:
+                                    for offset, index in enumerate(indices):
+                                        if index in owned_set:
+                                            row = rows[offset].clone()
+                                            self.put(
+                                                keys[index], (row,), speculative=speculative, generation=generation
+                                            )
+                                            fetched[index] = row
                     else:
                         for index, tensor in fetched.items():
                             self.put(keys[index], (tensor,), speculative=speculative)
@@ -1321,7 +1643,10 @@ def packed_stream_cache_key(
     *,
     access: str = "batch",
 ) -> PackedStreamCacheKey:
-    return str(access), str(tensor_key), tuple(int(index) for index in indices)
+    if len(indices) == 1:
+        idx = indices[0]
+        return str(access), str(tensor_key), (idx if type(idx) is int else int(idx),)
+    return str(access), str(tensor_key), tuple(i if type(i) is int else int(i) for i in indices)
 
 
 def _tensor_nbytes(tensor: Any) -> int:

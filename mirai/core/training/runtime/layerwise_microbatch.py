@@ -581,8 +581,12 @@ class _BoundarySpill:
         data.view(src.dtype).view(src.shape).copy_(src)
         raw = memoryview(data.numpy())
         self.file.seek(self.written)
-        if self.file.write(raw) != size:
-            raise OSError("Short boundary spill write.")
+        pos = 0
+        while pos < size:
+            written_now = self.file.write(raw[pos:])
+            if written_now is None or written_now <= 0:
+                raise OSError("Short boundary spill write.")
+            pos += written_now
         self.records[key] = self.written, size, src.dtype, src.shape, src.device, zlib.crc32(raw)
         self.written += size
 
@@ -591,7 +595,13 @@ class _BoundarySpill:
         self.file.seek(offset)
         data = self.buffer[:size]
         raw = memoryview(data.numpy())
-        if self.file.readinto(raw) != size or zlib.crc32(raw) != checksum:
+        pos = 0
+        while pos < size:
+            read_now = self.file.readinto(raw[pos:])
+            if read_now is None or read_now <= 0:
+                raise OSError("Corrupt or incomplete boundary spill.")
+            pos += read_now
+        if zlib.crc32(raw) != checksum:
             raise OSError("Corrupt or incomplete boundary spill.")
         # Do not let the next read overwrite an in-flight transfer or a CPU view.
         return data.view(dtype).view(shape).to(device=device, copy=True)

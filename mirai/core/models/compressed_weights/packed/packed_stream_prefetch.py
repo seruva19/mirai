@@ -424,9 +424,10 @@ class _LayerField:
 class _ReuseBinding:
     """A revocable capability for one layer's cache on an autograd worker."""
 
-    def __init__(self, variable, value):
+    def __init__(self, variable, value, parent=None):
         self.variable = variable
         self.value = value
+        self.parent = parent
         self.lock = threading.RLock()
 
 
@@ -435,7 +436,7 @@ _reuse_binding: ContextVar[_ReuseBinding | None] = ContextVar("packed_reuse_bind
 
 @contextmanager
 def bind_packed_reuse(variable, value):
-    binding = _ReuseBinding(variable, value)
+    binding = _ReuseBinding(variable, value, parent=_reuse_binding.get())
     token = variable.set(value)
     current = _reuse_binding.set(binding)
     try:
@@ -469,20 +470,36 @@ def with_packed_reuse(backward):
         binding = getattr(ctx, "packed_reuse", None)
         if binding is None or _reuse_binding.get() is not None:
             return backward(ctx, *args)
-        if not binding.lock.acquire(blocking=False):
-            return backward(ctx, *args)
+        chain = []
+        cursor = binding
+        while cursor is not None:
+            chain.append(cursor)
+            cursor = cursor.parent
+        chain.reverse()
+        acquired = []
+        tokens = []
+        top_binding = None
         try:
-            if binding.value is None:
+            for node in chain:
+                if not node.lock.acquire(blocking=False):
+                    continue
+                acquired.append(node)
+                if node.value is None:
+                    continue
+                tokens.append((node.variable, node.variable.set(node.value)))
+                top_binding = node
+            if top_binding is None:
                 return backward(ctx, *args)
-            token = binding.variable.set(binding.value)
-            current = _reuse_binding.set(binding)
+            current = _reuse_binding.set(top_binding)
             try:
                 return backward(ctx, *args)
             finally:
                 _reuse_binding.reset(current)
-                binding.variable.reset(token)
         finally:
-            binding.lock.release()
+            for variable, token in reversed(tokens):
+                variable.reset(token)
+            for node in reversed(acquired):
+                node.lock.release()
 
     return run
 
@@ -569,7 +586,7 @@ class PackedStreamPrefetchHost:
                 yield on_miss(str(key), requested), True
                 return
             value = self._get_slices_to_device_now(
-                str(key), requested, device=device, dtype=dtype
+                str(key), requested, device=device, dtype=dtype, _normalized=True
             )
         if isinstance(value, PackedCudaTransfer):
             current = torch.cuda.current_stream(value.tensor.device)

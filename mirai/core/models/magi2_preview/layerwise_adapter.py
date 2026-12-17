@@ -840,7 +840,7 @@ class Magi2LayerwiseAdapter:
                     })
                 requests = self._packed_prefetches.get(layer_idx)
                 rows = None
-                if self._reuse_bytes and not requests:
+                if self._reuse_bytes:
                     from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
 
                     rows = leases.enter_context(reuse_packed_rows(

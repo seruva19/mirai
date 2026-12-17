@@ -3722,8 +3722,11 @@ source. No copy is scheduled solely because a layer is ending.
 ### `layerwise_packed_reuse_mib`
 
 Integer MiB, default `0` (disabled). In layerwise `stream_disk` mode, keep
-immutable packed field batches on the consumer device for the current layer
-when no union prefetch was submitted. Subsets and permutations reuse the
+immutable packed field batches on the consumer device for the current layer,
+including alongside layer union prefetches for fields not already covered by an
+active union prefetch request. When coexisting with union prefetch, this cap
+applies separately to uncovered retained fields in addition to the union
+prefetch device footprint. Subsets and permutations reuse the
 same storage on the same stream. When a batch spans several retained groups,
 only missing rows are fetched and a gather restores request order, including
 duplicate IDs. Frozen NF4 codebooks and shared or mixture basis matrices
@@ -7419,8 +7422,11 @@ Byte-bounded host LRU for expert-slice and canonical active-expert-set requests 
 Experimental MAGI-2 Preview expert cache option. Retain complete contiguous reads
 as immutable row views when the full allocation fits. Partial eviction copies
 survivors into independent allocations before releasing the parent. Allow
-temporary space for these copies. Sparse overreads and runs that cannot be
-admitted together use independent rows. Compare cumulative `cache_shared_run_bytes`
+temporary space for these copies. Merged sparse overreads can also be retained as
+one shared slab (including unrequested gap rows until evicted) when the entire
+read fits and does not conflict with explicit schedules, scan-resistant mode,
+existing/in-flight entries, or exclusive-VRAM rows; runs that cannot be admitted
+together discard gap rows and use independent rows. Compare cumulative `cache_shared_run_bytes`
 with `cache_compacted_bytes` and monitor the live count `cache_shared_rows`.
 
 ### `packed_stream_backend`

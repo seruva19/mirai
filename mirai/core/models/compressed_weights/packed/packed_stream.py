@@ -27,7 +27,7 @@ from .packed_stream_layout import load_replica_io_plan
 from .packed_stream_layout import torch_dtype
 from .packed_stream_prefetch import PackedCudaSlotTransfer, PackedCudaTransfer, PackedStreamPrefetchHost
 from .packed_stream_prefetch import PackedStreamPrefetchRing
-from .packed_stream_prefetch import bind_packed_reuse
+from .packed_stream_prefetch import _layer_fields, bind_packed_reuse
 from .packed_stream_prefetch import packed_prefetch_identity
 from .packed_stream_cache import PackedStreamCacheKey, PackedStreamHostCache
 from .packed_stream_cache import packed_stream_cache_key
@@ -370,9 +370,39 @@ class _LayerPackedRows:
     @contextmanager
     def borrow(self, reader, keys, indices, device):
         target = torch.device(device)
+        rows = reader._normalize_indices(keys[0], indices)
+        if _layer_fields.get() and hasattr(reader, "_union_covers"):
+            covered_idx = [i for i, k in enumerate(keys) if reader._union_covers(k, rows, target)]
+            if covered_idx:
+                if len(covered_idx) == len(keys):
+                    with reader._borrow_fields_uncached(keys, rows, device=target) as values:
+                        yield values
+                    return
+                covered_set = set(covered_idx)
+                covered_keys = tuple(keys[i] for i in covered_idx)
+                uncovered_idx = [i for i in range(len(keys)) if i not in covered_set]
+                uncovered_keys = tuple(keys[i] for i in uncovered_idx)
+                with ExitStack() as stack:
+                    covered_vals = stack.enter_context(
+                        reader._borrow_fields_uncached(covered_keys, rows, device=target)
+                    )
+                    uncovered_vals = stack.enter_context(
+                        self._borrow_cached(reader, uncovered_keys, rows, target)
+                    )
+                    combined = [None] * len(keys)
+                    for pos, val in zip(covered_idx, covered_vals, strict=True):
+                        combined[pos] = val
+                    for pos, val in zip(uncovered_idx, uncovered_vals, strict=True):
+                        combined[pos] = val
+                    yield combined
+                return
+        with self._borrow_cached(reader, keys, rows, target) as values:
+            yield values
+
+    @contextmanager
+    def _borrow_cached(self, reader, keys, rows, target):
         stream = torch.cuda.current_stream(target) if target.type == "cuda" else None
         key = (reader._cache_epoch, keys, target, stream)
-        rows = reader._normalize_indices(keys[0], indices)
         batches = self.batches.get(key, ())
         owners = self.owners.get(key, {})
         owner = owners.get(rows[0])
@@ -445,11 +475,28 @@ class _LayerPackedRows:
                 self._remember(reader, key, rows, owned, size)
                 yield owned
                 return
-        with reader._borrow_fields_uncached(keys, rows, device=target) as values:
+        with reader._borrow_fields_uncached(keys, rows, device=target, return_ownership=True) as items:
+            values = [t for t, _ in items]
             size = sum(t.numel() * t.element_size() for t in values)
             if 0 < size <= self.remaining:
-                # Arena views expire as soon as the source lease exits.
-                owned = [t.detach().clone(memory_format=torch.contiguous_format) for t in values]
+                # Arena or slab views expire or pin oversized storage; retain directly only
+                # when the tensor is an exclusive, contiguous standalone allocation.
+                owned = []
+                for t, borrowed in items:
+                    standalone = (
+                        not borrowed
+                        and t._base is None
+                        and t.storage_offset() == 0
+                        and t.is_contiguous()
+                        and t.untyped_storage().nbytes() == t.nbytes
+                    )
+                    if standalone:
+                        kept = t.detach()
+                        if stream is not None and kept.is_cuda:
+                            kept.record_stream(stream)
+                        owned.append(kept)
+                    else:
+                        owned.append(t.detach().clone(memory_format=torch.contiguous_format))
                 self._remember(reader, key, rows, owned, size)
             yield values
 
@@ -894,21 +941,31 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         *,
         device: Any,
         dtype: Any | None = None,
+        _normalized: bool = False,
     ) -> Any:
-        requested = self._normalize_indices(str(key), indices)
+        key_str = str(key)
+        requested = indices if _normalized else self._normalize_indices(key_str, indices)
         if not requested:
             raise ValueError("Packed stream batch requires at least one expert index.")
-        unique_indices = tuple(sorted(set(requested)))
-        restore_order = _restore_order(requested, unique_indices)
-        reordered = restore_order != tuple(range(len(requested)))
+        strictly_increasing = all(a < b for a, b in zip(requested, requested[1:]))
+        if strictly_increasing:
+            unique_indices = requested
+            reordered = False
+            restore_order: tuple[int, ...] | None = None
+        else:
+            unique_indices = tuple(sorted(set(requested)))
+            restore_order = _restore_order(requested, unique_indices)
+            reordered = restore_order != tuple(range(len(requested)))
         with self._stats_lock:
             self._batch_requests += 1
             self._requested_slices += len(requested)
             self._unique_slices += len(unique_indices)
             self._reordered_batches += int(reordered)
         target = torch.device(device)
-        runs = self._bounded_runs(str(key), unique_indices)
         if self._backend == "gds":
+            runs = self._bounded_runs(key_str, unique_indices)
+            if restore_order is None:
+                restore_order = tuple(range(len(requested)))
             if target.type != "cuda" and not (
                 target.type == "cpu" and self._gds_batch_depth and self._gds.allows_cpu_batch
             ):
@@ -918,21 +975,21 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             started = time.perf_counter() if self._overlap_telemetry is not None else None
             stream = self._cuda_stream(target) if target.type == "cuda" else None
             target = stream.device if stream is not None else target
-            with self._gds_cached_field(str(key), unique_indices, target, stream) as (transfers, order, missing):
+            with self._gds_cached_field(key_str, unique_indices, target, stream) as (transfers, order, missing):
                 cached = bool(transfers)
                 if cached:
-                    runs = self._bounded_runs(str(key), missing)
+                    runs = self._bounded_runs(key_str, missing)
                     if order + missing != unique_indices:
                         restore_order = _restore_order(requested, order + missing)
                         reordered = restore_order != tuple(range(len(requested)))
                 if runs and self._gds_batch_depth:
-                    transfers.extend(self._read_gds_run_batch(str(key), runs, target))
+                    transfers.extend(self._read_gds_run_batch(key_str, runs, target))
                 elif runs:
                     read = self._read_slice_run_to_device
                     if (request := _request.get()) is not None:
                         read = partial(_run_read, request, read)
                     futures = [
-                        self._executor.submit(read, str(key), start, count, target)
+                        self._executor.submit(read, key_str, start, count, target)
                         for start, count in runs
                     ]
                     transfers.extend(future.result() for future in futures)
@@ -946,25 +1003,27 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if target.type == "cuda" and self._zero_copy_reads and not reordered and dtype is None:
             stream = self._cuda_stream(target)
             with torch.cuda.stream(stream):
-                direct = self._direct_pinned_run(str(key), unique_indices, target, stream)
+                direct = self._direct_pinned_run(key_str, unique_indices, target, stream)
                 if direct is not None:
                     event = torch.cuda.Event(enable_timing=self._cache.adaptive_backward)
                     event.record(stream)
                     return PackedCudaTransfer(direct, event)
         joint = target.type == "cuda" and getattr(self, "_transfer_reserve", None) is not None
         if joint:
-            region = self._region(str(key))
+            region = self._region(key_str)
             row_bytes = region.nbytes // region.shape[0]
             span = max(1, _MAX_RANGE_BYTES // max(1, row_bytes))
             if len(unique_indices) > span:
                 return self._upload_bounded_rows(
-                    str(key), region, unique_indices, restore_order if reordered else None, span, target, dtype,
+                    key_str, region, unique_indices, restore_order if reordered else None, span, target, dtype,
                 )
         if self._cache_expert_slices and (self._cache.enabled or joint):
-            host_slices = self._host_expert_slice_tensors(str(key), unique_indices)
+            host_slices = self._host_expert_slice_tensors(key_str, unique_indices)
             if target.type != "cuda":
-                stacked = torch.stack(
-                    [host_slices[idx] for idx in restore_order], dim=0
+                stacked = (
+                    torch.stack(list(host_slices), dim=0)
+                    if not reordered
+                    else torch.stack([host_slices[idx] for idx in restore_order], dim=0)
                 )
                 return (
                     stacked.to(device=target, dtype=dtype)
@@ -993,9 +1052,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     stacked = stacked.index_select(0, restore_idx)
                 event = torch.cuda.Event(enable_timing=self._cache.adaptive_backward)
                 event.record(stream)
-            transferred = sum(
-                int(tensor.numel()) * int(tensor.element_size())
-                for tensor in ordered_slices
+            transferred = (
+                len(ordered_slices)
+                * int(ordered_slices[0].numel())
+                * int(ordered_slices[0].element_size())
             )
             _upload(transferred, h2d_ops)
             with self._stats_lock:
@@ -1003,7 +1063,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 self._h2d_bytes += transferred
             return PackedCudaTransfer(stacked, event)
         else:
-            cache_key = packed_stream_cache_key(str(key), unique_indices)
+            runs = self._bounded_runs(key_str, unique_indices)
+            cache_key = packed_stream_cache_key(key_str, unique_indices)
             host_tensors = self._cache.get(cache_key)
             if host_tensors is None:
                 generation = self._cache.generation
@@ -1011,7 +1072,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 read = self._read_slice_run
                 if trace_request is not None:
                     read = partial(_run_read, trace_request, read)
-                futures = [self._executor.submit(read, str(key), start, count) for start, count in runs]
+                futures = [self._executor.submit(read, key_str, start, count) for start, count in runs]
                 started = time.perf_counter() if self._overlap_telemetry is not None else None
                 host_tensors = tuple(future.result() for future in futures)
                 if started is not None:
@@ -1259,10 +1320,15 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         return fields, size
 
     @contextmanager
-    def _borrow_fields_uncached(self, keys, indices, *, device):
+    def _borrow_fields_uncached(self, keys, indices, *, device, return_ownership: bool = False):
         target = torch.device(device)
         if not self._raw_staging or target.type != "cuda":
-            yield [self.get_slices_to_device(key, indices, device=target) for key in keys]
+            values = [self.get_slices_to_device(key, indices, device=target) for key in keys]
+            may_alias = (
+                (target.type == "cpu" and self._cache.enabled and not self._cache_expert_slices)
+                or (target.type == "cuda" and self._zero_copy_reads)
+            )
+            yield [(t, may_alias) for t in values] if return_ownership else values
             return
 
         indices = tuple(indices)
@@ -1283,7 +1349,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 raise RuntimeError("Packed stream mapping is closed.")
             gds_batch_views = self._try_borrow_gds_field_group(keys, indices, target, leases)
             if gds_batch_views is not None:
-                yield gds_batch_views
+                yield [(t, True) for t in gds_batch_views] if return_ownership else gds_batch_views
                 return
             slot = None
 
@@ -1306,10 +1372,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 return self._fill_packed_slot(key, region, requested, slot[offset:], target, nbytes)
 
             fill = fill_on_miss if size <= _MAX_RANGE_BYTES else None
-            yield [
-                leases.enter_context(self._borrow_slices_to_device(key, indices, device=target, on_miss=fill))[0]
+            items = [
+                leases.enter_context(self._borrow_slices_to_device(key, indices, device=target, on_miss=fill))
                 for key in keys
             ]
+            yield items if return_ownership else [t for t, _ in items]
 
     def get_slices_to_device(self, key, indices, *, device, dtype=None):
         if self._raw_staging and self.prefetch_enabled:
@@ -1321,20 +1388,25 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     def prefetch_packed_fields(self, keys, indices, *, device):
         """Match the exact residual request that scoped borrow will consume."""
+        keys = tuple(keys)
+        if not keys:
+            return
+        target = torch.device(device)
+        rows = self._normalize_indices(keys[0], indices)
+        if _layer_fields.get():
+            keys = tuple(key for key in keys if not self._union_covers(key, rows, target))
+            if not keys:
+                return
         cache = _layer_rows.get()
-        if cache is not None and keys:
-            target = torch.device(device)
+        if cache is not None:
             stream = torch.cuda.current_stream(target) if target.type == "cuda" else None
-            owners = cache.owners.get((self._cache_epoch, tuple(keys), target, stream))
-            if owners:
-                rows = self._normalize_indices(keys[0], indices)
-                if any(row in owners for row in rows):
-                    indices = tuple(dict.fromkeys(row for row in rows if row not in owners))
-                    if not indices:
-                        return
+            owners = cache.owners.get((self._cache_epoch, keys, target, stream))
+            if owners and any(row in owners for row in rows):
+                rows = tuple(dict.fromkeys(row for row in rows if row not in owners))
+                if not rows:
+                    return
         for key in keys:
-            if not self._union_covers(key, indices, device):
-                self.prefetch_slices_to_device(key, indices, device=device)
+            self.prefetch_slices_to_device(key, rows, device=target)
 
     def prefetch_slices_to_device(self, key, indices, *, device, dtype=None, lookahead=False):
         target = torch.device(device)
@@ -1791,16 +1863,24 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             yield
 
     def _host_expert_slice_tensors(self, key, indices) -> tuple[Any, ...]:
-        cache_keys = {index: packed_stream_cache_key(key, (index,), access="slice") for index in indices}
         region = self._region(key)
         slice_nbytes = region.nbytes // max(int(region.shape[0]), 1)
-        with self._cache.reservation(tuple(cache_keys.values())):
+        wave = getattr(self, "_warm_wave", None)
+        if wave is None:
+            return self._cache.load_slice_rows(
+                key,
+                indices,
+                slice_nbytes,
+                lambda missing: self._read_expert_rows(key, missing, slice_nbytes, priority="high"),
+            )
+        key_str = str(key)
+        cache_keys = {index: ("slice", key_str, (index,)) for index in indices}
+        with self._cache.reservation(tuple(cache_keys.values()), deduplicated=True):
             # Only join an already issued physical wave. A queued job may depend
             # on the very worker requesting this row. Demand always retries.
-            wave = getattr(self, "_warm_wave", None)
-            if wave is not None and self._cache.adaptive_backward:
+            if self._cache.adaptive_backward:
                 self._cache.mark_demand(cache_keys.values())
-            if wave is not None and wave[0] == key and any(
+            if wave[0] == key and any(
                 idx in wave[1] and not self._cache.contains(cache_key)
                 for idx, cache_key in cache_keys.items()
             ):
@@ -1908,12 +1988,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                             if selected is None or start + offset in selected:
                                 yield start + offset, row if count == 1 else row.clone()
                         del row
-                    elif selected is None:
-                        yield start, rows
                     else:
-                        for offset in range(count):
-                            if start + offset in selected:
-                                yield start + offset, rows[offset:offset + 1].clone()
+                        yield start, rows
                 del loaded, rows
             finally:
                 if done is not None:
@@ -2372,6 +2448,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     cursor += limit
                     if not missing:
                         continue
+                    missing_set = set(missing)
                     for start, rows in self._read_expert_rows(key, missing, row_bytes, priority="low"):
                         if not self._cache.share_runs:
                             cache_key = packed_stream_cache_key(key, (start,), access="slice")
@@ -2380,7 +2457,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                             continue
                         keys = tuple(packed_stream_cache_key(key, (i,), access="slice")
                                      for i in range(start, start + len(rows)))
-                        self._cache.admit_run(keys, rows, speculative=True, generation=generation)
+                        requested_offsets = tuple(
+                            offset for offset in range(len(rows))
+                            if (start + offset) in missing_set
+                        )
+                        self._cache.admit_speculative_run(
+                            keys, rows, requested_offsets=requested_offsets, generation=generation
+                        )
                         del rows
         except Exception:
             # The demand path retries the read and owns error reporting for required weights.
@@ -2890,9 +2973,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 self._direct_io_read_bytes += physical_bytes
             self._read_seconds += float(elapsed)
         dtype = torch_dtype(region.dtype_name)
+        tail = region.shape[1:]
         return tuple(
-            buffer.view(dtype).reshape(count, *region.shape[1:])
-            for buffer, count, _nbytes in buffers
+            [buffer.view(dtype).view(count, *tail) for buffer, count, _nbytes in buffers]
         )
 
     def _read_buffer(self, region: PackedTensorRegion, nbytes: int, *, offset: int = 0) -> torch.Tensor:
@@ -2953,7 +3036,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         extent = int(region.shape[0])
         normalized: list[int] = []
         for index in indices:
-            resolved = int(index)
+            resolved = index if type(index) is int else int(index)
             if resolved < 0:
                 resolved += extent
             if resolved < 0 or resolved >= extent:
@@ -3096,11 +3179,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                         device=target,
                     )
                     arena = self._cuda_staging_arena(target, stream)
-                    offsets = [idx * slice_bytes for idx in range(len(slices))]
+                    offsets = range(0, total_bytes, slice_bytes) if slice_bytes > 0 else [0] * len(slices)
                     with arena.lease(stream) as storage:
                         slot = storage[:total_bytes]
                         ops = pool.copy_coalesced_into(
-                            list(slices),
+                            slices,
                             slot,
                             offsets,
                             stream=stream,
@@ -3119,9 +3202,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     dtype=slices[0].dtype,
                     device=target,
                 )
-                offsets = [idx * slice_bytes for idx in range(len(slices))]
+                offsets = range(0, total_bytes, slice_bytes) if slice_bytes > 0 else [0] * len(slices)
                 ops = pool.copy_coalesced_into(
-                    list(slices),
+                    slices,
                     stacked.view(-1).view(torch.uint8),
                     offsets,
                     stream=stream,

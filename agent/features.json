@@ -10189,7 +10189,7 @@
       "stateful": false,
       "optimized": false,
       "reference_path": "mirai/vendors/magi2_preview/model/magi2_preview.py",
-      "readme_claim": "Experimental cache-ready MAGI-2 expert substitution",
+      "readme_claim": "Experimental cache-ready expert substitution",
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""

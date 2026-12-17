@@ -2118,13 +2118,18 @@ def _projection_boundaries(
 
 def _native_fp4_grouped_projection(
     x_sorted, offsets, store, key, columns, *,
-    offset_table: DeviceGroupOffsetTable | None = None, local_rows: int | None = None,
+    offset_table: DeviceGroupOffsetTable | None = None, local_rows: int | tuple[int, ...] | None = None,
 ):
     physical_store = store.store if isinstance(store, _ActiveExpertGroups) else store
     if not isinstance(physical_store, Magi2PackedExpertStore) or not physical_store.has_native_fp4_layout:
         raise Magi2GroupedMoEPolicyError("Native MAGI-2 FP4 GEMM requires uniform contraction-major FP4 weights.")
     group_ids = store.group_ids.tolist() if isinstance(store, _ActiveExpertGroups) else range(offsets.numel())
-    boundaries = [0, local_rows] if local_rows is not None else _projection_boundaries(offset_table, store)
+    if isinstance(local_rows, tuple):
+        boundaries = [0, *local_rows]
+    elif local_rows is not None:
+        boundaries = [i * local_rows for i in range(offsets.numel() + 1)]
+    else:
+        boundaries = _projection_boundaries(offset_table, store)
     if boundaries is None:
         boundaries = [0, *_grouped_boundaries(offsets)]
     outputs = [
@@ -3325,8 +3330,104 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 getattr(adapter, "supports_grouped_update", lambda: False)() for adapter in adapters.values()
             ):
                 limit = 0
+        runs = list(_lora_runs(boundaries, selected, limit, self.expert_lora_padding_percent))
+        if not runs:
+            return rows.new_empty((0, rows.shape[-1]))
+        if (
+            not self.expert_lora_overlap
+            and not self.expert_lora_fused_add
+            and self.expert_autograd == "standard"
+            and torch.is_grad_enabled()
+            and rows.requires_grad
+            and len(runs) > 1
+        ):
+            active_groups = [g for groups, _, _ in runs for g in groups]
+            active_ends = tuple(boundaries[g + 1] for g in active_groups)
+            active_store = _ActiveExpertGroups(store, torch.tensor(active_groups, device="cpu"))
+            active_offsets = torch.tensor(active_ends, device="cpu", dtype=offsets.dtype).to(
+                offsets.device, non_blocking=True,
+            )
+            prepared_runs = []
+            for groups, start, stop in runs:
+                if not any(groups[0] in ids for ids in selected.values()):
+                    continue
+                count = len(groups)
+                if count == 1:
+                    prepared_runs.append((groups, start, stop, stop - start, None, None))
+                    continue
+                stride = max(boundaries[g + 1] - boundaries[g] for g in groups)
+                positions = None
+                if stride * count != stop - start:
+                    ends = tuple(boundaries[g + 1] - start for g in groups)
+                    local_offsets = torch.tensor(ends, device="cpu", dtype=offsets.dtype).to(
+                        offsets.device, non_blocking=True,
+                    )
+                    row = torch.arange(stop - start, device=rows.device)
+                    group = torch.bucketize(row, local_offsets, right=True)
+                    starts = torch.nn.functional.pad(local_offsets[:-1], (1, 0))
+                    positions = group * stride + row - starts.index_select(0, group)
+                prepared_runs.append((groups, start, stop, stride, positions, {}))
+
+            def project_batched(key, x):
+                base = _QuantizedGroupedExpertLinear.apply(
+                    x, active_offsets, active_store, key, forward_backend, dx_backend,
+                    None, active_ends, self.plan.moe_packed_autotune_warmup,
+                )
+                key_selected = selected[key]
+                segments = []
+                split_sizes = []
+                cursor = 0
+                for groups, start, stop, stride, positions, indices in prepared_runs:
+                    if groups[0] not in key_selected:
+                        continue
+                    if start > cursor:
+                        segments.append(None)
+                        split_sizes.append(start - cursor)
+                    segments.append((groups, stride, positions, indices))
+                    split_sizes.append(stop - start)
+                    cursor = stop
+                if not segments:
+                    return base
+                total_rows = base.shape[0]
+                if cursor < total_rows:
+                    segments.append(None)
+                    split_sizes.append(total_rows - cursor)
+                if len(split_sizes) == 1:
+                    x_slices = (x,)
+                    base_slices = (base,)
+                else:
+                    x_slices = torch.split(x, split_sizes, dim=0)
+                    base_slices = torch.split(base, split_sizes, dim=0)
+                parts = []
+                for segment, x_slice, base_slice in zip(segments, x_slices, base_slices, strict=True):
+                    if segment is None:
+                        parts.append(base_slice)
+                        continue
+                    groups, stride, positions, indices = segment
+                    if len(groups) == 1:
+                        parts.append(base_slice + adapters[key](x_slice, expert_idx=groups[0]))
+                    else:
+                        count = len(groups)
+                        x_packed = (
+                            x_slice if positions is None
+                            else x_slice.new_zeros((count * stride, x_slice.shape[-1])).index_copy_(0, positions, x_slice)
+                        )
+                        low, right, scale = adapters[key].prepare_grouped_update(x_packed, groups, indices)
+                        base_packed = (
+                            base_slice if positions is None
+                            else base_slice.new_zeros((count * stride, base_slice.shape[-1])).index_copy_(0, positions, base_slice)
+                        ).view(count, stride, base_slice.shape[-1])
+                        updated = torch.baddbmm(base_packed, low, right, alpha=scale).flatten(0, 1)
+                        parts.append(updated if positions is None else updated.index_select(0, positions))
+                return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+            gate, up = project_batched("W_gate", rows), project_batched("W_up", rows)
+            hidden = _ConfiguredSwiGlu7.apply(
+                gate, up, store.expert_weight_dtype("W_down"), self.activation_backend,
+            )
+            return project_batched("W_down", hidden)
         outputs = []
-        for groups, start, stop in _lora_runs(boundaries, selected, limit, self.expert_lora_padding_percent):
+        for groups, start, stop in runs:
             subset = _ActiveExpertGroups(store, torch.tensor(groups, device="cpu"))
             width = stop - start if len(groups) == 1 else max(boundaries[g + 1] - boundaries[g] for g in groups)
             ragged = width * len(groups) != stop - start
@@ -3335,10 +3436,12 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                 local_offsets = torch.tensor(ends, device="cpu", dtype=offsets.dtype).to(offsets.device, non_blocking=True)
                 local_rows = ends
             else:
-                local_offsets = offsets.new_tensor([width]) if len(groups) == 1 else torch.arange(
-                    width, stop - start + 1, width, device=offsets.device, dtype=offsets.dtype,
+                local_offsets = (
+                    torch.full((1,), width, device=offsets.device, dtype=offsets.dtype)
+                    if len(groups) == 1
+                    else torch.arange(width, stop - start + 1, width, device=offsets.device, dtype=offsets.dtype)
                 )
-                local_rows = width if len(groups) > 1 or offset_table is not None else None
+                local_rows = width
 
             def execute(value, experts=groups, active_store=subset, bounds=local_offsets, spans=local_rows, stride=width):
                 expert = experts[0]

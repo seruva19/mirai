@@ -183,7 +183,7 @@ def _fp8_storage_tile(Codes, Scales, group, top, left, HEIGHT: tl.constexpr, WID
 @triton.jit
 def _packed_tile(
     X, Codes, Scales, Global, Y, group, begin, row_start, end, column_tile,
-    K: tl.constexpr, N: tl.constexpr, M: tl.constexpr, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
+    K: tl.constexpr, N: tl.constexpr, M, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
     TRANSPOSED_STORAGE: tl.constexpr, MX: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GGUF_BYTES: tl.constexpr, INT4: tl.constexpr,
     PAGED: tl.constexpr, PAGE_BYTES: tl.constexpr, MAX_PAGES: tl.constexpr, ARENA_PAGES: tl.constexpr,
@@ -267,10 +267,10 @@ def _packed_tile(
     tl.store(Y + rows[:, None] * N + cols[None, :], acc, row_valid[:, None] & (cols[None, :] < N))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "LoraRows"])
 def _grouped_fp4(
     X, Codes, Scales, Global, Ends, Y,
-    K: tl.constexpr, N: tl.constexpr, M: tl.constexpr, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
+    K: tl.constexpr, N: tl.constexpr, M, BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
     TRANSPOSED_STORAGE: tl.constexpr, MX: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
     GGUF_BYTES: tl.constexpr = 0,
@@ -291,10 +291,10 @@ def _grouped_fp4(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["GROUPS", "M", "LoraRows"])
 def _persistent_grouped_packed(
     X, Codes, Scales, Global, Ends, TileEnds, Y,
-    GROUPS: tl.constexpr, K: tl.constexpr, N: tl.constexpr, M: tl.constexpr,
+    GROUPS, K: tl.constexpr, N: tl.constexpr, M,
     BLOCKS: tl.constexpr, SCALE_WIDTH: tl.constexpr,
     TRANSPOSED_STORAGE: tl.constexpr, MX: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GGUF_BYTES: tl.constexpr, INT4: tl.constexpr,

@@ -2045,7 +2045,9 @@
         "scripts/tools/compress_experts_flexmoe.py",
         "scripts/tools/compress_experts_bitplane.py",
         "scripts/tools/export_compressed_weights_packed_state.py",
-        "scripts/agent/probe_moe_runtime.py"
+        "scripts/agent/probe_directstorage.cpp",
+        "scripts/agent/probe_moe_runtime.py",
+        "scripts/agent/probe_packed_storage.py"
       ],
       "commands": [
         "python -m pytest tests/test_magi2_packed_reuse.py -k lossless_pages -q",
@@ -2078,7 +2080,9 @@
       "paths": [
         "mirai/core/training/residency/",
         "mirai/core/models/compressed_weights/packed/",
+        "scripts/agent/probe_directstorage.cpp",
         "scripts/agent/probe_moe_runtime.py",
+        "scripts/agent/probe_packed_storage.py",
         "scripts/agent/calibrate_hetero_experts.py",
         "scripts/tools/calibrate_learned_expert_prefetch.py",
         "scripts/tools/capture_spec_prefetch.py",
